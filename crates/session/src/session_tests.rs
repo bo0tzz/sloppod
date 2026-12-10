@@ -6917,3 +6917,47 @@ async fn a_first_message_and_one_queued_behind_it_both_wait_for_a_link_that_went
         ]
     );
 }
+
+#[tokio::test]
+async fn stop_while_a_first_messages_file_is_written_keeps_the_first_message_from_the_agent() {
+    let mut h = Harness::starting().await;
+    h.agent.allow_uploads();
+    let (upload, link) = uploaded(&h, "brief.md", b"# Brief").await;
+    let first = vec![json!({"type": "text", "text": "Start here"}), link];
+    h.store
+        .pending_prompts
+        .lock()
+        .unwrap()
+        .insert(h.id, first.clone());
+    h.hub
+        .agent_ready(
+            h.id,
+            &h.agent,
+            "agent-session".into(),
+            json!({}),
+            Some(first),
+        )
+        .await;
+    receive_upload(&mut h.to_agent).await;
+    h.hub.cancel(h.id, "test").await;
+    h.agent.upload_written(
+        upload,
+        Some("/workspace/home/uploads/brief.md".into()),
+        None,
+    );
+    for _ in 0..50 {
+        if !h.store.cleared_prompts.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(*h.store.cleared_prompts.lock().unwrap(), [h.id]);
+    while let Ok(sent) = h.to_agent.try_recv() {
+        if let ToSupervisor::Acp { message } = sent {
+            assert_ne!(
+                message["method"], "session/prompt",
+                "the stopped first message was sent"
+            );
+        }
+    }
+}

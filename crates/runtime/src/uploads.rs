@@ -15,7 +15,7 @@ use serde_json::Value;
 use sloppod_contracts::blob::{BlobKey, BlobStore};
 use sloppod_db::uploads::{self as records, NewUpload, linked};
 use sloppod_protocol::api::Upload;
-use sloppod_protocol::link::{UPLOADS_DIR, numbered_upload_name, upload_file_name};
+use sloppod_protocol::link::{UPLOADS_DIR, upload_file_name};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -213,12 +213,13 @@ pub async fn create(
     if data.len() > MAX_BYTES {
         return Err(UploadError::TooBig);
     }
-    let taken = records::taken_names(db, owner, session).await?;
-    let file_name = unique(&upload_file_name(name), &taken);
+    let id = Uuid::new_v4();
+    let file_name = upload_file_name(name);
+    // In a directory of its own, so no other upload takes its path: the one given out is the one it gets.
     let upload = Upload {
-        id: Uuid::new_v4(),
+        id,
         name: shown_name(name),
-        path: format!("{}/{file_name}", dir()),
+        path: format!("{}/{id}/{file_name}", dir()),
         mime_type: mime_type.to_owned(),
         size: data.len() as u64,
     };
@@ -248,14 +249,6 @@ pub async fn create(
     Ok(upload)
 }
 
-/// The first of `name`'s numbered names ([`numbered_upload_name`]) that isn't `taken`.
-fn unique(name: &str, taken: &[String]) -> String {
-    (1..)
-        .map(|n| numbered_upload_name(name, n))
-        .find(|candidate| !taken.contains(candidate))
-        .expect("a free name")
-}
-
 /// Turns the links to uploads in a prompt to `owner`'s session into the blocks the agent is sent (whatever else the
 /// client put in them is replaced), and notes that a prompt refers to them, so they aren't swept.
 pub async fn resolve(
@@ -266,7 +259,7 @@ pub async fn resolve(
 ) -> Result<(), UploadError> {
     if blocks.iter().any(|b| {
         b["type"] == "resource_link"
-            && !b["_meta"]["sloppod"]["upload"].is_null()
+            && b["_meta"]["sloppod"].get("upload").is_some()
             && linked(b).is_none()
     }) {
         return Err(UploadError::NotAnId);

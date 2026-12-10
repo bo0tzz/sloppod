@@ -350,6 +350,9 @@ struct LiveState {
     /// A cancel that came while the running turn was reserved but not yet sent: the key of the batch held for it, which
     /// then isn't sent, and ends stopped (#47).
     cancel_unsent: Option<Uuid>,
+    /// A cancel that came while the first message's turn was reserved with no batch of its own held, e.g. while its
+    /// files were written: the first message then isn't sent, and the turn ends stopped.
+    cancel_first: bool,
     /// A prompt's silence, kept when its link went, for the next link to go on with if it still has that prompt open.
     silent_before_link_lost: Option<(i64, tokio::time::Instant)>,
     /// How many turns the hub sent have ended, and how the last one did. A watcher compares the count with the one it
@@ -830,6 +833,8 @@ enum Start {
     /// The first message couldn't be marked as taken, so running it could run it twice: nothing runs, its callers
     /// get an error, and the first message stays stored for the agent's next start.
     Failed(Vec<Queued>),
+    /// Someone stopped the first message's turn before it was sent: it isn't sent, and ends stopped.
+    Cancelled(Vec<Queued>),
 }
 
 /// Why a session couldn't be parked.
@@ -2033,6 +2038,7 @@ impl Hub {
             // Every file the turn links to is written while the first message is still stored, so a link that goes
             // meanwhile leaves it, and the rest of the batch, for the next agent rather than losing it.
             let (mut pending, mut queued) = (pending, queued);
+            let originals: Vec<Vec<Value>> = queued.iter().map(|q| q.blocks.clone()).collect();
             let mut delivered = true;
             for blocks in pending
                 .iter_mut()
@@ -2041,6 +2047,12 @@ impl Hub {
                 if self.deliver_uploads(id, &taken_for, blocks).await.is_err() {
                     delivered = false;
                     break;
+                }
+            }
+            // What goes back to the queue is as it came, so a file that failed this time is tried again with it.
+            if !delivered {
+                for (q, blocks) in queued.iter_mut().zip(originals) {
+                    q.blocks = blocks;
                 }
             }
             // The notes about seen highlights come first, whatever order they joined the queue in (#462): a note leads
@@ -2067,7 +2079,19 @@ impl Hub {
                     .as_ref()
                     .is_some_and(|a| Arc::ptr_eq(a, &taken_for));
                 let current = current && delivered;
+                let cancel_first =
+                    current && pending.is_some() && std::mem::take(&mut state.cancel_first);
                 match (&state.agent_session_id, current) {
+                    (Some(_), true) if cancel_first => {
+                        // Stopped while its files were written: the first message isn't sent at all.
+                        if let Err(e) = self.store.clear_pending_prompt(id).await {
+                            tracing::error!(session = %id, error = %e, "clearing a stopped first message");
+                        }
+                        self.release(id, &mut state, held).await;
+                        state.turn_running = false;
+                        self.set_phase(id, Phase::Idle).await;
+                        Start::Cancelled(queued)
+                    }
                     (Some(agent_session_id), true) => {
                         let agent_session_id = agent_session_id.clone();
                         // The first message is kept until now, so an agent that went before it ran leaves it for
@@ -2128,6 +2152,12 @@ impl Hub {
                             ErrorKind::Conflict,
                             "the session was stopped",
                         )));
+                    }
+                    return;
+                }
+                Start::Cancelled(queued) => {
+                    for reply in queued.into_iter().filter_map(|q| q.reply) {
+                        let _ = reply.send(Ok(json!({"stopReason": "cancelled"})));
                     }
                     return;
                 }
@@ -4145,6 +4175,7 @@ impl Hub {
                 .iter()
                 .find(|h| h.request.is_none() && !h.steer && !h.restored)
                 .map(|h| h.key);
+            state.cancel_first = state.cancel_unsent.is_none();
         }
         state.force_settled = None;
         state.silent_since = None;

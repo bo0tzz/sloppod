@@ -46,21 +46,6 @@ pub async fn delete(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
         .map(|_| ())
 }
 
-/// The names in the uploads directory the owner's files for `session` (or waiting for a new one) have already.
-pub async fn taken_names(
-    db: &PgPool,
-    owner: &str,
-    session: Option<Uuid>,
-) -> sqlx::Result<Vec<String>> {
-    sqlx::query_scalar(
-        "select file_name from uploads where owner = $1 and session_id is not distinct from $2",
-    )
-    .bind(owner)
-    .bind(session)
-    .fetch_all(db)
-    .await
-}
-
 /// The id of the upload a prompt block links to, if it does.
 pub fn linked(block: &Value) -> Option<Uuid> {
     if block["type"] != "resource_link" {

@@ -108,7 +108,7 @@ async fn a_file_over_the_cap_is_refused_with_413(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
-async fn a_files_name_is_made_safe_and_unique_in_the_uploads_directory(db: PgPool) {
+async fn a_files_name_is_made_safe_in_a_directory_of_its_own(db: PgPool) {
     let blobs = Memory::default();
     let id = session(&db, "alice").await;
     let long = format!("{}.txt", "n".repeat(1000));
@@ -127,7 +127,7 @@ async fn a_files_name_is_made_safe_and_unique_in_the_uploads_directory(db: PgPoo
         let upload = keep(&db, &blobs, "alice", Some(id), name, b"x").await;
         let file_name = upload
             .path
-            .strip_prefix(&format!("{}/", dir()))
+            .strip_prefix(&format!("{}/{}/", dir(), upload.id))
             .unwrap_or_else(|| panic!("{name:?} went to {}", upload.path));
         assert!(
             is_upload_file_name(file_name),
@@ -135,21 +135,15 @@ async fn a_files_name_is_made_safe_and_unique_in_the_uploads_directory(db: PgPoo
         );
         assert!(file_name.len() <= MAX_UPLOAD_NAME);
         assert!(!upload.name.contains('\0'), "shown as {:?}", upload.name);
-        paths.push(upload.path);
+        paths.push(file_name.to_owned());
     }
-    assert_eq!(paths[0], "/workspace/home/uploads/x");
-    assert_eq!(paths[1], "/workspace/home/uploads/a_b");
-    assert_eq!(paths[2], "/workspace/home/uploads/file");
-    assert_eq!(paths[3], "/workspace/home/uploads/evil_name");
-    assert_eq!(paths[4], "/workspace/home/uploads/etc_passwd");
-    // A name the session has already is made unique.
-    assert_eq!(paths[7], "/workspace/home/uploads/x-2");
-    let again = keep(&db, &blobs, "alice", Some(id), "a/b", b"x").await;
-    assert_eq!(again.path, "/workspace/home/uploads/a_b-2");
-    // Another session's names are its own.
-    let other = session(&db, "alice").await;
-    let theirs = keep(&db, &blobs, "alice", Some(other), "x", b"x").await;
-    assert_eq!(theirs.path, "/workspace/home/uploads/x");
+    assert_eq!(paths[0], "x");
+    assert_eq!(paths[1], "a_b");
+    assert_eq!(paths[2], "file");
+    assert_eq!(paths[3], "evil_name");
+    assert_eq!(paths[4], "etc_passwd");
+    // The same name again keeps it, in a directory of its own.
+    assert_eq!(paths[7], "x");
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
@@ -195,7 +189,7 @@ async fn a_prompt_links_a_file_by_its_id_and_its_content_is_in_the_blob_store(db
         blocks[1],
         json!({
             "type": "resource_link",
-            "uri": "file:///workspace/home/uploads/notes.txt",
+            "uri": format!("file:///workspace/home/uploads/{}/notes.txt", upload.id),
             "name": "notes.txt",
             "mimeType": "text/plain",
             "size": 5,
@@ -208,12 +202,12 @@ async fn a_prompt_links_a_file_by_its_id_and_its_content_is_in_the_blob_store(db
     );
     let kept = stored(&db, id, upload.id).await.unwrap().unwrap();
     assert!(!kept.written);
-    sloppod_db::uploads::written(&db, upload.id, "/workspace/home/uploads/notes-2.txt")
+    sloppod_db::uploads::written(&db, upload.id, &upload.path)
         .await
         .unwrap();
     let kept = stored(&db, id, upload.id).await.unwrap().unwrap();
     assert!(kept.written);
-    assert_eq!(kept.path, "/workspace/home/uploads/notes-2.txt");
+    assert_eq!(kept.path, upload.path);
 
     // Unknown ids, and too many files for one message, are refused.
     let mut unknown = vec![link(Uuid::new_v4())];
@@ -221,7 +215,7 @@ async fn a_prompt_links_a_file_by_its_id_and_its_content_is_in_the_blob_store(db
         resolve(&db, "alice", id, &mut unknown).await,
         Err(UploadError::Unknown(_))
     ));
-    for malformed in [json!("not-an-id"), json!(7)] {
+    for malformed in [json!("not-an-id"), json!(7), json!(null)] {
         let mut blocks =
             vec![json!({"type": "resource_link", "_meta": {"sloppod": {"upload": malformed}}})];
         assert!(matches!(
@@ -245,7 +239,10 @@ async fn a_new_sessions_files_become_its_own(db: PgPool) {
     let blobs = Memory::default();
     let draft = keep(&db, &blobs, "alice", None, "plan.md", b"# Plan").await;
     let blocks = for_new_session(&db, "alice", &[draft.id]).await.unwrap();
-    assert_eq!(blocks[0]["uri"], "file:///workspace/home/uploads/plan.md");
+    assert_eq!(
+        blocks[0]["uri"],
+        format!("file:///workspace/home/uploads/{}/plan.md", draft.id)
+    );
     let too_many: Vec<Uuid> = (0..=MAX_PER_MESSAGE).map(|_| draft.id).collect();
     assert!(matches!(
         for_new_session(&db, "alice", &too_many).await,
@@ -346,27 +343,6 @@ async fn the_sweep_forgets_files_nothing_waits_to_deliver_and_content_no_record_
     ];
     expected.sort();
     assert_eq!(kept, expected);
-}
-
-#[sqlx::test(migrator = "db::MIGRATOR")]
-async fn a_long_name_taken_already_is_numbered_within_the_cap(db: PgPool) {
-    let blobs = Memory::default();
-    let id = session(&db, "alice").await;
-    let long = format!("{}.pdf", "r".repeat(300));
-    let mut names = Vec::new();
-    for _ in 0..3 {
-        let upload = keep(&db, &blobs, "alice", Some(id), &long, b"x").await;
-        let name = upload.path.rsplit('/').next().unwrap().to_owned();
-        // What the supervisor checks before it writes.
-        assert!(is_upload_file_name(&name), "{name}");
-        assert!(name.len() <= MAX_UPLOAD_NAME, "{name}");
-        names.push(name);
-    }
-    assert!(
-        names[1].ends_with("-2.pdf") && names[2].ends_with("-3.pdf"),
-        "{names:?}"
-    );
-    assert_ne!(names[0], names[1]);
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
