@@ -674,7 +674,9 @@ Each marks the quota events on its graphs as annotations, so spend and pacing ca
 They're read from the counts in `sloppod.events`, a minute at a time, with the account and window in the text.
 
 Each is a ConfigMap for the sidecar, with data sources picked in the dashboard: a Prometheus one on VictoriaMetrics, a VictoriaLogs one (the `victoriametrics-logs-datasource` plugin) for the tables read from events, and a Jaeger one on VictoriaTraces (`http://victoria-traces.monitoring.svc:10428/select/jaeger`) for traces.
-Spend by work item counts a session under the items linked when its agent started, so an item linked later misses that session's spend before then.
+Spend by work item counts what a session spent under the items linked to it when each export was sent, about once a minute, so an item linked later misses that session's spend before then.
+A session linked to several items counts once under all of them together (`a|b`), not under each.
+Work items' costs (ADR 37) have neither gap: they count the whole spend of each session linked to the item, whenever it was linked.
 Cost is Claude Code's own estimate at API prices, sessions on a subscription included; Codex reports none.
 
 The queries are MetricsQL on the names as sent (`sloppod.events{event.name="…"}`, `claude_code.cost.usage`), which is how VictoriaMetrics keeps OTLP metrics unless it's told otherwise: leave `-opentelemetry.usePrometheusNaming` and `-usePromCompatibleNaming` off.
