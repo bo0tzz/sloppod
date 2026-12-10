@@ -237,8 +237,9 @@ fn github_repo(url: &str) -> Option<String> {
 }
 
 fn user_section(identity: Option<&GitIdentity>) -> String {
+    // Empty rather than absent, so it overrides a repository's identity included before it, and git refuses to commit.
     let Some(identity) = identity else {
-        return String::new();
+        return "[user]\n\tname = \"\"\n\temail = \"\"\n".to_owned();
     };
     format!(
         "[user]\n\tname = {}\n\temail = {}\n",
@@ -324,8 +325,9 @@ mod tests {
             repos: vec![repo("ada/mine", "ada")],
         };
         let (main, files) = render(dir, &identities, &[]);
-        assert!(!main.contains("[user]"), "{main}");
-        assert_eq!(files[0], (dir.join("default.gitconfig"), String::new()));
+        let empty = "[user]\n\tname = \"\"\n\temail = \"\"\n";
+        assert!(main.starts_with(empty), "{main}");
+        assert_eq!(files[0], (dir.join("default.gitconfig"), empty.to_owned()));
         assert!(files[1].1.contains("name = \"ada\""), "{:?}", files[1]);
     }
 
@@ -421,6 +423,58 @@ mod tests {
             .unwrap();
         assert!(out.status.success(), "git {args:?}: {out:?}");
         String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[tokio::test]
+    async fn without_a_default_a_fork_of_a_token_repository_names_no_one() {
+        let root = std::env::temp_dir().join(format!("git-no-default-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join(DIR);
+        let include = dir.join(MAIN);
+        let identities = GitIdentities {
+            default: None,
+            repos: vec![repo("ada/mine", "ada")],
+        };
+        let checkout = |name: &str, remotes: &[(&str, &str)]| {
+            let repo = root.join(name);
+            std::fs::create_dir_all(&repo).unwrap();
+            git(&repo, &["init", "-q"], &include);
+            for (remote, url) in remotes {
+                git(&repo, &["remote", "add", remote, url], &include);
+            }
+            repo
+        };
+        let mine = checkout("mine", &[("origin", "https://github.com/ada/mine.git")]);
+        let fork = checkout(
+            "fork",
+            &[
+                ("origin", "https://github.com/fork/project.git"),
+                ("upstream", "https://github.com/ada/mine.git"),
+            ],
+        );
+        write(&dir, &identities, &resolve(&env(&include), &root).await).unwrap();
+        let commits = |repo: &Path| {
+            std::process::Command::new("git")
+                .args(["commit", "-q", "--allow-empty", "-m", "x"])
+                .current_dir(repo)
+                .envs(env(&include))
+                .env_remove("GIT_AUTHOR_NAME")
+                .env_remove("GIT_AUTHOR_EMAIL")
+                .env_remove("GIT_COMMITTER_NAME")
+                .env_remove("GIT_COMMITTER_EMAIL")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(commits(&mine));
+        assert_eq!(
+            git(&mine, &["log", "-1", "--format=%an"], &include),
+            "ada\n"
+        );
+        // The upstream's identity would apply by its remote; the fork it pushes to has none.
+        assert!(!commits(&fork));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
