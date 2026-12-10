@@ -176,21 +176,21 @@ pub async fn github_for(
 /// A hidden mark for the `item`th thing a proposal puts on GitHub (an issue, a comment). Carrying the proposal out
 /// again (a restart before its outcome was recorded) looks for this, rather than for something that only says the
 /// same, which could be anyone's (#346).
-pub fn marker(proposal: Uuid, item: usize) -> String {
+pub(crate) fn marker(proposal: Uuid, item: usize) -> String {
     format!("<!-- sloppod:proposal/{proposal}/{item} -->")
 }
 
 /// Whether a proposal is being carried out for the first time, or after an attempt whose outcome isn't known
 /// (ADR 38): then a kind whose creates GitHub would repeat looks for what its marks say it made, and creates nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Attempt {
+pub(crate) enum Attempt {
     First,
     AfterUncertain,
 }
 
 /// Why something GitHub would create twice wasn't created after an uncertain attempt, and nothing carrying its mark
 /// was found: `what` may have been done, e.g. "it may have been filed".
-pub fn may_have_been(what: &str) -> String {
+pub(crate) fn may_have_been(what: &str) -> String {
     format!(
         "{what} already, by an attempt that was cut off before its outcome was recorded, so it isn't tried again; \
          check, and propose it again if it's missing"
@@ -198,7 +198,7 @@ pub fn may_have_been(what: &str) -> String {
 }
 
 /// `text` with `marker` under it, out of sight in rendered Markdown.
-pub fn marked(text: &str, marker: &str) -> String {
+pub(crate) fn marked(text: &str, marker: &str) -> String {
     if text.trim().is_empty() {
         marker.to_owned()
     } else {
@@ -208,7 +208,7 @@ pub fn marked(text: &str, marker: &str) -> String {
 
 /// From when to look for what a proposal put on GitHub: an hour before it was made, for clocks that disagree.
 /// Proposal ids are UUIDv7, so they say when; any other id looks from the start.
-pub fn made_since(proposal: Uuid) -> chrono::DateTime<chrono::Utc> {
+pub(crate) fn made_since(proposal: Uuid) -> chrono::DateTime<chrono::Utc> {
     proposal
         .get_timestamp()
         .and_then(|at| {
