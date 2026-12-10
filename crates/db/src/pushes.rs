@@ -13,14 +13,33 @@ use sqlx::{PgConnection, PgPool};
 /// through, kept when a later push replaces it as the branch's latest. No commit's id is empty.
 const UNKNOWN_SOURCE: &str = "";
 
-/// Records that a push to `branch` from the commit `from` is let through now. Its sources older than a day are
-/// dropped: nothing asks about pushes that long ago. If the branch's latest push has no source (see
+/// Records that a push to `branch` from the commit `from` is let through now. Sources older than a day, of any branch,
+/// are dropped: nothing asks about pushes that long ago. If the branch's latest push has no source (see
 /// [`UNKNOWN_SOURCE`]), it's kept as one of unknown source, since this push replaces it as the latest.
 pub async fn admit_push(db: &PgPool, repo: &str, branch: &str, from: &str) -> sqlx::Result<()> {
+    let repo = repo.to_lowercase();
+    let mut tx = db.begin().await?;
+    // The branch's row is locked before its latest push is read, so a push admitted alongside (by a replica that
+    // doesn't record sources) is either read below or lands after this one; neither is lost. The row is made first,
+    // at a time no settle window reaches, so there is one to lock.
+    sqlx::query(
+        "insert into branch_pushes (repo, branch, admitted_at) values ($1, $2, '-infinity') \
+         on conflict (repo, branch) do nothing",
+    )
+    .bind(&repo)
+    .bind(branch)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("select 1 from branch_pushes where repo = $1 and branch = $2 for update")
+        .bind(&repo)
+        .bind(branch)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "with now as (select clock_timestamp() as at), \
          unknown as (insert into branch_push_sources (repo, branch, from_sha, admitted_at) \
            select p.repo, p.branch, $4, p.admitted_at from branch_pushes p where p.repo = $1 and p.branch = $2 \
+           and p.admitted_at > '-infinity' \
            and not exists (select 1 from branch_push_sources s where s.repo = p.repo and s.branch = p.branch \
              and s.admitted_at = p.admitted_at) \
            on conflict (repo, branch, from_sha) \
@@ -30,17 +49,16 @@ pub async fn admit_push(db: &PgPool, repo: &str, branch: &str, from: &str) -> sq
          source as (insert into branch_push_sources (repo, branch, from_sha, admitted_at) \
            select $1, $2, $3, at from now \
            on conflict (repo, branch, from_sha) do update set admitted_at = excluded.admitted_at) \
-         delete from branch_push_sources where repo = $1 and branch = $2 \
-         and admitted_at < (select at from now) - interval '1 day'",
+         delete from branch_push_sources where admitted_at < (select at from now) - interval '1 day'",
     )
-    .bind(repo.to_lowercase())
+    .bind(&repo)
     .bind(branch)
     // git reads object ids in either case; GitHub gives them in lower case.
     .bind(from.to_ascii_lowercase())
     .bind(UNKNOWN_SOURCE)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
-    Ok(())
+    tx.commit().await
 }
 
 /// Now, on the database's clock, which [`admit_push`] records with.

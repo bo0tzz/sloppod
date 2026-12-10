@@ -900,5 +900,59 @@ index 3333333..4444444 100644
         // git reads object ids in either case, so one sent in upper case is the same commit.
         one.admit("o/r", "s-4", "D1E2").await.unwrap();
         assert_eq!(from(&[("s-4", "d1e2")]).await.as_deref(), Some("s-4"));
+
+        // Sources a day old go, whichever branch the next push is to.
+        sqlx::query(
+            "update branch_push_sources set admitted_at = admitted_at - interval '2 days' \
+             where branch = 's-4'",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        one.admit("o/r", "s-1", "a1").await.unwrap();
+        let left: i64 =
+            sqlx::query_scalar("select count(*) from branch_push_sources where branch = 's-4'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_push_an_older_replica_admits_alongside_isnt_lost(db: PgPool) {
+        use sloppod_github::PushLog as _;
+        let log = sloppod_state::rebases::PushLog(db.clone());
+        let since = log.mark().await.unwrap();
+        // An older replica admits a push, which records no source, and hasn't committed yet.
+        let mut older = db.begin().await.unwrap();
+        sqlx::query(
+            "insert into branch_pushes (repo, branch, admitted_at) values ('o/r', 's-1', clock_timestamp()) \
+             on conflict (repo, branch) do update set admitted_at = excluded.admitted_at",
+        )
+        .execute(&mut *older)
+        .await
+        .unwrap();
+        // Meanwhile this replica admits one from another commit on the same branch.
+        let admitting = tokio::spawn({
+            let db = db.clone();
+            async move {
+                sloppod_state::rebases::PushLog(db)
+                    .admit("o/r", "s-1", "a0")
+                    .await
+                    .unwrap()
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!admitting.is_finished(), "the branch's row should hold it");
+        older.commit().await.unwrap();
+        admitting.await.unwrap();
+        // The older replica's push may land on any commit, so it still holds a merge at `a1` off.
+        assert_eq!(
+            log.pushed_from("o/r", &[("s-1", "a1")], since, Duration::from_secs(600))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("s-1")
+        );
     }
 }

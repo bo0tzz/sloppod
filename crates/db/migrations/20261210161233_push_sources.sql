@@ -10,3 +10,6 @@ create table branch_push_sources (
     admitted_at timestamptz not null,
     primary key (repo, branch, from_sha)
 );
+
+-- Sources older than a day are dropped on each admission, across every branch.
+create index branch_push_sources_admitted_at on branch_push_sources (admitted_at);
