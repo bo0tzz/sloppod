@@ -527,6 +527,8 @@ fn review_tools() -> Vec<Value> {
 const HIGHLIGHT: &str = "highlight";
 const COPY_TO_CLIPBOARD: &str = "copy_to_clipboard";
 const RETRACT_CLIPBOARD: &str = "retract_clipboard";
+const SHOW_USER: &str = "show_user";
+const RETRACT_SHOWN: &str = "retract_shown";
 const RETRACT_HIGHLIGHT: &str = "retract_highlight";
 const WITHDRAW_QUESTION: &str = "withdraw_question";
 const NAME_SESSION: &str = "name_session";
@@ -654,6 +656,9 @@ pub(crate) fn listed(
             "required": ["questions"],
         },
     }));
+    // A sub-session's too: its files are its parent's user's to see (ADR 34).
+    tools.push(show_user_tool());
+    tools.push(retract_shown_tool());
     // Only a session the user talks to: a sub-session's report goes to its parent, which highlights what they need
     // (ADR 27).
     if highlight_offered(&context.role) {
@@ -781,6 +786,36 @@ fn copy_to_clipboard_tool() -> Value {
                 "label": {"type": "string", "description": "What it is, a few words, e.g. \"Command to add the credential\""},
             },
             "required": ["text"],
+        },
+    })
+}
+
+fn show_user_tool() -> Value {
+    json!({
+        "name": SHOW_USER,
+        "description": "Show the user a file from your workspace (a screenshot, a chart, a page you built) as a card in the chat to open or download; a PNG, JPEG, GIF or WebP image shows inline. It's read now (a missing file is refused) and again whenever they open it while this session runs; a copy up to 25 MB stays for when the session is parked. Showing a path again updates its record. Nothing waits on it; `retract_shown` takes it back.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "The file: absolute under /workspace, or relative to your working directory"},
+                "title": {"type": "string", "description": "A few words the card shows instead of the file's name"},
+            },
+            "required": ["path"],
+        },
+    })
+}
+
+fn retract_shown_tool() -> Value {
+    json!({
+        "name": RETRACT_SHOWN,
+        "description": "Take back a file you showed with `show_user` that turned out wrong or no longer matters, saying why. Its card stays in the chat, muted, with \"Retracted: <reason>\", and the file can't be opened from it any more. Showing the path again makes a new card.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "The shown id, from `show_user`'s result"},
+                "reason": {"type": "string", "description": "Why, shown to the user"},
+            },
+            "required": ["id", "reason"],
         },
     })
 }
@@ -950,6 +985,8 @@ async fn call(
         RETRACT_HIGHLIGHT => retract_highlight(state, session, &arguments).await,
         COPY_TO_CLIPBOARD => copy_to_clipboard(&arguments),
         RETRACT_CLIPBOARD => retract_clipboard(state, session, &arguments).await,
+        SHOW_USER => show_user(state, &row, &arguments).await,
+        RETRACT_SHOWN => retract_shown(state, session, &arguments).await,
         WITHDRAW_QUESTION => withdraw_question(state, session, &arguments).await,
         crate::secrets::REQUEST => crate::secrets::request(state, &row, &arguments).await,
         crate::secrets::WITHDRAW => crate::secrets::withdraw(state, session, &arguments).await,
@@ -1037,6 +1074,36 @@ fn copy_to_clipboard(arguments: &Value) -> Result<String, String> {
         "Shown to the user as a card with a Copy button (clip {}); it stays in the chat. Nothing waits on it.",
         Uuid::new_v4()
     ))
+}
+
+async fn show_user(
+    state: &AppState,
+    row: &db::SessionRow,
+    arguments: &Value,
+) -> Result<String, String> {
+    let path = arguments["path"]
+        .as_str()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or("give the `path` of the file to show")?;
+    let title = match arguments.get("title") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(t)) if t.trim().is_empty() => None,
+        Some(Value::String(t)) if t.chars().count() <= 200 => Some(t.trim()),
+        Some(_) => return Err("`title` is a few words of text".into()),
+    };
+    crate::shown::Shown::of(state).show(row, path, title).await
+}
+
+async fn retract_shown(
+    state: &AppState,
+    session: Uuid,
+    arguments: &Value,
+) -> Result<String, String> {
+    let id = proposal_id(arguments).ok_or("give the shown id, as `show_user` returned it")?;
+    let reason = reason(arguments)?;
+    crate::shown::Shown::of(state)
+        .retract(session, id, reason)
+        .await
 }
 
 async fn retract_clipboard(

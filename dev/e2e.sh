@@ -3,7 +3,8 @@
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on
 # it, and has the session go through what the mock scripts: answering, egress with and without a grant, a request the
 # authorizer decides (ext_authz, through the session's Envoy listener), a proposal
-# decided, a sub-session's report, parking and waking, a port it serves opened through its preview host (ADR 34), waits (#72) for a time, for news, for a signed webhook delivery
+# decided, a sub-session's report, parking and waking, a port it serves opened through its preview host (ADR 34), a file
+# it shows served live and from its copy once parked, waits (#72) for a time, for news, for a signed webhook delivery
 # and for a check (dev/checks), signing in to OAuth-only MCP servers (dev/mock-oauth.js: discovery, CIMD, dynamic
 # registration and a client given by hand, a refresh and a revoked refresh token), and a runtime restart in the middle
 # of a turn. CI runs it on pull requests. It adds an
@@ -205,6 +206,31 @@ grep -q "frame-ancestors http://localhost:$port" <<<"$csp" || fail "no preview p
 code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Host: $host" http://localhost:18082/hello)
 [[ $code == 403 ]] || fail "a request without the login got $code"
 kill "$previews_forwarder" 2>/dev/null || true
+
+step "a file the session shows is served live, and from its copy once parked"
+ctl wait "$id" --timeout 120
+# A one-pixel PNG the agent writes, then shows.
+pixel='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=='
+tools=$(jq -nc --arg c "echo $pixel | base64 -d > e2e-shown.png && echo written" \
+  '[["Bash", {command: $c, description: "e2e"}], ["show_user", {path: "e2e-shown.png", title: "e2e shown"}]]')
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'shown: {result}' "$tools")" --allow)
+echo "$out" | tail -2
+shown=$(get "sessions/$id/shown" | jq -r '[.[] | select(.title == "e2e shown")][0].id // empty')
+[[ -n $shown ]] || fail "no shown record: $(get "sessions/$id/shown")"
+shown_file() { curl -fsS -D "$1" -o "$2" "$api/sessions/$id/shown/$shown${3:-}"; }
+shown_dir=$(mktemp -d)
+shown_file "$shown_dir/live.h" "$shown_dir/live.png" || fail "the shown image wasn't served"
+grep -qi '^content-type: image/png' "$shown_dir/live.h" || fail "not served as a PNG: $(cat "$shown_dir/live.h")"
+grep -qi "^content-security-policy: default-src 'none'; sandbox" "$shown_dir/live.h" || fail "no sandbox policy"
+[[ $(base64 -w0 <"$shown_dir/live.png") == "$pixel" ]] || fail "the shown image's bytes differ"
+! grep -qi '^sloppod-copy-read-at:' "$shown_dir/live.h" || fail "a live read was served as a copy"
+post "sessions/$id/park" >/dev/null
+until_ok "get sessions/$id | jq -e '.phase == \"parked\"'" 120 || fail "the session didn't park"
+shown_file "$shown_dir/copy.h" "$shown_dir/copy.png" '?download' || fail "the parked session's copy wasn't served"
+grep -qi '^sloppod-copy-read-at:' "$shown_dir/copy.h" || fail "the copy didn't say when it was read"
+grep -qi '^content-disposition: attachment' "$shown_dir/copy.h" || fail "the download isn't an attachment"
+[[ $(base64 -w0 <"$shown_dir/copy.png") == "$pixel" ]] || fail "the copy's bytes differ"
+rm -rf "$shown_dir"
 
 
 # The id in a `wait_for` result, "Waiting (wait <id>) …".

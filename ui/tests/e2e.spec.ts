@@ -253,21 +253,24 @@ test('a highlight and a failed call among tool calls stay outside the folds', as
   await expect(page.getByTestId('tool-fold-count')).toHaveText(['3 tool calls', '2 tool calls']);
 });
 
-test('an image in a tool call shows in the chat, outside the folds', async ({ page }) => {
+test('an image a tool read stays folded inside the tool call', async ({ page }) => {
   await createSession(page, 'Use several tools in a row, and an image');
   await expect(agentMessages(page).filter({ hasText: 'That is all of it.' })).toBeVisible();
+  // The read with an image folds with the others: showing the user a file is `show_user`'s (ADR 34).
   const order = await page
     .getByTestId('transcript')
     .locator('[data-testid="message-agent"], [data-testid="tool-fold"], [data-testid="tool-call"]')
     .evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-testid')));
-  expect(order).toEqual(['message-agent', 'tool-fold', 'tool-call', 'tool-fold', 'message-agent']);
+  expect(order).toEqual(['message-agent', 'tool-fold', 'message-agent']);
+  await expect(page.getByTestId('transcript').locator('img')).toHaveCount(0);
+  const fold = page.getByTestId('tool-fold');
+  await fold.locator(':scope > summary').click();
   const read = page.getByTestId('tool-call').filter({ hasText: 'Read screenshot.png' });
-  // Shown without opening the call; the image by URL isn't loaded.
-  await expect(read.getByTestId('tool-images').locator('img')).toHaveCount(1);
-  await expect(read.getByTestId('tool-images').locator('img')).toHaveAttribute('src', `data:image/png;base64,${PIXEL}`);
-  // Opened, the call shows the image once, below what it holds, and the one by URL as a link.
+  await expect(read.locator('img')).toHaveCount(0);
+  // Opened, the call shows the image inside it, and the one by URL as a link.
   await read.locator('summary').click();
   await expect(read.locator('img')).toHaveCount(1);
+  await expect(read.locator('img')).toHaveAttribute('src', `data:image/png;base64,${PIXEL}`);
   await expect(read.getByRole('link', { name: 'https://evil.example/shot.png' })).toBeVisible();
 });
 
@@ -3774,6 +3777,60 @@ test('text to copy the agent took back stays in the chat, muted with the reason,
   await page.reload();
   await expect(page).toHaveURL(new RegExp(id));
   await expect(page.getByTestId('clipboard-card')).toHaveAttribute('data-retracted', 'true');
+});
+
+test('a shown image shows inline in the chat, opens full size, downloads, and says how old it is once parked', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const id = await createSession(page, 'Show: out/chart.png');
+  const card = page.getByTestId('shown-card');
+  await expect(card).toHaveAttribute('data-kind', 'image');
+  await expect(card.getByTestId('shown-name')).toHaveText('chart.png');
+  const image = card.getByTestId('shown-image');
+  await expect(image).toHaveAttribute('src', new RegExp(`/api/v1/sessions/${id}/shown/[0-9a-f-]+$`));
+  await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth)).toBe(1);
+  // The call is the card, not a tool call beside it, and it isn't folded away.
+  await expect(page.getByTestId('tool-call').filter({ hasText: 'show_user' })).toHaveCount(0);
+  await expect(card.getByTestId('shown-as-of')).toHaveCount(0);
+
+  await image.click();
+  await expect(page.getByTestId('shown-full').locator('img')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('shown-full')).toHaveCount(0);
+
+  const download = page.waitForEvent('download');
+  await card.getByTestId('shown-download').click();
+  expect((await download).suggestedFilename()).toBe('chart.png');
+
+  await page.getByRole('button', { name: 'Session actions' }).click();
+  await page.getByRole('menuitem', { name: 'Park' }).click();
+  await expect(phase(page)).toHaveAttribute('data-phase', 'parked');
+  await expect(card.getByTestId('shown-as-of')).toContainText('as of');
+});
+
+test('a shown file that is not a raster image is a card with its name, size, type and a download', async ({ page }) => {
+  await createSession(page, 'Show: out/report.pdf');
+  const card = page.getByTestId('shown-card');
+  await expect(card).toHaveAttribute('data-kind', 'file');
+  await expect(card.getByTestId('shown-name')).toHaveText('report.pdf');
+  await expect(card.getByTestId('shown-meta')).toHaveText('27 B · application/pdf');
+  await expect(card.locator('img')).toHaveCount(0);
+  await expect(card.getByTestId('shown-download')).toHaveAttribute('href', /\/shown\/[0-9a-f-]+\?download$/);
+  const download = page.waitForEvent('download');
+  await card.getByTestId('shown-download').click();
+  expect((await download).suggestedFilename()).toBe('report.pdf');
+});
+
+test('a shown file the agent took back stays in the chat, muted with the reason, with nothing to open', async ({ page }) => {
+  const id = await createSession(page, 'Show (retract): out/chart.png | The wrong chart');
+  const card = page.getByTestId('shown-card');
+  await expect(card).toHaveAttribute('data-retracted', 'true');
+  await expect(card.getByTestId('shown-retraction')).toHaveText('Retracted: The wrong chart');
+  await expect(card.locator('img')).toHaveCount(0);
+  await expect(card.getByTestId('shown-download')).toHaveCount(0);
+
+  await page.reload();
+  await expect(page).toHaveURL(new RegExp(id));
+  await expect(page.getByTestId('shown-card')).toHaveAttribute('data-retracted', 'true');
 });
 
 test('several highlights are open at once, each until it is marked seen, and marking one starts no turn', async ({ page }) => {

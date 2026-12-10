@@ -1,4 +1,3 @@
-import type { ToolCallContent } from '#lib/acp/types.ts';
 import { api } from '#lib/api.ts';
 
 /**
@@ -91,12 +90,4 @@ export function imageBlockSrc(block: {
 }): string | null {
   if (block.data) return `data:${block.mimeType};base64,${block.data}`;
   return block.uri && inlineImage(block.uri) ? block.uri : null;
-}
-
-/** The images a tool's output shows in the chat, e.g. a screenshot the agent read: the inline ones, as their `src`. */
-export function toolImages(content: ToolCallContent[]): string[] {
-  return content.flatMap((block) => {
-    const src = block.type === 'content' && block.content.type === 'image' ? imageBlockSrc(block.content) : null;
-    return src ? [src] : [];
-  });
 }

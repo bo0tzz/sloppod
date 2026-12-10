@@ -30,6 +30,7 @@
   import { boardHref } from '#lib/repos.ts';
   import { isSnoozed } from '#lib/snooze.ts';
   import { sessionView, type ReaderPlace } from '#lib/session.svelte.ts';
+  import { shownCalls } from '#lib/shown.ts';
   import { sessionSidebar } from '#lib/session-sidebar.svelte.ts';
   import { sessionActions } from '#lib/session-actions.ts';
   import { sessions } from '#lib/sessions.svelte.ts';
@@ -56,6 +57,18 @@
   const view = sessionView(id);
 
   const session = $derived(view.session);
+  /** While the pod is down, a shown file is served from its copy, as of when it was read (ADR 34). */
+  const copies = $derived(session?.phase === 'parked' || session?.phase === 'stopped' || session?.phase === 'disconnected');
+  // A `show_user` or `retract_shown` call that completes made or changed a record: fetch them again.
+  const shownCallCount = $derived(shownCalls(view.transcript.items));
+  let shownFetchedFor = 0;
+  $effect(() => {
+    const count = shownCallCount;
+    if (count > shownFetchedFor) {
+      shownFetchedFor = count;
+      void view.refreshShown();
+    }
+  });
   const title = $derived(session?.title || 'New session');
   const pendingProposals = $derived(view.proposals.filter((proposal) => proposal.status === 'pending'));
   // Approved proposals are carried out in the background; their cards stay until that's done. Failures go to the
@@ -992,6 +1005,8 @@
                   onSeen={(highlight) => view.markHighlightSeen(highlight)}
                   onSnooze={(highlight, until) => view.snoozeHighlight(highlight, until)}
                   secretRequests={view.secretRequests}
+                  shown={view.shown}
+                  {copies}
                   onSeal={(request, sealed) => view.sealSecretRequest(request, sealed)}
                   onDecline={(request, reason) => view.declineSecretRequest(request, reason)}
                   onResume={view.unsent.length > 0 ? undefined : resume}

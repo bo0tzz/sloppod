@@ -192,6 +192,27 @@ export type WorkDone = {
 };
 
 /** Something the agent asked the user to see with its `highlight` tool; open until they mark it seen. */
+/** A file the agent showed the user with `show_user` (ADR 34). */
+export type ShownFile = {
+  id: string;
+  session_id: string;
+  /** Relative to the workspace root. */
+  path: string;
+  /** The path's last segment. */
+  name: string;
+  title?: string;
+  size: number;
+  /** By magic bytes for PNG, JPEG, GIF and WebP, which show inline; by extension otherwise. */
+  content_type: string;
+  /** When it was last read from the session's pod: what a copy is as of while the pod is down. */
+  read_at: string;
+  /** Whether a copy is kept for while the session is parked. */
+  kept: boolean;
+  created_at: string;
+  retracted_at?: string;
+  retraction_reason?: string;
+};
+
 export type Highlight = {
   id: string;
   session_id: string;
@@ -1024,7 +1045,7 @@ export type Settings = {
 export type ReviewPolicy = 'off' | 'required';
 
 /** The kinds of error the runtime answers with (`docs/api.md`), in `error.code`. */
-export type ErrorCode = 'invalid' | 'unauthenticated' | 'forbidden' | 'not_found' | 'conflict' | 'unavailable' | 'upstream' | 'internal';
+export type ErrorCode = 'invalid' | 'unauthenticated' | 'forbidden' | 'not_found' | 'conflict' | 'gone' | 'unsupported_type' | 'unavailable' | 'upstream' | 'internal';
 
 export class ApiError extends Error {
   constructor(
@@ -1254,6 +1275,7 @@ export const api = {
   declineSecretRequest: (session: string, request: string, reason: string) =>
     call<SecretRequest>('POST', `/sessions/${encodeURIComponent(session)}/secret-requests/${encodeURIComponent(request)}/decline`, { reason }),
   listHighlights: (session: string) => call<Highlight[]>('GET', `/sessions/${encodeURIComponent(session)}/highlights`),
+  listShown: (session: string) => call<ShownFile[]>('GET', `/sessions/${encodeURIComponent(session)}/shown`),
   markHighlightSeen: (session: string, highlight: string) =>
     call<Highlight>('POST', `/sessions/${encodeURIComponent(session)}/highlights/${encodeURIComponent(highlight)}/seen`, {}),
   snoozeHighlight: (session: string, highlight: string, until: string) =>

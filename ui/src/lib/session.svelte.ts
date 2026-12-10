@@ -21,6 +21,7 @@ import {
   type Proposal,
   type SecretRequest,
   type Session,
+  type ShownFile,
   type WorkDone,
 } from './api.ts';
 import { loadUnconfirmed, saveAnswer, saveUnconfirmed, type Outgoing } from './drafts.ts';
@@ -163,6 +164,8 @@ export class SessionView {
   highlights = $state<Highlight[]>([]);
   /** The secrets the agent asked for (ADR 36), oldest first, closed ones included. */
   secretRequests = $state<SecretRequest[]>([]);
+  /** The files the agent showed (ADR 34), retracted ones included. */
+  shown = $state<ShownFile[]>([]);
   #loadFailures = 0;
   /** Refreshes started, and the latest one that succeeded: a failure of an older one than that isn't an error to show. */
   #refreshes = 0;
@@ -310,11 +313,12 @@ export class SessionView {
     clearTimeout(this.#loadRetry);
     const refresh = ++this.#refreshes;
     try {
-      const [session, proposals, highlights, secretRequests] = await Promise.all([
+      const [session, proposals, highlights, secretRequests, shown] = await Promise.all([
         api.getSession(this.id),
         api.listProposals({ session: this.id }),
         api.listHighlights(this.id),
         api.listSecretRequests(this.id),
+        api.listShown(this.id),
       ]);
       this.setSession(session);
       // The work done is fetched once below, not for each proposal that turns out to be executed.
@@ -323,6 +327,7 @@ export class SessionView {
       this.#listing = false;
       for (const highlight of highlights) this.upsertHighlight(highlight);
       for (const request of secretRequests) this.upsertSecretRequest(request);
+      this.shown = shown;
       // After the proposals, so what it lists is at least as new as they are. A log beside the chat: not worth failing
       // the load for.
       await this.#fetchWorkDone().catch(() => {});
@@ -616,6 +621,15 @@ export class SessionView {
   setSession(session: Session) {
     this.session = newerSession(this.session, session);
     sessions.upsert(session);
+  }
+
+  /** Fetches the shown files again, as a `show_user` or `retract_shown` call completes. Missing one is shown as its tool call until the next refresh, so a failure is let go. */
+  async refreshShown() {
+    try {
+      this.shown = await api.listShown(this.id);
+    } catch {
+      // Fetched again with the next refresh.
+    }
   }
 
   /** Adds a highlight or updates it; once seen or retracted, a copy that says it's open (a slow fetch's) doesn't reopen it. */

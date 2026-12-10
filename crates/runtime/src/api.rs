@@ -62,6 +62,8 @@ pub fn routes() -> Router<AppState> {
         .route("/sessions/{id}/read", put(set_read))
         .route("/sessions/{id}/work-done", get(work_done))
         .route("/sessions/{id}/highlights", get(list_highlights))
+        .route("/sessions/{id}/shown", get(crate::shown::list_api))
+        .route("/sessions/{id}/shown/{shown}", get(crate::shown::open_api))
         .route("/sessions/{id}/waits", get(crate::waits::list_api))
         .route("/sessions/{id}/waits/{wait}", delete(crate::waits::end_api))
         .route(

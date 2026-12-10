@@ -19,6 +19,8 @@ The runtime's errors come in a few kinds ([#67](https://github.com/bo0tzz/sloppo
 | `forbidden` | 403 | -32003 | the caller may not do this |
 | `not_found` | 404 | -32002 | what the request names doesn't exist, or isn't the caller's |
 | `conflict` | 409 | -32004 | the request clashes with the state it acts on, e.g. a proposal already decided |
+| `gone` | 410 | -32007 | what it names was taken back for good, e.g. a retracted shown file |
+| `unsupported_type` | 415 | -32008 | what it names can't be served the way asked, e.g. a shown file that isn't a raster image, inline |
 | `unavailable` | 503 | -32006 | what it acts on can't take it now, e.g. a session whose agent isn't running yet, or the identity provider can't be reached; it may later |
 | `upstream` | 502 | -32005 | something the runtime depends on (GitHub, a server it fetches from) failed or refused |
 | `internal` | 500 | -32603 | the runtime failed |
@@ -53,6 +55,8 @@ PUT    /api/v1/sessions/{id}/read   -> {seq: number}  body: {seq: number}; the u
 GET    /api/v1/sessions/{id}/debug-bundle?message={messageId} -> DebugBundle  downloads (`Content-Disposition: attachment`) a debug bundle of the turn the user message `messageId` started; with `before={messageId}` instead, of the turn before that one; with neither, of the latest turn; 404 when the session has no such turn (below)
 GET    /api/v1/sessions/{id}/work-done -> WorkDone[]  the issues and pull requests the session has acted on (#205), newest first, built from its carried-out proposals and their results (nothing of it is stored): one entry per item, with what was done to it (below)
 GET    /api/v1/sessions/{id}/highlights -> Highlight[]  what the agent highlighted for the user in this session (#439), oldest first, the ones marked seen included
+GET    /api/v1/sessions/{id}/shown -> ShownFile[]  the files the agent showed with `show_user` (ADR 34), oldest first, retracted ones included; see Shown files
+GET    /api/v1/sessions/{id}/shown/{shown}[?download] -> the file's bytes  a shown PNG, JPEG, GIF or WebP inline, or any shown file with `?download`; see Shown files
 POST   /api/v1/sessions/{id}/highlights/{highlight}/seen -> Highlight  the user marks it seen; that's all it does: no turn starts and the agent isn't told. Marking one seen again changes nothing
 POST   /api/v1/sessions/{id}/highlights/{highlight}/snooze -> Highlight  body: {until: string}; the user puts it off until then (#467), an RFC 3339 time: it stops counting in `waiting.highlights` until then, and the runtime brings it back at that time itself (below). 400 for a time that isn't one, 404 when it isn't the session's open highlight, or the agent has taken it back
 GET    /api/v1/sessions/{id}/waits -> Wait[]  the session's open waits (#72), the soonest timer first (see "Waits" below)
@@ -1150,6 +1154,30 @@ An agent gives the user something to paste elsewhere — a command to run, a val
 
 The agent takes a card back with `retract_clipboard {id, reason}` when what it gave turned out wrong or no longer applies ([ADR 4](adr/0004-asynchronous-interaction.md), the 2026-12-05 note): `id` is what `copy_to_clipboard`'s result named (`… (clip <id>) …`), and since nothing is stored, the runtime checks only that the session's own log holds that result, refusing any other id as `no such card of yours`; `reason` is a line. The UI matches the retraction's completed call (its `rawInput.id`, or `rawInput.arguments.id` from Codex) to the card whose result names that id, and shows the card muted, its text struck through, with `Retracted: <reason>` in place of the Copy button. The first retraction of a card is the one shown.
 
+### Shown files
+
+An agent shows the user a file from its workspace (a screenshot, a chart, a page it built) with sloppod's `show_user {path, title?}` tool ([ADR 34](adr/0034-reaching-what-a-session-serves.md)), offered to work sessions and sub-sessions, not reviewers. The session prompt tells agents to call it to show the user a file; reading an image with the agent's own Read tool no longer shows it outside the call (below). `path` is absolute under `/workspace` or relative to the agent's working directory, confined to the workspace like every path the runtime takes from an agent (`sloppod_contracts::workspace_path`: no dot segments, and the supervisor opens it beneath the workspace root without following a symlink out of it). The runtime reads the file at once over a stream from the pod, so a missing file, a directory or a path outside the workspace is refused in the tool's answer. It then records it: one record per session and path, reused (its `title` replaced when one is given) when the same path is shown again, and answers `Shown (shown <id>). …`. A file over 25 MB isn't copied, and the answer says it can be opened or downloaded only while the session runs.
+
+`retract_shown {id, reason}` takes one back when it was wrong or no longer matters: `id` is the shown id from `show_user`'s answer, and only one of the session's own records is taken (anything else is `no such shown item of yours`; one retracted already is `it's retracted already`). The record stays, with `retracted_at` and the reason; its copy is deleted, and both routes below answer `410` (`gone`). Showing the same path again afterwards makes a new record.
+
+The record (`ShownFile`):
+
+```
+{id, session_id, path: string /* relative to the workspace root */, name: string /* the path's last segment */, title?: string,
+ size: number, content_type: string, read_at: string, kept: boolean, created_at: string, retracted_at?: string, retraction_reason?: string}
+```
+
+`content_type` is decided by the file's magic bytes for PNG, JPEG, GIF and WebP, and by its extension otherwise (`application/octet-stream` for anything unknown, and for a file named like an image that isn't one). `read_at` is when it was last read from the pod, and `kept` whether a copy is kept.
+
+Reads are live but cached. Each time a shown file is opened, the runtime reads it from the pod while the pod is up, saying what copy it has (its size and mtime), so an unchanged file comes back as only that. It keeps the latest copy, up to 25 MB, in the blob store (`shown/<session>/<id>`), and updates `read_at`. While the pod is parked, stopped or its link is down, or the file is gone from the workspace, the copy is served, with a `sloppod-copy-read-at` header giving when it was read; with no copy kept, that's `503` (`unavailable`), or `404` when the pod says the file is gone. Each session keeps at most 100 MB of copies, deleting those opened least recently first. A missing object means no copy is kept, whatever removed it (the cap, a lifecycle rule on the bucket, a lost bucket): the next read while the session runs keeps one again. Purging a deleted session deletes its records and copies, and an hourly sweep (the `shown_copies` job) deletes copies whose record has gone.
+
+Both routes are the owner's only (`404` for anyone else, and for a session that's deleted), and every file served carries `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox` and `Cache-Control: no-store`:
+
+- `GET /api/v1/sessions/{id}/shown/{shown}` serves only PNG, JPEG, GIF and WebP, as their own `Content-Type`, with `Content-Disposition: inline`. Any other kind is `415` (`unsupported_type`).
+- `GET /api/v1/sessions/{id}/shown/{shown}?download` serves any kind as `application/octet-stream`, with `Content-Disposition: attachment; filename="<ASCII fallback>"; filename*=UTF-8''<name>`.
+
+The UI draws each completed `show_user` call whose result names a record it has loaded as a card in place of the call, out of any fold, fetching the records again when a `show_user` or `retract_shown` call completes. A raster image shows inline from the first route, opens full size on click, and has a download; any other file is a card with its name (or `title`), size and type, and a download. While the session is parked, stopped or disconnected, the card says "as of <time>" (`read_at`). A retracted one stays, muted, with `Retracted: <reason>` and nothing to open. An image in a tool's output (the agent's own Read tool reading a screenshot, say) stays inside the tool call, shown when the call is opened, like the rest of its output.
+
 ### Waits
 
 A session waits for a time, a GitHub event or a check ([#72](https://github.com/bo0tzz/sloppod/issues/72), [ADR 5](adr/0005-park-and-wake.md)). Its agent sets a **wait** with sloppod's `wait_for {reason, until?, events?, check?}` tool, offered to work sessions and sub-sessions, not reviewers:
@@ -1228,6 +1256,7 @@ Session pods use four more endpoints, on their own port (8081, `sessions`); that
   - `get_proposal {id}` returns a proposal's status and result as text: its kind, status and summary, when it was made and decided and by whom, and any reason, error or result; not the payload, which the agent wrote itself. The agent is also told when its proposals are decided.
   - `highlight {text}` (see Highlights, above) puts text in the user's "for you" list and as a card in the chat; not for sub-sessions or reviewers. `retract_highlight {id, reason}` takes one back while the user hasn't marked it seen; `withdraw_question {id, reason}` takes back a question asked with `ask_user` (every session that has `ask_user` has it).
   - `copy_to_clipboard {text, label?}` (see Text to copy, above) shows text in the chat as a card with a Copy button; not for sub-sessions or reviewers. It returns at once, naming the card's id, and keeps nothing. `retract_clipboard {id, reason}` takes a card back.
+  - `show_user {path, title?}` (see Shown files, above) shows a file from the workspace in the chat, inline for a raster image and as a download for any kind; offered to work sessions and sub-sessions, not reviewers. It reads the file at once, refusing what isn't a file in the workspace, and answers `Shown (shown <id>)`. `retract_shown {id, reason}` takes one back.
   - `request_secret {sealer, repo?, path, template, fields}` (see Secrets, above) asks the user for a secret through a form of its own that seals it in their browser; the sealed file arrives in the checkout later, with a notice. `withdraw_secret_request {id, reason}` takes one back. Offered to work sessions and sub-sessions that can push to a repository; not to reviewers.
   - `name_session {title}` names the session for the user's list, one line under 80 characters, once the agent knows what it's about (the prompt says so, and to name it again if the work turns into something else); the adapter's automatic title no longer replaces it. Offered to a work session whose title nobody chose.
   - `set_status {text}` sets the session's `status` (ADR 35), one line up to 140 characters, not blank, replacing the one before, and returns at once. The prompt asks for it once the agent knows the task, when the work moves to another stage and before it goes quiet, in the same message as another tool call. Offered to a work session, sub-sessions included; not to reviewers or the utility session. `list_sessions` and `sessions_list` show each session's status, as that session's own words.

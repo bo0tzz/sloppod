@@ -1,11 +1,11 @@
 <script lang="ts">
   import { editableMessage, editFolds, type MessageItem, type ToolItem, type TranscriptItem } from '#lib/acp/transcript.svelte.ts';
   import { SvelteSet } from 'svelte/reactivity';
-  import type { Highlight, SecretRequest } from '#lib/api.ts';
+  import type { Highlight, SecretRequest, ShownFile } from '#lib/api.ts';
   import { clipboardCards } from '#lib/clipboard.ts';
   import { matchHighlights } from '#lib/highlights.ts';
   import { matchSecretRequests } from '#lib/secrets.ts';
-  import { toolImages } from '#lib/images.ts';
+  import { matchShown } from '#lib/shown.ts';
   import ClipboardCard from './ClipboardCard.svelte';
   import CompactionView from './CompactionView.svelte';
   import HighlightCard from './HighlightCard.svelte';
@@ -13,6 +13,7 @@
   import NoticeView from './NoticeView.svelte';
   import PlanView from './PlanView.svelte';
   import SecretRequestCard from './SecretRequestCard.svelte';
+  import ShownCard from './ShownCard.svelte';
   import SystemNotice from './SystemNotice.svelte';
   import ThoughtView from './ThoughtView.svelte';
   import ToolCallView from './ToolCallView.svelte';
@@ -27,6 +28,8 @@
     onSeen,
     onSnooze,
     secretRequests = [],
+    shown = [],
+    copies = false,
     onSeal,
     onDecline,
     onResume,
@@ -45,6 +48,10 @@
     onSnooze?: (highlight: Highlight, until: Date) => Promise<void>;
     /** The secrets the agent asked for (ADR 36): a `request_secret` call that made one shows as its form. */
     secretRequests?: SecretRequest[];
+    /** The files the agent showed (ADR 34): a `show_user` call whose record is loaded shows as its card. */
+    shown?: ShownFile[];
+    /** Whether what's served of shown files is their copies, as of when they were read: the session isn't running. */
+    copies?: boolean;
     onSeal?: (request: SecretRequest, sealed: string) => Promise<void>;
     onDecline?: (request: SecretRequest, reason: string) => Promise<void>;
     onResume?: () => void;
@@ -60,19 +67,20 @@
   const highlighted = $derived(matchHighlights(items, highlights));
   const clips = $derived(clipboardCards(items));
   const secrets = $derived(matchSecretRequests(items, secretRequests));
+  const shownFiles = $derived(matchShown(items, shown));
 
   /** The sloppod tools that put something in front of the user: a question, a proposal, a report. */
   const ASKS = /(^|__|\.)(ask_user|AskUserQuestion|propose_[a-z_]+|request_repository|request_owner_identity|report_done)$/;
-  /** What stays out of a fold because the user needs to see it: a highlight, text to copy, a failed call, a permission request, an image... */
+  /** What stays out of a fold because the user needs to see it: a highlight, text to copy, a shown file, a failed call, a permission request... */
   const needsUser = (item: ToolItem) =>
     highlighted.has(item.toolCallId) ||
     secrets.matched.has(item.toolCallId) ||
     clips.has(item.toolCallId) ||
+    shownFiles.has(item.toolCallId) ||
     item.status === 'failed' ||
     awaiting.has(item.toolCallId) ||
     ASKS.test(item.title) ||
-    toolImages(item.content).length > 0 ||
-    /(^|__|\.)(highlight|retract_highlight|retract_clipboard|withdraw_secret_request)$/.test(item.title);
+    /(^|__|\.)(highlight|retract_highlight|retract_clipboard|retract_shown|withdraw_secret_request)$/.test(item.title);
 
   /** A card the user acts on (a highlight, a secret to seal, text to copy, a permission to answer): it stays in the
    * chat, out of an edit's fold, since what it asks for doesn't go away with the message (#47). */
@@ -229,6 +237,8 @@
           <SecretRequestCard request={secrets.matched.get(item.toolCallId)!} {onSeal} {onDecline} />
         {:else if item.type === 'tool' && clips.has(item.toolCallId)}
           <ClipboardCard clip={clips.get(item.toolCallId)!} />
+        {:else if item.type === 'tool' && shownFiles.has(item.toolCallId)}
+          <ShownCard file={shownFiles.get(item.toolCallId)!} copy={copies} />
         {:else if item.type === 'tool'}
           <ToolCallView tool={item} />
         {:else if item.type === 'plan'}
