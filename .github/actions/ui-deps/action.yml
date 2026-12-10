@@ -1,0 +1,53 @@
+name: UI dependencies
+description: >-
+  Installs ui/'s node_modules and, given a browser, Playwright's build of it, from caches where they're there. Only
+  pushes to main write the caches back: a pull request's entries are only visible to that pull request, and would crowd
+  main's out of the cache.
+inputs:
+  browser:
+    description: The Playwright browser to install (chromium, firefox), or none
+    default: ""
+runs:
+  using: composite
+  steps:
+    - id: keys
+      shell: bash
+      working-directory: ui
+      run: |
+        echo "node=$(node --version)" >> "$GITHUB_OUTPUT"
+        echo "playwright=$(node -p 'require("./package-lock.json").packages["node_modules/playwright"].version')" >> "$GITHUB_OUTPUT"
+        if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then
+          echo "save=true" >> "$GITHUB_OUTPUT"
+        fi
+    # node_modules itself rather than npm's download cache: on a hit there's nothing left for `npm ci` to do. The key
+    # has what its native packages (esbuild's binaries) depend on besides the lock file.
+    - id: modules
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ui/node_modules
+        key: ui-modules-${{ runner.os }}-${{ runner.arch }}-node${{ steps.keys.outputs.node }}-${{ hashFiles('ui/package-lock.json') }}
+    - if: steps.modules.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: ui
+      run: npm ci
+    - if: steps.modules.outputs.cache-hit != 'true' && steps.keys.outputs.save == 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ui/node_modules
+        key: ${{ steps.modules.outputs.cache-primary-key }}
+    - id: browser
+      if: inputs.browser != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/ms-playwright
+        key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.playwright }}-${{ inputs.browser }}
+    # With the browser restored this only installs its system libraries, which a cache can't hold.
+    - if: inputs.browser != ''
+      shell: bash
+      working-directory: ui
+      run: npx playwright install --with-deps ${{ inputs.browser }}
+    - if: inputs.browser != '' && steps.browser.outputs.cache-hit != 'true' && steps.keys.outputs.save == 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/ms-playwright
+        key: ${{ steps.browser.outputs.cache-primary-key }}
