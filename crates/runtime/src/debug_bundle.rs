@@ -51,7 +51,7 @@ pub async fn load(
     let first = chosen.saturating_sub(TURNS_BEFORE);
     let end = turns.get(chosen + 1).map(|(seq, _, _)| *seq);
     let events = db::events_between(&state.db, session.id, turns[first].0, end).await?;
-    let transcripts = db::transcripts(&state.db, session.id).await?;
+    let transcripts = crate::transcripts::files(&state.db, &state.blobs, session.id).await?;
     let runtime = Runtime {
         version: state.config.version.as_deref(),
         build: state.config.build.as_deref(),

@@ -2,7 +2,8 @@
 //! in `starting` and its sub-sessions in `subsessions`), the supervisor link to their pods (`link`, with the sealed
 //! files it delivers in `sealed`), the model endpoints they reach through the runtime (`endpoint`, `litellm`), their
 //! storage and the cluster's room for them (`storage`, `room`), the links sent to them (`sent_links`), the runtime's
-//! own model calls about them (`inference`) and their telemetry (`telemetry`).
+//! own model calls about them (`inference`), their telemetry (`telemetry`) and their agents' raw transcript files, across
+//! the database and the blob store (`transcripts`).
 
 pub mod endpoint;
 pub mod inference;
@@ -17,6 +18,7 @@ pub mod starting;
 pub mod storage;
 pub mod subsessions;
 pub mod telemetry;
+pub mod transcripts;
 
 // The paths the modules had in the runtime, where they were written.
 use sloppod_accounts::credentials;

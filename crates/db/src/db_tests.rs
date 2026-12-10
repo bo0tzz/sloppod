@@ -587,27 +587,34 @@ async fn a_landing_recorded_is_not_set_back(db: PgPool) {
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_transcript_reads_a_chunk_at_a_time(db: PgPool) {
     let s = session(&db, "dev").await;
-    db::upsert_transcript(&db, s, "b.jsonl", b"0123456789")
+    crate::transcripts::replace(&db, s, "b.jsonl", b"0123456789")
         .await
         .unwrap();
-    db::upsert_transcript(&db, s, "a.jsonl", b"x")
+    crate::transcripts::replace(&db, s, "a.jsonl", b"x")
         .await
         .unwrap();
     assert_eq!(
-        db::transcript_lens(&db, s).await.unwrap(),
+        crate::transcripts::lens(&db, s).await.unwrap(),
         [("a.jsonl".to_owned(), 1), ("b.jsonl".to_owned(), 10)]
     );
     assert_eq!(
-        db::transcript_len(&db, s, "b.jsonl").await.unwrap(),
+        crate::transcripts::len(&db, s, "b.jsonl").await.unwrap(),
         Some(10)
     );
-    assert_eq!(db::transcript_len(&db, s, "c.jsonl").await.unwrap(), None);
+    assert_eq!(
+        crate::transcripts::len(&db, s, "c.jsonl").await.unwrap(),
+        None
+    );
     let mut read = Vec::new();
     let mut offset = 0;
     loop {
-        let chunk = db::transcript_chunk(&db, s, "b.jsonl", offset, 4)
-            .await
-            .unwrap();
+        let crate::transcripts::At::Tail(chunk) =
+            crate::transcripts::at(&db, s, "b.jsonl", offset, 4)
+                .await
+                .unwrap()
+        else {
+            panic!("all of it is in the tail");
+        };
         if chunk.is_empty() {
             break;
         }

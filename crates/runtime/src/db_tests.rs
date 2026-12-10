@@ -10,6 +10,15 @@ use uuid::Uuid;
 
 use crate::db;
 
+/// A session's transcript files, whole, with nothing on the blob store yet.
+async fn transcript_files(db: &PgPool, session: Uuid) -> Vec<(String, Vec<u8>)> {
+    let blobs: Arc<dyn sloppod_contracts::blob::BlobStore> =
+        Arc::new(sloppod_contracts::blob::Memory::default());
+    crate::transcripts::files(db, &blobs, session)
+        .await
+        .unwrap()
+}
+
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_last_piece_that_could_not_be_stored_comes_again_whole(db: PgPool) {
     use std::collections::HashMap;
@@ -37,7 +46,7 @@ async fn a_last_piece_that_could_not_be_stored_comes_again_whole(db: PgPool) {
             .unwrap()
     );
     assert_eq!(
-        db::transcripts(&db, s).await.unwrap(),
+        transcript_files(&db, s).await,
         [("t.jsonl".to_owned(), b"hello world".to_vec())]
     );
     // An out-of-step piece is asked for again at once; one stored, not at all.
@@ -95,10 +104,10 @@ async fn a_replacement_in_pieces_keeps_the_old_copy_until_it_is_whole(db: PgPool
     use crate::link::store_transcript_piece;
 
     let s = session(&db, "dev").await;
-    db::upsert_transcript(&db, s, "t.jsonl", b"old copy")
+    sloppod_db::transcripts::replace(&db, s, "t.jsonl", b"old copy")
         .await
         .unwrap();
-    let stored = |db: PgPool| async move { db::transcripts(&db, s).await.unwrap() };
+    let stored = |db: PgPool| async move { transcript_files(&db, s).await };
 
     // Cut off after the first piece: the old copy is what's restored.
     let mut staging = HashMap::new();
@@ -111,7 +120,7 @@ async fn a_replacement_in_pieces_keeps_the_old_copy_until_it_is_whole(db: PgPool
         stored(db.clone()).await,
         [("t.jsonl".to_owned(), b"old copy".to_vec())]
     );
-    assert!(db::transcript_lens(&db, s).await.unwrap().len() == 1);
+    assert!(sloppod_db::transcripts::lens(&db, s).await.unwrap().len() == 1);
 
     // A link that starts over sends it whole again, and the last piece swaps it in.
     let mut staging = HashMap::new();
@@ -135,7 +144,7 @@ async fn a_replacement_in_pieces_keeps_the_old_copy_until_it_is_whole(db: PgPool
             .unwrap()
     );
     assert_eq!(
-        db::transcript_lens(&db, s).await.unwrap(),
+        sloppod_db::transcripts::lens(&db, s).await.unwrap(),
         [("t.jsonl".to_owned(), 9)]
     );
 }
