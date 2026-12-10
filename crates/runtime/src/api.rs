@@ -972,7 +972,7 @@ async fn create_session(
     .await
     .map_err(|e| match e.downcast::<lifecycle::ClaimFailed>() {
         Ok(failed) => crate::work::api::work_error(failed.0),
-        Err(e) => ApiError::internal(e),
+        Err(e) => ApiError::from(e),
     })?;
     Ok((StatusCode::CREATED, Json(state.hub.session_api(&row).await)))
 }

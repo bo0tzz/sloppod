@@ -115,18 +115,22 @@ pub async fn waiting(db: &PgPool, owner: &str, id: Uuid) -> sqlx::Result<Option<
     Ok(row.map(|row| link_block(id, row)))
 }
 
-/// Makes files uploaded for a new session that session's, referred to by its first message.
-pub async fn attach(db: &PgPool, owner: &str, session: Uuid, ids: &[Uuid]) -> sqlx::Result<()> {
-    sqlx::query(
+/// Makes files uploaded for a new session that session's, referred to by its first message. Whether it had them all:
+/// one may be another session's already, or swept, since it was checked.
+pub async fn attach(db: &PgPool, owner: &str, session: Uuid, ids: &[Uuid]) -> sqlx::Result<bool> {
+    let mut unique = ids.to_vec();
+    unique.sort();
+    unique.dedup();
+    let done = sqlx::query(
         "update uploads set session_id = $3, referenced_at = coalesce(referenced_at, now()) \
          where id = any($1) and owner = $2 and session_id is null",
     )
-    .bind(ids)
+    .bind(&unique)
     .bind(owner)
     .bind(session)
     .execute(db)
-    .await
-    .map(|_| ())
+    .await?;
+    Ok(done.rows_affected() == unique.len() as u64)
 }
 
 /// An upload a prompt links to, as delivery needs it: its name in the uploads directory, where it is (or will be),
@@ -163,11 +167,19 @@ pub async fn written(db: &PgPool, id: Uuid, path: &str) -> sqlx::Result<()> {
         .map(|_| ())
 }
 
-/// Forgets files no prompt referred to within a day of their upload; their ids, for their content to go too.
+/// Forgets files still to be written that nothing waits to deliver: no prompt referred to them within a day of their
+/// upload, or the prompts that did, a day or more ago, are neither in their session's kept queue nor its first message
+/// any more (refused, taken back out of the queue). Their ids, for their content to go too.
 pub async fn sweep_unreferenced(db: &PgPool) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(
-        "delete from uploads where referenced_at is null and created_at < now() - interval '1 day' \
-         returning id",
+        "delete from uploads u where u.written_at is null and ( \
+           (u.referenced_at is null and u.created_at < now() - interval '1 day') \
+           or (u.referenced_at < now() - interval '1 day' \
+             and not exists (select 1 from session_queues q where q.session_id = u.session_id \
+                             and strpos(q.messages::text, u.id::text) > 0) \
+             and not exists (select 1 from sessions s where s.id = u.session_id \
+                             and strpos(coalesce(s.pending_images::text, ''), u.id::text) > 0))) \
+         returning u.id",
     )
     .fetch_all(db)
     .await

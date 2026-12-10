@@ -45,6 +45,8 @@ pub enum UploadError {
     TooBig,
     #[error("a message links to at most {MAX_PER_MESSAGE} files")]
     TooMany,
+    #[error("a link to an uploaded file names it by its id, a UUID")]
+    NotAnId,
     #[error("{0} isn't a file uploaded to this session")]
     Unknown(Uuid),
     #[error(transparent)]
@@ -61,9 +63,10 @@ impl UploadError {
     pub fn into_api(self) -> ApiError {
         match self {
             UploadError::NotFound => not_found(),
-            UploadError::TooBig | UploadError::TooMany | UploadError::Unknown(_) => {
-                bad_request(self.to_string())
-            }
+            UploadError::TooBig
+            | UploadError::TooMany
+            | UploadError::NotAnId
+            | UploadError::Unknown(_) => bad_request(self.to_string()),
             UploadError::Failed(e) => ApiError::internal(e),
         }
     }
@@ -261,6 +264,13 @@ pub async fn resolve(
     session: Uuid,
     blocks: &mut [Value],
 ) -> Result<(), UploadError> {
+    if blocks.iter().any(|b| {
+        b["type"] == "resource_link"
+            && !b["_meta"]["sloppod"]["upload"].is_null()
+            && linked(b).is_none()
+    }) {
+        return Err(UploadError::NotAnId);
+    }
     let links: Vec<(usize, Uuid)> = blocks
         .iter()
         .enumerate()

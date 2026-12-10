@@ -221,6 +221,14 @@ async fn a_prompt_links_a_file_by_its_id_and_its_content_is_in_the_blob_store(db
         resolve(&db, "alice", id, &mut unknown).await,
         Err(UploadError::Unknown(_))
     ));
+    for malformed in [json!("not-an-id"), json!(7)] {
+        let mut blocks =
+            vec![json!({"type": "resource_link", "_meta": {"sloppod": {"upload": malformed}}})];
+        assert!(matches!(
+            resolve(&db, "alice", id, &mut blocks).await,
+            Err(UploadError::NotAnId)
+        ));
+    }
     let mut many = Vec::new();
     for n in 0..=MAX_PER_MESSAGE {
         let upload = keep(&db, &blobs, "alice", Some(id), &format!("{n}.txt"), b"x").await;
@@ -244,26 +252,52 @@ async fn a_new_sessions_files_become_its_own(db: PgPool) {
         Err(UploadError::TooMany)
     ));
     let id = session(&db, "alice").await;
-    sloppod_db::uploads::attach(&db, "alice", id, &[draft.id])
-        .await
-        .unwrap();
+    // Twice in one message is still the one file.
+    assert!(
+        sloppod_db::uploads::attach(&db, "alice", id, &[draft.id, draft.id])
+            .await
+            .unwrap()
+    );
+    // A second session started from it can't have it too.
+    let second = session(&db, "alice").await;
+    assert!(
+        !sloppod_db::uploads::attach(&db, "alice", second, &[draft.id])
+            .await
+            .unwrap()
+    );
     assert!(stored(&db, id, draft.id).await.unwrap().is_some());
     // It's not waiting for a new session any more.
     assert!(for_new_session(&db, "alice", &[draft.id]).await.is_err());
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
-async fn the_sweep_forgets_unlinked_files_and_content_no_record_needs(db: PgPool) {
+async fn the_sweep_forgets_files_nothing_waits_to_deliver_and_content_no_record_needs(db: PgPool) {
     let blobs = Memory::default();
     let id = session(&db, "alice").await;
-    let linked = keep(&db, &blobs, "alice", Some(id), "a", b"x").await;
+    let queued = keep(&db, &blobs, "alice", Some(id), "a", b"x").await;
     let unlinked = keep(&db, &blobs, "alice", Some(id), "b", b"x").await;
     let fresh = keep(&db, &blobs, "alice", Some(id), "c", b"x").await;
     let written = keep(&db, &blobs, "alice", Some(id), "d", b"x").await;
-    resolve(&db, "alice", id, &mut [link(linked.id), link(written.id)])
+    let dropped = keep(&db, &blobs, "alice", Some(id), "e", b"x").await;
+    let first = keep(&db, &blobs, "alice", Some(id), "f", b"x").await;
+    let mut links = [
+        link(queued.id),
+        link(written.id),
+        link(dropped.id),
+        link(first.id),
+    ];
+    resolve(&db, "alice", id, &mut links).await.unwrap();
+    sloppod_db::uploads::written(&db, written.id, &written.path)
         .await
         .unwrap();
-    sloppod_db::uploads::written(&db, written.id, &written.path)
+    // One waits in the session's queue and one in its first message; the prompt that linked `dropped` is gone.
+    sqlx::query("insert into session_queues (session_id, messages) values ($1, $2)")
+        .bind(id)
+        .bind(json!([{"id": null, "blocks": [links[0]]}]))
+        .execute(&db)
+        .await
+        .unwrap();
+    db::set_pending_images(&db, id, &[links[3].clone()])
         .await
         .unwrap();
     // Content whose record went with its session.
@@ -272,15 +306,30 @@ async fn the_sweep_forgets_unlinked_files_and_content_no_record_needs(db: PgPool
         .put(&BlobKey::upload(orphan), b"x".to_vec())
         .await
         .unwrap();
-    sqlx::query("update uploads set created_at = now() - interval '25 hours' where id <> $1")
-        .bind(fresh.id)
-        .execute(&db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "update uploads set created_at = now() - interval '25 hours', \
+         referenced_at = referenced_at - interval '25 hours' where id <> $1",
+    )
+    .bind(fresh.id)
+    .execute(&db)
+    .await
+    .unwrap();
     sweep(&db, &blobs).await;
-    assert!(stored(&db, id, linked.id).await.unwrap().is_some());
-    assert!(stored(&db, id, unlinked.id).await.unwrap().is_none());
-    assert!(stored(&db, id, fresh.id).await.unwrap().is_some());
+    for (upload, kept) in [
+        (&queued, true),
+        (&unlinked, false),
+        (&fresh, true),
+        (&written, true),
+        (&dropped, false),
+        (&first, true),
+    ] {
+        assert_eq!(
+            stored(&db, id, upload.id).await.unwrap().is_some(),
+            kept,
+            "{}",
+            upload.name
+        );
+    }
     let kept: Vec<BlobKey> = blobs
         .list(&BlobKey::uploads())
         .await
@@ -288,7 +337,11 @@ async fn the_sweep_forgets_unlinked_files_and_content_no_record_needs(db: PgPool
         .into_iter()
         .map(|e| e.key)
         .collect();
-    let mut expected = vec![BlobKey::upload(linked.id), BlobKey::upload(fresh.id)];
+    let mut expected = vec![
+        BlobKey::upload(queued.id),
+        BlobKey::upload(fresh.id),
+        BlobKey::upload(first.id),
+    ];
     expected.sort();
     assert_eq!(kept, expected);
 }

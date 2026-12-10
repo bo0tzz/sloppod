@@ -178,7 +178,7 @@ ctl wait "$id" --timeout 120
 files=$(mktemp -d)
 note="e2e upload $RANDOM$RANDOM"
 echo "$note" >"$files/e2e note.txt"
-out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'file: {result}' "$(bash_tool 'cat ~/uploads/e2e_note.txt')")" \
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'file: {result}' "$(bash_tool 'cat {file}')")" \
   --allow --file "$files/e2e note.txt")
 echo "$out" | tail -3
 grep -q "file: $note" <<<"$out" || fail "the agent didn't find the uploaded file at its link"
