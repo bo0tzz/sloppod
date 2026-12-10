@@ -149,7 +149,7 @@ How it's enforced, through a listener of the session's own with no token in the 
   - **Levels** are the operator's, in chart values (`kube.levels`): a name and the ClusterRole it binds.
     The chart ships `read` (`view`'s rules, which leave out Secrets, `exec` and proxying), `write` (`edit`'s) and `admin` (`admin`'s), as ClusterRoles of its own (below).
     An operator adds levels backed by their own ClusterRoles, e.g. `read-with-secrets` or `flux-reconcile`.
-    Whether a level writes isn't configured: the runtime reads it from the ClusterRole's rules (any verb but `get`, `list` and `watch`), so the operator can't mislabel one.
+    Whether a level writes isn't configured: the runtime reads it from the ClusterRole's rules, by the test below, so the operator can't mislabel one.
     The runtime gets `get` and `watch` on the levels' ClusterRoles (`resourceNames`), and a level whose rules it can't read can't be granted.
   - **A grant is tied to the rules approved.** A ClusterRole can change under a live binding, and Kubernetes applies the new rules at once, so a `read` granted under a standing approval could start writing.
     Aggregation is the change nobody makes on purpose: `view`, `edit` and `admin` gain rules whenever a chart with CRDs installs.
@@ -167,8 +167,11 @@ How it's enforced, through a listener of the session's own with no token in the 
     The level's ClusterRole stays the ceiling, bound as for any grant, and the authorizer allows only requests that match a rule ([ADR 11](0011-enforcement-at-the-pod-boundary.md)).
     So nothing new is made in RBAC: a Role of the runtime's own with these rules would need `escalate`, which the runtime doesn't get.
     The approval shows the rules in plain words, beside the level, and the agent can ask for them in `request_grant`.
-    Whether the grant writes, and which warnings below apply, is judged from its rules where it has them, not its level.
+    What a grant writes is judged from its rules where it has them, not its level, and so are the warnings below.
     So a grant of one narrow write under the `admin` level is judged as that one write.
+    "Writes", for approval and expiry, means more than RBAC's verbs: any verb but `get`, `list` and `watch`, and also any verb on a subresource that acts on a workload: `pods/exec`, `pods/attach`, `pods/portforward` and the `proxy` subresources.
+    WebSocket `exec` is a `GET`, but it runs commands.
+    The level's own classification, by the same test over its ClusterRole, decides only how `cluster` scope is bound (below).
   - **Scope** is a list of namespaces (a RoleBinding in each) or `cluster`.
     The operator says which namespaces may be granted (`kube.namespaces`: a list or a label selector) and whether `cluster` is offered at all (`kube.cluster`, off by default).
     `cluster` is a ClusterRoleBinding only for a level that doesn't write.
@@ -203,7 +206,7 @@ How it's enforced, through a listener of the session's own with no token in the 
   The session's grants list keeps showing them while the grant is live.
   A level that crosses none of them, like `read` on sloppod's namespace for troubleshooting, is approved like any other grant.
 - **Writing outside the session's own namespace is approved one grant at a time too.** This answers #585's open question.
-  A grant whose level writes, in any namespace the runtime didn't make for the session, changes shared state directly rather than through a proposal ([ADR 3](0003-proposals-and-trusted-executor.md)).
+  A grant that writes (as judged above), in any namespace the runtime didn't make for the session, changes shared state directly rather than through a proposal ([ADR 3](0003-proposals-and-trusted-executor.md)).
   The grant is therefore where the human reviews it.
   So no standing approval or `auto` policy covers it, and it must have an expiry: by default at most 8 hours (`kube.maxWriteHours`), which the owner can extend from the grants list.
   `read` grants that cross no line above follow the ordinary rules, standing approvals included.

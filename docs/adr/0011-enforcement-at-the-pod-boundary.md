@@ -214,13 +214,15 @@ What the grant allows (levels, scopes, approval) is in [ADR 2](0002-capabilities
   The authorizer refuses every one of the session's requests while any binding is still recorded for a grant that is expired, revoked, narrowed or suspended.
   It compares expiry with the time of the request, so an expiry needs no event to take effect.
   Every replica reads the same rows ([ADR 38](0038-several-runtime-replicas.md)), so a reconcile that's late, failing or running on another replica only refuses more, never allows more.
-  For a plain level, what the request may do is RBAC's to decide: the authorizer doesn't judge verbs or paths.
-  For a grant with `rules` (ADR 2), it does: it parses the request's path into its API group, resource, subresource, namespace and name, and its method into a verb (with `watch` and `list` told apart by the `watch` parameter).
-  It allows only what one of the session's grants' rules match.
+  The authorizer decides each request itself, and RBAC is only the outer bound.
+  The session's bindings are the union of its grants, so RBAC alone would let a plain grant lend its permissions to a request another grant's `rules` were meant to narrow.
+  So the authorizer parses the request's path into its API group, resource, subresource, namespace and name, and its method into a verb (with `watch` and `list` told apart by the `watch` parameter).
+  It allows the request only if one live grant covers all of it: the grant's scope covers the namespace, its level's ClusterRole allows the verb on the resource, and its `rules`, where it has them, match.
+  The runtime reads the levels' rules already (ADR 2), and matches them as RBAC does.
   Kubernetes' paths are regular enough for this, and the parse is one shared function, as request paths are elsewhere.
   Discovery (`/api`, `/apis`, `/version`, `/openapi`) is always allowed, since clients need it before anything else and it reveals nothing a grant protects.
-  A refusal names the rule it would need, so the agent can ask for exactly that.
-  This note's Limits above said path rules can't judge `exec`; with the subresource parsed, they can at least allow or refuse it as a whole.
+  A refusal names what it would need, so the agent can ask for exactly that.
+  This note's Limits above said path rules can't judge what `exec` does; with the subresource parsed, they can at least allow or refuse it as a whole.
   It logs each request's method and path with the session, which a token in the pod couldn't give; the API server's audit log names the session's ServiceAccount.
 - **The pod gets a kubeconfig, not in-cluster files.** The supervisor writes `~/.kube/config` with one context per cluster the session's grants reach.
   For the runtime's own cluster, the server is `https://kubernetes.default.svc.<cluster domain>`, checked against the runtime's CA bundle the pod already trusts.
@@ -236,15 +238,17 @@ What the grant allows (levels, scopes, approval) is in [ADR 2](0002-capabilities
   Neither ends a stream that has already started: the spike's open watch kept receiving events after its RoleBinding was deleted, and again after the network policy's redirect was replaced by the release fence.
   A token in the pod would behave the same, since the API server authorizes a request once, when it starts.
   What did stop it was deleting the listener.
-  So whenever a `kube` grant gives up access, by revocation, expiry, narrowing or suspension (ADR 2), the runtime takes these steps, in order:
-  1. it deletes the bindings that no longer hold, and records their deletion;
-  2. it deletes the session's kube listener config, which stops every open watch, `exec` and `port-forward` of the session's;
-  3. if a grant is left, it writes the config again, under the same name.
+  So whenever a `kube` grant gives up access, by revocation, expiry, narrowing or suspension (ADR 2), the runtime records a teardown for the session in Postgres, and then:
+  1. it deletes the session's kube listener config, which stops every open watch, `exec` and `port-forward` of the session's;
+  2. it deletes the bindings that no longer hold, and records their deletion;
+  3. if a grant is left, it writes the listener config again, under the same name.
 
-  The authorizer refuses throughout, until step 1 is recorded.
+  Each step is attempted whether or not the one before it succeeded, and a step that fails is retried.
+  Any replica resumes a teardown that's still recorded, after a restart too.
+  The authorizer refuses all of the session's requests until every step is done and the teardown is cleared.
   Clients see their stream stall rather than fail, and give up at their own timeouts.
   Cutting the session's other streams too is the price of not tracking streams per grant, and these changes are rare.
-  The spike showed step 2 on one watch, with the release fence in place and the config deleted whole.
+  The spike showed step 1 on one watch, with the release fence in place and the config deleted whole.
   It didn't show these, which are the build's first end-to-end steps:
   - replacing the kube config while the web listener carries traffic;
   - an `exec` and a `port-forward` stopping, as well as a watch;
