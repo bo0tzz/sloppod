@@ -1138,7 +1138,7 @@ async fn a_repository_grant_switches_to_the_owner_s_token_and_back(db: PgPool) {
          GitHub token)."
     );
     assert_eq!(
-        context.writable_repo_for("dev/app").map(|g| g.branch),
+        context.writable_repo_for("dev/app").and_then(|g| g.branch),
         Some("sloppod/x")
     );
 

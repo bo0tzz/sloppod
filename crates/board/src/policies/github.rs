@@ -76,7 +76,7 @@ impl GitHubPolicy {
         }
     }
 
-    /// Why a push to `repo`, whose session branch is `branch`, is refused, if it is: it updates a branch the session
+    /// Why a push to `repo`, whose session branch is `branch` (none where the session names its branches), is refused, if it is: it updates a branch the session
     /// may not push ([`may_push`]), or rewrites the history of a granted branch whose grant doesn't allow that (ADR 11,
     /// 2026-12-09): deleting it, or moving it to a commit that doesn't have its head in its history.
     async fn refuse_push(
@@ -84,7 +84,7 @@ impl GitHubPolicy {
         session: &SessionContext,
         app: &GitHubApp,
         repo: &str,
-        branch: &str,
+        branch: Option<&str>,
         request: &HttpRequest,
         push: &Push,
     ) -> Result<Option<String>> {
@@ -99,13 +99,21 @@ impl GitHubPolicy {
                 .strip_prefix("refs/heads/")
                 .and_then(|b| Some((b, may_push(session, repo, b)?)))
             else {
-                return Ok(Some(format!(
-                    "sloppod: pushes may only update your session branch `{branch}`, branches named after it \
-                     (`{branch}-<name>`) or a branch granted to this session, so `{name}` was refused. Push with \
-                     `git push origin HEAD:{branch}`. To get changes into another branch, propose a pull request with \
-                     the propose_pull_request tool; to push to one, such as an open pull request's head, ask for it \
-                     with request_grant (`branch`)."
-                )));
+                return Ok(Some(match branch {
+                    Some(branch) => format!(
+                        "sloppod: pushes may only update your session branch `{branch}`, branches named after it \
+                         (`{branch}-<name>`) or a branch granted to this session, so `{name}` was refused. Push with \
+                         `git push origin HEAD:{branch}`. To get changes into another branch, propose a pull request \
+                         with the propose_pull_request tool; to push to one, such as an open pull request's head, ask \
+                         for it with request_grant (`branch`)."
+                    ),
+                    None => format!(
+                        "sloppod: on {repo} you name your own branches, and may push only those granted to this \
+                         session, never one under `sloppod/`, so `{name}` was refused. Ask for the branch you want \
+                         with request_grant (`branch`, with {{\"repo\": \"{repo}\", \"branch\": \"<name>\"}}); once a \
+                         person grants it, push to it."
+                    ),
+                }));
             };
             if right.force || is_deletion(old) {
                 continue;
@@ -508,10 +516,14 @@ fn proposal_hint(what: &str, session: &SessionContext) -> String {
         );
     }
     let pull_request = match session.writable_repo() {
-        Some(grant) => format!(
-            "to open a pull request, push to your session branch `{}` and call the propose_pull_request tool",
-            grant.branch
-        ),
+        Some(grant) => match grant.branch {
+            Some(branch) => format!(
+                "to open a pull request, push to your session branch `{branch}` and call the propose_pull_request tool"
+            ),
+            None => "to open a pull request, push to a branch granted to you (request_grant, `branch`) and call the \
+                     propose_pull_request tool"
+                .to_owned(),
+        },
         None => format!(
             "to change a repository, {}, then push to your session branch and call propose_pull_request",
             session.role.repo_advice().unwrap_or_default()
@@ -1384,6 +1396,53 @@ mod tests {
                 ),
                 Some(why) => assert!(refused(&decision, why), "{branch} {new}: {decision:?}"),
             }
+        }
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn where_the_session_names_its_branches_only_granted_ones_are_pushed(db: sqlx::PgPool) {
+        use serde_json::json;
+        use sloppod_contracts::{Grant, capability};
+
+        let (policy, _, _) = reads_policy(db, Default::default(), &[]).await;
+        let mut session = reading(&[]);
+        session.session_id = "1234abcd-0000-0000-0000-000000000000".into();
+        session.grants.extend([
+            Grant::new(
+                capability::REPO,
+                json!({"repo": "o/r", "access": "rw", "branches": "named"}),
+            ),
+            Grant::new(
+                capability::BRANCH,
+                json!({"repo": "o/r", "branch": "feat/x", "force": false, "exists": false}),
+            ),
+        ]);
+        let zero = "0".repeat(40);
+        let push = |branch: &str| {
+            let mut body = pkt(&format!(
+                "{zero} {} refs/heads/{branch}\0report-status side-band-64k\n",
+                "a".repeat(40)
+            ));
+            body.extend(b"0000");
+            HttpRequest {
+                method: "POST".into(),
+                host: "github.com".into(),
+                path: "/o/r.git/git-receive-pack".into(),
+                headers: Default::default(),
+                body,
+                body_truncated: false,
+            }
+        };
+        // Creating the granted branch goes through.
+        let decision = policy.decide(&session, &push("feat/x")).await.unwrap();
+        assert!(matches!(decision, Decision::Allow { .. }), "{decision:?}");
+        // Its session branch, any other under `sloppod/`, and a branch not granted are refused.
+        for branch in ["sloppod/1234abcd", "sloppod/1234abcd-fix", "feat/y", "main"] {
+            let decision = policy.decide(&session, &push(branch)).await.unwrap();
+            assert!(
+                matches!(&decision, Decision::Deny { message, .. } if message.contains("you name your own branches")),
+                "{branch}: {decision:?}"
+            );
         }
     }
 

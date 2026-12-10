@@ -4,7 +4,7 @@
 //! built-in that's an MCP server is served like one of those.
 
 use serde_json::Value;
-use sloppod_contracts::{Grant, READ_WRITE, SessionContext, capability, operation};
+use sloppod_contracts::{Grant, NAMED_BRANCHES, READ_WRITE, SessionContext, capability, operation};
 
 use crate::credential_kinds::{CHATGPT, CLAUDE, ENDPOINT};
 
@@ -304,6 +304,10 @@ pub fn describe(grant: &Grant) -> String {
         capability::REPO => {
             let repo = grant.param("repo").unwrap_or("?");
             let access = match (grant.param("access"), grant.param("branch")) {
+                (Some(READ_WRITE), _) if grant.param("branches") == Some(NAMED_BRANCHES) => format!(
+                    "{repo}: read, and push the branches granted to the session, each named by it and approved by a \
+                     person; never one under `sloppod/`"
+                ),
                 (Some(READ_WRITE), Some(branch)) => format!(
                     "{repo}: read, and push the session branch `{branch}` and branches named after it"
                 ),
@@ -342,7 +346,12 @@ pub fn describe(grant: &Grant) -> String {
             } else {
                 "fast-forwards only: a push that would rewrite its history is refused"
             };
-            format!("{repo}: push the branch `{branch}`{pull}, {force}.")
+            let exists = match grant.params["exists"].as_bool() {
+                Some(true) if pull.is_empty() => ", a branch that exists already",
+                Some(false) => ", a new branch",
+                _ => "",
+            };
+            format!("{repo}: push the branch `{branch}`{pull}{exists}, {force}.")
         }
         capability::HOST => format!(
             "{}, reached directly on ports 443 and 80: uninspected, and without credentials.",

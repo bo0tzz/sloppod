@@ -280,7 +280,7 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
         : host
           ? ` to reach ${host}${payload.scope === 'owner' ? ' from all your sessions' : ''}`
           : branch
-            ? ` to push ${branch} on ${payloadText(params.repo)}${typeof params.pull === 'number' ? ` (#${params.pull})` : ''}${params.force === true ? ', with force-push' : ''}`
+            ? ` to push ${branch} on ${payloadText(params.repo)}${typeof params.pull === 'number' ? ` (#${params.pull})` : ''}${params.exists === false ? ', a new branch' : params.exists === true && typeof params.pull !== 'number' ? ', a branch that exists already' : ''}${params.force === true ? ', with force-push' : ''}`
             : '';
       return {
         label: 'Grant request',

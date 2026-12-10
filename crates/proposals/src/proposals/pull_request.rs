@@ -11,16 +11,16 @@ use sloppod_contracts::{
 
 use super::{branch_detail, err, head_branch, target_repo};
 use crate::credentials::Credentials;
-use crate::github::{GitHubApp, Held, PushLog, StackMerge};
+use crate::github::{AutoMerge, GitHubApp, Held, PushLog, StackMerge};
 
 /// Why auto-merge isn't set with a pull request from `head`, if it isn't: the push guard keeps auto-merge to the
 /// reviewed change only for pushes through sloppod, and a branch granted to the session (ADR 2, 2026-12-09) takes
 /// pushes on GitHub too. `propose_merge` sets one to merge and watches its head for those.
-fn granted_head(session_branch: &str, head: &str) -> Option<String> {
-    (!crate::github::names::is_session_branch(session_branch, head)).then(|| {
+fn granted_head(session: &SessionContext, repo: &str, head: &str) -> Option<String> {
+    (!crate::github::names::is_guarded_branch(session, repo, head)).then(|| {
         format!(
-            "`{head}` is granted to you, not one of your own branches, so auto-merge isn't set with it: others push \
-             to it on GitHub. Once it's open, set it to merge with `propose_merge`"
+            "`{head}` is granted to you, not a session branch, so auto-merge isn't set with it: it can be pushed to \
+             on GitHub, where sloppod doesn't see the push. Once it's open, set it to merge with `propose_merge`"
         )
     })
 }
@@ -113,10 +113,10 @@ impl ProposalKind for PullRequest {
     }
 
     async fn prepare(&self, session: &SessionContext, arguments: Value) -> Result<Value> {
-        let RepoGrant { repo, branch } = target_repo(session, arguments["repo"].as_str())?;
-        let head = head_branch(session, repo, branch, arguments["head"].as_str())?;
+        let RepoGrant { repo, .. } = target_repo(session, arguments["repo"].as_str())?;
+        let head = head_branch(session, repo, arguments["head"].as_str())?;
         if arguments["auto_merge"].as_bool() == Some(true)
-            && let Some(why) = granted_head(branch, head)
+            && let Some(why) = granted_head(session, repo, head)
         {
             return Err(Error::new(why));
         }
@@ -271,7 +271,7 @@ impl ProposalKind for PullRequest {
         // An edit can ask for it too: it isn't set all the same.
         if let Some(why) = target_repo(session, Some(repo))
             .ok()
-            .and_then(|own| granted_head(own.branch, head))
+            .and_then(|own| granted_head(session, own.repo, head))
         {
             let url = result["url"].as_str().unwrap_or_default().to_owned();
             result["auto_merge"] = json!(false);
@@ -314,12 +314,18 @@ impl ProposalKind for PullRequest {
                 repo,
                 result["node_id"].as_str().unwrap_or_default(),
                 reviewed,
+                true,
             )
             .await
         {
-            Ok(()) => {
+            Ok(AutoMerge::Set) => {
                 result["auto_merge"] = json!(true);
                 format!("{url} is open and merges once its required checks pass.")
+            }
+            Ok(AutoMerge::Merged) => {
+                result["auto_merge"] = json!(false);
+                result["merged"] = json!(true);
+                format!("{url} was opened and merged: its required checks had already passed.")
             }
             Err(e) => {
                 result["auto_merge"] = json!(false);
@@ -619,7 +625,7 @@ impl ProposalKind for Stack {
     }
 
     async fn prepare(&self, session: &SessionContext, arguments: Value) -> Result<Value> {
-        let RepoGrant { repo, branch } = target_repo(session, arguments["repo"].as_str())?;
+        let RepoGrant { repo, .. } = target_repo(session, arguments["repo"].as_str())?;
         let requested = stack_layers(&arguments);
         if requested.len() < 2 {
             return Err(Error::new(
@@ -635,9 +641,9 @@ impl ProposalKind for Stack {
         let bottom = base.clone();
         let mut layers = Vec::new();
         for requested in requested {
-            let head = head_branch(session, repo, branch, requested["head"].as_str())?.to_owned();
+            let head = head_branch(session, repo, requested["head"].as_str())?.to_owned();
             if arguments["auto_merge"].as_bool() == Some(true)
-                && let Some(why) = granted_head(branch, &head)
+                && let Some(why) = granted_head(session, repo, &head)
             {
                 return Err(Error::new(why));
             }
@@ -847,9 +853,9 @@ impl ProposalKind for Stack {
         let mut auto_merge = false;
         // An edit can ask for it with a granted branch in the stack: it isn't set all the same.
         let granted = target_repo(session, Some(repo)).ok().and_then(|own| {
-            layers
-                .iter()
-                .find_map(|l| granted_head(own.branch, l["head"].as_str().unwrap_or_default()))
+            layers.iter().find_map(|l| {
+                granted_head(session, own.repo, l["head"].as_str().unwrap_or_default())
+            })
         });
         if let (Some(true), Some(why)) = (payload["auto_merge"].as_bool(), &granted) {
             message.push_str(&format!(" It isn't set to merge: {why}."));
@@ -1136,6 +1142,7 @@ pub async fn land(
             &tip,
             pushes,
             since,
+            false,
         )
         .await;
     match held {
@@ -1145,6 +1152,8 @@ pub async fn land(
         }),
         // A push to its head may still land, or did meanwhile: it's checked again later, as it then is.
         Ok(Held::Unsettled(_)) => Ok(Landing::Waiting),
+        // Not asked for (`merge_if_clean` is false), and merged either way: nothing left to do.
+        Ok(Held::Merged) => Ok(Landing::Gone),
         Err(e) => Ok(Landing::Off {
             note,
             why: format!("it couldn't be set to merge ({e:#})"),
