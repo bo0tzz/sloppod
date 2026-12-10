@@ -1021,7 +1021,10 @@ pub mod link {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct Repo {
         pub clone_url: String,
-        pub branch: String,
+        /// The session branch to check out; none where the session names its own branches (ADR 2, 2026-12-10), which
+        /// it checks out once one is granted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub branch: Option<String>,
         pub path: String,
         /// A commit to check out, detached, at every start, e.g. the one a review session reviews.
         #[serde(default, skip_serializing_if = "Option::is_none")]

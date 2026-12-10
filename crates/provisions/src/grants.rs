@@ -136,6 +136,15 @@ pub async fn to_give(
             grant.param("repo").unwrap_or_default(),
             grant.param("branch").unwrap_or_default(),
         );
+        // Where sessions name their branches, a branch is one session's: two pushing it would undo each other.
+        if session.names_branches(repo)
+            && let Ok(id) = session.session_id.parse()
+            && let Some(holder) = crate::db::branch_holder(db, id, repo, branch).await?
+        {
+            return Ok(Err(Refusal::Invalid(format!(
+                "`{branch}` on {repo} is held by another session ({holder}); pick another name"
+            ))));
+        }
         if let Some(held) = sloppod_github::names::granted_branch(session, repo, branch) {
             if held.params["force"].as_bool() == Some(true)
                 || grant.params["force"].as_bool() != Some(true)
@@ -162,7 +171,7 @@ pub fn branch_grant(
     session: &sloppod_contracts::SessionContext,
     params: &Value,
 ) -> Result<Grant, String> {
-    use sloppod_github::names::{is_branch_name, is_session_branch};
+    use sloppod_github::names::{SESSION_PREFIX, is_branch_name, is_session_branch};
 
     let wanted = params["repo"].as_str().unwrap_or_default();
     let Some(own) = session.writable_repo_for(wanted) else {
@@ -177,10 +186,19 @@ pub fn branch_grant(
             "`branch` is a branch's name: letters, digits, `.`, `_` and `-`, in parts separated by `/`, not under `refs/`".into(),
         );
     }
-    if is_session_branch(own.branch, branch) {
-        return Err(format!(
-            "`{branch}` is one of this session's own branches, which it can push already"
-        ));
+    match own.branch {
+        Some(own) if is_session_branch(own, branch) => {
+            return Err(format!(
+                "`{branch}` is one of this session's own branches, which it can push already"
+            ));
+        }
+        None if branch.starts_with(SESSION_PREFIX) => {
+            return Err(format!(
+                "on {} this session names its own branches, and none is pushed under `{SESSION_PREFIX}` there",
+                own.repo
+            ));
+        }
+        _ => {}
     }
     let force = match &params["force"] {
         Value::Null => false,
@@ -195,6 +213,11 @@ pub fn branch_grant(
                 granted[field] = json!(text);
             }
         }
+    }
+    // Where the session names its branches, whether the branch was there when it asked, which the runtime looked up:
+    // one that wasn't is the session's own work (`names::is_own_branch`).
+    if let Some(exists) = params["exists"].as_bool() {
+        granted["exists"] = json!(exists);
     }
     Ok(Grant::new(capability::BRANCH, granted))
 }
@@ -256,7 +279,7 @@ pub async fn requestable_lines(
     }
     if session.writable_repo().is_some() {
         lines.push(format!(
-            "- {}: push a branch other than your own on a repository you can push to, with params {{\"repo\", \"branch\"}}, or {{\"repo\", \"pull\": N}} for an open pull request's head; add \"force\": true only if you must rewrite its history (without it, only fast-forwards go through).",
+            "- {}: push a branch other than your own on a repository you can push to (where you name your own branches, every branch you push), with params {{\"repo\", \"branch\"}}, or {{\"repo\", \"pull\": N}} for an open pull request's head; add \"force\": true only if you must rewrite its history (without it, only fast-forwards go through).",
             capability::BRANCH
         ));
     }

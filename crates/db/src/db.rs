@@ -421,7 +421,7 @@ impl SessionRow {
                 .as_ref()
                 .map(|r| r.repo.to_owned())
                 .or(self.repo.clone()),
-            branch: repo.as_ref().map(|r| r.branch.to_owned()),
+            branch: repo.as_ref().and_then(|r| r.branch).map(str::to_owned),
             grants: self
                 .grants
                 .as_array()
@@ -3100,6 +3100,27 @@ pub async fn replace_branch_grant(
     .await?
     .rows_affected()
         == 1)
+}
+
+/// Another session that holds a live grant of `branch` on `repo` and isn't archived, if one does: where sessions name
+/// their own branches, a branch is one session's (ADR 2, 2026-12-10).
+pub async fn branch_holder(
+    db: &PgPool,
+    session: Uuid,
+    repo: &str,
+    branch: &str,
+) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar(
+        "select g.session_id from session_grants g join sessions s on s.id = g.session_id \
+         where g.session_id <> $1 and g.capability = 'branch' and lower(g.params->>'repo') = lower($2) \
+         and g.params->>'branch' = $3 and (g.expires_at is null or g.expires_at > now()) \
+         and s.archived_at is null order by g.session_id limit 1",
+    )
+    .bind(session)
+    .bind(repo)
+    .bind(branch)
+    .fetch_optional(db)
+    .await
 }
 
 /// Grants the session a branch (ADR 2, 2026-12-09), once: false if it holds that branch already, however the requests

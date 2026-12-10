@@ -78,28 +78,49 @@ pub fn builtin(
     proposals
 }
 
-/// The branch a pull request or report is from: the session branch `session_branch` of `repo` unless another branch the
-/// session may push there is named ([`crate::github::names::may_push`]).
+/// The branch a pull request or report is from: the one named, if the session may push it there
+/// ([`crate::github::names::may_push`]); else its own branch on `repo` ([`crate::github::names::own_branches`]): its
+/// session branch, or where it names its branches, the one granted to it as new, if there's exactly one.
 pub fn head_branch<'a>(
-    session: &SessionContext,
+    session: &'a SessionContext,
     repo: &str,
-    session_branch: &'a str,
     named: Option<&'a str>,
 ) -> Result<&'a str> {
+    let names_branches = session.names_branches(repo);
     let Some(head) = named.map(str::trim).filter(|h| !h.is_empty()) else {
-        return Ok(session_branch);
+        return match crate::github::names::own_branches(session, repo).as_slice() {
+            [only] => Ok(only),
+            [] if names_branches => Err(Error::new(format!(
+                "you name your own branches on {repo}, and none of yours is granted yet: ask for one with \
+                 request_grant (`branch`, with {{\"repo\", \"branch\"}}), push your work to it, and name it as `head`"
+            ))),
+            [] => Err(Error::new(format!("this session has no branch on {repo}"))),
+            several => Err(Error::new(format!(
+                "say which branch with `head`: {}",
+                several
+                    .iter()
+                    .map(|b| format!("`{b}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        };
     };
     // No branch a session may push is named under `refs/` (`names::is_branch_name`), so a name under `refs/heads/` is
     // one named as a full ref, never a branch of that literal name.
     let head = head.strip_prefix("refs/heads/").unwrap_or(head);
     if crate::github::names::may_push(session, repo, head).is_some() {
-        Ok(head)
-    } else {
-        Err(Error::new(format!(
-            "the branch has to be your session branch `{session_branch}`, one named after it, like \
-             `{session_branch}-<name>` where the name has only letters, digits, `.`, `_` and `-`, or a branch granted \
-             to this session"
-        )))
+        return Ok(head);
+    }
+    match session.writable_repo_for(repo).and_then(|g| g.branch) {
+        Some(own) => Err(Error::new(format!(
+            "the branch has to be your session branch `{own}`, one named after it, like `{own}-<name>` where the \
+             name has only letters, digits, `.`, `_` and `-`, or a branch granted to this session"
+        ))),
+        None if names_branches => Err(Error::new(format!(
+            "the branch has to be one granted to this session on {repo}; ask for `{head}` with request_grant \
+             (`branch`) first"
+        ))),
+        None => Err(Error::new(format!("this session can't push to {repo}"))),
     }
 }
 
@@ -2108,49 +2129,84 @@ mod tests {
         };
         // A branch granted to the session counts as its own; on another repository it doesn't.
         assert_eq!(
-            head_branch(&s, "a/b", branch, Some("renovate/x")).unwrap(),
+            head_branch(&s, "a/b", Some("renovate/x")).unwrap(),
             "renovate/x"
         );
-        assert!(head_branch(&s, "a/c", branch, Some("renovate/x")).is_err());
+        assert!(head_branch(&s, "a/c", Some("renovate/x")).is_err());
         // A grant of a name under `refs/` stands for nothing: the name means the branch it's a full ref of.
         assert_eq!(
-            head_branch(&s, "a/b", branch, Some("refs/heads/example")).unwrap(),
+            head_branch(&s, "a/b", Some("refs/heads/example")).unwrap(),
             "example"
         );
+        assert_eq!(head_branch(&s, "a/b", Some("example")).unwrap(), "example");
+        assert_eq!(head_branch(&s, "a/b", None).unwrap(), branch);
+        assert_eq!(head_branch(&s, "a/b", Some(" ")).unwrap(), branch);
+        assert_eq!(head_branch(&s, "a/b", Some(branch)).unwrap(), branch);
         assert_eq!(
-            head_branch(&s, "a/b", branch, Some("example")).unwrap(),
-            "example"
-        );
-        assert_eq!(head_branch(&s, "a/b", branch, None).unwrap(), branch);
-        assert_eq!(head_branch(&s, "a/b", branch, Some(" ")).unwrap(), branch);
-        assert_eq!(
-            head_branch(&s, "a/b", branch, Some(branch)).unwrap(),
-            branch
-        );
-        assert_eq!(
-            head_branch(&s, "a/b", branch, Some("sloppod/00000000-issues")).unwrap(),
+            head_branch(&s, "a/b", Some("sloppod/00000000-issues")).unwrap(),
             "sloppod/00000000-issues"
         );
         assert_eq!(
-            head_branch(
-                &s,
-                "a/b",
-                branch,
-                Some("refs/heads/sloppod/00000000-issues")
-            )
-            .unwrap(),
+            head_branch(&s, "a/b", Some("refs/heads/sloppod/00000000-issues")).unwrap(),
             "sloppod/00000000-issues"
         );
-        assert!(head_branch(&s, "a/b", branch, Some("sloppod/00000000-")).is_err());
-        assert!(head_branch(&s, "a/b", branch, Some("sloppod/00000000/issues")).is_err());
-        assert!(head_branch(&s, "a/b", branch, Some("sloppod/000000001")).is_err());
-        assert!(head_branch(&s, "a/b", branch, Some("main")).is_err());
-        assert!(head_branch(&s, "a/b", branch, Some("sloppod/00000000-fix+1")).is_err());
-        assert!(head_branch(&s, "a/b", branch, Some("sloppod/00000000-a#b")).is_err());
-        assert!(head_branch(&s, "a/b", branch, Some("sloppod/00000000-a b")).is_err());
+        assert!(head_branch(&s, "a/b", Some("sloppod/00000000-")).is_err());
+        assert!(head_branch(&s, "a/b", Some("sloppod/00000000/issues")).is_err());
+        assert!(head_branch(&s, "a/b", Some("sloppod/000000001")).is_err());
+        assert!(head_branch(&s, "a/b", Some("main")).is_err());
+        assert!(head_branch(&s, "a/b", Some("sloppod/00000000-fix+1")).is_err());
+        assert!(head_branch(&s, "a/b", Some("sloppod/00000000-a#b")).is_err());
+        assert!(head_branch(&s, "a/b", Some("sloppod/00000000-a b")).is_err());
         assert_eq!(
-            head_branch(&s, "a/b", branch, Some("sloppod/00000000-v1.2_x")).unwrap(),
+            head_branch(&s, "a/b", Some("sloppod/00000000-v1.2_x")).unwrap(),
             "sloppod/00000000-v1.2_x"
+        );
+    }
+
+    #[test]
+    fn where_the_session_names_its_branches_the_head_is_one_granted() {
+        use sloppod_contracts::Grant;
+        let repo = Grant::new(
+            "repo",
+            json!({"repo": "a/b", "access": "rw", "branches": "named"}),
+        );
+        let feat = Grant::new(
+            "branch",
+            json!({"repo": "a/b", "branch": "feat/x", "force": false, "exists": false}),
+        );
+        let theirs = Grant::new(
+            "branch",
+            json!({"repo": "a/b", "branch": "fix/y", "force": false, "exists": true}),
+        );
+        let s = |grants: Vec<Grant>| SessionContext {
+            session_id: "00000000-0000-0000-0000-000000000000".into(),
+            owner: "dev".into(),
+            grants,
+            role: Default::default(),
+        };
+        let none = s(vec![repo.clone()]);
+        assert!(
+            head_branch(&none, "a/b", None)
+                .unwrap_err()
+                .0
+                .contains("request_grant")
+        );
+        assert!(head_branch(&none, "a/b", Some("sloppod/00000000")).is_err());
+        // The branch it asked for as new is its own, so it's the head unless another is named.
+        let one = s(vec![repo.clone(), feat.clone(), theirs.clone()]);
+        assert_eq!(head_branch(&one, "a/b", None).unwrap(), "feat/x");
+        assert_eq!(head_branch(&one, "a/b", Some("fix/y")).unwrap(), "fix/y");
+        assert!(head_branch(&one, "a/b", Some("main")).is_err());
+        let other = Grant::new(
+            "branch",
+            json!({"repo": "a/b", "branch": "feat/z", "force": true, "exists": false}),
+        );
+        let two = s(vec![repo, feat, other]);
+        assert!(
+            head_branch(&two, "a/b", None)
+                .unwrap_err()
+                .0
+                .contains("`feat/x`, `feat/z`")
         );
     }
 

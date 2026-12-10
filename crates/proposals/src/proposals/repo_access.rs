@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use sloppod_contracts::capability;
 use sloppod_contracts::{
-    Error, Grant, Manifest, ProposalKind, READ_WRITE, Result, SessionContext, ToolSpec,
+    Error, Grant, Manifest, NAMED_BRANCHES, ProposalKind, Result, SessionContext, ToolSpec,
 };
 use sloppod_contracts::{SessionRole, find_repo};
 use sqlx::PgPool;
@@ -15,17 +15,22 @@ use uuid::Uuid;
 use super::{err, session_branch};
 use crate::credentials::Credentials;
 use crate::db;
+use crate::github::names::{SESSION_BRANCHES, writable_repo_params};
 
-/// Lets a session push its branch to `repo`, unless it already can; returns whether the grant is new.
-pub async fn grant_repo(db: &PgPool, session: &SessionContext, repo: &str) -> anyhow::Result<bool> {
+/// Lets a session push to `repo`, unless it already can: its session branch, or with `branches` set to `named`, the
+/// branches it names and a person grants (ADR 2, 2026-12-10). Returns whether the grant is new.
+pub async fn grant_repo(
+    db: &PgPool,
+    session: &SessionContext,
+    repo: &str,
+    branches: Option<&str>,
+) -> anyhow::Result<bool> {
     if session.writable_repo_for(repo).is_some() {
         return Ok(false);
     }
-    let branch = session_branch(session.session_id.parse()?);
-    let grant = Grant::new(
-        capability::REPO,
-        json!({"repo": repo, "access": READ_WRITE, "branch": branch}),
-    );
+    let params = writable_repo_params(repo, session.session_id.parse()?, branches)
+        .map_err(anyhow::Error::msg)?;
+    let grant = Grant::new(capability::REPO, params);
     db::add_grant(db, session.session_id.parse()?, &grant).await?;
     Ok(true)
 }
@@ -36,8 +41,9 @@ pub async fn grant_repo_as(
     session: &SessionContext,
     repo: &str,
     token: &crate::credentials::CredentialRow,
+    branches: Option<&str>,
 ) -> anyhow::Result<()> {
-    grant_repo(db, session, repo).await?;
+    grant_repo(db, session, repo, branches).await?;
     let credential = token.id.to_string();
     let login = token.config("login").unwrap_or_default();
     db::set_repo_credential(
@@ -55,23 +61,33 @@ pub fn repo_granted_as(
     repo: &str,
     token: &crate::credentials::CredentialRow,
     session: Uuid,
+    branches: Option<&str>,
 ) -> String {
     let login = token.config("login").unwrap_or_default();
     format!(
         "On {repo} you act as {login}, with their own GitHub token: git and GitHub's API go out in their name, and so \
          do your proposals there, so what you push and propose is attributed to them. {}",
-        repo_granted(repo, session)
+        repo_granted(repo, session, branches)
     )
 }
 
 /// What the agent needs to know to use a repository it was just given.
-pub fn repo_granted(repo: &str, session: Uuid) -> String {
+pub fn repo_granted(repo: &str, session: Uuid, branches: Option<&str>) -> String {
+    let clone = format!(
+        "You can now push to {repo}. Clone it with `git clone https://github.com/{repo} {}/{repo}` if you haven't",
+        crate::link::REPOS_DIR
+    );
+    if branches == Some(NAMED_BRANCHES) {
+        return format!(
+            "{clone}. You name your own branches there, and `sloppod/*` is never pushed to it: ask for each branch \
+             with request_grant (`branch`, {{\"repo\": \"{repo}\", \"branch\"}}); once a person grants it, switch to \
+             it and push with `git push origin HEAD:<branch>`."
+        );
+    }
     let branch = session_branch(session);
     format!(
-        "You can now push to {repo}. Clone it with `git clone https://github.com/{repo} {}/{repo}` if you haven't, \
-         work on your session branch (`git switch -c {branch}`) and push with `git push origin HEAD:{branch}`; \
-         only it and branches named after it (`{branch}-<name>`) can be pushed there.",
-        crate::link::REPOS_DIR
+        "{clone}, work on your session branch (`git switch -c {branch}`) and push with `git push origin HEAD:{branch}`; \
+         only it and branches named after it (`{branch}-<name>`) can be pushed there."
     )
 }
 
@@ -102,9 +118,14 @@ impl ProposalKind for RepoAccess {
 
     fn summary(&self, payload: &Value) -> String {
         format!(
-            "write access to {}",
-            payload["repo"].as_str().unwrap_or_default()
+            "write access to {}{}",
+            payload["repo"].as_str().unwrap_or_default(),
+            branches_said(payload)
         )
+    }
+
+    fn edit(&self, payload: &Value, edits: &Value) -> Result<Value> {
+        with_branches(payload, edits)
     }
 
     fn tool(&self) -> ToolSpec {
@@ -119,6 +140,7 @@ impl ProposalKind for RepoAccess {
                 "properties": {
                     "repo": {"type": "string", "description": "Repository as owner/name"},
                     "reason": {"type": "string", "description": "What you need it for, shown to the reviewer"},
+                    "branches": BRANCHES_PARAM.clone(),
                 },
                 "required": ["repo", "reason"],
             }),
@@ -156,11 +178,12 @@ impl ProposalKind for RepoAccess {
             )));
         };
         let session_id: Uuid = session.session_id.parse().map_err(err)?;
-        Ok(json!({
+        let payload = json!({
             "repo": repo,
             "reason": arguments["reason"].as_str().unwrap_or_default(),
             "branch": session_branch(session_id),
-        }))
+        });
+        with_branches(&payload, &arguments)
     }
 
     async fn detail(&self, _session: &SessionContext, _payload: &Value) -> Result<Value> {
@@ -174,8 +197,50 @@ impl ProposalKind for RepoAccess {
         payload: &Value,
     ) -> Result<Value> {
         let repo = payload["repo"].as_str().unwrap_or_default();
-        grant_repo(&self.db, session, repo).await.map_err(err)?;
+        let branches = payload["branches"].as_str();
+        grant_repo(&self.db, session, repo, branches)
+            .await
+            .map_err(err)?;
         let session_id: Uuid = session.session_id.parse().map_err(err)?;
-        Ok(json!({"message": repo_granted(repo, session_id)}))
+        Ok(json!({"message": repo_granted(repo, session_id, branches)}))
+    }
+}
+
+/// The `branches` a request for a repository takes (ADR 2, 2026-12-10), for its tool's schema.
+pub static BRANCHES_PARAM: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+    json!({
+        "type": "string",
+        "enum": [SESSION_BRANCHES, NAMED_BRANCHES],
+        "description": "`named` where no `sloppod/*` branch may appear (e.g. a project the user maintains): you then ask for each branch you push with request_grant (`branch`). Default `session`"
+    })
+});
+
+/// `payload` with the `branches` that `asked` names, if it names one, so whoever approves sees it and can change it.
+/// Its `branch`, the session branch it would push otherwise, stays for when it's changed back.
+pub fn with_branches(payload: &Value, asked: &Value) -> Result<Value> {
+    let mut payload = payload.clone();
+    match &asked["branches"] {
+        Value::Null => {}
+        Value::String(branches) => {
+            writable_repo_params("o/r", Uuid::nil(), Some(branches)).map_err(Error::new)?;
+            if let Some(fields) = payload.as_object_mut() {
+                if branches == NAMED_BRANCHES {
+                    fields.insert("branches".into(), json!(NAMED_BRANCHES));
+                } else {
+                    fields.remove("branches");
+                }
+            }
+        }
+        _ => return Err(Error::new("`branches` is \"session\" or \"named\"")),
+    }
+    Ok(payload)
+}
+
+/// How a request for a repository says where the session pushes, for whoever approves it.
+pub fn branches_said(payload: &Value) -> &'static str {
+    if payload["branches"] == NAMED_BRANCHES {
+        ", naming its own branches (each granted by a person; no `sloppod/*`)"
+    } else {
+        ", pushing its session branch"
     }
 }

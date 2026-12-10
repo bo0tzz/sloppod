@@ -63,9 +63,10 @@ impl ProposalKind for ActAsOwner {
 
     fn summary(&self, payload: &Value) -> String {
         format!(
-            "acting as {} on {}",
+            "acting as {} on {}{}",
             payload["login"].as_str().unwrap_or("the user"),
-            payload["repo"].as_str().unwrap_or_default()
+            payload["repo"].as_str().unwrap_or_default(),
+            super::repo_access::branches_said(payload)
         )
     }
 
@@ -87,6 +88,7 @@ impl ProposalKind for ActAsOwner {
                         "type": "string",
                         "description": "Why the GitHub App can't do it, and what you need it for; shown to the user"
                     },
+                    "branches": super::repo_access::BRANCHES_PARAM.clone(),
                 },
                 "required": ["repo", "reason"],
             }),
@@ -134,13 +136,14 @@ impl ProposalKind for ActAsOwner {
                 "none of the user's GitHub tokens reach {wanted}; tell them, if acting as them is what you need"
             )));
         };
-        Ok(json!({
+        let payload = json!({
             "repo": repo,
             "reason": arguments["reason"].as_str().unwrap_or_default(),
             "branch": session_branch(id),
             "credential": token.id.to_string(),
             "login": token.config("login").unwrap_or_default(),
-        }))
+        });
+        super::repo_access::with_branches(&payload, &arguments)
     }
 
     async fn detail(&self, session: &SessionContext, _payload: &Value) -> Result<Value> {
@@ -160,7 +163,7 @@ impl ProposalKind for ActAsOwner {
     }
 
     fn edit(&self, payload: &Value, edits: &Value) -> Result<Value> {
-        let mut edited = payload.clone();
+        let mut edited = super::repo_access::with_branches(payload, edits)?;
         if let Some(credential) = edits.get("credential") {
             let credential = credential
                 .as_str()
@@ -179,13 +182,14 @@ impl ProposalKind for ActAsOwner {
         payload: &Value,
     ) -> Result<Value> {
         let (token, repo) = self.token(&session.owner, payload).await?;
-        grant_repo_as(&self.db, session, &repo, &token)
+        let branches = payload["branches"].as_str();
+        grant_repo_as(&self.db, session, &repo, &token, branches)
             .await
             .map_err(err)?;
         let session_id: Uuid = session.session_id.parse().map_err(err)?;
         // Who it ended up acting as, which an edit picking another token changed.
         Ok(json!({
-            "message": repo_granted_as(&repo, &token, session_id),
+            "message": repo_granted_as(&repo, &token, session_id, branches),
             "login": token.config("login").unwrap_or_default(),
         }))
     }

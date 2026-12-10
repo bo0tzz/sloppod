@@ -277,7 +277,7 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
       const on = graph
         ? ` on ${graph} at ${payloadText(params.level)}`
         : branch
-          ? ` to push ${branch} on ${payloadText(params.repo)}${typeof params.pull === 'number' ? ` (#${params.pull})` : ''}${params.force === true ? ', with force-push' : ''}`
+          ? ` to push ${branch} on ${payloadText(params.repo)}${typeof params.pull === 'number' ? ` (#${params.pull})` : ''}${params.exists === false ? ', a new branch' : params.exists === true && typeof params.pull !== 'number' ? ', a branch that exists already' : ''}${params.force === true ? ', with force-push' : ''}`
           : '';
       return {
         label: 'Grant request',

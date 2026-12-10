@@ -553,8 +553,9 @@ const WRAPPING_UP: &str = "Autopilot runs this session while the user is away, u
 pub use sloppod_db::db::linked_work as linked;
 
 /// Where a wrap-up says the work is: `repo` and `branch` as the session named them, or its first writable repository
-/// and session branch. A granted branch is the repository's it's granted on, which `repo` names when there's more than
-/// one; the session's own branch names are the same in every repository, so those stay with the first.
+/// and its own branch there (`names::own_branches`, when there's exactly one). A granted branch is the repository's
+/// it's granted on, which `repo` names when there's more than one; the session's own branch names are the same in
+/// every repository where it has a session branch, so those stay with the first.
 fn wrapped_on<'a>(
     session: &'a SessionContext,
     named: Option<String>,
@@ -570,16 +571,24 @@ fn wrapped_on<'a>(
         None => first.clone(),
     };
     let (pushed, branch) = match branch {
-        None => (pushed.clone(), pushed.as_ref().map(|p| p.branch.to_owned())),
+        None => {
+            let own = pushed.as_ref().and_then(|p| {
+                match sloppod_github::names::own_branches(session, p.repo).as_slice() {
+                    [only] => Some((*only).to_owned()),
+                    _ => None,
+                }
+            });
+            (pushed.clone(), own)
+        }
         Some(branch) => {
             let Some(own) = pushed.as_ref() else {
                 return Err("this session can't push to a repository".into());
             };
-            let refused = || {
-                format!(
-                    "`branch` is your session branch, {}, one named after it or a branch granted to you",
-                    own.branch
-                )
+            let refused = || match own.branch {
+                Some(own) => format!(
+                    "`branch` is your session branch, {own}, one named after it or a branch granted to you"
+                ),
+                None => format!("`branch` is a branch granted to you on {}", own.repo),
             };
             if named.is_some() {
                 if sloppod_github::names::may_push(session, own.repo, &branch).is_none() {

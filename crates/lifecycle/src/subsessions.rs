@@ -5,7 +5,9 @@ use opentelemetry::KeyValue;
 use opentelemetry::trace::SpanContext;
 use serde_json::{Value, json};
 use sloppod_base::locks::{Held, LOCKS, Locks};
-use sloppod_contracts::{Grant, READ_WRITE, capability, operation, same_repo};
+use sloppod_contracts::{
+    Grant, NAMED_BRANCHES, READ_WRITE, SessionContext, capability, operation, same_repo,
+};
 use sloppod_protocol::api::{Phase, ProposalStatus, Session, SessionKind};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -91,7 +93,20 @@ fn child_grants(
                 crate::work::agent::inherited(&mut grant);
             }
             if grant.capability == capability::REPO {
-                if let Some(branch) = grant.param("branch").map(str::to_owned) {
+                if grant.param("branches") == Some(NAMED_BRANCHES) {
+                    // Where branches are named, the child asks for its own (ADR 2, 2026-12-10), starting from the
+                    // parent's own one if it has exactly one.
+                    let repo = grant.param("repo").unwrap_or_default().to_owned();
+                    let parent = SessionContext {
+                        session_id: String::new(),
+                        owner: String::new(),
+                        grants: parent.to_vec(),
+                        role: Default::default(),
+                    };
+                    if let [only] = crate::github::names::own_branches(&parent, &repo).as_slice() {
+                        grant.params["from"] = json!(only);
+                    }
+                } else if let Some(branch) = grant.param("branch").map(str::to_owned) {
                     grant.params["branch"] = json!(format!("{branch}-{}", child_name(child)));
                     grant.params["from"] = json!(branch);
                 }
@@ -709,6 +724,36 @@ mod tests {
             child_model(Some("opus"), Some("haiku"), sonnet(), None).as_deref(),
             Some("opus")
         );
+    }
+
+    #[test]
+    fn where_branches_are_named_a_child_asks_for_its_own() {
+        let repo = grant(
+            capability::REPO,
+            json!({"repo": "o/r", "access": "rw", "branches": "named"}),
+        );
+        let feat = grant(
+            capability::BRANCH,
+            json!({"repo": "o/r", "branch": "feat/x", "force": false, "exists": false}),
+        );
+        let child = Uuid::parse_str("0123456789abcdef0123456789abcdef").unwrap();
+        let kept = child_grants(&[repo.clone(), feat.clone()], None, child, false);
+        // No `sloppod/*` branch, and the parent's branch stays the parent's: the child starts from it.
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].param("branch"), None);
+        assert_eq!(kept[0].param("branches"), Some("named"));
+        assert_eq!(kept[0].param("from"), Some("feat/x"));
+        // With no branch of the parent's, or several, it starts from the default branch.
+        let other = grant(
+            capability::BRANCH,
+            json!({"repo": "o/r", "branch": "feat/y", "force": false, "exists": false}),
+        );
+        for parent in [vec![repo.clone()], vec![repo, feat, other]] {
+            assert_eq!(
+                child_grants(&parent, None, child, false)[0].param("from"),
+                None
+            );
+        }
     }
 
     #[test]

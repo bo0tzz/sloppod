@@ -114,6 +114,31 @@ impl GrantRequest {
                 ));
             }
         }
+        // Where the session names its branches, whoever approves sees whether the branch is there already, and so
+        // whether they'd let it push to existing work; one that isn't becomes the session's own. A raise to force-push
+        // keeps what the grant it raises found, since by then the session has pushed the branch.
+        if session.names_branches(wanted) {
+            let branch = asked["branch"].as_str().unwrap_or_default().to_owned();
+            let id: Uuid = session.session_id.parse().map_err(err)?;
+            let held = db::live_branch_grant(&self.db, id, wanted, &branch)
+                .await
+                .map_err(err)?;
+            asked["exists"] = match held {
+                Some((_, held)) => json!(held["exists"] != false),
+                None if asked["pull"].is_u64() => json!(true),
+                None => {
+                    let Some(own) = session.writable_repo_for(wanted) else {
+                        return Err(Error::new(format!(
+                            "`repo` is a repository this session can push to, and it can't push to {wanted:?}"
+                        )));
+                    };
+                    let app = super::github_for(&self.credentials, session, own.repo).await?;
+                    json!(app.branch_exists(own.repo, &branch).await.map_err(|e| {
+                        Error::new(format!("couldn't look `{branch}` up on {}: {e}", own.repo))
+                    })?)
+                }
+            };
+        }
         Ok(asked)
     }
 }
@@ -179,7 +204,12 @@ impl ProposalKind for GrantRequest {
                 } else {
                     ""
                 };
-                format!(" `{branch}` on {repo}{pull}{force}")
+                let exists = match params["exists"].as_bool() {
+                    Some(true) if pull.is_empty() => ", a branch that exists already",
+                    Some(false) => ", a new branch",
+                    _ => "",
+                };
+                format!(" `{branch}` on {repo}{pull}{exists}{force}")
             }
             _ => String::new(),
         };

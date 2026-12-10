@@ -2098,3 +2098,96 @@ async fn a_session_asks_for_a_branch_or_a_pull_requests_head(db: PgPool) {
         assert!(refusal.contains(why), "{params}: {refusal}");
     }
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn where_a_session_names_its_branches_each_is_asked_for_and_one_sessions(db: PgPool) {
+    use crate::github::names::{MayPush, is_own_branch, may_push, writable_repo_params};
+    use sloppod_contracts::{Grant, NAMED_BRANCHES, ProposalKind};
+
+    let credentials = grant_credentials(&db).await;
+    let (fake, app) = crate::github::tests::fake_github().await;
+    fake.set_head("feat/there", "abc1234");
+    credentials
+        .add_github_client("dev", crate::credentials::GITHUB_APP, json!({}), app)
+        .await;
+    let kind = crate::proposals::GrantRequest::new(db.clone(), credentials.clone());
+    let (id, other) = (session(&db, "dev").await, session(&db, "dev").await);
+    for session in [id, other] {
+        let params = writable_repo_params("o/r", session, Some(NAMED_BRANCHES)).unwrap();
+        db::add_grant(&db, session, &Grant::new("repo", params))
+            .await
+            .unwrap();
+    }
+    let context = |of: Uuid| {
+        let db = &db;
+        async move { db::get_session(db, of).await.unwrap().unwrap().context() }
+    };
+    let ask = |of: Uuid, params: Value| {
+        let (kind, context) = (&kind, &context);
+        async move {
+            kind.prepare(
+                &context(of).await,
+                json!({"capability": "branch", "params": params, "reason": "the feature"}),
+            )
+            .await
+        }
+    };
+
+    // Nothing is pushed before a branch is granted, and never a `sloppod/*` one.
+    let session_branch = crate::github::names::session_branch(id);
+    assert_eq!(may_push(&context(id).await, "o/r", &session_branch), None);
+    let refusal = ask(id, json!({"repo": "o/r", "branch": session_branch}))
+        .await
+        .unwrap_err();
+    assert!(
+        refusal.0.contains("names its own branches"),
+        "{}",
+        refusal.0
+    );
+
+    // A new branch says so, and once granted it's the session's own work.
+    let new = ask(id, json!({"repo": "o/r", "branch": "feat/x"}))
+        .await
+        .unwrap();
+    assert_eq!(new["params"]["exists"], json!(false));
+    assert!(
+        kind.summary(&new).contains("a new branch"),
+        "{}",
+        kind.summary(&new)
+    );
+    kind.execute(&context(id).await, Uuid::now_v7(), &new)
+        .await
+        .unwrap();
+    assert_eq!(
+        may_push(&context(id).await, "o/r", "feat/x"),
+        Some(MayPush { force: false })
+    );
+    assert!(is_own_branch(&context(id).await, "o/r", "feat/x"));
+    // Raised to force-push, by then it's on GitHub, but it stays the session's own.
+    fake.set_head("feat/x", "def5678");
+    let forced = ask(
+        id,
+        json!({"repo": "o/r", "branch": "feat/x", "force": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(forced["params"]["exists"], json!(false));
+
+    // One that's there already says so, so whoever approves sees they'd push to existing work.
+    let there = ask(id, json!({"repo": "o/r", "branch": "feat/there"}))
+        .await
+        .unwrap();
+    assert_eq!(there["params"]["exists"], json!(true));
+    assert!(kind.summary(&there).contains("exists already"));
+
+    // Another session can't have a branch this one holds.
+    let held = ask(other, json!({"repo": "o/r", "branch": "feat/x"}))
+        .await
+        .unwrap_err();
+    assert!(held.0.contains("held by another session"), "{}", held.0);
+    assert!(
+        ask(other, json!({"repo": "o/r", "branch": "feat/other"}))
+            .await
+            .is_ok()
+    );
+}

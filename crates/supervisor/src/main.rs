@@ -1149,7 +1149,10 @@ async fn prepare(
                 .await
                 .is_err()
             {
-                let remote_branch = format!("refs/heads/{}", repo.branch);
+                let Some(branch) = &repo.branch else {
+                    bail!("couldn't fetch {commit}, and there's no branch to fetch it with");
+                };
+                let remote_branch = format!("refs/heads/{branch}");
                 run_cmd(
                     &env,
                     &repo.path,
@@ -1292,29 +1295,39 @@ async fn is_whole(env: &[(String, String)], repo: &Repo) -> bool {
 
 /// Puts the checkout on the session's branch: the branch itself if the origin has it, else a new one from `from` if
 /// that's given and there, else from the origin's default branch. `copied` says the directory is a copy of another
-/// session's checkout, whose own branch `HEAD` is, so the default branch is fetched rather than assumed.
+/// session's checkout, whose own branch `HEAD` is, so the default branch is fetched rather than assumed. A session that
+/// names its own branches (ADR 2, 2026-12-10) has none yet: its checkout is left on `from`, detached, or the default
+/// branch, and it checks out a branch once one is granted.
 async fn check_out_session_branch(
     env: &[(String, String)],
     repo: &Repo,
     copied: bool,
 ) -> anyhow::Result<()> {
-    let remote_branch = format!("refs/heads/{}", repo.branch);
-    let exists = Command::new("git")
-        .envs(env.iter().cloned())
-        .current_dir(&repo.path)
-        .args([
-            "ls-remote",
-            "--exit-code",
-            "--heads",
-            "origin",
-            &remote_branch,
-        ])
-        .stdout(Stdio::null())
-        .status()
-        .await?
-        .success();
-    let start = if exists {
-        run_cmd(env, &repo.path, "git", &["fetch", "origin", &remote_branch]).await?;
+    let exists = match &repo.branch {
+        Some(branch) => Command::new("git")
+            .envs(env.iter().cloned())
+            .current_dir(&repo.path)
+            .args([
+                "ls-remote",
+                "--exit-code",
+                "--heads",
+                "origin",
+                &format!("refs/heads/{branch}"),
+            ])
+            .stdout(Stdio::null())
+            .status()
+            .await?
+            .success(),
+        None => false,
+    };
+    let start = if let (true, Some(branch)) = (exists, &repo.branch) {
+        run_cmd(
+            env,
+            &repo.path,
+            "git",
+            &["fetch", "origin", &format!("refs/heads/{branch}")],
+        )
+        .await?;
         "FETCH_HEAD"
     } else {
         let from = match &repo.from {
@@ -1337,13 +1350,28 @@ async fn check_out_session_branch(
             "HEAD"
         }
     };
-    run_cmd(
-        env,
-        &repo.path,
-        "git",
-        &["checkout", "-f", "-B", &repo.branch, start],
-    )
-    .await
+    match &repo.branch {
+        Some(branch) => {
+            run_cmd(
+                env,
+                &repo.path,
+                "git",
+                &["checkout", "-f", "-B", branch, start],
+            )
+            .await
+        }
+        // A fresh clone is on the default branch already.
+        None if start == "HEAD" => Ok(()),
+        None => {
+            run_cmd(
+                env,
+                &repo.path,
+                "git",
+                &["checkout", "-f", "--detach", start],
+            )
+            .await
+        }
+    }
 }
 
 /// Git's half-finished operations, which a forced checkout leaves in place.
@@ -1435,8 +1463,8 @@ async fn reset_copied_checkout(env: &[(String, String)], repo: &Repo) -> anyhow:
         &["for-each-ref", "--format=%(refname)", "refs/heads"],
     )
     .await?;
-    let own = format!("refs/heads/{}", repo.branch);
-    for branch in branches.lines().filter(|b| *b != own) {
+    let own = repo.branch.as_ref().map(|b| format!("refs/heads/{b}"));
+    for branch in branches.lines().filter(|b| own.as_deref() != Some(*b)) {
         run_cmd(env, &repo.path, "git", &["update-ref", "-d", branch]).await?;
     }
     run_cmd(
@@ -1950,7 +1978,7 @@ mod copied_workspace_tests {
     fn repo_for(origin: &Path, repo: &Path, branch: &str, from: Option<&str>) -> Repo {
         Repo {
             clone_url: origin.to_str().unwrap().to_owned(),
-            branch: branch.to_owned(),
+            branch: Some(branch.to_owned()),
             path: repo.to_str().unwrap().to_owned(),
             commit: None,
             from: from.map(str::to_owned),
@@ -2106,6 +2134,55 @@ mod copied_workspace_tests {
         assert_eq!(
             std::fs::read_to_string(repo.join("tracked")).unwrap(),
             "feature\n"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn where_the_session_names_its_branches_a_checkout_has_none_of_its_own() {
+        let root = scratch("copied-named");
+        let (origin, repo, env) = parent_checkout(&root).await;
+        git(&env, &origin, &["checkout", "feature"]).await;
+        std::fs::write(origin.join("tracked"), "feature\n").unwrap();
+        git(&env, &origin, &["commit", "-am", "feature"]).await;
+        let mut spec = repo_for(&origin, &repo, "unused", Some("feature"));
+        spec.branch = None;
+
+        reset_copied_checkout(&env, &spec).await.unwrap();
+
+        // On the parent's branch, detached: no `sloppod/*` branch, and none of the parent's.
+        assert_eq!(
+            std::fs::read_to_string(repo.join("tracked")).unwrap(),
+            "feature\n"
+        );
+        assert_eq!(
+            out(&env, &repo, &["branch", "--show-current"]).await.trim(),
+            ""
+        );
+        assert_eq!(
+            out(
+                &env,
+                &repo,
+                &["for-each-ref", "--format=%(refname)", "refs/heads"]
+            )
+            .await
+            .trim(),
+            ""
+        );
+
+        // A fresh clone stays on the default branch.
+        let fresh = root.join("fresh");
+        let mut spec = repo_for(&origin, &fresh, "unused", None);
+        spec.branch = None;
+        git(&env, &origin, &["checkout", "main"]).await;
+        clone_checkout(&env, root.to_str().unwrap(), &spec)
+            .await
+            .unwrap();
+        assert_eq!(
+            out(&env, &fresh, &["branch", "--show-current"])
+                .await
+                .trim(),
+            "main"
         );
         std::fs::remove_dir_all(&root).unwrap();
     }

@@ -2,7 +2,7 @@
 //! while the user writes it (#232), edited by them, and checked when the session is created.
 
 use serde_json::{Value, json};
-use sloppod_contracts::{Grant, READ_WRITE, capability, find_repo};
+use sloppod_contracts::{Grant, capability, find_repo};
 use uuid::Uuid;
 
 use sloppod_protocol::api::StartingGrant;
@@ -68,7 +68,7 @@ pub fn grants(
     if let Some(repo) = repo {
         grants.push(Grant::new(
             capability::REPO,
-            json!({"repo": repo, "access": READ_WRITE, "branch": crate::github::names::session_branch(session)}),
+            crate::github::names::writable_repo_params(repo, session, None)?,
         ));
     }
     Ok(grants)
@@ -290,7 +290,11 @@ fn build(
                 }) {
                     return Err(format!("{found} is in the starting set twice"));
                 }
-                let mut params = json!({"repo": found, "access": READ_WRITE, "branch": crate::github::names::session_branch(session)});
+                let mut params = crate::github::names::writable_repo_params(
+                    &found,
+                    session,
+                    want.params["branches"].as_str(),
+                )?;
                 if let Some(token) = token {
                     params["credential"] = json!(token.id.to_string());
                     params["as"] = json!(token.config("login").unwrap_or_default());
