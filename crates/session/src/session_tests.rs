@@ -3959,6 +3959,35 @@ async fn a_session_parked_while_a_limit_came_to_nothing_is_woken_for_what_queued
     assert_eq!(*woken.lock().unwrap(), [h.id]);
 }
 
+/// As a digest held after its autopilot run is: parked while it waits, its wait isn't dropped, and the reset wakes it.
+#[tokio::test]
+async fn a_session_parked_while_it_waits_for_its_limit_is_woken_at_the_reset() {
+    let mut h = Harness::ready().await;
+    let reset = chrono::Utc::now() + chrono::Duration::hours(2);
+    h.hub.set_limit_hit(Arc::new(move |_| {
+        Box::pin(async move { limits::Next::Wait(Some(reset)) })
+    }));
+    let turn = h.prompt("Write the digest");
+    let request = h.next().await;
+    hit_the_limit(&h, &request).await;
+    assert!(turn.await.unwrap().is_err());
+    let until = limited(&h).await;
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        h.hub.park(h.id, || async { Ok(()) }),
+    )
+    .await
+    .expect("park")
+    .unwrap();
+    assert_eq!(h.hub.limited_until(h.id).await, Some(until));
+    let mut woken = wakes(&h.hub);
+
+    h.hub.resume_after_limit(h.id, until).await;
+    assert_eq!(woken.recv().await, Some((h.id, WakeFor::Message)));
+    assert!(kept_texts(&h).await[0].contains("usage limit"));
+    assert_eq!(h.hub.limited_until(h.id).await, None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_limit_said_again_keeps_the_wait_s_timer() {
     let mut h = Harness::ready().await;

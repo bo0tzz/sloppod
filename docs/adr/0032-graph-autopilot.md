@@ -94,3 +94,9 @@ It's built in steps: settings, runs, slots and the standing approval first, with
 2026-12-07: what an aimed run waits on can be time (ADR 30's note of the same day, time blockers). A needed item that only a time blocker holds is listed as waiting on `time`, with `until`, and shown under "On a date"; a run waiting on one that lets go before its end isn't stuck, since the clock moves it, while one waiting past its end is, as before.
 
 2026-12-08: the end picker shows the estimate too (bo0tzz, 2026-12-08: "When I go to the /work/ autopilot view I'd like a projection of % used there just like I get on the dashboard proposal"). The windows the autopilot API offers as ends carry a `projection`: for each boundary, the caps a suggested run ending there would have, worked out the same way from the account's past week, the graph's slots and its ready items; none past the weekly reset, where the week cap would be the wrong week's. Each option names its estimate, and beside the picker the week left, the picked end's estimate and its "Why" show as on the suggestion.
+
+2026-12-10: held sessions drop their wait for a usage limit's reset, except the digest session, which the reset carries on (bo0tzz, 2026-12-08).
+On 2026-12-08 a run's digest started with the account at its weekly limit, stopped on it in its first turn, and was held at the run's end with its wait dropped, so nothing carried it on and the owner had no digest in the morning, which is what it's for.
+A digest is one short session, and the owner wants that spending: now the hold, and the run's stop, keep the digest's wait, and the reset wakes it as a message would, which lets it go from the run, so it writes the digest just after the reset and finishes.
+The run's own sessions are held as before, with their waits dropped.
+Showing on a session's own page that it's held was left out for now: it shows only in the run's table on the graph's page.

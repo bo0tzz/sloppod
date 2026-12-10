@@ -537,18 +537,23 @@ async fn stop_locked(
             .await?;
         return Ok(true);
     }
-    let sessions: Vec<Uuid> = sqlx::query_scalar(
-        "select id from sessions where autopilot_run = $1 and deleted_at is null",
-    )
-    .bind(run.id)
-    .fetch_all(&state.db)
-    .await?;
-    // A usage limit's reset doesn't carry a held session on.
-    for id in sessions {
+    for id in limits_to_drop(&state.db, &stopped).await? {
         state.hub.drop_limit(id).await;
     }
     park_held(state).await;
     Ok(true)
+}
+
+/// The sessions held to `run` that a usage limit's reset no longer carries on (ADR 32): all but its digest session,
+/// which the reset carries on to write the digest the owner reads after the run.
+pub async fn limits_to_drop(db: &PgPool, run: &Run) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "select id from sessions where autopilot_run = $1 and deleted_at is null and id is distinct from $2",
+    )
+    .bind(run.id)
+    .bind(run.digest_session)
+    .fetch_all(db)
+    .await
 }
 
 /// Writes a run that stopped as a span from its start (#487): the root of its own trace, with the context the sessions
