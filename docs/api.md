@@ -880,8 +880,9 @@ type StandingApproval = {
 ### Hosts
 
 What sessions reach directly, without the authorizer and without credentials, on ports 443 and 80 ([ADR 11](adr/0011-enforcement-at-the-pod-boundary.md), 2026-12-10, #95): the deployment's package hosts (`SLOPPOD_DIRECT_HOSTS`, the chart's `session.directHosts`, or the built-in list without it) for a session holding `packages`; the user's own hosts, for all their sessions whatever they hold; and the host of each `host` grant a session holds.
+A sub-session gets its parent's `host` grants only when the parent names `host` among the grants it passes on, since the child's copy outlives a revoke of the parent's.
 Every acting session of the user's has its egress applied again when their hosts change, so a host added reaches them at once and one removed is refused again at once, unless a session holds a `host` grant of it, which is revoked from its grants list like any other.
-A host is one name: lowercase letters, digits and dashes in at least two labels (stored lowercase, without a trailing dot), not a URL, port, pattern or address; not a name only a local network or the cluster answers (ending in `.local`, `.localhost`, `.internal`, `.svc`, `.home`, `.lan` or `.arpa`); and not one a request policy handles (GitHub's, the model APIs'), which is reached through its capability with its credentials.
+A host is one name: lowercase letters, digits and dashes in at least two labels (stored lowercase, without a trailing dot), not a URL, port, pattern or address; not a name only a local network or the cluster answers (ending in `.local`, `.localhost`, `.internal`, `.svc`, `.home`, `.lan` or `.arpa`, or under the cluster's domain, `SLOPPOD_CLUSTER_DOMAIN`); and not one a request policy handles (GitHub's, the model APIs'), which is reached through its capability with its credentials.
 Those are `400`.
 A host a policy handles is never applied as a direct one, whatever was stored.
 

@@ -399,13 +399,36 @@ pub fn direct_host(raw: &str, reserved: &[String]) -> Result<String, String> {
             "{host} is a name only a local network or the cluster answers, which sessions don't reach"
         ));
     }
-    if reserved.iter().any(|r| r.eq_ignore_ascii_case(&host)) {
+    if is_reserved(reserved, &host) {
         return Err(format!(
-            "{host} is reached through a capability of its own, with its credentials and rules (`list_grants` says \
-             which), never directly"
+            "{host} is never reached directly: it's the cluster's, or reached through a capability of its own, with \
+             its credentials and rules (`list_grants` says which)"
         ));
     }
     Ok(host)
+}
+
+/// What no host reaches directly: the hosts the request policies handle (`policy_hosts`), and every name under the
+/// cluster's domain, as `**.<domain>`.
+pub fn reserved_hosts(policy_hosts: Vec<String>, cluster_domain: &str) -> Vec<String> {
+    let mut reserved = policy_hosts;
+    let domain = cluster_domain.trim_matches('.');
+    if !domain.is_empty() {
+        reserved.push(format!("**.{domain}"));
+    }
+    reserved
+}
+
+/// Whether `host` is one of `reserved`: a name exactly, or under the domain of a `**.` entry, or that domain itself.
+fn is_reserved(reserved: &[String], host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    reserved.iter().any(|r| match r.strip_prefix("**.") {
+        Some(domain) => {
+            let domain = domain.to_ascii_lowercase();
+            host == domain || host.ends_with(&format!(".{domain}"))
+        }
+        None => r.eq_ignore_ascii_case(&host),
+    })
 }
 
 /// The hosts a session reaches directly (ADR 11): the deployment's package hosts (`deployment`) when it holds a
@@ -436,9 +459,7 @@ pub fn direct_hosts(
         .chain(owner.iter().map(String::as_str))
         .chain(granted)
     {
-        if !hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
-            && !reserved.iter().any(|r| r.eq_ignore_ascii_case(host))
-        {
+        if !hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) && !is_reserved(reserved, host) {
             hosts.push(host.to_owned());
         }
     }
@@ -451,7 +472,7 @@ mod tests {
 
     #[test]
     fn a_direct_host_is_one_public_name_no_policy_handles() {
-        let reserved = ["api.github.com".to_owned()];
+        let reserved = reserved_hosts(vec!["api.github.com".to_owned()], "k8s.example.net");
         let host = |raw: &str| direct_host(raw, &reserved);
         assert_eq!(host(" Git.Sable.moe. ").as_deref(), Ok("git.sable.moe"));
         assert_eq!(
@@ -471,6 +492,8 @@ mod tests {
             "-bad.example.com",
             "under_score.example.com",
             "API.GitHub.com",
+            "k8s.example.net",
+            "sloppod.sloppod.svc.k8s.example.net",
         ] {
             assert!(host(refused).is_err(), "{refused}");
         }

@@ -1367,7 +1367,7 @@ async fn announce(state: &AppState, kind: &dyn ProposalKind, carried: Carried) {
         .as_ref()
         .is_some_and(|result| result["owner_hosts_changed"] == true)
     {
-        lifecycle::owner_hosts_changed(state, &session.owner).await;
+        lifecycle::owner_hosts_changed(state, &session.owner);
     }
     if changed_grants(&proposal) {
         lifecycle::follow_grants(state, session_id).await;

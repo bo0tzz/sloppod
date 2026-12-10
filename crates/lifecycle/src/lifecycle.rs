@@ -282,23 +282,38 @@ pub async fn direct_hosts(
         session,
         &state.config.direct_hosts,
         &owner,
-        &state.policies.hosts(),
+        &reserved_hosts(state),
     ))
+}
+
+/// What no host reaches directly ([`crate::grants::reserved_hosts`]): the request policies' hosts and the cluster's names.
+pub fn reserved_hosts(state: &AppState) -> Vec<String> {
+    crate::grants::reserved_hosts(state.policies.hosts(), &state.config.cluster_domain)
 }
 
 /// After the hosts `owner` lets all their sessions reach changed: each of their acting sessions' egress follows at
 /// once, through the enforcer. The others get theirs when they're placed.
-pub async fn owner_hosts_changed(state: &AppState, owner: &str) {
-    match db::owner_acting_session_ids(&state.db, owner).await {
-        Ok(ids) => {
-            for id in ids {
-                reapply_egress(state, id);
+pub fn owner_hosts_changed(state: &AppState, owner: &str) {
+    // Listed until it works, like each session's own reapply: a change that committed has to reach the pods.
+    let (state, owner) = (state.clone(), owner.to_owned());
+    tokio::spawn(async move {
+        let mut wait = std::time::Duration::from_secs(5);
+        loop {
+            match db::owner_acting_session_ids(&state.db, &owner).await {
+                Ok(ids) => {
+                    for id in ids {
+                        reapply_egress(&state, id);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(%owner, error = %e, "listing the sessions whose egress follows the owner's hosts; trying again");
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(std::time::Duration::from_secs(60));
+                }
             }
         }
-        Err(e) => {
-            tracing::warn!(%owner, error = %e, "listing the sessions whose egress follows the owner's hosts")
-        }
-    }
+    });
 }
 
 /// Applies the egress policy an acting session's grants call for, from its grants, phase and links as they are when

@@ -602,7 +602,7 @@ async fn add_grant(
         capability,
         &body.params,
         defined,
-        &state.policies.hosts(),
+        &lifecycle::reserved_hosts(&state),
     )
     .await?
     {
@@ -1688,14 +1688,14 @@ async fn add_host(
     User(user): User,
     Json(body): Json<NewHost>,
 ) -> ApiResult<impl IntoResponse> {
-    let host =
-        crate::grants::direct_host(&body.host, &state.policies.hosts()).map_err(bad_request)?;
+    let host = crate::grants::direct_host(&body.host, &lifecycle::reserved_hosts(&state))
+        .map_err(bad_request)?;
     if !db::add_owner_host(&state.db, &user, &host, None).await? {
         return Err(ApiError::conflict(format!(
             "your sessions reach {host} already"
         )));
     }
-    lifecycle::owner_hosts_changed(&state, &user).await;
+    lifecycle::owner_hosts_changed(&state, &user);
     Ok((
         StatusCode::CREATED,
         Json(db::owner_hosts(&state.db, &user).await?),
@@ -1712,7 +1712,7 @@ async fn remove_host(
     if !db::remove_owner_host(&state.db, &user, &host.to_ascii_lowercase()).await? {
         return Err(not_found());
     }
-    lifecycle::owner_hosts_changed(&state, &user).await;
+    lifecycle::owner_hosts_changed(&state, &user);
     Ok(StatusCode::NO_CONTENT)
 }
 
