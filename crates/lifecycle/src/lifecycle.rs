@@ -594,9 +594,12 @@ pub async fn purge_deleted(state: &AppState) {
         |session, _| async move {
             // Left begun when cleanup fails, so the next sweep tries again.
             let purged = match remove_session(state, &session).await {
-                Ok(()) => db::finish_purge(&state.db, session.id)
-                    .await
-                    .map_err(Into::into),
+                Ok(()) => match delete_shown(state, session.id).await {
+                    Ok(()) => db::finish_purge(&state.db, session.id)
+                        .await
+                        .map_err(Into::into),
+                    Err(e) => Err(e),
+                },
                 Err(e) => Err(e),
             };
             if let Err(e) = purged {
@@ -605,6 +608,17 @@ pub async fn purge_deleted(state: &AppState) {
         },
     )
     .await;
+}
+
+/// Deletes a purged session's shown files (ADR 34): their copies, then their records. A copy left behind is swept once
+/// its record has gone.
+async fn delete_shown(state: &AppState, session: Uuid) -> anyhow::Result<()> {
+    let prefix = sloppod_contracts::blob::BlobKey::shown_by(session);
+    for entry in state.blobs.list(&prefix).await? {
+        state.blobs.delete(&entry.key).await?;
+    }
+    sloppod_db::shown::delete_session(&state.db, session).await?;
+    Ok(())
 }
 
 /// Parks a session (ADR 5): its pod ends, and its volume, transcript, branch, grants and keys stay. `why` is recorded

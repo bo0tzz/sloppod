@@ -56,6 +56,9 @@ const sessions = new Map();
 const proposals = new Map();
 /** What agents highlighted for the user (#439), by id. */
 const highlights = new Map();
+/** The files agents showed (ADR 34), and their bytes. */
+const shownFiles = new Map();
+const shownBytes = new Map();
 /** Sessions' waits (`wait_for`, #72) by id; `/_mock/wait` sets one, as the agent would. */
 const waits = new Map();
 /** Secrets agents asked for with `request_secret` (ADR 36), by id. */
@@ -976,6 +979,36 @@ async function agentScript(session, turn, prompt) {
     return;
   }
 
+  // The agent shows files (ADR 34): `Show: <path>, <path>, …`, each a `show_user` call; a `.png` is an image, anything
+  // else a file to download. With `Show (retract): <path> | <reason>` it shows one, then takes it back (`retract_shown`).
+  if (/^show( \(retract\))?:/i.test(prompt)) {
+    const [list, reason] = prompt.replace(/^show( \(retract\))?:\s*/i, '').split('|').map((t) => t.trim());
+    let last;
+    for (const path of list.split(',').map((p) => p.trim())) {
+      await step(1);
+      const id = randomUUID();
+      tool({ toolCallId: id, title: 'mcp__sloppod__show_user', kind: 'other', status: 'pending', rawInput: { path } });
+      await step(1);
+      last = createShown(session, path);
+      update(id, {
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: `Shown (shown ${last.id}). It's a card in the chat that the user can open or download; nothing waits on it.` } }],
+      });
+    }
+    if (reason !== undefined) {
+      await step(1);
+      const retractId = randomUUID();
+      tool({ toolCallId: retractId, title: 'mcp__sloppod__retract_shown', kind: 'other', status: 'pending', rawInput: { id: last.id, reason } });
+      await step(1);
+      Object.assign(last, { retracted_at: now(), retraction_reason: reason, kept: false });
+      update(retractId, { status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Retracted.' } }] });
+      await say('I took that file back.');
+      return;
+    }
+    await say('Those are the files.');
+    return;
+  }
+
   // The agent gives the user text to copy (#53): `Copy: <label> | <text>`, `\n` in the text standing for a line break.
   // With `Copy (retract): <label> | <text> | <reason>` it then takes it back (`retract_clipboard`).
   if (/^copy( \(retract\))?:/i.test(prompt)) {
@@ -1830,6 +1863,27 @@ function createStack(session) {
 function publicProposal(proposal) {
   const { diff: _diff, commits: _commits, layers: _layers, current: _current, interdiff: _interdiff, ...rest } = proposal;
   return rest;
+}
+
+/** A one-pixel PNG: what the mock's shown images are. */
+const SHOWN_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==', 'base64');
+
+/** The agent's `show_user` tool (ADR 34): a record per session and path, with its bytes, as the runtime keeps. */
+function createShown(session, path) {
+  const name = path.split('/').pop();
+  const image = name.endsWith('.png');
+  const bytes = image ? SHOWN_PNG : Buffer.from(`The contents of ${name}\n`);
+  const existing = [...shownFiles.values()].find((f) => f.session_id === session.data.id && f.path === path && !f.retracted_at);
+  const file = existing ?? { id: randomUUID(), session_id: session.data.id, path, name, created_at: now() };
+  Object.assign(file, {
+    size: bytes.length,
+    content_type: image ? 'image/png' : name.endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream',
+    read_at: now(),
+    kept: true,
+  });
+  shownFiles.set(file.id, file);
+  shownBytes.set(file.id, bytes);
+  return file;
 }
 
 /** The agent's `highlight` tool: kept with the session, the session's UIs told, and what it waits on changes. */
@@ -2692,6 +2746,25 @@ async function handleApi(req, res, url) {
       Object.assign(request, { state: 'declined', closed_at: now(), reason: reason || undefined });
       broadcastSecretRequest(request);
       return json(res, 200, request);
+    }
+    if (parts.length === 3 && parts[2] === 'shown' && method === 'GET') {
+      return json(res, 200, [...shownFiles.values()].filter((f) => f.session_id === session.data.id));
+    }
+    if (parts.length === 4 && parts[2] === 'shown' && method === 'GET') {
+      const file = shownFiles.get(parts[3]);
+      if (!file || file.session_id !== session.data.id) return json(res, 404, { error: { code: 'not_found', message: 'no such shown file' } });
+      if (file.retracted_at) return json(res, 410, { error: { code: 'gone', message: `the agent took it back: ${file.retraction_reason}` } });
+      const download = url.searchParams.has('download');
+      if (!download && file.content_type !== 'image/png') {
+        return json(res, 415, { error: { code: 'unsupported_type', message: 'only PNG, JPEG, GIF and WebP images show inline' } });
+      }
+      res.writeHead(200, {
+        'content-type': download ? 'application/octet-stream' : file.content_type,
+        'content-disposition': download ? `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}` : 'inline',
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': "default-src 'none'; sandbox",
+      });
+      return res.end(shownBytes.get(file.id));
     }
     if (parts.length === 3 && parts[2] === 'highlights' && method === 'GET') {
       return json(res, 200, [...highlights.values()].filter((h) => h.session_id === session.data.id));

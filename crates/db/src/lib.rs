@@ -20,6 +20,7 @@ pub mod pushes;
 pub mod replicas;
 pub mod secrets;
 pub mod semantic;
+pub mod shown;
 pub mod store;
 pub mod tags;
 #[cfg(any(test, feature = "test-util"))]
