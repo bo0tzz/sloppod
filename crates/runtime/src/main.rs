@@ -565,7 +565,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/mcp", post(mcp::handler).get(mcp::stream))
         .route(
             &format!("{}/{{*path}}", endpoint::PREFIX),
-            any(endpoint::proxy),
+            any(endpoint_proxy),
         )
         .route(
             &format!("{}/v1/{{signal}}", telemetry::PREFIX),
@@ -643,6 +643,17 @@ async fn main() -> anyhow::Result<()> {
     // After the model answers in flight have finished, so their spans go too.
     state.traces.shutdown().await;
     Ok(())
+}
+
+/// A session's request to its endpoint model, which comes to the runtime rather than through the egress authorizer, so
+/// a turn on one doesn't look like egress refused (`SloppodAuthorizerSilent`).
+async fn endpoint_proxy(
+    state: axum::extract::State<AppState>,
+    peer: axum::extract::ConnectInfo<SocketAddr>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    metrics::seen();
+    endpoint::proxy(state, peer, request).await
 }
 
 /// Writes the shared egress listener under the listener job's `lease` (ADR 38); says whether it did, which it doesn't

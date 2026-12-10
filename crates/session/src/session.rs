@@ -23,6 +23,21 @@ use sloppod_base::api_error::ErrorKind;
 use sloppod_db::fanout::{Outbox, Signal};
 use sloppod_db::notices::{Receipt, Saved};
 
+/// When this process last started a turn, in milliseconds since the epoch, or 0. A turn that fails within seconds, as
+/// every turn does while the egress authorizer can't be reached, still leaves its time, where a gauge of sessions in a
+/// turn could miss it.
+static LAST_TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn turn_started() {
+    let now = Utc::now().timestamp_millis().max(0) as u64;
+    LAST_TURN.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// When this process last started a turn, in milliseconds since the epoch, or 0 if it hasn't.
+pub fn last_turn_started() -> u64 {
+    LAST_TURN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone, Debug)]
 pub enum UiEvent {
     /// A notification to forward as-is; `seq` is the event-log position for recorded updates.
@@ -2061,6 +2076,7 @@ impl Hub {
                         match cleared {
                             Ok(()) => {
                                 self.set_phase(id, Phase::Working).await;
+                                turn_started();
                                 Start::Run(agent_session_id, queued)
                             }
                             Err(e) => {
@@ -3053,6 +3069,7 @@ impl Hub {
         };
         let started = (agent.clone(), agent_session_id.clone());
         self.set_phase(id, Phase::Working).await;
+        turn_started();
         Some(started)
     }
 
@@ -5025,6 +5042,7 @@ impl Hub {
                     let held = self.hold(id, &mut state, &queued).await;
                     state.turn_running = true;
                     self.set_phase(id, Phase::Working).await;
+                    turn_started();
                     Some((agent, queued, held))
                 }
                 Some(_) => {
