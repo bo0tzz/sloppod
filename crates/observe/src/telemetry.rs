@@ -78,8 +78,9 @@ pub fn context(
 }
 
 /// The attributes every signal from the session carries, so its tokens, time and tools can be summed by session,
-/// owner, kind, model, work item, or the version of the session prompt and tools it was given (#564). The work items
-/// are those linked when the agent started.
+/// owner, kind, model, work item, or the version of the session prompt and tools it was given (#564). The agent is
+/// told the work items linked when it started; the runtime stamps each export with those linked when it's sent
+/// ([`session_resource`]).
 pub fn resource(
     session: &db::SessionRow,
     work_items: &[Uuid],

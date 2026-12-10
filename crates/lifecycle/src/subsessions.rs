@@ -76,7 +76,11 @@ fn child_grants(
         // Reading other sessions' histories reaches what the user pasted and what was read in their repositories, so
         // only a parent that names it passes it on (#506), and only if it holds it itself.
         // A branch granted to the parent, say someone else's pull request, is the parent's to push unless it passes it on.
-        if capability == capability::HISTORY || capability == capability::BRANCH {
+        // So is a host granted to it: the child's copy outlives a revoke of the parent's, so it goes only where named.
+        if capability == capability::HISTORY
+            || capability == capability::BRANCH
+            || capability == capability::HOST
+        {
             return keep.is_some_and(|keep| keep.iter().any(|k| k == capability));
         }
         crate::capabilities::always_inherited(capability)
@@ -827,6 +831,29 @@ mod tests {
         // A parent that doesn't hold it can't pass it on.
         let without = [grant(capability::MODEL, json!({}))];
         assert_eq!(names(child_grants(&without, None, child, true)), ["model"]);
+    }
+
+    /// A host granted to the parent goes to a child only when the parent names `host`: the child's copy outlives a
+    /// revoke of the parent's.
+    #[test]
+    fn a_child_reaches_its_parents_hosts_only_when_passed_on() {
+        let parent = [
+            grant(capability::MODEL, json!({})),
+            grant(capability::HOST, json!({"host": "git.example.com"})),
+        ];
+        let child = Uuid::parse_str("0123456789abcdef0123456789abcdef").unwrap();
+        let names =
+            |grants: Vec<Grant>| grants.into_iter().map(|g| g.capability).collect::<Vec<_>>();
+        assert_eq!(names(child_grants(&parent, None, child, false)), ["model"]);
+        assert_eq!(
+            names(child_grants(
+                &parent,
+                Some(&["host".to_owned()]),
+                child,
+                false
+            )),
+            ["model", "host"]
+        );
     }
 
     /// A child reads other sessions' histories only when its parent names the grant (#506), and only if the parent holds

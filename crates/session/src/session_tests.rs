@@ -6429,6 +6429,44 @@ async fn a_cancel_before_sending_stops_only_the_turn_it_was_for_after_a_new_link
     edit.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn a_message_while_the_pod_is_not_ready_asks_it_to_try_preparing_again_now() {
+    let mut h = Harness::starting().await;
+    let _prompt = h.prompt("Are you there?");
+    let asked = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(ToSupervisor::RetryLaunch) = h.to_agent.recv().await {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(asked.is_ok(), "the supervisor wasn't asked to try again");
+
+    // Once the agent is up, a message runs, asking nothing of the supervisor.
+    let mut h = Harness::ready().await;
+    h.agent.set_up();
+    let _prompt = h.prompt("Hello");
+    h.next().await;
+    while let Ok(message) = h.to_agent.try_recv() {
+        assert!(!matches!(message, ToSupervisor::RetryLaunch));
+    }
+}
+
+#[tokio::test]
+async fn a_supervisor_is_asked_for_a_fresh_launch_only_until_its_agent_is_up() {
+    let mut h = Harness::starting().await;
+    h.hub.retry_launch(h.id).await;
+    assert!(matches!(
+        h.to_agent.try_recv(),
+        Ok(ToSupervisor::RetryLaunch)
+    ));
+
+    h.agent.set_up();
+    h.hub.retry_launch(h.id).await;
+    assert!(h.to_agent.try_recv().is_err());
+}
+
 #[tokio::test(start_paused = true)]
 async fn when_the_agent_was_last_heard_from_is_shown_to_half_a_minute() {
     let mut h = Harness::ready().await;

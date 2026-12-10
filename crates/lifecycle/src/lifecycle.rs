@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 use sloppod_contracts::capability;
 use sloppod_contracts::{EgressSpec, Grant, PlacementSpec};
 
-use crate::capabilities::Part;
 use crate::memini::MeminiAdmin;
 use crate::placement::{TOKEN_DIR, WORKDIR};
 use crate::pods::SESSION_LABEL;
@@ -238,21 +237,17 @@ async fn record_and_place(
     Ok(row)
 }
 
-/// The egress policy a session's grants call for: the deployment's `direct` package hosts for a grant with an egress
-/// part (`packages`), and every `intercepted` host through its listener, as are the `linked` hosts of links the user
-/// sent it (#507) that it doesn't reach either way already.
+/// The egress policy a session's grants call for: its `direct` hosts ([`direct_hosts`]), and every `intercepted` host
+/// through its listener, as are the `linked` hosts of links the user sent it (#507) that it doesn't reach either way
+/// already.
 pub fn egress_spec(
     session: &db::SessionRow,
     intercepted: Vec<String>,
-    direct: &[String],
+    direct: Vec<String>,
     linked: Vec<String>,
 ) -> EgressSpec {
     let id = session.id.to_string();
-    let direct_hosts = if crate::capabilities::holds(&session.context(), &Part::Egress) {
-        direct.to_vec()
-    } else {
-        Vec::new()
-    };
+    let direct_hosts = direct;
     let linked_hosts = linked
         .into_iter()
         .filter(|host| {
@@ -271,18 +266,70 @@ pub fn egress_spec(
     }
 }
 
+/// The hosts a session reaches directly, as they are now (ADR 11): the deployment's package hosts with `packages`,
+/// the hosts its owner lets all their sessions reach, and its own `host` grants'. What its pod's egress allows, and
+/// what its checks reach as the pod would.
+pub async fn direct_hosts(
+    state: &AppState,
+    session: &sloppod_contracts::SessionContext,
+) -> anyhow::Result<Vec<String>> {
+    let owner: Vec<String> = db::owner_hosts(&state.db, &session.owner)
+        .await?
+        .into_iter()
+        .map(|h| h.host)
+        .collect();
+    Ok(crate::grants::direct_hosts(
+        session,
+        &state.config.direct_hosts,
+        &owner,
+        &reserved_hosts(state),
+    ))
+}
+
+/// What no host reaches directly ([`crate::grants::reserved_hosts`]): the request policies' hosts and the cluster's names.
+pub fn reserved_hosts(state: &AppState) -> Vec<String> {
+    crate::grants::reserved_hosts(state.policies.hosts(), &state.config.cluster_domain)
+}
+
+/// After the hosts `owner` lets all their sessions reach changed: each of their acting sessions' egress follows at
+/// once, through the enforcer. The others get theirs when they're placed.
+pub fn owner_hosts_changed(state: &AppState, owner: &str) {
+    // Listed until it works, like each session's own reapply: a change that committed has to reach the pods.
+    let (state, owner) = (state.clone(), owner.to_owned());
+    tokio::spawn(async move {
+        let mut wait = std::time::Duration::from_secs(5);
+        loop {
+            match db::owner_acting_session_ids(&state.db, &owner).await {
+                Ok(ids) => {
+                    for id in ids {
+                        reapply_egress(&state, id);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(%owner, error = %e, "listing the sessions whose egress follows the owner's hosts; trying again");
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(std::time::Duration::from_secs(60));
+                }
+            }
+        }
+    });
+}
+
 /// Applies the egress policy an acting session's grants call for, from its grants, phase and links as they are when
 /// the write's turn comes (ADR 11). Says whether it did: a session that isn't acting gets none. Run when its pod is
-/// placed, and again when its grants change or the user sends it a link to a new host.
+/// placed, and again when its grants or its owner's hosts change or the user sends it a link to a new host.
 pub async fn apply_egress(state: &AppState, id: Uuid) -> anyhow::Result<bool> {
     state
         .hub
         .apply_egress(id, &*state.enforcer, |session| async move {
             let linked = db::linked_hosts(&state.db, id).await?;
+            let context = session.context();
+            let direct = direct_hosts(state, &context).await?;
             Ok(egress_spec(
                 &session,
-                state.policies.hosts_for(&session.context()),
-                &state.config.direct_hosts,
+                state.policies.hosts_for(&context),
+                direct,
                 linked,
             ))
         })
@@ -305,6 +352,7 @@ pub async fn grants_changed(state: &AppState, id: Uuid, what: &str) {
 pub async fn follow_grants(state: &AppState, id: Uuid) {
     reapply_egress(state, id);
     crate::link::refresh_git_identities(state, id).await;
+    state.hub.retry_launch(id).await;
     state.tool_streams.tools_changed(state, id).await;
     restart_if_due(state, id).await;
     state.hub.broadcast_session(id).await;
@@ -2205,7 +2253,7 @@ mod tests {
             Arc::new(Hosts(&["api.github.com", "github.com"])),
         );
         let direct = ["crates.io".to_owned()];
-        let spec = |grants: &[&str]| {
+        let spec = |grants: &[&str], owner: &[String]| {
             let mut session = crate::db::SessionRow::for_test(uuid::Uuid::new_v4(), "dev");
             let grants: Vec<Grant> = grants
                 .iter()
@@ -2213,25 +2261,32 @@ mod tests {
                     capability::REPO => {
                         Grant::new(name, serde_json::json!({"repo": "o/r", "access": "rw"}))
                     }
+                    capability::HOST => {
+                        Grant::new(name, serde_json::json!({"host": "git.example.com"}))
+                    }
                     _ => Grant::new(name, serde_json::json!({})),
                 })
                 .collect();
             session.set_grants(&grants);
+            let context = session.context();
             let spec = super::egress_spec(
                 &session,
-                policies.hosts_for(&session.context()),
-                &direct,
+                policies.hosts_for(&context),
+                crate::grants::direct_hosts(&context, &direct, owner, &policies.hosts()),
                 Vec::new(),
             );
             (spec.intercepted_hosts, spec.direct_hosts)
         };
 
         assert_eq!(
-            spec(&[capability::MODEL, capability::DOCS]),
+            spec(&[capability::MODEL, capability::DOCS], &[]),
             (vec!["api.anthropic.com".to_owned()], vec![])
         );
         assert_eq!(
-            spec(&[capability::MODEL, capability::GITHUB, capability::REPO]),
+            spec(
+                &[capability::MODEL, capability::GITHUB, capability::REPO],
+                &[]
+            ),
             (
                 vec![
                     "api.anthropic.com".to_owned(),
@@ -2243,14 +2298,25 @@ mod tests {
         );
         // A repository without github reaches no GitHub host: the repository is a param of github.
         assert_eq!(
-            spec(&[capability::MODEL, capability::REPO]),
+            spec(&[capability::MODEL, capability::REPO], &[]),
             (vec!["api.anthropic.com".to_owned()], vec![])
         );
         assert_eq!(
-            spec(&[capability::CODEX, capability::PACKAGES]),
+            spec(&[capability::CODEX, capability::PACKAGES], &[]),
             (vec!["chatgpt.com".to_owned()], vec!["crates.io".to_owned()])
         );
-        assert_eq!(spec(&[]), (vec![], vec![]));
+        assert_eq!(spec(&[], &[]), (vec![], vec![]));
+        // A host granted to the session, and the owner's hosts for all their sessions, with or without packages. One a
+        // policy handles never goes direct, however it was stored.
+        let owner = ["forgejo.example.org".to_owned(), "github.com".to_owned()];
+        assert_eq!(
+            spec(&[capability::HOST], &owner).1,
+            ["forgejo.example.org", "git.example.com"]
+        );
+        assert_eq!(
+            spec(&[capability::PACKAGES], &owner).1,
+            ["crates.io", "forgejo.example.org"]
+        );
         // The listeners' certificate still covers every policy's hosts.
         assert_eq!(policies.hosts().len(), 4);
     }
