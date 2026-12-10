@@ -5770,8 +5770,12 @@ test('grants a session one of the work graphs at a level', async ({ page }) => {
   await createSession(page, 'Fix the build in bo0tzz/sloppod');
   await (await sessionDetails(page)).getByRole('button', { name: 'Manage grants' }).click();
   const grants = page.getByTestId('grants');
-  // With the one graph there is, it started with it; revoked, it can be granted again at a level.
-  await grants.getByTestId('grant-work').getByRole('button', { name: 'Revoke' }).click();
+  // While the user has one graph it starts with it; once other tests in the same worker have made more, it starts
+  // with none. Revoked, it can be granted again at a level.
+  await expect(grants.getByTestId('grant-memory')).toBeVisible();
+  if ((await grants.getByTestId('grant-work').count()) > 0) {
+    await grants.getByTestId('grant-work').getByRole('button', { name: 'Revoke' }).click();
+  }
   await expect(grants.getByTestId('grant-work')).toHaveCount(0);
   const add = grants.getByTestId('add-grant');
   await add.getByRole('combobox', { name: 'Grant' }).click();
