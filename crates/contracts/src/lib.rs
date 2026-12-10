@@ -741,6 +741,12 @@ pub trait PlacementBackend: Send + Sync {
             "growing a session's volume isn't supported by this placement backend",
         ))
     }
+    /// Runs the tool store's installer (ADR 12) on `job` (its JSON), in a pod of its own that alone mounts the store
+    /// read-write, and gives the answer it printed (JSON). The caller runs one at a time across the runtime's
+    /// replicas. Not supported by default, for a backend without a tool store.
+    async fn run_installer(&self, _job: &str) -> Result<String> {
+        Err(Error::new("this placement backend has no tool store"))
+    }
 }
 
 /// A volume the placement backend holds for a session, as the cluster has it.

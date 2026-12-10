@@ -78,6 +78,12 @@ spec:
             - name: SLOPPOD_SESSION_STORAGE_CLASS
               value: {{ . | quote }}
             {{- end }}
+            {{- if .Values.toolStore.enabled }}
+            - name: SLOPPOD_TOOL_STORE_CLAIM
+              value: {{ include "sloppod.fullname" . }}-tool-store
+            - name: SLOPPOD_TOOL_STORE_CACHE_CLAIM
+              value: {{ include "sloppod.fullname" . }}-tool-store-cache
+            {{- end }}
             - name: SLOPPOD_SESSION_STORAGE_MAX_SIZE
               value: {{ .Values.session.storage.maxSize | quote }}
             - name: SLOPPOD_SESSION_PARK_AFTER

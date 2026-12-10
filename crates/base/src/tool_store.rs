@@ -1,0 +1,337 @@
+//! The tool store's installer as a Kubernetes Job (ADR 12): the only pod that mounts the store read-write, with the
+//! store as mise's `installs` and its own download cache, at the paths a session pod has them, so what mise writes
+//! (the rust toolchains' links into `CARGO_HOME` among it) points where a session looks.
+
+use std::time::Duration;
+
+use k8s_openapi::api::batch::v1::Job;
+use k8s_openapi::api::core::v1::Pod;
+use kube::api::{Api, DeleteParams, ListParams, LogParams, PostParams};
+use serde_json::json;
+use sloppod_contracts::{Error, Result};
+use sloppod_protocol::tool_store::{INSTALL_COMMAND, JOB_ENV, RUSTUP_DIR};
+
+use crate::placement::{WORKDIR, home_dir};
+
+/// How long an installer may run before it's stopped: a cold rust toolchain with its components is the longest.
+const DEADLINE: Duration = Duration::from_secs(30 * 60);
+/// How often the runtime looks whether it's done.
+const POLL: Duration = Duration::from_secs(3);
+/// The label the installer's pods have, apart from session pods.
+pub const COMPONENT: &str = "sloppod-tool-installer";
+
+/// Where the tool store and the installer's download cache are, and what runs the installer.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// The store's claim (ReadWriteMany): sessions mount it read-only, the installer read-write.
+    pub claim: String,
+    /// The installer's own download cache.
+    pub cache_claim: String,
+    /// The session image, which has mise and the installer (`sloppod-supervisor install-tools`).
+    pub image: String,
+    pub pull_policy: String,
+    /// The account installer pods run as: the sessions', which has no permissions.
+    pub service_account: String,
+}
+
+/// mise's data directory in a session pod, and in the installer's: the store is its `installs`.
+pub fn mise_data_dir() -> String {
+    format!("{}/.local/share/mise", home_dir(WORKDIR))
+}
+
+/// Where the store is mounted: mise's `installs`.
+pub fn store_path() -> String {
+    format!("{}/installs", mise_data_dir())
+}
+
+/// The installer's Job for `job` (its JSON), named `name`.
+pub fn job_spec(name: &str, settings: &Settings, job: &str) -> serde_json::Value {
+    let home = home_dir(WORKDIR);
+    let store = store_path();
+    let cache = format!("{home}/.cache/mise");
+    let labels = json!({"app.kubernetes.io/component": COMPONENT});
+    let env = [
+        ("HOME", home.clone()),
+        ("MISE_DATA_DIR", mise_data_dir()),
+        ("MISE_CACHE_DIR", cache.clone()),
+        ("RUSTUP_HOME", format!("{store}/{RUSTUP_DIR}")),
+        // Where a session's is, so the store's rust links point where a session's mise looks.
+        ("CARGO_HOME", format!("{home}/.cargo")),
+        (JOB_ENV, job.to_owned()),
+    ]
+    .map(|(name, value)| json!({"name": name, "value": value}));
+    json!({
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {"name": name, "labels": labels},
+        "spec": {
+            "backoffLimit": 0,
+            "activeDeadlineSeconds": DEADLINE.as_secs(),
+            // The runtime deletes it once it has read the answer; this is for one whose runtime went away meanwhile.
+            "ttlSecondsAfterFinished": 3600,
+            "template": {
+                "metadata": {"labels": labels},
+                "spec": {
+                    "restartPolicy": "Never",
+                    "serviceAccountName": settings.service_account,
+                    "automountServiceAccountToken": false,
+                    "enableServiceLinks": false,
+                    "securityContext": {
+                        "runAsUser": 1000,
+                        "runAsGroup": 1000,
+                        "fsGroup": 1000,
+                        "fsGroupChangePolicy": "OnRootMismatch",
+                        "runAsNonRoot": true,
+                        "seccompProfile": {"type": "RuntimeDefault"},
+                    },
+                    "containers": [{
+                        "name": "installer",
+                        "image": settings.image,
+                        "imagePullPolicy": settings.pull_policy,
+                        // After the image's entrypoint, `tini -- sloppod-supervisor`.
+                        "args": [INSTALL_COMMAND],
+                        "env": env,
+                        "resources": {
+                            "requests": {"cpu": "250m", "memory": "512Mi"},
+                            "limits": {"memory": "2Gi"},
+                        },
+                        "volumeMounts": [
+                            {"name": "work", "mountPath": WORKDIR},
+                            {"name": "store", "mountPath": store},
+                            {"name": "cache", "mountPath": cache},
+                        ],
+                        "securityContext": {
+                            "allowPrivilegeEscalation": false,
+                            "capabilities": {"drop": ["ALL"]},
+                        },
+                    }],
+                    "volumes": [
+                        {"name": "work", "emptyDir": {}},
+                        {"name": "store", "persistentVolumeClaim": {"claimName": settings.claim}},
+                        {"name": "cache", "persistentVolumeClaim": {"claimName": settings.cache_claim}},
+                    ],
+                },
+            },
+        },
+    })
+}
+
+fn err(e: impl std::fmt::Display) -> Error {
+    Error::new(e.to_string())
+}
+
+/// Runs installers as Jobs in the sessions' namespace.
+pub struct Installer {
+    settings: Settings,
+    jobs: Api<Job>,
+    pods: Api<Pod>,
+}
+
+impl Installer {
+    pub fn new(client: kube::Client, namespace: &str, settings: Settings) -> Self {
+        Self {
+            settings,
+            jobs: Api::namespaced(client.clone(), namespace),
+            pods: Api::namespaced(client, namespace),
+        }
+    }
+
+    /// Runs one installer on `job`, and gives its log once it has finished. The caller holds the store's lock, but an
+    /// installer an earlier runtime started can outlive that runtime and its lock, so the installers left over are
+    /// waited out first; and this one's pod is gone before it returns, so the lock outlives it.
+    pub async fn run(&self, job: &str) -> Result<String> {
+        self.settle().await?;
+        let name = format!(
+            "sloppod-tool-install-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
+        let spec: Job =
+            serde_json::from_value(job_spec(&name, &self.settings, job)).map_err(err)?;
+        self.jobs
+            .create(&PostParams::default(), &spec)
+            .await
+            .map_err(err)?;
+        let result = self.wait(&name).await;
+        if let Err(e) = self.settle().await {
+            tracing::warn!(job = %name, error = %e, "waiting for a tool installer to stop");
+        }
+        result
+    }
+
+    /// Waits until no installer runs: deletes each installer Job that has finished (its deadline stops one that
+    /// doesn't), with its pod, and waits for their pods to be gone.
+    async fn settle(&self) -> Result<()> {
+        let selector =
+            ListParams::default().labels(&format!("app.kubernetes.io/component={COMPONENT}"));
+        let started = tokio::time::Instant::now();
+        loop {
+            let jobs = self.jobs.list(&selector).await.map_err(err)?;
+            let mut running = false;
+            for job in &jobs.items {
+                if !finished(job) {
+                    running = true;
+                    continue;
+                }
+                let Some(name) = &job.metadata.name else {
+                    continue;
+                };
+                if job.metadata.deletion_timestamp.is_none() {
+                    match self.jobs.delete(name, &DeleteParams::foreground()).await {
+                        Ok(_) => {}
+                        Err(kube::Error::Api(e)) if e.code == 404 => {}
+                        Err(e) => return Err(err(e)),
+                    }
+                }
+            }
+            let pods = self.pods.list(&selector).await.map_err(err)?;
+            if !running && pods.items.is_empty() {
+                return Ok(());
+            }
+            if started.elapsed() > DEADLINE + Duration::from_secs(5 * 60) {
+                return Err(err("an earlier tool installer is still running"));
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    async fn wait(&self, name: &str) -> Result<String> {
+        let started = tokio::time::Instant::now();
+        let succeeded = loop {
+            let status = self
+                .jobs
+                .get(name)
+                .await
+                .map_err(err)?
+                .status
+                .unwrap_or_default();
+            if status.succeeded.unwrap_or(0) > 0 {
+                break true;
+            }
+            if status.failed.unwrap_or(0) > 0 {
+                break false;
+            }
+            if started.elapsed() > DEADLINE + Duration::from_secs(60) {
+                return Err(err(format!("the tool installer {name} didn't finish")));
+            }
+            tokio::time::sleep(POLL).await;
+        };
+        let pods = self
+            .pods
+            .list(&ListParams::default().labels(&format!("batch.kubernetes.io/job-name={name}")))
+            .await
+            .map_err(err)?;
+        let Some(pod) = pods.items.first().and_then(|p| p.metadata.name.clone()) else {
+            return Err(err(format!("the tool installer {name} has no pod to read")));
+        };
+        let log = self
+            .pods
+            .logs(&pod, &LogParams::default())
+            .await
+            .map_err(err)?;
+        if succeeded {
+            return Ok(log);
+        }
+        let tail: Vec<&str> = log.lines().rev().take(20).collect();
+        let tail: Vec<&str> = tail.into_iter().rev().collect();
+        Err(err(format!(
+            "the tool installer failed:\n{}",
+            tail.join("\n")
+        )))
+    }
+}
+
+/// Whether an installer Job has finished, either way.
+fn finished(job: &Job) -> bool {
+    let status = job.status.clone().unwrap_or_default();
+    status.succeeded.unwrap_or(0) > 0
+        || status.failed.unwrap_or(0) > 0
+        || status
+            .conditions
+            .unwrap_or_default()
+            .iter()
+            .any(|c| (c.type_ == "Complete" || c.type_ == "Failed") && c.status == "True")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> Settings {
+        Settings {
+            claim: "sloppod-tool-store".into(),
+            cache_claim: "sloppod-tool-store-cache".into(),
+            image: "session:1".into(),
+            pull_policy: "IfNotPresent".into(),
+            service_account: "sloppod-session".into(),
+        }
+    }
+
+    #[test]
+    fn a_job_has_finished_once_it_succeeded_failed_or_ran_out_of_time() {
+        let job = |status: serde_json::Value| -> Job {
+            serde_json::from_value(json!({"metadata": {"name": "j"}, "status": status})).unwrap()
+        };
+        assert!(!finished(&job(json!({"active": 1}))));
+        assert!(finished(&job(json!({"succeeded": 1}))));
+        assert!(finished(&job(json!({"failed": 1}))));
+        assert!(finished(&job(
+            json!({"conditions": [{"type": "Failed", "status": "True", "reason": "DeadlineExceeded"}]})
+        )));
+    }
+
+    #[test]
+    fn the_installer_alone_mounts_the_store_read_write_where_sessions_have_mises_installs() {
+        let spec = job_spec("sloppod-tool-install-x", &settings(), r#"{"tools":[]}"#);
+        let job: Job = serde_json::from_value(spec.clone()).expect("a valid Job");
+        let pod = job.spec.unwrap().template.spec.unwrap();
+        let container = &pod.containers[0];
+        let mounts = container.volume_mounts.as_ref().unwrap();
+        let store = mounts.iter().find(|m| m.name == "store").unwrap();
+        assert_eq!(
+            store.mount_path,
+            "/workspace/home/.local/share/mise/installs"
+        );
+        assert_ne!(
+            store.read_only,
+            Some(true),
+            "the installer writes the store"
+        );
+        let volumes = pod.volumes.unwrap();
+        let claim = |name: &str| {
+            volumes
+                .iter()
+                .find(|v| v.name == name)
+                .and_then(|v| v.persistent_volume_claim.as_ref())
+                .map(|c| c.claim_name.clone())
+        };
+        assert_eq!(claim("store").as_deref(), Some("sloppod-tool-store"));
+        assert_eq!(claim("cache").as_deref(), Some("sloppod-tool-store-cache"));
+        let env: Vec<(String, String)> = container
+            .env
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|e| (e.name.clone(), e.value.clone().unwrap_or_default()))
+            .collect();
+        for wanted in [
+            ("MISE_DATA_DIR", "/workspace/home/.local/share/mise"),
+            (
+                "RUSTUP_HOME",
+                "/workspace/home/.local/share/mise/installs/.rustup",
+            ),
+            ("CARGO_HOME", "/workspace/home/.cargo"),
+            (JOB_ENV, r#"{"tools":[]}"#),
+        ] {
+            assert!(
+                env.contains(&(wanted.0.into(), wanted.1.into())),
+                "{wanted:?} in {env:?}"
+            );
+        }
+        assert_eq!(
+            container.args.as_deref(),
+            Some(&[INSTALL_COMMAND.to_owned()][..])
+        );
+        assert_eq!(pod.automount_service_account_token, Some(false));
+        assert_eq!(pod.restart_policy.as_deref(), Some("Never"));
+    }
+}

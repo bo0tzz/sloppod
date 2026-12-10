@@ -76,6 +76,7 @@ rustls = "0.23.46"
 serde_norway = "0.9.42"
 regex = "1.13.1"
 rustix = { version = "1", features = ["fs"] }
+toml = "1.2.3"
 tar = { version = "0.4.46", default-features = false }
 tower-http = { version = "0.7.1", features = ["fs", "trace"] }
 object_store = { version = "0.14.2", default-features = false, features = ["aws"] }

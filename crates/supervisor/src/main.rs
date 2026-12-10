@@ -10,6 +10,7 @@ mod retries;
 mod sealed;
 mod shutdown;
 mod streams;
+mod tool_store;
 mod uploads;
 
 use std::collections::HashMap;
@@ -147,6 +148,10 @@ async fn main() -> anyhow::Result<()> {
     // Claude Code's hook for shell commands (#339), before anything a supervisor needs: it runs as the agent.
     if std::env::args().nth(1).as_deref() == Some("guard") {
         std::process::exit(guard::run());
+    }
+    // The tool store's installer (ADR 12), in the pod the runtime starts for it: no link, no agent.
+    if std::env::args().nth(1).as_deref() == Some(sloppod_protocol::tool_store::INSTALL_COMMAND) {
+        return tool_store::main().await;
     }
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -579,6 +584,8 @@ async fn run(
                                 }
                             });
                         }
+                        // Nothing asks the tool store yet: the next part of ADR 12 does.
+                        Ok(ToSupervisor::ToolsInstalled { .. }) => {}
                         Ok(ToSupervisor::Upload { id, name, offset, content_b64, last }) => {
                             if let Some(answer) = uploads.piece(id, &name, offset, &content_b64, last)
                                 && send(&mut sink, &answer).await.is_err()

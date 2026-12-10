@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+pub mod tool_store;
+
 pub mod api {
     use super::*;
 
@@ -1337,6 +1339,15 @@ pub mod link {
             content_b64: String,
             last: bool,
         },
+        /// What came of an `InstallTools` (ADR 12): each tool's outcome, or why none could be installed (the runtime
+        /// has no tool store, or its installer failed).
+        ToolsInstalled {
+            id: Uuid,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            tools: Vec<crate::tool_store::ToolOutcome>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            error: Option<String>,
+        },
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1491,6 +1502,13 @@ pub mod link {
         StreamFailed {
             id: Uuid,
             reason: String,
+        },
+        /// Asks the tool store's installer (ADR 12) for the tools of the session's `mise.toml` that its `mise.lock`
+        /// locks. Answered with `ToolsInstalled`.
+        InstallTools {
+            id: Uuid,
+            #[serde(flatten)]
+            request: crate::tool_store::InstallRequest,
         },
     }
 
