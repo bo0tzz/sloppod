@@ -2243,6 +2243,7 @@ fn batch(
         blocks: vec![json!({"type": "text", "text": text})],
         notice: false,
         ride_along: false,
+        own_work: false,
         reply: Some(reply),
         edits: None,
         seq: 0,
@@ -4971,6 +4972,35 @@ async fn a_restart_wakes_a_parked_session_for_news_to_act_on_as_news() {
     let mut woken = wakes(&hub);
     hub.restore_queues().await.unwrap();
     assert_eq!(woken.recv().await, Some((h.id, WakeFor::News)));
+}
+
+#[tokio::test]
+async fn news_about_its_own_work_wakes_a_parked_session_as_such_also_after_a_restart() {
+    use sloppod_db::notices::Receipt;
+    let h = Harness::starting().await;
+    h.store.set_phase(h.id, Phase::Parked).await.unwrap();
+    let mut woken = wakes(&h.hub);
+
+    // Other news wakes it as news, which a session held after its autopilot run isn't woken for (ADR 32).
+    h.hub
+        .notify(h.id, "sloppod: a message from another session.".into())
+        .await;
+    assert_eq!(woken.recv().await, Some((h.id, WakeFor::News)));
+    // A conflict on a pull request it opened is news about its own work, which wakes it even then.
+    h.hub
+        .notify_own_work_once(
+            h.id,
+            "sloppod: o/r#7 conflicts with its base.".into(),
+            &Receipt::wait(Uuid::new_v4(), 1),
+        )
+        .await;
+    assert_eq!(woken.recv().await, Some((h.id, WakeFor::OwnWork)));
+
+    // Kept with the queue, so a restart wakes it for its own work too.
+    let hub = Arc::new(Hub::new(h.store.clone()));
+    let mut woken = wakes(&hub);
+    hub.restore_queues().await.unwrap();
+    assert_eq!(woken.recv().await, Some((h.id, WakeFor::OwnWork)));
 }
 
 fn agent_update(update: Value) -> Value {

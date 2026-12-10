@@ -1302,6 +1302,9 @@ A session that hasn't wrapped up by the end isn't wrapped up for it, since its w
 **The end.**
 At `ends_at`, or when you stop the run with `park`, it starts nothing more, once a start or wake under way has finished, so that session is stopped with the rest; a running turn is stopped, its sessions are parked, and any wait for a usage limit's reset is dropped.
 From then on they're held: news doesn't wake them (it's kept for when they wake), only you do, from the session or by writing to it, which lets one go from the run, or the next run on the graph.
+News about a held session's own work does (ADR 32's note of 2026-12-10): what the watch of a pull request it opened or set to merge tells it to act on (a conflict, failed checks, new reviews or comments; not its being stuck) and its proposal decided where it has to act on the outcome.
+It's woken as for news, so it parks again once it has dealt with it (the run's parking of held sessions that are up leaves it to that), and stays held: other news still waits, and the next run can still take it over.
+Writing to it while it's up lets it go, as waking it would.
 Stopped with `finish`, its sessions carry on as ordinary sessions, no longer held to it.
 
 **The digest** ([#137](https://github.com/bo0tzz/sloppod/issues/137)).
