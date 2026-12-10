@@ -9,11 +9,22 @@ use chrono::{DateTime, Utc};
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
 
+/// The source recorded for a push whose commit isn't known: one a replica from before sources were recorded let
+/// through, kept when a later push replaces it as the branch's latest. No commit's id is empty.
+const UNKNOWN_SOURCE: &str = "";
+
 /// Records that a push to `branch` from the commit `from` is let through now. Its sources older than a day are
-/// dropped: nothing asks about pushes that long ago.
+/// dropped: nothing asks about pushes that long ago. If the branch's latest push has no source (see
+/// [`UNKNOWN_SOURCE`]), it's kept as one of unknown source, since this push replaces it as the latest.
 pub async fn admit_push(db: &PgPool, repo: &str, branch: &str, from: &str) -> sqlx::Result<()> {
     sqlx::query(
         "with now as (select clock_timestamp() as at), \
+         unknown as (insert into branch_push_sources (repo, branch, from_sha, admitted_at) \
+           select p.repo, p.branch, $4, p.admitted_at from branch_pushes p where p.repo = $1 and p.branch = $2 \
+           and not exists (select 1 from branch_push_sources s where s.repo = p.repo and s.branch = p.branch \
+             and s.admitted_at = p.admitted_at) \
+           on conflict (repo, branch, from_sha) \
+           do update set admitted_at = greatest(branch_push_sources.admitted_at, excluded.admitted_at)), \
          latest as (insert into branch_pushes (repo, branch, admitted_at) select $1, $2, at from now \
            on conflict (repo, branch) do update set admitted_at = excluded.admitted_at), \
          source as (insert into branch_push_sources (repo, branch, from_sha, admitted_at) \
@@ -24,7 +35,9 @@ pub async fn admit_push(db: &PgPool, repo: &str, branch: &str, from: &str) -> sq
     )
     .bind(repo.to_lowercase())
     .bind(branch)
-    .bind(from)
+    // git reads object ids in either case; GitHub gives them in lower case.
+    .bind(from.to_ascii_lowercase())
+    .bind(UNKNOWN_SOURCE)
     .execute(db)
     .await?;
     Ok(())
@@ -63,8 +76,9 @@ pub async fn pushed_since(
 
 /// The first of `layers`, each a branch and a commit, that a push from that commit was let through to since `settle`
 /// before `since`. git applies a push only while its branch is still at the commit it was sent from, so these are the
-/// only pushes that can still land on a branch at that commit. A branch's latest push counts too when its commit isn't
-/// known (a replica from before sources were recorded let it through).
+/// only pushes that can still land on a branch at that commit. Pushes whose commit isn't known count too (a replica
+/// from before sources were recorded let them through): the branch's latest without a source, and earlier ones kept as
+/// [`UNKNOWN_SOURCE`].
 pub async fn pushed_from(
     db: &PgPool,
     repo: &str,
@@ -75,8 +89,8 @@ pub async fn pushed_from(
     for (branch, sha) in layers {
         let pushed: bool = sqlx::query_scalar(
             "with start as (select $4 - make_interval(secs => $5) as at) \
-             select exists (select 1 from branch_push_sources where repo = $1 and branch = $2 and from_sha = $3 \
-               and admitted_at >= (select at from start)) \
+             select exists (select 1 from branch_push_sources where repo = $1 and branch = $2 \
+               and from_sha in ($3, $6) and admitted_at >= (select at from start)) \
              or exists (select 1 from branch_pushes p where p.repo = $1 and p.branch = $2 \
                and p.admitted_at >= (select at from start) \
                and not exists (select 1 from branch_push_sources s where s.repo = p.repo and s.branch = p.branch \
@@ -84,9 +98,10 @@ pub async fn pushed_from(
         )
         .bind(repo.to_lowercase())
         .bind(branch)
-        .bind(sha)
+        .bind(sha.to_ascii_lowercase())
         .bind(since)
         .bind(settle.as_secs_f64())
+        .bind(UNKNOWN_SOURCE)
         .fetch_one(db)
         .await?;
         if pushed {

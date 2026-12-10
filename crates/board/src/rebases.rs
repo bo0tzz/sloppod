@@ -893,5 +893,12 @@ index 3333333..4444444 100644
         .await
         .unwrap();
         assert_eq!(from(&[("s-3", "c1")]).await.as_deref(), Some("s-3"));
+        // A later push from another commit, on a replica that records it, doesn't hide it.
+        one.admit("o/r", "s-3", "c0").await.unwrap();
+        assert_eq!(from(&[("s-3", "c1")]).await.as_deref(), Some("s-3"));
+
+        // git reads object ids in either case, so one sent in upper case is the same commit.
+        one.admit("o/r", "s-4", "D1E2").await.unwrap();
+        assert_eq!(from(&[("s-4", "d1e2")]).await.as_deref(), Some("s-4"));
     }
 }

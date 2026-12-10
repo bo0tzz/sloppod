@@ -86,7 +86,11 @@ impl PushLog for LocalPushes {
             .unwrap()
             .insert((repo.to_lowercase(), branch.to_owned()), now);
         self.sources.lock().unwrap().insert(
-            (repo.to_lowercase(), branch.to_owned(), from.to_owned()),
+            (
+                repo.to_lowercase(),
+                branch.to_owned(),
+                from.to_ascii_lowercase(),
+            ),
             now,
         );
         Ok(())
@@ -104,7 +108,11 @@ impl PushLog for LocalPushes {
             .iter()
             .find(|(branch, sha)| {
                 sources
-                    .get(&(repo.to_lowercase(), (*branch).to_owned(), (*sha).to_owned()))
+                    .get(&(
+                        repo.to_lowercase(),
+                        (*branch).to_owned(),
+                        sha.to_ascii_lowercase(),
+                    ))
                     .is_some_and(|at| *at + settle >= since)
             })
             .map(|(branch, _)| (*branch).to_owned()))
@@ -1774,8 +1782,7 @@ impl GitHubApp {
             .await?
         {
             return Ok(Held::Unsettled(format!(
-                "`{branch}` was pushed to from its proposed commit in the last few minutes, and that push may still \
-                 be landing"
+                "a push to `{branch}` from the last few minutes may still be landing on its proposed commit"
             )));
         }
         if let Some(branch) = self.moved_layer(repo, branches).await? {
