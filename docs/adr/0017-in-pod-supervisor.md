@@ -97,3 +97,12 @@ The runtime tells the agent at its next start that the user restarted it, as it 
 Only the owner asks this of a busy agent; the runtime's own restarts still wait for a quiet session.
 
 2026-12-10: preparing the pod that fails (a clone through egress that answers 503, say) is tried again on the same link rather than by dropping it and reconnecting, which tried every 30 s for as long as it failed. The supervisor sends `Error` with `retry_in_secs`, then a `Status` that says when it tries next, kept up to date each minute. It waits 5 s after an attempt that got through more stages than any before, and twice as long as last time after one that didn't, up to 5 minutes; the wait holds across links. The runtime's notice says the pod keeps trying, and a user's message or a change of grants while the agent isn't up sends `RetryLaunch`: a waiting supervisor relinks at once, so the launch it gets has the grants as they are now, and tries it at once and from the shortest wait again. One that arrives before the launch or while an attempt runs is kept, and the attempt, if it fails, relinks rather than waiting. While it waits, the supervisor drops a link silent for 60 s, as it does once the agent runs; while an attempt runs, only a link that closes ends it, as before. Older supervisors ignore `RetryLaunch` and drop the link as before.
+
+2026-12-10: the session pod's ServiceAccount stays the shared one with no permissions, with a `kube` grant too ([ADR 2](0002-capabilities.md) and [ADR 11](0011-enforcement-at-the-pod-boundary.md), same date; [#585](https://github.com/bo0tzz/sloppod/issues/585)).
+#585 proposed a ServiceAccount per session as the pod's own, with a second projected token for the API server.
+The API server is reached through the session's listener instead, which attaches a token for a ServiceAccount of the session's that the pod never runs as.
+So the pod's identity and its token (audience `sloppod`) don't change, and neither does the link's authentication.
+What the pod gets is two files that aren't credentials:
+- the in-cluster path, with the runtime's CA and a placeholder token, mounted in every session pod;
+- `~/.kube/config`, which the supervisor writes from the launch and rewrites when the runtime sends a new one (`KubeConfig`) as `kube` grants change, like `GitIdentities`.
+  An older supervisor doesn't say it can, and its sessions reach the API only through the in-cluster path.
