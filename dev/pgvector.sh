@@ -4,7 +4,7 @@
 # fail rather than skip when the extension is missing. Needs a C compiler and make.
 set -euo pipefail
 
-PGVECTOR_VERSION=v0.8.7
+PGVECTOR_VERSION=v1.0.0
 
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
