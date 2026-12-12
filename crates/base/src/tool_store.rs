@@ -327,6 +327,7 @@ mod tests {
         ] {
             let mount = mounts.iter().find(|m| m.name == name).unwrap();
             assert_eq!(mount.mount_path, path);
+            assert_ne!(mount.read_only, Some(true), "{name} is mounted read-write");
             assert!(
                 volumes
                     .iter()
