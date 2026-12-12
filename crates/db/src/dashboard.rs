@@ -60,7 +60,7 @@ const OWNED: &str =
 
 /// The owner's proposals the dashboard shows: those still to be decided (in review, sent back, or pending), those that
 /// failed in the last week that their session hasn't followed with another proposal and whose pull request (`repo` and
-/// `number` in the payload, as a merge's has) hasn't merged or closed since, and those carried out since `since`.
+/// `number` in the payload, as a merge's has) its watch hasn't seen merged or closed since, and those carried out since `since`.
 /// Oldest first. With `only`, only those of these sessions.
 pub async fn proposals(
     db: &PgPool,
@@ -74,8 +74,8 @@ pub async fn proposals(
            or (status = 'failed' and decided_at > now() - interval '7 days' \
                and not exists (select 1 from proposals later where later.session_id = p.session_id \
                                and later.created_at > p.created_at) \
-               and not exists (select 1 from pull_watches w where w.repo = p.payload->>'repo' \
-                               and w.number::text = p.payload->>'number' \
+               and not exists (select 1 from pull_watches w where w.repo = lower(p.payload->>'repo') \
+                               and w.number::text = p.payload->>'number' and w.updated_at > p.decided_at \
                                and upper(w.observed->>'state') in ('MERGED', 'CLOSED'))) \
            or (status = 'executed' and decided_at > $2)) and ($3::uuid[] is null or session_id = any($3)) \
          order by created_at"

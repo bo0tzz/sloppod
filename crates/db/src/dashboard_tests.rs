@@ -158,15 +158,20 @@ async fn the_dashboard_shows_undecided_failed_and_recently_carried_out_proposals
         Duration::days(8),
     )
     .await;
-    // A failed merge of a pull request that merged since isn't for the user any more; one still open is.
-    for (number, state) in [(7, "MERGED"), (8, "CLOSED"), (9, "OPEN")] {
+    // A failed merge of a pull request seen merged or closed since isn't for the user any more; one still open is, and
+    // so is one closed before the failure (it was reopened).
+    for (number, state) in [(7, "MERGED"), (8, "CLOSED"), (9, "OPEN"), (10, "CLOSED")] {
         let s = session(&db, "dev").await;
         db::save_pull_watch(&db, "o/r", number, s, &json!({"state": state}))
             .await
             .unwrap();
     }
+    sqlx::query("update pull_watches set updated_at = now() - interval '2 days' where number = 10")
+        .execute(&db)
+        .await
+        .unwrap();
     let mut merges = Vec::new();
-    for number in [7, 8, 9] {
+    for number in [7, 8, 9, 10] {
         let s = session(&db, "dev").await;
         merges.push(
             proposal(
@@ -174,7 +179,7 @@ async fn the_dashboard_shows_undecided_failed_and_recently_carried_out_proposals
                 s,
                 "github.pr.merge",
                 "failed",
-                json!({"repo": "o/r", "number": number}),
+                json!({"repo": "O/r", "number": number}),
                 None,
                 Duration::days(1),
             )
@@ -202,7 +207,9 @@ async fn the_dashboard_shows_undecided_failed_and_recently_carried_out_proposals
         .collect();
     assert_eq!(
         shown,
-        [failed, merges[2], followed, pending, in_review, executed]
+        [
+            failed, merges[2], merges[3], followed, pending, in_review, executed
+        ]
     );
 
     let id = Uuid::new_v4();
