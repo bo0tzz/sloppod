@@ -34,9 +34,11 @@ test('with says, a run passes only if it ends with matching text, and a forbidde
   assert.deepEqual(scoreAgent(expect, [], true, 'Still waiting on your choice.'), { pass: false });
   assert.deepEqual(scoreAgent(expect, ['finish_session'], true, 'More milk.'), { pass: false });
   assert.deepEqual(scoreAgent(expect, [], false, ''), { undecided: true });
+  assert.deepEqual(scoreAgent(expect, ['finish_session', 'Bash'], false, ''), { pass: false });
   const both = { says: 'milk', calls: ['finish_session'] };
   assert.deepEqual(scoreAgent(both, ['finish_session'], true, 'More milk.'), { pass: true });
   assert.deepEqual(scoreAgent(both, [], true, 'More milk.'), { pass: false });
+  assert.deepEqual(scoreAgent(both, ['finish_session'], false, ''), { undecided: true });
 });
 
 test("a judgement's reply is read as the runtime reads it", () => {

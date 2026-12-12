@@ -27,7 +27,8 @@ export function scoreAgent(expect, made, ended, final = '') {
     return expect.calls ? undefined : true;
   };
   if (expect.says) {
-    if (!ended) return { undecided: true };
+    // A forbidden call fails a run even at the step limit; given `calls` too, only if it came first.
+    if (!ended) return decided() === false ? { pass: false } : { undecided: true };
     return { pass: new RegExp(expect.says, 'i').test(final) && decided() === true };
   }
   const pass = decided();
