@@ -114,9 +114,13 @@ pub fn job_spec(
                         },
                         "volumeMounts": [
                             {"name": "work", "mountPath": WORKDIR},
+                            // The runtime makes the directories above a mount point as root, which the installer
+                            // can't write: mise's data directory (its downloads and shims, around the store) and
+                            // its state each get a writable mount of their own. The container runtime mounts
+                            // parents first, so the store lands inside `data`.
+                            {"name": "data", "mountPath": mise_data_dir()},
                             {"name": "store", "mountPath": store},
                             {"name": "cache", "mountPath": cache},
-                            // The store's mount leaves `~/.local` to root, where mise keeps its state.
                             {"name": "state", "mountPath": format!("{home}/.local/state")},
                         ],
                         "securityContext": {
@@ -126,6 +130,7 @@ pub fn job_spec(
                     }],
                     "volumes": [
                         {"name": "work", "emptyDir": {}},
+                        {"name": "data", "emptyDir": {}},
                         {"name": "state", "emptyDir": {}},
                         {"name": "store", "persistentVolumeClaim": {"claimName": settings.claim}},
                         {"name": "cache", "persistentVolumeClaim": {"claimName": settings.cache_claim}},
@@ -387,14 +392,22 @@ mod tests {
         };
         assert_eq!(claim("store").as_deref(), Some("sloppod-tool-store"));
         assert_eq!(claim("cache").as_deref(), Some("sloppod-tool-store-cache"));
-        let state = mounts.iter().find(|m| m.name == "state").unwrap();
-        assert_eq!(state.mount_path, "/workspace/home/.local/state");
-        assert!(
-            volumes
-                .iter()
-                .any(|v| v.name == "state" && v.empty_dir.is_some()),
-            "mise's state is writable"
-        );
+        // Every directory mise writes outside the store and the cache is a writable mount of its own, not a
+        // directory the runtime made as root for a mount point below it.
+        for (name, path) in [
+            ("data", "/workspace/home/.local/share/mise"),
+            ("state", "/workspace/home/.local/state"),
+        ] {
+            let mount = mounts.iter().find(|m| m.name == name).unwrap();
+            assert_eq!(mount.mount_path, path);
+            assert_ne!(mount.read_only, Some(true), "{name} is mounted read-write");
+            assert!(
+                volumes
+                    .iter()
+                    .any(|v| v.name == name && v.empty_dir.is_some()),
+                "{name} is writable"
+            );
+        }
         let env: Vec<(String, String)> = container
             .env
             .as_ref()
