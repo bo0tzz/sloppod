@@ -99,6 +99,8 @@ pub fn job_spec(name: &str, settings: &Settings, job: &str) -> serde_json::Value
                             {"name": "work", "mountPath": WORKDIR},
                             {"name": "store", "mountPath": store},
                             {"name": "cache", "mountPath": cache},
+                            // The store's mount leaves `~/.local` to root, where mise keeps its state.
+                            {"name": "state", "mountPath": format!("{home}/.local/state")},
                         ],
                         "securityContext": {
                             "allowPrivilegeEscalation": false,
@@ -107,6 +109,7 @@ pub fn job_spec(name: &str, settings: &Settings, job: &str) -> serde_json::Value
                     }],
                     "volumes": [
                         {"name": "work", "emptyDir": {}},
+                        {"name": "state", "emptyDir": {}},
                         {"name": "store", "persistentVolumeClaim": {"claimName": settings.claim}},
                         {"name": "cache", "persistentVolumeClaim": {"claimName": settings.cache_claim}},
                     ],
@@ -311,6 +314,14 @@ mod tests {
         };
         assert_eq!(claim("store").as_deref(), Some("sloppod-tool-store"));
         assert_eq!(claim("cache").as_deref(), Some("sloppod-tool-store-cache"));
+        let state = mounts.iter().find(|m| m.name == "state").unwrap();
+        assert_eq!(state.mount_path, "/workspace/home/.local/state");
+        assert!(
+            volumes
+                .iter()
+                .any(|v| v.name == "state" && v.empty_dir.is_some()),
+            "mise's state is writable"
+        );
         let env: Vec<(String, String)> = container
             .env
             .as_ref()

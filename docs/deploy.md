@@ -477,6 +477,8 @@ When a sign-in lapses (its refresh token was revoked or expired), the owner sees
 The tool store ([ADR 12](adr/0012-tooling-via-mise.md)) is one volume of the tools sessions' `mise.toml` files ask for, so each tool and version is downloaded and installed once for every session rather than once per session.
 Only the runtime's installer writes it: on a session's request it runs a Job (`sloppod-tool-install-…`, with the session image) that mounts the store read-write, one at a time across the runtime's replicas.
 The installer locks the requested versions itself, from mise's registry and upstream, and refuses a tool whose entry in the session's `mise.lock` disagrees, so one session can't poison a tool for the others.
+It keeps its own lock of each tool in its download cache for a day, and within that day doesn't lock a tool already in the store upstream again, so an asset upstream replaces under the same version is found within a day.
+A tool upstream won't lock is refused on its own, without the rest of the session's tools.
 It takes aqua, `github:` and core tools (node, rust and the like) without tool options.
 Sessions mount the store read-only.
 At start, a session on a repository with a `mise.lock` asks the installer for the repository's tools instead of installing them into its own volume, and mise runs them from the store (`MISE_SHARED_INSTALL_DIRS`).
