@@ -48,6 +48,12 @@ pub fn session_prompt(context: &AgentContext, subagents: bool, memory: bool) -> 
              follows about branches and pull requests applies when there's code to change.\n",
         );
     }
+    if matches!(role, SessionRole::Work) {
+        prompt.push_str(
+            "A session that's a question, on any subject, ends in the turn that answers it: call `finish_session`, \
+             then write the answer.\n",
+        );
+    }
     prompt.push_str("\n# Your environment\n");
     prompt.push_str(&environment(context, acts));
     prompt.push_str(if acts { MESSAGES } else { REVIEW_MESSAGES });
