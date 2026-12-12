@@ -1572,7 +1572,8 @@ type Dashboard = {
   last_visit: string | null;
   // The owner's work sessions' proposals (not deleted sessions'), oldest first: every one still to be decided
   // (`in_review`, `changes_requested`, `pending`), each `failed` in the last 7 days that its session hasn't followed
-  // with another proposal, and each `executed` since `since` (by `decided_at`). `review` is its latest review round
+  // with another proposal and whose pull request (a merge's `repo` and `number`) hasn't since been seen merged or
+  // closed, and each `executed` since `since` (by `decided_at`). `review` is its latest review round
   // (ADR 24), when it has one: `verdict` is absent while the round runs.
   proposals: (Proposal & { review?: { round: number; verdict?: "pass" | "changes"; summary?: string } })[];
   // `ask_user` questions not yet answered, oldest first: the question texts.
