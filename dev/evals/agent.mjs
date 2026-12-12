@@ -108,7 +108,7 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
     '--permission-mode', 'default',
     '--allowedTools', 'mcp__sloppod', 'ToolSearch',
     '--tools', TOOLS,
-    '--append-system-prompt', texts.session,
+    '--append-system-prompt', c.repository === false ? texts.session_without_repository : texts.session,
     '--strict-mcp-config',
     '--mcp-config', JSON.stringify({
       mcpServers: {
