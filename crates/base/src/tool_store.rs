@@ -5,18 +5,20 @@
 use std::time::Duration;
 
 use k8s_openapi::api::batch::v1::Job;
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Pod, Secret};
 use kube::api::{Api, DeleteParams, ListParams, LogParams, PostParams};
 use serde_json::json;
-use sloppod_contracts::{Error, Result};
+use sloppod_contracts::{Error, InstallerToken, Result};
 use sloppod_protocol::tool_store::{INSTALL_COMMAND, JOB_ENV, RUSTUP_DIR};
 
 use crate::placement::{WORKDIR, home_dir};
 
 /// How long an installer may run before it's stopped: a cold rust toolchain with its components is the longest.
-const DEADLINE: Duration = Duration::from_secs(30 * 60);
+pub const DEADLINE: Duration = Duration::from_secs(30 * 60);
 /// How often the runtime looks whether it's done.
 const POLL: Duration = Duration::from_secs(3);
+/// The key of the installer's token in its Secret.
+const TOKEN_KEY: &str = "token";
 /// The label the installer's pods have, apart from session pods.
 pub const COMPONENT: &str = "sloppod-tool-installer";
 
@@ -44,8 +46,14 @@ pub fn store_path() -> String {
     format!("{}/installs", mise_data_dir())
 }
 
-/// The installer's Job for `job` (its JSON), named `name`.
-pub fn job_spec(name: &str, settings: &Settings, job: &str) -> serde_json::Value {
+/// The installer's Job for `job` (its JSON), named `name`. With `token_secret`, mise's GitHub calls carry the token in
+/// that Secret (`GITHUB_TOKEN`), which the Job's spec names rather than holds.
+pub fn job_spec(
+    name: &str,
+    settings: &Settings,
+    job: &str,
+    token_secret: Option<&str>,
+) -> serde_json::Value {
     let home = home_dir(WORKDIR);
     let store = store_path();
     let cache = format!("{home}/.cache/mise");
@@ -60,6 +68,15 @@ pub fn job_spec(name: &str, settings: &Settings, job: &str) -> serde_json::Value
         (JOB_ENV, job.to_owned()),
     ]
     .map(|(name, value)| json!({"name": name, "value": value}));
+    let env: Vec<serde_json::Value> = env
+        .into_iter()
+        .chain(token_secret.map(|secret| {
+            json!({
+                "name": "GITHUB_TOKEN",
+                "valueFrom": {"secretKeyRef": {"name": secret, "key": TOKEN_KEY}},
+            })
+        }))
+        .collect();
     json!({
         "apiVersion": "batch/v1",
         "kind": "Job",
@@ -133,6 +150,7 @@ pub struct Installer {
     settings: Settings,
     jobs: Api<Job>,
     pods: Api<Pod>,
+    secrets: Api<Secret>,
 }
 
 impl Installer {
@@ -140,7 +158,8 @@ impl Installer {
         Self {
             settings,
             jobs: Api::namespaced(client.clone(), namespace),
-            pods: Api::namespaced(client, namespace),
+            pods: Api::namespaced(client.clone(), namespace),
+            secrets: Api::namespaced(client, namespace),
         }
     }
 
@@ -149,21 +168,50 @@ impl Installer {
         &self.settings.claim
     }
 
-    /// Runs one installer on `job`, and gives its log once it has finished. The caller holds the store's lock, but an
-    /// installer an earlier runtime started can outlive that runtime and its lock, so the installers left over are
-    /// waited out first; and this one's pod is gone before it returns, so the lock outlives it.
-    pub async fn run(&self, job: &str) -> Result<String> {
+    /// Runs one installer on `job`, with the token `github_token` gives for mise's GitHub calls, and gives its log once it has
+    /// finished. The caller holds the store's lock, but an installer an earlier runtime started can outlive that
+    /// runtime and its lock, so the installers left over are waited out first; and this one's pod is gone before it
+    /// returns, so the lock outlives it.
+    pub async fn run(&self, job: &str, github_token: InstallerToken<'_>) -> Result<String> {
         self.settle().await?;
+        let github_token = github_token.await;
+        let github_token = github_token.as_deref();
         let name = format!(
             "sloppod-tool-install-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..12]
         );
-        let spec: Job =
-            serde_json::from_value(job_spec(&name, &self.settings, job)).map_err(err)?;
-        self.jobs
+        let spec: Job = serde_json::from_value(job_spec(
+            &name,
+            &self.settings,
+            job,
+            github_token.map(|_| name.as_str()),
+        ))
+        .map_err(err)?;
+        let created = self
+            .jobs
             .create(&PostParams::default(), &spec)
             .await
             .map_err(err)?;
+        if let Some(token) = github_token {
+            // Owned by the Job, so it goes when the Job is deleted, here or by its TTL. Until it's there the Job's pod
+            // waits for it.
+            let created = token_secret(&name, &created, token)
+                .and_then(|secret| serde_json::from_value::<Secret>(secret).map_err(err));
+            let created = match created {
+                Ok(secret) => self
+                    .secrets
+                    .create(&PostParams::default(), &secret)
+                    .await
+                    .map_err(err),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = created {
+                if let Err(e) = self.jobs.delete(&name, &DeleteParams::foreground()).await {
+                    tracing::warn!(job = %name, error = %e, "deleting a tool installer without its token");
+                }
+                return Err(err(format!("the tool installer's GitHub token: {e}")));
+            }
+        }
         let result = self.wait(&name).await;
         if let Err(e) = self.settle().await {
             tracing::warn!(job = %name, error = %e, "waiting for a tool installer to stop");
@@ -253,6 +301,26 @@ impl Installer {
     }
 }
 
+/// The Secret named `name` that holds an installer's `token`, owned by its `job`.
+fn token_secret(name: &str, job: &Job, token: &str) -> Result<serde_json::Value> {
+    let uid = job
+        .metadata
+        .uid
+        .as_deref()
+        .ok_or_else(|| err(format!("the tool installer {name} has no uid")))?;
+    Ok(json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {
+            "name": name,
+            "labels": {"app.kubernetes.io/component": COMPONENT},
+            "ownerReferences": [{"apiVersion": "batch/v1", "kind": "Job", "name": name, "uid": uid}],
+        },
+        "type": "Opaque",
+        "stringData": {TOKEN_KEY: token},
+    }))
+}
+
 /// Whether an installer Job has finished, either way.
 fn finished(job: &Job) -> bool {
     let status = job.status.clone().unwrap_or_default();
@@ -294,7 +362,12 @@ mod tests {
 
     #[test]
     fn the_installer_alone_mounts_the_store_read_write_where_sessions_have_mises_installs() {
-        let spec = job_spec("sloppod-tool-install-x", &settings(), r#"{"tools":[]}"#);
+        let spec = job_spec(
+            "sloppod-tool-install-x",
+            &settings(),
+            r#"{"tools":[]}"#,
+            None,
+        );
         let job: Job = serde_json::from_value(spec.clone()).expect("a valid Job");
         let pod = job.spec.unwrap().template.spec.unwrap();
         let container = &pod.containers[0];
@@ -362,5 +435,52 @@ mod tests {
         );
         assert_eq!(pod.automount_service_account_token, Some(false));
         assert_eq!(pod.restart_policy.as_deref(), Some("Never"));
+        assert!(
+            !env.iter().any(|(name, _)| name == "GITHUB_TOKEN"),
+            "no token without one"
+        );
+    }
+
+    #[test]
+    fn the_installers_token_is_in_a_secret_its_job_owns_not_in_the_job() {
+        let name = "sloppod-tool-install-x";
+        let spec = job_spec(name, &settings(), r#"{"tools":[]}"#, Some(name));
+        let job: Job = serde_json::from_value(spec).expect("a valid Job");
+        let pod = job.spec.unwrap().template.spec.unwrap();
+        let token = pod.containers[0]
+            .env
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|e| e.name == "GITHUB_TOKEN")
+            .expect("mise's GitHub token");
+        assert_eq!(token.value, None, "the Job holds no token");
+        let from = token
+            .value_from
+            .as_ref()
+            .and_then(|v| v.secret_key_ref.as_ref())
+            .unwrap();
+        assert_eq!((from.name.as_str(), from.key.as_str()), (name, TOKEN_KEY));
+
+        let created: Job =
+            serde_json::from_value(json!({"metadata": {"name": name, "uid": "u-1"}})).unwrap();
+        let secret: Secret =
+            serde_json::from_value(token_secret(name, &created, "ghs_abc").unwrap()).unwrap();
+        assert_eq!(secret.metadata.name.as_deref(), Some(name));
+        assert_eq!(
+            secret
+                .string_data
+                .unwrap()
+                .get(TOKEN_KEY)
+                .map(String::as_str),
+            Some("ghs_abc")
+        );
+        let owner = &secret.metadata.owner_references.unwrap()[0];
+        assert_eq!(
+            (owner.kind.as_str(), owner.name.as_str(), owner.uid.as_str()),
+            ("Job", name, "u-1")
+        );
+        let unsaved: Job = serde_json::from_value(json!({"metadata": {"name": name}})).unwrap();
+        assert!(token_secret(name, &unsaved, "ghs_abc").is_err());
     }
 }

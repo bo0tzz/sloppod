@@ -960,12 +960,14 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                 crate::sealed::written(&state, session_id, id, replaced, error).await;
             }
             FromSupervisor::InstallTools { id, request } => {
-                let (state, agent) = (state.clone(), agent.clone());
+                let (state, agent, owner) = (state.clone(), agent.clone(), session.owner.clone());
                 tokio::spawn(async move {
+                    let github = state.credentials.github(&owner).await.ok();
                     let (tools, error) = match crate::tool_store::install(
                         &sloppod_base::locks::LOCKS,
                         &state.db,
                         state.placement.as_ref(),
+                        github.as_deref(),
                         &request,
                     )
                     .await

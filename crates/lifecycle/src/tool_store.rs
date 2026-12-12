@@ -4,8 +4,11 @@
 //! store run one at a time across the runtime's replicas, under one lock for the whole store: every install rewrites
 //! mise's store-wide `.mise-installs.toml`.
 
+use std::time::Duration;
+
 use sloppod_base::locks::Locks;
 use sloppod_contracts::PlacementBackend;
+use sloppod_github::GitHubApp;
 use sloppod_protocol::tool_store::{
     self, ANSWER_PREFIX, BACKENDS, InstallJob, InstallRequest, RUST, Refusal, ToolOutcome, Wanted,
 };
@@ -291,11 +294,38 @@ fn rust_extras(toolchain: &str) -> Result<(Vec<String>, Vec<String>), String> {
     Ok((list("components")?, list("targets")?))
 }
 
-/// Answers a session's request: what came of each tool it names.
+/// How long minting the installer's GitHub token may take before it runs without one.
+const TOKEN_BUDGET: Duration = Duration::from_secs(10);
+/// How long the installer's token must last: as long as its Job may run, with time for its pod to start.
+const TOKEN_LASTS: Duration =
+    Duration::from_secs(sloppod_base::tool_store::DEADLINE.as_secs() + 5 * 60);
+
+/// A public-read token from `app` for the installer's GitHub calls, which are otherwise on the unauthenticated rate
+/// limit shared by the cluster's egress; `None` without an App or when it can't mint one in time.
+async fn installer_token(app: Option<&GitHubApp>) -> Option<String> {
+    let app = app?;
+    match tokio::time::timeout(TOKEN_BUDGET, app.public_read_token_lasting(TOKEN_LASTS)).await {
+        Ok(Ok(token)) => Some(token),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "minting the tool installer's GitHub token; running it without one");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(
+                "minting the tool installer's GitHub token took too long; running it without one"
+            );
+            None
+        }
+    }
+}
+
+/// Answers a session's request: what came of each tool it names. `github` is the session owner's GitHub App, if they
+/// have one, whose public-read token the installer's GitHub calls carry.
 pub async fn install(
     locks: &Locks,
     db: &PgPool,
     placement: &dyn PlacementBackend,
+    github: Option<&GitHubApp>,
     request: &InstallRequest,
 ) -> Result<Vec<ToolOutcome>, String> {
     let Plan { job, mut refused } = plan(request)?;
@@ -308,8 +338,9 @@ pub async fn install(
             .lock(db, LOCK_KEY)
             .await
             .map_err(|e| format!("waiting for the tool store: {e}"))?;
+        // The placement mints it once earlier installers are out of the way, so its lifetime goes to this one.
         placement
-            .run_installer(&job)
+            .run_installer(&job, Box::pin(installer_token(github)))
             .await
             .map_err(|e| e.to_string())?
     };
@@ -544,6 +575,7 @@ rust = "1.90.0"
     struct Installer {
         running: Arc<AtomicUsize>,
         most: Arc<AtomicUsize>,
+        tokens: Arc<std::sync::Mutex<Vec<Option<String>>>>,
     }
 
     #[async_trait]
@@ -563,7 +595,13 @@ rust = "1.90.0"
         async fn delete(&self, _: &str) -> ContractResult<()> {
             Ok(())
         }
-        async fn run_installer(&self, job: &str) -> ContractResult<String> {
+        async fn run_installer(
+            &self,
+            job: &str,
+            github_token: sloppod_contracts::InstallerToken<'_>,
+        ) -> ContractResult<String> {
+            let token = github_token.await;
+            self.tokens.lock().unwrap().push(token);
             let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
             self.most.fetch_max(now, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -592,12 +630,13 @@ rust = "1.90.0"
         let installer = Installer {
             running: running.clone(),
             most: most.clone(),
+            tokens: Arc::default(),
         };
         let req = request("[tools]\njq = \"1.7\"\n\"npm:prettier\" = \"3\"\n");
         let all = futures::future::join_all(
             replicas
                 .iter()
-                .map(|locks| install(locks, &db, &installer, &req)),
+                .map(|locks| install(locks, &db, &installer, None, &req)),
         )
         .await;
         for outcomes in all {
@@ -620,17 +659,51 @@ rust = "1.90.0"
     async fn a_request_with_nothing_for_the_store_runs_no_installer(db: PgPool) {
         let installer = Installer {
             running: Arc::default(),
+            tokens: Arc::default(),
             most: Arc::default(),
         };
         let outcomes = install(
             &Locks::default(),
             &db,
             &installer,
+            None,
             &request("[tools]\n\"npm:x\" = \"1\"\n"),
         )
         .await
         .unwrap();
         assert_eq!(outcomes.len(), 1);
         assert_eq!(installer.most.load(Ordering::SeqCst), 0);
+    }
+
+    #[sqlx::test]
+    async fn the_installer_carries_a_public_read_token_from_the_owners_app(db: PgPool) {
+        let installer = Installer {
+            running: Arc::default(),
+            tokens: Arc::default(),
+            most: Arc::default(),
+        };
+        let (fake, app) = sloppod_github::tests::fake_github().await;
+        let req = request("[tools]\njq = \"1.7\"\n");
+        install(&Locks::default(), &db, &installer, Some(&app), &req)
+            .await
+            .unwrap();
+        install(&Locks::default(), &db, &installer, None, &req)
+            .await
+            .unwrap();
+        let user =
+            GitHubApp::for_user_with_api("http://127.0.0.1:1", "t".into(), "octo".into()).unwrap();
+        install(&Locks::default(), &db, &installer, Some(&user), &req)
+            .await
+            .unwrap();
+        assert_eq!(
+            *installer.tokens.lock().unwrap(),
+            [Some("token-1".to_owned()), None, None],
+            "the App's token; none without an App, or when it can't mint one"
+        );
+        let minted = fake.minted.lock().unwrap().clone();
+        assert_eq!(
+            minted.last().unwrap().1,
+            serde_json::json!({"repositories": ["site"], "permissions": {"metadata": "read"}})
+        );
     }
 }
