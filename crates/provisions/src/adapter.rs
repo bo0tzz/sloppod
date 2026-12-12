@@ -377,7 +377,8 @@ fn short_sessions(context: &AgentContext, memory: bool) -> String {
              anything, needs the user, whether or not it opened pull requests. The session is then parked as done by itself once those have merged or \
              closed and nothing waits on the user. Anything that reaches you meanwhile takes that back; a message \
              wakes a parked session.\n\
-             - A session whose work is an answer (a question, a discussion) is done once you've answered, with \
+             - A session whose work is an answer (a question or a discussion, on any subject, sloppod and code or \
+             not) is done once you've answered, with \
              nothing to write down: call `finish_session`, then write the answer, rather than waiting to hear \
              whether the user has more. It settles only after a minute of quiet, and a message after that wakes it.\n",
         );
