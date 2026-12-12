@@ -479,7 +479,7 @@ Only the runtime's installer writes it: on a session's request it runs a Job (`s
 The installer locks the requested versions itself, from mise's registry and upstream, and refuses a tool whose entry in the session's `mise.lock` disagrees, so one session can't poison a tool for the others.
 It keeps its own lock of each tool in its download cache for a day.
 Within that day, it doesn't lock a tool upstream again when the store has it installed from what that lock names and the session's lock agrees with it; otherwise it locks the tool upstream then and there.
-So an asset upstream replaces under the same version is found at the first request for that tool once its kept lock is a day old.
+Once a kept lock is a day old, the next request for that tool locks it upstream again, so an asset upstream replaced under the same version is found then, if that lock succeeds.
 A tool upstream won't lock is refused on its own, without the rest of the session's tools.
 It takes aqua, `github:` and core tools (node, rust and the like) without tool options.
 Sessions mount the store read-only.

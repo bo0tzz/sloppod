@@ -67,8 +67,8 @@ impl Store {
     }
 }
 
-/// How long the installer trusts its own lock of a tool already in the store before locking it upstream again: an
-/// asset upstream replaces under the same version is found within that long.
+/// How long the installer trusts its own lock of a tool already in the store. Once it is older, the next request for the
+/// tool locks it upstream again, which is when an asset upstream replaced under the same version is found.
 pub const LOCK_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A backend as a file name, e.g. `github_3acli_2fcli`: anything but letters, digits, `.` and `-` as `_` and its
@@ -201,6 +201,13 @@ pub async fn install(
                 "the tool store holds {platform} tools, not {}",
                 job.platform
             ),
+        );
+    }
+    // Its commands run there, rustup's too when every tool's lock is kept and nothing writes it.
+    if let Err(e) = std::fs::create_dir_all(&store.work) {
+        return refuse_all(
+            Refusal::Failed,
+            &format!("making the installer's own directory: {e}"),
         );
     }
     let owns = own_locks(job, store, runner).await;
@@ -614,6 +621,11 @@ mod tests {
             args: &[&str],
             env: &[(String, String)],
         ) -> Result<(), String> {
+            assert!(
+                dir.is_dir(),
+                "{} runs in a directory that exists",
+                program.display()
+            );
             let line = format!("{} {}", program.display(), args.join(" "));
             self.ran.lock().unwrap().push(line.clone());
             match args.first().copied() {
@@ -982,6 +994,7 @@ backend = "core:rust"
 
         // A later installer's pod has no rustup of its own for a toolchain already in the store: it uses the kept one.
         std::fs::remove_dir_all(&store.cargo_home).unwrap();
+        std::fs::remove_dir_all(&store.work).unwrap();
         job.rust_components = vec!["rust-analyzer".into()];
         job.rust_targets.clear();
         let fake = Fake::new(OWN);
