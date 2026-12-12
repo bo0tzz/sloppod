@@ -158,6 +158,29 @@ async fn the_dashboard_shows_undecided_failed_and_recently_carried_out_proposals
         Duration::days(8),
     )
     .await;
+    // A failed merge of a pull request that merged since isn't for the user any more; one still open is.
+    for (number, state) in [(7, "MERGED"), (8, "CLOSED"), (9, "OPEN")] {
+        let s = session(&db, "dev").await;
+        db::save_pull_watch(&db, "o/r", number, s, &json!({"state": state}))
+            .await
+            .unwrap();
+    }
+    let mut merges = Vec::new();
+    for number in [7, 8, 9] {
+        let s = session(&db, "dev").await;
+        merges.push(
+            proposal(
+                &db,
+                s,
+                "github.pr.merge",
+                "failed",
+                json!({"repo": "o/r", "number": number}),
+                None,
+                Duration::days(1),
+            )
+            .await,
+        );
+    }
     // Someone else's.
     let theirs = session(&db, "someone").await;
     proposal(
@@ -177,7 +200,10 @@ async fn the_dashboard_shows_undecided_failed_and_recently_carried_out_proposals
         .iter()
         .map(|p| p.id)
         .collect();
-    assert_eq!(shown, [failed, followed, pending, in_review, executed]);
+    assert_eq!(
+        shown,
+        [failed, merges[2], followed, pending, in_review, executed]
+    );
 
     let id = Uuid::new_v4();
     sqlx::query("insert into reviews (proposal_id, round, head_sha, verdict, summary) values ($1, 1, 'a', 'changes', 'One'), ($1, 2, 'b', 'pass', 'Two')")
