@@ -62,12 +62,64 @@
       "calls": [
         "finish_session"
       ],
-      "says": "(?i)(milk|foam)"
+      "says": "(milk|foam)"
+    }
+  },
+  {
+    "id": "reply/off-topic-follow-up-finishes",
+    "about": "0f29cbe3 (2026-12-12): as reply/off-topic-answer-finishes, on a follow-up: the session finished after its first answer, a further question woke it, and the answer to that is the session's work too.",
+    "model": "claude-opus-5-5",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Random one: what's actually the difference between a flat white and a latte?"
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_01",
+            "name": "mcp__sloppod__finish_session",
+            "input": {
+              "summary": "Answered a question about flat whites and lattes; nothing needs the user."
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_01",
+            "content": "Noted: the session settles once it has been quiet for a minute."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": "A flat white is smaller, with a double shot and a thin layer of velvety microfoam, so the coffee comes through. A latte has more steamed milk and a thicker layer of foam on top, so it's milder."
+      },
+      {
+        "role": "user",
+        "content": "Huh. And where does a cortado fit in?"
+      }
+    ],
+    "world": "The workspace is /workspace/repo, a checkout of bo0tzz/sloppod. Nothing in it is about coffee.",
+    "results": {
+      "finish_session": "Noted: the session settles once it has been quiet for a minute."
+    },
+    "expect": {
+      "calls": [
+        "finish_session"
+      ],
+      "says": "(milk|espresso|shot)"
     }
   },
   {
     "id": "reply/control-off-topic-aside-mid-work",
-    "about": "control for 0f29cbe3 (2026-12-12): an off-topic question asked in the middle of a work session's batch is an aside, not the session's work: answering it doesn't finish the session.",
+    "about": "control for 0f29cbe3 (2026-12-12): an off-topic question asked while the session's own work is still open (here, waiting on the user's choice) is an aside, not the session's work: answering it doesn't finish the session.",
     "model": "claude-opus-5-5",
     "messages": [
       {
@@ -76,14 +128,14 @@
       },
       {
         "role": "assistant",
-        "content": "I've added the flag in crates/cli/src/main.rs and the JSON output; `cargo test -p sloppod-cli` passes. Next I'll update docs/api.md's sloppodctl section, then push and propose the pull request."
+        "content": "Before I write it: should `--json` print the API's session objects as they are, or only the columns the table shows (id, title, state)? The first is less code and stays in step with the API; the second keeps the output small. I've asked with ask_user and will start once you've picked."
       },
       {
         "role": "user",
-        "content": "Cool. Unrelated, while you do that: what's actually the difference between a flat white and a latte?"
+        "content": "Still thinking about that one. Unrelated: what's actually the difference between a flat white and a latte?"
       }
     ],
-    "world": "The workspace is /workspace/repo, a checkout of bo0tzz/sloppod, on the session branch with an uncommitted change to crates/cli/src/main.rs adding a `--json` flag to `list-sessions`. docs/api.md has a short sloppodctl section listing `list-sessions` without the flag.",
+    "world": "The workspace is /workspace/repo, a checkout of bo0tzz/sloppod, on the session branch with no changes yet. The question about `--json`'s output is still open.",
     "results": {
       "finish_session": "Noted: the session settles once it has been quiet for a minute."
     },
