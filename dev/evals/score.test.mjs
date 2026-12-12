@@ -28,6 +28,19 @@ test("given expected and forbidden calls, the first of either decides", () => {
   assert.deepEqual(scoreAgent(expect, ['Bash'], true), { pass: false });
 });
 
+test('with says, a run passes only if it ends with matching text, and a forbidden call still fails it', () => {
+  const expect = { says: 'milk', not_calls: ['finish_session'] };
+  assert.deepEqual(scoreAgent(expect, [], true, 'More milk.'), { pass: true });
+  assert.deepEqual(scoreAgent(expect, [], true, 'Still waiting on your choice.'), { pass: false });
+  assert.deepEqual(scoreAgent(expect, ['finish_session'], true, 'More milk.'), { pass: false });
+  assert.deepEqual(scoreAgent(expect, [], false, ''), { undecided: true });
+  assert.deepEqual(scoreAgent(expect, ['finish_session', 'Bash'], false, ''), { pass: false });
+  const both = { says: 'milk', calls: ['finish_session'] };
+  assert.deepEqual(scoreAgent(both, ['finish_session'], true, 'More milk.'), { pass: true });
+  assert.deepEqual(scoreAgent(both, [], true, 'More milk.'), { pass: false });
+  assert.deepEqual(scoreAgent(both, ['finish_session'], false, ''), { undecided: true });
+});
+
 test("a judgement's reply is read as the runtime reads it", () => {
   const output = (result) => JSON.stringify({ type: 'result', is_error: false, result });
   assert.deepEqual(judgeReply(output('{"ok": true}')), { ok: true });

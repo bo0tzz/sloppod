@@ -51,7 +51,7 @@ fn session_prompt(repository: bool) -> String {
         repo_dir: if repository {
             "/workspace/repo"
         } else {
-            "/workspace"
+            "/workspace/work"
         }
         .into(),
         repos_dir: "/workspace/repos".into(),
