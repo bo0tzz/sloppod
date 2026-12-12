@@ -273,9 +273,9 @@ impl PlacementBackend for AgentSandbox {
         Ok(())
     }
 
-    async fn run_installer(&self, job: &str) -> Result<String> {
+    async fn run_installer(&self, job: &str, github_token: Option<&str>) -> Result<String> {
         match &self.tool_store {
-            Some(installer) => installer.run(job).await,
+            Some(installer) => installer.run(job, github_token).await,
             None => Err(Error::new(
                 "the runtime has no tool store (the chart's `toolStore.enabled`)",
             )),
