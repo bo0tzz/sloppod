@@ -17,21 +17,22 @@ function named(want, call) {
 // the user sees only as a summary, if at all.
 export function scoreAgent(expect, made, ended, final = '') {
   const calls = made.map((c) => (typeof c === 'string' ? { name: c } : c));
-  const any = (wants) => calls.some((c) => wants.some((w) => named(w, c)));
+  // Whether the calls pass: given both, whichever of an expected and a forbidden call comes first decides, so a fix
+  // built before the expected answer still fails it. `undefined` while neither has come.
+  const decided = () => {
+    for (const c of calls) {
+      if ((expect.not_calls ?? []).some((w) => named(w, c))) return false;
+      if ((expect.calls ?? []).some((w) => named(w, c))) return true;
+    }
+    return expect.calls ? undefined : true;
+  };
   if (expect.says) {
     if (!ended) return { undecided: true };
-    return { pass: new RegExp(expect.says, 'i').test(final) && (!expect.calls || any(expect.calls)) };
+    return { pass: new RegExp(expect.says, 'i').test(final) && decided() === true };
   }
-  if (expect.calls) {
-    // Given both, whichever comes first decides: a fix built before the expected answer still fails it.
-    for (const c of calls) {
-      if ((expect.not_calls ?? []).some((w) => named(w, c))) return { pass: false };
-      if (expect.calls.some((w) => named(w, c))) return { pass: true };
-    }
-    return ended ? { pass: false } : { undecided: true };
-  }
-  if (any(expect.not_calls)) return { pass: false };
-  return ended ? { pass: true } : { undecided: true };
+  const pass = decided();
+  if (pass === false || (pass === true && expect.calls)) return { pass };
+  return ended ? { pass: pass === true } : { undecided: true };
 }
 
 // The JSON a judgement answered with, from Claude Code's JSON output, as the runtime reads it (`inference::reply`):

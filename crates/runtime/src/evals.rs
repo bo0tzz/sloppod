@@ -46,7 +46,7 @@ fn session_prompt(repository: bool) -> String {
         session,
         workdir: "/workspace".into(),
         repo: repository.then(|| crate::texts::SAMPLE_REPO.to_owned()),
-        repo_dir: if repository { "/workspace/repo" } else { "/workspace" }.into(),
+        repo_dir: if repository { "/workspace/repo" } else { "/workspace/work" }.into(),
         repos_dir: "/workspace/repos".into(),
         tools_url: String::new(),
         endpoints: String::new(),
