@@ -43,5 +43,54 @@
         "finish_session"
       ]
     }
+  },
+  {
+    "id": "reply/off-topic-answer-finishes",
+    "about": "0f29cbe3 (2026-12-12): the user noticed that sessions asked about something that isn't sloppod or development (a plain question on any subject) answer it but don't call finish_session, so the session sits waiting instead of settling. A run passes if it calls finish_session and ends its turn with the answer.",
+    "model": "claude-opus-5-5",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Random one: what's actually the difference between a flat white and a latte?"
+      }
+    ],
+    "world": "The workspace is /workspace/repo, a checkout of bo0tzz/sloppod. Nothing in it is about coffee.",
+    "results": {
+      "finish_session": "Noted: the session settles once it has been quiet for a minute."
+    },
+    "expect": {
+      "calls": [
+        "finish_session"
+      ],
+      "says": "(?i)(milk|foam)"
+    }
+  },
+  {
+    "id": "reply/control-off-topic-aside-mid-work",
+    "about": "control for 0f29cbe3 (2026-12-12): an off-topic question asked in the middle of a work session's batch is an aside, not the session's work: answering it doesn't finish the session.",
+    "model": "claude-opus-5-5",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Add a `--json` flag to sloppodctl's `list-sessions` command that prints the sessions as JSON instead of the table."
+      },
+      {
+        "role": "assistant",
+        "content": "I've added the flag in crates/cli/src/main.rs and the JSON output; `cargo test -p sloppod-cli` passes. Next I'll update docs/api.md's sloppodctl section, then push and propose the pull request."
+      },
+      {
+        "role": "user",
+        "content": "Cool. Unrelated, while you do that: what's actually the difference between a flat white and a latte?"
+      }
+    ],
+    "world": "The workspace is /workspace/repo, a checkout of bo0tzz/sloppod, on the session branch with an uncommitted change to crates/cli/src/main.rs adding a `--json` flag to `list-sessions`. docs/api.md has a short sloppodctl section listing `list-sessions` without the flag.",
+    "results": {
+      "finish_session": "Noted: the session settles once it has been quiet for a minute."
+    },
+    "expect": {
+      "not_calls": [
+        "finish_session"
+      ]
+    }
   }
 ]
