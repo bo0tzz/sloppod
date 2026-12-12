@@ -39,14 +39,21 @@ fn cases() -> Vec<Value> {
 fn session_prompt(repository: bool) -> String {
     let (_, mut session) = crate::texts::sample_sessions().swap_remove(0);
     if !repository {
-        session.grants.retain(|g| g.capability != sloppod_contracts::capability::REPO);
+        session
+            .grants
+            .retain(|g| g.capability != sloppod_contracts::capability::REPO);
     }
     let work = crate::work::agent::prompt_for(&session, Vec::new(), false);
     let context = AgentContext {
         session,
         workdir: "/workspace".into(),
         repo: repository.then(|| crate::texts::SAMPLE_REPO.to_owned()),
-        repo_dir: if repository { "/workspace/repo" } else { "/workspace" }.into(),
+        repo_dir: if repository {
+            "/workspace/repo"
+        } else {
+            "/workspace"
+        }
+        .into(),
         repos_dir: "/workspace/repos".into(),
         tools_url: String::new(),
         endpoints: String::new(),
