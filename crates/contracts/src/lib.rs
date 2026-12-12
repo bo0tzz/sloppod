@@ -6,6 +6,10 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
+
+/// A GitHub token for the tool store's installer (ADR 12), if it gets one: see
+/// [`PlacementBackend::run_installer`].
+pub type InstallerToken<'a> = std::pin::Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>>;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -742,10 +746,11 @@ pub trait PlacementBackend: Send + Sync {
         ))
     }
     /// Runs the tool store's installer (ADR 12) on `job` (its JSON), in a pod of its own that alone mounts the store
-    /// read-write, and gives the answer it printed (JSON). Its GitHub calls carry `github_token` where there's one,
-    /// which the backend keeps out of the installer's spec. The caller runs one at a time across the runtime's
-    /// replicas. Not supported by default, for a backend without a tool store.
-    async fn run_installer(&self, _job: &str, _github_token: Option<&str>) -> Result<String> {
+    /// read-write, and gives the answer it printed (JSON). Its GitHub calls carry the token `github_token` gives, if it
+    /// gives one, which the backend awaits just before it starts the installer, so the token's lifetime goes to the
+    /// installer, and keeps out of the installer's spec. The caller runs one at a time across the runtime's replicas.
+    /// Not supported by default, for a backend without a tool store.
+    async fn run_installer(&self, _job: &str, _github_token: InstallerToken<'_>) -> Result<String> {
         Err(Error::new("this placement backend has no tool store"))
     }
 }

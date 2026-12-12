@@ -6,7 +6,7 @@ use kube::api::{
 };
 use serde_json::json;
 use sloppod_contracts::{
-    Error, Manifest, PlacementBackend, PlacementSpec, Result, Unschedulable, Volume,
+    Error, InstallerToken, Manifest, PlacementBackend, PlacementSpec, Result, Unschedulable, Volume,
 };
 use sloppod_protocol::tool_store;
 
@@ -273,7 +273,7 @@ impl PlacementBackend for AgentSandbox {
         Ok(())
     }
 
-    async fn run_installer(&self, job: &str, github_token: Option<&str>) -> Result<String> {
+    async fn run_installer(&self, job: &str, github_token: InstallerToken<'_>) -> Result<String> {
         match &self.tool_store {
             Some(installer) => installer.run(job, github_token).await,
             None => Err(Error::new(

@@ -8,13 +8,13 @@ use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{Pod, Secret};
 use kube::api::{Api, DeleteParams, ListParams, LogParams, PostParams};
 use serde_json::json;
-use sloppod_contracts::{Error, Result};
+use sloppod_contracts::{Error, InstallerToken, Result};
 use sloppod_protocol::tool_store::{INSTALL_COMMAND, JOB_ENV, RUSTUP_DIR};
 
 use crate::placement::{WORKDIR, home_dir};
 
 /// How long an installer may run before it's stopped: a cold rust toolchain with its components is the longest.
-const DEADLINE: Duration = Duration::from_secs(30 * 60);
+pub const DEADLINE: Duration = Duration::from_secs(30 * 60);
 /// How often the runtime looks whether it's done.
 const POLL: Duration = Duration::from_secs(3);
 /// The key of the installer's token in its Secret.
@@ -163,12 +163,14 @@ impl Installer {
         &self.settings.claim
     }
 
-    /// Runs one installer on `job`, with `github_token` for mise's GitHub calls, and gives its log once it has
+    /// Runs one installer on `job`, with the token `github_token` gives for mise's GitHub calls, and gives its log once it has
     /// finished. The caller holds the store's lock, but an installer an earlier runtime started can outlive that
     /// runtime and its lock, so the installers left over are waited out first; and this one's pod is gone before it
     /// returns, so the lock outlives it.
-    pub async fn run(&self, job: &str, github_token: Option<&str>) -> Result<String> {
+    pub async fn run(&self, job: &str, github_token: InstallerToken<'_>) -> Result<String> {
         self.settle().await?;
+        let github_token = github_token.await;
+        let github_token = github_token.as_deref();
         let name = format!(
             "sloppod-tool-install-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..12]

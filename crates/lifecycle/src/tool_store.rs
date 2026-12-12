@@ -296,12 +296,15 @@ fn rust_extras(toolchain: &str) -> Result<(Vec<String>, Vec<String>), String> {
 
 /// How long minting the installer's GitHub token may take before it runs without one.
 const TOKEN_BUDGET: Duration = Duration::from_secs(10);
+/// How long the installer's token must last: as long as its Job may run, with time for its pod to start.
+const TOKEN_LASTS: Duration =
+    Duration::from_secs(sloppod_base::tool_store::DEADLINE.as_secs() + 5 * 60);
 
 /// A public-read token from `app` for the installer's GitHub calls, which are otherwise on the unauthenticated rate
 /// limit shared by the cluster's egress; `None` without an App or when it can't mint one in time.
 async fn installer_token(app: Option<&GitHubApp>) -> Option<String> {
     let app = app?;
-    match tokio::time::timeout(TOKEN_BUDGET, app.public_read_token()).await {
+    match tokio::time::timeout(TOKEN_BUDGET, app.public_read_token_lasting(TOKEN_LASTS)).await {
         Ok(Ok(token)) => Some(token),
         Ok(Err(e)) => {
             tracing::warn!(error = %e, "minting the tool installer's GitHub token; running it without one");
@@ -335,10 +338,9 @@ pub async fn install(
             .lock(db, LOCK_KEY)
             .await
             .map_err(|e| format!("waiting for the tool store: {e}"))?;
-        // Minted once the store is ours, so the hour it lasts goes to this installer rather than the wait for it.
-        let token = installer_token(github).await;
+        // The placement mints it once earlier installers are out of the way, so its lifetime goes to this one.
         placement
-            .run_installer(&job, token.as_deref())
+            .run_installer(&job, Box::pin(installer_token(github)))
             .await
             .map_err(|e| e.to_string())?
     };
@@ -596,12 +598,10 @@ rust = "1.90.0"
         async fn run_installer(
             &self,
             job: &str,
-            github_token: Option<&str>,
+            github_token: sloppod_contracts::InstallerToken<'_>,
         ) -> ContractResult<String> {
-            self.tokens
-                .lock()
-                .unwrap()
-                .push(github_token.map(str::to_owned));
+            let token = github_token.await;
+            self.tokens.lock().unwrap().push(token);
             let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
             self.most.fetch_max(now, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(100)).await;

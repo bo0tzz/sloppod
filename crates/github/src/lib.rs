@@ -366,9 +366,13 @@ struct AccessToken {
     expires_at: DateTime<Utc>,
 }
 
+/// How long a cached token must still last to be handed out again.
+const FRESH: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 impl AccessToken {
-    fn fresh(&self) -> bool {
-        self.expires_at - Utc::now() > chrono::Duration::minutes(5)
+    /// Whether it lasts at least `left` more.
+    fn lasts(&self, left: std::time::Duration) -> bool {
+        chrono::Duration::from_std(left).is_ok_and(|left| self.expires_at - Utc::now() > left)
     }
 }
 
@@ -670,6 +674,15 @@ impl GitHubApp {
 
     /// A token for `scope`, or `None` if its installation is gone.
     async fn mint(&self, scope: TokenScope) -> anyhow::Result<Option<String>> {
+        self.mint_lasting(scope, FRESH).await
+    }
+
+    /// A token for `scope` that lasts at least `left` more, or `None` if its installation is gone.
+    async fn mint_lasting(
+        &self,
+        scope: TokenScope,
+        left: std::time::Duration,
+    ) -> anyhow::Result<Option<String>> {
         let slot = self
             .tokens
             .lock()
@@ -678,7 +691,7 @@ impl GitHubApp {
             .or_default()
             .clone();
         let mut slot = slot.lock().await;
-        if let Some(token) = slot.as_ref().filter(|t| t.fresh()) {
+        if let Some(token) = slot.as_ref().filter(|t| t.lasts(left)) {
             return Ok(Some(token.token.clone()));
         }
         let installation = scope.installation;
@@ -719,11 +732,24 @@ impl GitHubApp {
         F: Fn() -> Fut,
         Fut: Future<Output = anyhow::Result<Option<TokenScope>>>,
     {
+        self.mint_scoped_lasting(scope, FRESH).await
+    }
+
+    /// [`GitHubApp::mint_scoped`], for a token that lasts at least `left` more.
+    async fn mint_scoped_lasting<F, Fut>(
+        &self,
+        scope: F,
+        left: std::time::Duration,
+    ) -> anyhow::Result<Option<String>>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = anyhow::Result<Option<TokenScope>>>,
+    {
         for _ in 0..2 {
             let Some(scope) = scope().await? else {
                 continue;
             };
-            if let Some(token) = self.mint(scope).await? {
+            if let Some(token) = self.mint_lasting(scope, left).await? {
                 return Ok(Some(token));
             }
         }
@@ -777,17 +803,29 @@ impl GitHubApp {
     /// is a public one where the App has one, so the token sees nothing that isn't public; otherwise it also sees that
     /// one private repository's metadata (its name, description, topics and collaborators), never its contents.
     pub async fn public_read_token(&self) -> anyhow::Result<String> {
+        self.public_read_token_lasting(FRESH).await
+    }
+
+    /// A [`GitHubApp::public_read_token`] that lasts at least `left` more (under the hour GitHub gives a token), for
+    /// a holder that keeps it that long.
+    pub async fn public_read_token_lasting(
+        &self,
+        left: std::time::Duration,
+    ) -> anyhow::Result<String> {
         if self.user.is_some() {
             bail!("a public read token comes from the GitHub App, not a user's token");
         }
-        self.mint_scoped(|| async move {
-            let (installation, repo) = self.public_scope().await?;
-            Ok(Some(TokenScope {
-                installation,
-                repositories: Some(vec![repo]),
-                permissions: Some(BTreeMap::from([("metadata".to_owned(), "read".to_owned())])),
-            }))
-        })
+        self.mint_scoped_lasting(
+            || async move {
+                let (installation, repo) = self.public_scope().await?;
+                Ok(Some(TokenScope {
+                    installation,
+                    repositories: Some(vec![repo]),
+                    permissions: Some(BTreeMap::from([("metadata".to_owned(), "read".to_owned())])),
+                }))
+            },
+            left,
+        )
         .await?
         .context("the GitHub App's installations keep disappearing")
     }
@@ -3201,6 +3239,23 @@ pub mod tests {
 
         let user = GitHubApp::for_user_with_api(API, "t".into(), "octo".into()).unwrap();
         assert!(user.public_read_token().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_token_that_must_last_longer_than_the_cached_ones_left_is_minted_afresh() {
+        let (fake, app) = fake_github().await;
+        app.public_read_token().await.unwrap();
+        let minted = || fake.minted.lock().unwrap().len();
+        let before = minted();
+        // The fake's tokens last an hour.
+        app.public_read_token_lasting(std::time::Duration::from_secs(50 * 60))
+            .await
+            .unwrap();
+        assert_eq!(minted(), before, "the cached token lasts long enough");
+        app.public_read_token_lasting(std::time::Duration::from_secs(2 * 60 * 60))
+            .await
+            .unwrap();
+        assert_eq!(minted(), before + 1, "a new one for a longer need");
     }
 
     #[tokio::test]
