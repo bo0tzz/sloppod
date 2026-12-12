@@ -315,7 +315,7 @@ fn cached(wanted: &Wanted, platform: &str, store: &Store) -> Option<toml::Table>
     let found: serde_json::Value =
         serde_json::from_slice(&std::fs::read(store.cached_lock(&wanted.entry, platform)).ok()?)
             .ok()?;
-    let locked_at = UNIX_EPOCH + Duration::from_secs(found["locked_at"].as_u64()?);
+    let locked_at = UNIX_EPOCH.checked_add(Duration::from_secs(found["locked_at"].as_u64()?))?;
     if SystemTime::now().duration_since(locked_at).ok()? >= LOCK_TTL {
         return None;
     }
@@ -627,7 +627,14 @@ mod tests {
                     if self.unlockable.iter().any(|b| config.contains(b.as_str())) {
                         return Err("lock-time provenance verification failed".into());
                     }
-                    std::fs::write(dir.join("mise.lock"), &self.lock).unwrap();
+                    // Only the tools the config names, as mise would lock them.
+                    let config: toml::Table = toml::from_str(&config).unwrap();
+                    let named = config["tools"].as_table().unwrap();
+                    let mut lock: toml::Table = toml::from_str(&self.lock).unwrap();
+                    if let Some(toml::Value::Table(tools)) = lock.get_mut("tools") {
+                        tools.retain(|name, _| named.contains_key(name));
+                    }
+                    std::fs::write(dir.join("mise.lock"), toml::to_string(&lock).unwrap()).unwrap();
                 }
                 Some("install") => {
                     assert!(env.contains(&("MISE_LOCKED".into(), "1".into())));
