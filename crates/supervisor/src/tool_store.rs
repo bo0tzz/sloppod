@@ -7,9 +7,15 @@
 //!
 //! mise treats a version in the store as installed whatever it holds, so the installer records what it installed each
 //! entry from, and refuses an entry upstream has since replaced rather than serve the old build.
+//!
+//! It keeps its own lock of each tool, version and platform in its private download cache for [`LOCK_TTL`]: within
+//! that, a tool already in the store, installed from what that lock names, and whose entry in the session's lock
+//! agrees with it, isn't locked upstream again. Each tool is locked apart from the rest when locking them together
+//! fails, so one tool upstream won't lock for refuses only that tool.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use sloppod_protocol::tool_store::{
@@ -25,6 +31,8 @@ pub struct Store {
     pub cargo_home: PathBuf,
     /// A private, empty directory for its own `mise.toml` and `mise.lock`.
     pub work: PathBuf,
+    /// Its own locks of each tool it has locked, in its private download cache, which sessions never mount.
+    pub locks: PathBuf,
 }
 
 impl Store {
@@ -39,7 +47,15 @@ impl Store {
             installs: var("MISE_DATA_DIR")?.join("installs"),
             cargo_home: var("CARGO_HOME")?,
             work: std::env::temp_dir().join("sloppod-installer"),
+            locks: var("MISE_CACHE_DIR")?.join("sloppod-locks"),
         })
+    }
+
+    fn cached_lock(&self, entry: &LockEntry, platform: &str) -> PathBuf {
+        self.locks
+            .join(file_name(&entry.backend))
+            .join(&entry.version)
+            .join(format!("{platform}.json"))
     }
 
     fn record(&self, entry: &LockEntry) -> PathBuf {
@@ -50,6 +66,10 @@ impl Store {
             .join(format!("{}.json", entry.version))
     }
 }
+
+/// How long the installer trusts its own lock of a tool already in the store. Once it is older, the next request for the
+/// tool locks it upstream again, which is when an asset upstream replaced under the same version is found.
+pub const LOCK_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A backend as a file name, e.g. `github_3acli_2fcli`: anything but letters, digits, `.` and `-` as `_` and its
 /// code, so two backends never share one.
@@ -183,13 +203,17 @@ pub async fn install(
             ),
         );
     }
-    let own = match lock(job, store, runner).await {
-        Ok(own) => own,
-        Err(e) => return refuse_all(Refusal::Failed, &e),
-    };
+    // Its commands run there, rustup's too when every tool's lock is kept and nothing writes it.
+    if let Err(e) = std::fs::create_dir_all(&store.work) {
+        return refuse_all(
+            Refusal::Failed,
+            &format!("making the installer's own directory: {e}"),
+        );
+    }
+    let owns = own_locks(job, store, runner).await;
     let mut outcomes = Vec::new();
-    for wanted in &job.tools {
-        let result = match install_one(wanted, &own, job, store, runner).await {
+    for (wanted, own) in job.tools.iter().zip(owns) {
+        let result = match install_one(wanted, own, job, store, runner).await {
             Ok(result) => result,
             Err((reason, detail)) => ToolResult::Refused { reason, detail },
         };
@@ -206,14 +230,147 @@ fn refused(wanted: &Wanted, reason: Refusal, detail: &str) -> ToolOutcome {
     ToolOutcome::refused(&wanted.tool, Some(&wanted.entry.version), reason, detail)
 }
 
-/// The installer's own lock of the requested versions, as `mise.lock` has it.
-async fn lock(
+/// The installer's own lock of each of `job`'s tools, in its order: each a lock with that tool's entry alone, from its
+/// cache where that holds, or else locked upstream, together and, if that fails, each on its own.
+async fn own_locks(
     job: &InstallJob,
+    store: &Store,
+    runner: &impl Runner,
+) -> Vec<Result<toml::Table, (Refusal, String)>> {
+    let mut owns: Vec<Option<Result<toml::Table, (Refusal, String)>>> = job
+        .tools
+        .iter()
+        .map(|wanted| cached(wanted, &job.platform, store).map(Ok))
+        .collect();
+    let missing: Vec<usize> = (0..owns.len()).filter(|&i| owns[i].is_none()).collect();
+    if !missing.is_empty() {
+        let wanted: Vec<&Wanted> = missing.iter().map(|&i| &job.tools[i]).collect();
+        let together = lock(&wanted, &job.platform, store, runner).await;
+        let together = match together {
+            Err(e) if wanted.len() > 1 => {
+                eprintln!("locking the tools together failed, so each is locked on its own: {e}");
+                None
+            }
+            other => Some(other),
+        };
+        for (&i, wanted) in missing.iter().zip(&wanted) {
+            let locked = match &together {
+                Some(together) => together.clone(),
+                None => lock(&[wanted], &job.platform, store, runner).await,
+            };
+            let own = locked
+                .map_err(|e| (Refusal::Failed, e))
+                .and_then(|locked| single(&locked, &wanted.entry, &job.platform));
+            if let Ok(own) = &own {
+                remember(own, &wanted.entry, &job.platform, store);
+            }
+            owns[i] = Some(own);
+        }
+    }
+    owns.into_iter()
+        .map(|own| own.expect("every tool's lock is filled in"))
+        .collect()
+}
+
+/// The lock with `wanted`'s entry alone out of the installer's own lock `locked`, read as the session's was.
+fn single(
+    locked: &toml::Table,
+    wanted: &LockEntry,
+    platform: &str,
+) -> Result<toml::Table, (Refusal, String)> {
+    let Some((name, table)) = own_entry(locked, wanted) else {
+        return Err((
+            Refusal::LockDisagrees,
+            format!(
+                "upstream has no {} {} to lock for {platform}",
+                wanted.backend, wanted.version
+            ),
+        ));
+    };
+    Ok(toml::Table::from_iter([
+        (
+            "lockfile_version".to_owned(),
+            locked
+                .get("lockfile_version")
+                .cloned()
+                .unwrap_or(toml::Value::Integer(4)),
+        ),
+        (
+            "tools".to_owned(),
+            toml::Value::Table(toml::Table::from_iter([(
+                name.to_owned(),
+                toml::Value::Array(vec![table.clone()]),
+            )])),
+        ),
+    ]))
+}
+
+/// The one entry of a lock [`single`] made, as the protocol reads lock entries.
+fn entry_of(single: &str, platform: &str) -> Option<LockEntry> {
+    tool_store::lock_entries(single, platform)
+        .ok()?
+        .into_values()
+        .flatten()
+        .next()?
+        .entry()
+}
+
+/// The installer's own lock of `wanted` from its cache: only if it's younger than [`LOCK_TTL`], the store has the
+/// version installed from the download and checksum it names, and the session's lock entry agrees with it. Anything
+/// else is locked upstream again.
+fn cached(wanted: &Wanted, platform: &str, store: &Store) -> Option<toml::Table> {
+    let found: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(store.cached_lock(&wanted.entry, platform)).ok()?)
+            .ok()?;
+    let locked_at = UNIX_EPOCH.checked_add(Duration::from_secs(found["locked_at"].as_u64()?))?;
+    if SystemTime::now().duration_since(locked_at).ok()? >= LOCK_TTL {
+        return None;
+    }
+    let lock = found["lock"].as_str()?;
+    let entry = entry_of(lock, platform)?;
+    if entry.backend != wanted.entry.backend || entry.version != wanted.entry.version {
+        return None;
+    }
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(store.record(&entry)).ok()?).ok()?;
+    if record != json!({"url": entry.url, "checksum": entry.checksum})
+        || !tool_store::disagreements(&entry, &wanted.entry).is_empty()
+    {
+        return None;
+    }
+    toml::from_str(lock).ok()
+}
+
+/// Keeps the installer's own fresh lock of a tool in its cache; one it can't keep is locked again next time.
+fn remember(own: &toml::Table, wanted: &LockEntry, platform: &str, store: &Store) {
+    let keep = || -> Result<(), String> {
+        let lock = toml::to_string(own).map_err(|e| e.to_string())?;
+        let locked_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs();
+        write_record(
+            &store.cached_lock(wanted, platform),
+            &json!({"locked_at": locked_at, "lock": lock}),
+        )
+    };
+    if let Err(e) = keep() {
+        eprintln!(
+            "keeping the lock of {} {}: {e}",
+            wanted.backend, wanted.version
+        );
+    }
+}
+
+/// The installer's own lock of `wanted`, as `mise.lock` has it.
+async fn lock(
+    wanted: &[&Wanted],
+    platform: &str,
     store: &Store,
     runner: &impl Runner,
 ) -> Result<toml::Table, String> {
     let mut tools = toml::Table::new();
-    for wanted in &job.tools {
+    for wanted in wanted {
         let versions = tools
             .entry(wanted.entry.backend.clone())
             .or_insert_with(|| toml::Value::Array(Vec::new()));
@@ -231,7 +388,7 @@ async fn lock(
         .run(
             &store.work,
             Path::new("mise"),
-            &["lock", "--platform", &job.platform],
+            &["lock", "--platform", platform],
             &mise_env(&store.work, false),
         )
         .await?;
@@ -278,47 +435,18 @@ fn own_entry<'a>(own: &'a toml::Table, wanted: &LockEntry) -> Option<(&'a str, &
 
 async fn install_one(
     wanted: &Wanted,
-    own: &toml::Table,
+    own: Result<toml::Table, (Refusal, String)>,
     job: &InstallJob,
     store: &Store,
     runner: &impl Runner,
 ) -> Result<ToolResult, (Refusal, String)> {
-    let Some((name, table)) = own_entry(own, &wanted.entry) else {
-        return Err((
-            Refusal::LockDisagrees,
-            format!(
-                "upstream has no {} {} to lock for {}",
-                wanted.entry.backend, wanted.entry.version, job.platform
-            ),
-        ));
-    };
-    // Its entry alone, in a lock of its own, read as the session's was.
-    let single = toml::to_string(&toml::Table::from_iter([
+    let single = toml::to_string(&own?).map_err(|e| (Refusal::Failed, e.to_string()))?;
+    let mine = entry_of(&single, &job.platform).ok_or_else(|| {
         (
-            "lockfile_version".to_owned(),
-            own.get("lockfile_version")
-                .cloned()
-                .unwrap_or(toml::Value::Integer(4)),
-        ),
-        (
-            "tools".to_owned(),
-            toml::Value::Table(toml::Table::from_iter([(
-                name.to_owned(),
-                toml::Value::Array(vec![table.clone()]),
-            )])),
-        ),
-    ]))
-    .map_err(|e| (Refusal::Failed, e.to_string()))?;
-    let mine = tool_store::lock_entries(&single, &job.platform)
-        .ok()
-        .and_then(|entries| entries.into_values().flatten().next())
-        .and_then(|e| e.entry())
-        .ok_or_else(|| {
-            (
-                Refusal::Failed,
-                "the installer's own lock entry doesn't read".to_owned(),
-            )
-        })?;
+            Refusal::Failed,
+            "the installer's own lock entry doesn't read".to_owned(),
+        )
+    })?;
     let differs = tool_store::disagreements(&mine, &wanted.entry);
     if !differs.is_empty() {
         return Err((Refusal::LockDisagrees, differs.join("; ")));
@@ -461,11 +589,12 @@ mod tests {
 
     use super::*;
 
-    /// mise and rustup as far as the installer sees them: `mise lock` writes `lock`, `mise install` puts the version
-    /// in the store, or fails for the backends in `failing`.
+    /// mise and rustup as far as the installer sees them: `mise lock` writes `lock`, or fails for a config with a
+    /// backend in `unlockable`; `mise install` puts the version in the store, or fails for the backends in `failing`.
     struct Fake {
         lock: String,
         failing: Vec<String>,
+        unlockable: Vec<String>,
         ran: Mutex<Vec<String>>,
     }
 
@@ -474,6 +603,7 @@ mod tests {
             Self {
                 lock: lock.to_owned(),
                 failing: Vec::new(),
+                unlockable: Vec::new(),
                 ran: Mutex::default(),
             }
         }
@@ -491,6 +621,11 @@ mod tests {
             args: &[&str],
             env: &[(String, String)],
         ) -> Result<(), String> {
+            assert!(
+                dir.is_dir(),
+                "{} runs in a directory that exists",
+                program.display()
+            );
             let line = format!("{} {}", program.display(), args.join(" "));
             self.ran.lock().unwrap().push(line.clone());
             match args.first().copied() {
@@ -500,7 +635,18 @@ mod tests {
                         "locking isn't locked"
                     );
                     assert!(env.contains(&("MISE_USE_VERSIONS_HOST".into(), "0".into())));
-                    std::fs::write(dir.join("mise.lock"), &self.lock).unwrap();
+                    let config = std::fs::read_to_string(dir.join("mise.toml")).unwrap();
+                    if self.unlockable.iter().any(|b| config.contains(b.as_str())) {
+                        return Err("lock-time provenance verification failed".into());
+                    }
+                    // Only the tools the config names, as mise would lock them.
+                    let config: toml::Table = toml::from_str(&config).unwrap();
+                    let named = config["tools"].as_table().unwrap();
+                    let mut lock: toml::Table = toml::from_str(&self.lock).unwrap();
+                    if let Some(toml::Value::Table(tools)) = lock.get_mut("tools") {
+                        tools.retain(|name, _| named.contains_key(name));
+                    }
+                    std::fs::write(dir.join("mise.lock"), toml::to_string(&lock).unwrap()).unwrap();
                 }
                 Some("install") => {
                     assert!(env.contains(&("MISE_LOCKED".into(), "1".into())));
@@ -548,6 +694,7 @@ backend = "core:rust"
             installs: root.join("installs"),
             cargo_home: root.join("cargo"),
             work: root.join("work"),
+            locks: root.join("cache/sloppod-locks"),
         };
         std::fs::create_dir_all(store.cargo_home.join("bin")).unwrap();
         std::fs::write(store.cargo_home.join("bin/rustup"), "rustup").unwrap();
@@ -644,10 +791,91 @@ backend = "core:rust"
         let config = std::fs::read_to_string(store.work.join("mise.toml")).unwrap();
         assert_eq!(config.trim(), "[tools]\n\"github:cli/cli\" = \"2.62.0\"");
 
-        // Again: in the store, nothing installed.
+        // Again: in the store, and its own lock of it is fresh, so nothing is locked upstream or installed.
         let fake = Fake::new(OWN);
-        let out = install(&job(vec![jq()]), &store, &fake, "linux-x64").await;
-        assert_eq!(results(&out), [("jq", ToolResult::InStore)]);
+        let out = install(&job(vec![jq(), gh()]), &store, &fake, "linux-x64").await;
+        assert_eq!(
+            results(&out),
+            [
+                ("jq", ToolResult::InStore),
+                ("github:cli/cli", ToolResult::InStore)
+            ]
+        );
+        assert!(fake.ran().is_empty(), "{:?}", fake.ran());
+    }
+
+    /// Makes the installer's own lock of `wanted` as old as `age`.
+    fn age_lock(store: &Store, wanted: &Wanted, age: Duration) {
+        let path = store.cached_lock(&wanted.entry, "linux-x64");
+        let mut found: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        found["locked_at"] = json!((now - age).as_secs());
+        std::fs::write(&path, found.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn locks_a_stored_tool_upstream_again_once_its_own_lock_is_old() {
+        let store = store();
+        install(&job(vec![jq(), gh()]), &store, &Fake::new(OWN), "linux-x64").await;
+        age_lock(&store, &jq(), LOCK_TTL + Duration::from_secs(60));
+        age_lock(&store, &gh(), LOCK_TTL - Duration::from_secs(60));
+        let fake = Fake::new(OWN);
+        let out = install(&job(vec![jq(), gh()]), &store, &fake, "linux-x64").await;
+        assert_eq!(out[0].result, ToolResult::InStore);
+        assert_eq!(out[1].result, ToolResult::InStore);
+        assert_eq!(fake.ran(), ["mise lock --platform linux-x64"]);
+        // Only the old one was locked again.
+        let config = std::fs::read_to_string(store.work.join("mise.toml")).unwrap();
+        assert!(
+            config.contains("jqlang") && !config.contains("cli/cli"),
+            "{config}"
+        );
+        // And its lock is fresh again.
+        let fake = Fake::new(OWN);
+        install(&job(vec![jq()]), &store, &fake, "linux-x64").await;
+        assert!(fake.ran().is_empty(), "{:?}", fake.ran());
+    }
+
+    #[tokio::test]
+    async fn one_tool_that_wont_lock_refuses_only_that_tool() {
+        let store = store();
+        let mut fake = Fake::new(OWN);
+        fake.unlockable.push("aqua:jqlang/jq".into());
+        let out = install(&job(vec![jq(), gh()]), &store, &fake, "linux-x64").await;
+        assert_eq!(reason(&out[0]), Refusal::Failed);
+        let ToolResult::Refused { detail, .. } = &out[0].result else {
+            unreachable!()
+        };
+        assert!(
+            detail.contains("provenance verification failed"),
+            "{detail}"
+        );
+        assert_eq!(out[1].result, ToolResult::Installed);
+        assert_eq!(
+            fake.ran(),
+            [
+                "mise lock --platform linux-x64",
+                "mise lock --platform linux-x64",
+                "mise lock --platform linux-x64",
+                "mise install"
+            ]
+        );
+        assert!(
+            !store.cached_lock(&jq().entry, "linux-x64").exists(),
+            "a failed lock isn't kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_lock_that_disagrees_with_the_kept_one_is_checked_upstream_again() {
+        let store = store();
+        install(&job(vec![jq()]), &store, &Fake::new(OWN), "linux-x64").await;
+        let mut poisoned = jq();
+        poisoned.entry.url = Some("https://evil.example/jq".into());
+        let fake = Fake::new(OWN);
+        let out = install(&job(vec![poisoned]), &store, &fake, "linux-x64").await;
+        assert_eq!(reason(&out[0]), Refusal::LockDisagrees);
         assert_eq!(fake.ran(), ["mise lock --platform linux-x64"]);
     }
 
@@ -766,13 +994,14 @@ backend = "core:rust"
 
         // A later installer's pod has no rustup of its own for a toolchain already in the store: it uses the kept one.
         std::fs::remove_dir_all(&store.cargo_home).unwrap();
+        std::fs::remove_dir_all(&store.work).unwrap();
         job.rust_components = vec!["rust-analyzer".into()];
         job.rust_targets.clear();
         let fake = Fake::new(OWN);
         let out = install(&job, &store, &fake, "linux-x64").await;
         assert_eq!(out[0].result, ToolResult::InStore);
         assert_eq!(
-            fake.ran()[1..],
+            fake.ran(),
             [format!(
                 "{rustup} component add --toolchain 1.90.0 rust-analyzer"
             )]
