@@ -1792,6 +1792,13 @@ impl Hub {
         self.claim_taking(id, true).await
     }
 
+    /// [`Hub::claim`] for a supervisor that follows redirects and found no other owner to be sent to: fails rather than
+    /// taking the session over from a replica that claimed it, or still holds it as it drains, meanwhile (ADR 38), so
+    /// its link is refused and it's routed again.
+    pub async fn claim_unless_owned(self: &Arc<Self>, id: Uuid) -> sqlx::Result<()> {
+        self.claim_taking(id, false).await
+    }
+
     /// [`Hub::claim`] for a call that found no other owner ([`Hub::handle`]): fails with
     /// [`OWNED_ELSEWHERE`](crate::handle::OWNED_ELSEWHERE) rather than taking the session over from a replica that
     /// claimed it meanwhile.

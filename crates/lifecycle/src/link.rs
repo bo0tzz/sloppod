@@ -727,8 +727,14 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     if uploads {
         agent.allow_uploads();
     }
-    // The session is owned where its supervisor links (ADR 38): no supervisor follows a redirect to another replica yet.
-    if let Err(e) = state.hub.claim(session_id).await {
+    // The session is owned where its supervisor links (ADR 38). One that follows redirects found no other owner above:
+    // it doesn't take the session over from one that claimed it since, or started handing it off, but tries again.
+    let claimed = if redirect {
+        state.hub.claim_unless_owned(session_id).await
+    } else {
+        state.hub.claim(session_id).await
+    };
+    if let Err(e) = claimed {
         tracing::warn!(session = %session_id, error = %e, "claiming the session for its supervisor's link; closing it");
         writer.abort();
         return;

@@ -806,7 +806,7 @@ async fn stopping(state: &AppState, embedding: Embedding) -> bool {
     let handoff = tokio::spawn(async move {
         let (state, db, replica) = (&held, &held.db, held.replica);
         state.hub.drain();
-        replicas::drain(db.clone(), replica).await;
+        let marked = replicas::drain(db.clone(), replica).await;
         // Before any lease goes: the replica that takes the gauges over reports them from then on.
         let gauges = metrics::stop_reporting(Duration::from_secs(5)).await;
         // Embedding claims its rows without a worker's count, so it stops before its claims can go.
@@ -828,17 +828,29 @@ async fn stopping(state: &AppState, embedding: Embedding) -> bool {
         }
         // Bounded, so the rest of the drain fits in the pod's grace period: sessions not handed off by then are kept,
         // and their leases go as the replica deregisters.
-        let handed = state
-            .hub
-            .hand_off_all(
-                |at| {
-                    at.parse()
-                        .ok()
-                        .map(|ip: std::net::IpAddr| state.config.replica_url(ip))
-                },
-                tokio::time::Instant::now() + Duration::from_secs(20),
-            )
-            .await;
+        // A replica whose row isn't marked draining hands nothing off: the replica a supervisor is sent to wouldn't know
+        // to wait for the lease, and would send it straight back. Its sessions stay until it exits, as with one replica.
+        let handed = if marked {
+            state
+                .hub
+                .hand_off_all(
+                    |at| {
+                        at.parse()
+                            .ok()
+                            .map(|ip: std::net::IpAddr| state.config.replica_url(ip))
+                    },
+                    tokio::time::Instant::now() + Duration::from_secs(20),
+                )
+                .await
+        } else {
+            tracing::warn!(
+                "this replica couldn't mark itself draining; its sessions stay until it exits"
+            );
+            session::HandOffs {
+                kept: state.hub.entries(),
+                ..Default::default()
+            }
+        };
         tracing::info!(
             handed = handed.handed,
             released = handed.released,

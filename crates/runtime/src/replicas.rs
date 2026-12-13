@@ -112,18 +112,30 @@ pub async fn forget_dead(db: &PgPool) {
     }
 }
 
-/// Marks the replica as draining, as it starts to stop.
-pub async fn drain(db: PgPool, id: Uuid) {
-    match tokio::time::timeout(STOPPING_WAIT, replicas::drain(&db, id)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            tracing::warn!(replica = %id, error = %e, "marking the runtime replica as draining");
+/// Marks the replica as draining, as it starts to stop, trying again for a few seconds; says whether its row has the
+/// mark. Without it the other replicas don't know to wait for its hand-offs, so it hands none off (ADR 38).
+pub async fn drain(db: PgPool, id: Uuid) -> bool {
+    let until = tokio::time::Instant::now() + STOPPING_WAIT;
+    loop {
+        match tokio::time::timeout_at(until, replicas::drain(&db, id)).await {
+            Ok(Ok(())) => return true,
+            Ok(Err(e)) => {
+                tracing::warn!(replica = %id, error = %e, "marking the runtime replica as draining");
+            }
+            Err(_) => {
+                tracing::warn!(replica = %id, "marking the runtime replica as draining timed out");
+                return false;
+            }
         }
-        Err(_) => {
-            tracing::warn!(replica = %id, "marking the runtime replica as draining timed out")
+        if tokio::time::Instant::now() + DRAIN_RETRY >= until {
+            return false;
         }
+        tokio::time::sleep(DRAIN_RETRY).await;
     }
 }
+
+/// How long a replica waits before it tries marking itself draining again.
+const DRAIN_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How long a stopping replica waits for the database to take its row's changes: the pod's grace period is for model
 /// answers to finish and traces to go out.
