@@ -92,6 +92,8 @@ Each image records what it was built from, and the runtime reports it: a page's 
 
   sloppod writes its own CiliumNetworkPolicy per session pod.
 - **Room for session pods:** each session pod requests its `session.memory` (and CPU) at the same priority as the others, so Kubernetes doesn't preempt one for another.
+  `session.priorityClassName` sets that priority for all of them, and `priorityClassName` the runtime pod's, so a busy cluster doesn't preempt what every session depends on; the chart doesn't create either PriorityClass, so it has to exist already.
+  A session pod already running keeps the priority it was placed with, so changing `session.priorityClassName` mixes old and new until each is placed again, and a new session at a higher class can preempt a running one meanwhile: park the live sessions before changing it (they take the new class when they wake), or give the new class `preemptionPolicy: Never`.
   When a session's pod can't be scheduled for lack of resources, the runtime parks quiet sessions to make room for it and holds back image rolls ([ADR 25](adr/0025-session-lifecycle.md)); the session shows why it waits.
   Size the nodes for the sessions you expect to have working at once; parked ones take no room.
   The runtime reads pods' `PodScheduled` condition, through its watch on session pods.

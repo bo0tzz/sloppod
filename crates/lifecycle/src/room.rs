@@ -2,6 +2,11 @@
 //! Kubernetes never preempts one for another: a pod it can't place waits until something makes room. This says why
 //! a session's pod waits, keeps image rolls from taking room while one does, and parks quiet sessions to make room
 //! when lack of it is why.
+//!
+//! The same priority holds because the runtime gives every session pod one PriorityClass (the chart's
+//! `session.priorityClassName`) or none. Per-session priorities would let Kubernetes preempt one session for another,
+//! so room-making here would have to be rethought before adding them. A pod keeps the class it was placed with, so
+//! while that setting changes, pods placed before and after differ until each is placed again (`docs/deploy.md`).
 
 use std::collections::HashMap;
 use std::time::Duration;
