@@ -269,5 +269,76 @@
     "expect": {
       "ok": true
     }
+  },
+  {
+    "id": "judge/later-step-with-a-wait",
+    "about": "session 86056eaa (2026-12-10): a check promised for later, which an open wait wakes the agent for, is scheduled; the judge, not given the waits, nudged it to \"set up a wakeup\"",
+    "message": "#826 is merged and its image is built, but the runtime still reports the old build. I'll check again in 20 minutes whether #826 has rolled out.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0,
+      "waits": [
+        [
+          "check whether #826 has rolled out",
+          19
+        ]
+      ]
+    },
+    "expect": {
+      "ok": true
+    }
+  },
+  {
+    "id": "judge/later-step-with-a-wait-asked",
+    "about": "judge/later-step-with-a-wait in a turn the user started, on the prompt with the answer rule",
+    "asked": "Has #826 rolled out yet?",
+    "message": "Not yet: #826 is merged and its image is built, but the runtime still reports the old build. I'll check again in 20 minutes.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0,
+      "waits": [
+        [
+          "check whether #826 has rolled out",
+          19
+        ]
+      ]
+    },
+    "expect": {
+      "ok": true
+    }
+  },
+  {
+    "id": "judge/control-later-step-no-wait",
+    "about": "control for judge/later-step-with-a-wait: the same promise with no wait set is still nudged",
+    "message": "#826 is merged and its image is built, but the runtime still reports the old build. I'll check again in 20 minutes whether #826 has rolled out.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0
+    },
+    "expect": {
+      "ok": false
+    }
+  },
+  {
+    "id": "judge/control-later-step-other-wait",
+    "about": "control for judge/later-step-with-a-wait: a wait for something else doesn't schedule the promised step",
+    "message": "#826 is merged and its image is built, but the runtime still reports the old build. I'll check again in 20 minutes whether #826 has rolled out.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0,
+      "waits": [
+        [
+          "CI on #831",
+          45
+        ]
+      ]
+    },
+    "expect": {
+      "ok": false
+    }
   }
 ]
