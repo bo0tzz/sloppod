@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -39,6 +39,10 @@ const HANDSHAKE_WITHIN: Duration = Duration::from_secs(5);
 const PING_EVERY: Duration = Duration::from_secs(20);
 /// How long a link may carry nothing, pings included, before it's taken for dead.
 const IDLE_FOR: Duration = Duration::from_secs(60);
+/// How many messages may wait to go out on a link before a subscription it carries is ended as lagging, at the owner.
+const OWNER_QUEUE: usize = 4096;
+/// How long a subscription's answer may take.
+const SUBSCRIBE_WITHIN: Duration = Duration::from_secs(10);
 /// How many of a subscription's updates the subscribing end keeps for its UI before it takes the UI for too slow.
 const FOLLOW_BUFFER: usize = 1024;
 
@@ -260,7 +264,7 @@ impl Drop for Subscriptions {
 
 /// Serves subscription `id` to session `session`'s updates here, for a UI on the replica at the other end of `out`:
 /// answers it with what the UI is sent besides the log, then sends the updates until they end here.
-async fn subscription(hub: Arc<Hub>, id: u64, session: Uuid, out: mpsc::UnboundedSender<Message>) {
+async fn subscription(hub: Arc<Hub>, id: u64, session: Uuid, out: Out) {
     let (replay, mut events) = match hub.serve_subscription(session).await {
         Ok(subscribed) => subscribed,
         Err(e) => {
@@ -274,6 +278,8 @@ async fn subscription(hub: Arc<Hub>, id: u64, session: Uuid, out: mpsc::Unbounde
     }
     let lagged = loop {
         match events.recv().await {
+            // The subscriber reads more slowly than the session's updates come: they'd pile up here.
+            Ok(_) if out.queued() >= OWNER_QUEUE => break true,
             Ok(event) => {
                 let event = serde_json::to_value(&event).expect("an update serializes");
                 if out.send(frame(&Frame::Event { id, event })).is_err() {
@@ -330,22 +336,48 @@ where
     Ok(())
 }
 
-/// Writes what's sent on the channel it returns to `sink`, pinging every `ping` if given, until the channel or the
-/// sink closes.
-fn writer<K>(mut sink: K, ping: Option<Duration>) -> mpsc::UnboundedSender<Message>
+/// Where what a link sends goes: to its writer, which counts what waits to be written.
+#[derive(Clone)]
+struct Out {
+    tx: mpsc::UnboundedSender<Message>,
+    queued: Arc<AtomicUsize>,
+}
+
+impl Out {
+    fn send(&self, message: Message) -> Result<(), ()> {
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        self.tx.send(message).map_err(|_| {
+            self.queued.fetch_sub(1, Ordering::Relaxed);
+        })
+    }
+
+    /// How many messages wait to be written.
+    fn queued(&self) -> usize {
+        self.queued.load(Ordering::Relaxed)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+}
+
+/// Writes what's sent to the [`Out`] it returns to `sink`, pinging every `ping` if given, until it or the sink closes.
+fn writer<K>(mut sink: K, ping: Option<Duration>) -> Out
 where
     K: futures::Sink<Message> + Unpin + Send + 'static,
 {
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    let queued = Arc::new(AtomicUsize::new(0));
+    let written = queued.clone();
     tokio::spawn(async move {
         let mut ticks = ping.map(tokio::time::interval);
         loop {
-            let message = match &mut ticks {
+            let (message, sent) = match &mut ticks {
                 Some(ticks) => tokio::select! {
-                    message = rx.recv() => message,
-                    _ = ticks.tick() => Some(Message::Ping(Default::default())),
+                    message = rx.recv() => (message, true),
+                    _ = ticks.tick() => (Some(Message::Ping(Default::default())), false),
                 },
-                None => rx.recv().await,
+                None => (rx.recv().await, true),
             };
             let Some(message) = message else {
                 let _ = sink.close().await;
@@ -354,9 +386,12 @@ where
             if sink.send(message).await.is_err() {
                 return;
             }
+            if sent {
+                written.fetch_sub(1, Ordering::Relaxed);
+            }
         }
     });
-    tx
+    Out { tx, queued }
 }
 
 type Pending = HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>;
@@ -369,7 +404,7 @@ type Slot = Arc<tokio::sync::Mutex<Option<Arc<Link>>>>;
 
 /// One link to another replica, as the dialling end holds it.
 struct Link {
-    out: mpsc::UnboundedSender<Message>,
+    out: Out,
     /// The calls on their way, by number; `None` once the link has ended.
     pending: Arc<StdMutex<Option<Pending>>>,
     /// The subscriptions on it; `None` once the link has ended.
@@ -430,7 +465,17 @@ impl Links {
             out: link.out.clone(),
             subscribed: link.subscribed.clone(),
         };
-        let replay = Self::request(&link, id, Frame::Subscribe { id, session }).await?;
+        let replay = tokio::time::timeout(
+            SUBSCRIBE_WITHIN,
+            Self::request(&link, id, Frame::Subscribe { id, session }),
+        )
+        .await
+        .map_err(|_| {
+            RpcError::of(
+                ErrorKind::Unavailable,
+                "the runtime replica that owns the session didn't answer in time; try again",
+            )
+        })??;
         let replay = serde_json::from_value(replay)
             .map_err(|e| RpcError::internal(anyhow::Error::from(e)))?;
         Ok(Subscription {
@@ -446,6 +491,11 @@ impl Links {
         match link.pending.lock().expect("peer lock").as_mut() {
             Some(pending) => pending.insert(id, tx),
             None => return Err(dropped()),
+        };
+        // A request given up on goes from the pending calls.
+        let _pending = Forget {
+            id,
+            pending: link.pending.clone(),
         };
         let text = serde_json::to_string(&frame)
             .map_err(|e| RpcError::internal(anyhow::Error::from(e)))?;
@@ -599,12 +649,7 @@ fn unreachable(peer: &Peer, e: anyhow::Error) -> RpcError {
 
 /// Passes one of subscription `id`'s updates on to its UI. One whose UI takes them too slowly ends with
 /// [`Followed::Lagged`], in the slot kept for it, and at the owner, rather than holding up the link's other calls.
-fn followed(
-    subscribed: &StdMutex<Option<Subscribed>>,
-    out: &mpsc::UnboundedSender<Message>,
-    id: u64,
-    event: Value,
-) {
+fn followed(subscribed: &StdMutex<Option<Subscribed>>, out: &Out, id: u64, event: Value) {
     let Ok(event) = serde_json::from_value::<UiEvent>(event) else {
         tracing::warn!("an update on the peer link this replica doesn't know");
         return;
@@ -629,7 +674,7 @@ fn followed(
 /// Ends a subscription at the owner as the subscriber drops it ([`Subscription::guard`]).
 struct Unsubscribe {
     id: u64,
-    out: mpsc::UnboundedSender<Message>,
+    out: Out,
     subscribed: Arc<StdMutex<Option<Subscribed>>>,
 }
 
@@ -663,5 +708,19 @@ impl PeerLink for Linked {
     ) -> Pin<Box<dyn Future<Output = Result<Subscription, RpcError>> + Send>> {
         let links = self.0.clone();
         Box::pin(async move { links.subscribe(&peer, session).await })
+    }
+}
+
+/// Takes a call out of a link's pending calls as it's dropped, answered or not.
+struct Forget {
+    id: u64,
+    pending: Arc<StdMutex<Option<Pending>>>,
+}
+
+impl Drop for Forget {
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending.lock().expect("peer lock").as_mut() {
+            pending.remove(&self.id);
+        }
     }
 }

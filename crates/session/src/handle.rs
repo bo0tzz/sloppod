@@ -373,9 +373,8 @@ impl Hub {
         let (Some(me), Some(peers)) = (self.replica(), self.peers()) else {
             return Ok(None);
         };
-        if self.holds(id).await {
-            return Ok(None);
-        }
+        // The lease as the database has it, not as this replica's entry remembers it: another replica may have taken the
+        // session over from this one, which hears of it only at its next write.
         let owner = self
             .store
             .session_owner(id)
@@ -402,7 +401,12 @@ impl Hub {
     ) -> Result<(Replay, broadcast::Receiver<UiEvent>), RpcError> {
         // Subscribed before the check, so an owner that loses the session after it ends the subscription.
         let events = self.subscribe(id);
-        if !self.holds(id).await {
+        let owner = self
+            .store
+            .session_owner(id)
+            .await
+            .map_err(RpcError::internal)?;
+        if !self.holds(id).await || owner.map(|(replica, _)| replica) != self.replica() {
             return Err(moved());
         }
         let replay = self.replay(id).await.map_err(RpcError::internal)?;

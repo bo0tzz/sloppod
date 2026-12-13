@@ -1397,6 +1397,15 @@ impl Hub {
         let _ = self.claims.send(id);
     }
 
+    /// Tells this replica's UIs and the other replicas' that this one claimed session `id` (ADR 38, "/acp").
+    fn announce_claim(&self, id: Uuid) {
+        let _ = self.claims.send(id);
+        self.fanout
+            .lock()
+            .unwrap()
+            .send(Signal::Claimed { session: id });
+    }
+
     /// Whether this replica has stepped down from owning sessions ([`Hub::step_down`]).
     pub fn stepped_down(&self) -> bool {
         self.ownership.lock().expect("hub lock").stepped_down
@@ -1485,6 +1494,7 @@ impl Hub {
                     quiet_since: StdMutex::default(),
                     state: Mutex::new(LiveState {
                         lease,
+                        next_permission: first_permission(),
                         ..LiveState::default()
                     }),
                     transition: Mutex::default(),
@@ -1559,11 +1569,7 @@ impl Hub {
                     return Err(Unfenced::Failed(stepped_down()));
                 }
                 *lease = Lease::Held(epoch);
-                let _ = self.claims.send(id);
-                self.fanout
-                    .lock()
-                    .unwrap()
-                    .send(Signal::Claimed { session: id });
+                self.announce_claim(id);
                 Ok(Some(Fence { replica, epoch }))
             }
         }
@@ -1583,7 +1589,11 @@ impl Hub {
             .reclaim_session(id, Fence { replica, epoch })
             .await?
         {
-            Some(epoch) if self.owning().ok() == Some(before) => Lease::Held(epoch),
+            Some(epoch) if self.owning().ok() == Some(before) => {
+                // Edges that followed the session elsewhere meanwhile come back to it here.
+                self.announce_claim(id);
+                Lease::Held(epoch)
+            }
             Some(epoch) => Lease::Suspended(epoch),
             None => Lease::Lost,
         };
@@ -6675,4 +6685,12 @@ fn holds_for(state: &LiveState, agent: &Arc<AgentConn>) -> bool {
         .limit_pending
         .as_ref()
         .is_some_and(|a| Arc::ptr_eq(a, agent))
+}
+
+/// Where an entry starts numbering its permission requests and questions: at random, so a number one entry gave a UI
+/// names no request of another's, on another replica or after this one dropped the session (ADR 38). An answer that
+/// reaches the session's new owner with its old owner's number then finds nothing, and the UI is sent the request
+/// again under the new number. Below 2^52, so it stays a whole number in JavaScript too.
+fn first_permission() -> u64 {
+    (Uuid::new_v4().as_u128() as u64) >> 12
 }

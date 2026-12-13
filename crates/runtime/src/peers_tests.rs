@@ -252,15 +252,23 @@ async fn announce_claims(db: &PgPool, from: &Replica, to: &Replica) {
     });
 }
 
-/// A UI on replica `on` following session `s`: what it's sent.
-async fn ui(on: &Replica, s: Uuid) -> tokio::sync::mpsc::Receiver<serde_json::Value> {
+/// A UI on replica `on` following session `s`: what it's sent, and its connection's end of it.
+async fn ui(
+    on: &Replica,
+    s: Uuid,
+) -> (
+    tokio::sync::mpsc::Receiver<serde_json::Value>,
+    Arc<crate::acp::Outlet>,
+) {
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     let (feed, _) = crate::acp::Feed::start(&on.hub, s).await.unwrap();
     let hub = on.hub.clone();
+    let outlet = Arc::new(crate::acp::Outlet::new(tx));
+    let following = outlet.clone();
     tokio::spawn(async move {
-        crate::acp::Outlet::new(tx).follow(&hub, s, feed).await;
+        following.follow(&hub, s, feed).await;
     });
-    rx
+    (rx, outlet)
 }
 
 fn chunk(text: &str) -> serde_json::Value {
@@ -300,7 +308,7 @@ fn chunk_text(message: &serde_json::Value) -> Option<String> {
 async fn a_ui_on_another_replica_sees_a_turns_updates_in_order_across_an_owner_change(db: PgPool) {
     let (a, b, c, s) = three(&db).await;
     announce_claims(&db, &c, &b).await;
-    let mut ui = ui(&b, s).await;
+    let (mut ui, _) = ui(&b, s).await;
     for text in ["1", "2", "3"] {
         a.hub.record(s, chunk(text)).await;
     }
@@ -330,13 +338,15 @@ async fn a_ui_on_another_replica_sees_a_turns_updates_in_order_across_an_owner_c
 async fn a_ui_on_another_replica_gets_the_open_questions_again_from_the_new_owner(db: PgPool) {
     let (a, b, c, s) = three(&db).await;
     announce_claims(&db, &c, &b).await;
-    let mut ui = ui(&b, s).await;
+    let (mut ui, outlet) = ui(&b, s).await;
     let questions = json!([{"question": "Which backoff?", "options": [{"label": "Exponential"}, {"label": "Fixed"}]}]);
     a.hub.ask(s, questions).await.unwrap();
     let request = |message: &serde_json::Value| {
         (message["method"] == "elicitation/create").then(|| message["id"].clone())
     };
     let first = next(&mut ui, request).await;
+    // The request as the connection maps the UI's id for it, as an answer to it would find it now.
+    let (_, old) = outlet.answered(first.as_i64().unwrap()).await.unwrap();
     dies(&db, &a).await;
     c.hub.claim(s).await.unwrap();
     // The UI drops the request as the old owner numbered it, and gets it as the new one does.
@@ -348,9 +358,32 @@ async fn a_ui_on_another_replica_gets_the_open_questions_again_from_the_new_owne
     assert_eq!(resolved, first);
     let again = next(&mut ui, request).await;
     assert_ne!(again, first);
-    // Answered on the UI's replica, it closes at the new owner.
-    let pid = c.hub.replay(s).await.unwrap().permissions[0].0;
+    // An answer to the old request that reaches the new owner answers nothing there: each owner numbers its own.
     let answer = json!({"action": "accept", "content": {"question_0": "Fixed"}});
+    b.hub
+        .answer_permission(s, old, Ok(answer.clone()), "a test")
+        .await;
+    assert_eq!(c.hub.open_questions(s).await, 1);
+    // Answered under the new id, as the connection maps it, it closes at the new owner.
+    let (_, pid) = outlet.answered(again.as_i64().unwrap()).await.unwrap();
     b.hub.answer_permission(s, pid, Ok(answer), "a test").await;
     assert_eq!(c.hub.open_questions(s).await, 0);
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_ui_on_the_old_owner_follows_the_session_to_a_replica_that_took_it_over(db: PgPool) {
+    let (a, b, _, s) = three(&db).await;
+    announce_claims(&db, &b, &a).await;
+    let (mut ui, _) = ui(&a, s).await;
+    a.hub.record(s, chunk("1")).await;
+    assert_eq!(next(&mut ui, chunk_text).await, "1");
+    // Another replica takes the session over, as one an old supervisor links to does; the old owner, which writes
+    // nothing more, still thinks it holds it.
+    b.hub.claim(s).await.unwrap();
+    for text in ["2", "3"] {
+        b.hub.record(s, chunk(text)).await;
+    }
+    for want in ["2", "3"] {
+        assert_eq!(next(&mut ui, chunk_text).await, want);
+    }
 }

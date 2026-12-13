@@ -10,7 +10,7 @@ use axum::response::Response;
 use chrono::{DateTime, Utc};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -45,6 +45,8 @@ struct Conn {
     user: String,
     outlet: Arc<Outlet>,
     loaded: Mutex<HashMap<Uuid, JoinHandle<()>>>,
+    /// Set as the connection ends, under `loaded`'s lock.
+    closed: std::sync::atomic::AtomicBool,
     /// Ends the connection: a UI that fell too far behind reconnects and replays rather than missing updates.
     drop_connection: tokio::sync::Notify,
 }
@@ -83,6 +85,11 @@ impl Outlet {
 
     async fn send(&self, message: Value) {
         let _ = self.out.send(message).await;
+    }
+
+    /// The session and request the UI's answer to its request `id` is for, if it's still open on this connection.
+    pub(crate) async fn answered(&self, id: i64) -> Option<(Uuid, u64)> {
+        self.permissions.lock().await.get(&id).copied()
     }
 
     async fn send_permission(&self, session: Uuid, pid: u64, method: String, params: Value) {
@@ -183,19 +190,18 @@ impl Outlet {
         }
         // Done with where it followed the session before, which ends that subscription.
         followed.source = Source::Local;
-        let mut tries = 0;
+        let deadline = tokio::time::Instant::now() + FOLLOW_FOR;
         let following = loop {
-            match hub.follow(session).await {
-                Ok(following) => break following,
-                Err(e) => {
-                    tries += 1;
-                    if tries >= FOLLOW_TRIES {
-                        tracing::warn!(%session, error = %e, "following the session at its owner; dropping the UI so it reloads");
-                        return false;
-                    }
-                    tokio::time::sleep(FOLLOW_AGAIN_AFTER).await;
-                }
+            let error = match tokio::time::timeout_at(deadline, hub.follow(session)).await {
+                Ok(Ok(following)) => break following,
+                Ok(Err(e)) => e.message,
+                Err(_) => "timed out".into(),
+            };
+            if tokio::time::Instant::now() + FOLLOW_AGAIN_AFTER >= deadline {
+                tracing::warn!(%session, error, "following the session at its owner; dropping the UI so it reloads");
+                return false;
             }
+            tokio::time::sleep(FOLLOW_AGAIN_AFTER).await;
         };
         let missed = match hub.last_event(session).await {
             Ok(until) => hub
@@ -281,12 +287,13 @@ impl Outlet {
 }
 
 impl Conn {
-    /// Replays a session; returns the load response and the permission requests still open, which go out after it.
+    /// Replays a session; returns the load response, the permission requests still open and the queue, which go out
+    /// with it, and the session's feed from then on.
     async fn load(
         self: &Arc<Self>,
         session: Uuid,
         after: Option<i64>,
-    ) -> Result<(Value, Vec<(u64, String, Value)>, Value), RpcError> {
+    ) -> Result<(Value, Vec<(u64, String, Value)>, Value, Feed), RpcError> {
         if db::owned_session(&self.state.db, session, &self.user)
             .await
             .map_err(RpcError::internal)?
@@ -303,14 +310,6 @@ impl Conn {
             self.send(session_update_at(session, *seq, *at, update))
                 .await;
         }
-        let conn = self.clone();
-        let task = tokio::spawn(async move {
-            conn.outlet.follow(&conn.state.hub, session, followed).await;
-            conn.drop_connection.notify_one();
-        });
-        if let Some(old) = self.loaded.lock().await.insert(session, task) {
-            old.abort();
-        }
         let mut response = replay.agent_state;
         if let Some(response) = response.as_object_mut() {
             // Resumed: what was sent begins where the UI's own copy ends, so the boundary for older pages is still
@@ -322,7 +321,26 @@ impl Conn {
             };
             response.insert("_meta".into(), json!({"sloppod": meta}));
         }
-        Ok((response, replay.permissions, replay.queue))
+        Ok((response, replay.permissions, replay.queue, followed))
+    }
+
+    /// Follows session `session` on this connection with `feed`, once `go` says what the load sends is out (or it's
+    /// dropped), so what the feed holds by then comes after it. Nothing, if the connection has closed meanwhile: the
+    /// feed goes, ending its subscription.
+    async fn install(self: &Arc<Self>, session: Uuid, feed: Feed, go: oneshot::Receiver<()>) {
+        let mut loaded = self.loaded.lock().await;
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let conn = self.clone();
+        let task = tokio::spawn(async move {
+            let _ = go.await;
+            conn.outlet.follow(&conn.state.hub, session, feed).await;
+            conn.drop_connection.notify_one();
+        });
+        if let Some(old) = loaded.insert(session, task) {
+            old.abort();
+        }
     }
 
     /// A page of the session's log before `before`, for a UI scrolling back.
@@ -354,7 +372,12 @@ impl Conn {
             // rather than the latest page again (#449).
             let after = params["_meta"]["sloppod"]["after"].as_i64();
             match self.load(session, after).await {
-                Ok((state, permissions, queue)) => {
+                Ok((state, permissions, queue, feed)) => {
+                    // Loaded before the response goes, so the UI's next request finds it so, and followed once all of
+                    // this is out: an update the feed holds meanwhile, such as a request in `permissions` resolved
+                    // while the history went out, comes after it.
+                    let (go, wait) = oneshot::channel();
+                    self.install(session, feed, wait).await;
                     // The queue before the response, so a UI that finished loading knows what's waiting, e.g. to
                     // tell whether a message it sent before reconnecting arrived.
                     self.send(queue).await;
@@ -364,6 +387,7 @@ impl Conn {
                             .send_permission(session, pid, method, params)
                             .await;
                     }
+                    let _ = go.send(());
                 }
                 Err(e) => self.reply(id, Err(e)).await,
             }
@@ -475,7 +499,7 @@ impl Conn {
         let Some(id) = message["id"].as_i64() else {
             return;
         };
-        let Some((session, pid)) = self.outlet.permissions.lock().await.get(&id).copied() else {
+        let Some((session, pid)) = self.outlet.answered(id).await else {
             return;
         };
         let result = match message.get("error") {
@@ -551,8 +575,8 @@ enum Next {
 
 /// How long a UI following a session waits before looking for its owner again, when it couldn't be reached.
 const FOLLOW_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
-/// How many times it looks before the UI is dropped to reload: past the time a dead owner's leases lapse in.
-const FOLLOW_TRIES: u32 = 60;
+/// How long it looks before the UI is dropped to reload: past the time a dead owner's leases lapse in.
+const FOLLOW_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How many recorded updates a UI gets at once: the latest when it loads a session, then each older page.
 const HISTORY_PAGE: i64 = 2000;
@@ -730,6 +754,7 @@ async fn run(state: AppState, user: String, agent: String, socket: WebSocket) {
         user,
         outlet: Arc::new(Outlet::new(out)),
         loaded: Mutex::default(),
+        closed: std::sync::atomic::AtomicBool::new(false),
         drop_connection: tokio::sync::Notify::new(),
     });
     // The owner's quota changes, whatever session the connection shows, or none: the usage meters follow them.
@@ -810,8 +835,13 @@ async fn run(state: AppState, user: String, agent: String, socket: WebSocket) {
             (None, None) => {}
         }
     }
-    for (_, task) in conn.loaded.lock().await.drain() {
-        task.abort();
+    {
+        // Under the lock, so a load still on its way follows nothing once it's done.
+        let mut loaded = conn.loaded.lock().await;
+        conn.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        for (_, task) in loaded.drain() {
+            task.abort();
+        }
     }
     quotas.abort();
     spend.abort();
