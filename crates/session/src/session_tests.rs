@@ -848,7 +848,7 @@ async fn only_a_highlight_that_was_open_is_heard_about() {
 #[tokio::test]
 async fn a_seen_highlight_wakes_no_parked_session_not_even_after_a_restart() {
     let mut h = Harness::starting().await;
-    h.store.set_phase(h.id, Phase::Parked).await.unwrap();
+    h.store.set_phase(h.id, Phase::Parked, None).await.unwrap();
     let id = Uuid::new_v4();
     h.hub
         .note_highlight_seen(h.id, &seen_highlight(id, h.id, "It's done"))
@@ -872,7 +872,7 @@ async fn a_seen_highlight_wakes_no_parked_session_not_even_after_a_restart() {
     let (tx, mut to_agent) = mpsc::unbounded_channel();
     let agent = Arc::new(AgentConn::new(tx));
     hub.attach_agent(h.id, agent.clone()).await;
-    h.store.set_phase(h.id, Phase::Idle).await.unwrap();
+    h.store.set_phase(h.id, Phase::Idle, None).await.unwrap();
     hub.agent_ready(h.id, &agent, "agent-session".into(), json!({}), None)
         .await;
     let params = json!({"sessionId": h.id, "prompt": [{"type": "text", "text": "Carry on"}]});
@@ -2584,6 +2584,7 @@ async fn a_queue_kept_before_a_restart_runs_once_the_agent_is_up() {
         .save_queue(
             h.id,
             &[json!({"id": null, "blocks": [{"type": "text", "text": "Sent before the restart"}]})],
+            None,
         )
         .await
         .unwrap();
@@ -2608,6 +2609,7 @@ async fn a_message_taken_back_before_a_restart_does_not_run_from_the_kept_queue(
                 json!({"id": taken, "blocks": [{"type": "text", "text": "Taken back"}]}),
                 json!({"id": kept, "blocks": [{"type": "text", "text": "Kept"}]}),
             ],
+            None,
         )
         .await
         .unwrap();
@@ -2662,7 +2664,7 @@ async fn a_restore_that_cannot_read_removals_changes_nothing_until_it_can() {
         json!({"id": taken, "blocks": [{"type": "text", "text": "Taken back"}]}),
         json!({"id": kept, "blocks": [{"type": "text", "text": "Kept"}]}),
     ];
-    h.store.save_queue(h.id, &queue).await.unwrap();
+    h.store.save_queue(h.id, &queue, None).await.unwrap();
     h.store.remove_message(h.id, taken).await.unwrap();
     h.store.fail_removal_lookups.store(true, Ordering::SeqCst);
     assert!(h.hub.restore_queues().await.is_err());
@@ -2685,6 +2687,7 @@ async fn a_message_taken_back_before_a_restart_leaves_nothing_kept() {
         .save_queue(
             h.id,
             &[json!({"id": taken, "blocks": [{"type": "text", "text": "Taken back"}]})],
+            None,
         )
         .await
         .unwrap();
@@ -2724,6 +2727,7 @@ async fn a_notice_after_a_restore_joins_the_kept_queue() {
         .save_queue(
             h.id,
             &[json!({"id": null, "blocks": [{"type": "text", "text": "Kept"}]})],
+            None,
         )
         .await
         .unwrap();
@@ -2752,7 +2756,7 @@ const FULL_WORKSPACE: &str =
 #[tokio::test]
 async fn what_a_parked_session_is_told_goes_in_its_transcript_and_not_its_queue() {
     let h = Harness::starting().await;
-    h.store.set_phase(h.id, Phase::Parked).await.unwrap();
+    h.store.set_phase(h.id, Phase::Parked, None).await.unwrap();
     // Waking the session would be recorded here; nothing about its workspace should ask for it.
     let woken = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = woken.clone();
@@ -4134,7 +4138,7 @@ impl Harness {
             .iter()
             .map(|text| json!({"id": Uuid::new_v4(), "blocks": [{"type": "text", "text": text}]}))
             .collect();
-        store.save_queue(id, &stored).await.unwrap();
+        store.save_queue(id, &stored, None).await.unwrap();
         let hub = Arc::new(Hub::new(store.clone()));
         let (tx, to_agent) = mpsc::unbounded_channel();
         let agent = Arc::new(AgentConn::new(tx));
@@ -4595,7 +4599,7 @@ async fn a_withdrawal_the_database_cannot_keep_leaves_the_question_open_to_try_a
 #[tokio::test]
 async fn commands_ended_by_a_park_are_recorded_not_queued_so_the_next_start_leaves_it_parked() {
     let h = Harness::ready().await;
-    h.store.set_phase(h.id, Phase::Parked).await.unwrap();
+    h.store.set_phase(h.id, Phase::Parked, None).await.unwrap();
     h.hub
         .commands_ended(h.id, "sloppod: these were ended:\n- `sleep 999`".into())
         .await;
@@ -4721,7 +4725,7 @@ async fn updates_recorded_at_once_go_out_in_the_order_of_the_log() {
 #[tokio::test]
 async fn a_release_while_parked_and_a_wake_dont_interleave() {
     let h = Harness::starting().await;
-    h.store.set_phase(h.id, Phase::Parked).await.unwrap();
+    h.store.set_phase(h.id, Phase::Parked, None).await.unwrap();
     let order = Arc::new(std::sync::Mutex::new(Vec::<&str>::new()));
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let release = {
@@ -4871,7 +4875,7 @@ fn wakes(hub: &Hub) -> mpsc::UnboundedReceiver<(Uuid, WakeFor)> {
 #[tokio::test]
 async fn news_to_act_on_wakes_a_parked_session_and_news_for_information_does_not() {
     let mut h = Harness::starting().await;
-    h.store.set_phase(h.id, Phase::Parked).await.unwrap();
+    h.store.set_phase(h.id, Phase::Parked, None).await.unwrap();
     let mut woken = wakes(&h.hub);
 
     // Information only waits, riding along, for whatever next reaches the agent (#539); it wakes nothing.
@@ -4898,7 +4902,7 @@ async fn news_to_act_on_wakes_a_parked_session_and_news_for_information_does_not
     );
 
     // Once its agent is up, both go as one turn, the note leading.
-    h.store.set_phase(h.id, Phase::Idle).await.unwrap();
+    h.store.set_phase(h.id, Phase::Idle, None).await.unwrap();
     h.agent_ready().await;
     let request = h.next().await;
     let text = prompt_text(&request);
@@ -5039,7 +5043,7 @@ async fn a_line_added_to_notes_put_back_from_an_unsent_prompt_keeps_them_all() {
 #[tokio::test]
 async fn a_restart_wakes_a_parked_session_for_news_to_act_on_as_news() {
     let h = Harness::starting().await;
-    h.store.set_phase(h.id, Phase::Parked).await.unwrap();
+    h.store.set_phase(h.id, Phase::Parked, None).await.unwrap();
     h.hub.notify_info(h.id, "sloppod: merged.".into()).await;
     let hub = Arc::new(Hub::new(h.store.clone()));
     let mut woken = wakes(&hub);
@@ -5062,7 +5066,7 @@ async fn a_restart_wakes_a_parked_session_for_news_to_act_on_as_news() {
 async fn news_about_its_own_work_wakes_a_parked_session_as_such_also_after_a_restart() {
     use sloppod_db::notices::Receipt;
     let h = Harness::starting().await;
-    h.store.set_phase(h.id, Phase::Parked).await.unwrap();
+    h.store.set_phase(h.id, Phase::Parked, None).await.unwrap();
     let mut woken = wakes(&h.hub);
 
     // Other news wakes it as news, which a session held after its autopilot run isn't woken for (ADR 32).
@@ -7269,4 +7273,384 @@ async fn stop_while_a_first_messages_file_is_written_keeps_it_from_the_agent_and
     assert_eq!(*h.store.cleared_prompts.lock().unwrap(), [h.id]);
     h.respond(&prompt, json!({"stopReason": "end_turn"})).await;
     assert_eq!(follow_up.await.unwrap().unwrap()["stopReason"], "end_turn");
+}
+
+/// A hub that is one of the runtime's replicas (ADR 38), as `replica`, over `store`, with session `id` in it.
+fn replica_hub(store: &Arc<MemoryStore>, replica: Uuid) -> Arc<Hub> {
+    let hub = Arc::new(Hub::new(store.clone()));
+    hub.set_now(START.parse().unwrap());
+    hub.set_replica(replica);
+    hub
+}
+
+fn chunk(text: &str) -> Value {
+    json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
+}
+
+#[tokio::test]
+async fn a_hub_claims_a_session_as_it_first_writes_it() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    store.add_session(SessionRow::for_test(id, "dev"));
+    let a = Uuid::new_v4();
+    let hub = replica_hub(&store, a);
+    hub.record(id, chunk("hi")).await;
+    assert_eq!(store.owners.lock().unwrap()[&id], (Some(a), 1));
+    // Its later writes go under the lease it has.
+    hub.save_phase(id, Phase::Idle).await.unwrap();
+    hub.record(id, chunk(" there")).await;
+    assert_eq!(store.owners.lock().unwrap()[&id], (Some(a), 1));
+    assert_eq!(store.updates(id).len(), 2);
+}
+
+#[tokio::test]
+async fn a_write_under_a_lease_another_replica_took_drops_the_session() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    store.add_session(SessionRow::for_test(id, "dev"));
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let hub = replica_hub(&store, a);
+    hub.claim(id).await.unwrap();
+    let (tx, _to_agent) = mpsc::unbounded_channel();
+    let agent = Arc::new(AgentConn::new(tx));
+    hub.attach_agent(id, agent.clone()).await;
+    let mut ui = hub.subscribe(id);
+    hub.record(id, chunk("mine")).await;
+    assert!(matches!(
+        ui.recv().await,
+        Ok(UiEvent::Notification { seq: Some(1), .. })
+    ));
+
+    // Another replica takes the session over, as one whose supervisor linked there would.
+    assert_eq!(store.take_over_session(id, b).await.unwrap(), Some(2));
+    hub.record(id, chunk("not mine")).await;
+    assert_eq!(
+        store.updates(id).len(),
+        1,
+        "nothing is written under the stale lease"
+    );
+    assert_eq!(hub.entries(), 0, "the session is dropped here");
+    // Its UIs' stream ends, and its link is dropped, so its supervisor connects again.
+    let ended = tokio::time::timeout(Duration::from_secs(5), ui.recv())
+        .await
+        .unwrap();
+    assert!(matches!(
+        ended,
+        Err(tokio::sync::broadcast::error::RecvError::Closed)
+    ));
+    tokio::time::timeout(Duration::from_secs(5), agent.link_dropped())
+        .await
+        .unwrap();
+    assert!(agent.is_closed());
+
+    // A write doesn't take it back before what it left is loaded; its supervisor linking again does, as the only
+    // runtime would, since nothing forwards to the owner yet.
+    assert!(hub.save_phase(id, Phase::Idle).await.is_err());
+    hub.claim(id).await.unwrap();
+    hub.save_phase(id, Phase::Idle).await.unwrap();
+    assert_eq!(store.owners.lock().unwrap()[&id], (Some(a), 3));
+}
+
+#[tokio::test]
+async fn a_queue_and_a_phase_written_under_a_stale_lease_are_not_kept() {
+    let h = Harness::ready().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    // The harness's hub isn't a replica; this one is, over the same store.
+    let hub = replica_hub(&h.store, a);
+    hub.claim(h.id).await.unwrap();
+    h.store.take_over_session(h.id, b).await.unwrap();
+    assert!(hub.save_phase(h.id, Phase::Parked).await.is_err());
+    assert_ne!(
+        h.store.get_session(h.id).await.unwrap().unwrap().phase(),
+        Phase::Parked
+    );
+    // A notice queued for its absent agent isn't kept either: the queue the store has stays the new owner's.
+    let hub = replica_hub(&h.store, a);
+    hub.claim(h.id).await.unwrap();
+    h.store.take_over_session(h.id, b).await.unwrap();
+    hub.notify_info(h.id, "news".into()).await;
+    assert!(h.store.queues().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn claiming_a_session_loads_what_it_left_in_the_store() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let mut row = SessionRow::for_test(id, "dev");
+    row.phase = "parked".into();
+    store.add_session(row);
+    let queued = json!({"id": Uuid::new_v4(), "blocks": [{"type": "text", "text": "left behind"}]});
+    store.save_queue(id, &[queued], None).await.unwrap();
+    store
+        .save_question(
+            id,
+            Uuid::new_v4(),
+            &json!([{"question": "Which?", "options": [{"label": "A"}, {"label": "B"}]}]),
+        )
+        .await
+        .unwrap();
+    let woken = Arc::new(std::sync::Mutex::new(0));
+    let hub = replica_hub(&store, Uuid::new_v4());
+    {
+        let woken = woken.clone();
+        hub.set_waker(Arc::new(move |_, _| {
+            *woken.lock().unwrap() += 1;
+            Box::pin(async { Ok(()) })
+        }));
+    }
+    hub.claim(id).await.unwrap();
+    let replay = hub.replay(id).await.unwrap();
+    assert_eq!(
+        replay.queue["params"]["messages"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(replay.permissions.len(), 1, "its question is asked again");
+    assert_eq!(
+        *woken.lock().unwrap(),
+        1,
+        "a parked session is woken for its queue"
+    );
+
+    // Claimed again by the entry that holds it, it loads nothing twice.
+    hub.claim(id).await.unwrap();
+    let replay = hub.replay(id).await.unwrap();
+    assert_eq!(
+        replay.queue["params"]["messages"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(replay.permissions.len(), 1);
+}
+
+#[tokio::test]
+async fn a_dropped_quiet_session_releases_its_lease() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    store.add_session(SessionRow::for_test(id, "dev"));
+    let a = Uuid::new_v4();
+    let hub = replica_hub(&store, a);
+    hub.save_phase(id, Phase::Idle).await.unwrap();
+    assert_eq!(hub.drop_quiet(Duration::ZERO), 1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.owners.lock().unwrap()[&id].0.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // The next entry claims it afresh.
+    hub.save_phase(id, Phase::Idle).await.unwrap();
+    assert_eq!(store.owners.lock().unwrap()[&id], (Some(a), 2));
+}
+
+/// A replica hub with session `id` claimed and a news notice kept in its queue, its agent linked but not up.
+async fn claimed_with_a_queue(store: &Arc<MemoryStore>, id: Uuid) -> (Arc<Hub>, Arc<AgentConn>) {
+    store.add_session(SessionRow::for_test(id, "dev"));
+    let hub = replica_hub(store, Uuid::new_v4());
+    hub.set_waker(Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    hub.claim(id).await.unwrap();
+    let (tx, _to_agent) = mpsc::unbounded_channel();
+    let agent = Arc::new(AgentConn::new(tx));
+    hub.attach_agent(id, agent.clone()).await;
+    hub.notify(id, "news".into()).await;
+    assert_eq!(store.queues().await.unwrap().len(), 1);
+    (hub, agent)
+}
+
+#[tokio::test]
+async fn an_entry_made_after_its_session_was_dropped_loads_it_before_writing() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let (hub, _agent) = claimed_with_a_queue(&store, id).await;
+    let kept = store.queues().await.unwrap();
+    store.take_over_session(id, Uuid::new_v4()).await.unwrap();
+    hub.record(id, chunk("stale")).await;
+    assert_eq!(hub.entries(), 0);
+    // A UI following it makes an entry, which doesn't claim the session by writing over what it left.
+    let _ui = hub.subscribe(id);
+    hub.notify(id, "more news".into()).await;
+    assert_eq!(store.queues().await.unwrap(), kept);
+    // A link claims it, and its entry loads what it left, ahead of what came since.
+    hub.claim(id).await.unwrap();
+    hub.notify(id, "later news".into()).await;
+    let kept_now = store.queues().await.unwrap();
+    assert_eq!(
+        kept_now[0].1.len(),
+        kept[0].1.len() + 2,
+        "what it left, what came since and the latest"
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_whose_admission_finds_the_lease_lost_is_refused_and_not_logged() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    store.add_session(SessionRow::for_test(id, "dev"));
+    let hub = replica_hub(&store, Uuid::new_v4());
+    hub.set_waker(Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    hub.claim(id).await.unwrap();
+    store.take_over_session(id, Uuid::new_v4()).await.unwrap();
+    let message = Uuid::new_v4();
+    let prompt = json!({"sessionId": id, "prompt": [{"type": "text", "text": "hello"}], "_meta": {"sloppod": {"messageId": message}}});
+    let refused = hub.prompt(id, prompt).await;
+    assert!(refused.is_err());
+    assert!(!store.has_message(id, message).await.unwrap());
+    assert!(store.queues().await.unwrap().is_empty());
+}
+#[tokio::test]
+async fn a_hub_that_steps_down_writes_nothing_until_it_recovers_and_keeps_what_it_held() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let (hub, agent) = claimed_with_a_queue(&store, id).await;
+    let kept = store.queues().await.unwrap();
+    let mut ui = hub.subscribe(id);
+    assert_eq!(hub.step_down(), 1);
+    // Its link is dropped and its UIs' streams end.
+    tokio::time::timeout(Duration::from_secs(5), agent.link_dropped())
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), ui.recv())
+        .await
+        .unwrap();
+    assert!(matches!(
+        ended,
+        Err(tokio::sync::broadcast::error::RecvError::Closed)
+    ));
+    // The dropped link's handler cleans up as for any link that goes.
+    hub.detach_agent(id, &agent).await;
+    // Nothing claims or writes the session meanwhile: not a link, nor a write.
+    assert!(hub.claim(id).await.is_err());
+    hub.record(id, chunk("late")).await;
+    assert!(store.updates(id).iter().all(|u| u != &chunk("late")));
+    assert_eq!(
+        store.queues().await.unwrap(),
+        kept,
+        "what it left stays as it was"
+    );
+
+    hub.recover().await;
+    // The entry kept its queue: a notice after it queues behind it.
+    hub.notify(id, "more news".into()).await;
+    assert_eq!(store.queues().await.unwrap()[0].1.len(), 2);
+    assert_eq!(
+        store.owners.lock().unwrap()[&id].1,
+        2,
+        "claimed again, as nobody claimed it since"
+    );
+}
+
+#[tokio::test]
+async fn a_reconnect_and_a_second_claim_together_load_a_dropped_session_once() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let (hub, _agent) = claimed_with_a_queue(&store, id).await;
+    let kept = store.queues().await.unwrap();
+    store.take_over_session(id, Uuid::new_v4()).await.unwrap();
+    hub.record(id, chunk("stale")).await;
+    assert_eq!(hub.entries(), 0);
+    let (first, second) = tokio::join!(hub.claim(id), hub.claim(id));
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(
+        store.queues().await.unwrap(),
+        kept,
+        "loaded once, not twice"
+    );
+}
+
+#[tokio::test]
+async fn a_hub_that_recovers_after_another_replica_took_a_session_writes_nothing_over_it() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let (hub, _agent) = claimed_with_a_queue(&store, id).await;
+    hub.step_down();
+    // Meanwhile another replica takes the session and keeps a queue of its own.
+    store.take_over_session(id, Uuid::new_v4()).await.unwrap();
+    let theirs = vec![json!({"id": null, "blocks": [{"type": "text", "text": "theirs"}]})];
+    store.save_queue(id, &theirs, None).await.unwrap();
+    hub.recover().await;
+    // Its next write finds the lease stale: the entry goes, and what the other replica kept stays.
+    hub.notify(id, "stale news".into()).await;
+    assert_eq!(store.queues().await.unwrap(), [(id, theirs)]);
+}
+
+#[tokio::test]
+async fn a_hub_whose_leases_lapsed_while_it_was_stepped_down_keeps_its_sessions_when_nobody_took_them()
+ {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let (hub, _agent) = claimed_with_a_queue(&store, id).await;
+    let replica = store.owners.lock().unwrap()[&id].0;
+    hub.step_down();
+    // Its heartbeat came back late, which dropped its leases.
+    store.owners.lock().unwrap().get_mut(&id).unwrap().0 = None;
+    hub.recover().await;
+    assert_eq!(store.owners.lock().unwrap()[&id], (replica, 2));
+    hub.notify(id, "more news".into()).await;
+    assert_eq!(
+        store.queues().await.unwrap()[0].1.len(),
+        2,
+        "it kept its queue"
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_while_the_hub_is_stepped_down_is_refused_and_not_kept() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let (hub, _agent) = claimed_with_a_queue(&store, id).await;
+    hub.step_down();
+    let prompt = json!({"sessionId": id, "prompt": [{"type": "text", "text": "hello"}]});
+    assert!(hub.prompt(id, prompt).await.is_err());
+    hub.recover().await;
+    hub.notify(id, "more news".into()).await;
+    assert_eq!(
+        store.queues().await.unwrap()[0].1.len(),
+        2,
+        "the refused prompt isn't queued"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_claim_after_a_step_down_is_tried_again_before_the_next_write() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let (hub, _agent) = claimed_with_a_queue(&store, id).await;
+    let replica = store.owners.lock().unwrap()[&id].0;
+    hub.step_down();
+    // Its heartbeat came back late, which dropped its leases, and the database fails its claims for a while.
+    store.owners.lock().unwrap().get_mut(&id).unwrap().0 = None;
+    store
+        .fail_reclaims
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    hub.recover().await;
+    store
+        .fail_reclaims
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    hub.notify(id, "more news".into()).await;
+    assert_eq!(store.owners.lock().unwrap()[&id], (replica, 2));
+    assert_eq!(hub.entries(), 1, "the entry stays");
+    assert_eq!(
+        store.queues().await.unwrap()[0].1.len(),
+        2,
+        "it kept its queue, and the notice queued behind it"
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_to_an_unclaimed_session_while_the_hub_is_stepped_down_is_refused_and_not_kept() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    store.add_session(SessionRow::for_test(id, "dev"));
+    let hub = replica_hub(&store, Uuid::new_v4());
+    hub.set_waker(Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    hub.step_down();
+    let prompt = json!({"sessionId": id, "prompt": [{"type": "text", "text": "hello"}]});
+    assert!(hub.prompt(id, prompt).await.is_err());
+    hub.recover().await;
+    hub.notify(id, "news".into()).await;
+    assert_eq!(
+        store.queues().await.unwrap()[0].1.len(),
+        1,
+        "the refused prompt isn't queued in memory either"
+    );
 }

@@ -2,8 +2,10 @@
 //! and deleted when it stops.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use sloppod_db::{claims, replicas};
+use sloppod_session::session::Hub;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -17,19 +19,72 @@ pub async fn register(db: &PgPool, id: Uuid, address: Option<IpAddr>) {
 }
 
 /// Writes the replica's heartbeat every few seconds, for as long as the runtime runs. A row that's gone (forgotten
-/// after the replica was long taken for dead) is written again.
-pub async fn heartbeat(db: PgPool, id: Uuid, address: Option<IpAddr>) {
+/// after the replica was long taken for dead) is written again. Once [`replicas::STEP_DOWN_AFTER`] has passed since the
+/// last heartbeat written, the hub stops acting as any session's owner (ADR 38), before the others may take this replica
+/// for dead and claim its sessions: on that deadline, whether or not an attempt is still under way, and also when an
+/// attempt succeeds only after it, as after the process was paused. It owns sessions again once a heartbeat is written
+/// in time after that.
+pub async fn heartbeat(db: PgPool, id: Uuid, address: Option<IpAddr>, hub: Arc<Hub>) {
     let mut every = tokio::time::interval(replicas::HEARTBEAT_EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut written_at = tokio::time::Instant::now();
+    let mut stepped_down = false;
+    let step_down = |hub: &Hub, why: &str| {
+        let dropped = hub.step_down();
+        tracing::error!(replica = %id, dropped, why, "stopped owning sessions");
+    };
     loop {
-        every.tick().await;
-        let written = match replicas::heartbeat(&db, id).await {
-            Ok(true) => Ok(()),
-            Ok(false) => replicas::register(&db, id, address).await,
-            Err(e) => Err(e),
+        let deadline = written_at + replicas::STEP_DOWN_AFTER;
+        tokio::select! {
+            _ = every.tick() => {}
+            _ = tokio::time::sleep_until(deadline), if !stepped_down => {
+                stepped_down = true;
+                step_down(&hub, "no heartbeat written in time");
+                continue;
+            }
+        }
+        let attempt = tokio::time::timeout(replicas::HEARTBEAT_EVERY, async {
+            match replicas::heartbeat(&db, id).await {
+                Ok(true) => Ok(()),
+                Ok(false) => replicas::register(&db, id, address).await,
+                Err(e) => Err(e),
+            }
+        });
+        tokio::pin!(attempt);
+        let written = loop {
+            tokio::select! {
+                written = &mut attempt => break written,
+                _ = tokio::time::sleep_until(deadline), if !stepped_down => {
+                    stepped_down = true;
+                    step_down(&hub, "no heartbeat written in time");
+                }
+            }
         };
-        if let Err(e) = written {
-            tracing::warn!(replica = %id, error = %e, "writing the runtime replica's heartbeat");
+        match written {
+            Ok(Ok(())) if written_at.elapsed() >= replicas::STEP_DOWN_AFTER => {
+                // Written too late to have kept the leases: the others may have taken this replica for dead, and its
+                // leases were dropped as the heartbeat came back. It steps down if it hasn't, and owns sessions again
+                // from the next heartbeat in time.
+                if !stepped_down {
+                    stepped_down = true;
+                    step_down(&hub, "heartbeat written after its deadline");
+                }
+                written_at = tokio::time::Instant::now();
+            }
+            Ok(Ok(())) => {
+                written_at = tokio::time::Instant::now();
+                if std::mem::take(&mut stepped_down) {
+                    tracing::info!(replica = %id, "heartbeat written again; owning sessions again");
+                    let hub = hub.clone();
+                    tokio::spawn(async move { hub.recover().await });
+                }
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(replica = %id, error = %e, "writing the runtime replica's heartbeat");
+            }
+            Err(_) => {
+                tracing::warn!(replica = %id, "writing the runtime replica's heartbeat timed out");
+            }
         }
     }
 }

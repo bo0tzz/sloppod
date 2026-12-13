@@ -85,14 +85,23 @@ pub enum Saved {
 
 /// Keeps `queue` as session `session`'s queue if the notice `receipt` is for may still go: its producer still has the
 /// claim it was produced under and isn't finished, and the session's queue hasn't taken it under another. Anything
-/// but [`Saved::Kept`] leaves everything as it was, and the notice is to be dropped.
+/// but [`Saved::Kept`] leaves everything as it was, and the notice is to be dropped. Written by the session's owner
+/// under the lease `fence` (ADR 38), it keeps nothing if that isn't current, and the notice isn't dropped: its
+/// producer tries again, and the session's new owner takes it.
 pub async fn save_queue_once(
     db: &PgPool,
     session: Uuid,
     queue: &[Value],
     receipt: &Receipt,
-) -> sqlx::Result<Saved> {
+    fence: Option<crate::owners::Fence>,
+) -> sqlx::Result<crate::owners::Fenced<Saved>> {
+    use crate::owners::Fenced;
     let mut tx = db.begin().await?;
+    if let Some(fence) = fence
+        && !crate::owners::hold(&mut tx, session, fence).await?
+    {
+        return Ok(Fenced::Stale);
+    }
     let current = match receipt.producer {
         Producer::Wait { id, claim } => sqlx::query_scalar::<_, i32>(
             "select 1 from session_waits where id = $1 and session_id = $2 and claim = $3 \
@@ -114,7 +123,7 @@ pub async fn save_queue_once(
         .is_some(),
     };
     if !current {
-        return Ok(Saved::Stale);
+        return Ok(Fenced::Written(Saved::Stale));
     }
     let taken = sqlx::query(
         "insert into notice_receipts (session_id, notice_id) values ($1, $2) on conflict do nothing",
@@ -126,11 +135,11 @@ pub async fn save_queue_once(
     .rows_affected()
         > 0;
     if !taken {
-        return Ok(Saved::Duplicate);
+        return Ok(Fenced::Written(Saved::Duplicate));
     }
     crate::db::save_queue(&mut *tx, session, queue).await?;
     tx.commit().await?;
-    Ok(Saved::Kept)
+    Ok(Fenced::Written(Saved::Kept))
 }
 
 /// Whether session `session`'s log has the notice `notice_id`, as the hub records one that must land once.

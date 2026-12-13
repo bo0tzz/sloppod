@@ -225,11 +225,18 @@ async fn main() -> anyhow::Result<()> {
     events.emit_unattached(events::runtime_started(replica, &texts));
     let semantic = semantic::Semantic::start(&db, config.embeddings.settings()).await;
     replicas::register(&db, replica, config.pod_ip).await;
-    let heartbeat = tokio::spawn(replicas::heartbeat(db.clone(), replica, config.pod_ip));
+    let hub = Arc::new(Hub::new(Arc::new(store::PgStore(db.clone()))));
+    hub.set_replica(replica);
+    let heartbeat = tokio::spawn(replicas::heartbeat(
+        db.clone(),
+        replica,
+        config.pod_ip,
+        hub.clone(),
+    ));
     let (outbox, outgoing) = sloppod_db::fanout::Outbox::new();
     tokio::spawn(sloppod_db::fanout::send_out(db.clone(), replica, outgoing));
     let state = AppState(Arc::new(Inner {
-        hub: Arc::new(Hub::new(Arc::new(store::PgStore(db.clone())))),
+        hub,
         config: config.clone(),
         auth,
         db,
@@ -283,7 +290,6 @@ async fn main() -> anyhow::Result<()> {
         .read_sessions_from(state.db.clone(), state.texts.clone());
     state.hub.set_traces(state.traces.clone());
     state.traces.restore(&state.db).await;
-    state.hub.set_replica(state.replica);
     state.tool_streams.set_tools_changed(Arc::new(|state, id| {
         Box::pin(async move { mcp::tools_changed(&state, id).await })
     }));

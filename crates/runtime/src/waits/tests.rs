@@ -811,8 +811,10 @@ async fn a_notice_kept_by_a_sender_that_stopped_before_logging_it_is_logged_once
     // a's sender keeps the queue with the notice and its receipt, and stops before recording it in the log.
     let queue = [json!({"blocks": [{"type": "text", "text": notice}], "notice": true})];
     assert_eq!(
-        notices::save_queue_once(&db, s, &queue, &Receipt::wait(wait.id, first.claim))
+        notices::save_queue_once(&db, s, &queue, &Receipt::wait(wait.id, first.claim), None)
             .await
+            .unwrap()
+            .written()
             .unwrap(),
         Saved::Kept
     );

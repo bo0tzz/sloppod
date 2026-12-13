@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::db::{self, SessionRow};
+use crate::owners::{Fence, Fenced};
 
 #[async_trait]
 pub trait SessionStore: Send + Sync {
@@ -30,7 +31,14 @@ pub trait SessionStore: Send + Sync {
     ) -> sqlx::Result<HashMap<Uuid, WorkItemRef>> {
         Ok(HashMap::new())
     }
-    async fn set_phase(&self, id: Uuid, phase: Phase) -> sqlx::Result<Option<SessionRow>>;
+    /// Sets the session's phase, under the lease `fence` when the hub has one (ADR 38), and gives its row; `None` when
+    /// it's stopped, which only `Stopped` changes.
+    async fn set_phase(
+        &self,
+        id: Uuid,
+        phase: Phase,
+        fence: Option<Fence>,
+    ) -> sqlx::Result<Fenced<Option<SessionRow>>>;
     /// Clears the session's declaration that it's done (`finish_session`), as something reaches its agent; says whether
     /// it had one.
     async fn unfinish(&self, _id: Uuid) -> sqlx::Result<bool> {
@@ -51,8 +59,14 @@ pub trait SessionStore: Send + Sync {
     /// Clears what `replica` stored of the session's live fields, unless it stored more after `version`.
     async fn clear_live(&self, id: Uuid, replica: Option<Uuid>, version: i64) -> sqlx::Result<()>;
     async fn set_session_model(&self, id: Uuid, model: &str) -> sqlx::Result<()>;
-    /// Appends to the session's event log and returns the event's sequence number and when it was recorded.
-    async fn append_event(&self, id: Uuid, payload: &Value) -> sqlx::Result<(i64, DateTime<Utc>)>;
+    /// Appends to the session's event log, under the lease `fence` when the hub has one (ADR 38), and returns the
+    /// event's sequence number and when it was recorded.
+    async fn append_event(
+        &self,
+        id: Uuid,
+        payload: &Value,
+        fence: Option<Fence>,
+    ) -> sqlx::Result<Fenced<(i64, DateTime<Utc>)>>;
     /// Ends the message the session's log ends in, if it does, at a turn's end (`db::close_message`).
     async fn close_message(&self, _id: Uuid) -> sqlx::Result<()> {
         Ok(())
@@ -84,8 +98,14 @@ pub trait SessionStore: Send + Sync {
         before: i64,
         limit: i64,
     ) -> sqlx::Result<Vec<(i64, DateTime<Utc>, Value)>>;
-    /// Keeps a session's queued messages, `{id, blocks}` each, replacing what was kept; none clears them.
-    async fn save_queue(&self, id: Uuid, queue: &[Value]) -> sqlx::Result<()>;
+    /// Keeps a session's queued messages, `{id, blocks}` each, replacing what was kept; none clears them. Under the
+    /// lease `fence` when the hub has one (ADR 38).
+    async fn save_queue(
+        &self,
+        id: Uuid,
+        queue: &[Value],
+        fence: Option<Fence>,
+    ) -> sqlx::Result<Fenced<()>>;
     /// Keeps a session's queue with a notice that must land once (ADR 38), if its producer still has the claim the
     /// notice was produced under and the queue hasn't taken it before; says whether it was kept. `false` keeps nothing.
     async fn save_queue_once(
@@ -93,17 +113,46 @@ pub trait SessionStore: Send + Sync {
         id: Uuid,
         queue: &[Value],
         receipt: &crate::notices::Receipt,
-    ) -> sqlx::Result<crate::notices::Saved>;
+        fence: Option<Fence>,
+    ) -> sqlx::Result<Fenced<crate::notices::Saved>>;
     /// Whether the session's log has the notice `notice_id`, as the hub records one that must land once.
     async fn notice_logged(&self, id: Uuid, notice_id: &str) -> sqlx::Result<bool>;
     /// Every session's kept queue, for after a restart.
     async fn queues(&self) -> sqlx::Result<Vec<(Uuid, Vec<Value>)>>;
+    /// Session `id`'s kept queue, for when a replica claims it (ADR 38).
+    async fn queue_of(&self, id: Uuid) -> sqlx::Result<Vec<Value>> {
+        Ok(self
+            .queues()
+            .await?
+            .into_iter()
+            .find(|(s, _)| *s == id)
+            .map(|(_, queue)| queue)
+            .unwrap_or_default())
+    }
     /// Keeps questions the session's agent asked with `ask_user`, until they're answered.
     async fn save_question(&self, id: Uuid, question: Uuid, questions: &Value) -> sqlx::Result<()>;
     /// Forgets an answered question, giving when it was asked, if it was still kept.
     async fn forget_question(&self, question: Uuid) -> sqlx::Result<Option<DateTime<Utc>>>;
     /// Every kept question, `(session, question, questions)`, oldest first, for after a restart.
     async fn questions(&self) -> sqlx::Result<Vec<(Uuid, Uuid, Value)>>;
+    /// Session `id`'s kept questions, `(question, questions)`, oldest first, for when a replica claims it (ADR 38).
+    async fn questions_of(&self, id: Uuid) -> sqlx::Result<Vec<(Uuid, Value)>> {
+        Ok(self
+            .questions()
+            .await?
+            .into_iter()
+            .filter(|(s, _, _)| *s == id)
+            .map(|(_, question, questions)| (question, questions))
+            .collect())
+    }
+    /// Claims session `id` for `replica` (`owners::claim`): its new epoch, or `None` if another live replica holds it.
+    async fn claim_session(&self, id: Uuid, replica: Uuid) -> sqlx::Result<Option<i64>>;
+    /// Takes session `id`'s lease for `replica` whoever holds it (`owners::take_over`).
+    async fn take_over_session(&self, id: Uuid, replica: Uuid) -> sqlx::Result<Option<i64>>;
+    /// Claims session `id` again under `fence` if nobody claimed it since (`owners::reclaim`).
+    async fn reclaim_session(&self, id: Uuid, fence: Fence) -> sqlx::Result<Option<i64>>;
+    /// Releases session `id`'s lease if `fence` is still it (`owners::release`).
+    async fn release_session(&self, id: Uuid, fence: Fence) -> sqlx::Result<bool>;
     /// The session's first message as prompt blocks, until a turn has started with it.
     async fn pending_prompt(&self, id: Uuid) -> sqlx::Result<Option<Vec<Value>>>;
     /// Forgets the session's first message, once a turn has started with it.
@@ -210,8 +259,13 @@ impl SessionStore for PgStore {
         crate::uploads::written(&self.0, upload, path).await
     }
 
-    async fn set_phase(&self, id: Uuid, phase: Phase) -> sqlx::Result<Option<SessionRow>> {
-        db::set_phase(&self.0, id, phase).await
+    async fn set_phase(
+        &self,
+        id: Uuid,
+        phase: Phase,
+        fence: Option<Fence>,
+    ) -> sqlx::Result<Fenced<Option<SessionRow>>> {
+        db::set_phase_fenced(&self.0, id, phase, fence).await
     }
 
     async fn unfinish(&self, id: Uuid) -> sqlx::Result<bool> {
@@ -244,8 +298,13 @@ impl SessionStore for PgStore {
         db::set_session_model(&self.0, id, model).await
     }
 
-    async fn append_event(&self, id: Uuid, payload: &Value) -> sqlx::Result<(i64, DateTime<Utc>)> {
-        db::append_event(&self.0, id, payload).await
+    async fn append_event(
+        &self,
+        id: Uuid,
+        payload: &Value,
+        fence: Option<Fence>,
+    ) -> sqlx::Result<Fenced<(i64, DateTime<Utc>)>> {
+        db::append_event_fenced(&self.0, id, payload, fence).await
     }
 
     async fn close_message(&self, id: Uuid) -> sqlx::Result<()> {
@@ -295,8 +354,13 @@ impl SessionStore for PgStore {
         db::pending_prompt(&self.0, id).await
     }
 
-    async fn save_queue(&self, id: Uuid, queue: &[Value]) -> sqlx::Result<()> {
-        db::save_queue(&self.0, id, queue).await
+    async fn save_queue(
+        &self,
+        id: Uuid,
+        queue: &[Value],
+        fence: Option<Fence>,
+    ) -> sqlx::Result<Fenced<()>> {
+        db::save_queue_fenced(&self.0, id, queue, fence).await
     }
 
     async fn save_queue_once(
@@ -304,8 +368,9 @@ impl SessionStore for PgStore {
         id: Uuid,
         queue: &[Value],
         receipt: &crate::notices::Receipt,
-    ) -> sqlx::Result<crate::notices::Saved> {
-        crate::notices::save_queue_once(&self.0, id, queue, receipt).await
+        fence: Option<Fence>,
+    ) -> sqlx::Result<Fenced<crate::notices::Saved>> {
+        crate::notices::save_queue_once(&self.0, id, queue, receipt, fence).await
     }
 
     async fn notice_logged(&self, id: Uuid, notice_id: &str) -> sqlx::Result<bool> {
@@ -314,6 +379,30 @@ impl SessionStore for PgStore {
 
     async fn queues(&self) -> sqlx::Result<Vec<(Uuid, Vec<Value>)>> {
         db::queues(&self.0).await
+    }
+
+    async fn queue_of(&self, id: Uuid) -> sqlx::Result<Vec<Value>> {
+        db::queue_of(&self.0, id).await
+    }
+
+    async fn questions_of(&self, id: Uuid) -> sqlx::Result<Vec<(Uuid, Value)>> {
+        db::questions_of(&self.0, id).await
+    }
+
+    async fn claim_session(&self, id: Uuid, replica: Uuid) -> sqlx::Result<Option<i64>> {
+        crate::owners::claim(&self.0, id, replica).await
+    }
+
+    async fn take_over_session(&self, id: Uuid, replica: Uuid) -> sqlx::Result<Option<i64>> {
+        crate::owners::take_over(&self.0, id, replica).await
+    }
+
+    async fn reclaim_session(&self, id: Uuid, fence: Fence) -> sqlx::Result<Option<i64>> {
+        crate::owners::reclaim(&self.0, id, fence).await
+    }
+
+    async fn release_session(&self, id: Uuid, fence: Fence) -> sqlx::Result<bool> {
+        crate::owners::release(&self.0, id, fence).await
     }
 
     async fn save_question(&self, id: Uuid, question: Uuid, questions: &Value) -> sqlx::Result<()> {
@@ -376,6 +465,8 @@ pub mod memory {
     /// Sessions and their event logs in memory.
     #[derive(Default)]
     pub struct MemoryStore {
+        /// Which replica holds each session's lease (ADR 38), if one does, and its epoch. Its replicas are always alive.
+        pub owners: Mutex<HashMap<Uuid, (Option<Uuid>, i64)>>,
         /// The waits for a usage limit ended, and when, for tests.
         pub limits_ended: Mutex<Vec<(Uuid, DateTime<Utc>)>>,
         sessions: Mutex<HashMap<Uuid, SessionRow>>,
@@ -390,6 +481,8 @@ pub mod memory {
         pub receipts: Mutex<HashSet<(Uuid, String)>>,
         /// Makes reading whether a notice was logged fail, as a lost database would.
         pub fail_notice_lookups: std::sync::atomic::AtomicBool,
+        /// Makes claiming a session again after a step-down fail, as a database still recovering would.
+        pub fail_reclaims: std::sync::atomic::AtomicBool,
         /// The MCP servers sessions' agents were restarted for and haven't had yet.
         pub tools_due: Mutex<HashMap<Uuid, Vec<String>>>,
         /// Messages taken back out of sessions' queues.
@@ -442,6 +535,29 @@ pub mod memory {
     }
 
     impl MemoryStore {
+        /// Whether a write under `fence` may be made: there's none, or it's the session's current lease.
+        fn holds(&self, id: Uuid, fence: Option<Fence>) -> bool {
+            fence.is_none_or(|f| {
+                self.owners.lock().unwrap().get(&id) == Some(&(Some(f.replica), f.epoch))
+            })
+        }
+
+        /// Claims session `id` for `replica` at the next epoch, where `may` says it may take it from who holds it.
+        fn claim_if(
+            &self,
+            id: Uuid,
+            replica: Uuid,
+            may: impl FnOnce(Option<Uuid>) -> bool,
+        ) -> Option<i64> {
+            let mut owners = self.owners.lock().unwrap();
+            let (holder, epoch) = owners.get(&id).copied().unwrap_or((None, 0));
+            if epoch > 0 && !may(holder) {
+                return None;
+            }
+            owners.insert(id, (Some(replica), epoch + 1));
+            Some(epoch + 1)
+        }
+
         pub fn add_session(&self, row: SessionRow) {
             self.sessions.lock().unwrap().insert(row.id, row);
         }
@@ -506,15 +622,23 @@ pub mod memory {
                 .unwrap_or(chrono_tz::UTC))
         }
 
-        async fn set_phase(&self, id: Uuid, phase: Phase) -> sqlx::Result<Option<SessionRow>> {
+        async fn set_phase(
+            &self,
+            id: Uuid,
+            phase: Phase,
+            fence: Option<Fence>,
+        ) -> sqlx::Result<Fenced<Option<SessionRow>>> {
             if *self.fail_phase.lock().unwrap() == Some(phase) {
                 return Err(sqlx::Error::PoolTimedOut);
             }
+            if !self.holds(id, fence) {
+                return Ok(Fenced::Stale);
+            }
             let mut sessions = self.sessions.lock().unwrap();
-            Ok(sessions.get_mut(&id).map(|row| {
+            Ok(Fenced::Written(sessions.get_mut(&id).map(|row| {
                 row.phase = phase.as_str().to_owned();
                 row.clone()
-            }))
+            })))
         }
 
         async fn unfinish(&self, id: Uuid) -> sqlx::Result<bool> {
@@ -594,7 +718,11 @@ pub mod memory {
             &self,
             id: Uuid,
             payload: &Value,
-        ) -> sqlx::Result<(i64, DateTime<Utc>)> {
+            fence: Option<Fence>,
+        ) -> sqlx::Result<Fenced<(i64, DateTime<Utc>)>> {
+            if !self.holds(id, fence) {
+                return Ok(Fenced::Stale);
+            }
             let seq = {
                 let mut events = self.events.lock().unwrap();
                 let seq = events.len() as i64 + 1;
@@ -610,7 +738,7 @@ pub mod memory {
                 self.append_started.notify_one();
                 self.appends_released.notified().await;
             }
-            Ok((seq, at(seq)))
+            Ok(Fenced::Written((seq, at(seq))))
         }
 
         async fn has_message(&self, id: Uuid, message_id: Uuid) -> sqlx::Result<bool> {
@@ -694,12 +822,20 @@ pub mod memory {
                 .collect())
         }
 
-        async fn save_queue(&self, id: Uuid, queue: &[Value]) -> sqlx::Result<()> {
+        async fn save_queue(
+            &self,
+            id: Uuid,
+            queue: &[Value],
+            fence: Option<Fence>,
+        ) -> sqlx::Result<Fenced<()>> {
             if self
                 .fail_saving_queues
                 .load(std::sync::atomic::Ordering::SeqCst)
             {
                 return Err(sqlx::Error::PoolTimedOut);
+            }
+            if !self.holds(id, fence) {
+                return Ok(Fenced::Stale);
             }
             let mut queues = self.queues.lock().unwrap();
             if queue.is_empty() {
@@ -707,7 +843,7 @@ pub mod memory {
             } else {
                 queues.insert(id, queue.to_vec());
             }
-            Ok(())
+            Ok(Fenced::Written(()))
         }
 
         async fn save_queue_once(
@@ -715,12 +851,16 @@ pub mod memory {
             id: Uuid,
             queue: &[Value],
             receipt: &crate::notices::Receipt,
-        ) -> sqlx::Result<crate::notices::Saved> {
+            fence: Option<Fence>,
+        ) -> sqlx::Result<Fenced<crate::notices::Saved>> {
             if self
                 .fail_saving_queues
                 .load(std::sync::atomic::Ordering::SeqCst)
             {
                 return Err(sqlx::Error::PoolTimedOut);
+            }
+            if !self.holds(id, fence) {
+                return Ok(Fenced::Stale);
             }
             if !self
                 .receipts
@@ -728,10 +868,10 @@ pub mod memory {
                 .unwrap()
                 .insert((id, receipt.notice_id()))
             {
-                return Ok(crate::notices::Saved::Duplicate);
+                return Ok(Fenced::Written(crate::notices::Saved::Duplicate));
             }
-            self.save_queue(id, queue).await?;
-            Ok(crate::notices::Saved::Kept)
+            self.save_queue(id, queue, fence).await?;
+            Ok(Fenced::Written(crate::notices::Saved::Kept))
         }
 
         async fn notice_logged(&self, id: Uuid, notice_id: &str) -> sqlx::Result<bool> {
@@ -753,6 +893,44 @@ pub mod memory {
 
         async fn queues(&self) -> sqlx::Result<Vec<(Uuid, Vec<Value>)>> {
             Ok(self.queues.lock().unwrap().clone().into_iter().collect())
+        }
+
+        async fn claim_session(&self, id: Uuid, replica: Uuid) -> sqlx::Result<Option<i64>> {
+            Ok(self.claim_if(id, replica, |holder| {
+                holder.is_none_or(|holder| holder == replica)
+            }))
+        }
+
+        async fn take_over_session(&self, id: Uuid, replica: Uuid) -> sqlx::Result<Option<i64>> {
+            Ok(self.claim_if(id, replica, |_| true))
+        }
+
+        async fn reclaim_session(&self, id: Uuid, fence: Fence) -> sqlx::Result<Option<i64>> {
+            if self.fail_reclaims.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(sqlx::Error::PoolTimedOut);
+            }
+            let mut owners = self.owners.lock().unwrap();
+            match owners.get_mut(&id) {
+                Some(lease)
+                    if lease.1 == fence.epoch
+                        && lease.0.is_none_or(|holder| holder == fence.replica) =>
+                {
+                    *lease = (Some(fence.replica), fence.epoch + 1);
+                    Ok(Some(fence.epoch + 1))
+                }
+                _ => Ok(None),
+            }
+        }
+
+        async fn release_session(&self, id: Uuid, fence: Fence) -> sqlx::Result<bool> {
+            let mut owners = self.owners.lock().unwrap();
+            match owners.get_mut(&id) {
+                Some(lease) if *lease == (Some(fence.replica), fence.epoch) => {
+                    lease.0 = None;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
         }
 
         async fn save_question(
