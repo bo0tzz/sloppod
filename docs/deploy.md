@@ -175,12 +175,14 @@ With release `sloppod`, the runtime Service is `sloppod`, port `http` (8080).
 
 ### Rolling back
 
-A release that breaks sessions' egress at upgrade is rolled back by Flux, through the chart's Helm test.
+A release that breaks the path from sessions' Envoy listeners to the authorizer at upgrade is rolled back by Flux, through the chart's Helm test.
 The runtime writes an egress canary with the shared listener: a pseudo-session named `canary`, with a session's policy and listener (built by the same code), on plain HTTP, selecting pods labelled `sloppod.dev/egress-canary: "true"`.
 The test pod carries that label and sends one request to `http://192.0.2.1/` (an unrouted address; the listener takes the connection first).
-The authorizer refuses every canary request, and every answer it gives, allowed or refused, carries the header `x-sloppod-authz`.
-Envoy's own 503, when it can't ask the authorizer, has no such header, and neither has a request that gets no answer at all.
-So the test passes only when Envoy reached the authorizer, which the readiness probe can't tell: on 2026-12-09, #755 left the runtime ready while every session's egress got Envoy's 503.
+Every answer the authorizer gives, allowed or refused, carries the header `x-sloppod-authz`, and it refuses every canary request with a 403 and `x-sloppod-authz: canary`.
+Envoy's own 503, when it can't ask the authorizer, has no such header; neither has a request that gets no answer at all; and a listener that names no session gets `deny`, not `canary`.
+So the test passes only when Envoy reached the authorizer with the listener's session, which the readiness probe can't tell: on 2026-12-09, #755 left the runtime ready while every session's egress got Envoy's 503.
+It doesn't check what only sessions' listeners have: TLS with the listeners' certificate, and the upstream cluster.
+A release that breaks those isn't caught.
 It tries again for `tests.egress.retryFor` seconds (120), since Cilium takes a moment to program a listener written by a runtime that has just started.
 
 Turn it on in the HelmRelease:

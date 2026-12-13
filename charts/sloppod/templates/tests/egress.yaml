@@ -2,8 +2,10 @@
 # `helm test` (and Flux's `spec.test`): one request through the egress canary, the pseudo-session the runtime writes
 # with the shared egress listener (`CANARY` in crates/enforcer). Its policy selects pods with this label and redirects
 # port 80 of 192.0.2.1 to its listener, whose ext_authz asks the runtime like a session's. The runtime refuses every
-# canary request, with the `x-sloppod-authz` header. Envoy's own 503 when it can't ask the authorizer has no such header,
-# so only an answer with it passes: sessions' egress reaches the authorizer. See docs/deploy.md, "Rolling back".
+# canary request with a 403 and `x-sloppod-authz: canary`, which no other answer has: Envoy's own 503 when it can't ask
+# the authorizer has no `x-sloppod-authz` at all, and a listener that named no session gets `deny`. So only that answer
+# passes: Envoy reaches the authorizer, and names the session. It doesn't check sessions' TLS: the canary is plain HTTP.
+# See docs/deploy.md, "Rolling back".
 apiVersion: v1
 kind: Pod
 metadata:
@@ -39,7 +41,8 @@ spec:
           deadline=$(( $(date +%s) + {{ .Values.tests.egress.retryFor }} ))
           while :; do
             answer=$(curl -sS -m 10 -o /dev/null -D - http://192.0.2.1/ 2>&1)
-            if printf '%s\n' "$answer" | grep -qi '^x-sloppod-authz:'; then
+            if printf '%s\n' "$answer" | grep -qE '^HTTP/[0-9.]+ 403' \
+              && printf '%s\n' "$answer" | tr -d '\r' | grep -qix 'x-sloppod-authz: canary'; then
               echo "the authorizer answered the canary:"
               printf '%s\n' "$answer"
               exit 0

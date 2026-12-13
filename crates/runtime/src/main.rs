@@ -747,14 +747,19 @@ async fn install_listener(state: &AppState, lease: &jobs::Lease) -> anyhow::Resu
     }
     tracing::info!(epoch = lease.epoch, "wrote the egress listener");
     // Only the Helm test needs it, so a failure is no reason to fail the start; the test fails instead.
-    if let Err(e) = state.cilium.install_canary().await {
-        tracing::warn!(error = %format!("{e:#}"), "writing the egress canary");
+    match tokio::time::timeout(CANARY_WRITE, state.cilium.install_canary()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!(error = %format!("{e:#}"), "writing the egress canary"),
+        Err(_) => tracing::warn!("writing the egress canary timed out"),
     }
     Ok(true)
 }
 
 /// How long writing the shared listener may hold its job's lease against a takeover.
 const LISTENER_WRITE: Duration = Duration::from_secs(30);
+
+/// How long writing the egress canary may hold up the start.
+const CANARY_WRITE: Duration = Duration::from_secs(10);
 
 /// Waits for the runtime to be told to stop, then lets model answers in flight finish (#461): a deploy would otherwise
 /// cut every one of them. The agents try a cut answer again, but that costs the tokens already spent on it. New ones

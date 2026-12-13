@@ -269,12 +269,25 @@ fn named_session(check: &CheckRequest) -> Option<&str> {
 /// The answer to the Helm test's request through the egress canary's listener: refused whatever it asks, so nothing
 /// goes out for it, and with no session to look up, so it needs nothing but the authorizer itself.
 fn canary(check: &CheckRequest) -> Option<Checked> {
-    (named_session(check)? == sloppod_enforcer::CANARY).then(|| Checked {
-        response: deny(CANARY_REFUSAL),
-        decided: Decided::new(Verdict::Deny, "canary"),
-        session: None,
-        of: None,
-        host: String::new(),
+    (named_session(check)? == sloppod_enforcer::CANARY).then(|| {
+        let mut response = deny(CANARY_REFUSAL);
+        // Its own value, which the test requires: a listener that named no session would get a refusal too.
+        if let Some(HttpResponse::Denied(denied)) = &mut response.http_response {
+            denied.headers.retain(|option| {
+                option
+                    .header
+                    .as_ref()
+                    .is_none_or(|header| header.key != ANSWERED)
+            });
+            denied.headers.push(answered(sloppod_enforcer::CANARY));
+        }
+        Checked {
+            response,
+            decided: Decided::new(Verdict::Deny, "canary"),
+            session: None,
+            of: None,
+            host: String::new(),
+        }
     })
 }
 
@@ -395,8 +408,13 @@ impl Authorization for Authorizer {
         &self,
         request: Request<CheckRequest>,
     ) -> Result<Response<CheckResponse>, Status> {
-        let response = self.decide(request.into_inner()).await;
-        crate::metrics::decided(matches!(response.http_response, Some(HttpResponse::Ok(_))));
+        let check = request.into_inner();
+        // The Helm test's request isn't a session's, so it doesn't count as sessions' egress reaching the authorizer.
+        let session = named_session(&check) != Some(sloppod_enforcer::CANARY);
+        let response = self.decide(check).await;
+        if session {
+            crate::metrics::decided(matches!(response.http_response, Some(HttpResponse::Ok(_))));
+        }
         Ok(Response::new(response))
     }
 }
@@ -595,7 +613,7 @@ mod tests {
             panic!("the canary was let through");
         };
         assert_eq!(denied.status.as_ref().unwrap().code, 403);
-        assert_eq!(answer_of(&checked.response), Some("deny"));
+        assert_eq!(answer_of(&checked.response), Some("canary"));
         assert_eq!(checked.decided.by, "canary");
         assert_eq!(checked.session, None);
         assert!(canary(&check_through("0195d3a0-0000-7000-8000-000000000000")).is_none());
