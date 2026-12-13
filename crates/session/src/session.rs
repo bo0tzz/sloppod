@@ -269,6 +269,29 @@ fn push_held(state: &mut LiveState, batch: &[Queued]) -> Uuid {
     key
 }
 
+/// Keeps the riding notes a turn is sent with (#462) in its held batch, ahead of what it carries: a link that drops
+/// before the agent gets the turn sends them again with it, and one the agent got lets them go with it. They can't be
+/// taken again, as the finish they may tell of is taken back already. Keeping the queue is the caller's.
+fn hold_riding(state: &mut LiveState, key: Option<Uuid>, riding: &[Value]) {
+    if riding.is_empty() {
+        return;
+    }
+    let Some(held) = key.and_then(|key| state.in_flight.iter_mut().find(|h| h.key == key)) else {
+        return;
+    };
+    let notes = Queued {
+        id: None,
+        blocks: riding.to_vec(),
+        notice: false,
+        ride_along: true,
+        own_work: false,
+        reply: None,
+        edits: None,
+        seq: 0,
+    };
+    held.stored.insert(0, stored(&notes));
+}
+
 /// A batch of prompts on its way to the agent.
 struct Held {
     key: Uuid,
@@ -3752,7 +3775,7 @@ impl Hub {
         delivered: bool,
     ) -> Result<Value, RpcError> {
         // Taken for this turn, and put back if it turns out not to be sent: the agent hears them with whatever goes
-        // after it instead (#462).
+        // after it instead (#462). Once it's sent, they're held with it (`hold_riding`).
         let mut trace = self.traces().turn(id);
         let mut riding = self.take_riding_notes(id).await;
         riding.extend(self.unfinish(id).await);
@@ -3789,6 +3812,7 @@ impl Hub {
                 state.force_settled = None;
                 state.stopped_prompt = None;
                 state.prompt_request = Some(request);
+                hold_riding(&mut state, held, &riding);
                 self.note_sent(id, &mut state, held, request, true).await;
                 Ok((request, answer))
             } else {
