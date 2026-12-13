@@ -145,7 +145,8 @@ runtime_image() { k get deploy sloppod -o jsonpath='{.spec.template.spec.contain
 # The chart's Services as the cluster has them: each one's name, whether it's headless, and its ports.
 services() {
   k get svc -l app.kubernetes.io/instance=sloppod -o json |
-    jq -cS '[.items[] | {name: .metadata.name, headless: (.spec.clusterIP == "None"), ports: [.spec.ports[] | "\(.name):\(.port)"]}] | sort_by(.name)'
+    jq -cS '[.items[] | {name: .metadata.name, headless: (.spec.clusterIP == "None"), selector: .spec.selector,
+      ports: [.spec.ports[] | {name, port, protocol, targetPort, appProtocol}]}] | sort_by(.name)'
 }
 # The shared CiliumEnvoyConfig's shape: everything but the listeners' certificate, which each write issues anew.
 envoy_config() {
@@ -162,6 +163,10 @@ envoy_cert() {
 }
 # Whether the certificate was read, and differs from `$cert`.
 new_cert() { local now; now=$(envoy_cert) && [[ $now != "$cert" ]]; }
+
+if [[ -z $to && ! -x $ctlbin ]]; then
+  fail "no sloppodctl at $ctlbin: build it (cargo build -p sloppod-cli) or set SLOPPODCTL"
+fi
 
 step "install $from"
 # The tool store's volumes, as deploy.sh makes them.
@@ -214,7 +219,7 @@ if [[ -z $to ]]; then
   id=$(post sessions "$(jq -nc --arg p "$(script 'p{prompts}ng')" --arg m "endpoint:$credential:mock" \
     '{prompt: $p, title: "e2e rollback", model: $m}')" | jq -r .id)
   echo "$id"
-  until_ok "$ctlbin log $id | grep -q p1ng" 600 || fail "the first message wasn't answered"
+  until_ok '"$ctlbin" log "$id" | grep -q p1ng' 600 || fail "the first message wasn't answered"
   "$ctlbin" wait "$id" --timeout 120
   # github.com goes through the session's Envoy listener, so its refusal comes from the authorizer, with a 403; Envoy
   # answers 503 when it can't reach one. Granted on the newer release, so the earlier one finds it in place.
