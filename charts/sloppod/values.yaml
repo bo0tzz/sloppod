@@ -55,6 +55,9 @@ session:
   cpu: ""
   # Also sets how many jobs cargo runs at once in a session pod: one per GiB, at least 2.
   memory: 4Gi
+  # The PriorityClass every session pod runs at; empty leaves it to the cluster's default. The chart doesn't create it:
+  # it has to exist already. All sessions share the one class, so none preempts another, which room-making relies on.
+  priorityClassName: ""
   # Hosts sessions may reach without the authorizer, e.g. package registries. Empty keeps the built-in list
   # (`DEFAULT_DIRECT_HOSTS` in crates/observe/src/config.rs): language package registries and toolchain downloads,
   # GitHub's release and raw hosts, and the public container and chart registries (ghcr.io, registry.k8s.io, gcr.io,
@@ -177,6 +180,9 @@ resources:
     memory: 2Gi
 
 podAnnotations: {}
+# The runtime pod's PriorityClass, so a busy cluster doesn't preempt what every session depends on; empty leaves it to
+# the cluster's default. The chart doesn't create it: it has to exist already.
+priorityClassName: ""
 nodeSelector: {}
 tolerations: []
 affinity: {}
