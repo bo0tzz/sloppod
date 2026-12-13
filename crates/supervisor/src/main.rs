@@ -5,6 +5,7 @@ mod checkouts;
 mod endpoints;
 mod git_identity;
 mod guard;
+mod linked;
 mod proxy;
 mod retries;
 mod sealed;
@@ -42,8 +43,13 @@ const SYSTEM_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 #[derive(Parser, Clone)]
 #[command(version, about)]
 struct Args {
+    /// The runtime's Service, where the link starts.
     #[arg(long, env = "SLOPPOD_URL")]
     url: String,
+
+    /// Where the pod's traffic to the runtime goes: set from `url` once parsed.
+    #[arg(skip = linked::Runtime::new(""))]
+    runtime: linked::Runtime,
 
     #[arg(
         long,
@@ -67,6 +73,8 @@ enum Ending {
     Relaunch,
     /// The pod is being terminated.
     Terminate,
+    /// Another runtime replica owns the session (ADR 38): link to it at this address.
+    Redirect(String),
 }
 
 type Sink = SplitSink<Socket, Message>;
@@ -162,7 +170,8 @@ async fn main() -> anyhow::Result<()> {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("installing the rustls crypto provider"))?;
-    let args = Args::parse();
+    let mut args = Args::parse();
+    args.runtime = linked::Runtime::new(&args.url);
     if args.check {
         return check();
     }
@@ -173,7 +182,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("binding the local endpoint for the agent")?;
     {
-        let (runtime, token_file) = (args.url.clone(), args.token_file.clone());
+        let (runtime, token_file) = (args.runtime.clone(), args.token_file.clone());
         tokio::spawn(async move {
             if let Err(e) = proxy::serve(listener, runtime, token_file).await {
                 tracing::error!(error = %format!("{e:#}"), "serving the runtime's endpoints locally");
@@ -185,14 +194,37 @@ async fn main() -> anyhow::Result<()> {
     // Across links, so a link that drops while waiting to try preparing again doesn't make it sooner.
     let mut retries = retries::Retries::default();
     let mut backoff = Duration::from_secs(1);
+    let mut redirects = linked::Redirects::default();
+    // Where the next link goes: the Service, unless a redirect named a replica.
+    let mut to = None;
     loop {
         let started = std::time::Instant::now();
-        match run(&args, &mut agent, &mut retries, &mut terminate).await {
+        let target = to
+            .take()
+            .unwrap_or_else(|| args.runtime.service().to_owned());
+        let ended = run(
+            &args,
+            &target,
+            &mut redirects,
+            &mut agent,
+            &mut retries,
+            &mut terminate,
+        )
+        .await;
+        args.runtime.unlink();
+        match ended {
             Ok(Ending::Terminate) => return Ok(()),
             Ok(Ending::Reconnect) => tracing::info!("link ended; reconnecting"),
             Ok(Ending::Relaunch) => {
                 tracing::info!("relinking for a fresh launch");
                 continue;
+            }
+            Ok(Ending::Redirect(address)) => {
+                if let Some(address) = redirects.redirected(&address) {
+                    tracing::info!(%address, "redirected to the replica that owns the session");
+                    to = Some(address);
+                    continue;
+                }
             }
             Err(e) => tracing::warn!(error = format!("{e:#}"), "link failed"),
         }
@@ -304,9 +336,9 @@ async fn listening<T>(
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// Opens a WebSocket to `path` on the runtime, with the pod's token: the link, or a stream dialled back.
-async fn connect(args: &Args, path: &str) -> anyhow::Result<Socket> {
+async fn connect(args: &Args, base: &str, path: &str) -> anyhow::Result<Socket> {
     let token = std::fs::read_to_string(&args.token_file).context("reading the pod's token")?;
-    let mut request = ws_url(&args.url, path).into_client_request()?;
+    let mut request = ws_url(base, path).into_client_request()?;
     request
         .headers_mut()
         .insert("authorization", format!("Bearer {}", token.trim()).parse()?);
@@ -326,13 +358,16 @@ async fn connect(args: &Args, path: &str) -> anyhow::Result<Socket> {
     Ok(socket)
 }
 
+/// One link, to the runtime at `to`: the Service, or the replica a redirect named.
 async fn run(
     args: &Args,
+    to: &str,
+    redirects: &mut linked::Redirects,
     agent: &mut Option<Agent>,
     retries: &mut retries::Retries,
     terminate: &mut tokio::signal::unix::Signal,
 ) -> anyhow::Result<Ending> {
-    let socket = connect(args, PATH).await?;
+    let socket = connect(args, to, PATH).await?;
     let (mut sink, mut stream) = socket.split();
     heartbeat();
 
@@ -357,6 +392,7 @@ async fn run(
             write_files: true,
             streams: true,
             uploads: true,
+            redirect: true,
         },
     )
     .await?;
@@ -381,15 +417,24 @@ async fn run(
             }
         };
         match message {
-            ToSupervisor::Attach { runtime_build } => {
+            ToSupervisor::Redirect { address } => return Ok(Ending::Redirect(address)),
+            ToSupervisor::Attach {
+                runtime_build,
+                address,
+            } => {
                 if agent.is_none() {
                     bail!("the runtime attached, but no agent is running");
                 }
+                args.runtime.link(address.as_deref());
+                redirects.linked();
                 write_runtime_info(args, runtime_build.as_deref());
                 tracing::info!("attached to the running agent");
                 break;
             }
             ToSupervisor::Launch(launch) => {
+                // Before preparing, whose transcript fetches go to the replica too.
+                args.runtime.link(launch.address.as_deref());
+                redirects.linked();
                 if let Some(mut old) = agent.take() {
                     tracing::info!("replacing the running agent");
                     stop(&mut old.child).await;
@@ -437,6 +482,7 @@ async fn run(
 
     enum Event {
         LinkEnded,
+        Redirected(String),
         AgentExited,
         Terminate,
         Restart,
@@ -522,6 +568,8 @@ async fn run(
                             });
                         }
                         Ok(ToSupervisor::Restart) => break Event::Restart,
+                        // The replica hands the session over: the agent carries on, linked there.
+                        Ok(ToSupervisor::Redirect { address }) => break Event::Redirected(address),
                         Ok(ToSupervisor::RestartInTurn) => {
                             // Stopping the agent stops only its own process: a command it started since the runtime
                             // last heard would run on beside the next agent. It stays, and the runtime hears why.
@@ -574,7 +622,7 @@ async fn run(
                                     }
                                 };
                                 let path = format!("{}/{id}", sloppod_protocol::link::STREAM_PATH);
-                                let socket = match connect(&args, &path).await {
+                                let socket = match connect(&args, &args.runtime.url(), &path).await {
                                     Ok(socket) => socket,
                                     Err(e) => {
                                         let reason = format!("the session's pod couldn't dial the stream back: {e:#}");
@@ -663,6 +711,7 @@ async fn run(
     };
     let ending = match event {
         Event::LinkEnded => Ending::Reconnect,
+        Event::Redirected(address) => Ending::Redirect(address),
         Event::AgentExited => {
             let mut a = agent.take().expect("an agent is running");
             // Its stdin or stdout closing usually means it exited; one that lingers on is stopped.
@@ -1048,7 +1097,7 @@ fn transcript_url(base: &str, name: &str) -> anyhow::Result<reqwest::Url> {
 async fn fetch_transcript(args: &Args, name: &str, path: &Path) -> anyhow::Result<()> {
     let token = std::fs::read_to_string(&args.token_file).context("reading the pod's token")?;
     let mut response = reqwest::Client::new()
-        .get(transcript_url(&args.url, name)?)
+        .get(transcript_url(&args.runtime.url(), name)?)
         .bearer_auth(token.trim())
         .send()
         .await?
@@ -2863,5 +2912,155 @@ mod retry_tests {
         )
         .await;
         assert!(silent.unwrap().is_err());
+    }
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::*;
+
+    /// A fake runtime replica on loopback that answers the first link's hello with `answer`, then closes; with the
+    /// hello it was sent.
+    async fn replica(answer: ToSupervisor) -> (String, tokio::task::JoinHandle<FromSupervisor>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let hello = loop {
+                if let Some(Ok(Message::Text(text))) = socket.next().await {
+                    break serde_json::from_str(&text).unwrap();
+                }
+            };
+            let text = serde_json::to_string(&answer).unwrap();
+            socket.send(Message::Text(text.into())).await.unwrap();
+            let _ = socket.close(None).await;
+            hello
+        });
+        (format!("http://{addr}"), served)
+    }
+
+    /// An address nothing listens at.
+    async fn gone() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    }
+
+    fn args(service: &str) -> Args {
+        let token_file =
+            std::env::temp_dir().join(format!("redirect-token-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&token_file, "pod-token").unwrap();
+        Args {
+            url: service.to_owned(),
+            token_file,
+            workdir: std::env::temp_dir(),
+            check: false,
+            runtime: linked::Runtime::new(service),
+        }
+    }
+
+    /// An agent that outlived an earlier link, for the runtime to attach to.
+    fn running_agent() -> Agent {
+        let mut child = Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        Agent {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout).lines(),
+            transcript_dir: std::env::temp_dir().display().to_string(),
+            ready: None,
+            open: HashMap::new(),
+            waiting: HashMap::new(),
+            unsent: None,
+            synced: HashMap::new(),
+            helpers: None,
+            env: Vec::new(),
+            cwd: std::env::temp_dir().display().to_string(),
+            late: None,
+            git_identities: None,
+        }
+    }
+
+    async fn link(
+        args: &Args,
+        to: &str,
+        redirects: &mut linked::Redirects,
+        agent: &mut Option<Agent>,
+    ) -> anyhow::Result<Ending> {
+        let mut terminate = signal(SignalKind::terminate()).unwrap();
+        let mut retries = retries::Retries::default();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            run(args, to, redirects, agent, &mut retries, &mut terminate),
+        )
+        .await
+        .expect("the link ended")
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_followed_to_the_owner_whose_address_then_takes_the_pods_traffic() {
+        let (owner, _) = replica(ToSupervisor::Attach {
+            runtime_build: None,
+            address: Some("http://10.0.0.5:8081".into()),
+        })
+        .await;
+        let (service, hello) = replica(ToSupervisor::Redirect {
+            address: owner.clone(),
+        })
+        .await;
+        let args = args(&service);
+        let (mut redirects, mut agent) = (linked::Redirects::default(), Some(running_agent()));
+
+        let ended = link(&args, args.runtime.service(), &mut redirects, &mut agent).await;
+        let Ok(Ending::Redirect(address)) = ended else {
+            panic!("not redirected");
+        };
+        let FromSupervisor::Hello { redirect, .. } = hello.await.unwrap() else {
+            panic!("no hello");
+        };
+        assert!(redirect, "the hello says it follows redirects");
+        assert!(agent.is_some(), "the agent runs on");
+        // Redirected before any answer, the pod's traffic still goes to the Service.
+        assert_eq!(args.runtime.url(), service);
+        let to = redirects.redirected(&address).expect("followed at once");
+        assert_eq!(to, owner);
+
+        // The owner attaches and names where it takes the pod's traffic, until the link ends.
+        let ended = link(&args, &to, &mut redirects, &mut agent).await;
+        assert!(matches!(ended, Ok(Ending::Reconnect)));
+        assert_eq!(args.runtime.url(), "http://10.0.0.5:8081");
+        args.runtime.unlink();
+        assert_eq!(args.runtime.url(), service);
+        std::fs::remove_file(&args.token_file).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_owner_that_is_gone_or_no_address_falls_back_to_the_service() {
+        let (service, _) = replica(ToSupervisor::Redirect {
+            address: "file:///etc/passwd".into(),
+        })
+        .await;
+        let args = args(&service);
+        let mut redirects = linked::Redirects::default();
+        let Ok(Ending::Redirect(address)) = link(&args, &service, &mut redirects, &mut None).await
+        else {
+            panic!("not redirected");
+        };
+        assert_eq!(redirects.redirected(&address), None, "no replica's address");
+
+        // A replica that went between the redirect and the link: it fails, and the next link is to the Service.
+        let owner = gone().await;
+        assert!(
+            link(&args, &owner, &mut redirects, &mut None)
+                .await
+                .is_err()
+        );
+        assert_eq!(args.runtime.url(), service);
+        std::fs::remove_file(&args.token_file).unwrap();
     }
 }

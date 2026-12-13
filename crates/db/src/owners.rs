@@ -90,6 +90,25 @@ pub async fn owner(db: &PgPool, session: Uuid) -> sqlx::Result<Option<(Uuid, i64
     .await
 }
 
+/// The address of the live replica other than `replica` that owns session `session`, where its supervisor is to be
+/// redirected (ADR 38); `None` when nobody else does, or the owner didn't say its address.
+pub async fn owned_elsewhere(
+    db: &PgPool,
+    session: Uuid,
+    replica: Uuid,
+) -> sqlx::Result<Option<String>> {
+    let address: Option<Option<String>> = sqlx::query_scalar(
+        "select r.address from session_owners o join runtime_replicas r on r.id = o.replica_id
+         where o.session_id = $1 and o.replica_id <> $2 and r.heartbeat_at > now() - make_interval(secs => $3)",
+    )
+    .bind(session)
+    .bind(replica)
+    .bind(DEAD_AFTER.as_secs_f64())
+    .fetch_optional(db)
+    .await?;
+    Ok(address.flatten())
+}
+
 /// Whether `fence` is still session `session`'s lease: nobody claimed it since and it wasn't released.
 pub async fn current(db: &PgPool, session: Uuid, fence: Fence) -> sqlx::Result<bool> {
     sqlx::query_scalar(
@@ -188,6 +207,26 @@ mod tests {
 
     fn fence(replica: Uuid, epoch: i64) -> Fence {
         Fence { replica, epoch }
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_supervisor_is_sent_to_the_live_owner_elsewhere(db: PgPool) {
+        let (a, b) = (Uuid::now_v7(), replica(&db).await);
+        replicas::register(&db, a, Some("10.0.0.5".parse().unwrap()))
+            .await
+            .unwrap();
+        let s = session(&db).await;
+        assert_eq!(owned_elsewhere(&db, s, b).await.unwrap(), None, "unowned");
+
+        claim(&db, s, a).await.unwrap();
+        assert_eq!(
+            owned_elsewhere(&db, s, b).await.unwrap().as_deref(),
+            Some("10.0.0.5")
+        );
+        assert_eq!(owned_elsewhere(&db, s, a).await.unwrap(), None, "its own");
+
+        kill(&db, a).await;
+        assert_eq!(owned_elsewhere(&db, s, b).await.unwrap(), None, "dead");
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
