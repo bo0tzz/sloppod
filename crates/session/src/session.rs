@@ -2087,12 +2087,12 @@ impl Hub {
         let mut ordered = Vec::with_capacity(entries.len());
         let mut busy = Vec::new();
         for (id, live) in entries {
-            match live.state.try_lock() {
-                Ok(state) => {
-                    let (agent, running) = (state.agent.clone(), state.turn_running);
-                    drop(state);
-                    ordered.push((running, id, live, Some(agent)));
-                }
+            let read = live
+                .state
+                .try_lock()
+                .map(|state| (state.agent.clone(), state.turn_running));
+            match read {
+                Ok((agent, running)) => ordered.push((running, id, live, Some(agent))),
                 Err(_) => busy.push((true, id, live, None)),
             }
         }
