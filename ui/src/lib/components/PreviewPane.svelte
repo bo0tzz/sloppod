@@ -160,7 +160,7 @@
   <div class="border-light-200 flex h-11 shrink-0 items-center gap-1 border-b ps-3 pe-1">
     <div class="flex min-w-0 grow flex-col">
       <span class="truncate text-sm font-medium" data-testid="pane-title">{title}</span>
-      {#if file && copy}
+      {#if file && (copy || file.gone)}
         <span class="text-muted truncate text-xs" title={file.read_at} data-testid="pane-as-of">as of {clockTime(file.read_at)}</span>
       {/if}
     </div>

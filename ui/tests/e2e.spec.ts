@@ -4056,6 +4056,20 @@ test('a shown SVG opens in the pane, and says how old it is once parked', async 
   await expect(paneFrame(page).locator('#shape')).toBeVisible();
 });
 
+test('a shown file gone from a running pod says how old its copy is, in the pane and on the card', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await createSession(page, 'Show (gone): out/chart.svg');
+  await expect(agentMessages(page).filter({ hasText: 'Those are the files.' })).toBeVisible();
+  await expect(phase(page)).not.toHaveAttribute('data-phase', 'parked');
+  const card = page.locator('[data-testid="shown-card"][data-kind="file"]');
+  await expect(card.getByTestId('shown-as-of')).toHaveCount(0);
+  await card.getByTestId('shown-open').click();
+  await expect(paneFrame(page).locator('#shape')).toBeVisible();
+  // The session runs, but what the frame got is the copy: the records read again on its load say so.
+  await expect(page.getByTestId('pane-as-of')).toContainText('as of');
+  await expect(card.getByTestId('shown-as-of')).toContainText('as of');
+});
+
 test('open in new tab opens what the pane shows with a fresh login and no opener', async ({ page, context }) => {
   await page.setViewportSize({ width: 1400, height: 900 });
   const id = await createSession(page, 'Show: :5173');

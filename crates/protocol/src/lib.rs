@@ -679,6 +679,10 @@ pub mod api {
         pub retracted_at: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub retraction_reason: Option<String>,
+        /// Whether the last open found the file gone from its running pod and served its copy, as of `read_at`;
+        /// the next read that finds it clears it.
+        #[serde(default)]
+        pub gone: bool,
     }
 
     /// A port the agent showed the user with `show_user {port}` (ADR 34): the UI opens it on the preview domain, with a
