@@ -641,6 +641,20 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     }
     // A supervisor that follows redirects links where the session is owned (ADR 38); one that doesn't is linked here,
     // taking the session over.
+    // One sent here by a replica that drains may link before that replica has moved the session's lease here: it waits
+    // for the lease to move, a few seconds at most, rather than taking the session over.
+    let handing_until = tokio::time::Instant::now() + HAND_OFF_WAIT;
+    while redirect && tokio::time::Instant::now() < handing_until {
+        match sloppod_db::owners::draining_elsewhere(&state.db, session_id, state.replica).await {
+            Ok(true) => tokio::time::sleep(Duration::from_millis(50)).await,
+            Ok(false) => break,
+            Err(e) => {
+                tracing::warn!(session = %session_id, error = %e, "looking up the session's owner; closing the link");
+                writer.abort();
+                return;
+            }
+        }
+    }
     if redirect {
         match sloppod_db::owners::owned_elsewhere(&state.db, session_id, state.replica).await {
             Ok(Some(owner)) => match owner.parse() {
@@ -1517,6 +1531,10 @@ async fn set_mode(
 
 /// How long the link may be silent before it counts as dead; the supervisor pings every 20 s.
 const LINK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a supervisor that links while its session's owner drains waits for the lease to move to it (ADR 38,
+/// "Deploys"): past the five seconds the owner gives the old link to close, and the statement that moves the lease.
+const HAND_OFF_WAIT: Duration = Duration::from_secs(10);
 
 /// The supervisor's first message: its version, and the agent it kept running if there is one.
 async fn hello(stream: &mut futures::stream::SplitStream<WebSocket>) -> Option<FromSupervisor> {

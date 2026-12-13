@@ -496,10 +496,33 @@ async fn a_draining_replicas_sessions_go_to_the_other_and_their_turns_carry_on(d
 
     a.hub.drain();
     replicas::drain(&db, a.id).await.unwrap();
-    let handed = a
-        .hub
-        .hand_off_all(|at| Some(format!("http://{at}:8081")))
-        .await;
+    let handing = {
+        let hub = a.hub.clone();
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+            hub.hand_off_all(|at| Some(format!("http://{at}:8081")), until)
+                .await
+        })
+    };
+    // Its supervisor is sent to `b`. What it sent before it read that is recorded here, as the session's owner still,
+    // and its link here ends, as the supervisor ends it.
+    let address = sent(&mut to_a, |m| match m {
+        ToSupervisor::Redirect { address } => Some(address),
+        _ => None,
+    })
+    .await;
+    assert_eq!(address, "http://127.0.0.2:8081");
+    assert_eq!(
+        owner(&db, s).await,
+        Some(a.id),
+        "the lease waits for the link"
+    );
+    let update = json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": "agent-session", "update": chunk("Sent before")}});
+    from_agent(&a.hub, s, &agent, update).await;
+    agent.close();
+    a.hub.detach_agent(s, &agent).await;
+    let handed = handing.await.unwrap();
     assert_eq!(
         handed,
         sloppod_session::session::HandOffs {
@@ -514,16 +537,6 @@ async fn a_draining_replicas_sessions_go_to_the_other_and_their_turns_carry_on(d
         Some(None),
         "released, for whoever needs it next"
     );
-    // Its supervisor is sent to `b`, and its link here ends.
-    let address = sent(&mut to_a, |m| match m {
-        ToSupervisor::Redirect { address } => Some(address),
-        _ => None,
-    })
-    .await;
-    assert_eq!(address, "http://127.0.0.2:8081");
-    tokio::time::timeout(std::time::Duration::from_secs(5), agent.link_dropped())
-        .await
-        .expect("the link here ends");
     // The UI's prompt on `a` is cut off with the link, as in a restart; the turn itself goes on in the agent.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), turn).await;
     // `a` takes nothing back as it drains.
@@ -577,10 +590,12 @@ async fn a_draining_replicas_sessions_go_to_the_other_and_their_turns_carry_on(d
             .iter()
             .any(|(_, _, payload)| payload.to_string().contains("stale"))
     );
-    assert!(
-        events
-            .iter()
-            .any(|(_, _, payload)| payload.to_string().contains("Carried on")),
-        "the agent's words in the turn are recorded at `b`"
-    );
+    for (words, at) in [("Sent before", "`a`"), ("Carried on", "`b`")] {
+        assert!(
+            events
+                .iter()
+                .any(|(_, _, payload)| payload.to_string().contains(words)),
+            "the agent's words in the turn are recorded at {at}"
+        );
+    }
 }

@@ -2010,14 +2010,20 @@ impl Hub {
     }
 
     /// Hands each session this replica owns to another as it drains (ADR 38, "Deploys"), quiet ones first; one mid-turn
-    /// is handed off like the rest, since attaching takes a turn over. A session with a link goes to the live replica
-    /// that isn't draining and owns the fewest: its lease moves there in one statement, and its supervisor is sent
-    /// there (`Redirect`, built from the replica's registered address by `address`) as the link closes. Its agent
-    /// keeps running, and the other replica attaches as its supervisor links. A session with no link has no live state
-    /// to carry over: its lease is released, and whichever replica needs it next claims it (the sweep of sessions
-    /// nobody owns, or a call). With no other replica to take them, sessions are kept, and their leases go as this
-    /// replica deregisters.
-    pub async fn hand_off_all(&self, address: impl Fn(&str) -> Option<String>) -> HandOffs {
+    /// is handed off like the rest, since attaching takes a turn over. A session whose agent is up goes to the live
+    /// replica that isn't draining and owns the fewest: its supervisor is sent there (`Redirect`, built from the
+    /// replica's registered address by `address`), and once its link here has closed, with everything it sent before
+    /// recorded, its lease moves there in one statement. Its agent keeps running, and the other replica attaches as its
+    /// supervisor links there, waiting for the lease if it links first. A session with no link has no live state to
+    /// carry over: its lease is released, and whichever replica needs it next claims it (the sweep of sessions nobody
+    /// owns, or a call). With no other replica to take them, or once `until` has passed, sessions are kept, and their
+    /// leases go as this replica deregisters; one already being handed off is finished, which takes at most a few
+    /// seconds more.
+    pub async fn hand_off_all(
+        &self,
+        address: impl Fn(&str) -> Option<String>,
+        until: tokio::time::Instant,
+    ) -> HandOffs {
         let mut done = HandOffs::default();
         let Some(me) = self.replica() else {
             return done;
@@ -2031,15 +2037,22 @@ impl Hub {
             .collect();
         let mut ordered = Vec::with_capacity(entries.len());
         for (id, live) in entries {
-            let (agent, busy) = {
-                let state = live.state.lock().await;
-                (state.agent.clone(), state.turn_running)
+            // One whose state is held past the deadline is kept, as it would be once that has passed.
+            let Ok(state) = tokio::time::timeout_at(until, live.state.lock()).await else {
+                done.kept += 1;
+                continue;
             };
+            let (agent, busy) = (state.agent.clone(), state.turn_running);
+            drop(state);
             ordered.push((busy, id, live, agent));
         }
         ordered.sort_by_key(|(busy, ..)| *busy);
         for (_, id, live, agent) in ordered {
-            match self.hand_off(me, id, &live, agent, &address).await {
+            if tokio::time::Instant::now() >= until {
+                done.kept += 1;
+                continue;
+            }
+            match self.hand_off(me, id, &live, agent, &address, until).await {
                 Ok(HandOff::Handed) => done.handed += 1,
                 Ok(HandOff::Released) => done.released += 1,
                 Ok(HandOff::Kept) => done.kept += 1,
@@ -2060,8 +2073,11 @@ impl Hub {
         live: &Arc<Live>,
         agent: Option<Arc<AgentConn>>,
         address: &impl Fn(&str) -> Option<String>,
+        until: tokio::time::Instant,
     ) -> sqlx::Result<HandOff> {
-        let mut lease = live.lease.lock().await;
+        let Ok(mut lease) = tokio::time::timeout_at(until, live.lease.lock()).await else {
+            return Ok(HandOff::Kept);
+        };
         let Lease::Held(epoch) = *lease else {
             return Ok(HandOff::Unheld);
         };
@@ -2089,9 +2105,45 @@ impl Hub {
             tracing::warn!(session = %id, replica = %to, address = at, "the replica to hand the session to has no address to send its supervisor to");
             return Ok(HandOff::Kept);
         };
-        if self.store.hand_off_session(id, fence, to).await?.is_none() {
-            // Another replica claimed it since, or the one picked stopped taking sessions meanwhile.
-            if self.store.current_session(id, fence).await? {
+        // Writes under the lease need it while the link ends.
+        drop(lease);
+        if agent.redirect(url.clone()) {
+            // What the supervisor sent before it read the redirect is recorded here, as its owner, before the lease
+            // moves: it reads no more of the agent until it links to the next owner. One that doesn't close the link
+            // in time loses it.
+            let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !agent.is_closed() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            if closed.is_err() {
+                tracing::warn!(session = %id, "the supervisor didn't end its link after it was redirected; dropping it");
+                agent.drop_link();
+            }
+        }
+        let mut lease = live.lease.lock().await;
+        let moved = if *lease == Lease::Held(epoch) {
+            self.store.hand_off_session(id, fence, to).await
+        } else {
+            Ok(None)
+        };
+        let moved = match moved {
+            Ok(moved) => moved,
+            Err(e) => {
+                drop(lease);
+                self.detach(id, &agent).await;
+                return Err(e);
+            }
+        };
+        if moved.is_none() {
+            // Another replica claimed it since, or the one picked stopped taking sessions meanwhile: the link is gone
+            // either way, and its supervisor links again wherever it was sent.
+            let kept =
+                *lease == Lease::Held(epoch) && self.store.current_session(id, fence).await?;
+            if kept {
+                drop(lease);
+                self.detach(id, &agent).await;
                 return Ok(HandOff::Kept);
             }
             *lease = Lease::Lost;
@@ -2103,12 +2155,12 @@ impl Hub {
         drop(lease);
         self.let_go(id, live);
         tracing::info!(session = %id, replica = %to, "handed the session off");
-        // The supervisor may have linked again since the sessions were ordered: the link it's on now is the one sent on.
+        // The supervisor may have linked again since the sessions were ordered: the link it's on now is sent on too.
         let current = live.state.lock().await.agent.clone();
         if let Some(current) = current.filter(|c| !Arc::ptr_eq(c, &agent)) {
-            current.redirect(url.clone());
+            current.redirect(url);
+            current.drop_link();
         }
-        agent.redirect(url);
         Ok(HandOff::Handed)
     }
 
@@ -3499,6 +3551,15 @@ impl Hub {
     }
 
     pub async fn detach_agent(&self, id: Uuid, agent: &Arc<AgentConn>) {
+        // A link this hub redirected as it hands the session off ([`Hub::hand_off_all`]) is the next owner's to take
+        // over, turn and requests and all: the hand-off detaches it only if it keeps the session.
+        if agent.redirected() {
+            return;
+        }
+        self.detach(id, agent).await;
+    }
+
+    async fn detach(&self, id: Uuid, agent: &Arc<AgentConn>) {
         let resolved: Vec<(u64, Option<String>)> = {
             // A link this hub dropped finds no entry, and makes none: the session's next entry loads its state afresh.
             let Some(live) = self.existing(id) else {

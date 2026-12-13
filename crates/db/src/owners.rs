@@ -109,6 +109,20 @@ pub async fn owned_elsewhere(
     Ok(address.flatten())
 }
 
+/// Whether a live replica other than `replica` that is draining owns session `session`: it's handing the session off
+/// (ADR 38, "Deploys"), and its lease moves once the session's link there has closed.
+pub async fn draining_elsewhere(db: &PgPool, session: Uuid, replica: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "select exists (select 1 from session_owners o join runtime_replicas r on r.id = o.replica_id
+         where o.session_id = $1 and o.replica_id <> $2 and r.draining and r.heartbeat_at > now() - make_interval(secs => $3))",
+    )
+    .bind(session)
+    .bind(replica)
+    .bind(DEAD_AFTER.as_secs_f64())
+    .fetch_one(db)
+    .await
+}
+
 /// Whether `fence` is still session `session`'s lease: nobody claimed it since and it wasn't released.
 pub async fn current(db: &PgPool, session: Uuid, fence: Fence) -> sqlx::Result<bool> {
     sqlx::query_scalar(
@@ -633,12 +647,17 @@ mod tests {
             fewest_owned(&db, a).await.unwrap(),
             Some((c, "10.0.0.3".into()))
         );
+        assert!(!draining_elsewhere(&db, s, c).await.unwrap());
         replicas::drain(&db, a).await.unwrap();
+        // A supervisor sent to `c` waits for the lease there, but `a` doesn't wait for itself.
+        assert!(draining_elsewhere(&db, s, c).await.unwrap());
+        assert!(!draining_elsewhere(&db, s, a).await.unwrap());
         assert_eq!(
             hand_off(&db, s, held, c).await.unwrap(),
             Some(held.epoch + 1)
         );
         assert_eq!(owner(&db, s).await.unwrap(), Some((c, held.epoch + 1)));
+        assert!(!draining_elsewhere(&db, s, c).await.unwrap());
         assert!(!current(&db, s, held).await.unwrap());
         assert_eq!(
             hand_off(&db, s, held, b).await.unwrap(),

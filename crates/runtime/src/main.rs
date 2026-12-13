@@ -825,31 +825,23 @@ async fn stopping(state: &AppState, embedding: Embedding) -> bool {
         }
         // Bounded, so the rest of the drain fits in the pod's grace period: sessions not handed off by then are kept,
         // and their leases go as the replica deregisters.
-        let handing = state.hub.hand_off_all(|at| {
-            at.parse()
-                .ok()
-                .map(|ip: std::net::IpAddr| state.config.replica_url(ip))
-        });
-        let handed = match tokio::time::timeout(Duration::from_secs(25), handing).await {
-            Ok(handed) => {
-                tracing::info!(
-                    handed = handed.handed,
-                    released = handed.released,
-                    kept = handed.kept,
-                    "handed the replica's sessions off"
-                );
-                handed
-            }
-            Err(_) => {
-                tracing::warn!(
-                    "handing the replica's sessions off took too long; the rest are kept"
-                );
-                session::HandOffs {
-                    kept: usize::MAX,
-                    ..Default::default()
-                }
-            }
-        };
+        let handed = state
+            .hub
+            .hand_off_all(
+                |at| {
+                    at.parse()
+                        .ok()
+                        .map(|ip: std::net::IpAddr| state.config.replica_url(ip))
+                },
+                tokio::time::Instant::now() + Duration::from_secs(25),
+            )
+            .await;
+        tracing::info!(
+            handed = handed.handed,
+            released = handed.released,
+            kept = handed.kept,
+            "handed the replica's sessions off"
+        );
         // Its UIs reconnect to another replica, and resume there.
         state.hub.go_away();
         // The redirects and closes are sent by each connection's own writer: the process waits for them, or a stop

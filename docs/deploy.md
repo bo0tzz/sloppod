@@ -292,8 +292,12 @@ With the chart's `Recreate` strategy the next runtime starts only after this one
 **What else a stopping runtime does (ADR 38, "Deploys").**
 On `SIGTERM` a replica drains: its readiness probe (`/readyz`; liveness stays on `/healthz`) fails, and it marks itself `draining`, so it takes no session, job or row on.
 It stops its job runs and the background work it claimed rows for, waits up to 20 seconds for them, and then lets their leases and claims go, so the other replicas take them over at once.
-It then hands each session it owns with a link to the live replica that isn't draining and owns the fewest, quiet ones first: the session's lease moves in one statement, and its supervisor is sent there (`Redirect`) as the link closes, while its agent keeps running, mid-turn or not.
+It then hands each session it owns whose agent is up to the live replica that isn't draining and owns the fewest, quiet ones first, while its agent keeps running, mid-turn or not.
+Its supervisor is sent there first (`Redirect`): it stops reading the agent and ends the link, so what it sent before is recorded by the old owner, and what the agent says after waits for the new one.
+Once the link has closed (or after 5 seconds, when the replica drops it), the session's lease moves in one statement.
+The new owner's link waits up to 10 seconds for that lease rather than taking the session over.
 A session it owns with no link is released instead, and the replica that needs it next claims it.
+A session whose supervisor is still preparing its pod or agent doesn't follow a redirect, so it stays, as do sessions not reached within 25 seconds: their leases go as the replica deregisters, and their supervisors reconnect through the Service to whichever replica claims them.
 Then it closes its UIs' `/acp` connections with "going away" (1001), and they reconnect to another replica.
 With no other replica to take them (one replica, or `Recreate`), its sessions stay where they are until it exits, and their supervisors reconnect to the next runtime as before.
 Sessions on Claude or Codex aren't affected: they reach their providers through the egress listener, not the runtime.

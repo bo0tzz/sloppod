@@ -614,15 +614,24 @@ impl AgentConn {
         self.redirects.store(true, Ordering::Relaxed);
     }
 
-    /// Sends the supervisor to the replica at `address`, which owns the session now (ADR 38, "Deploys"), and ends the
-    /// link. One that doesn't follow redirects only loses its link, and links again wherever it lands.
-    pub fn redirect(&self, address: String) {
+    /// Whether the supervisor follows a `Redirect` ([`AgentConn::redirect`]).
+    pub fn follows_redirects(&self) -> bool {
+        self.redirects.load(Ordering::Relaxed)
+    }
+
+    /// Sends the supervisor to the replica at `address`, which is to own the session (ADR 38, "Deploys"). It stops
+    /// reading its agent there and ends the link, so what it sent before reaches this replica first, and the rest the
+    /// next; the link closes once it has ([`AgentConn::is_closed`]). One that doesn't follow redirects only loses its
+    /// link, and links again wherever it lands. Says whether the supervisor was sent on.
+    pub fn redirect(&self, address: String) -> bool {
         if self.redirects.load(Ordering::Relaxed)
             && self.tx.send(ToSupervisor::Redirect { address }).is_ok()
         {
             self.redirected.store(true, Ordering::SeqCst);
+            return true;
         }
         self.drop_link();
+        false
     }
 
     /// Whether the link was ended with a `Redirect` ([`AgentConn::redirect`]), which is to reach the supervisor before
