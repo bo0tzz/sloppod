@@ -182,8 +182,12 @@ pub fn prompt(report: &Report) -> String {
          The user handed their account over to autopilot from {start} UTC until {end} UTC, and it ran sessions for \
          the graph's items while they were away{how}. They'll read what it did on their dashboard's view of the run \
          (/?run={run}), which lists every proposal, pull request, failure and item of its sessions, each with the \
-         session's own summary. That list stays the source of truth. Your digest sits above it and says what a list \
-         can't:\n\
+         session's own summary. That list stays the source of truth, one entry at a time, by session. Your digest \
+         sits above it.\n\n\
+         Open it with a short overview of what the run landed, in plain words: the features and fixes merged or \
+         ready to merge, and the items done, grouped by what they do for the user rather than by session or pull \
+         request. A few lines with links, not the list again; if the run landed nothing, say so in a line.\n\n\
+         Then say what a list can't:\n\
          - pull requests that conflict or overlap: the same files or code, one undoing or repeating another (`gh pr \
            view`, `gh pr diff`);\n\
          - patterns across sessions: the same flaky test or failing check in several, the same obstacle, the same \
@@ -194,11 +198,11 @@ pub fn prompt(report: &Report) -> String {
            `update_work`, and don't link this session to any.\n\n\
          Read the sessions' histories (`sessions_read`, `sessions_search`) and their pull requests where the digest \
          needs them, not everything. Don't redo or fix their work, open pull requests, or message the sessions.\n\n\
-         Write it with `{WRITE}`: Markdown, short (at most a screen), leading with what matters most, and leaving \
-         out what the list already says plainly, such as that a pull request merged or what a session's summary \
-         says. Link what you mention: a session as [its title](/sessions/<id>), an item as [its \
+         Write it with `{WRITE}`: Markdown, short (at most a screen), the overview first and then what matters \
+         most. Beyond the overview, don't repeat what the list already says plainly, such as each pull request's \
+         state or a session's summary. Link what you mention: a session as [its title](/sessions/<id>), an item as [its \
          title](/work/{graph_id}?item=<id>), a pull request by its URL. If nothing is worth saying beyond the \
-         list, say that in a line. Then call `finish_session`. The account is the user's again at {end} UTC: be \
+         overview, say that in a line. Then call `finish_session`. The account is the user's again at {end} UTC: be \
          done before then. If the account's usage limit stops you and its reset carries you on \
          after then, still write the digest and finish, reading no more than it needs.\n\nThe run's sessions:",
         graph = report.graph,
