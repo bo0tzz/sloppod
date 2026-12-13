@@ -125,8 +125,8 @@ fn unstored(q: &Value) -> Queued {
 
 /// The line leading an edited message (#47), for the agent only: the message it replaces stays in the agent's context,
 /// as does what the agent did about it.
-pub const EDITED_LINE: &str = "[sloppod: the user edited their previous message, and this replaces it: answer this \
-version. Anything you did for the earlier one (files, commits, proposals) is still there]";
+pub const EDITED_LINE: &str = "[sloppod: the user edited their previous message into this one: answer this version. \
+What you did for the earlier one (files, commits, proposals) is still there]";
 
 /// A queued prompt's blocks as the agent gets them: an edit led by [`EDITED_LINE`].
 fn agent_blocks(q: &Queued) -> Vec<Value> {
@@ -231,8 +231,7 @@ impl TurnEnd {
 }
 
 /// What a session that waited for its usage limit is told when it carries on.
-pub const LIMIT_RESET_NOTICE: &str = "sloppod: your last turn stopped at the account's usage limit, which should have \
-     reset by now. Carry on where you left off.";
+pub const LIMIT_RESET_NOTICE: &str = "sloppod: your last turn stopped at the account's usage limit, which has likely reset. Carry on.";
 
 /// What leads the next thing that reaches the agent once its `finish_session` was taken back, so it knows to call it
 /// again: the tool's description says so too, but nothing else tells it when.
@@ -6483,8 +6482,7 @@ fn tools_arrived(new: &[String]) -> Option<String> {
         [rest @ .., last] => format!("the {} and {last} MCP servers are", rest.join(", ")),
     };
     Some(format!(
-        "sloppod: your new tools are here: {names} now available to you, from the grants you were given. Carry on \
-         with what you needed them for."
+        "sloppod: from the grants you were given, {names} now available. Carry on with what you needed them for."
     ))
 }
 

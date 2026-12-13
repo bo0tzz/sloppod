@@ -955,11 +955,11 @@ pub fn first_message(item: &crate::work::Item, graph: &str, excluded: &[String])
     };
     text.push_str(&format!(
         "Autopilot started this session for the item (id {}), from the graph `{graph}`, while the user is away: \
-         nobody is there to answer. If the item turns out to need a decision only they can make, don't ask and \
-         don't wait: hand it back as your instructions on unattended items say. Each pull request or stack you \
-         propose is reviewed, and once its review passes it's approved for you and merges by itself when its checks \
-         pass{except}. Once your work is proposed and nothing is left to do, stop: an idle session is parked, and \
-         news it has to act on, like failing checks or review findings, wakes it.",
+         nobody is there to answer. If it needs a decision only they can make, don't ask or wait: hand it back as \
+         your instructions on unattended items say. Each pull request or stack you propose is reviewed, approved for \
+         you once that passes, and merges by itself when its checks pass{except}. Once your work is proposed and \
+         nothing is left, stop: an idle session is parked, and news to act on (failing checks, review findings) \
+         wakes it.",
         item.id
     ));
     text
@@ -1430,12 +1430,11 @@ pub async fn still_starting(db: &PgPool, run: Uuid) -> sqlx::Result<bool> {
 pub fn wrap_up_notice(ends_at: DateTime<Utc>, items: &[(Uuid, String)]) -> String {
     let minutes = (ends_at - Utc::now()).num_minutes().max(0);
     let mut text = format!(
-        "sloppod: this session's autopilot run ends at {} UTC, in about {minutes} minutes, and the user wants their \
-         account back then: wrap up now, and don't start anything new. If your work is proposed already and only \
-         waits on review, checks or a merge, there's nothing to wrap up: stop. Otherwise commit and push what you \
-         have, then hand the item back with `update_work`, `action: \"wrap_up\"`, its `item` and a `note` of what's \
-         done, what's left and what the next session should know; a later run starts a session on it from your branch \
-         and note. At the end, a turn still running is stopped and the session parked.",
+        "sloppod: this session's autopilot run ends at {} UTC, in about {minutes} minutes: wrap up now and start \
+         nothing new. If your work is proposed and only waits on review, checks or a merge, there's nothing to wrap \
+         up: stop. Otherwise commit and push, then hand the item back with `update_work`, `action: \"wrap_up\"`, its \
+         `item` and a `note` of what's done, what's left and what the next session should know. At the end, a \
+         running turn is stopped and the session parked.",
         ends_at.format("%H:%M"),
     );
     if !items.is_empty() {

@@ -4178,7 +4178,7 @@ async fn a_session_at_one_account_s_limit_carries_on_at_once_with_the_next() {
     let until = limited(&h).await;
     h.hub.resume_after_limit(h.id, until).await;
     let request = h.next().await;
-    assert!(prompt_text(&request)[0].contains("should have reset"));
+    assert!(prompt_text(&request)[0].contains("has likely reset"));
 }
 #[tokio::test]
 async fn a_wait_for_the_usage_limit_moves_with_the_quota() {

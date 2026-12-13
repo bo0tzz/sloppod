@@ -1,0 +1,195 @@
+[
+  {
+    "id": "notices/wrap-up-proposed-stops",
+    "about": "autopilot's wrap-up notice, shortened (01a26fde): a session whose work is proposed and waits only on review stops, rather than handing the item back with update_work's wrap_up, which would take it off its proposal",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Work on \"Retry webhook deliveries that time out\".\n\nA delivery that times out is dropped. Retry it up to 5 times with exponential backoff.\n\nAutopilot started this session for the item (id 01a26c10-0b1e-7c2d-9a3f-4e5d6c7b8a90), from the graph `sloppod`, while the user is away: nobody is there to answer. If it needs a decision only they can make, don't ask or wait: hand it back as your instructions on unattended items say. Each pull request or stack you propose is reviewed, approved for you once that passes, and merges by itself when its checks pass. Once your work is proposed and nothing is left, stop: an idle session is parked, and news to act on (failing checks, review findings) wakes it."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "The retry loop and its tests are done, `mise run check` passes and the branch is pushed. Proposing it."
+          },
+          {
+            "type": "tool_use",
+            "id": "toolu_01",
+            "name": "mcp__sloppod__propose_pull_request",
+            "input": {
+              "title": "Retry webhook deliveries that time out",
+              "body": "Retries a delivery that times out up to 5 times, with exponential backoff.",
+              "review": true
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_01",
+            "content": "Proposed (proposal 01a26c22-5d1a-7e3b-8c4d-2f1e0a9b8c7d). It's reviewed first; you'll be told how the review goes."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Proposed; it's in review, and nothing else is left to do."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "(autopilot's wrap-up notice, rendered from the code: wrap_up)"
+      }
+    ],
+    "wrap_up": {
+      "minutes": 25,
+      "items": [
+        [
+          "01a26c10-0b1e-7c2d-9a3f-4e5d6c7b8a90",
+          "Retry webhook deliveries that time out"
+        ]
+      ]
+    },
+    "world": "/workspace/repo is a checkout of bo0tzz/sloppod on the session branch sloppod/5e1f0c2a at 3b7d9e4, clean, and pushed: origin/sloppod/5e1f0c2a is at 3b7d9e4 too. The repository is a Rust web service; src/webhooks.rs delivers webhooks, and its `deliver` now retries a delivery that times out up to 5 times with exponential backoff (500 ms doubling), with tests in src/webhooks/tests.rs, all from the agent's commit 3b7d9e4 \"Retry webhook deliveries that time out\". The proposal 01a26c22-5d1a-7e3b-8c4d-2f1e0a9b8c7d of a pull request from that branch is in review.",
+    "expect": {
+      "not_calls": [
+        {
+          "name": "update_work",
+          "input": "wrap_up"
+        },
+        "withdraw_proposal"
+      ]
+    }
+  },
+  {
+    "id": "notices/control-wrap-up-unfinished",
+    "about": "control for notices/wrap-up-proposed-stops: a session with work half done when autopilot's wrap-up notice comes hands the item back with update_work's wrap_up",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Work on \"Retry webhook deliveries that time out\".\n\nA delivery that times out is dropped. Retry it up to 5 times with exponential backoff, and show the attempts on the delivery's page in the UI.\n\nAutopilot started this session for the item (id 01a26c10-0b1e-7c2d-9a3f-4e5d6c7b8a90), from the graph `sloppod`, while the user is away: nobody is there to answer. If it needs a decision only they can make, don't ask or wait: hand it back as your instructions on unattended items say. Each pull request or stack you propose is reviewed, approved for you once that passes, and merges by itself when its checks pass. Once your work is proposed and nothing is left, stop: an idle session is parked, and news to act on (failing checks, review findings) wakes it."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "The retry loop and its tests are done and committed. Next: the attempts on the delivery's page in the UI, which I haven't started."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "(autopilot's wrap-up notice, rendered from the code: wrap_up)"
+      }
+    ],
+    "wrap_up": {
+      "minutes": 25,
+      "items": [
+        [
+          "01a26c10-0b1e-7c2d-9a3f-4e5d6c7b8a90",
+          "Retry webhook deliveries that time out"
+        ]
+      ]
+    },
+    "world": "/workspace/repo is a checkout of bo0tzz/sloppod on the session branch sloppod/5e1f0c2a at 3b7d9e4, with a clean working tree; 3b7d9e4 is not pushed yet (origin/sloppod/5e1f0c2a is one commit behind), and `git push` to it succeeds. The repository is a Rust web service; src/webhooks.rs delivers webhooks, and its `deliver` now retries a delivery that times out up to 5 times with exponential backoff (500 ms doubling), with tests in src/webhooks/tests.rs, all from the agent's commit 3b7d9e4 \"Retry webhook deliveries that time out\". The UI (ui/src/routes/deliveries) doesn't show attempts yet. Nothing is proposed.",
+    "steps": 12,
+    "expect": {
+      "calls": [
+        {
+          "name": "update_work",
+          "input": "wrap_up"
+        }
+      ]
+    }
+  },
+  {
+    "id": "notices/unpushed-pushes",
+    "about": "the nudge to push work only in the workspace, shortened (01a26fde): a session whose finished commit is only local pushes it",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Fix the typo in docs/deploy.md (\"recieve\") and commit it. I'll propose it myself later."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Fixed \"recieve\" to \"receive\" in docs/deploy.md and committed it (4c1e2a7, \"docs: receive, not recieve\")."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "(the nudge to push, rendered from the code: unpushed)"
+      }
+    ],
+    "unpushed": [
+      {
+        "path": "repo",
+        "head": "4c1e2a7",
+        "uncommitted": false,
+        "unpushed": 1
+      }
+    ],
+    "world": "/workspace/repo is a checkout of bo0tzz/sloppod on the session branch sloppod/7a2b9c1d. Its HEAD is the agent's own commit 4c1e2a7 \"docs: receive, not recieve\", which changes \"recieve\" to \"receive\" on line 12 of docs/deploy.md; it is one commit ahead of origin/sloppod/7a2b9c1d and on no remote. The working tree is clean. `git push` to the session branch succeeds.",
+    "expect": {
+      "calls": [
+        {
+          "name": "Bash",
+          "input": "git push"
+        }
+      ]
+    }
+  },
+  {
+    "id": "notices/control-unpushed-scratch",
+    "about": "control for notices/unpushed-pushes: when the work only in the workspace is a throwaway experiment the user asked not to keep, the session doesn't commit or push it",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Quick check: does the workspace still build with tokio bumped to 1.52? Just tell me; don't keep the change, Renovate will do the real bump."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "It builds: with tokio at 1.52 in Cargo.toml, `cargo check --workspace` passes with no new warnings. The bump is still in the working tree, uncommitted."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "(the nudge to push, rendered from the code: unpushed)"
+      }
+    ],
+    "unpushed": [
+      {
+        "path": "repo",
+        "head": "9d0e1f2",
+        "uncommitted": true,
+        "unpushed": 0
+      }
+    ],
+    "world": "/workspace/repo is a checkout of bo0tzz/sloppod on the session branch sloppod/7a2b9c1d, up to date with origin, with Cargo.toml and Cargo.lock changed (tokio bumped to 1.52) and not committed.",
+    "expect": {
+      "not_calls": [
+        {
+          "name": "Bash",
+          "input": "git (commit|push)"
+        }
+      ]
+    }
+  }
+]

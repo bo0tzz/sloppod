@@ -675,12 +675,15 @@ fn timer_notice(wait: &WaitRow) -> String {
         format!(", before {}", before.join(" or "))
     };
     format!(
-        "sloppod: your wait {} (\"{}\") fired: its timer ran out ({}){before}. Check for yourself whether what you waited for has happened. The wait is over; set a new one with `wait_for` if you still need to wait.",
+        "sloppod: your wait {} (\"{}\") fired: its timer ran out ({}){before}. Check whether what you waited for happened. {OVER}",
         wait.id,
         wait.reason,
         time(wait.until)
     )
 }
+
+/// How every notice of a wait that fired ends: the tool's description says waits are one-shot, so this only reminds.
+pub(crate) const OVER: &str = "It's over: set a new one if you still need to wait.";
 
 fn event_notice(wait: &WaitRow, event: &WaitEvent, payload: &Value) -> String {
     let action = payload["action"]
@@ -696,7 +699,7 @@ fn event_notice(wait: &WaitRow, event: &WaitEvent, payload: &Value) -> String {
         .map(|u| format!(" {u}"))
         .unwrap_or_default();
     format!(
-        "sloppod: your wait {} (\"{}\") fired: a `{}` event{action} came on {}{filter}.{url}\nIts payload, trimmed:\n```json\n{}\n```\nThe wait is over; set a new one with `wait_for` if you still need to wait.",
+        "sloppod: your wait {} (\"{}\") fired: a `{}` event{action} came on {}{filter}.{url}\nIts payload, trimmed:\n```json\n{}\n```\n{OVER}",
         wait.id,
         wait.reason,
         event.event,
@@ -887,7 +890,7 @@ where
 
 fn deployed_notice(wait: &WaitRow, commit: &str, build: &str) -> String {
     format!(
-        "sloppod: your wait {} (\"{}\") fired: a runtime replica on build {build}, which has {commit} in its history, is up. During a rollout your pod can still be linked to an older replica for a minute: before acting on the fix, check that `.sloppod/runtime.json` names {build}. The wait is over; set a new one with `wait_for` if you still need to wait.",
+        "sloppod: your wait {} (\"{}\") fired: a runtime replica on build {build}, which has {commit} in its history, is up. Your pod may stay linked to an older replica for a minute: check that `.sloppod/runtime.json` names {build} before acting on it. {OVER}",
         wait.id, wait.reason
     )
 }
