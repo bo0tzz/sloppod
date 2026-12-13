@@ -122,6 +122,7 @@ pub struct NewPull<'a> {
 }
 
 /// [`insert`], with a pull request whose checks also end the wait.
+#[allow(clippy::too_many_arguments)]
 pub async fn insert_with(
     db: &PgPool,
     session: Uuid,
