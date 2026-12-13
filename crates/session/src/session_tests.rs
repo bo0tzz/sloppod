@@ -3456,6 +3456,66 @@ async fn a_prompt_whose_link_drops_before_the_agent_gets_it_runs_on_the_next_lin
     assert_eq!(h.logged(), ["Only"]);
 }
 
+/// A ready session that has declared itself done, with news for information waiting to ride along: its next prompt
+/// is led by that note and the line telling the agent its finish was taken back.
+async fn finished_with_a_note() -> Harness {
+    let h = Harness::ready().await;
+    let mut row = h.store.get_session(h.id).await.unwrap().unwrap();
+    row.finished_at = Some(START.parse().unwrap());
+    row.finish_summary = Some("Answered the question".into());
+    h.store.add_session(row);
+    h.hub
+        .notify_info(h.id, "sloppod: o/r#7 was merged.".into())
+        .await;
+    h
+}
+
+#[tokio::test]
+async fn a_prompt_whose_link_drops_before_the_agent_gets_it_keeps_its_riding_notes() {
+    let mut h = finished_with_a_note().await;
+    let _only = h.prompt("Only");
+    let lost = h.next().await;
+    let led = [
+        "sloppod: o/r#7 was merged.",
+        crate::session::FINISH_TAKEN_BACK,
+        "Only",
+    ];
+    assert_eq!(prompt_text(&lost), led);
+
+    // The finish is taken back already, so the line telling of it can't be made again: it's kept with the prompt.
+    h.drop_link().await;
+    assert_eq!(kept_texts(&h).await, ["sloppod: o/r#7 was merged.", "Only"]);
+    h.relink(Vec::new()).await;
+    let again = h.next().await;
+    assert_eq!(prompt_text(&again), led);
+    h.respond(&again, json!({"stopReason": "end_turn"})).await;
+    wait_until_nothing_kept(&h).await;
+    // The news was logged when it came, and neither it nor the prompt is logged again.
+    assert_eq!(h.logged(), ["sloppod: o/r#7 was merged.", "Only"]);
+}
+
+#[tokio::test]
+async fn riding_notes_on_a_prompt_the_agent_got_before_its_link_dropped_arent_told_again() {
+    let mut h = finished_with_a_note().await;
+    let _only = h.prompt("Only");
+    let got = h.next().await;
+
+    h.drop_link().await;
+    h.relink(vec![got.clone()]).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.agent_sent_nothing();
+    assert_eq!(kept_texts(&h).await, Vec::<String>::new());
+    h.respond(&got, json!({"stopReason": "end_turn"})).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(h.phase().await, "idle");
+
+    let next = h.prompt("Next");
+    let request = h.next().await;
+    assert_eq!(prompt_text(&request), ["Next"]);
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    next.await.unwrap().unwrap();
+}
+
 /// `START`, moved on by `minutes`.
 fn later(minutes: i64) -> chrono::DateTime<chrono::Utc> {
     START.parse::<chrono::DateTime<chrono::Utc>>().unwrap() + chrono::Duration::minutes(minutes)
