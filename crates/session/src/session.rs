@@ -725,8 +725,8 @@ pub struct Live {
     reports: Mutex<Reports>,
     /// Held while files a prompt links to are written to the pod, so two prompts linking one file write it once.
     delivering: Mutex<()>,
-    /// How many turns run on the session's agent here ([`Turning`]), from sending (or adopting) each until what its
-    /// answer ends is stored: a hand-off waits for them before the lease moves.
+    /// How many turns and steers run on the session's agent here ([`Turning`]), from sending (or adopting) each until
+    /// what its answer settles is stored: a hand-off waits for them before the lease moves.
     turning: std::sync::atomic::AtomicUsize,
     /// Notified when something a steer waits for ends: a compaction, a tool call, a permission request, the turn.
     boundary: Notify,
@@ -2111,7 +2111,13 @@ impl Hub {
         };
         let fence = Fence { replica: me, epoch };
         let Some(agent) = agent else {
-            let released = self.store.release_session(id, fence).await?;
+            // Bounded, so a lock on its row held past the deadline holds up no other session's hand-off.
+            let Ok(released) =
+                tokio::time::timeout_at(until, self.store.release_session(id, fence)).await
+            else {
+                return Ok(HandOff::Kept);
+            };
+            let released = released?;
             *lease = Lease::Lost;
             drop(lease);
             if released {
@@ -2158,8 +2164,14 @@ impl Hub {
             }
         })
         .await;
+        // One still storing it would be run again by the next owner, whose supervisor no longer has it open: the session
+        // stays, and its lease goes as this replica deregisters.
         if settled.is_err() {
-            tracing::warn!(session = %id, "a turn was still storing its end as the session was handed off");
+            tracing::warn!(session = %id, "a turn was still storing what its answer settled; keeping the session");
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), self.detach(id, &agent))
+                    .await;
+            return Ok(HandOff::Kept);
         }
         let mut lease = live.lease.lock().await;
         let moved = if *lease == Lease::Held(epoch) {
@@ -2853,7 +2865,9 @@ impl Hub {
                     turn = Some((request_id, reply));
                 } else if request["method"] == "_session/steering" {
                     let hub = self.clone();
+                    let turning = Turning::new(self.live(id));
                     tokio::spawn(async move {
+                        let _turning = turning;
                         let answer = reply
                             .await
                             .unwrap_or_else(|_| Err(RpcError::disconnected()));
@@ -5178,6 +5192,7 @@ impl Hub {
         held: Option<Uuid>,
         message: Option<Uuid>,
     ) -> Result<Value, RpcError> {
+        let _turning = Turning::new(self.live(id));
         // Taken once, and with every attempt from here on: a steer the agent turns into a prompt, or one that can't be
         // delivered at all, must not lose the notes that were meant to lead this message (#462).
         let mut riding = self.take_riding_notes(id).await;
@@ -5218,7 +5233,10 @@ impl Hub {
                 )
             };
             self.sent(id, held, request, false).await;
-            let result = match answer.await {
+            let answer = answer.await;
+            #[cfg(test)]
+            self.answer_gate.pass().await;
+            let result = match answer {
                 Ok(result) => result,
                 Err(e) => {
                     self.return_riding_notes(id, riding).await;

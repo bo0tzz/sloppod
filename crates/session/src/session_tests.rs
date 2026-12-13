@@ -8046,3 +8046,104 @@ async fn a_hand_off_waits_for_a_turn_answered_on_the_old_link_to_let_go_of_what_
     assert!(kept_texts(&h).await.is_empty());
     assert_eq!(turn.await.unwrap().unwrap()["stopReason"], "end_turn");
 }
+
+#[tokio::test]
+async fn a_hand_off_keeps_a_session_whose_answered_turn_is_slow_to_store_its_end() {
+    let mut h = Harness::starting().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    h.hub.set_replica(a);
+    h.store.replicas.lock().unwrap().extend([a, b]);
+    h.agent.allow_redirect();
+    h.agent.set_up();
+    h.hub.claim(h.id).await.unwrap();
+    h.agent_ready().await;
+    let turn = h.prompt("Once only");
+    let request = h.next().await;
+
+    h.hub.answer_gate.on.store(true, Ordering::SeqCst);
+    h.hub.drain();
+    let handing = {
+        let hub = h.hub.clone();
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + Duration::from_secs(20);
+            hub.hand_off_all(|_| Some("http://b".into()), until).await
+        })
+    };
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), h.to_agent.recv())
+            .await
+            .expect("the supervisor was sent no redirect")
+            .expect("the link closed");
+        if matches!(message, ToSupervisor::Redirect { .. }) {
+            break;
+        }
+    }
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    h.hub.answer_gate.reached.notified().await;
+    h.hub.answer_gate.on.store(false, Ordering::SeqCst);
+    h.drop_link().await;
+    // The turn doesn't store its end in time: the session stays, under the lease it had.
+    let handed = handing.await.unwrap();
+    assert_eq!((handed.handed, handed.kept), (0, 1));
+    assert_eq!(h.store.owners.lock().unwrap()[&h.id].0, Some(a));
+    // And the turn lets go of what it carried under it once it does, leaving nothing to run again.
+    h.hub.answer_gate.released.notify_one();
+    assert_eq!(turn.await.unwrap().unwrap()["stopReason"], "end_turn");
+    assert!(kept_texts(&h).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_hand_off_waits_for_a_steer_answered_on_the_old_link_to_let_go_of_what_it_carried() {
+    let mut h = Harness::starting().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    h.hub.set_replica(a);
+    h.store.replicas.lock().unwrap().extend([a, b]);
+    h.agent.allow_redirect();
+    h.agent.set_up();
+    h.hub.claim(h.id).await.unwrap();
+    h.agent_ready().await;
+    let first = h.prompt("First");
+    let first_request = h.next().await;
+    let _second = h.prompt("Steered in");
+    let queued = wait_for_queue(&h, 1).await;
+    let (hub, id) = (h.hub.clone(), h.id);
+    let qid = queued[0].clone();
+    let _steer = tokio::spawn(async move { hub.steer_queued(id, json!({"id": qid})).await });
+    let steering = h.next().await;
+    assert_eq!(steering["method"], "_session/steering");
+    // The turn it was steered into ends first, so only the steer is left to settle.
+    h.respond(&first_request, json!({"stopReason": "end_turn"}))
+        .await;
+    first.await.unwrap().unwrap();
+
+    h.hub.answer_gate.on.store(true, Ordering::SeqCst);
+    h.hub.drain();
+    let handing = {
+        let hub = h.hub.clone();
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + Duration::from_secs(20);
+            hub.hand_off_all(|_| Some("http://b".into()), until).await
+        })
+    };
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), h.to_agent.recv())
+            .await
+            .expect("the supervisor was sent no redirect")
+            .expect("the link closed");
+        if matches!(message, ToSupervisor::Redirect { .. }) {
+            break;
+        }
+    }
+    // The agent took the steer just before the supervisor read the redirect, and the link closes straight after.
+    h.respond(&steering, json!({"outcome": "injected"})).await;
+    h.hub.answer_gate.reached.notified().await;
+    h.hub.answer_gate.on.store(false, Ordering::SeqCst);
+    h.drop_link().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!handing.is_finished(), "the hand-off waits for the steer");
+
+    h.hub.answer_gate.released.notify_one();
+    let handed = handing.await.unwrap();
+    assert_eq!(handed.handed, 1);
+    assert!(kept_texts(&h).await.is_empty());
+}
