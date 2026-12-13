@@ -401,6 +401,7 @@ async fn run(
             streams: true,
             uploads: true,
             redirect: true,
+            streams_to: true,
         },
     )
     .await?;
@@ -618,9 +619,11 @@ async fn run(
                                 break Event::LinkEnded;
                             }
                         }
-                        Ok(ToSupervisor::OpenStream { id, target }) => {
-                            // Where the stream is awaited: the replica this link is on, even if the link drops meanwhile.
-                            let (args, failed, runtime) = (args.clone(), failed_tx.clone(), args.runtime.url());
+                        Ok(ToSupervisor::OpenStream { id, target, to }) => {
+                            // Where the stream is awaited: the replica the runtime names (ADR 38), or else the one this
+                            // link is on, even if the link drops meanwhile.
+                            let runtime = linked::dial_back_to(to.as_deref(), &args.runtime);
+                            let (args, failed) = (args.clone(), failed_tx.clone());
                             tokio::spawn(async move {
                                 let opened = match streams::open(&args.workdir, &target).await {
                                     Ok(opened) => opened,

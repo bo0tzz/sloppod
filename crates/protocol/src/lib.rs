@@ -1373,11 +1373,15 @@ pub mod link {
             content: String,
         },
         /// Open a stream (ADR 34): connect to the port, or open the file, then dial back to `{STREAM_PATH}/{id}`; or
-        /// answer `StreamFailed` if it can't. For a supervisor that said `streams`.
+        /// answer `StreamFailed` if it can't. For a supervisor that said `streams`. The stream is dialled back to `to`,
+        /// the replica that holds the request for it (ADR 38), or, without one, to the replica the link is on; only a
+        /// supervisor that said `streams_to` is sent one.
         OpenStream {
             id: Uuid,
             #[serde(flatten)]
             target: StreamTarget,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            to: Option<String>,
         },
         /// A piece of a file uploaded to the session, to write as `name` (an [`upload_file_name`]) in the directory named
         /// by `id` in [`UPLOADS_DIR`]. Pieces come in order from offset 0, the last
@@ -1445,6 +1449,10 @@ pub mod link {
             /// the replica its link is on (ADR 38); older ones are linked wherever they land.
             #[serde(default)]
             redirect: bool,
+            /// The supervisor dials a stream back to the replica `OpenStream::to` names (ADR 38); older ones dial back to
+            /// the replica their link is on.
+            #[serde(default)]
+            streams_to: bool,
         },
         Status {
             message: String,
@@ -1762,6 +1770,7 @@ mod stream_tests {
         let port = ToSupervisor::OpenStream {
             id,
             target: StreamTarget::Port(5173),
+            to: None,
         };
         let file = ToSupervisor::OpenStream {
             id,
@@ -1769,6 +1778,13 @@ mod stream_tests {
                 path: "repo/out.png".to_owned(),
                 unless: Some(FileStamp { size: 3, mtime: 7 }),
             }),
+            to: None,
+        };
+        // Dialled back to the replica that holds the request, when that's another than the link's.
+        let elsewhere = ToSupervisor::OpenStream {
+            id,
+            target: StreamTarget::Port(5173),
+            to: Some("http://10.0.0.6:8081".to_owned()),
         };
         let wire = |m: &ToSupervisor| serde_json::to_value(m).unwrap();
         assert_eq!(
@@ -1779,7 +1795,11 @@ mod stream_tests {
             wire(&file),
             json!({"type": "open_stream", "id": id, "file": {"path": "repo/out.png", "unless": {"size": 3, "mtime": 7}}})
         );
-        for message in [port, file] {
+        assert_eq!(
+            wire(&elsewhere),
+            json!({"type": "open_stream", "id": id, "port": 5173, "to": "http://10.0.0.6:8081"})
+        );
+        for message in [port, file, elsewhere] {
             let back: ToSupervisor = serde_json::from_value(wire(&message)).unwrap();
             assert_eq!(wire(&back), wire(&message));
         }

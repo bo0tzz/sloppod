@@ -9,9 +9,11 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{Sink, SinkExt, Stream, StreamExt};
+use serde_json::Value;
 use sloppod_contracts::{BadPath, WORKSPACE, workspace_path};
 use sloppod_protocol::link::{FileHeader, FileRequest, FileStamp, StreamTarget};
 use sloppod_session::agent::StreamRefused;
+use sloppod_session::handle::{Call, SessionHandle};
 use sloppod_state::streams::DialbackError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use uuid::Uuid;
@@ -81,19 +83,119 @@ pub async fn read_file(
     file(socket, state.connections.pod_streams.open()).await
 }
 
+/// Asks session `session`'s pod for a stream, and awaits it here, where its request is. When another replica owns the
+/// session (ADR 38), that one asks the pod over its link, naming this replica to dial back to, so the stream's bytes
+/// come straight here and the owner only passes the ask on.
 async fn open(
     state: &AppState,
     session: Uuid,
     target: StreamTarget,
 ) -> Result<WebSocket, StreamError> {
-    let agent = state
-        .hub
-        .agent(session)
-        .await
-        .ok_or(StreamRefused::Unlinked)?;
     let expected = state.dialbacks.expect(session);
-    agent.open_stream(expected.id, target)?;
-    Ok(expected.arrive().await?)
+    let handle = state
+        .hub
+        .handle(session)
+        .await
+        .map_err(|e| DialbackError::Failed(e.message))?;
+    let SessionHandle::Remote(owner) = handle else {
+        let agent = state
+            .hub
+            .agent(session)
+            .await
+            .ok_or(StreamRefused::Unlinked)?;
+        agent.open_stream(expected.id, target, None)?;
+        return Ok(expected.arrive().await?);
+    };
+    let to = state.config.own_url().ok_or_else(|| {
+        DialbackError::Failed(
+            "this runtime replica doesn't know its pod's address, which the session's pod would dial back to".into(),
+        )
+    })?;
+    let asked = owner.call(Call::OpenStream {
+        stream: expected.id,
+        target,
+        to,
+    });
+    let arrived = expected.arrive();
+    tokio::pin!(asked, arrived);
+    tokio::select! {
+        socket = &mut arrived => Ok(socket?),
+        answer = &mut asked => {
+            let answer = answer.map_err(|e| DialbackError::Failed(e.message))?;
+            match serde_json::from_value(answer) {
+                Ok(Asked::Asked) => Ok(arrived.await?),
+                Ok(Asked::Refused(refused)) => Err(StreamRefused::from(refused).into()),
+                Ok(Asked::Failed(reason)) => Err(DialbackError::Failed(reason).into()),
+                Err(e) => Err(DialbackError::Failed(format!("the session's owner answered something else: {e}")).into()),
+            }
+        }
+    }
+}
+
+/// What the replica that owns a session answers another that asked it for a stream ([`open_for`]).
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Asked {
+    /// The pod was asked, and didn't say it couldn't open the stream in the time the asker waits for it.
+    Asked,
+    Refused(Refusal),
+    /// The pod said why it couldn't open the stream.
+    Failed(String),
+}
+
+/// A [`StreamRefused`] as it crosses the peer link.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Refusal {
+    TooOld,
+    Starting,
+    Unlinked,
+}
+
+impl From<StreamRefused> for Refusal {
+    fn from(refused: StreamRefused) -> Self {
+        match refused {
+            StreamRefused::TooOld => Refusal::TooOld,
+            StreamRefused::Starting => Refusal::Starting,
+            StreamRefused::Unlinked => Refusal::Unlinked,
+        }
+    }
+}
+
+impl From<Refusal> for StreamRefused {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::TooOld => StreamRefused::TooOld,
+            Refusal::Starting => StreamRefused::Starting,
+            Refusal::Unlinked => StreamRefused::Unlinked,
+        }
+    }
+}
+
+/// Asks session `session`'s pod, linked here, for stream `stream` on behalf of the replica at `to`, which awaits it
+/// (`Call::OpenStream`, ADR 38): the pod dials it back there. Answers once the pod says it couldn't open it, or once
+/// that would have come.
+pub async fn open_for(
+    state: &AppState,
+    session: Uuid,
+    stream: Uuid,
+    target: StreamTarget,
+    to: String,
+) -> Value {
+    let asked = match state.hub.agent(session).await {
+        None => Asked::Refused(Refusal::Unlinked),
+        Some(agent) => {
+            let relayed = state.dialbacks.relay(session, stream);
+            match agent.open_stream(stream, target, Some(to)) {
+                Err(refused) => Asked::Refused(refused.into()),
+                Ok(()) => match relayed.failure().await {
+                    Some(reason) => Asked::Failed(reason),
+                    None => Asked::Asked,
+                },
+            }
+        }
+    };
+    serde_json::to_value(asked).unwrap_or(Value::Null)
 }
 
 /// Where a pod dials back a stream it was asked for, authenticated with its token as the link is.

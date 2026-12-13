@@ -265,16 +265,63 @@ fn stall(ended: Option<&TurnEnd>, retries: u32, nudged: bool, timed_out: bool) -
     }
 }
 
+/// The review rounds this process watches, by proposal and round.
+static WATCHED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(Uuid, i32)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A round this process watches ([`watch_round`]), until it's dropped.
+struct Watching((Uuid, i32));
+
+impl Watching {
+    /// Notes that round `round` of `proposal` is watched here; `None` if it is already.
+    fn start(proposal: Uuid, round: i32) -> Option<Self> {
+        let key = (proposal, round);
+        WATCHED
+            .lock()
+            .expect("watched lock")
+            .insert(key)
+            .then_some(Self(key))
+    }
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        WATCHED.lock().expect("watched lock").remove(&self.0);
+    }
+}
+
 /// Follows a review round until it reaches a verdict. A reviewer that ends its turn without calling
 /// `submit_review` is reminded once; one that does so again, or takes longer than [`ROUND_TIMEOUT`], leaves the
 /// proposal to the user unreviewed, so it never sits in review for good.
+///
+/// Every replica watches each round once ([`resume_round_watches`] finds the ones it doesn't yet), but only the one
+/// that owns the review session follows it (ADR 38): the turns it counts, the usage limit it waits for and the
+/// reminders it sends are that session's live state. The others look again at each check, as the session may move.
 fn watch_round(state: &AppState, proposal: Uuid, session: Uuid, round: i32) {
+    let Some(watching) = Watching::start(proposal, round) else {
+        return;
+    };
     let state = state.clone();
     tokio::spawn(async move {
+        let _watching = watching;
         let (mut nudged, mut retries) = (false, 0);
-        let (mut seen, _) = state.hub.turns_ended(session).await;
+        // The turns this replica's entry for the session had counted when it last looked; `None` while it doesn't own
+        // it, as a new entry counts afresh.
+        let mut seen = match state.hub.owns(session).await {
+            true => Some(state.hub.turns_ended(session).await.0),
+            false => None,
+        };
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
+            if !state.hub.owns(session).await {
+                seen = None;
+                continue;
+            }
+            if seen.is_none() {
+                seen = Some(state.hub.turns_ended(session).await.0);
+                continue;
+            }
+            let seen = seen.as_mut().expect("set above");
             let now = Utc::now();
             let limited = state.hub.limited_until(session).await.is_some();
             let kept = match limited {
@@ -306,8 +353,8 @@ fn watch_round(state: &AppState, proposal: Uuid, session: Uuid, round: i32) {
             let timed_out = round_timed_out(this.created_at, paused(&this, now), limited, now);
             // Counted, not sampled: a turn that starts and ends between two looks still counts.
             let (count, last) = state.hub.turns_ended(session).await;
-            let ended = last.filter(|_| count > seen);
-            seen = count;
+            let ended = last.filter(|_| count > *seen);
+            *seen = count;
             match stall(ended.as_ref(), retries, nudged, timed_out) {
                 Stall::Wait => {}
                 Stall::Retry => {
@@ -355,8 +402,9 @@ fn watch_round(state: &AppState, proposal: Uuid, session: Uuid, round: i32) {
     });
 }
 
-/// Watches the review rounds still running, e.g. after the runtime restarted; a round that ran out of time
-/// meanwhile is handed over at the first check.
+/// Watches the review rounds still running that this process doesn't watch yet: after the runtime restarted, and
+/// every minute, for rounds another replica started (ADR 38). A round that ran out of time meanwhile is handed over
+/// at the first check.
 pub async fn resume_round_watches(state: &AppState) {
     let proposals = match db::proposals_with_status(&state.db, ProposalStatus::InReview).await {
         Ok(proposals) => proposals,
@@ -1675,13 +1723,14 @@ fn stuck(active_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
 /// Parks the review sessions that are up with nothing to review, and removes the retired ones that still have a pod.
 /// The park or removal that follows a verdict ([`keep`], [`rest`], [`end`]) is a task of its own, which a restart
 /// loses, and a park waits while the reviewer's agent has commands running, so this runs at startup and every minute
-/// after: until they're done, or have run [`STUCK_AFTER`] too long, when the reviewer is parked anyway.
+/// after: until they're done, or have run [`STUCK_AFTER`] too long, when the reviewer is parked anyway. Each
+/// replica parks the reviewers it owns (ADR 38); removing a retired one needs nothing live, so any replica does it.
 pub async fn settle_reviewers(state: &AppState) {
     let now = Utc::now();
     let quiet_since = now - SETTLE_AFTER;
     match db::reviewers_to_park(&state.db, quiet_since).await {
         Ok(sessions) => {
-            for (session, active_at) in sessions {
+            for (session, active_at) in state.hub.owned(sessions, |(s, _)| *s).await {
                 if let Err(e) = park_idle(state, session, stuck(active_at, now)).await {
                     tracing::warn!(%session, error = %e, "parking an idle review session");
                 }

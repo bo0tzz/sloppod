@@ -558,7 +558,8 @@ fn finished(proposals: &[(&str, ProposalStatus)]) -> bool {
     reported && !open
 }
 
-/// Parks sub-sessions that have finished and been quiet for a while (#284), so they don't hold their tree's slots.
+/// Parks sub-sessions that have finished and been quiet for a while (#284), so they don't hold their tree's slots. Only
+/// the sessions this replica owns (ADR 38).
 pub async fn park_finished(state: &AppState) {
     let sessions = match db::active_sessions(&state.db).await {
         Ok(sessions) => sessions,
@@ -568,7 +569,7 @@ pub async fn park_finished(state: &AppState) {
         }
     };
     let quiet_since = chrono::Utc::now() - PARK_FINISHED_AFTER;
-    for session in sessions {
+    for session in state.hub.owned(sessions, |s| s.id).await {
         if session.parent_id.is_none()
             || session.phase() != Phase::Idle
             || session.active_at > quiet_since

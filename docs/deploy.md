@@ -199,9 +199,10 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   These ones aren't:
   - `sessions.kind` and `sessions.review` are read strictly.
     A query fails whole when a row it returns has an unknown value.
-    On an active session, that includes startup's reconcile: the runtime still serves, but it doesn't place pods, restore queues, questions or limits, or resume approved proposals and merge watches.
+    On an active session, that includes the sweep that claims the sessions nobody owns (ADR 38), at startup and every minute: the runtime still serves, but it doesn't place their pods or restore their queues, questions or limits.
+    Startup carries on to resume approved proposals and merge watches.
     The periodic reconcile fails the same way each time.
-  - An unknown `sessions.phase` is read as `starting`, so startup places that session's pod.
+  - An unknown `sessions.phase` is read as `starting`, and the sweep places that session's pod when nobody owns it.
   - An unknown work-item state is read as `open`.
     A link with an unknown kind, role or status is dropped.
     So settling an item can overwrite a state the newer release set.
@@ -219,10 +220,10 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   A runtime from #755 on writes it only when it takes the listener's job (ADR 38).
   At startup it accepts the one that's there, and writes its own once the newer replica's lease lapses, within about 20 seconds.
   A release that changes the listener's shape and the chart's Services together depends on this.
-  Per-session policies and listeners are re-applied in the previous release's shape at startup, when it places every active session, and then when a session's egress changes or reconcile finds them missing.
+  Per-session policies and listeners are re-applied in the previous release's shape at startup, when it places every active session nobody owns, and then when a session's egress changes, reconcile finds them missing, or an idle pod is rolled to its image.
 - **Session pods.**
-  At startup the runtime re-applies every active session's Sandbox with its own session image.
-  Idle pods on another image are rolled back to it as they go quiet, the same way a new image reaches them.
+  At startup the runtime re-applies the Sandbox of every active session nobody owns with its own session image.
+  Idle pods on another image are rolled back to it as they go quiet, the same way a new image reaches them: each one's Sandbox is given the image first, as its owner may have claimed it as its supervisor linked, placing nothing.
   The supervisor link has no version check.
   Each side ignores message types and fields it doesn't know, and the runtime sends newer messages only when the supervisor's `Hello` says it can take them.
   So an old runtime works with a newer supervisor, and a new one with an older supervisor.

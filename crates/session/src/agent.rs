@@ -120,6 +120,9 @@ pub struct AgentConn {
     write_files: std::sync::atomic::AtomicBool,
     /// The supervisor opens streams to ports and files (ADR 34); older ones don't.
     streams: std::sync::atomic::AtomicBool,
+    /// It also dials them back to the replica the runtime names (`streams_to`, ADR 38); older ones dial back to the
+    /// replica their link is on.
+    streams_to: std::sync::atomic::AtomicBool,
     /// The supervisor writes files uploaded to the session; older ones don't.
     uploads: std::sync::atomic::AtomicBool,
     /// Uploaded files sent to the supervisor (`ToSupervisor::Upload`), waiting to hear where they were written.
@@ -148,6 +151,7 @@ impl AgentConn {
             identities: Mutex::default(),
             write_files: std::sync::atomic::AtomicBool::new(false),
             streams: std::sync::atomic::AtomicBool::new(false),
+            streams_to: std::sync::atomic::AtomicBool::new(false),
             uploads: std::sync::atomic::AtomicBool::new(false),
             writes: Mutex::default(),
             up: std::sync::atomic::AtomicBool::new(false),
@@ -385,9 +389,21 @@ impl AgentConn {
         self.streams.store(true, Ordering::Relaxed);
     }
 
-    /// Asks the supervisor to open a stream (ADR 34), which it dials back with `id`, or answers `StreamFailed`.
-    pub fn open_stream(&self, id: Uuid, target: StreamTarget) -> Result<(), StreamRefused> {
-        if !self.streams.load(Ordering::Relaxed) {
+    pub fn allow_streams_to(&self) {
+        self.streams_to.store(true, Ordering::Relaxed);
+    }
+
+    /// Asks the supervisor to open a stream (ADR 34), which it dials back with `id` to `to`, or to the replica its link
+    /// is on without one, or answers `StreamFailed`.
+    pub fn open_stream(
+        &self,
+        id: Uuid,
+        target: StreamTarget,
+        to: Option<String>,
+    ) -> Result<(), StreamRefused> {
+        if !self.streams.load(Ordering::Relaxed)
+            || (to.is_some() && !self.streams_to.load(Ordering::Relaxed))
+        {
             return Err(StreamRefused::TooOld);
         }
         if !self.up.load(Ordering::SeqCst) {
@@ -396,7 +412,7 @@ impl AgentConn {
         if self.is_closed()
             || self
                 .tx
-                .send(ToSupervisor::OpenStream { id, target })
+                .send(ToSupervisor::OpenStream { id, target, to })
                 .is_err()
         {
             return Err(StreamRefused::Unlinked);

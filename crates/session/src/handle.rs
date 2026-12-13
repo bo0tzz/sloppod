@@ -66,6 +66,13 @@ pub enum Call {
     WithdrawQuestion { key: Uuid, reason: String },
     /// Parks the session, as the runtime's `lifecycle::park` (or `park_quiet`) does.
     Park { why: String, quiet: bool },
+    /// Asks the session's supervisor to open a stream (ADR 34) and dial it back to `to`, the replica asking, which
+    /// holds the request for it; answered once the supervisor says it couldn't, or once that would have come.
+    OpenStream {
+        stream: Uuid,
+        target: sloppod_protocol::link::StreamTarget,
+        to: String,
+    },
     /// Wakes the session, as the runtime's `lifecycle::wake` and the like do; `how` says which, and `login` is a
     /// preview's login for a wake from a preview.
     Wake {
@@ -303,7 +310,7 @@ impl Hub {
     }
 
     /// Runs one of the hub's own calls forwarded here for session `id` ([`Hub::forwarded`]); the runtime serves the
-    /// others ([`Call::Acp`], [`Call::Park`] and [`Call::Wake`]) itself.
+    /// others ([`Call::Acp`], [`Call::Park`], [`Call::Wake`] and [`Call::OpenStream`]) itself.
     pub async fn serve(self: &Arc<Self>, id: Uuid, call: Call) -> Result<Value, RpcError> {
         self.forwarded(id, || async move {
             Ok(match call {
@@ -367,7 +374,10 @@ impl Hub {
                         .map_err(question_failed)?;
                     Value::Null
                 }
-                Call::Acp { .. } | Call::Park { .. } | Call::Wake { .. } => {
+                Call::Acp { .. }
+                | Call::Park { .. }
+                | Call::Wake { .. }
+                | Call::OpenStream { .. } => {
                     return Err(RpcError::of(
                         ErrorKind::Invalid,
                         "the hub doesn't serve this call by itself",
