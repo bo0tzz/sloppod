@@ -210,6 +210,8 @@ export type ShownFile = {
   read_at: string;
   /** Whether a copy is kept for while the session is parked. */
   kept: boolean;
+  /** Whether the last open found it gone from the running pod and served its copy, as of `read_at`. */
+  gone: boolean;
   /** Whether the files host shows it (an image, SVG, HTML, PDF or text) rather than sending it as an attachment: only those open in the pane. */
   pane: boolean;
   created_at: string;

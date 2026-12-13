@@ -84,6 +84,15 @@
     void key;
     untrack(() => void load());
   });
+  /** The file framed from its copy because it was gone from the running pod: once it's back (shown again), what's
+   * framed is loaded again live, as the line then says. */
+  let goneId: string | null = null;
+  $effect(() => {
+    const id = file?.id ?? null;
+    const gone = file?.gone ?? false;
+    if (goneId !== null && goneId === id && !gone) untrack(() => void load());
+    goneId = gone ? id : null;
+  });
 
   /**
    * Opens what the pane shows in a new tab, with a login of its own. The tab is opened at once, while the click still
@@ -160,7 +169,7 @@
   <div class="border-light-200 flex h-11 shrink-0 items-center gap-1 border-b ps-3 pe-1">
     <div class="flex min-w-0 grow flex-col">
       <span class="truncate text-sm font-medium" data-testid="pane-title">{title}</span>
-      {#if file && copy}
+      {#if file && (copy || file.gone)}
         <span class="text-muted truncate text-xs" title={file.read_at} data-testid="pane-as-of">as of {clockTime(file.read_at)}</span>
       {/if}
     </div>

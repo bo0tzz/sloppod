@@ -22,10 +22,12 @@ pub struct ShownFile {
     pub created_at: DateTime<Utc>,
     pub retracted_at: Option<DateTime<Utc>>,
     pub retraction_reason: Option<String>,
+    /// When a read last found the file gone from its running pod, so its copy was served; cleared by one that finds it.
+    pub gone_at: Option<DateTime<Utc>>,
 }
 
 const COLUMNS: &str = "id, session_id, path, title, size, mtime, content_type, read_at, kept, opened_at, created_at, \
-    retracted_at, retraction_reason";
+    retracted_at, retraction_reason, gone_at";
 
 /// What a read found of a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,7 +85,8 @@ pub async fn shown(
          values ($1, $2, $3, $4, $5, $6, $7, now(), $8) \
          on conflict (session_id, path) where retracted_at is null do update set \
            title = coalesce(excluded.title, shown_files.title), size = excluded.size, mtime = excluded.mtime, \
-           content_type = excluded.content_type, read_at = now(), kept = excluded.kept, opened_at = now() \
+           content_type = excluded.content_type, read_at = now(), kept = excluded.kept, opened_at = now(), \
+           gone_at = null \
          returning {COLUMNS}"
     )))
     .bind(id)
@@ -104,7 +107,7 @@ pub async fn read(db: &PgPool, id: Uuid, read: Option<&Read>) -> sqlx::Result<bo
     let query = match read {
         Some(read) => sqlx::query(
             "update shown_files set size = $2, mtime = $3, content_type = $4, kept = $5, read_at = now(), \
-             opened_at = now() where id = $1 and retracted_at is null",
+             opened_at = now(), gone_at = null where id = $1 and retracted_at is null",
         )
         .bind(id)
         .bind(read.size)
@@ -112,20 +115,26 @@ pub async fn read(db: &PgPool, id: Uuid, read: Option<&Read>) -> sqlx::Result<bo
         .bind(&read.content_type)
         .bind(read.kept),
         None => sqlx::query(
-            "update shown_files set read_at = now(), opened_at = now() where id = $1 and retracted_at is null",
+            "update shown_files set read_at = now(), opened_at = now(), gone_at = null where id = $1 \
+             and retracted_at is null",
         )
         .bind(id),
     };
     Ok(query.execute(db).await?.rows_affected() > 0)
 }
 
-/// Marks a record's copy as opened (served from the store while its pod is down).
-pub async fn opened(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
-    sqlx::query("update shown_files set opened_at = now() where id = $1")
-        .bind(id)
-        .execute(db)
-        .await
-        .map(|_| ())
+/// Marks a record's copy as opened (served from the store while its pod is down), and with `gone` that it was served
+/// because the running pod found the file gone.
+pub async fn opened(db: &PgPool, id: Uuid, gone: bool) -> sqlx::Result<()> {
+    sqlx::query(
+        "update shown_files set opened_at = now(), \
+         gone_at = case when $2 then coalesce(gone_at, now()) else gone_at end where id = $1",
+    )
+    .bind(id)
+    .bind(gone)
+    .execute(db)
+    .await
+    .map(|_| ())
 }
 
 /// Records that a record's copy is gone.

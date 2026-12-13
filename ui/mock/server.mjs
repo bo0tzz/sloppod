@@ -61,6 +61,8 @@ const highlights = new Map();
 /** The files agents showed (ADR 34), and their bytes. */
 const shownFiles = new Map();
 const shownBytes = new Map();
+// The shown files the agent deleted from its workspace since: the files host serves their copies, and says so in `gone`.
+const shownDeleted = new Set();
 /** The ports sessions showed (`show_user {port}`, ADR 34), by id. */
 const shownPorts = new Map();
 /** Set by `/_mock/previews?off=1`: the deployment has no preview domain, so ports and the pane don't open. */
@@ -999,9 +1001,11 @@ async function agentScript(session, turn, prompt) {
   }
 
   // The agent shows files (ADR 34): `Show: <path>, <path>, …`, each a `show_user` call; a `.png` is an image, anything
-  // else a file to download. With `Show (retract): <path> | <reason>` it shows one, then takes it back (`retract_shown`).
-  if (/^show( \(retract\))?:/i.test(prompt)) {
-    const [list, reason] = prompt.replace(/^show( \(retract\))?:\s*/i, '').split('|').map((t) => t.trim());
+  // else a file to download. With `Show (retract): <path> | <reason>` it shows one, then takes it back (`retract_shown`);
+  // with `Show (gone): <path>, …` it deletes them from its workspace afterwards, so only their copies are served.
+  if (/^show( \((retract|gone)\))?:/i.test(prompt)) {
+    const deletes = /^show \(gone\):/i.test(prompt);
+    const [list, reason] = prompt.replace(/^show( \((retract|gone)\))?:\s*/i, '').split('|').map((t) => t.trim());
     let last;
     for (const path of list.split(',').map((p) => p.trim())) {
       await step(1);
@@ -1016,6 +1020,7 @@ async function agentScript(session, turn, prompt) {
         status: 'completed',
         content: [{ type: 'content', content: { type: 'text', text: `Shown (shown ${last.id}). It's a card in the chat that the user can open or download; nothing waits on it.` } }],
       });
+      if (deletes && !port) shownDeleted.add(last.id);
     }
     if (reason !== undefined) {
       await step(1);
@@ -1978,11 +1983,13 @@ function createShown(session, path) {
     content_type: type,
     read_at: now(),
     kept: true,
+    gone: false,
     // As the runtime decides: what the files host shows, rather than sending as an attachment.
     pane: type !== 'application/octet-stream',
   });
   shownFiles.set(file.id, file);
   shownBytes.set(file.id, bytes);
+  shownDeleted.delete(file.id);
   return file;
 }
 
@@ -2889,6 +2896,7 @@ async function handleApi(req, res, url) {
       const file = shownFiles.get(parts[3]);
       if (!file || file.session_id !== session.data.id) return json(res, 404, { error: { code: 'not_found', message: 'no such shown file' } });
       if (file.retracted_at) return json(res, 410, { error: { code: 'gone', message: `the agent took it back: ${file.retraction_reason}` } });
+      file.gone = shownDeleted.has(file.id);
       const download = url.searchParams.has('download');
       if (!download && file.content_type !== 'image/png') {
         return json(res, 415, { error: { code: 'unsupported_type', message: 'only PNG, JPEG, GIF and WebP images show inline' } });
@@ -4713,7 +4721,7 @@ server.on('upgrade', (req, socket, head) => {
 
 if (!args['no-seed']) await seed();
 /** The stand-in preview origin (`mock/previews.mjs`): another origin, as the preview domain's hosts are. */
-const previewOrigin = await startPreviewHost({ files: shownFiles, bytes: shownBytes });
+const previewOrigin = await startPreviewHost({ files: shownFiles, bytes: shownBytes, deleted: shownDeleted });
 server.listen(Number(args.port), () => {
   // The port it got, which `--port 0` leaves to the system: the end-to-end tests read it from this line.
   console.log(`mock sloppod runtime on http://localhost:${server.address().port}${args.static ? ` serving ${args.static}` : ''}`);
