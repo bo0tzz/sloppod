@@ -262,6 +262,8 @@ export type Wait = {
   check?: WaitCheck;
   /** A sloppod commit that also ends it, once the runtime's build has it in its history (a deploy brings it). */
   deployed?: string;
+  /** A pull request whose checks end the wait once they've all finished (`done`), or at the first failure (`failed`). */
+  pull?: { repo: string; number: number; checks: 'done' | 'failed'; head?: string; set_on?: string; passed_at?: string; passed_checks?: string };
 };
 
 export type WaitCheck = {
