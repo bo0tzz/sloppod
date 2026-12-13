@@ -91,7 +91,7 @@ pub async fn owner(db: &PgPool, session: Uuid) -> sqlx::Result<Option<(Uuid, i64
 }
 
 /// The address of the live replica other than `replica` that owns session `session`, where its supervisor is to be
-/// redirected (ADR 38); `None` when nobody else does, or the owner didn't say its address.
+/// redirected (ADR 38); `None` when nobody else does, the owner is draining, or it didn't say its address.
 pub async fn owned_elsewhere(
     db: &PgPool,
     session: Uuid,
@@ -99,7 +99,7 @@ pub async fn owned_elsewhere(
 ) -> sqlx::Result<Option<String>> {
     let address: Option<Option<String>> = sqlx::query_scalar(
         "select r.address from session_owners o join runtime_replicas r on r.id = o.replica_id
-         where o.session_id = $1 and o.replica_id <> $2 and r.heartbeat_at > now() - make_interval(secs => $3)",
+         where o.session_id = $1 and o.replica_id <> $2 and not r.draining and r.heartbeat_at > now() - make_interval(secs => $3)",
     )
     .bind(session)
     .bind(replica)
@@ -224,6 +224,10 @@ mod tests {
             Some("10.0.0.5")
         );
         assert_eq!(owned_elsewhere(&db, s, a).await.unwrap(), None, "its own");
+
+        // One that's stopping takes no new links: the asker claims the session instead.
+        replicas::drain(&db, a).await.unwrap();
+        assert_eq!(owned_elsewhere(&db, s, b).await.unwrap(), None, "draining");
 
         kill(&db, a).await;
         assert_eq!(owned_elsewhere(&db, s, b).await.unwrap(), None, "dead");

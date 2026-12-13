@@ -190,6 +190,14 @@ async fn main() -> anyhow::Result<()> {
         });
     }
     let mut terminate = signal(SignalKind::terminate())?;
+    keep_linked(&args, &mut terminate).await
+}
+
+/// Links to the runtime again and again, until the pod is terminated: to the Service, or where a redirect sends it.
+async fn keep_linked(
+    args: &Args,
+    terminate: &mut tokio::signal::unix::Signal,
+) -> anyhow::Result<()> {
     let mut agent = None;
     // Across links, so a link that drops while waiting to try preparing again doesn't make it sooner.
     let mut retries = retries::Retries::default();
@@ -203,12 +211,12 @@ async fn main() -> anyhow::Result<()> {
             .take()
             .unwrap_or_else(|| args.runtime.service().to_owned());
         let ended = run(
-            &args,
+            args,
             &target,
             &mut redirects,
             &mut agent,
             &mut retries,
-            &mut terminate,
+            terminate,
         )
         .await;
         args.runtime.unlink();
@@ -611,7 +619,8 @@ async fn run(
                             }
                         }
                         Ok(ToSupervisor::OpenStream { id, target }) => {
-                            let (args, failed) = (args.clone(), failed_tx.clone());
+                            // Where the stream is awaited: the replica this link is on, even if the link drops meanwhile.
+                            let (args, failed, runtime) = (args.clone(), failed_tx.clone(), args.runtime.url());
                             tokio::spawn(async move {
                                 let opened = match streams::open(&args.workdir, &target).await {
                                     Ok(opened) => opened,
@@ -622,7 +631,7 @@ async fn run(
                                     }
                                 };
                                 let path = format!("{}/{id}", sloppod_protocol::link::STREAM_PATH);
-                                let socket = match connect(&args, &args.runtime.url(), &path).await {
+                                let socket = match connect(&args, &runtime, &path).await {
                                     Ok(socket) => socket,
                                     Err(e) => {
                                         let reason = format!("the session's pod couldn't dial the stream back: {e:#}");
@@ -3040,26 +3049,43 @@ mod redirect_tests {
     }
 
     #[tokio::test]
-    async fn an_owner_that_is_gone_or_no_address_falls_back_to_the_service() {
-        let (service, _) = replica(ToSupervisor::Redirect {
-            address: "file:///etc/passwd".into(),
-        })
-        .await;
+    async fn an_owner_that_is_gone_or_no_address_sends_the_next_link_to_the_service() {
+        let dead = gone().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let service = format!("http://{}", listener.local_addr().unwrap());
+        let (hellos_tx, mut hellos) = tokio::sync::mpsc::unbounded_channel::<()>();
+        // The Service redirects the first link to a replica that's gone, and the second to no address at all.
+        tokio::spawn(async move {
+            let answers = [Some(dead), Some("file:///etc/passwd".to_owned()), None];
+            for answer in answers {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                while !matches!(socket.next().await, Some(Ok(Message::Text(_)))) {}
+                hellos_tx.send(()).unwrap();
+                let Some(address) = answer else {
+                    std::future::pending::<()>().await;
+                    return;
+                };
+                let text = serde_json::to_string(&ToSupervisor::Redirect { address }).unwrap();
+                socket.send(Message::Text(text.into())).await.unwrap();
+                let _ = socket.close(None).await;
+            }
+        });
         let args = args(&service);
-        let mut redirects = linked::Redirects::default();
-        let Ok(Ending::Redirect(address)) = link(&args, &service, &mut redirects, &mut None).await
-        else {
-            panic!("not redirected");
+        let linking = {
+            let args = args.clone();
+            tokio::spawn(async move {
+                let mut terminate = signal(SignalKind::terminate()).unwrap();
+                keep_linked(&args, &mut terminate).await
+            })
         };
-        assert_eq!(redirects.redirected(&address), None, "no replica's address");
-
-        // A replica that went between the redirect and the link: it fails, and the next link is to the Service.
-        let owner = gone().await;
-        assert!(
-            link(&args, &owner, &mut redirects, &mut None)
+        for link in 1..=3 {
+            tokio::time::timeout(Duration::from_secs(10), hellos.recv())
                 .await
-                .is_err()
-        );
+                .unwrap_or_else(|_| panic!("link {link} never reached the Service"))
+                .unwrap();
+        }
+        linking.abort();
         assert_eq!(args.runtime.url(), service);
         std::fs::remove_file(&args.token_file).unwrap();
     }
