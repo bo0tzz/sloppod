@@ -131,6 +131,8 @@ pub struct AgentConn {
     redirects: std::sync::atomic::AtomicBool,
     /// The link was ended with a `Redirect`, which its writer sends before it closes.
     redirected: std::sync::atomic::AtomicBool,
+    /// Whether the link's handler has returned ([`LinkOver`]), so it handles nothing more of what the supervisor sent.
+    over: std::sync::atomic::AtomicBool,
     /// The supervisor has its agent up (attached, or started), so what it's sent now isn't dropped while it prepares.
     up: std::sync::atomic::AtomicBool,
 }
@@ -161,6 +163,7 @@ impl AgentConn {
             up: std::sync::atomic::AtomicBool::new(false),
             redirects: std::sync::atomic::AtomicBool::new(false),
             redirected: std::sync::atomic::AtomicBool::new(false),
+            over: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -640,9 +643,25 @@ impl AgentConn {
         self.redirected.load(Ordering::SeqCst)
     }
 
+    /// Whether the link's handler has finished with it ([`LinkOver`]): unlike [`AgentConn::is_closed`], which a dropped
+    /// link sets at once, nothing it was still handling of the supervisor's messages writes anything after this.
+    pub fn link_over(&self) -> bool {
+        self.over.load(Ordering::SeqCst)
+    }
+
     /// Returns once the runtime dropped the link ([`AgentConn::drop_link`]).
     pub async fn link_dropped(&self) {
         self.dropped.notified().await
+    }
+}
+
+/// Held by a link's handler from attaching its agent until it returns: marks the connection's link over
+/// ([`AgentConn::link_over`]) as it's dropped.
+pub struct LinkOver(pub Arc<AgentConn>);
+
+impl Drop for LinkOver {
+    fn drop(&mut self) {
+        self.0.over.store(true, Ordering::SeqCst);
     }
 }
 

@@ -8034,6 +8034,7 @@ async fn a_hand_off_waits_for_a_turn_answered_on_the_old_link_to_let_go_of_what_
     h.hub.answer_gate.reached.notified().await;
     h.hub.answer_gate.on.store(false, Ordering::SeqCst);
     h.drop_link().await;
+    drop(crate::agent::LinkOver(h.agent.clone()));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!handing.is_finished(), "the hand-off waits for the turn");
     assert_eq!(h.store.owners.lock().unwrap()[&h.id].0, Some(a));
@@ -8082,6 +8083,7 @@ async fn a_hand_off_keeps_a_session_whose_answered_turn_is_slow_to_store_its_end
     h.hub.answer_gate.reached.notified().await;
     h.hub.answer_gate.on.store(false, Ordering::SeqCst);
     h.drop_link().await;
+    drop(crate::agent::LinkOver(h.agent.clone()));
     // The turn doesn't store its end in time: the session stays, under the lease it had.
     let handed = handing.await.unwrap();
     assert_eq!((handed.handed, handed.kept), (0, 1));
@@ -8139,6 +8141,7 @@ async fn a_hand_off_waits_for_a_steer_answered_on_the_old_link_to_let_go_of_what
     h.hub.answer_gate.reached.notified().await;
     h.hub.answer_gate.on.store(false, Ordering::SeqCst);
     h.drop_link().await;
+    drop(crate::agent::LinkOver(h.agent.clone()));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!handing.is_finished(), "the hand-off waits for the steer");
 
@@ -8167,4 +8170,27 @@ async fn a_session_whose_state_is_busy_holds_up_no_other_sessions_hand_off() {
     assert_eq!((handed.released, handed.kept), (1, 1));
     assert_eq!(store.owners.lock().unwrap()[&free].0, None, "released");
     assert_eq!(store.owners.lock().unwrap()[&busy].0, Some(a), "kept");
+}
+
+#[tokio::test]
+async fn a_hand_off_keeps_a_session_whose_old_link_is_still_busy() {
+    let h = Harness::starting().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    h.hub.set_replica(a);
+    h.store.replicas.lock().unwrap().extend([a, b]);
+    h.agent.allow_redirect();
+    h.agent.set_up();
+    h.hub.claim(h.id).await.unwrap();
+    h.agent_ready().await;
+    h.hub.drain();
+    // The old link's handler never finishes: it may be writing what the supervisor sent before the redirect.
+    let until = tokio::time::Instant::now() + Duration::from_secs(20);
+    let handed = h.hub.hand_off_all(|_| Some("http://b".into()), until).await;
+    assert_eq!((handed.handed, handed.kept), (0, 1));
+    assert!(h.agent.is_closed(), "the link is dropped");
+    assert_eq!(
+        h.store.owners.lock().unwrap()[&h.id].0,
+        Some(a),
+        "the lease stays"
+    );
 }

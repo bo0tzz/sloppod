@@ -746,6 +746,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
         return;
     }
     state.hub.attach_agent(session_id, agent.clone()).await;
+    let _over = sloppod_session::agent::LinkOver(agent.clone());
     // Linked as the replica started to drain: whether the hand-off found it or not, it's to link to the next owner
     // instead, so a session it took as unlinked and released keeps no link here.
     if state.hub.draining() {

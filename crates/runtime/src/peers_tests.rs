@@ -545,6 +545,7 @@ async fn a_draining_replicas_sessions_go_to_the_other_and_their_turns_carry_on(d
     from_agent(&a.hub, s, &agent, update).await;
     agent.close();
     a.hub.detach_agent(s, &agent).await;
+    drop(sloppod_session::agent::LinkOver(agent.clone()));
     let handed = handing.await.unwrap();
     assert_eq!(
         handed,
