@@ -85,6 +85,7 @@ pub async fn proposals(
     .bind(only)
     .fetch_all(db)
     .await
+    .map(crate::db::readable_rows)
 }
 
 /// A proposal's latest review round (ADR 24): its verdict, absent while it runs, and summary.

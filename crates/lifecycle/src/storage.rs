@@ -592,7 +592,7 @@ mod tests {
             resizing: false,
         };
         let mut parked = db::SessionRow::for_test(Uuid::new_v4(), "dev");
-        parked.phase = "parked".into();
+        parked.phase = Phase::Parked;
         let mut reviewer = db::SessionRow::for_test(Uuid::new_v4(), "dev");
         reviewer.kind = sloppod_protocol::api::SessionKind::Review;
         let mut deleted = db::SessionRow::for_test(Uuid::new_v4(), "dev");

@@ -711,3 +711,59 @@ async fn a_wrapped_up_item_is_handed_back_with_its_note_and_mark(db: PgPool) {
     assert!(done.wrapped_up.is_none());
     assert!(done.unattended);
 }
+
+/// After a rollback, the previous release reads items a newer one wrote (docs/deploy.md, "Rolling back"): it doesn't
+/// settle one whose state or links it doesn't know, which would overwrite the state that release set.
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn items_a_newer_release_wrote_are_left_as_they_are(db: PgPool) {
+    // What a newer release's migration would do to write values this one doesn't know.
+    sqlx::raw_sql(
+        "alter table work_items drop constraint work_items_state_check; \
+         alter table work_links drop constraint work_links_kind_check",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let graph = create_graph(&db, "dev", "g").await.unwrap().id;
+
+    // A state it doesn't know: its completing pull request merging doesn't make it done.
+    let paused = add(&db, graph, "paused", None).await;
+    let link = add_link(&db, DEV, paused.id, &pull("o/r#1")).await.unwrap();
+    sqlx::query("update work_items set state = 'paused' where id = $1")
+        .bind(paused.id)
+        .execute(&db)
+        .await
+        .unwrap();
+    set_link_status(&db, DEV, link.id, LinkStatus::Finished)
+        .await
+        .unwrap();
+    assert_eq!(state(&db, paused.id).await, "paused");
+
+    // A link of a kind it doesn't know, which keeps the item active in the newer release: its other completing link
+    // merging doesn't make it done either.
+    let linked = add(&db, graph, "linked", None).await;
+    let link = add_link(&db, DEV, linked.id, &pull("o/r#2")).await.unwrap();
+    assert_eq!(state(&db, linked.id).await, "active");
+    sqlx::query(
+        "insert into work_links (id, item_id, kind, target, role, status) \
+         values ($1, $2, 'merge_request', 'o/r!3', 'completes', 'open')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(linked.id)
+    .execute(&db)
+    .await
+    .unwrap();
+    set_link_status(&db, DEV, link.id, LinkStatus::Finished)
+        .await
+        .unwrap();
+    assert_eq!(state(&db, linked.id).await, "active");
+
+    // The graph still reads, and the items this release knows still settle.
+    let known = add(&db, graph, "known", None).await;
+    let link = add_link(&db, DEV, known.id, &pull("o/r#4")).await.unwrap();
+    set_link_status(&db, DEV, link.id, LinkStatus::Finished)
+        .await
+        .unwrap();
+    assert_eq!(state(&db, known.id).await, "done");
+    assert!(graph_items(&db, "dev", graph).await.unwrap().is_some());
+}

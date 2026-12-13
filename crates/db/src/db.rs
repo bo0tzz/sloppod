@@ -235,6 +235,37 @@ mod migration_tests {
     }
 }
 
+/// A row of a list that this release may not be able to read: after a rollback, the previous release reads rows a newer
+/// one wrote, which can hold a value it doesn't know (a session's kind, review policy or phase, a proposal's status).
+/// A list read through it skips such a row with a warning instead of failing as a whole, so one row can't stop the
+/// runtime's work on the others (docs/deploy.md, "Rolling back"). Other errors still fail the list.
+pub struct Readable<T>(Option<T>);
+
+impl<'r, T: FromRow<'r, sqlx::postgres::PgRow>> FromRow<'r, sqlx::postgres::PgRow> for Readable<T> {
+    fn from_row(row: &'r sqlx::postgres::PgRow) -> sqlx::Result<Self> {
+        match T::from_row(row) {
+            Ok(read) => Ok(Readable(Some(read))),
+            Err(sqlx::Error::ColumnDecode { index, source }) => {
+                let id = row.try_get::<Uuid, _>("id").ok();
+                tracing::warn!(
+                    row = std::any::type_name::<T>(),
+                    id = ?id,
+                    column = %index,
+                    error = %source,
+                    "skipping a row this release can't read; a newer release may have written it"
+                );
+                Ok(Readable(None))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The rows of a list read through [`Readable`] that this release could read.
+pub fn readable_rows<T>(rows: Vec<Readable<T>>) -> Vec<T> {
+    rows.into_iter().filter_map(|row| row.0).collect()
+}
+
 /// Whether the row of `sessions` in a query is held after its run ended (the runtime's `autopilot::held`, ADR 32).
 pub const HELD: &str = "exists (select 1 from autopilot_runs r where r.id = sessions.autopilot_run \
                         and r.stopped_at is not null)";
@@ -246,7 +277,10 @@ pub struct SessionRow {
     pub title: String,
     /// Whether a person or a parent session chose the title: the agent doesn't name the session then.
     pub custom_title: bool,
-    pub phase: String,
+    /// Read strictly, like `kind` and `review`: a phase a newer release wrote fails the row, which lists skip
+    /// ([`Readable`]), rather than reading as a phase this release would act on.
+    #[sqlx(try_from = "String")]
+    pub phase: Phase,
     /// The agent the session runs, e.g. `claude-code`.
     pub agent: String,
     #[sqlx(try_from = "String")]
@@ -368,7 +402,7 @@ impl SessionRow {
             owner: owner.to_owned(),
             title: String::new(),
             custom_title: false,
-            phase: "starting".to_owned(),
+            phase: Phase::Starting,
             agent: "claude-code".to_owned(),
             kind: SessionKind::Work,
             review: ReviewPolicy::Off,
@@ -486,7 +520,7 @@ impl SessionRow {
                     expires_at: row["expires_at"].as_str().map(str::to_owned),
                 })
                 .collect(),
-            phase: Phase::parse(&self.phase),
+            phase: self.phase,
             agent: self.agent.clone(),
             model: self.model.clone(),
             pending_model: self.pending_model.clone(),
@@ -571,7 +605,7 @@ impl SessionRow {
     }
 
     pub fn phase(&self) -> Phase {
-        Phase::parse(&self.phase)
+        self.phase
     }
 
     /// Why the session can't act any more, if it can't: it's stopped, parked or deleted. A pod of it that's still up
@@ -670,6 +704,7 @@ pub async fn children(db: &PgPool, parent: Uuid) -> sqlx::Result<Vec<SessionRow>
     .bind(parent)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Whether `session` or any session it's a sub-session of is deleted.
@@ -695,6 +730,7 @@ pub async fn descendants(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<Session
     .bind(session)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Whether `session` is below `ancestor` at any depth, deleted or not. A session isn't its own descendant.
@@ -773,6 +809,7 @@ pub async fn list_sessions(db: &PgPool, owner: &str) -> sqlx::Result<Vec<Session
     .bind(owner)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// The owner's work sessions that are live: not deleted, and not below a deleted one (restoring a sub-session leaves its
@@ -795,6 +832,7 @@ pub async fn live_work_sessions(
     .bind(only)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// The owner's sessions that are deleted but not purged yet, most recently deleted first.
@@ -806,6 +844,7 @@ pub async fn deleted_sessions(db: &PgPool, owner: &str) -> sqlx::Result<Vec<Sess
     .bind(owner)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Ends a session's preview logins and the tokens not yet used (ADR 34), in the transaction that deletes or archives
@@ -883,6 +922,7 @@ pub async fn claim_purges(
     .bind(only)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Records that a purge removed everything of the session, its volume's disk use with it, in one update (#455).
@@ -1009,6 +1049,7 @@ pub async fn utility_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Keeps what was last seen of a pull request.
@@ -1098,6 +1139,7 @@ pub async fn active_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Notes whether the session was woken by news it has to act on (#539); any other wake, or the user writing to it,
@@ -1136,6 +1178,7 @@ pub async fn settled_after_news(
     .bind(quiet_since)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// The work sessions, sub-sessions included, idle since `quiet_since` with no question open for the user: what idle
@@ -1150,6 +1193,7 @@ pub async fn idle_since(db: &PgPool, quiet_since: DateTime<Utc>) -> sqlx::Result
     .bind(quiet_since)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// The work sessions, not sub-sessions, whose work has landed (#509): they opened at least one pull request or
@@ -1171,6 +1215,7 @@ pub async fn settled_after_pulls(
     .bind(finished_quiet_since)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// The parked work sessions held to an autopilot run, during it or after it (ADR 32), whose work has landed as
@@ -1184,6 +1229,7 @@ pub async fn landed_in_runs(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Whether a session of an autopilot run's can still move it (ADR 32): one held to it that holds a slot, or is parked
@@ -1251,6 +1297,7 @@ pub async fn idle_and_clear_since(
     .bind(quiet_since)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Notes that the session settled (#509), or that the park meant to follow didn't happen: cleared again unless it's
@@ -1361,6 +1408,7 @@ pub async fn parked_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 pub async fn get_session(
@@ -1589,6 +1637,7 @@ pub async fn due_for_archive_check(
     .bind(quiet_since)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Notes that a parked session is woken to check it for archiving: once, and its quiet counts from before this.
@@ -1621,6 +1670,7 @@ pub async fn checked_for_archive(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Something other than a check for archiving woke the session: its quiet counts from its activity again.
@@ -1648,6 +1698,7 @@ pub async fn due_for_archive(
     .bind(only)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Notes that archiving a session begins, if it's still due for it ([`archive_due`], decided on the row as it is now,
@@ -1928,6 +1979,7 @@ pub async fn unreleased(db: &PgPool, only: Option<Uuid>) -> sqlx::Result<Vec<Ses
     .bind(only)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Of `ids`, the parked and stopped sessions whose volumes are still there, each with whether its egress was released
@@ -1962,6 +2014,7 @@ pub async fn claim_stopped_purges(
     .bind(only)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Records that a stopped session's volume was removed, and forgets its disk use, in one update.
@@ -2079,6 +2132,7 @@ pub async fn sessions_by_id(db: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<Sessi
     .bind(ids)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Of `ids`, the sessions the database knows, and of those the ones it has purged: whose objects may go.
@@ -2733,6 +2787,7 @@ pub async fn proposals_with_status(
     .bind(status.as_str())
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// The executions that set pull request `$2` of repository `$1` to merge, the one in effect first: opened with
@@ -2807,6 +2862,7 @@ pub async fn merging_stacks(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> {
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Pull requests approved to merge themselves but opened onto another branch, still waiting to be on the default
@@ -2818,6 +2874,7 @@ pub async fn pulls_waiting_to_merge(db: &PgPool) -> sqlx::Result<Vec<ProposalRow
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Records that the watch of a stack set to merge itself ([`merging_stacks`]) ended: it merged, or moved and was told,
@@ -2881,6 +2938,7 @@ pub async fn withdraw_sent_back_of_archived(db: &PgPool) -> sqlx::Result<Vec<Pro
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 pub async fn get_proposal(db: &PgPool, id: Uuid) -> sqlx::Result<Option<ProposalRow>> {
@@ -2907,6 +2965,7 @@ pub async fn list_proposals(
     .bind(status.map(ProposalStatus::as_str))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Moves a pending proposal to a decided state; returns `None` if it was no longer pending.
@@ -3803,7 +3862,8 @@ pub async fn room_candidates(
     )))
     .bind(quiet_since)
     .fetch_all(db)
-    .await?;
+    .await
+    .map(readable_rows)?;
     let mut candidates = Vec::with_capacity(rows.len());
     for row in rows {
         let kept = row.kind == SessionKind::Review && !reviewing(db, row.id).await?;
@@ -3842,6 +3902,7 @@ pub async fn retired_reviewers(db: &PgPool, since: DateTime<Utc>) -> sqlx::Resul
     .bind(since)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Whether a review session is reviewing a proposal now, as opposed to waiting on its author's fixes.
@@ -4222,6 +4283,7 @@ pub async fn proposals_in_review(db: &PgPool, session: Uuid) -> sqlx::Result<Vec
     .bind(session)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Follows an undecided proposal (#141) under its row's lock: `work` runs only while it's still `pending` or
@@ -4313,6 +4375,7 @@ pub async fn undecided_proposals(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> 
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// The proposal a review session reviews.

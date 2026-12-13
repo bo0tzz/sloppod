@@ -525,4 +525,5 @@ pub async fn to_park(db: &PgPool, quiet_since: DateTime<Utc>) -> sqlx::Result<Ve
     .bind(quiet_since)
     .fetch_all(db)
     .await
+    .map(crate::db::readable_rows)
 }
