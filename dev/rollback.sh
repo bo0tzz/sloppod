@@ -189,7 +189,9 @@ fi
 if [[ ${SLOPPOD_ROLLBACK_FORGET_MIGRATIONS:-} == 1 ]]; then
   step "forget the newer release's migrations"
   known=$(git -C "$root" ls-tree --name-only "$from" crates/db/migrations/ | sed -E 's|.*/([0-9]+)_.*|\1|' | sort -n | tail -1)
-  k exec deploy/postgres -- psql -U sloppod -c "delete from _sqlx_migrations where version > $known returning version, description"
+  # Kept aside, and put back before rolling forward: the tables are still there, so running them again would fail.
+  k exec deploy/postgres -- psql -U sloppod -v ON_ERROR_STOP=1 -c "create table _sqlx_migrations_forgotten as select * from _sqlx_migrations where version > $known" \
+    -c "delete from _sqlx_migrations where version > $known returning version, description"
 fi
 
 step "roll back to $from"
@@ -220,6 +222,10 @@ if [[ -n $id ]]; then
 fi
 
 step "roll forward again"
+if [[ ${SLOPPOD_ROLLBACK_FORGET_MIGRATIONS:-} == 1 ]]; then
+  k exec deploy/postgres -- psql -U sloppod -v ON_ERROR_STOP=1 -c "insert into _sqlx_migrations select * from _sqlx_migrations_forgotten" \
+    -c "drop table _sqlx_migrations_forgotten"
+fi
 if [[ -n $to ]]; then
   install_commit "$to"
 else
