@@ -505,6 +505,20 @@ impl Config {
         )
     }
 
+    /// Where session pods reach the replica at `ip` directly (ADR 38), rather than through the Service: every replica
+    /// listens for them on the same port.
+    pub fn replica_url(&self, ip: std::net::IpAddr) -> String {
+        format!(
+            "http://{}",
+            SocketAddr::new(ip, self.sessions_listen.port())
+        )
+    }
+
+    /// Where session pods reach this replica directly; `None` when it doesn't know its pod's IP.
+    pub fn own_url(&self) -> Option<String> {
+        self.pod_ip.map(|ip| self.replica_url(ip))
+    }
+
     pub fn runtime_labels(&self) -> Vec<(String, String)> {
         self.runtime_selector
             .split(',')
