@@ -1664,7 +1664,23 @@ async fn log_held_from_archive(state: &AppState, quiet_since: chrono::DateTime<c
             return;
         }
     };
-    let holds = held.iter().map(|h| (h.id, h.reasons())).collect();
+    let logged = LOGGED_HOLDS.lock().unwrap().clone();
+    let mut holds = Vec::with_capacity(held.len());
+    for h in &held {
+        let mut reasons = h.reasons();
+        let logged = logged.get(&h.id);
+        // Asked only of a hold not logged yet, so not every sweep.
+        if waits_for_pod(&reasons, logged)
+            && !state
+                .placement
+                .pod_gone(&h.id.to_string())
+                .await
+                .unwrap_or(false)
+        {
+            reasons.retain(|r| !unlogged_report_hold(r, logged));
+        }
+        holds.push((h.id, reasons));
+    }
     let new = new_holds(&mut LOGGED_HOLDS.lock().unwrap(), holds);
     for (session, reason) in new {
         let kind = reason.kind();
@@ -1672,7 +1688,7 @@ async fn log_held_from_archive(state: &AppState, quiet_since: chrono::DateTime<c
             db::HoldReason::NoFinalReport(missing) => {
                 let missing = missing.as_str();
                 tracing::info!(%session, reason = kind, missing, "a parked session is held back from archiving");
-                tracing::warn!(%session, missing, "a check for archiving ended without a final checkout report: the session stays parked until its owner archives it");
+                tracing::warn!(%session, missing, "a parked session has no final checkout report and has had its one check for archiving: it stays parked until it stops again with a final report or its owner archives it");
             }
             db::HoldReason::Unpushed(checkouts) => {
                 let checkouts = checkouts.join(", ");
@@ -1683,6 +1699,25 @@ async fn log_held_from_archive(state: &AppState, quiet_since: chrono::DateTime<c
             }
         }
     }
+}
+
+/// Whether a hold among `reasons`, not `logged` yet, is about the final checkout report: that arrives as the pod stops,
+/// after the session is saved as parked, so what it lacks counts only once the pod is gone, as archiving goes by.
+fn waits_for_pod(
+    reasons: &[db::HoldReason],
+    logged: Option<&std::collections::HashSet<&'static str>>,
+) -> bool {
+    reasons.iter().any(|r| unlogged_report_hold(r, logged))
+}
+
+fn unlogged_report_hold(
+    reason: &db::HoldReason,
+    logged: Option<&std::collections::HashSet<&'static str>>,
+) -> bool {
+    matches!(
+        reason,
+        db::HoldReason::NoFinalReport(_) | db::HoldReason::HeldAfterRun
+    ) && !logged.is_some_and(|l| l.contains(reason.kind()))
 }
 
 /// The holds in `holds` not in `logged`, which it then holds as they are now: a session or reason no longer held is
@@ -1925,6 +1960,30 @@ mod tests {
         assert!(super::new_holds(&mut logged, vec![]).is_empty());
         let new = super::new_holds(&mut logged, vec![(a, vec![HoldReason::Waiting])]);
         assert_eq!(new, [(a, HoldReason::Waiting)], "held again after it ended");
+    }
+
+    /// A session saved as parked whose pod is still stopping hasn't sent its final report yet: its lack isn't logged
+    /// until the pod is gone, and a clean report arriving meanwhile leaves nothing to log.
+    #[test]
+    fn a_missing_final_report_waits_for_the_pod_to_be_gone() {
+        use crate::db::{HoldReason, MissingReport};
+        let a = uuid::Uuid::now_v7();
+        let mut logged = Default::default();
+        let missing = HoldReason::NoFinalReport(MissingReport::NotFinal);
+        let mut reasons = vec![missing.clone(), HoldReason::Waiting];
+        assert!(super::waits_for_pod(&reasons, None));
+        // Its pod isn't gone yet.
+        reasons.retain(|r| !super::unlogged_report_hold(r, None));
+        let new = super::new_holds(&mut logged, vec![(a, reasons)]);
+        assert_eq!(new, [(a, HoldReason::Waiting)]);
+        // Its pod is gone and the report didn't come.
+        let reasons = vec![missing.clone(), HoldReason::Waiting];
+        assert!(super::waits_for_pod(&reasons, logged.get(&a)));
+        let new = super::new_holds(&mut logged, vec![(a, reasons)]);
+        assert_eq!(new, [(a, missing.clone())]);
+        // Logged, it isn't asked about again.
+        assert!(!super::waits_for_pod(&[missing], logged.get(&a)));
+        assert!(!super::waits_for_pod(&[HoldReason::Waiting], None));
     }
 
     /// A workspace copied from another session's is given up on only once its claim is there and has stayed
