@@ -42,6 +42,7 @@ pub struct WaitRow {
     /// For one on a pull request's checks: which, and the head commit it follows; and when they're read next.
     pull: Option<Value>,
     pub pull_next_at: Option<DateTime<Utc>>,
+    pub pull_read_at: Option<DateTime<Utc>>,
 }
 
 impl WaitRow {
@@ -84,7 +85,7 @@ impl WaitRow {
 }
 
 const COLUMNS: &str = "id, session_id, reason, until, events, created_at, ended_at, ended_how, fired, notice, notified_at, \
-     check_every_secs, check_config, check_next_at, check_runs, check_failures, claimed_by, claim, pull, pull_next_at";
+     check_every_secs, check_config, check_next_at, check_runs, check_failures, claimed_by, claim, pull, pull_next_at, pull_read_at";
 
 /// A check a wait is set with: its module, how often it runs, what it's given, and its first run, which `wait_for`
 /// made as it set the wait.
@@ -111,6 +112,8 @@ pub async fn insert(
 pub struct NewPull<'a> {
     pub pull: &'a api::WaitPull,
     pub next_at: DateTime<Utc>,
+    /// When the read it was set from started.
+    pub read_at: DateTime<Utc>,
 }
 
 /// [`insert`], with a pull request whose checks also end the wait.
@@ -127,8 +130,8 @@ pub async fn insert_with(
     let mut tx = db.begin().await?;
     let wait: WaitRow = sqlx::query_as(AssertSqlSafe(format!(
         "insert into session_waits (id, session_id, reason, until, events, check_every_secs, check_config, \
-           check_next_at, check_runs, check_failures, pull, pull_next_at) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, coalesce($9, '[]'::jsonb), $10, $11, $12) returning {COLUMNS}"
+           check_next_at, check_runs, check_failures, pull, pull_next_at, pull_read_at) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, coalesce($9, '[]'::jsonb), $10, $11, $12, $13) returning {COLUMNS}"
     )))
     .bind(Uuid::now_v7())
     .bind(session)
@@ -142,6 +145,7 @@ pub async fn insert_with(
     .bind(check.map_or(0, |c| i32::from(c.first_run.error.is_some())))
     .bind(pull.map(|p| serde_json::to_value(p.pull).expect("a pull request serializes")))
     .bind(pull.map(|p| p.next_at))
+    .bind(pull.map(|p| p.read_at))
     .fetch_one(&mut *tx)
     .await?;
     if let Some(check) = check {
@@ -252,17 +256,53 @@ pub async fn on_pulls(db: &PgPool, owners: &[String], repo: &str) -> sqlx::Resul
     .await
 }
 
-/// Notes the head commit open wait `id` follows on its pull request, once a push has moved it; `None` once the wait
-/// has ended.
-pub async fn follow_head(db: &PgPool, id: Uuid, head: &str) -> sqlx::Result<Option<WaitRow>> {
+/// Applies a read of open wait `id`'s pull request that started at `read_at`: what it now follows (`pull`), and, if
+/// given, when its checks are read next. `None` once the wait has ended, or when a read that started later was applied
+/// first, so this one is stale.
+pub async fn observe_pull(
+    db: &PgPool,
+    id: Uuid,
+    read_at: DateTime<Utc>,
+    pull: &api::WaitPull,
+    next_at: Option<DateTime<Utc>>,
+) -> sqlx::Result<Option<WaitRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "update session_waits set pull = jsonb_set(pull, '{{head}}', to_jsonb($2::text)) \
-         where id = $1 and ended_at is null and pull is not null returning {COLUMNS}"
+        "update session_waits set pull = $3, pull_read_at = $2, pull_next_at = coalesce($4, pull_next_at) \
+         where id = $1 and ended_at is null and pull is not null and (pull_read_at is null or pull_read_at <= $2) \
+         returning {COLUMNS}"
     )))
     .bind(id)
-    .bind(head)
+    .bind(read_at)
+    .bind(serde_json::to_value(pull).expect("a pull request serializes"))
+    .bind(next_at)
     .fetch_optional(db)
     .await
+}
+
+/// Ends open wait `id` on its pull request's checks, as [`end`] does, if the read that started at `read_at` is still
+/// the latest applied to it.
+pub async fn end_pull(
+    db: &PgPool,
+    id: Uuid,
+    read_at: DateTime<Utc>,
+    fired: &Value,
+    notice: &str,
+) -> sqlx::Result<Option<WaitRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "update session_waits set ended_at = now(), ended_how = 'pull', fired = $3, notice = $4 \
+         where id = $1 and ended_at is null and pull_read_at = $2 returning {COLUMNS}"
+    )))
+    .bind(id)
+    .bind(read_at)
+    .bind(fired)
+    .bind(notice)
+    .fetch_optional(db)
+    .await
+}
+
+/// The database's clock, which reads of waiting pull requests are ordered by, so replicas' clocks needn't agree.
+pub async fn clock(db: &PgPool) -> sqlx::Result<DateTime<Utc>> {
+    sqlx::query_scalar("select now()").fetch_one(db).await
 }
 
 /// The session's open waits, the soonest timer first.

@@ -386,6 +386,10 @@ pub mod api {
         /// The head commit it had when the wait was set.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub set_on: Option<String>,
+        /// When every check on `head` was first seen to have passed: it fires once they still have a little later, in
+        /// case more checks were still to be created.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub passed_at: Option<String>,
     }
 
     /// A wait's check: a wasm module of the session's that the runtime runs every `every_secs` seconds, given

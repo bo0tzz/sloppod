@@ -185,6 +185,14 @@ async fn session_on(db: &PgPool, owner: &str, repo: &str) -> Uuid {
     id
 }
 
+/// A time `minutes` after the wait was set.
+fn at(minutes: i64) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339("2026-12-13T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc)
+        + Span::minutes(minutes)
+}
+
 async fn wait_on(db: &PgPool, session: Uuid, number: u64, checks: &str, head: &str) -> WaitRow {
     let pull = WaitPull {
         repo: "o/r".into(),
@@ -192,6 +200,7 @@ async fn wait_on(db: &PgPool, session: Uuid, number: u64, checks: &str, head: &s
         checks: checks.into(),
         head: Some(head.into()),
         set_on: Some(head.into()),
+        passed_at: None,
     };
     waits::insert_with(
         db,
@@ -202,43 +211,51 @@ async fn wait_on(db: &PgPool, session: Uuid, number: u64, checks: &str, head: &s
         None,
         Some(&waits::NewPull {
             pull: &pull,
-            next_at: Utc::now() + EVERY,
+            next_at: at(0) + EVERY,
+            read_at: at(0),
         }),
     )
     .await
     .unwrap()
 }
 
+async fn open_one(db: &PgPool, session: Uuid) -> WaitRow {
+    let mut open = waits::open(db, session).await.unwrap();
+    assert_eq!(open.len(), 1);
+    open.remove(0)
+}
+
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
-async fn a_wait_fires_once_its_checks_have_all_passed_on_the_head_it_moved_to(db: PgPool) {
+async fn a_wait_fires_once_its_checks_have_stayed_passed_on_the_head_it_moved_to(db: PgPool) {
     let s = session_on(&db, "dev", "o/r").await;
     let wait = wait_on(&db, s, 7, "done", A).await;
     assert_eq!(wait.to_api().pull.unwrap().head.as_deref(), Some(A));
 
     // Still running: nothing.
-    assert!(
-        settle(&db, &wait, &observe(&answer("OPEN", A, RUNNING)))
-            .await
-            .unwrap()
-            .is_none()
-    );
+    let running = observe(&answer("OPEN", A, RUNNING));
+    assert!(settle(&db, &wait, &running, at(1)).await.unwrap().is_none());
 
     // A push moved the head: the wait follows it, and the old head's checks don't count.
-    assert!(
-        settle(&db, &wait, &observe(&answer("OPEN", B, RUNNING)))
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let open = waits::open(&db, s).await.unwrap();
-    let followed = open[0].pull().unwrap();
+    let wait = open_one(&db, s).await;
+    let moved = observe(&answer("OPEN", B, RUNNING));
+    assert!(settle(&db, &wait, &moved, at(2)).await.unwrap().is_none());
+    let wait = open_one(&db, s).await;
+    let followed = wait.pull().unwrap();
     assert_eq!(followed.head.as_deref(), Some(B));
     assert_eq!(followed.set_on.as_deref(), Some(A));
 
-    let ended = settle(&db, &open[0], &observe(&answer("OPEN", B, GREEN)))
+    // All passed: not yet, in case another workflow's checks are still to appear; read again once they've settled.
+    let green = observe(&answer("OPEN", B, GREEN));
+    assert!(settle(&db, &wait, &green, at(3)).await.unwrap().is_none());
+    let wait = open_one(&db, s).await;
+    assert_eq!(wait.pull_next_at, Some(at(3) + SETTLE));
+    assert!(settle(&db, &wait, &green, at(4)).await.unwrap().is_none());
+    let wait = open_one(&db, s).await;
+
+    let ended = settle(&db, &wait, &green, at(3) + SETTLE)
         .await
         .unwrap()
-        .expect("fires once all have passed");
+        .expect("fires once they've stayed passed");
     assert_eq!(ended.ended_how.as_deref(), Some("pull"));
     let fired = ended.fired.as_ref().unwrap();
     assert_eq!(fired["outcome"], "passed");
@@ -268,13 +285,47 @@ async fn a_wait_fires_once_its_checks_have_all_passed_on_the_head_it_moved_to(db
     assert!(notice.contains("https://github.com/o/r/pull/7"), "{notice}");
 
     // Once only.
-    assert!(
-        settle(&db, &open[0], &observe(&answer("OPEN", B, GREEN)))
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(settle(&db, &wait, &green, at(10)).await.unwrap().is_none());
     assert!(waits::open(&db, s).await.unwrap().is_empty());
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_check_that_appears_after_all_passed_holds_the_wait_off(db: PgPool) {
+    let s = session_on(&db, "dev", "o/r").await;
+    let wait = wait_on(&db, s, 7, "done", A).await;
+    let first = observe(&answer("OPEN", A, &GREEN[..1]));
+    assert!(settle(&db, &wait, &first, at(1)).await.unwrap().is_none());
+    // Another workflow published its check: running, so they must all pass again.
+    let wait = open_one(&db, s).await;
+    let more = observe(&answer(
+        "OPEN",
+        A,
+        &[GREEN[0], ["run", "images", "QUEUED", ""]],
+    ));
+    assert!(settle(&db, &wait, &more, at(2)).await.unwrap().is_none());
+    let wait = open_one(&db, s).await;
+    assert_eq!(wait.pull().unwrap().passed_at, None);
+    let all = observe(&answer(
+        "OPEN",
+        A,
+        &[GREEN[0], ["run", "images", "COMPLETED", "FAILURE"]],
+    ));
+    let ended = settle(&db, &wait, &all, at(3)).await.unwrap().unwrap();
+    assert_eq!(ended.fired.as_ref().unwrap()["outcome"], "failed");
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_read_older_than_the_last_applied_is_dropped(db: PgPool) {
+    let s = session_on(&db, "dev", "o/r").await;
+    let wait = wait_on(&db, s, 7, "failed", A).await;
+    // A read started at 2 saw A red, but one started at 3 that saw the push to B settled first.
+    let newer = observe(&answer("OPEN", B, RUNNING));
+    assert!(settle(&db, &wait, &newer, at(3)).await.unwrap().is_none());
+    let stale = observe(&answer("OPEN", A, ONE_RED));
+    assert!(settle(&db, &wait, &stale, at(2)).await.unwrap().is_none());
+    let wait = open_one(&db, s).await;
+    assert_eq!(wait.pull().unwrap().head.as_deref(), Some(B));
+    assert_eq!(wait.pull_read_at, Some(at(3)));
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
@@ -285,10 +336,10 @@ async fn a_wait_fires_on_a_red_check_once_the_rest_finish_or_at_once(db: PgPool)
 
     let early = observe(&answer("OPEN", A, RED_WHILE_RUNNING));
     assert!(
-        settle(&db, &done, &early).await.unwrap().is_none(),
+        settle(&db, &done, &early, at(1)).await.unwrap().is_none(),
         "waits for the rest"
     );
-    let ended = settle(&db, &failed, &early)
+    let ended = settle(&db, &failed, &early, at(1))
         .await
         .unwrap()
         .expect("fires at the first failure");
@@ -303,10 +354,11 @@ async fn a_wait_fires_on_a_red_check_once_the_rest_finish_or_at_once(db: PgPool)
     );
     assert!(!notice.contains("moved"), "{notice}");
 
-    let ended = settle(&db, &done, &observe(&answer("OPEN", A, ONE_RED)))
+    let done = waits::open(&db, s).await.unwrap().remove(0);
+    let ended = settle(&db, &done, &observe(&answer("OPEN", A, ONE_RED)), at(2))
         .await
         .unwrap()
-        .expect("fires once all have finished");
+        .expect("a failure fires at once, once all have finished");
     assert_eq!(ended.fired.as_ref().unwrap()["outcome"], "failed");
     let notice = ended.notice.as_deref().unwrap();
     assert!(

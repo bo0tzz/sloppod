@@ -4,8 +4,16 @@
 //! suite is per workflow, so "all checks done" is no one webhook event: the runtime reads the pull request's checks
 //! again at each delivery about its checks or its head, and every [`EVERY`] besides, since webhooks get missed. It reads
 //! the head commit afresh each time, so a push that moves the head has the wait follow the new one.
+//!
+//! GitHub publishes each workflow's checks as that workflow starts, so a read can see every check passed while another
+//! workflow's are yet to appear: all passing fires the wait only once they still do [`SETTLE`] later. Reads are
+//! ordered by when they started, on the database's clock; one that started before the last applied is dropped, so a
+//! slow read of an old head can't fire the wait after it moved on.
+
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use futures::StreamExt;
 use serde_json::{Value, json};
 use sloppod_contracts::same_repo;
 use sloppod_db::waits::{self, WaitRow};
@@ -17,8 +25,14 @@ use crate::{AppState, db};
 
 /// How often a waiting pull request's checks are read again, whatever the webhook delivers.
 pub const EVERY: chrono::Duration = chrono::Duration::minutes(5);
+/// How long every check on a head must have stayed passed before that fires the wait.
+pub const SETTLE: chrono::Duration = chrono::Duration::minutes(2);
+/// How often due reads are looked for.
+const TICK: Duration = Duration::from_secs(30);
 /// How many waits' pull requests are read at one tick at most; the rest are read at the next.
 const PER_TICK: i64 = 50;
+/// How many are read at once.
+const CONCURRENCY: usize = 4;
 /// How many checks a notice lists; the rest are counted.
 const LISTED: usize = 50;
 
@@ -179,6 +193,7 @@ pub fn parse(given: &Value) -> Result<WaitPull, String> {
         checks: checks.to_owned(),
         head: None,
         set_on: None,
+        passed_at: None,
     })
 }
 
@@ -214,10 +229,15 @@ async fn read(state: &AppState, session: &db::SessionRow, pull: &WaitPull) -> an
     Ok(observe(found))
 }
 
-/// What `wait_for` does with `pull`: the pull request to follow, from its head commit now, or, when its checks have
-/// already come out, what `wait_for` answers instead of setting the wait.
+/// What `wait_for` does with `pull`: the pull request to follow from its head commit now, with when that read started
+/// and when its checks are read next, or, when they have already failed or the pull request closed, what `wait_for`
+/// answers instead of setting the wait.
 pub enum Prepared {
-    Follow(WaitPull),
+    Follow {
+        pull: WaitPull,
+        read_at: DateTime<Utc>,
+        next_at: DateTime<Utc>,
+    },
     Already(String),
 }
 
@@ -233,21 +253,32 @@ pub async fn prepare(
             pull.repo
         ));
     }
+    let read_at = waits::clock(&state.db)
+        .await
+        .map_err(sloppod_base::api_error::failure_message)?;
     let seen = read(state, session, &pull).await.map_err(|e| {
         format!(
             "couldn't read the checks of {}#{}: {e}",
             pull.repo, pull.number
         )
     })?;
-    if let Some(verdict) = verdict(&seen, &pull.checks) {
+    let verdict = verdict(&seen, &pull.checks);
+    if let Some(verdict @ (Verdict::Failed | Verdict::Closed)) = verdict {
         return Ok(Prepared::Already(format!(
             "No wait set: {} If you meant to wait on something else too, set the wait without `pull`.",
             outcome(&pull, &seen, verdict)
         )));
     }
+    // All passed already: the wait fires once they still have a little later.
+    let passed = verdict == Some(Verdict::Passed);
+    pull.passed_at = passed.then(|| read_at.to_rfc3339());
     pull.head = Some(seen.head.clone());
     pull.set_on = Some(seen.head);
-    Ok(Prepared::Follow(pull))
+    Ok(Prepared::Follow {
+        pull,
+        read_at,
+        next_at: read_at + if passed { SETTLE } else { EVERY },
+    })
 }
 
 /// The pull request a wait follows, as `wait_for` and `list_waits` say it.
@@ -332,20 +363,52 @@ fn outcome(pull: &WaitPull, seen: &Seen, verdict: Verdict) -> String {
     )
 }
 
-/// Follows a wait's pull request to what was `seen` of it: notes a head that moved, and ends the wait with its notice
-/// once its checks have come out. `None` while they haven't, or once the wait ended otherwise.
-pub async fn settle(db: &PgPool, wait: &WaitRow, seen: &Seen) -> sqlx::Result<Option<WaitRow>> {
+/// Applies to a wait what was `seen` of its pull request by a read that started at `read_at`: the head it follows, when
+/// all its checks were first seen passed, and, once they've come out, the wait's end with its notice. All passing
+/// fires it only once they still do [`SETTLE`] after they were first seen to. `None` while they haven't come out, once
+/// the wait ended otherwise, or when a read that started later was applied first.
+pub async fn settle(
+    db: &PgPool,
+    wait: &WaitRow,
+    seen: &Seen,
+    read_at: DateTime<Utc>,
+) -> sqlx::Result<Option<WaitRow>> {
     let Some(mut pull) = wait.pull() else {
         return Ok(None);
     };
     if pull.head.as_deref() != Some(seen.head.as_str()) {
-        let Some(followed) = waits::follow_head(db, wait.id, &seen.head).await? else {
-            return Ok(None);
-        };
         tracing::info!(wait = %wait.id, head = %seen.head, "a waiting pull request's head moved");
-        pull = followed.pull().unwrap_or(pull);
+        pull.head = Some(seen.head.clone());
+        pull.passed_at = None;
     }
-    let Some(verdict) = verdict(seen, &pull.checks) else {
+    let mut verdict = verdict(seen, &pull.checks);
+    let mut next_at = None;
+    if verdict == Some(Verdict::Passed) {
+        let since = pull
+            .passed_at
+            .as_deref()
+            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.with_timezone(&Utc));
+        match since {
+            Some(since) if read_at - since >= SETTLE => {}
+            Some(since) => {
+                verdict = None;
+                next_at = Some(since + SETTLE);
+            }
+            None => {
+                verdict = None;
+                pull.passed_at = Some(read_at.to_rfc3339());
+                next_at = Some(read_at + SETTLE);
+            }
+        }
+    } else {
+        // A check that appeared, or ran again, since: they have to pass again.
+        pull.passed_at = None;
+    }
+    let Some(observed) = waits::observe_pull(db, wait.id, read_at, &pull, next_at).await? else {
+        return Ok(None);
+    };
+    let Some(verdict) = verdict else {
         return Ok(None);
     };
     let fired = json!({
@@ -356,19 +419,11 @@ pub async fn settle(db: &PgPool, wait: &WaitRow, seen: &Seen) -> sqlx::Result<Op
     });
     let notice = format!(
         "sloppod: your wait {} (\"{}\") fired: {}\nThe wait is over; set a new one with `wait_for` if you still need to wait.",
-        wait.id,
-        wait.reason,
+        observed.id,
+        observed.reason,
         outcome(&pull, seen, verdict)
     );
-    waits::end(
-        db,
-        wait.session_id,
-        wait.id,
-        "pull",
-        Some(&fired),
-        Some(&notice),
-    )
-    .await
+    waits::end_pull(db, wait.id, read_at, &fired, &notice).await
 }
 
 /// Reads a wait's pull request again and follows it, telling its session if that fired the wait; not while its
@@ -385,6 +440,13 @@ async fn reread(state: &AppState, wait: &WaitRow) {
             return;
         }
     };
+    let read_at = match waits::clock(&state.db).await {
+        Ok(at) => at,
+        Err(e) => {
+            tracing::warn!(wait = %wait.id, error = %e, "reading the database's clock");
+            return;
+        }
+    };
     let seen = match read(state, &session, &pull).await {
         Ok(seen) => seen,
         Err(e) => {
@@ -392,24 +454,32 @@ async fn reread(state: &AppState, wait: &WaitRow) {
             return;
         }
     };
-    match settle(&state.db, wait, &seen).await {
+    match settle(&state.db, wait, &seen, read_at).await {
         Ok(Some(ended)) => super::fired(state, &ended).await,
         Ok(None) => {}
         Err(e) => tracing::warn!(wait = %wait.id, error = %e, "following a waiting pull request"),
     }
 }
 
-/// Reads the pull requests of the waits that are due, every [`EVERY`].
-pub async fn read_due(state: &AppState, now: DateTime<Utc>) {
-    let due = match waits::take_due_pulls(&state.db, now, EVERY, PER_TICK).await {
-        Ok(due) => due,
-        Err(e) => {
-            tracing::warn!(error = %e, "taking the waiting pull requests due to be read");
-            return;
-        }
-    };
-    for wait in due {
-        reread(state, &wait).await;
+/// Reads the pull requests of the waits that are due, every [`TICK`], a few at once: apart from the timers' loop, so
+/// a slow GitHub holds up neither timers nor notices.
+pub async fn run(state: AppState) {
+    let mut every = tokio::time::interval(TICK);
+    loop {
+        every.tick().await;
+        let due = match waits::take_due_pulls(&state.db, Utc::now(), EVERY, PER_TICK).await {
+            Ok(due) => due,
+            Err(e) => {
+                tracing::warn!(error = %e, "taking the waiting pull requests due to be read");
+                continue;
+            }
+        };
+        futures::stream::iter(due)
+            .for_each_concurrent(CONCURRENCY, |wait| {
+                let state = &state;
+                async move { reread(state, &wait).await }
+            })
+            .await;
     }
 }
 
