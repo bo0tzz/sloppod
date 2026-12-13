@@ -1,0 +1,360 @@
+use chrono::Duration as Span;
+use sloppod_contracts::Grant;
+use uuid::Uuid;
+
+use super::*;
+
+const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// A pull request as [`QUERY`] answers it: its head and the checks on it, each `[kind, name, status, conclusion]`, kind
+/// `run` for a check run (status and conclusion as GitHub has them) or `status` for a commit status (its state as
+/// status).
+fn answer(state: &str, head: &str, checks: &[[&str; 4]]) -> Value {
+    let nodes: Vec<Value> = checks
+        .iter()
+        .map(|[kind, name, status, conclusion]| match *kind {
+            "status" => json!({"__typename": "StatusContext", "context": name, "state": status}),
+            _ => json!({
+                "__typename": "CheckRun",
+                "name": name,
+                "status": status,
+                "conclusion": if conclusion.is_empty() { Value::Null } else { json!(conclusion) },
+            }),
+        })
+        .collect();
+    let rollup = if nodes.is_empty() {
+        Value::Null
+    } else {
+        json!({"contexts": {"totalCount": nodes.len(), "nodes": nodes}})
+    };
+    json!({
+        "state": state,
+        "url": "https://github.com/o/r/pull/7",
+        "headRefOid": head,
+        "commits": {"nodes": [{"commit": {"oid": head, "statusCheckRollup": rollup}}]},
+    })
+}
+
+const GREEN: &[[&str; 4]] = &[
+    ["run", "test", "COMPLETED", "SUCCESS"],
+    ["run", "docs", "COMPLETED", "SKIPPED"],
+    ["status", "ci/external", "SUCCESS", ""],
+];
+const ONE_RED: &[[&str; 4]] = &[
+    ["run", "test", "COMPLETED", "FAILURE"],
+    ["run", "lint", "COMPLETED", "SUCCESS"],
+];
+const RUNNING: &[[&str; 4]] = &[
+    ["run", "test", "IN_PROGRESS", ""],
+    ["run", "lint", "COMPLETED", "SUCCESS"],
+];
+const RED_WHILE_RUNNING: &[[&str; 4]] = &[
+    ["run", "test", "COMPLETED", "TIMED_OUT"],
+    ["run", "images", "QUEUED", ""],
+];
+
+#[test]
+fn checks_come_out_once_all_have_finished() {
+    let seen = observe(&answer("OPEN", A, GREEN));
+    assert_eq!(seen.head, A);
+    assert_eq!(seen.checks.len(), 3);
+    assert_eq!(seen.checks[1].outcome, "skipped");
+    assert_eq!(verdict(&seen, "done"), Some(Verdict::Passed));
+    assert_eq!(verdict(&seen, "failed"), Some(Verdict::Passed));
+
+    let red = observe(&answer("OPEN", A, ONE_RED));
+    assert_eq!(verdict(&red, "done"), Some(Verdict::Failed));
+
+    let running = observe(&answer("OPEN", A, RUNNING));
+    assert_eq!(running.checks[0].outcome, "in_progress");
+    assert_eq!(verdict(&running, "done"), None);
+    assert_eq!(verdict(&running, "failed"), None);
+
+    // `failed` fires at the first failure; `done` waits for the rest.
+    let early = observe(&answer("OPEN", A, RED_WHILE_RUNNING));
+    assert_eq!(verdict(&early, "done"), None);
+    assert_eq!(verdict(&early, "failed"), Some(Verdict::Failed));
+
+    // A pending status is still running; one that errored failed.
+    let pending = observe(&answer(
+        "OPEN",
+        A,
+        &[["status", "ci/external", "PENDING", ""]],
+    ));
+    assert_eq!(verdict(&pending, "done"), None);
+    let errored = observe(&answer(
+        "OPEN",
+        A,
+        &[["status", "ci/external", "ERROR", ""]],
+    ));
+    assert_eq!(verdict(&errored, "done"), Some(Verdict::Failed));
+
+    // No checks yet: CI may not have started on the head.
+    let none = observe(&answer("OPEN", A, &[]));
+    assert!(none.checks.is_empty());
+    assert_eq!(verdict(&none, "done"), None);
+
+    // More checks than were read: not all known to have finished.
+    let mut many = answer("OPEN", A, GREEN);
+    many["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["totalCount"] =
+        json!(150);
+    let many = observe(&many);
+    assert!(many.partial);
+    assert_eq!(verdict(&many, "done"), None);
+
+    // Merged or closed ends it, whatever runs.
+    let merged = observe(&answer("MERGED", A, RUNNING));
+    assert_eq!(verdict(&merged, "done"), Some(Verdict::Closed));
+}
+
+#[test]
+fn reads_what_wait_for_is_given_as_pull() {
+    let pull = parse(&json!({"repo": " o/r ", "number": 7})).unwrap();
+    assert_eq!(
+        (pull.repo.as_str(), pull.number, pull.checks.as_str()),
+        ("o/r", 7, "done")
+    );
+    assert_eq!(
+        parse(&json!({"repo": "o/r", "number": "7", "checks": "failed"}))
+            .unwrap()
+            .checks,
+        "failed"
+    );
+    for wrong in [
+        json!({"repo": "o/r"}),
+        json!({"repo": "o/r", "number": 0}),
+        json!({"repo": "not a repo", "number": 7}),
+        json!({"repo": "o/r", "number": 7, "checks": "green"}),
+        json!("o/r#7"),
+    ] {
+        assert!(parse(&wrong).is_err(), "{wrong}");
+    }
+}
+
+#[test]
+fn deliveries_about_checks_or_the_head_touch_pull_requests() {
+    let suite = json!({"action": "completed", "check_suite": {"head_sha": A.to_uppercase(), "pull_requests": [{"number": 7}]}});
+    assert_eq!(
+        touches("check_suite", &suite),
+        Some((vec![7], vec![A.to_owned()]))
+    );
+    let run = json!({"action": "completed", "check_run": {"head_sha": A, "pull_requests": []}});
+    assert_eq!(
+        touches("check_run", &run),
+        Some((vec![], vec![A.to_owned()]))
+    );
+    let workflow = json!({"action": "completed", "workflow_run": {"head_sha": A, "pull_requests": [{"number": 8}]}});
+    assert_eq!(
+        touches("workflow_run", &workflow),
+        Some((vec![8], vec![A.to_owned()]))
+    );
+    let push = json!({"action": "synchronize", "pull_request": {"number": 7}});
+    assert_eq!(touches("pull_request", &push), Some((vec![7], vec![])));
+    let status = json!({"state": "success", "sha": A});
+    assert_eq!(
+        touches("status", &status),
+        Some((vec![], vec![A.to_owned()]))
+    );
+
+    let started = json!({"action": "requested", "check_suite": {"head_sha": A}});
+    assert_eq!(touches("check_suite", &started), None);
+    assert_eq!(
+        touches("status", &json!({"state": "pending", "sha": A})),
+        None
+    );
+    assert_eq!(
+        touches(
+            "pull_request",
+            &json!({"action": "labeled", "pull_request": {"number": 7}})
+        ),
+        None
+    );
+    assert_eq!(touches("issues", &json!({"action": "closed"})), None);
+}
+
+async fn session_on(db: &PgPool, owner: &str, repo: &str) -> Uuid {
+    let id = sloppod_db::test_util::session(db, owner).await;
+    db::add_grant(
+        db,
+        id,
+        &Grant::new("repo", json!({"repo": repo, "access": "ro"})),
+    )
+    .await
+    .unwrap();
+    id
+}
+
+async fn wait_on(db: &PgPool, session: Uuid, number: u64, checks: &str, head: &str) -> WaitRow {
+    let pull = WaitPull {
+        repo: "o/r".into(),
+        number,
+        checks: checks.into(),
+        head: Some(head.into()),
+        set_on: Some(head.into()),
+    };
+    waits::insert_with(
+        db,
+        session,
+        &format!("CI on #{number}"),
+        Utc::now() + Span::days(1),
+        &[],
+        None,
+        Some(&waits::NewPull {
+            pull: &pull,
+            next_at: Utc::now() + EVERY,
+        }),
+    )
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_wait_fires_once_its_checks_have_all_passed_on_the_head_it_moved_to(db: PgPool) {
+    let s = session_on(&db, "dev", "o/r").await;
+    let wait = wait_on(&db, s, 7, "done", A).await;
+    assert_eq!(wait.to_api().pull.unwrap().head.as_deref(), Some(A));
+
+    // Still running: nothing.
+    assert!(
+        settle(&db, &wait, &observe(&answer("OPEN", A, RUNNING)))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // A push moved the head: the wait follows it, and the old head's checks don't count.
+    assert!(
+        settle(&db, &wait, &observe(&answer("OPEN", B, RUNNING)))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let open = waits::open(&db, s).await.unwrap();
+    let followed = open[0].pull().unwrap();
+    assert_eq!(followed.head.as_deref(), Some(B));
+    assert_eq!(followed.set_on.as_deref(), Some(A));
+
+    let ended = settle(&db, &open[0], &observe(&answer("OPEN", B, GREEN)))
+        .await
+        .unwrap()
+        .expect("fires once all have passed");
+    assert_eq!(ended.ended_how.as_deref(), Some("pull"));
+    let fired = ended.fired.as_ref().unwrap();
+    assert_eq!(fired["outcome"], "passed");
+    assert_eq!(fired["head"], B);
+    assert_eq!(
+        fired["checks"][2],
+        json!({"name": "ci/external", "outcome": "success"})
+    );
+    let notice = ended.notice.as_deref().unwrap();
+    assert!(
+        notice.contains(&wait.id.to_string()) && notice.contains("CI on #7"),
+        "{notice}"
+    );
+    assert!(
+        notice.contains(&format!("at its head commit {B}")),
+        "{notice}"
+    );
+    assert!(notice.contains("moved its head from aaaaaaa"), "{notice}");
+    assert!(
+        notice.contains(" passed: all 3 checks finished and none failed"),
+        "{notice}"
+    );
+    assert!(
+        notice.contains("- test: success\n- docs: skipped\n- ci/external: success"),
+        "{notice}"
+    );
+    assert!(notice.contains("https://github.com/o/r/pull/7"), "{notice}");
+
+    // Once only.
+    assert!(
+        settle(&db, &open[0], &observe(&answer("OPEN", B, GREEN)))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(waits::open(&db, s).await.unwrap().is_empty());
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_wait_fires_on_a_red_check_once_the_rest_finish_or_at_once(db: PgPool) {
+    let s = session_on(&db, "dev", "o/r").await;
+    let done = wait_on(&db, s, 7, "done", A).await;
+    let failed = wait_on(&db, s, 8, "failed", A).await;
+
+    let early = observe(&answer("OPEN", A, RED_WHILE_RUNNING));
+    assert!(
+        settle(&db, &done, &early).await.unwrap().is_none(),
+        "waits for the rest"
+    );
+    let ended = settle(&db, &failed, &early)
+        .await
+        .unwrap()
+        .expect("fires at the first failure");
+    let notice = ended.notice.as_deref().unwrap();
+    assert!(
+        notice.contains(" failed: 1 of 2 failed (test), and 1 still run"),
+        "{notice}"
+    );
+    assert!(
+        notice.contains("- test: timed_out\n- images: queued"),
+        "{notice}"
+    );
+    assert!(!notice.contains("moved"), "{notice}");
+
+    let ended = settle(&db, &done, &observe(&answer("OPEN", A, ONE_RED)))
+        .await
+        .unwrap()
+        .expect("fires once all have finished");
+    assert_eq!(ended.fired.as_ref().unwrap()["outcome"], "failed");
+    let notice = ended.notice.as_deref().unwrap();
+    assert!(
+        notice.contains(" failed: 1 of 2 failed (test)."),
+        "{notice}"
+    );
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_delivery_reads_the_pull_requests_it_names_or_whose_head_it_is_on(db: PgPool) {
+    let s = session_on(&db, "dev", "o/r").await;
+    let seven = wait_on(&db, s, 7, "done", A).await;
+    let eight = wait_on(&db, s, 8, "done", B).await;
+    let theirs = session_on(&db, "someone-else", "o/r").await;
+    wait_on(&db, theirs, 7, "done", A).await;
+    let delivery = |owners: &[&str], kind: &str, payload: Value| Delivery {
+        owners: owners.iter().map(|o| (*o).to_owned()).collect(),
+        kind: kind.into(),
+        payload,
+    };
+    let ids = |waits: Vec<WaitRow>| waits.iter().map(|w| w.id).collect::<Vec<_>>();
+
+    let by_number = json!({"action": "completed", "repository": {"full_name": "O/R"},
+        "check_suite": {"head_sha": "c".repeat(40), "pull_requests": [{"number": 7}]}});
+    assert_eq!(
+        ids(touched(&db, &delivery(&["dev"], "check_suite", by_number.clone())).await),
+        [seven.id]
+    );
+    // A fork's pull request isn't named: its head commit is.
+    let by_head = json!({"action": "completed", "repository": {"full_name": "o/r"},
+        "workflow_run": {"head_sha": B, "pull_requests": []}});
+    assert_eq!(
+        ids(touched(&db, &delivery(&["dev"], "workflow_run", by_head)).await),
+        [eight.id]
+    );
+
+    let mut elsewhere = by_number.clone();
+    elsewhere["repository"]["full_name"] = json!("o/other");
+    assert!(
+        touched(&db, &delivery(&["dev"], "check_suite", elsewhere))
+            .await
+            .is_empty()
+    );
+    let mut started = by_number;
+    started["action"] = json!("requested");
+    assert!(
+        touched(&db, &delivery(&["dev"], "check_suite", started))
+            .await
+            .is_empty()
+    );
+}

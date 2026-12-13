@@ -260,6 +260,8 @@ export type Wait = {
   created_at: string;
   /** A wasm module of the agent's the runtime runs every so often, which ends the wait once a run says to wake. */
   check?: WaitCheck;
+  /** A pull request whose checks end the wait once they've all finished (`done`), or at the first failure (`failed`). */
+  pull?: { repo: string; number: number; checks: 'done' | 'failed'; head?: string; set_on?: string };
 };
 
 export type WaitCheck = {

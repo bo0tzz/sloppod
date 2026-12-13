@@ -1,4 +1,5 @@
-//! Sessions' waits (#72, ADR 5): what `wait_for` sets, until a time, a GitHub event or a check ends it.
+//! Sessions' waits (#72, ADR 5): what `wait_for` sets, until a time, a GitHub event, a pull request's checks or a
+//! check ends it.
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -38,6 +39,9 @@ pub struct WaitRow {
     /// told under.
     pub claimed_by: Option<Uuid>,
     pub claim: i64,
+    /// For one on a pull request's checks: which, and the head commit it follows; and when they're read next.
+    pull: Option<Value>,
+    pub pull_next_at: Option<DateTime<Utc>>,
 }
 
 impl WaitRow {
@@ -47,6 +51,12 @@ impl WaitRow {
 
     pub fn check_runs(&self) -> Vec<api::WaitCheckRun> {
         serde_json::from_value(self.check_runs.clone()).unwrap_or_default()
+    }
+
+    pub fn pull(&self) -> Option<api::WaitPull> {
+        self.pull
+            .clone()
+            .and_then(|pull| serde_json::from_value(pull).ok())
     }
 
     pub fn to_api(&self) -> api::Wait {
@@ -68,12 +78,13 @@ impl WaitRow {
                 failures: self.check_failures.max(0) as u32,
                 runs: self.check_runs(),
             }),
+            pull: self.pull(),
         }
     }
 }
 
 const COLUMNS: &str = "id, session_id, reason, until, events, created_at, ended_at, ended_how, fired, notice, notified_at, \
-     check_every_secs, check_config, check_next_at, check_runs, check_failures, claimed_by, claim";
+     check_every_secs, check_config, check_next_at, check_runs, check_failures, claimed_by, claim, pull, pull_next_at";
 
 /// A check a wait is set with: its module, how often it runs, what it's given, and its first run, which `wait_for`
 /// made as it set the wait.
@@ -93,12 +104,31 @@ pub async fn insert(
     events: &[api::WaitEvent],
     check: Option<&NewCheck<'_>>,
 ) -> sqlx::Result<WaitRow> {
+    insert_with(db, session, reason, until, events, check, None).await
+}
+
+/// A wait's pull request, and when its checks are read next.
+pub struct NewPull<'a> {
+    pub pull: &'a api::WaitPull,
+    pub next_at: DateTime<Utc>,
+}
+
+/// [`insert`], with a pull request whose checks also end the wait.
+pub async fn insert_with(
+    db: &PgPool,
+    session: Uuid,
+    reason: &str,
+    until: DateTime<Utc>,
+    events: &[api::WaitEvent],
+    check: Option<&NewCheck<'_>>,
+    pull: Option<&NewPull<'_>>,
+) -> sqlx::Result<WaitRow> {
     let events = serde_json::to_value(events).expect("wait events serialize");
     let mut tx = db.begin().await?;
     let wait: WaitRow = sqlx::query_as(AssertSqlSafe(format!(
         "insert into session_waits (id, session_id, reason, until, events, check_every_secs, check_config, \
-           check_next_at, check_runs, check_failures) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, coalesce($9, '[]'::jsonb), $10) returning {COLUMNS}"
+           check_next_at, check_runs, check_failures, pull, pull_next_at) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, coalesce($9, '[]'::jsonb), $10, $11, $12) returning {COLUMNS}"
     )))
     .bind(Uuid::now_v7())
     .bind(session)
@@ -110,6 +140,8 @@ pub async fn insert(
     .bind(check.map(|c| c.next_at))
     .bind(check.map(|c| Value::Array(vec![serde_json::to_value(c.first_run).expect("a run serializes")])))
     .bind(check.map_or(0, |c| i32::from(c.first_run.error.is_some())))
+    .bind(pull.map(|p| serde_json::to_value(p.pull).expect("a pull request serializes")))
+    .bind(pull.map(|p| p.next_at))
     .fetch_one(&mut *tx)
     .await?;
     if let Some(check) = check {
@@ -174,6 +206,61 @@ pub async fn record_check(
     .bind(serde_json::to_value(run).expect("a run serializes"))
     .bind(RUNS_KEPT)
     .bind(run.error.is_some())
+    .fetch_optional(db)
+    .await
+}
+
+/// Takes the open waits on a pull request's checks that are due to be read by `now`, at most `limit` of them, setting
+/// each one's next read `every` later; not those of deleted sessions. Another runtime taking them at once takes others.
+pub async fn take_due_pulls(
+    db: &PgPool,
+    now: DateTime<Utc>,
+    every: chrono::Duration,
+    limit: i64,
+) -> sqlx::Result<Vec<WaitRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "update session_waits set pull_next_at = $1 + make_interval(secs => $2) \
+         where id in (select id from session_waits w where ended_at is null and pull_next_at <= $1 \
+           and exists (select 1 from sessions s where s.id = w.session_id and s.deleted_at is null) \
+           order by pull_next_at limit $3 for update skip locked) \
+         returning {COLUMNS}"
+    )))
+    .bind(now)
+    .bind(every.num_seconds() as f64)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// The open waits on the checks of a pull request of `repo`, of sessions owned by one of `owners`: what a delivery
+/// about the repository's checks from those owners' GitHub Apps has their checks read again for.
+pub async fn on_pulls(db: &PgPool, owners: &[String], repo: &str) -> sqlx::Result<Vec<WaitRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {} from session_waits w join sessions s on s.id = w.session_id \
+         where w.ended_at is null and w.pull is not null and s.owner = any($1) and s.deleted_at is null \
+           and lower(w.pull->>'repo') = lower($2) \
+         order by w.created_at",
+        COLUMNS
+            .split(", ")
+            .map(|c| format!("w.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )))
+    .bind(owners)
+    .bind(repo)
+    .fetch_all(db)
+    .await
+}
+
+/// Notes the head commit open wait `id` follows on its pull request, once a push has moved it; `None` once the wait
+/// has ended.
+pub async fn follow_head(db: &PgPool, id: Uuid, head: &str) -> sqlx::Result<Option<WaitRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "update session_waits set pull = jsonb_set(pull, '{{head}}', to_jsonb($2::text)) \
+         where id = $1 and ended_at is null and pull is not null returning {COLUMNS}"
+    )))
+    .bind(id)
+    .bind(head)
     .fetch_optional(db)
     .await
 }

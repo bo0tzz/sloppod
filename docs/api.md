@@ -1872,8 +1872,8 @@ An image in a tool's output (the agent's own Read tool reading a screenshot, say
 
 ### Waits
 
-A session waits for a time, a GitHub event or a check ([#72](https://github.com/bo0tzz/sloppod/issues/72), [ADR 5](adr/0005-park-and-wake.md)).
-Its agent sets a **wait** with sloppod's `wait_for {reason, until?, events?, check?}` tool, offered to work sessions and sub-sessions, not reviewers:
+A session waits for a time, a GitHub event, a pull request's checks or a check ([#72](https://github.com/bo0tzz/sloppod/issues/72), [ADR 5](adr/0005-park-and-wake.md)).
+Its agent sets a **wait** with sloppod's `wait_for {reason, until?, events?, pull?, check?}` tool, offered to work sessions and sub-sessions, not reviewers:
 
 - `reason` is what it waits for, one line up to 300 characters, shown to the user.
 - `until` is when the wait's timer runs out: an RFC 3339 time, or a duration from now (`45s`, `30m`, `2h`, `3d`, `1w`).
@@ -1883,6 +1883,7 @@ Its agent sets a **wait** with sloppod's `wait_for {reason, until?, events?, che
   `filter` is a [CEL](https://cel.dev) expression on the delivery's `payload` (and `event`, its name), e.g. `payload.action == 'completed' && payload.workflow_run.name == 'deploy'`, up to 1000 characters; one that doesn't compile is refused.
   CEL rather than jq because CEL always terminates: these expressions are written by agents and evaluated in the runtime on every matching delivery (each gets 100 ms at most).
   A filter that fails on a delivery, e.g. on a field its payload lacks, doesn't hold.
+- `pull` is `{repo, number, checks?}`: a pull request whose checks end the wait, whoever opened it (Renovate's too), in a repository the session holds a grant for; see "Pull requests' checks" below.
 - `check` is `{module, every, config?}`, for what sends no webhook (an upstream project's release, a package's version on a registry, an endpoint turning healthy): see "Checks" below.
 
 The conditions of one wait are alternatives: the first to fire ends it.
@@ -1926,6 +1927,19 @@ A check is a WebAssembly module of the session's that the runtime runs on a sche
   Each run is a `sloppod.session.wait` event (`check_ran` or `check_failed_run`).
 - [docs/wait-checks.md](wait-checks.md) is the agent's side: building a module with `extism-js` or `extism-pdk` in the session's pod, and an example.
 
+**Pull requests' checks.**
+`pull: {repo, number, checks?}` fires once every check run and commit status on the pull request's head commit has finished (`checks: "done"`, the default), or already at the first that fails (`checks: "failed"`, which otherwise fires once all have passed).
+A check suite is per workflow, so "all checks finished" is no one webhook event: the runtime reads the pull request's checks itself, through GitHub's GraphQL `statusCheckRollup`, as whoever the session acts as on the repository (ADR 29).
+It reads them as the wait is set, again at each delivery from the owner's GitHub App that may have changed them (a `check_suite`, `check_run` or `workflow_run` that `completed`, a `status` that isn't `pending`, a `pull_request` that was `synchronize`d, `closed` or `reopened`) naming the pull request or on the head commit it follows, and every 5 minutes besides, since webhooks get missed.
+Each read takes the head commit afresh, so a push that moves the head has the wait follow the new one; the old head's checks no longer count.
+- A check run counts as finished once its status is `completed`, and as failed when its conclusion is `failure`, `timed_out`, `cancelled`, `startup_failure` or `action_required` (`success`, `neutral`, `skipped` and `stale` don't fail); a status counts while `pending` or `expected`, and fails as `failure` or `error`.
+- A head commit with no checks yet doesn't fire it, since CI may not have started on it; nor does one with more than the 100 checks a read takes, unless one of those fails (`checks: "failed"`): the timer covers both.
+- A pull request merged or closed fires it too, saying so.
+- It ends as `ended: "pull"`, with a notice that asks the agent to act: the pull request and its URL, the head commit, `passed` or `failed` (or `merged`, `closed`), how many failed and still run, whether a push moved the head since the wait was set, and each check's name and outcome (its conclusion, or its status while it runs), up to 50.
+- If the checks have already come out as the wait is set, `wait_for` sets no wait and answers with that outcome.
+- `wait_for` refuses a repository the session holds no grant for, or a pull request it can't read.
+  The wait's `pull` (below) shows the head commit it follows.
+
 **Parking.**
 After `wait_for`, a session parks (`waiting`) once it has been quiet for a minute (by default; `SLOPPOD_WAIT_PARK_AFTER`) with a wait open: idle, nothing queued, no permission request open and none of its commands running.
 An open question or a pending proposal doesn't hold it up, since their outcomes wake it anyway.
@@ -1946,13 +1960,20 @@ type Wait = {
   events: { event: string; repo: string; filter?: string }[];
   created_at: string;
   ended_at?: string;    // for one that has ended
-  ended?: "time" | "event" | "check" | "check_failed" | "stopped" | "ended" | "archived"; // how: its timer, an event, its check saying to wake or failing three runs in a row, the agent, the user, or archiving
+  ended?: "time" | "event" | "check" | "check_failed" | "pull" | "stopped" | "ended" | "archived"; // how: its timer, an event, its check saying to wake or failing three runs in a row, its pull request's checks coming out, the agent, the user, or archiving
   check?: {
     every_secs: number;
     config: unknown;   // the module's input
     next_at?: string;  // when it runs next, for an open wait
     failures: number;  // runs failed in a row
     runs: { at: string; wake: boolean; note?: string; error?: string }[]; // the latest first, up to 10
+  };
+  pull?: {
+    repo: string;
+    number: number;
+    checks: "done" | "failed";
+    head?: string;     // the head commit it follows, as last read
+    set_on?: string;   // the head commit it had when the wait was set
   };
 };
 ```

@@ -90,6 +90,15 @@
             {/each}
           </ul>
         {/if}
+        {#if wait.pull}
+          {@const pull = wait.pull}
+          <p class="text-muted text-xs break-words" data-testid="wait-pull">
+            {wait.events.length > 0 ? 'or the' : 'The'} checks of {pull.repo}#{pull.number}{#if pull.head}{' at '}<code
+                >{pull.head.slice(0, 7)}</code
+              >{/if}
+            {pull.checks === 'failed' ? 'failing, or all passing' : 'all finishing'}
+          </p>
+        {/if}
         {#if wait.check}
           {@const check = wait.check}
           <div class="text-muted flex flex-col gap-0.5 text-xs" data-testid="wait-check">
@@ -112,7 +121,7 @@
         {/if}
         <div class="flex items-center justify-between gap-2">
           <time class="text-muted text-xs" datetime={wait.until} title={until.title} data-testid="wait-until">
-            {wait.events.length > 0 || wait.check ? 'or until' : 'until'}
+            {wait.events.length > 0 || wait.check || wait.pull ? 'or until' : 'until'}
             {until.label}
           </time>
           <Button
