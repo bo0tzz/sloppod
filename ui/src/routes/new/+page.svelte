@@ -10,7 +10,7 @@
   import ChatHeader from '#lib/components/ChatHeader.svelte';
   import AttachmentList from '#lib/components/AttachmentList.svelte';
   import Composer from '#lib/components/Composer.svelte';
-  import ImagePicker from '#lib/components/ImagePicker.svelte';
+  import FilePicker from '#lib/components/FilePicker.svelte';
   import { app } from '#lib/app-connection.svelte.ts';
   import { Attachments } from '#lib/attachments.svelte.ts';
   import StartingCard, { type OwnCapability, type RepoRow, type TokenChoice } from '#lib/components/StartingCard.svelte';
@@ -29,9 +29,12 @@
   $effect(() => saveDraft(DRAFT, text === filled ? '' : text));
   let sending = $state(false);
   // Not kept as part of the draft: they're only in the box until sent.
-  const attachments = new Attachments();
+  const attachments = new Attachments(
+    (file, onProgress) => api.uploadFile(null, file, onProgress),
+    () => app.imagesSupported,
+  );
   const canSend = $derived(
-    !sending && attachments.attaching === 0 && (text.trim().length > 0 || attachments.images.length > 0),
+    !sending && attachments.ready && (text.trim().length > 0 || !attachments.empty),
   );
   let error = $state<{ message: string; noAccount: boolean } | null>(null);
   let repos = $state<string[]>([]);
@@ -289,12 +292,13 @@
     const prompt = text.trim();
     if (!canSend) return;
     sending = true;
-    // What's sent is what's in the box now: no image comes or goes until it's through, or has failed.
+    // What's sent is what's in the box now: nothing attached comes or goes until it's through, or has failed.
     attachments.locked = true;
     error = null;
     try {
       const attached = attachments.images;
-      const embedded = attached.length || !app.imagesSupported ? [] : await attachments.embedLink(prompt);
+      const uploads = attachments.uploads.map((upload) => upload.id);
+      const embedded = attached.length || uploads.length || !app.imagesSupported ? [] : await attachments.embedLink(prompt);
       const images = embedded.length ? embedded : attached;
       // A suggestion for an earlier draft isn't sent for this one: the suggestion for it is waited for, so what the
       // user didn't change follows their message.
@@ -318,9 +322,11 @@
         grants: anything ? startingGrants(repoRows, builtIns) : undefined,
         work_item: item?.id,
         ...(images.length ? { images } : {}),
+        ...(uploads.length ? { uploads } : {}),
       });
       sessions.upsert(session);
       attachments.images = [];
+      attachments.files = [];
       attachments.locked = false;
       saveDraft(DRAFT, '');
       await goto(`/sessions/${session.id}`);
@@ -440,14 +446,12 @@
     {canSend}
     {sending}
     onSend={send}
-    onFiles={app.imagesSupported ? (files) => attachments.add(files) : undefined}
-    attachments={attachments.images.length > 0 || attachments.attaching > 0 ? attachmentList : undefined}
+    onFiles={(files) => attachments.add(files)}
+    attachments={attachments.empty ? undefined : attachmentList}
     notice={error ? notice : undefined}
   >
     {#snippet leading()}
-      {#if app.imagesSupported}
-        <ImagePicker {attachments} onPicked={() => textarea?.focus()} />
-      {/if}
+      <FilePicker {attachments} onPicked={() => textarea?.focus()} />
     {/snippet}
   </Composer>
 </div>

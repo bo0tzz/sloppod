@@ -447,7 +447,7 @@ test('sends images picked, pasted or dropped into the message box', async ({ pag
   await finishTurn(page);
   const attachments = page.getByTestId('attachment');
 
-  await page.getByTestId('image-picker').setInputFiles({ name: 'a.png', mimeType: 'image/png', buffer: Buffer.from(PIXEL, 'base64') });
+  await page.getByTestId('file-picker').setInputFiles({ name: 'a.png', mimeType: 'image/png', buffer: Buffer.from(PIXEL, 'base64') });
   await expect(attachments).toHaveCount(1);
   await handImage(page, 'paste', 'b.png');
   await expect(attachments).toHaveCount(2);
@@ -486,7 +486,7 @@ test('an image removed while another is being prepared stays removed', async ({ 
   await createSession(page, 'Look at my screenshots in sloppod');
   await finishTurn(page);
   const attachments = page.getByTestId('attachment');
-  await page.getByTestId('image-picker').setInputFiles({ name: 'a.png', mimeType: 'image/png', buffer: Buffer.from(PIXEL, 'base64') });
+  await page.getByTestId('file-picker').setInputFiles({ name: 'a.png', mimeType: 'image/png', buffer: Buffer.from(PIXEL, 'base64') });
   await expect(attachments).toHaveCount(1);
 
   await page.evaluate(() => ((window as unknown as { holdImages: boolean }).holdImages = true));
@@ -539,7 +539,7 @@ test("a new session's first message can be images, or a link to one", async ({ p
   // Picked, pasted or dropped, with text or alone.
   await page.goto('/new');
   const attachments = page.getByTestId('attachment');
-  await page.getByTestId('image-picker').setInputFiles({ name: 'a.png', mimeType: 'image/png', buffer: Buffer.from(PIXEL, 'base64') });
+  await page.getByTestId('file-picker').setInputFiles({ name: 'a.png', mimeType: 'image/png', buffer: Buffer.from(PIXEL, 'base64') });
   await handImage(page, 'paste', 'b.png');
   await expect(attachments).toHaveCount(2);
 
@@ -552,7 +552,7 @@ test("a new session's first message can be images, or a link to one", async ({ p
   });
   await box.fill('What do these show?');
   await box.press('Enter');
-  await expect(page.getByRole('button', { name: 'Add images' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Attach files' })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'Remove image 1' })).toBeDisabled();
   await handImage(page, 'paste', 'c.png');
   await expect(attachments).toHaveCount(2);
@@ -561,12 +561,141 @@ test("a new session's first message can be images, or a link to one", async ({ p
   await expect(userMessages(page).filter({ hasText: 'What do these show?' }).locator('img')).toHaveCount(2);
 });
 
-test('a file that is not an image is not attached', async ({ page }) => {
-  await createSession(page, 'Look at my files in sloppod');
+/** A small PDF's bytes. */
+const PDF = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n');
+
+/** Hands the composer a file the way the browser would for a paste or a drop. */
+async function handFile(page: Page, kind: 'paste' | 'drop', name: string, type: string, content: Buffer) {
+  await page.evaluate(
+    ([kind, name, type, base64]) => {
+      const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+      const data = new DataTransfer();
+      data.items.add(new File([bytes], name, { type }));
+      const box = document.querySelector('textarea[aria-label="Prompt"]')!;
+      const event =
+        kind === 'paste'
+          ? new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true })
+          : new DragEvent('drop', { dataTransfer: data, bubbles: true, cancelable: true });
+      box.dispatchEvent(event);
+    },
+    [kind, name, type, content.toString('base64')] as const,
+  );
+}
+
+test('attaches files picked, pasted or dropped, and shows each as a chip in the message', async ({ page }) => {
+  await createSession(page, 'Read my documents in sloppod');
   await finishTurn(page);
-  await page.getByTestId('image-picker').setInputFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('hi') });
-  await expect(page.getByText("notes.txt isn't an image")).toBeVisible();
-  await expect(page.getByTestId('attachment')).toHaveCount(0);
+  const attached = page.getByTestId('attached-file');
+
+  await page.getByTestId('file-picker').setInputFiles({ name: 'picked.pdf', mimeType: 'application/pdf', buffer: PDF });
+  await handFile(page, 'paste', 'pasted.pdf', 'application/pdf', PDF);
+  await handFile(page, 'drop', 'dropped.pdf', 'application/pdf', PDF);
+  await handFile(page, 'drop', 'extra.csv', 'text/csv', Buffer.from('a,b\n1,2\n'));
+  await expect(attached).toHaveCount(4);
+  await expect(attached.and(page.locator('[data-state="uploaded"]'))).toHaveCount(4);
+  // An image still goes inline, not as a file.
+  await handImage(page, 'paste', 'shot.png');
+  await expect(page.getByTestId('attachment')).toHaveCount(1);
+  await expect(attached).toHaveCount(4);
+
+  // Removed before sending, it isn't sent.
+  await page.getByRole('button', { name: 'Remove extra.csv' }).click();
+  await expect(attached).toHaveCount(3);
+
+  await page.getByRole('textbox', { name: 'Prompt' }).fill('What do these say?');
+  await page.getByRole('button', { name: 'Send' }).click();
+  await expect(attached).toHaveCount(0);
+  const sent = userMessages(page).filter({ hasText: 'What do these say?' });
+  const chips = sent.getByTestId('file-chip');
+  await expect(chips).toHaveCount(3);
+  await expect(chips.getByTestId('file-chip-name')).toHaveText(['picked.pdf', 'pasted.pdf', 'dropped.pdf']);
+  await expect(chips.first().getByTestId('file-chip-size')).toHaveText(`${PDF.length} B`);
+  await expect(chips.first()).toHaveAttribute('title', /^\/workspace\/home\/uploads\/[0-9a-f-]+\/picked\.pdf$/);
+  await expect(sent.locator('img')).toHaveCount(1);
+  await expect(sent).not.toContainText('extra.csv');
+
+  // And from the session's history after a reload.
+  await page.reload();
+  const reloaded = userMessages(page).filter({ hasText: 'What do these say?' }).getByTestId('file-chip');
+  await expect(reloaded.getByTestId('file-chip-name')).toHaveText(['picked.pdf', 'pasted.pdf', 'dropped.pdf']);
+});
+
+test('a file over the cap is refused, saying which, and the message holds at most ten', async ({ page }) => {
+  await createSession(page, 'Read my documents in sloppod');
+  await finishTurn(page);
+  const attached = page.getByTestId('attached-file');
+
+  await page.getByTestId('file-picker').setInputFiles([
+    { name: 'small.pdf', mimeType: 'application/pdf', buffer: PDF },
+    { name: 'huge.pdf', mimeType: 'application/pdf', buffer: Buffer.alloc(25 * 1024 * 1024 + 1) },
+  ]);
+  await expect(page.getByText('huge.pdf is over 25 MB')).toBeVisible();
+  await expect(attached).toHaveCount(1);
+  await expect(attached).toContainText('small.pdf');
+
+  const many = Array.from({ length: 10 }, (_, i) => ({ name: `n${i}.txt`, mimeType: 'text/plain', buffer: Buffer.from(`${i}`) }));
+  await page.getByTestId('file-picker').setInputFiles(many);
+  await expect(page.getByText('A message can carry up to 10 files')).toBeVisible();
+  await expect(attached).toHaveCount(10);
+  await expect(attached.filter({ hasText: 'n9.txt' })).toHaveCount(0);
+});
+
+test('an upload shows its progress, and a failed one can be retried or removed, keeping the text', async ({ page }) => {
+  await createSession(page, 'Read my documents in sloppod');
+  await finishTurn(page);
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  const send = page.getByRole('button', { name: 'Send' });
+  const attached = page.getByTestId('attached-file');
+  await box.fill('Summarise this');
+
+  // While it uploads, it shows how far it is, and the message waits for it.
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route('**/api/v1/sessions/*/uploads?*', async (route) => {
+    await held;
+    await route.fallback();
+  });
+  await page.getByTestId('file-picker').setInputFiles({ name: 'report.pdf', mimeType: 'application/pdf', buffer: PDF });
+  await expect(attached).toHaveAttribute('data-state', 'uploading');
+  await expect(page.getByRole('progressbar', { name: 'Uploading report.pdf' })).toBeVisible();
+  await expect(send).toBeDisabled();
+  release();
+  await expect(attached).toHaveAttribute('data-state', 'uploaded');
+  await page.unroute('**/api/v1/sessions/*/uploads?*');
+  await page.getByRole('button', { name: 'Remove report.pdf' }).click();
+
+  // A failed one can't be sent until it's retried or removed; the text stays all along.
+  await page.request.post('/_mock/fail-next-upload');
+  await page.getByTestId('file-picker').setInputFiles({ name: 'report.pdf', mimeType: 'application/pdf', buffer: PDF });
+  await expect(attached).toHaveAttribute('data-state', 'failed');
+  await expect(attached).toContainText("Didn't upload");
+  await expect(send).toBeDisabled();
+  await page.getByRole('button', { name: 'Retry report.pdf' }).click();
+  await expect(attached).toHaveAttribute('data-state', 'uploaded');
+  await expect(box).toHaveValue('Summarise this');
+
+  await page.request.post('/_mock/fail-next-upload');
+  await handFile(page, 'drop', 'other.pdf', 'application/pdf', PDF);
+  await expect(attached.filter({ hasText: 'other.pdf' })).toHaveAttribute('data-state', 'failed');
+  await page.getByRole('button', { name: 'Remove other.pdf' }).click();
+  await expect(attached).toHaveCount(1);
+  await expect(box).toHaveValue('Summarise this');
+
+  await send.click();
+  await expect(userMessages(page).filter({ hasText: 'Summarise this' }).getByTestId('file-chip')).toHaveText(/report\.pdf/);
+});
+
+test("a new session's first message can be files alone", async ({ page }) => {
+  await page.goto('/new');
+  await page.getByTestId('file-picker').setInputFiles({ name: 'brief.pdf', mimeType: 'application/pdf', buffer: PDF });
+  await expect(page.getByTestId('attached-file')).toHaveAttribute('data-state', 'uploaded');
+  await page.getByRole('button', { name: 'Send' }).click();
+  await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
+  // Shown as soon as it's queued, while the agent starts, and named for the file until the agent names it.
+  await expect(userMessages(page).getByTestId('file-chip')).toHaveText(/brief\.pdf/);
+  await expect(page.getByTestId('session-title')).toHaveText('brief.pdf');
+  await page.reload();
+  await expect(userMessages(page).getByTestId('file-chip')).toHaveText(/brief\.pdf/);
 });
 
 test('steers a queued message into the running turn', async ({ page }) => {
@@ -899,12 +1028,12 @@ test('a card the user acts on stays in the chat when the turn that made it is fo
   await expect(page.getByTestId('highlight-card')).toBeVisible();
   await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
   await startEditing(page);
-  // An edit is text alone: no images to add while editing.
-  await expect(page.getByRole('button', { name: 'Add images' })).toHaveCount(0);
+  // An edit is text alone: nothing to attach while editing.
+  await expect(page.getByRole('button', { name: 'Attach files' })).toHaveCount(0);
   await page.getByRole('textbox', { name: 'Prompt' }).fill('Think between tools');
   await page.getByRole('button', { name: 'Send edit' }).click();
   await expect(agentMessages(page).filter({ hasText: 'Here is the answer.' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Add images' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Attach files' })).toBeVisible();
   await expect(userMessages(page)).toHaveCount(1);
   await expect(page.getByTestId('highlight-card')).toHaveCount(1);
   await expect(page.getByTestId('highlight-card')).toBeVisible();

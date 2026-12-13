@@ -9,7 +9,7 @@
   import { loadDraft, saveDraft, type Outgoing } from '#lib/drafts.ts';
   import { Attachments } from '#lib/attachments.svelte.ts';
   import AttachmentList from './AttachmentList.svelte';
-  import ImagePicker from './ImagePicker.svelte';
+  import FilePicker from './FilePicker.svelte';
   import Composer from './Composer.svelte';
 
   let { view, onSend }: { view: SessionView; /** Called when a message is sent, so the chat can scroll to it (#48). */ onSend?: () => void } = $props();
@@ -20,7 +20,10 @@
   $effect(() => saveDraft(view.id, text));
   let textarea = $state<HTMLTextAreaElement | null>(null);
   // Not kept across a reload: they're only in the box until sent.
-  const attachments = new Attachments();
+  const attachments = new Attachments(
+    (file, onProgress) => api.uploadFile(view.id, file, onProgress),
+    () => view.imagesSupported,
+  );
 
   const phase = $derived(view.session?.phase);
   // While the agent is starting or coming back, the runtime queues prompts and runs them as one turn.
@@ -60,11 +63,11 @@
       : null,
   );
   const canSend = $derived(
-    // An edit (#47) is text alone: the box holds the message's text, and the draft's images wait for after it.
+    // An edit (#47) is text alone: the box holds the message's text, and the draft's attachments wait for after it.
     !blockedReason &&
       (view.editing
         ? text.trim().length > 0
-        : attachments.attaching === 0 && (text.trim().length > 0 || attachments.images.length > 0)),
+        : attachments.ready && (text.trim().length > 0 || !attachments.empty)),
   );
 
   const model = $derived(phase === 'stopped' ? undefined : view.model);
@@ -122,7 +125,7 @@
   /** Puts a message back in the box, after any draft there, e.g. one that didn't arrive. */
   function putBack(message: Outgoing) {
     if (message.text) text = text.trim() ? `${text.trimEnd()}\n\n${message.text}` : message.text;
-    attachments.images = [...attachments.images, ...(message.images ?? [])];
+    attachments.putBack(message);
     dismiss(message.id);
     textarea?.focus();
   }
@@ -133,13 +136,14 @@
 
   /** What a message says, for the one-line lists of messages waiting or not delivered. */
   function outline(message: Outgoing) {
-    const count = message.images?.length ?? 0;
-    const pictures = count === 1 ? 'an image' : `${count} images`;
-    if (!count) return message.text;
-    return message.text ? `${message.text} (with ${pictures})` : `(${pictures})`;
+    const count = (things: unknown[] | undefined, one: string, many: string) =>
+      !things?.length ? [] : [things.length === 1 ? one : `${things.length} ${many}`];
+    const carried = [...count(message.images, 'an image', 'images'), ...count(message.files, 'a file', 'files')].join(' and ');
+    if (!carried) return message.text;
+    return message.text ? `${message.text} (with ${carried})` : `(${carried})`;
   }
 
-  function addImages(files: File[]) {
+  function addFiles(files: File[]) {
     attachments.add(files);
     textarea?.focus();
   }
@@ -196,14 +200,21 @@
     if (view.editing) return sendEdit(view.editing.messageId);
     const written = text.trim();
     const attached = attachments.images;
-    const embedded = attached.length || !view.imagesSupported ? [] : await attachments.embedLink(written);
+    const files = attachments.uploads;
+    const embedded =
+      attached.length || files.length || !view.imagesSupported ? [] : await attachments.embedLink(written);
     const content = embedded.length ? '' : written;
     const sent = embedded.length ? embedded : attached;
     // What was written or added while a link was fetched stays in the box.
     if (text.trim() === written) text = '';
-    attachments.images = attachments.images.filter((image) => !attached.includes(image));
+    attachments.sent({ images: attached, files });
     const id = crypto.randomUUID();
-    const message: Outgoing = { id, text: content, ...(sent.length ? { images: sent } : {}) };
+    const message: Outgoing = {
+      id,
+      text: content,
+      ...(sent.length ? { images: sent } : {}),
+      ...(files.length ? { files: $state.snapshot(files) } : {}),
+    };
     onSend?.();
     if (view.connection !== 'open') {
       view.sendWhenConnected(message);
@@ -221,9 +232,9 @@
         if (error instanceof ConnectionClosedError) return;
         // The agent's link dropped (a restart) with the message in hand: the runtime keeps it for the agent's return.
         if (error instanceof RpcError && error.code === UNAVAILABLE && view.received(id)) return;
-        if (!view.received(id) && !text && attachments.images.length === 0) {
+        if (!view.received(id) && !text && attachments.empty) {
           text = content;
-          attachments.images = sent;
+          attachments.putBack({ images: sent, files });
         }
         toastManager.danger({ title: "Couldn't send the prompt", description: errorMessage(error) });
       },
@@ -425,13 +436,13 @@
   {canSend}
   onSend={send}
   onRecall={editLastQueued}
-  onFiles={view.imagesSupported && !view.editing ? addImages : undefined}
-  attachments={!view.editing && (attachments.images.length > 0 || attachments.attaching > 0) ? attachmentList : undefined}
+  onFiles={view.editing ? undefined : addFiles}
+  attachments={!view.editing && !attachments.empty ? attachmentList : undefined}
   notice={blockedReason || queuedHint || contextHint ? notice : undefined}
 >
   {#snippet leading()}
-    {#if view.imagesSupported && !view.editing}
-      <ImagePicker {attachments} onPicked={() => textarea?.focus()} />
+    {#if !view.editing}
+      <FilePicker {attachments} onPicked={() => textarea?.focus()} />
     {/if}
     {#if model?.type === 'select' && modelOptions.length > 0}
       <div class="w-40 shrink-0 sm:w-48" data-testid="model-select">
