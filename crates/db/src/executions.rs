@@ -53,6 +53,7 @@ pub async fn claimable(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> {
     .bind(DEAD_AFTER.as_secs_f64())
     .fetch_all(db)
     .await
+    .map(crate::db::readable_rows)
 }
 
 /// Takes approved proposal `id` for `replica` to carry out; `None` if it isn't to be: another replica holds its lock or

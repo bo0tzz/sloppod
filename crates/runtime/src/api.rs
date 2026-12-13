@@ -1088,8 +1088,11 @@ async fn delete_session(
     // waits while the root is marked and the tree listed, and refuses below a deleted session after.
     let mut pending = {
         let _tree = subsessions::lock_tree(&sloppod_base::locks::LOCKS, &state.db, id).await?;
+        // Listed before the root is marked: a sub-session this release can't read fails the delete before it changes
+        // anything.
+        let descendants = db::descendants(&state.db, id).await?;
         db::mark_deleted(&state.db, id).await?;
-        db::descendants(&state.db, id).await?
+        descendants
     };
     pending.push(session);
     while let Some(session) = pending.pop() {

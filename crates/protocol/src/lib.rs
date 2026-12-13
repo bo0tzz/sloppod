@@ -117,16 +117,42 @@ pub mod api {
             }
         }
 
-        pub fn parse(s: &str) -> Self {
-            match s {
-                "idle" => Phase::Idle,
-                "working" => Phase::Working,
-                "waiting" => Phase::Waiting,
-                "disconnected" => Phase::Disconnected,
-                "parked" => Phase::Parked,
-                "stopped" => Phase::Stopped,
-                _ => Phase::Starting,
-            }
+        pub const ALL: &[Phase] = &[
+            Phase::Starting,
+            Phase::Idle,
+            Phase::Working,
+            Phase::Waiting,
+            Phase::Disconnected,
+            Phase::Parked,
+            Phase::Stopped,
+        ];
+    }
+
+    /// A phase this release doesn't know, e.g. one a newer release wrote before a rollback, is an error: read as another
+    /// phase, it would have the runtime act on the session (start its pod for `starting`).
+    impl std::str::FromStr for Phase {
+        type Err = String;
+
+        fn from_str(s: &str) -> Result<Self, String> {
+            Phase::ALL
+                .iter()
+                .copied()
+                .find(|phase| phase.as_str() == s)
+                .ok_or_else(|| format!("unknown phase {s}"))
+        }
+    }
+
+    impl TryFrom<String> for Phase {
+        type Error = String;
+
+        fn try_from(s: String) -> Result<Self, String> {
+            s.parse()
+        }
+    }
+
+    impl std::fmt::Display for Phase {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.as_str())
         }
     }
 

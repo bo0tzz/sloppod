@@ -260,6 +260,7 @@ pub async fn unowned(
     .bind(DEAD_AFTER.as_secs_f64())
     .fetch_all(db)
     .await
+    .map(crate::db::readable_rows)
 }
 
 /// Who held session `session`'s lease last, alive or not: `None` if it has never been claimed, `Some(None)` once it
