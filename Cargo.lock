@@ -4157,6 +4157,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "sloppod-autopilot"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "opentelemetry",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sloppod-accounts",
+ "sloppod-base",
+ "sloppod-board",
+ "sloppod-contracts",
+ "sloppod-db",
+ "sloppod-github",
+ "sloppod-lifecycle",
+ "sloppod-observe",
+ "sloppod-proposals",
+ "sloppod-protocol",
+ "sloppod-provisions",
+ "sloppod-session",
+ "sloppod-state",
+ "sloppod-work",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "sloppod-base"
 version = "0.1.1"
 dependencies = [
@@ -4483,6 +4514,7 @@ dependencies = [
  "serde_norway",
  "sha2 0.11.1",
  "sloppod-accounts",
+ "sloppod-autopilot",
  "sloppod-base",
  "sloppod-board",
  "sloppod-contracts",

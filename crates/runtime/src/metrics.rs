@@ -659,7 +659,7 @@ pub(crate) mod tests {
     /// Each metric's name and attribute keys, for checking what the chart's dashboards and alert rules query (#563).
     pub(crate) async fn emitted(db: &PgPool) -> Vec<(String, Vec<String>)> {
         let (credential, _) = reported(db).await;
-        crate::autopilot::pace::tests::a_pace_going();
+        crate::autopilot::pace::test_util::a_pace_going();
         let mut emitted: Vec<(String, Vec<String>)> =
             gauges(db, &HashMap::new(), &HashMap::from([(credential, 1)]))
                 .await
@@ -761,7 +761,7 @@ pub(crate) mod tests {
 
     #[sqlx::test(migrator = "db::MIGRATOR")]
     async fn a_runs_pace_has_gauges_by_run(db: PgPool) {
-        let run = crate::autopilot::pace::tests::a_pace_going().to_string();
+        let run = crate::autopilot::pace::test_util::a_pace_going().to_string();
         let gauges = gauges(&db, &HashMap::new(), &HashMap::new()).await;
         let of_run = |name: &str| -> Vec<f64> {
             gauges[name]

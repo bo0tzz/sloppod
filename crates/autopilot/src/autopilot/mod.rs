@@ -565,7 +565,7 @@ async fn trace_run(state: &AppState, run: &Run) {
 }
 
 /// [`trace_run`]'s span, for `run` that stopped and the sessions it started or woke.
-pub(crate) fn run_span(run: &Run, sessions: &[RunSession]) -> crate::traces::Written {
+pub fn run_span(run: &Run, sessions: &[RunSession]) -> crate::traces::Written {
     let mut span = crate::traces::Written::new(
         "sloppod.autopilot.run",
         run.started_at,
@@ -1134,7 +1134,7 @@ async fn launch(
     let (_, model) = checked_account(state, owner, run.account, settings.model.as_deref())
         .await?
         .map_err(anyhow::Error::msg)?;
-    let accessible = crate::api::accessible_repos(state, owner).await;
+    let accessible = crate::starting::accessible_repos(state, owner).await;
     let repos: Vec<String> = match new.repos {
         Repos::Of(item) => {
             let graph_items = crate::work::graph_items(&state.db, owner, run.graph_id)

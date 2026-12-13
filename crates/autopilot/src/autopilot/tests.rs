@@ -1043,7 +1043,7 @@ async fn a_run_is_suggested_when_the_weekly_reset_is_near_and_enough_is_left(db:
 
     // With one: over the week, the five-hour window rose 100% and the week 10% in 10 hours of a session holding a
     // slot, with no spend to fit, so a five-hour window is a tenth of the week, and three sessions fill one.
-    use pace::tests::{query_api, series};
+    use pace::test_util::{query_api, series};
     let id = account.to_string();
     let window = |name: &str| json!({"__name__": "sloppod_quota_utilization_ratio", "sloppod_credential_id": id, "sloppod_quota_window": name});
     let base = query_api(vec![
