@@ -1088,10 +1088,62 @@ pub enum Landing {
     Off { note: String, why: String },
 }
 
+/// What [`look`] found of a pull request waiting to be on the default branch to merge: settled, or ready to be set to
+/// merge, which [`Ready::enable`] does.
+#[derive(Debug, PartialEq)]
+pub enum Look {
+    Settled(Landing),
+    Ready(Ready),
+}
+
+/// A pull request on the default branch with the change that was reviewed, not yet set to merge. `note` says what
+/// moved, and `merged_in` whether that took a merge into the session's branch, as [`Landing::Merging`] says.
+#[derive(Debug, PartialEq)]
+pub struct Ready {
+    pub note: String,
+    pub merged_in: bool,
+    node_id: String,
+    head: String,
+    tip: String,
+    since: chrono::DateTime<chrono::Utc>,
+}
+
+impl Ready {
+    /// Sets it to merge, held back by a push to its head that may still be landing
+    /// (`GitHubApp::enable_auto_merge_held`).
+    pub async fn enable(self, app: &GitHubApp, repo: &str, pushes: &dyn PushLog) -> Landing {
+        let held = app
+            .enable_auto_merge_held(
+                repo,
+                &self.node_id,
+                &[(&self.head, &self.tip)],
+                &self.tip,
+                pushes,
+                self.since,
+                false,
+            )
+            .await;
+        match held {
+            Ok(Held::Enabled) => Landing::Merging {
+                note: self.note,
+                merged_in: self.merged_in,
+            },
+            // A push to its head may still land, or did meanwhile: it's checked again later, as it then is.
+            Ok(Held::Unsettled(_)) => Landing::Waiting,
+            // Not asked for (`merge_if_clean` is false), and merged either way: nothing left to do.
+            Ok(Held::Merged) => Landing::Gone,
+            Err(e) => Landing::Off {
+                note: self.note,
+                why: format!("it couldn't be set to merge ({e:#})"),
+            },
+        }
+    }
+}
+
 /// Sets pull request `number`, opened from `payload` onto another branch, to merge once GitHub has moved it onto the
-/// default branch, if its change is still the one reviewed: `reviewed`, the fingerprint of its diff as opened. Its
-/// old base is followed as an undecided proposal's is, so after a squash the default branch is merged into its head.
-/// A push to its head that may still be landing holds it back until a later check (`GitHubApp::enable_auto_merge_held`).
+/// default branch, if its change is still the one reviewed: [`look`], then [`Ready::enable`], as the watch does with
+/// what it tells kept in between.
+#[cfg(test)]
 pub async fn land(
     app: &GitHubApp,
     repo: &str,
@@ -1100,14 +1152,34 @@ pub async fn land(
     reviewed: Option<&str>,
     pushes: &dyn PushLog,
 ) -> Result<Landing> {
+    Ok(
+        match look(app, repo, number, payload, reviewed, pushes).await? {
+            Look::Settled(landing) => landing,
+            Look::Ready(ready) => ready.enable(app, repo, pushes).await,
+        },
+    )
+}
+
+/// Looks at pull request `number`, opened from `payload` onto another branch, without acting on it: whether GitHub has
+/// moved it onto the default branch, and if so whether its change is still the one reviewed, `reviewed` being the
+/// fingerprint of its diff as opened. Its old base is followed as an undecided proposal's is, so after a squash the
+/// default branch is merged into its head.
+pub async fn look(
+    app: &GitHubApp,
+    repo: &str,
+    number: u64,
+    payload: &Value,
+    reviewed: Option<&str>,
+    pushes: &dyn PushLog,
+) -> Result<Look> {
     let since = pushes.mark().await.map_err(err)?;
     let pull = app.pull(repo, number).await.map_err(err)?;
     if pull["state"] != "open" || !pull["auto_merge"].is_null() {
-        return Ok(Landing::Gone);
+        return Ok(Look::Settled(Landing::Gone));
     }
     let default = app.default_branch(repo).await.map_err(err)?;
     if pull["base"]["ref"] != default.as_str() {
-        return Ok(Landing::Waiting);
+        return Ok(Look::Settled(Landing::Waiting));
     }
     let field = |key: &str| payload[key].as_str().unwrap_or_default();
     let current = pull["head"]["sha"].as_str().unwrap_or_default();
@@ -1129,36 +1201,19 @@ pub async fn land(
         }
     };
     if !same_change {
-        return Ok(Landing::Off {
+        return Ok(Look::Settled(Landing::Off {
             note,
             why: "the change it makes isn't the one that was reviewed".into(),
-        });
+        }));
     }
-    let held = app
-        .enable_auto_merge_held(
-            repo,
-            pull["node_id"].as_str().unwrap_or_default(),
-            &[(field("head"), &tip)],
-            &tip,
-            pushes,
-            since,
-            false,
-        )
-        .await;
-    match held {
-        Ok(Held::Enabled) => Ok(Landing::Merging {
-            note,
-            merged_in: tip != current,
-        }),
-        // A push to its head may still land, or did meanwhile: it's checked again later, as it then is.
-        Ok(Held::Unsettled(_)) => Ok(Landing::Waiting),
-        // Not asked for (`merge_if_clean` is false), and merged either way: nothing left to do.
-        Ok(Held::Merged) => Ok(Landing::Gone),
-        Err(e) => Ok(Landing::Off {
-            note,
-            why: format!("it couldn't be set to merge ({e:#})"),
-        }),
-    }
+    Ok(Look::Ready(Ready {
+        note,
+        merged_in: tip != current,
+        node_id: pull["node_id"].as_str().unwrap_or_default().to_owned(),
+        head: field("head").to_owned(),
+        tip,
+        since,
+    }))
 }
 
 fn edit_pull_request(payload: &Value, edits: &Value) -> Result<Value> {

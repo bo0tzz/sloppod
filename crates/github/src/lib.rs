@@ -192,7 +192,7 @@ pub enum StackWatch {
     Done,
     /// Every layer is still at its proposed commit.
     Holding,
-    /// This layer moved, and the stack's auto-merge is now off.
+    /// This layer moved; the stack's auto-merge is still on, for the watch to turn off.
     Moved(u64),
 }
 
@@ -1888,12 +1888,11 @@ impl GitHubApp {
     }
 
     /// Checks on a stack that's set to merge itself: `Done` once its top pull request is closed, merged or no longer
-    /// set to merge, or the number of the first layer whose head moved from the commit it was proposed at, after
-    /// turning the top's auto-merge off.
+    /// set to merge, or the number of the first layer whose head moved from the commit it was proposed at. It doesn't
+    /// turn auto-merge off: the watch keeps what it will tell first (ADR 38).
     pub async fn check_merging_stack(
         &self,
         repo: &str,
-        top_node_id: &str,
         layers: &[(u64, &str)],
     ) -> anyhow::Result<StackWatch> {
         let Some((top, _)) = layers.last() else {
@@ -1903,8 +1902,8 @@ impl GitHubApp {
         if top_pull["state"] != "open" || top_pull["auto_merge"].is_null() {
             return Ok(StackWatch::Done);
         }
-        // A layer seen to have moved turns auto-merge off even if another couldn't be read: a lookup that fails only
-        // matters when nothing moved.
+        // A layer seen to have moved is reported even if another couldn't be read: a lookup that fails only matters
+        // when nothing moved.
         let mut unread = None;
         for (number, sha) in layers {
             let pull = if number == top {
@@ -1919,7 +1918,6 @@ impl GitHubApp {
                 }
             };
             if pull["state"] == "open" && pull["head"]["sha"].as_str() != Some(*sha) {
-                self.disable_pull_auto_merge_in(repo, top_node_id).await?;
                 return Ok(StackWatch::Moved(*number));
             }
         }
@@ -3104,9 +3102,7 @@ pub mod tests {
     async fn a_merging_stack_holds_while_its_layers_do() {
         let (_, app) = serve(merging()).await;
         assert_eq!(
-            app.check_merging_stack("o/r", "PR3", WATCHED)
-                .await
-                .unwrap(),
+            app.check_merging_stack("o/r", WATCHED).await.unwrap(),
             StackWatch::Holding
         );
     }
@@ -3116,11 +3112,12 @@ pub mod tests {
         let (fake, app) = serve(merging()).await;
         fake.heads.lock().unwrap().insert("s-1".into(), "a2".into());
         assert_eq!(
-            app.check_merging_stack("o/r", "PR3", WATCHED)
-                .await
-                .unwrap(),
+            app.check_merging_stack("o/r", WATCHED).await.unwrap(),
             StackWatch::Moved(1)
         );
+        // Left on for the watch, which turns it off once it has kept what it will tell.
+        assert_eq!(auto_merging(&fake), [3]);
+        app.disable_pull_auto_merge_in("o/r", "PR3").await.unwrap();
         assert!(auto_merging(&fake).is_empty());
     }
 
@@ -3130,21 +3127,15 @@ pub mod tests {
         fake.heads.lock().unwrap().insert("s-2".into(), "b2".into());
         fake.failing.lock().unwrap().push(1);
         assert_eq!(
-            app.check_merging_stack("o/r", "PR3", WATCHED)
-                .await
-                .unwrap(),
+            app.check_merging_stack("o/r", WATCHED).await.unwrap(),
             StackWatch::Moved(2)
         );
-        assert!(auto_merging(&fake).is_empty());
+        assert_eq!(auto_merging(&fake), [3]);
 
         // With nothing seen to move, an unread layer is an error, and auto-merge stays on until the next look.
         let (fake, app) = serve(merging()).await;
         fake.failing.lock().unwrap().push(1);
-        assert!(
-            app.check_merging_stack("o/r", "PR3", WATCHED)
-                .await
-                .is_err()
-        );
+        assert!(app.check_merging_stack("o/r", WATCHED).await.is_err());
         assert_eq!(auto_merging(&fake), [3]);
     }
 
@@ -3153,18 +3144,14 @@ pub mod tests {
         let (fake, app) = serve(merging()).await;
         fake.merged.lock().unwrap().extend([1, 2, 3]);
         assert_eq!(
-            app.check_merging_stack("o/r", "PR3", WATCHED)
-                .await
-                .unwrap(),
+            app.check_merging_stack("o/r", WATCHED).await.unwrap(),
             StackWatch::Done
         );
 
         let (fake, app) = serve(unmerged()).await;
         fake.heads.lock().unwrap().insert("s-1".into(), "a2".into());
         assert_eq!(
-            app.check_merging_stack("o/r", "PR3", WATCHED)
-                .await
-                .unwrap(),
+            app.check_merging_stack("o/r", WATCHED).await.unwrap(),
             StackWatch::Done
         );
     }
