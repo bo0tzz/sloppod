@@ -54,7 +54,9 @@ pub async fn heartbeat(db: PgPool, id: Uuid, address: Option<IpAddr>, hub: Arc<H
                         let _registering = REGISTERING.lock().await;
                         // One queued behind an earlier attempt's, which may have written the row since: writing it
                         // again would drop the leases taken after that.
-                        if replicas::heartbeat(&db, id).await? {
+                        if DEREGISTERED.load(std::sync::atomic::Ordering::SeqCst)
+                            || replicas::heartbeat(&db, id).await?
+                        {
                             return Ok(());
                         }
                         replicas::register_as(&db, id, address, hub.draining()).await
@@ -106,6 +108,9 @@ pub async fn heartbeat(db: PgPool, id: Uuid, address: Option<IpAddr>, hub: Arc<H
 
 /// Deletes the replica's row as it stops, so what it held is free at once.
 pub async fn deregister(db: &PgPool, id: Uuid) {
+    // After any writing of the row again that's under way, and before any queued: none writes it after this.
+    let _registering = tokio::time::timeout(STOPPING_WAIT, REGISTERING.lock()).await;
+    DEREGISTERED.store(true, std::sync::atomic::Ordering::SeqCst);
     match tokio::time::timeout(STOPPING_WAIT, replicas::deregister(db, id)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
@@ -130,6 +135,9 @@ pub async fn forget_dead(db: &PgPool) {
 /// Held while the heartbeat writes the replica's row again, and while the hub starts to drain ([`start_draining`]): a row
 /// written as not draining is in before the hub drains, so marking it draining finds it.
 static REGISTERING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Set as the replica deletes its row ([`deregister`]): a writing of it again still queued then writes nothing.
+static DEREGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Starts the hub draining (ADR 38, "Deploys"), after any writing of the replica's row again that read it as not
 /// draining yet. One the database takes longer than [`STOPPING_WAIT`] over isn't waited for: the hub drains anyway,
