@@ -3287,14 +3287,20 @@ async fn a_parked_session_held_back_from_archiving_says_why(db: PgPool) {
     db::begin_archive_check(&db, s).await.unwrap();
     assert_eq!(
         held(db.clone()).await,
-        [(s, vec![HoldReason::NoFinalReport(MissingReport::NeverReported)])]
+        [(
+            s,
+            vec![HoldReason::NoFinalReport(MissingReport::NeverReported)]
+        )]
     );
     db::set_checkouts(&db, s, &[checkout("a", 0)], false, true, Utc::now())
         .await
         .unwrap();
     assert_eq!(
         held(db.clone()).await,
-        [(s, vec![HoldReason::NoFinalReport(MissingReport::Incomplete)])]
+        [(
+            s,
+            vec![HoldReason::NoFinalReport(MissingReport::Incomplete)]
+        )]
     );
     let report = [checkout("a", 0), checkout("b", 2)];
     db::set_checkouts(&db, s, &report, true, false, Utc::now())
@@ -3359,7 +3365,10 @@ async fn a_parked_session_held_back_from_archiving_says_why(db: PgPool) {
         .execute(&db)
         .await
         .unwrap();
-    assert_eq!(held(db.clone()).await, [(r, vec![HoldReason::HeldAfterRun])]);
+    assert_eq!(
+        held(db.clone()).await,
+        [(r, vec![HoldReason::HeldAfterRun])]
+    );
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
