@@ -355,9 +355,10 @@ enum Lease {
     Unclaimed,
     /// Claimed at this epoch, which the entry's writes of the session's state carry.
     Held(i64),
-    /// This replica stepped down ([`Hub::step_down`]): the entry writes nothing until it recovers, and then claims the
-    /// lease again, keeping what it holds of the session.
-    Suspended,
+    /// This replica stepped down ([`Hub::step_down`]) holding the lease at this epoch: the entry writes nothing until it
+    /// recovers, and then writes under that epoch again, so a write after another replica claimed the session meanwhile
+    /// finds it stale, and the entry is dropped rather than writing over what that replica kept.
+    Suspended(i64),
     /// Another replica claimed the session since, or the entry was dropped: the entry writes nothing more.
     Lost,
 }
@@ -1426,7 +1427,7 @@ impl Hub {
         let mut lease = lease.lock().await;
         match *lease {
             Lease::Held(epoch) => Ok(Some(Fence { replica, epoch })),
-            Lease::Suspended => Err(Unfenced::Failed(stepped_down())),
+            Lease::Suspended(_) => Err(Unfenced::Failed(stepped_down())),
             Lease::Lost => Err(Unfenced::Lost),
             Lease::Unclaimed => {
                 let before = self.owning().map_err(Unfenced::Failed)?;
@@ -1620,17 +1621,18 @@ impl Hub {
         for live in entries {
             // A lease being claimed now isn't installed: the claim sees the step-down.
             if let Ok(mut lease) = live.lease.try_lock()
-                && matches!(*lease, Lease::Held(_))
+                && let Lease::Held(epoch) = *lease
             {
-                *lease = Lease::Suspended;
+                *lease = Lease::Suspended(epoch);
             }
             Self::disconnect(live);
         }
         went
     }
 
-    /// This replica can write its heartbeat again after it stepped down (ADR 38): its entries claim their sessions again
-    /// as they next write them, taking them over if another replica took them meanwhile, as the only runtime would.
+    /// This replica can write its heartbeat again after it stepped down (ADR 38): its entries write their sessions again
+    /// under the leases they held. One another replica claimed meanwhile finds its lease stale at its next write, and
+    /// goes; the session's next entry loads what that replica kept.
     pub async fn recover(&self) {
         self.ownership.lock().expect("hub lock").stepped_down = false;
         let entries: Vec<Arc<Live>> = self
@@ -1642,8 +1644,8 @@ impl Hub {
             .collect();
         for live in entries {
             let mut lease = live.lease.lock().await;
-            if *lease == Lease::Suspended {
-                *lease = Lease::Unclaimed;
+            if let Lease::Suspended(epoch) = *lease {
+                *lease = Lease::Held(epoch);
             }
         }
     }

@@ -7444,10 +7444,14 @@ async fn a_hub_that_steps_down_writes_nothing_until_it_recovers_and_keeps_what_i
     );
 
     hub.recover().await;
-    // The entry kept its queue: a notice after it queues behind it, under a new claim.
+    // The entry kept its queue: a notice after it queues behind it.
     hub.notify(id, "more news".into()).await;
     assert_eq!(store.queues().await.unwrap()[0].1.len(), 2);
-    assert_eq!(store.owners.lock().unwrap()[&id].1, 2);
+    assert_eq!(
+        store.owners.lock().unwrap()[&id].1,
+        1,
+        "under the lease it held"
+    );
 }
 
 #[tokio::test]
@@ -7467,4 +7471,20 @@ async fn a_reconnect_and_a_second_claim_together_load_a_dropped_session_once() {
         kept,
         "loaded once, not twice"
     );
+}
+
+#[tokio::test]
+async fn a_hub_that_recovers_after_another_replica_took_a_session_writes_nothing_over_it() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let (hub, _agent) = claimed_with_a_queue(&store, id).await;
+    hub.step_down();
+    // Meanwhile another replica takes the session and keeps a queue of its own.
+    store.take_over_session(id, Uuid::new_v4()).await.unwrap();
+    let theirs = vec![json!({"id": null, "blocks": [{"type": "text", "text": "theirs"}]})];
+    store.save_queue(id, &theirs, None).await.unwrap();
+    hub.recover().await;
+    // Its next write finds the lease stale: the entry goes, and what the other replica kept stays.
+    hub.notify(id, "stale news".into()).await;
+    assert_eq!(store.queues().await.unwrap(), [(id, theirs)]);
 }
