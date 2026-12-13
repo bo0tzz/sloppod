@@ -4935,21 +4935,105 @@ async fn news_for_information_waits_rather_than_taking_back_an_idle_sessions_fin
     let row = h.store.get_session(h.id).await.unwrap().unwrap();
     assert!(row.finished_at.is_some());
 
-    // News to act on still gets a turn, which the note leads, and takes the finish back.
+    // News to act on still gets a turn, which the notes lead, and takes the finish back, telling the agent so.
     h.hub
         .notify(h.id, "sloppod: o/r#8's checks failed.".into())
         .await;
     let request = h.next().await;
     let text = prompt_text(&request);
     assert_eq!(
-        text[text.len() - 2..],
+        text[text.len() - 3..],
         [
             "sloppod: your proposal (skill slop) was approved and done.",
+            crate::session::FINISH_TAKEN_BACK,
             "sloppod: o/r#8's checks failed."
         ]
     );
     let row = h.store.get_session(h.id).await.unwrap().unwrap();
     assert!(row.finished_at.is_none());
+}
+
+#[tokio::test]
+async fn a_message_that_takes_back_the_finish_tells_the_agent_once() {
+    let mut h = Harness::ready().await;
+    let mut row = h.store.get_session(h.id).await.unwrap().unwrap();
+    row.finished_at = Some(START.parse().unwrap());
+    row.finish_summary = Some("Answered the question".into());
+    h.store.add_session(row);
+
+    let turn = h.prompt("One more thing");
+    let request = h.next().await;
+    assert_eq!(
+        prompt_text(&request),
+        [crate::session::FINISH_TAKEN_BACK, "One more thing"]
+    );
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+
+    // With nothing to take back, the next message goes as it is.
+    let turn = h.prompt("And another");
+    let request = h.next().await;
+    assert_eq!(prompt_text(&request), ["And another"]);
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_finish_taken_back_by_waking_is_told_with_the_next_message() {
+    let mut h = Harness::ready().await;
+    h.hub.note_finish_taken_back(h.id).await;
+
+    // Nothing goes to the agent for it alone: it waits for what reaches the agent next.
+    assert!(h.to_agent.try_recv().is_err());
+    assert_eq!(kept_texts(&h).await, [crate::session::FINISH_TAKEN_BACK]);
+
+    let turn = h.prompt("Carry on");
+    let request = h.next().await;
+    assert_eq!(
+        prompt_text(&request),
+        [crate::session::FINISH_TAKEN_BACK, "Carry on"]
+    );
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_line_added_to_notes_put_back_from_an_unsent_prompt_keeps_them_all() {
+    let mut h = Harness::ready().await;
+    let mut row = h.store.get_session(h.id).await.unwrap().unwrap();
+    row.finished_at = Some(START.parse().unwrap());
+    row.finish_summary = Some("Answered the question".into());
+    h.store.add_session(row);
+    h.hub
+        .notify_info(h.id, "sloppod: o/r#7 was merged.".into())
+        .await;
+
+    // The prompt takes the note and the finish, and its link goes before it's sent: both go back as one note.
+    h.hub.send_gate.on.store(true, Ordering::SeqCst);
+    let turn = h.prompt("Carry on");
+    h.hub.send_gate.reached.notified().await;
+    h.hub.send_gate.on.store(false, Ordering::SeqCst);
+    h.drop_link().await;
+    h.hub.send_gate.released.notify_one();
+    turn.await.unwrap().unwrap_err();
+
+    let id = Uuid::new_v4();
+    h.hub
+        .note_highlight_seen(h.id, &seen_highlight(id, h.id, "It's done"))
+        .await;
+    h.relink(Vec::new()).await;
+    let request = h.next().await;
+    assert_eq!(
+        prompt_text(&request),
+        [
+            "sloppod: o/r#7 was merged.".to_owned(),
+            format!(
+                "{}\nsloppod: the user has seen your highlight {id}: It's done",
+                crate::session::FINISH_TAKEN_BACK
+            ),
+            "Carry on".to_owned(),
+        ]
+    );
 }
 
 #[tokio::test]
