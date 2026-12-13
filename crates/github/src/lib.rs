@@ -951,10 +951,9 @@ impl GitHubApp {
                         .error_for_status()?
                         .json()
                         .await?;
-                    installations
-                        .first()
-                        .and_then(|i| i["id"].as_u64())
-                        .ok_or(NoInstallations)?
+                    installations.first().ok_or(NoInstallations)?["id"]
+                        .as_u64()
+                        .context("an installation without an id")?
                 }
             };
             Ok(Some(TokenScope::full(installation)))

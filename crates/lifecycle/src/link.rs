@@ -258,7 +258,7 @@ async fn deliver_git_identities<F, Fut>(
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<IdentityLookup>>,
 {
-    let mut repos_sent = false;
+    let mut repos_sent: Option<Vec<RepoIdentity>> = None;
     while !agent.is_closed() && agent.is_latest_git_identities_lookup(lookup) {
         let error = match read().await {
             Ok(IdentityLookup {
@@ -274,13 +274,15 @@ async fn deliver_git_identities<F, Fut>(
                 return;
             }
             // Without the App's, the repositories' identities go with the default sent before, so one whose token grant
-            // is gone stops naming its user now.
+            // is gone stops naming its user now; sent again when they change, e.g. a token's user read on a later try.
             Ok(IdentityLookup {
                 identities,
                 app_error: Some(e),
             }) => {
-                if !repos_sent {
-                    repos_sent = agent.set_git_repo_identities(lookup, identities.repos);
+                if repos_sent.as_ref() != Some(&identities.repos)
+                    && agent.set_git_repo_identities(lookup, identities.repos.clone())
+                {
+                    repos_sent = Some(identities.repos);
                 }
                 e
             }
@@ -1823,6 +1825,38 @@ mod git_identity_tests {
             sent(&mut rx),
             [identities("sl0pz[bot]"), identities("sl0pz[bot]")]
         );
+
+        // A token's user that can't be read on one try and can on the next is sent again, while the App stays down;
+        // the same again isn't.
+        let (agent, mut rx) = linked();
+        agent.launched_with_git_identities(&launched);
+        let closing = agent.clone();
+        let tries = AtomicU32::new(0);
+        let repos = launched.repos.clone();
+        let read = || {
+            let attempt = tries.fetch_add(1, Ordering::Relaxed);
+            if attempt == 2 {
+                closing.close();
+            }
+            let repos = if attempt == 0 {
+                Vec::new()
+            } else {
+                repos.clone()
+            };
+            async move {
+                Ok(super::IdentityLookup {
+                    identities: GitIdentities {
+                        default: None,
+                        repos,
+                    },
+                    app_error: Some(anyhow::anyhow!("GitHub is down")),
+                })
+            }
+        };
+        let lookup = agent.git_identities_lookup();
+        super::deliver_git_identities(&agent, Uuid::new_v4(), lookup, read, RETRY).await;
+        assert_eq!(tries.load(Ordering::Relaxed), 3);
+        assert_eq!(sent(&mut rx), [identities("sl0pz[bot]"), launched.clone()]);
 
         // Launched without the App's, it keeps going without one.
         let (agent, mut rx) = linked();
