@@ -2,7 +2,7 @@ import type { LineComment, ReviewFinding } from '#lib/api.ts';
 import type { DiffLine } from '#lib/diff.ts';
 import { readStored, writeStored } from '#lib/storage.ts';
 
-/** A comment on lines kept as a draft until the user requests changes; `key` tells drafts apart. */
+/** A comment on lines kept as a draft until the user rejects the change with it; `key` tells drafts apart. */
 export type DraftComment = LineComment & { key: string };
 
 /** Lines a comment is being written on, and the draft it edits, if it does. */

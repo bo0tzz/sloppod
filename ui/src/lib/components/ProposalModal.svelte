@@ -92,7 +92,7 @@
   });
   let loadError = $state<string | null>(null);
   let actionError = $state<string | null>(null);
-  let busy = $state<'approve' | 'reject' | 'changes' | null>(null);
+  let busy = $state<'approve' | 'reject' | null>(null);
 
   let editing = $state(false);
   // Off by default would hide most of a docs change, whose paragraphs are single long lines.
@@ -105,8 +105,6 @@
   let rejecting = $state(false);
   let autoMerge = $state(false);
   let reason = $state('');
-  let requesting = $state(false);
-  let note = $state('');
   /** The user's earlier requests for changes to this proposal (#52). */
   let changeRequests = $state<ChangeRequest[]>([]);
   let drafts = $state<(IssueDraft & { file: boolean })[]>([]);
@@ -211,8 +209,6 @@
     busy = null;
     rejecting = false;
     reason = '';
-    requesting = false;
-    note = '';
     changeRequests = [];
     planTitles = new Map();
   }
@@ -286,39 +282,15 @@
     busy = 'reject';
     actionError = null;
     try {
-      applyResult(await api.rejectProposal(shown.id, reason.trim() || undefined));
+      // The line comments drafted on a change go with it, on the version they're on (#52).
+      const sent = comments?.comments() ?? [];
+      applyResult(await api.rejectProposal(shown.id, reason.trim() || undefined, sent, sent.length > 0 ? shown.version : undefined));
       rejecting = false;
     } catch (error) {
       actionError = error instanceof Error ? error.message : String(error);
     } finally {
       busy = null;
     }
-  }
-
-  /** Sends the proposal back to its agent with the note and the drafted line comments (#52). */
-  async function requestChanges() {
-    if (!detail) return;
-    busy = 'changes';
-    actionError = null;
-    try {
-      const sent = comments?.comments() ?? [];
-      applyResult(await api.requestChanges(detail.id, { note: note.trim() || undefined, comments: sent }, detail.version));
-      requesting = false;
-    } catch (error) {
-      actionError = error instanceof Error ? error.message : String(error);
-    } finally {
-      busy = null;
-    }
-  }
-
-  function startRequesting() {
-    requesting = true;
-    void tick().then(() => document.querySelector<HTMLTextAreaElement>('textarea[name="note"]')?.focus());
-  }
-
-  function cancelRequesting() {
-    requesting = false;
-    void tick().then(() => document.querySelector<HTMLButtonElement>('[data-testid="proposal-request-changes"]')?.focus());
   }
 
   function startEditing() {
@@ -375,13 +347,12 @@
     void tick().then(() => document.querySelector<HTMLButtonElement>('[data-testid="proposal-reject"]')?.focus());
   }
 
-  // Esc undoes one step before it closes anything: it cancels a line comment being written, a rejection or a request
-  // for changes, then leaves editing, then closes (#366).
+  // Esc undoes one step before it closes anything: it cancels a line comment being written or a rejection, then leaves
+  // editing, then closes (#366).
   function onEscape(event: KeyboardEvent) {
     event.preventDefault();
     if (comments?.composing) comments.cancel();
     else if (rejecting) cancelRejecting();
-    else if (requesting) cancelRequesting();
     else if (editing) void leaveEditing();
     else void requestClose();
   }
@@ -667,34 +638,25 @@
         <div class="flex justify-end">
           <Button color="secondary" shape="round" onclick={onClose}>Done</Button>
         </div>
-      {:else if requesting}
-        <Field label="Note">
-          <Textarea bind:value={note} rows={2} name="note" placeholder="What should change, beyond the comments on lines" />
-        </Field>
-        <div class="flex flex-wrap items-center justify-end gap-2">
-          <Text size="small" color="muted" class="mr-auto" data-testid="request-changes-count">
-            {#if drafted === 0}
-              No comments on lines: add some with the + beside a line.
-            {:else}
-              {drafted} {drafted === 1 ? 'comment' : 'comments'} on lines go with it.
-            {/if}
-          </Text>
-          <Button color="secondary" variant="ghost" shape="round" onclick={cancelRequesting}>Cancel</Button>
-          <Button
-            color="warning"
-            shape="round"
-            loading={busy === 'changes'}
-            disabled={!detail || (drafted === 0 && !note.trim())}
-            onclick={requestChanges}
-          >
-            Request changes
-          </Button>
-        </div>
       {:else if rejecting}
         <Field label="Reason (optional)">
-          <Textarea bind:value={reason} rows={2} name="reason" placeholder="Tell the agent why" />
+          <Textarea
+            bind:value={reason}
+            rows={2}
+            name="reason"
+            placeholder={comments ? 'Tell the agent why, and whether to change it and propose again' : 'Tell the agent why'}
+          />
         </Field>
-        <div class="flex justify-end gap-2">
+        <div class="flex flex-wrap items-center justify-end gap-2">
+          {#if comments}
+            <Text size="small" color="muted" class="mr-auto" data-testid="reject-comments-count">
+              {#if drafted === 0}
+                No comments on lines: add some with the + beside a line.
+              {:else}
+                {drafted} {drafted === 1 ? 'comment' : 'comments'} on lines go with it.
+              {/if}
+            </Text>
+          {/if}
           <Button color="secondary" variant="ghost" shape="round" onclick={cancelRejecting}>Cancel</Button>
           <Button color="danger" shape="round" loading={busy === 'reject'} onclick={reject}>Reject</Button>
         </div>
@@ -714,20 +676,8 @@
             onclick={startRejecting}
             data-testid="proposal-reject"
           >
-            Reject…
+            Reject{drafted ? ` (${drafted})` : ''}…
           </Button>
-          {#if comments}
-            <Button
-              color="warning"
-              variant="outline"
-              shape="round"
-              disabled={busy !== null}
-              onclick={startRequesting}
-              data-testid="proposal-request-changes"
-            >
-              Request changes{drafted ? ` (${drafted})` : ''}…
-            </Button>
-          {/if}
           {#if editing}
             <Button color="secondary" variant="ghost" shape="round" onclick={discardEdits}>Discard edits</Button>
           {:else if pr || issues || issueUpdates}
@@ -737,7 +687,7 @@
             color="success"
             shape="round"
             loading={busy === 'approve'}
-            disabled={!detail || busy === 'reject' || busy === 'changes' || (issues !== null && filing === 0) || (issueUpdates !== null && making === 0)}
+            disabled={!detail || busy === 'reject' || (issues !== null && filing === 0) || (issueUpdates !== null && making === 0)}
             onclick={approve}
           >
             {#if issues}
