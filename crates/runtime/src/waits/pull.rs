@@ -365,19 +365,61 @@ fn outcome(pull: &WaitPull, seen: &Seen, verdict: Verdict) -> String {
 
 /// Applies to a wait what was `seen` of its pull request by a read that started at `read_at`: the head it follows, when
 /// all its checks were first seen passed, and, once they've come out, the wait's end with its notice. All passing
-/// fires it only once they still do [`SETTLE`] after they were first seen to. `None` while they haven't come out, once
-/// the wait ended otherwise, or when a read that started later was applied first.
+/// fires it only once they still do [`SETTLE`] after they were first seen to. That's worked out from the wait as last
+/// applied, again if another read was applied meanwhile. `None` while they haven't come out, once the wait ended
+/// otherwise, or when a read that started later was applied first.
 pub async fn settle(
     db: &PgPool,
     wait: &WaitRow,
     seen: &Seen,
     read_at: DateTime<Utc>,
 ) -> sqlx::Result<Option<WaitRow>> {
-    let Some(mut pull) = wait.pull() else {
-        return Ok(None);
-    };
+    let mut wait = wait.clone();
+    loop {
+        let Some(pull) = wait.pull() else {
+            return Ok(None);
+        };
+        let (pull, verdict, next_at) = transition(wait.id, pull, seen, read_at);
+        let applied =
+            waits::observe_pull(db, wait.id, read_at, wait.pull_read_at, &pull, next_at).await?;
+        let Some(applied) = applied else {
+            match waits::get_open(db, wait.id).await? {
+                Some(now) if now.pull_read_at.is_none_or(|at| at <= read_at) => {
+                    wait = now;
+                    continue;
+                }
+                _ => return Ok(None),
+            }
+        };
+        let Some(verdict) = verdict else {
+            return Ok(None);
+        };
+        let fired = json!({
+            "pull": sloppod_github::names::pull_ref(&pull.repo, pull.number),
+            "head": seen.head,
+            "outcome": verdict.word(seen),
+            "checks": seen.checks.iter().map(|c| json!({"name": c.name, "outcome": c.outcome})).collect::<Vec<_>>(),
+        });
+        let notice = format!(
+            "sloppod: your wait {} (\"{}\") fired: {}\nThe wait is over; set a new one with `wait_for` if you still need to wait.",
+            applied.id,
+            applied.reason,
+            outcome(&pull, seen, verdict)
+        );
+        return waits::end_pull(db, wait.id, read_at, &fired, &notice).await;
+    }
+}
+
+/// What a read that started at `read_at` and `seen` makes of a wait's pull request: what it follows then, whether that
+/// fires the wait, and, while all passing settles, when to read it next.
+fn transition(
+    id: uuid::Uuid,
+    mut pull: WaitPull,
+    seen: &Seen,
+    read_at: DateTime<Utc>,
+) -> (WaitPull, Option<Verdict>, Option<DateTime<Utc>>) {
     if pull.head.as_deref() != Some(seen.head.as_str()) {
-        tracing::info!(wait = %wait.id, head = %seen.head, "a waiting pull request's head moved");
+        tracing::info!(wait = %id, head = %seen.head, "a waiting pull request's head moved");
         pull.head = Some(seen.head.clone());
         pull.passed_at = None;
     }
@@ -405,25 +447,7 @@ pub async fn settle(
         // A check that appeared, or ran again, since: they have to pass again.
         pull.passed_at = None;
     }
-    let Some(observed) = waits::observe_pull(db, wait.id, read_at, &pull, next_at).await? else {
-        return Ok(None);
-    };
-    let Some(verdict) = verdict else {
-        return Ok(None);
-    };
-    let fired = json!({
-        "pull": sloppod_github::names::pull_ref(&pull.repo, pull.number),
-        "head": seen.head,
-        "outcome": verdict.word(seen),
-        "checks": seen.checks.iter().map(|c| json!({"name": c.name, "outcome": c.outcome})).collect::<Vec<_>>(),
-    });
-    let notice = format!(
-        "sloppod: your wait {} (\"{}\") fired: {}\nThe wait is over; set a new one with `wait_for` if you still need to wait.",
-        observed.id,
-        observed.reason,
-        outcome(&pull, seen, verdict)
-    );
-    waits::end_pull(db, wait.id, read_at, &fired, &notice).await
+    (pull, verdict, next_at)
 }
 
 /// Reads a wait's pull request again and follows it, telling its session if that fired the wait; not while its

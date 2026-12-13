@@ -410,3 +410,30 @@ async fn a_delivery_reads_the_pull_requests_it_names_or_whose_head_it_is_on(db: 
             .is_empty()
     );
 }
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn passing_settles_from_the_latest_read_applied(db: PgPool) {
+    let s = session_on(&db, "dev", "o/r").await;
+    let wait = wait_on(&db, s, 7, "done", A).await;
+    let green = observe(&answer("OPEN", A, GREEN));
+    assert!(settle(&db, &wait, &green, at(1)).await.unwrap().is_none());
+    let passed = open_one(&db, s).await;
+    // Two reads worked out from that row: one saw a check run again, and a later one saw it pass.
+    let again = observe(&answer("OPEN", A, RUNNING));
+    assert!(settle(&db, &passed, &again, at(4)).await.unwrap().is_none());
+    assert!(
+        settle(&db, &passed, &green, at(5)).await.unwrap().is_none(),
+        "passing starts over from the read that saw it run"
+    );
+    let wait = open_one(&db, s).await;
+    assert_eq!(
+        wait.pull().unwrap().passed_at.as_deref(),
+        Some(at(5).to_rfc3339().as_str())
+    );
+    assert!(
+        settle(&db, &wait, &green, at(5) + SETTLE)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}

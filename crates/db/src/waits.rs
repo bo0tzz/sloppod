@@ -257,24 +257,37 @@ pub async fn on_pulls(db: &PgPool, owners: &[String], repo: &str) -> sqlx::Resul
 }
 
 /// Applies a read of open wait `id`'s pull request that started at `read_at`: what it now follows (`pull`), and, if
-/// given, when its checks are read next. `None` once the wait has ended, or when a read that started later was applied
-/// first, so this one is stale.
+/// given, when its checks are read next; only if the read it was worked out from, `from`, is still the latest applied
+/// and started no later. `None` otherwise ([`get_open`] says which), or once the wait has ended.
 pub async fn observe_pull(
     db: &PgPool,
     id: Uuid,
     read_at: DateTime<Utc>,
+    from: Option<DateTime<Utc>>,
     pull: &api::WaitPull,
     next_at: Option<DateTime<Utc>>,
 ) -> sqlx::Result<Option<WaitRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "update session_waits set pull = $3, pull_read_at = $2, pull_next_at = coalesce($4, pull_next_at) \
-         where id = $1 and ended_at is null and pull is not null and (pull_read_at is null or pull_read_at <= $2) \
+         where id = $1 and ended_at is null and pull is not null and pull_read_at is not distinct from $5 \
+           and ($5::timestamptz is null or $5 <= $2) \
          returning {COLUMNS}"
     )))
     .bind(id)
     .bind(read_at)
     .bind(serde_json::to_value(pull).expect("a pull request serializes"))
     .bind(next_at)
+    .bind(from)
+    .fetch_optional(db)
+    .await
+}
+
+/// Open wait `id`, as it is now.
+pub async fn get_open(db: &PgPool, id: Uuid) -> sqlx::Result<Option<WaitRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {COLUMNS} from session_waits where id = $1 and ended_at is null"
+    )))
+    .bind(id)
     .fetch_optional(db)
     .await
 }
