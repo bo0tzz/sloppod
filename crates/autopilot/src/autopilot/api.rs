@@ -9,11 +9,11 @@ use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
+use sloppod_base::api_error::{ApiError, ApiResult, bad_request, not_found};
 use uuid::Uuid;
 
 use super::{Run, SettingsChange, StartError, Until};
 use crate::AppState;
-use crate::api::{ApiError, ApiResult, bad_request, not_found};
 use crate::users::User;
 
 /// How many past runs a graph's autopilot shows.

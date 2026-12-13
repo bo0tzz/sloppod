@@ -61,7 +61,7 @@ async fn the_charts_dashboards_and_alerts_query_what_is_emitted(db: PgPool) {
     let mut metrics = crate::metrics::tests::emitted(&db).await;
     let emitted = crate::events::test_util::emitted(
         db.clone(),
-        [crate::autopilot::pace::tests::a_pass_event()],
+        [crate::autopilot::pace::test_util::a_pass_event()],
     )
     .await;
     metrics.extend(emitted.metrics);
