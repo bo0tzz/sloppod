@@ -687,6 +687,18 @@ Work items' costs and estimates ([ADR 37](adr/0037-cost-estimates.md)) come from
 A session that started before the store's earliest data, or within 30 minutes of it, leaves its items without a cost.
 The runtime reads the gauges back by name either as exported (`sloppod.quota.utilization`, label `sloppod.credential.id`) or as converted to Prometheus' naming (`sloppod_quota_utilization_ratio`, `sloppod_credential_id`, as VictoriaMetrics' `-opentelemetry.usePrometheusNaming` has it), so either setting works.
 
+What the runtime keeps of sessions has gauges too, read again from the database every 5 minutes, so how much storage sessions hold, and why parked ones aren't archived (ADR 25), can be answered from the metrics store without its database.
+Each counts the sessions whose volume is still there (not archived, removed or purged), by `sloppod.session.phase` and `sloppod.session.hold`:
+
+- `sloppod.sessions`: how many there are;
+- `sloppod.sessions.disk_size` and `.disk_used`: their volumes' provisioned and used bytes, as their last disk reports said;
+- `sloppod.sessions.disk_reported`: how many of them have a disk report, which the bytes above leave out otherwise.
+
+The hold is `none` for a session that isn't parked, `deleted` for a deleted one its purge hasn't removed yet, and `archiving` for a parked one whose archiving began or was asked for.
+For any other parked one it's the first of what holds it from being archived by time: `pinned`; no final checkout report, as `never_reported`, `incomplete` (one that couldn't read every checkout) or `not_final` (not taken as its pod stopped); `unpushed` work; `waiting` on an open wait; `quiet`, not quiet for `session.archiveAfter` yet (or archiving by time is off); or `due`, which the next sweep archives.
+The conditions are the ones archiving decides by, so `due` is what it would take now.
+A group with no sessions has no series.
+
 Each replica of the runtime ([ADR 38](adr/0038-several-runtime-replicas.md)) also has, with `sloppod.runtime.replica`, the id it registered under in `runtime_replicas` (new each time a process starts), what it holds:
 
 - `sloppod.runtime.hub_sessions`: how many sessions its hub keeps live state for.

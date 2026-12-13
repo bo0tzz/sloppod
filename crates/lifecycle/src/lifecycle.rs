@@ -1674,7 +1674,7 @@ async fn wake_to_check(state: &AppState, session: &db::SessionRow) -> anyhow::Re
 }
 
 /// How long ago a parked session has to have gone quiet to be archived by time; `None` when that's off.
-fn archive_quiet_since(state: &AppState) -> Option<chrono::DateTime<chrono::Utc>> {
+pub fn archive_quiet_since(state: &AppState) -> Option<chrono::DateTime<chrono::Utc>> {
     state
         .config
         .session_archive_after
