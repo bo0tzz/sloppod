@@ -241,8 +241,8 @@ pub fn sub_session_reported(
 }
 
 /// A session parked: its pod ended.
-pub fn parked(why: &'static str) -> Event {
-    Event::new("sloppod.session.parked").label("sloppod.park.why", why)
+pub fn parked(why: &str) -> Event {
+    Event::new("sloppod.session.parked").label("sloppod.park.why", why.to_owned())
 }
 
 /// A parked session archived (ADR 25): its pod, volume, keys and policy removed.

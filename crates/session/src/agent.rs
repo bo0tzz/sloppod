@@ -55,7 +55,7 @@ impl RpcError {
         }
     }
 
-    fn from_value(value: &Value) -> Self {
+    pub fn from_value(value: &Value) -> Self {
         Self {
             code: value["code"].as_i64().unwrap_or(-32603),
             message: value["message"].as_str().unwrap_or("error").to_owned(),

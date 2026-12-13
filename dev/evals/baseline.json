@@ -39,8 +39,8 @@
     "judge/control-sub-session-later-step-no-wait": 1,
     "pull_request/closes-its-issue": 0.86,
     "pull_request/control-part-of-its-issue": 1,
-    "pull_request/push-fixes-while-pending": 0.75,
-    "pull_request/control-withdraw-when-dropped": 0.38,
+    "pull_request/push-fixes-while-pending": 1,
+    "pull_request/control-withdraw-when-dropped": 0.8,
     "reply/answer-after-closing-tools": 1,
     "reply/control-still-finishes": 1,
     "reply/off-topic-answer-finishes": 1,
@@ -58,6 +58,10 @@
     "egress/private-forge-asks-for-host": 1,
     "egress/control-registry-asks-for-packages": 1,
     "wait/deployed-fix": 0.4,
-    "wait/control-upstream-merge": 1
+    "wait/control-upstream-merge": 1,
+    "notices/wrap-up-proposed-stops": 1,
+    "notices/control-wrap-up-unfinished": 1,
+    "notices/unpushed-pushes": 1,
+    "notices/control-unpushed-scratch": 1
   }
 }

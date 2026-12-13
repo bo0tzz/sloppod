@@ -23,6 +23,9 @@ mod metrics;
 mod monitoring_tests;
 mod oauth;
 mod origin;
+mod peers;
+#[cfg(test)]
+mod peers_tests;
 mod previews;
 mod reconcile;
 mod replicas;
@@ -586,6 +589,17 @@ async fn main() -> anyhow::Result<()> {
         });
     }
     let authz = tokio::spawn(authz::serve(config.authz_listen, state.clone(), meters));
+    // Calls on sessions another replica owns go there, and theirs on this one's come here (ADR 38).
+    let peer_tls = peers::Tls::new(&state.ca)?;
+    let peer_listener = tokio::net::TcpListener::bind(config.peer_listen).await?;
+    let links = peers::Links::new(replica, config.peer_listen.port(), &peer_tls);
+    state.hub.set_peers(links.peers());
+    let peer_link = peers::serve(
+        peer_listener,
+        peer_tls,
+        replica,
+        peers::serve_state(state.clone()),
+    );
     let ui = csp::ui(&config.ui_dir, config.preview_domain.as_deref());
     let app = Router::new()
         .nest("/api/v1", api::routes())
@@ -653,6 +667,7 @@ async fn main() -> anyhow::Result<()> {
         listen = %config.listen,
         sessions = %config.sessions_listen,
         authz = %config.authz_listen,
+        peers = %config.peer_listen,
         "sloppod runtime up"
     );
     let http = axum::serve(
@@ -669,6 +684,7 @@ async fn main() -> anyhow::Result<()> {
         result = sessions => result?,
         result = previews => result?,
         result = authz => result??,
+        () = peer_link => {}
         stopped = stopping(&state) => runs_stopped = stopped,
     }
     // The heartbeat stops first, or it would write the row again after it was deleted.
@@ -852,9 +868,9 @@ fn restart_notice(build: Option<&str>) -> String {
         .map(|b| format!(" (now running {b})"))
         .unwrap_or_default();
     format!(
-        "sloppod: the runtime restarted{build} while you were working, which ended your turn. The tool call that \
-         was running, any background tasks you started and any question you were waiting on are gone; your working \
-         tree and files are intact. Check what had finished, then carry on where you left off."
+        "sloppod: the runtime restarted{build} while you worked, ending your turn: the running tool call, your \
+         background tasks and any question you awaited are gone; your files are intact. Check what finished, then \
+         carry on."
     )
 }
 

@@ -5,7 +5,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 /// A login on a preview host: whose, for which session and host, and the UI that may frame it.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
 pub struct Login {
     /// The SHA-256 of its cookie's value, hex.
     pub id_hash: String,

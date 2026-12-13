@@ -131,7 +131,8 @@ fn fingerprint(unpushed: &[Checkout]) -> String {
         .join(",")
 }
 
-fn nudge_text(unpushed: &[Checkout]) -> String {
+/// The nudge a session gets for work only in its workspace (`unpushed`), which the evals render too.
+pub fn nudge_text(unpushed: &[Checkout]) -> String {
     let what: Vec<String> = unpushed
         .iter()
         .map(|c| {
@@ -165,10 +166,9 @@ fn nudge_text(unpushed: &[Checkout]) -> String {
         })
         .collect();
     format!(
-        "sloppod: your turn ended with work that's only in this session's workspace: {}. A session idle for a while is \
-         parked, and one parked long enough is archived, which removes its workspace; what's pushed stays. Push what's \
-         worth keeping now, to your session branch or one granted to you. If none of it is, carry on: this state won't \
-         be raised again.",
+        "sloppod: your turn ended with work only in this workspace: {}. An idle session is parked, and in time \
+         archived, which deletes its workspace; what's pushed stays. Push what's worth keeping, to your session branch \
+         or one granted to you. If none is, carry on: this isn't raised again.",
         what.join("; ")
     )
 }

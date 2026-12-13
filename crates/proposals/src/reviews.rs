@@ -710,15 +710,14 @@ pub fn changes_requested_notice(
 ) -> String {
     format!(
         "sloppod: the review of your proposal ({about}) asks for changes (round {round} of {MAX_ROUNDS}): \
-         {summary}\n\n{}\n\nBefore you write code for a finding, weigh it against what the change is for: a fix is one \
-         way to meet it, not the only one, and a suggested fix is the reviewer's idea, not a requirement. Fix what's \
-         wrong in what the change does. Where a finding holds only against what the title or description promises, or would take more than the \
-         change is worth, narrow the change instead: weaken or drop the claim, or cut the part it's about. Every line \
-         you add is more for the next round to review, so a smaller change that does what it says is often the better \
-         answer. Where a finding doesn't apply or isn't worth fixing here, reply to it by id and say why: the reviewer \
-         weighs a reasoned reply as it does a fix. p2s are optional. Then push what you changed, if anything, and call \
-         `request_review` with the proposal's id ({id}), an `update` with a new title or description if they no longer \
-         fit, and your `replies`. Or withdraw it with `withdraw_proposal`.",
+         {summary}\n\n{}\n\nWeigh each finding against what the change is for before writing code: a fix is one way to \
+         meet it, and a suggested fix is only the reviewer's idea. Fix what's wrong in what the change does. Where a \
+         finding holds only against what the title or description promises, or would cost more than the change is \
+         worth, narrow the change instead: weaken or drop the claim, or cut the part it's about. Every line you add is \
+         more to review. Where a finding doesn't apply or isn't worth fixing here, reply to it by id saying why: the \
+         reviewer weighs a reasoned reply as it does a fix. p2s are optional. Then push any changes and call \
+         `request_review` with the proposal's id ({id}), your `replies`, and an `update` if the title or description \
+         no longer fit. Or withdraw it with `withdraw_proposal`.",
         findings_text(findings)
     )
 }
@@ -1239,9 +1238,8 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
         format!("sloppod: your proposal ({about}) passed review: {summary} {next}.")
     } else if verdict == "pass" {
         let address = if follows {
-            " To address any of them, push to its branch and call `request_review`: until you do, a push holds it \
-                 from the user, with nothing to propose again. If it's already approved, check how it went before \
-                 pushing."
+            " To address any, push to its branch and call `request_review`, with nothing to propose again: a push \
+                 holds it from the user until you do. If it's approved already, check how that went before pushing."
         } else {
             ""
         };
@@ -1253,9 +1251,8 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
     } else {
         let more = if follows {
             format!(
-                " More rounds are up to you: a push to its branch holds it from the user until you call \
-                 `request_review` with its id ({id}), and each call is one more round before it goes back to them. \
-                 Unless a finding is worth that, leave it for the user to decide."
+                " More rounds are up to you: a push holds it from the user until you call `request_review` with its \
+                 id ({id}), one more round each time. Unless a finding is worth that, leave it to the user."
             )
         } else {
             String::new()

@@ -34,4 +34,12 @@ spec:
         - ports:
             - port: "8081"
               protocol: TCP
+    # The other replicas, over the peer link (ADR 38): mutual TLS from the runtime's CA.
+    - fromEndpoints:
+        - matchLabels:
+            {{- include "sloppod.selectorLabels" . | nindent 12 }}
+      toPorts:
+        - ports:
+            - port: "8083"
+              protocol: TCP
 {{- end }}

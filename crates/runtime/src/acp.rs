@@ -200,7 +200,6 @@ impl Conn {
         let session = params["sessionId"]
             .as_str()
             .and_then(|s| s.parse::<Uuid>().ok());
-        let hub = &self.state.hub;
         if let ("session/load" | "session/resume", Some(session)) = (method.as_str(), session) {
             // How far the UI's own copy goes (`_meta.sloppod.after`), when it has one: it's sent only what it missed
             // rather than the latest page again (#449).
@@ -263,52 +262,8 @@ impl Conn {
                 -32601,
                 "create sessions with POST /api/v1/sessions",
             )),
-            ("session/prompt" | "_sloppod/edit_message", Some(session)) => {
-                // A model the user picked that needs the agent started again is moved onto first (#461), for a new
-                // message, an edited one too (#47): one sent again is answered as before, and moves nothing.
-                // An edit that would be refused has none of a message's side effects: it's checked first (#47).
-                let checked = match method.as_str() {
-                    "_sloppod/edit_message" => hub.may_edit(session, &params).await,
-                    _ => Ok(()),
-                };
-                let moved = match checked {
-                    Ok(()) => hub.is_new_prompt(session, &params).await,
-                    Err(e) => Err(e),
-                };
-                let moved = match moved {
-                    Ok(true) => {
-                        crate::lifecycle::user_spoke(&self.state, session).await;
-                        crate::sent_links::sent(&self.state, session, &params["prompt"]).await;
-                        crate::endpoint::apply_pending(&self.state, session).await
-                    }
-                    Ok(false) => Ok(()),
-                    Err(e) => Err(e),
-                };
-                match moved {
-                    Ok(()) if method == "session/prompt" => hub.prompt(session, params).await,
-                    Ok(()) => hub.edit_message(session, params).await,
-                    Err(e) => Err(e),
-                }
-            }
-            ("_session/steering", Some(session)) => {
-                crate::lifecycle::user_spoke(&self.state, session).await;
-                crate::sent_links::sent(&self.state, session, &params["prompt"]).await;
-                hub.steer(session, params).await
-            }
-            ("_sloppod/steer_queued", Some(session)) => hub.steer_queued(session, params).await,
-            ("_sloppod/remove_queued", Some(session)) => hub.remove_queued(session, params).await,
-            ("session/set_config_option", Some(session)) => {
-                // To or from an endpoint's model, the runtime moves the session itself, at its next message (#461).
-                let endpoint = match (params["configId"].as_str(), params["value"].as_str()) {
-                    (Some("model"), Some(value)) => {
-                        crate::endpoint::choose(&self.state, session, value).await
-                    }
-                    _ => None,
-                };
-                match endpoint {
-                    Some(result) => result,
-                    None => hub.set_config_option(session, params).await,
-                }
+            (method, Some(session)) if ACTS.contains(&method) => {
+                act_at_owner(&self.state, session, method, params).await
             }
             (_, None) if method.starts_with("session/") || method.starts_with("_session/") => Err(
                 RpcError::of(ErrorKind::Invalid, "missing or invalid sessionId"),
@@ -387,6 +342,96 @@ impl Conn {
 
 /// How many recorded updates a UI gets at once: the latest when it loads a session, then each older page.
 const HISTORY_PAGE: i64 = 2000;
+
+/// A UI's requests that act on a session's live state, which run at the session's owner (ADR 38).
+const ACTS: &[&str] = &[
+    "session/prompt",
+    "_sloppod/edit_message",
+    "_session/steering",
+    "_sloppod/steer_queued",
+    "_sloppod/remove_queued",
+    "session/set_config_option",
+];
+
+/// Runs one of [`ACTS`] at the session's owner: forwarded if that's another replica, else here.
+async fn act_at_owner(
+    state: &AppState,
+    session: Uuid,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let forwarded = state
+        .hub
+        .forward(session, || sloppod_session::handle::Call::Acp {
+            method: method.to_owned(),
+            params: params.clone(),
+        })
+        .await?;
+    match forwarded {
+        Some(answer) => Ok(answer),
+        None => act(state, session, method, params).await,
+    }
+}
+
+/// Runs one of [`ACTS`] on a session this replica owns, as the UI asked, on whichever replica it asked.
+pub async fn act(
+    state: &AppState,
+    session: Uuid,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let hub = &state.hub;
+    match method {
+        "session/prompt" | "_sloppod/edit_message" => {
+            // A model the user picked that needs the agent started again is moved onto first (#461), for a new
+            // message, an edited one too (#47): one sent again is answered as before, and moves nothing.
+            // An edit that would be refused has none of a message's side effects: it's checked first (#47).
+            let checked = match method {
+                "_sloppod/edit_message" => hub.may_edit(session, &params).await,
+                _ => Ok(()),
+            };
+            let moved = match checked {
+                Ok(()) => hub.is_new_prompt(session, &params).await,
+                Err(e) => Err(e),
+            };
+            let moved = match moved {
+                Ok(true) => {
+                    crate::lifecycle::user_spoke(state, session).await;
+                    crate::sent_links::sent(state, session, &params["prompt"]).await;
+                    crate::endpoint::apply_pending(state, session).await
+                }
+                Ok(false) => Ok(()),
+                Err(e) => Err(e),
+            };
+            match moved {
+                Ok(()) if method == "session/prompt" => hub.prompt(session, params).await,
+                Ok(()) => hub.edit_message(session, params).await,
+                Err(e) => Err(e),
+            }
+        }
+        "_session/steering" => {
+            crate::lifecycle::user_spoke(state, session).await;
+            crate::sent_links::sent(state, session, &params["prompt"]).await;
+            hub.steer(session, params).await
+        }
+        "_sloppod/steer_queued" => hub.steer_queued(session, params).await,
+        "_sloppod/remove_queued" => hub.remove_queued(session, params).await,
+        "session/set_config_option" => {
+            // To or from an endpoint's model, the runtime moves the session itself, at its next message (#461).
+            let endpoint = match (params["configId"].as_str(), params["value"].as_str()) {
+                (Some("model"), Some(value)) => {
+                    crate::endpoint::choose(state, session, value).await
+                }
+                _ => None,
+            };
+            match endpoint {
+                Some(result) => result,
+                None => hub.set_config_option(session, params).await,
+            }
+        }
+        _ => Err(RpcError::new(-32601, format!("{method} is not supported"))),
+    }
+}
 
 /// Where the page before `page` ends, if there may be one: a full page may have more before it.
 fn older_than(page: &[(i64, DateTime<Utc>, Value)]) -> Option<i64> {
