@@ -356,8 +356,8 @@ enum Lease {
     /// Claimed at this epoch, which the entry's writes of the session's state carry.
     Held(i64),
     /// This replica stepped down ([`Hub::step_down`]) holding the lease at this epoch: the entry writes nothing until it
-    /// recovers, and then writes under that epoch again, so a write after another replica claimed the session meanwhile
-    /// finds it stale, and the entry is dropped rather than writing over what that replica kept.
+    /// recovers and claims the session again from that epoch ([`Hub::reclaim`]), which fails if another replica claimed
+    /// it meanwhile, so the entry is dropped rather than writing over what that replica kept.
     Suspended(i64),
     /// Another replica claimed the session since, or the entry was dropped: the entry writes nothing more.
     Lost,
@@ -1442,7 +1442,14 @@ impl Hub {
         let mut lease = lease.lock().await;
         match *lease {
             Lease::Held(epoch) => Ok(Some(Fence { replica, epoch })),
-            Lease::Suspended(_) => Err(Unfenced::Failed(stepped_down())),
+            Lease::Suspended(_) => {
+                self.reclaim(id, &mut lease).await.map_err(Unfenced::Failed)?;
+                match *lease {
+                    Lease::Held(epoch) => Ok(Some(Fence { replica, epoch })),
+                    Lease::Lost => Err(Unfenced::Lost),
+                    _ => Err(Unfenced::Failed(stepped_down())),
+                }
+            }
             Lease::Lost => Err(Unfenced::Lost),
             Lease::Unclaimed => {
                 let before = self.owning().map_err(Unfenced::Failed)?;
@@ -1459,6 +1466,27 @@ impl Hub {
                 Ok(Some(Fence { replica, epoch }))
             }
         }
+    }
+
+    /// Claims session `id` again, as an entry whose lease `lease` was suspended by a step-down that's over (ADR 38): under
+    /// a new epoch if nobody claimed it since (a lease dropped as this replica's heartbeat came back late is no other
+    /// claim), else the lease is lost and the caller drops the entry. A lease that isn't suspended, or a replica still
+    /// stepped down, is left as it is, as is one this replica stepped down again during.
+    async fn reclaim(&self, id: Uuid, lease: &mut Lease) -> sqlx::Result<()> {
+        let (Lease::Suspended(epoch), Some(replica)) = (*lease, self.replica()) else {
+            return Ok(());
+        };
+        let before = self.owning()?;
+        *lease = match self
+            .store
+            .reclaim_session(id, Fence { replica, epoch })
+            .await?
+        {
+            Some(epoch) if self.owning().ok() == Some(before) => Lease::Held(epoch),
+            Some(epoch) => Lease::Suspended(epoch),
+            None => Lease::Lost,
+        };
+        Ok(())
     }
 
     /// How many times this replica has stepped down, while it isn't stepped down now; an error while it is.
@@ -1652,12 +1680,13 @@ impl Hub {
     /// This replica can write its heartbeat again after it stepped down (ADR 38): each entry claims its session again,
     /// keeping what it holds of it, if nobody claimed the session since it stepped down (its lease may have been dropped
     /// as its heartbeat came back late, which is no other claim). One another replica claimed meanwhile goes; the
-    /// session's next entry loads what that replica kept.
+    /// session's next entry loads what that replica kept. One whose claim fails stays suspended, and claims again before
+    /// its next write or at the next recovery.
     pub async fn recover(&self) {
         self.ownership.lock().expect("hub lock").stepped_down = false;
-        let Some(replica) = self.replica() else {
+        if self.replica().is_none() {
             return;
-        };
+        }
         let entries: Vec<(Uuid, Arc<Live>)> = self
             .sessions
             .lock()
@@ -1667,24 +1696,18 @@ impl Hub {
             .collect();
         for (id, live) in entries {
             let mut lease = live.lease.lock().await;
-            let Lease::Suspended(epoch) = *lease else {
+            if !matches!(*lease, Lease::Suspended(_)) {
                 continue;
-            };
-            match self
-                .store
-                .reclaim_session(id, Fence { replica, epoch })
-                .await
-            {
-                Ok(Some(epoch)) => *lease = Lease::Held(epoch),
-                Ok(None) => {
-                    *lease = Lease::Lost;
+            }
+            match self.reclaim(id, &mut lease).await {
+                Ok(()) if *lease == Lease::Lost => {
                     drop(lease);
                     self.lose(id, &live.lease);
                 }
-                // Its next write finds out whether it still holds it.
+                Ok(()) => {}
+                // Still suspended: its next write, or the next recovery, tries again.
                 Err(e) => {
                     tracing::warn!(session = %id, error = %e, "claiming a session again after stepping down");
-                    *lease = Lease::Held(epoch);
                 }
             }
         }
@@ -3516,6 +3539,21 @@ impl Hub {
         let logged_as = message_id.unwrap_or_else(Uuid::new_v4);
         let mut cancelled = false;
         let live = self.live(id);
+        // Nor is one this replica can't keep: it stepped down, or another replica owns the session (ADR 38).
+        let owning = self.owning().map_err(|_| not_admitted())?;
+        {
+            let mut lease = live.lease.lock().await;
+            self.reclaim(id, &mut lease)
+                .await
+                .map_err(|_| not_admitted())?;
+            if *lease == Lease::Lost {
+                drop(lease);
+                self.lose(id, &live.lease);
+            }
+        }
+        if !live.owned().await {
+            return Err(not_admitted());
+        }
         let (queued, behind_turn, held) = {
             let mut state = live.state.lock().await;
             // Nor does one the user took back out of the queue, sent again by a UI that didn't hear so. Read under
@@ -3533,10 +3571,6 @@ impl Hub {
                 return Ok(
                     json!({"stopReason": "end_turn", "_meta": {"sloppod": {"alreadyReceived": true}}}),
                 );
-            }
-            // Nor is one this replica can't keep: it stepped down, or another replica owns the session (ADR 38).
-            if !live.owned().await {
-                return Err(not_admitted());
             }
             // An edit (#47) is checked and reserved under one lock with every other message's admission, so none
             // can come between; the turn it stops is the one running now, its message the one edited.
@@ -3586,9 +3620,9 @@ impl Hub {
             }
         };
         // Its admission lost the lease (ADR 38): another replica claimed the session, and the entry is gone with what it
-        // kept, or this one stepped down meanwhile, and what it admitted is taken back out. The message isn't logged or
-        // sent here, and the caller is told to send it again.
-        if !live.owned().await {
+        // kept, or this one stepped down meanwhile (so its queue's save may have been refused), and what it admitted is
+        // taken back out. The message isn't logged or sent here, and the caller is told to send it again.
+        if self.owning().ok() != Some(owning) || !live.owned().await {
             let mut state = live.state.lock().await;
             match queued {
                 Some(receiver) => {

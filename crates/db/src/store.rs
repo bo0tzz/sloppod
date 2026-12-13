@@ -481,6 +481,8 @@ pub mod memory {
         pub receipts: Mutex<HashSet<(Uuid, String)>>,
         /// Makes reading whether a notice was logged fail, as a lost database would.
         pub fail_notice_lookups: std::sync::atomic::AtomicBool,
+        /// Makes claiming a session again after a step-down fail, as a database still recovering would.
+        pub fail_reclaims: std::sync::atomic::AtomicBool,
         /// The MCP servers sessions' agents were restarted for and haven't had yet.
         pub tools_due: Mutex<HashMap<Uuid, Vec<String>>>,
         /// Messages taken back out of sessions' queues.
@@ -904,6 +906,9 @@ pub mod memory {
         }
 
         async fn reclaim_session(&self, id: Uuid, fence: Fence) -> sqlx::Result<Option<i64>> {
+            if self.fail_reclaims.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(sqlx::Error::PoolTimedOut);
+            }
             let mut owners = self.owners.lock().unwrap();
             match owners.get_mut(&id) {
                 Some(lease)

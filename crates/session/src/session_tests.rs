@@ -7525,3 +7525,44 @@ async fn a_prompt_while_the_hub_is_stepped_down_is_refused_and_not_kept() {
         "the refused prompt isn't queued"
     );
 }
+
+#[tokio::test]
+async fn a_failed_claim_after_a_step_down_is_tried_again_before_the_next_write() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let (hub, _agent) = claimed_with_a_queue(&store, id).await;
+    let replica = store.owners.lock().unwrap()[&id].0;
+    hub.step_down();
+    // Its heartbeat came back late, which dropped its leases, and the database fails its claims for a while.
+    store.owners.lock().unwrap().get_mut(&id).unwrap().0 = None;
+    store.fail_reclaims.store(true, std::sync::atomic::Ordering::SeqCst);
+    hub.recover().await;
+    store.fail_reclaims.store(false, std::sync::atomic::Ordering::SeqCst);
+    hub.notify(id, "more news".into()).await;
+    assert_eq!(store.owners.lock().unwrap()[&id], (replica, 2));
+    assert_eq!(hub.entries(), 1, "the entry stays");
+    assert_eq!(
+        store.queues().await.unwrap()[0].1.len(),
+        2,
+        "it kept its queue, and the notice queued behind it"
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_to_an_unclaimed_session_while_the_hub_is_stepped_down_is_refused_and_not_kept() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    store.add_session(SessionRow::for_test(id, "dev"));
+    let hub = replica_hub(&store, Uuid::new_v4());
+    hub.set_waker(Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    hub.step_down();
+    let prompt = json!({"sessionId": id, "prompt": [{"type": "text", "text": "hello"}]});
+    assert!(hub.prompt(id, prompt).await.is_err());
+    hub.recover().await;
+    hub.notify(id, "news".into()).await;
+    assert_eq!(
+        store.queues().await.unwrap()[0].1.len(),
+        1,
+        "the refused prompt isn't queued in memory either"
+    );
+}
