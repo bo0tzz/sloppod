@@ -407,16 +407,20 @@ pub async fn purge_stopped(state: &AppState) {
         |session, _| async move {
             // A failure leaves it begun, so the next sweep tries again at once.
             let purged = async {
-                lifecycle::remove_session(state, &session).await?;
+                if !lifecycle::remove_session(state, &session).await? {
+                    return anyhow::Ok(false);
+                }
                 // Its disk use goes with it, in the same update: nothing of it counts towards what sessions use.
                 db::finish_volume_removal(&state.db, session.id).await?;
-                anyhow::Ok(())
+                anyhow::Ok(true)
             }
             .await;
             match purged {
-                Ok(()) => {
+                Ok(true) => {
                     tracing::info!(session = %session.id, "removed a stopped session's volume")
                 }
+                // Its pod is still going, fenced in; the next sweep finishes it.
+                Ok(false) => {}
                 Err(e) => {
                     tracing::warn!(session = %session.id, error = %e, "purging a stopped session")
                 }

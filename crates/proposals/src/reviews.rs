@@ -1765,13 +1765,16 @@ pub async fn settle_reviewers(state: &AppState) {
         Ok(sessions) => {
             for session in sessions {
                 let removed = match lifecycle::remove_session(state, &session).await {
-                    Ok(()) => db::finish_purge(&state.db, session.id)
+                    Ok(true) => db::finish_purge(&state.db, session.id)
                         .await
+                        .map(|()| true)
                         .map_err(Into::into),
-                    Err(e) => Err(e),
+                    other => other,
                 };
                 match removed {
-                    Ok(()) => {
+                    // Its pod is still going, fenced in; the next sweep finishes it.
+                    Ok(false) => {}
+                    Ok(true) => {
                         tracing::info!(session = %session.id, "removed a retired review session")
                     }
                     Err(e) => {
@@ -1849,12 +1852,14 @@ pub fn end(state: &AppState, session: Uuid) {
             }
         }
         turn_ended(&state, session).await;
-        // A removal that fails is left to the purge sweep, which finds it deleted and not purged.
+        // A removal that fails, or waits for its pod to go, is left to `settle_reviewers`, which finds it deleted and
+        // not purged.
         let result = match db::get_session(&state.db, session).await {
             Ok(Some(row)) => match lifecycle::remove_session(&state, &row).await {
-                Ok(()) => db::finish_purge(&state.db, session)
+                Ok(true) => db::finish_purge(&state.db, session)
                     .await
                     .map_err(Into::into),
+                Ok(false) => Ok(()),
                 Err(e) => Err(e),
             },
             Ok(None) => Ok(()),

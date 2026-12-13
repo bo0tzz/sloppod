@@ -162,11 +162,15 @@ jobs:
     runs-on: ubuntu-latest
     # A pull request only reads main's build cache, so one that changes the cargo-chef recipe (a new crate or dependency)
     # cooks every dependency cold: #740 took 29 minutes, #743 ran out at 30.
-    timeout-minutes: 40
+    # The rollback (dev/rollback.sh) adds about 10.
+    timeout-minutes: 50
     env:
       E2E: ${{ needs.changes.outputs.e2e != 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # dev/rollback.sh goes back along main's commits to the newest one with published images.
+          fetch-depth: 30
       - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e # v5.2.3
         with:
           install_args: helm kind kubectl node
@@ -260,15 +264,18 @@ jobs:
           cache-from: |
             type=gha,scope=runtime
             type=gha,scope=session
-      - name: Deploy to the kind cluster
+      # Installs main's newest published release, upgrades to this commit (dev/deploy.sh), rolls back and forward
+      # again, and leaves this commit deployed for the end-to-end tests (docs/deploy.md, "Rolling back").
+      - name: Deploy to the kind cluster, roll back and forward again
         if: env.E2E == 'true'
         env:
           SLOPPOD_DEV_BUILT: 1
+          SLOPPODCTL: ${{ runner.temp }}/cli/sloppodctl
         run: |
           while [ ! -f "$RUNNER_TEMP/up.status" ]; do sleep 5; done
           cat "$RUNNER_TEMP/up.log"
           [ "$(cat "$RUNNER_TEMP/up.status")" = 0 ]
-          dev/deploy.sh
+          dev/rollback.sh
       - name: End-to-end tests
         if: env.E2E == 'true'
         env:

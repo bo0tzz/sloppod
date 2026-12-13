@@ -250,6 +250,8 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   A runtime from before #755 writes it at every start (server-side apply as `sloppod`, forced), so its own shape replaces #755's: a `STATIC` cluster on the main Service's `authz` port, with `backendServices` dropped.
   A runtime from #755 on writes it only when it takes the listener's job (ADR 38).
   At startup it accepts the one that's there, and writes its own once the newer replica's lease lapses, within about 20 seconds.
+  Tried on kind on 2026-12-13 (`dev/rollback.sh`, in #873): 5823f4f (before #755) upgraded to #755, which wrote its shape (`backendServices` on `sloppod-peers`), then rolled back with #755's migration forgotten.
+  The earlier runtime wrote the config again (a new certificate) in its own shape.
   A release that changes the listener's shape and the chart's Services together depends on this.
   Per-session policies and listeners are re-applied in the previous release's shape at startup, when it places every active session nobody owns, and then when a session's egress changes, reconcile finds them missing, or an idle pod is rolled to its image.
 - **Session pods.**
@@ -261,6 +263,9 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
 - **Helm.**
   `helm rollback` (and Flux's `rollback` remediation, which uses it) applies the earlier revision's manifests.
   It deletes resources that only the newer revision has, such as #755's headless `-peers` Service, and puts back removed fields, such as the main Service's `authz` port.
+  Tried on 2026-12-13 with Helm 4.3.1 against a bare API server (envtest), on the charts of 5823f4f (before #755), #755 and #757: rolled back from #755, `-peers` went and `authz` came back on the main Service; rolled back from #757 to #755, `-authz` and `-peers` swapped; rolled back to before #755 from either, both were gone and `authz` was back.
+  `-authz` comes back with a new ClusterIP each time, which nothing uses.
+  The same rollback from #755 on kind (#873) left the Services as 5823f4f had them.
   (#757 replaced `-peers` with the ClusterIP Service `<release>-authz`, so a rollback across #757 swaps those two.)
   Nothing in the chart is `helm.sh/resource-policy: keep`.
   If the rolled-back runtime never gets ready, the rollback fails too: rolled back to a release from before `ignore_missing`, past a migration, Flux's remediation doesn't help.
@@ -270,9 +275,13 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   The newer release's own tables (`session_live`, `push_rechecks`, …) keep what they held before the rollback.
   `session_live` counts only rows from live replicas, so that's safe.
 
-Nobody has tried a rollback on a cluster yet.
-It needs kind, so it can't run in a session pod.
-Each revision needs its own image tags: `dev/deploy.sh` loads both as `:dev`, so after a `helm rollback` the pods would still run the newer build.
+`dev/rollback.sh` tries a rollback on kind, and CI's `images` job runs it on every pull request that changes the runtime, the chart or `dev/`, before `dev/e2e.sh`.
+It installs the newest earlier main commit with published images (`:<sha>`, so the two revisions run different builds), upgrades to the commit under test, starts a session, and runs `helm rollback`.
+Then it checks that the earlier runtime gets ready, the chart's Services are the earlier revision's again, the shared CiliumEnvoyConfig is back in the earlier runtime's shape, the earlier chart's Helm test passes, and the session still answers, with its egress answered by the authorizer (a 403), not Envoy's 503.
+Last, it rolls forward again, and the session answers once more.
+So a pull request whose migration the release before it can't start on fails there; new values in a column read strictly (above) fail only where the session writes them.
+With `SLOPPOD_ROLLBACK_FROM` and `SLOPPOD_ROLLBACK_TO` it tries two published commits instead, without a session.
+`SLOPPOD_ROLLBACK_FORGET_MIGRATIONS=1` deletes the newer one's migrations from `_sqlx_migrations` first, for a release from before `ignore_missing`.
 
 ## Model endpoints
 

@@ -650,12 +650,14 @@ pub async fn purge_deleted(state: &AppState) {
         |session, _| async move {
             // Left begun when cleanup fails, so the next sweep tries again.
             let purged = match remove_session(state, &session).await {
-                Ok(()) => match delete_shown(state, session.id).await {
+                Ok(true) => match delete_shown(state, session.id).await {
                     Ok(()) => db::finish_purge(&state.db, session.id)
                         .await
                         .map_err(Into::into),
                     Err(e) => Err(e),
                 },
+                // Its pod is still going, fenced in; the next sweep finishes it.
+                Ok(false) => Ok(()),
                 Err(e) => Err(e),
             };
             if let Err(e) = purged {
@@ -1885,15 +1887,46 @@ async fn await_removed(
     })
 }
 
-/// Stops a session and deletes its pod, volume, egress policy and keys.
-pub async fn remove_session(state: &AppState, session: &db::SessionRow) -> anyhow::Result<()> {
+/// Stops a session and deletes its pod, volume, egress policy and keys. Its pod may run on for its grace period after
+/// its Sandbox is deleted, and a pod no policy selects has no default deny: until it's gone it's fenced in, and its
+/// policy and keys stay. Says whether it removed everything; if not, the caller's sweep tries again.
+pub async fn remove_session(state: &AppState, session: &db::SessionRow) -> anyhow::Result<bool> {
     let id = session.id;
     state.hub.stop(id).await?;
     state.tool_streams.forget(id);
     state.placement.delete(&id.to_string()).await?;
     trace_stretch(state, id, "stopped", None).await;
-    state.hub.remove_egress(id, &*state.enforcer).await?;
-    remove_keys(state, session).await
+    remove_once_gone(
+        &*state.placement,
+        id,
+        || state.hub.release_egress(id, &*state.enforcer),
+        || async {
+            state.hub.remove_egress(id, &*state.enforcer).await?;
+            remove_keys(state, session).await
+        },
+    )
+    .await
+}
+
+/// Runs `remove` if the session's pod is gone, as the cluster says now, and `fence` if not. Says whether it removed.
+async fn remove_once_gone<F, FFut, R, RFut>(
+    placement: &dyn sloppod_contracts::PlacementBackend,
+    id: Uuid,
+    fence: F,
+    remove: R,
+) -> anyhow::Result<bool>
+where
+    F: FnOnce() -> FFut,
+    FFut: std::future::Future<Output = anyhow::Result<()>>,
+    R: FnOnce() -> RFut,
+    RFut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    if !placement.pod_gone(&id.to_string()).await? {
+        fence().await?;
+        return Ok(false);
+    }
+    remove().await?;
+    Ok(true)
 }
 
 /// Removes what model providers made for sessions that don't hold it any more (#461): a virtual key whose release
@@ -2684,11 +2717,13 @@ mod tests {
         );
     }
 
-    /// A backend whose sessions' pods are gone, which records what it deletes and says whether it holds anything.
+    /// A backend whose sessions' pods are gone unless `running`, which records what it deletes and says whether it
+    /// holds anything.
     #[derive(Default)]
     struct Archiving {
         deleted: std::sync::Mutex<Vec<String>>,
         removed: std::sync::atomic::AtomicBool,
+        running: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -2713,7 +2748,7 @@ mod tests {
             Ok(())
         }
         async fn pod_gone(&self, _session_id: &str) -> sloppod_contracts::Result<bool> {
-            Ok(true)
+            Ok(!self.running.load(std::sync::atomic::Ordering::Relaxed))
         }
         async fn removed(&self, _session_id: &str) -> sloppod_contracts::Result<bool> {
             Ok(self.removed.load(std::sync::atomic::Ordering::Relaxed))
@@ -2820,6 +2855,41 @@ mod tests {
             .removed
             .store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(super::await_removed(&placement, id, wait).await.is_ok());
+    }
+
+    /// Removing a session whose pod is still terminating fences it in and keeps its egress policy, which alone gives
+    /// the pod a default deny, until the pod is gone.
+    #[tokio::test]
+    async fn removal_fences_a_pod_that_is_still_going() {
+        /// Whether it removed, and what it did: fenced, removed.
+        async fn remove(placement: &Archiving) -> (bool, bool, bool) {
+            let (mut fenced, mut removed) = (false, false);
+            let (fence, remove) = (&mut fenced, &mut removed);
+            let done = super::remove_once_gone(
+                placement,
+                uuid::Uuid::now_v7(),
+                move || async move {
+                    *fence = true;
+                    Ok(())
+                },
+                move || async move {
+                    *remove = true;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            (done, fenced, removed)
+        }
+        let placement = Archiving::default();
+        placement
+            .running
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(remove(&placement).await, (false, true, false));
+        placement
+            .running
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(remove(&placement).await, (true, false, true));
     }
 
     /// Purging, archiving and dropping copied workspaces each act on a session once, however many replicas sweep at
