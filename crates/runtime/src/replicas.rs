@@ -46,7 +46,10 @@ pub async fn heartbeat(db: PgPool, id: Uuid, address: Option<IpAddr>, hub: Arc<H
         let attempt = tokio::time::timeout(replicas::HEARTBEAT_EVERY, async {
             match replicas::heartbeat(&db, id).await {
                 Ok(true) => Ok(()),
-                Ok(false) => replicas::register_as(&db, id, address, hub.draining()).await,
+                Ok(false) => {
+                    let _registering = REGISTERING.lock().await;
+                    replicas::register_as(&db, id, address, hub.draining()).await
+                }
                 Err(e) => Err(e),
             }
         });
@@ -110,6 +113,17 @@ pub async fn forget_dead(db: &PgPool) {
     if let Err(e) = claims::forget_lapsed(db).await {
         tracing::warn!(error = %e, "forgetting the claims of dead runtime replicas");
     }
+}
+
+/// Held while the heartbeat writes the replica's row again, and while the hub starts to drain ([`start_draining`]): a row
+/// written as not draining is in before the hub drains, so marking it draining finds it.
+static REGISTERING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Starts the hub draining (ADR 38, "Deploys"), after any writing of the replica's row again that read it as not
+/// draining yet.
+pub async fn start_draining(hub: &Hub) {
+    let _registering = REGISTERING.lock().await;
+    hub.drain();
 }
 
 /// Marks the replica as draining, as it starts to stop, trying again for a few seconds; says whether its row has the
