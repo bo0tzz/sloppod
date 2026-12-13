@@ -108,7 +108,8 @@ function pick(script, step, tools, searched, result, messages, file) {
 }
 
 let count = 0;
-/// Answers held back, each a function that sends it.
+/// Answers held back, each `{send, gone}`: the function that sends it, and whether its caller hung up meanwhile (a
+/// runtime replica killed mid-turn), which `held` doesn't count and `release` skips.
 let held = [];
 
 function message(body, reply) {
@@ -208,11 +209,11 @@ http
       const path = req.url.split("?")[0];
       if (path === "/e2e/held" || path === "/e2e/release") {
         if (path === "/e2e/release" && req.method === "POST") {
-          held.forEach((send) => send());
+          held.forEach((h) => h.gone || h.send());
           held = [];
         }
         res.writeHead(200, { "content-type": "application/json" });
-        return res.end(JSON.stringify({ held: held.length }));
+        return res.end(JSON.stringify({ held: held.filter((h) => !h.gone).length }));
       }
       if (path === "/e2e/push" && req.method === "POST") {
         pushes++;
@@ -249,7 +250,10 @@ http
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(msg));
       };
-      reply.hold ? held.push(send) : send();
+      if (!reply.hold) return send();
+      const h = { send, gone: false };
+      res.on("close", () => (h.gone = !res.writableEnded));
+      held.push(h);
     });
   })
   .listen(Number(process.env.PORT || 8000), () => console.log("mock model listening"));
