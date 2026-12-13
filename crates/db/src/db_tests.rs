@@ -3260,6 +3260,109 @@ async fn a_long_parked_session_is_archived_only_when_its_work_is_known_to_be_pus
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_parked_session_held_back_from_archiving_says_why(db: PgPool) {
+    use db::{HoldReason, MissingReport};
+    use sloppod_protocol::link::Checkout;
+    let later = Utc::now() + Duration::minutes(1);
+    let held = |db: PgPool| async move {
+        db::held_from_archive(&db, later)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.id, h.reasons()))
+            .collect::<Vec<_>>()
+    };
+    let checkout = |path: &str, unpushed| Checkout {
+        path: path.to_owned(),
+        head: Some("abc".to_owned()),
+        uncommitted: false,
+        unpushed,
+        branches: Vec::new(),
+        stashes: 0,
+    };
+    let s = session(&db, "dev").await;
+    db::set_phase(&db, s, Phase::Parked).await.unwrap();
+    // Not checked yet: the check decides it.
+    assert_eq!(held(db.clone()).await, [(s, vec![])]);
+    db::begin_archive_check(&db, s).await.unwrap();
+    assert_eq!(
+        held(db.clone()).await,
+        [(s, vec![HoldReason::NoFinalReport(MissingReport::NeverReported)])]
+    );
+    db::set_checkouts(&db, s, &[checkout("a", 0)], false, true, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        held(db.clone()).await,
+        [(s, vec![HoldReason::NoFinalReport(MissingReport::Incomplete)])]
+    );
+    let report = [checkout("a", 0), checkout("b", 2)];
+    db::set_checkouts(&db, s, &report, true, false, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        held(db.clone()).await,
+        [(
+            s,
+            vec![
+                HoldReason::NoFinalReport(MissingReport::NotFinal),
+                HoldReason::Unpushed(vec!["b".to_owned()])
+            ]
+        )]
+    );
+    db::set_checkouts(&db, s, &report, true, true, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        held(db.clone()).await,
+        [(s, vec![HoldReason::Unpushed(vec!["b".to_owned()])])]
+    );
+    db::set_checkouts(&db, s, &[checkout("a", 0)], true, true, Utc::now())
+        .await
+        .unwrap();
+    assert!(held(db.clone()).await.is_empty(), "due to be archived");
+    sqlx::query(
+        "insert into session_waits (id, session_id, reason, until) values ($1, $2, 'ci', now() + interval '1 day')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(s)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(held(db.clone()).await, [(s, vec![HoldReason::Waiting])]);
+    db::set_pinned(&db, s, true).await.unwrap();
+    assert!(held(db.clone()).await.is_empty(), "the owner's hold");
+
+    // One held after its autopilot run isn't checked, so that's what holds it.
+    let r = session(&db, "dev").await;
+    db::set_phase(&db, r, Phase::Parked).await.unwrap();
+    let graph = Uuid::now_v7();
+    sqlx::query("insert into work_graphs (id, owner, name) values ($1, 'dev', 'g')")
+        .bind(graph)
+        .execute(&db)
+        .await
+        .unwrap();
+    let run = Uuid::now_v7();
+    sqlx::query(
+        "insert into autopilot_runs (id, graph_id, owner, account, ends_at, stopped_at) \
+         values ($1, $2, 'dev', $3, now(), now())",
+    )
+    .bind(run)
+    .bind(graph)
+    .bind(Uuid::now_v7())
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query("update sessions set autopilot_run = $2 where id = $1")
+        .bind(r)
+        .bind(run)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(held(db.clone()).await, [(r, vec![HoldReason::HeldAfterRun])]);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
 async fn the_servers_due_to_an_agent_are_kept_with_its_session(db: PgPool) {
     let s = session(&db, "dev").await;
     assert!(db::tools_due(&db, s).await.unwrap().is_empty());
