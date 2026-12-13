@@ -38,8 +38,8 @@ const LISTED: usize = 50;
 
 const QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { \
     pullRequest(number: $number) { state url headRefOid commits(last: 1) { nodes { commit { oid statusCheckRollup { \
-    contexts(first: 100) { totalCount nodes { __typename ... on CheckRun { name status conclusion } \
-    ... on StatusContext { context state } } } } } } } } } }";
+    contexts(first: 100) { totalCount nodes { __typename ... on CheckRun { databaseId name status conclusion completedAt } \
+    ... on StatusContext { context state createdAt } } } } } } } } } }";
 
 /// A pull request as its checks were read.
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +57,8 @@ pub struct Seen {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Check {
     pub name: String,
+    /// Which run or status this is: a re-run, or a status set again, is another.
+    pub id: String,
     /// Its conclusion once it finished (`success`, `failure`, `skipped`, …), else its status (`queued`,
     /// `in_progress`, `pending`, …), in lower case.
     pub outcome: String,
@@ -78,6 +80,7 @@ pub fn observe(pull: &Value) -> Seen {
                 let state = lower(&node["state"]);
                 Check {
                     name: node["context"].as_str().unwrap_or("?").to_owned(),
+                    id: format!("status:{}", node["createdAt"]),
                     running: matches!(state.as_str(), "pending" | "expected"),
                     failed: matches!(state.as_str(), "failure" | "error"),
                     outcome: state,
@@ -85,9 +88,11 @@ pub fn observe(pull: &Value) -> Seen {
             } else {
                 let status = lower(&node["status"]);
                 let name = node["name"].as_str().unwrap_or("?").to_owned();
+                let id = format!("run:{}:{}", node["databaseId"], node["completedAt"]);
                 if status != "completed" {
                     return Check {
                         name,
+                        id,
                         outcome: status,
                         running: true,
                         failed: false,
@@ -96,6 +101,7 @@ pub fn observe(pull: &Value) -> Seen {
                 let conclusion = lower(&node["conclusion"]);
                 Check {
                     name,
+                    id,
                     failed: matches!(
                         conclusion.as_str(),
                         "failure"
@@ -194,6 +200,7 @@ pub fn parse(given: &Value) -> Result<WaitPull, String> {
         head: None,
         set_on: None,
         passed_at: None,
+        passed_checks: None,
     })
 }
 
@@ -272,6 +279,7 @@ pub async fn prepare(
     // All passed already: the wait fires once they still have a little later.
     let passed = verdict == Some(Verdict::Passed);
     pull.passed_at = passed.then(|| read_at.to_rfc3339());
+    pull.passed_checks = passed.then(|| passed_checks(&seen));
     pull.head = Some(seen.head.clone());
     pull.set_on = Some(seen.head);
     Ok(Prepared::Follow {
@@ -426,6 +434,12 @@ fn transition(
     let mut verdict = verdict(seen, &pull.checks);
     let mut next_at = None;
     if verdict == Some(Verdict::Passed) {
+        // Other checks passed than when all were first seen passed (another workflow's, or a re-run): it starts over.
+        let checks = passed_checks(seen);
+        if pull.passed_checks.as_deref() != Some(checks.as_str()) {
+            pull.passed_at = None;
+            pull.passed_checks = Some(checks);
+        }
         let since = pull
             .passed_at
             .as_deref()
@@ -446,8 +460,22 @@ fn transition(
     } else {
         // A check that appeared, or ran again, since: they have to pass again.
         pull.passed_at = None;
+        pull.passed_checks = None;
     }
     (pull, verdict, next_at)
+}
+
+/// Which checks have passed, as a digest of each one's run or status: another check, or one run again, changes it.
+fn passed_checks(seen: &Seen) -> String {
+    use sha2::{Digest, Sha256};
+    let mut ids: Vec<String> = seen
+        .checks
+        .iter()
+        .map(|c| format!("{}\n{}\n{}", c.name, c.id, c.outcome))
+        .collect();
+    ids.sort();
+    let digest = Sha256::digest(ids.join("\n\n").as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Reads a wait's pull request again and follows it, telling its session if that fired the wait; not while its

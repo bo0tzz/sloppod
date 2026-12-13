@@ -1986,6 +1986,7 @@ type Wait = {
     head?: string;     // the head commit it follows, as last read
     set_on?: string;   // the head commit it had when the wait was set
     passed_at?: string; // when every check on `head` was first seen passed
+    passed_checks?: string; // a digest of those checks, each run or status: other checks passing, or one run again, starts it over
   };
 };
 ```

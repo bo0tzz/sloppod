@@ -17,6 +17,7 @@ fn answer(state: &str, head: &str, checks: &[[&str; 4]]) -> Value {
             "status" => json!({"__typename": "StatusContext", "context": name, "state": status}),
             _ => json!({
                 "__typename": "CheckRun",
+                "databaseId": name,
                 "name": name,
                 "status": status,
                 "conclusion": if conclusion.is_empty() { Value::Null } else { json!(conclusion) },
@@ -201,6 +202,7 @@ async fn wait_on(db: &PgPool, session: Uuid, number: u64, checks: &str, head: &s
         head: Some(head.into()),
         set_on: Some(head.into()),
         passed_at: None,
+        passed_checks: None,
     };
     waits::insert_with(
         db,
@@ -432,6 +434,54 @@ async fn passing_settles_from_the_latest_read_applied(db: PgPool) {
     );
     assert!(
         settle(&db, &wait, &green, at(5) + SETTLE)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn other_checks_passing_or_a_rerun_starts_passing_over(db: PgPool) {
+    let s = session_on(&db, "dev", "o/r").await;
+    let wait = wait_on(&db, s, 7, "done", A).await;
+    let one = observe(&answer("OPEN", A, &GREEN[..1]));
+    assert!(settle(&db, &wait, &one, at(1)).await.unwrap().is_none());
+    // Another workflow started and finished between two reads: all still pass, but not the same checks.
+    let two = observe(&answer(
+        "OPEN",
+        A,
+        &[GREEN[0], ["run", "images", "COMPLETED", "SUCCESS"]],
+    ));
+    let wait = open_one(&db, s).await;
+    assert!(
+        settle(&db, &wait, &two, at(1) + SETTLE)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let wait = open_one(&db, s).await;
+    assert_eq!(
+        wait.pull().unwrap().passed_at.as_deref(),
+        Some((at(1) + SETTLE).to_rfc3339().as_str())
+    );
+    // A re-run of `test` finished: another run of it, so it starts over again.
+    let mut rerun = answer(
+        "OPEN",
+        A,
+        &[GREEN[0], ["run", "images", "COMPLETED", "SUCCESS"]],
+    );
+    rerun["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"][0]["databaseId"] =
+        json!(99);
+    let rerun = observe(&rerun);
+    assert!(
+        settle(&db, &wait, &rerun, at(1) + SETTLE * 2)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let wait = open_one(&db, s).await;
+    assert!(
+        settle(&db, &wait, &rerun, at(1) + SETTLE * 3)
             .await
             .unwrap()
             .is_some()

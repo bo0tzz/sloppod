@@ -390,6 +390,10 @@ pub mod api {
         /// case more checks were still to be created.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub passed_at: Option<String>,
+        /// A digest of the checks that had passed then, each run or status: other checks passing, or one run again,
+        /// starts that over.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub passed_checks: Option<String>,
     }
 
     /// A wait's check: a wasm module of the session's that the runtime runs every `every_secs` seconds, given
