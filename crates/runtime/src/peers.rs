@@ -294,6 +294,9 @@ where
 
 type Pending = HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>;
 
+/// Where the link to one replica is kept, once it's dialled.
+type Slot = Arc<tokio::sync::Mutex<Option<Arc<Link>>>>;
+
 /// One link to another replica, as the dialling end holds it.
 struct Link {
     out: mpsc::UnboundedSender<Message>,
@@ -314,7 +317,7 @@ pub struct Links {
     /// The peer port, which every replica serves on.
     port: u16,
     tls: Arc<ClientConfig>,
-    links: tokio::sync::Mutex<HashMap<Uuid, Arc<Link>>>,
+    links: StdMutex<HashMap<Uuid, Slot>>,
 }
 
 impl Links {
@@ -323,7 +326,7 @@ impl Links {
             me,
             port,
             tls: tls.client.clone(),
-            links: tokio::sync::Mutex::default(),
+            links: StdMutex::default(),
         })
     }
 
@@ -368,15 +371,23 @@ impl Links {
 
     /// The link to `peer`, dialled now if there's none that's up.
     async fn link(&self, peer: &Peer) -> anyhow::Result<Arc<Link>> {
-        let mut links = self.links.lock().await;
-        if let Some(link) = links.get(&peer.replica)
+        // Dials to one replica wait for each other, and for nothing else: a peer slow to answer holds up only its own.
+        let slot = self
+            .links
+            .lock()
+            .expect("peer lock")
+            .entry(peer.replica)
+            .or_default()
+            .clone();
+        let mut slot = slot.lock().await;
+        if let Some(link) = slot.as_ref()
             && !link.ended()
         {
             return Ok(link.clone());
         }
-        links.remove(&peer.replica);
+        *slot = None;
         let link = self.dial(peer).await?;
-        links.insert(peer.replica, link.clone());
+        *slot = Some(link.clone());
         Ok(link)
     }
 

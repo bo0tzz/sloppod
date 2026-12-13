@@ -28,9 +28,13 @@ pub enum Call {
     Acp { method: String, params: Value },
     /// [`Hub::cancel`].
     Cancel { by: String },
-    /// [`Hub::answer_permission`]: `result` is the answer, or `error` the UI's error.
+    /// [`Hub::answer_permission`]: `result` is the answer, or `error` the UI's error. An answer to an `ask_user`
+    /// question names it by its own id (`question`), since each replica numbers the requests it shows itself; `request`
+    /// is then ignored.
     Answer {
         request: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question: Option<Uuid>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result: Option<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -54,6 +58,8 @@ pub enum Call {
         turns_ended: Option<u64>,
         text: String,
     },
+    /// [`Hub::restart_turn`].
+    RestartTurn { notice: String },
     /// [`Hub::ask`].
     Ask { questions: Value },
     /// [`Hub::withdraw_question`].
@@ -307,10 +313,19 @@ impl Hub {
                 }
                 Call::Answer {
                     request,
+                    question,
                     result,
                     error,
                     by,
                 } => {
+                    let request = match question {
+                        Some(key) => match self.question_request(id, key).await {
+                            Some(request) => request,
+                            // Answered or withdrawn already.
+                            None => return Ok(Value::Null),
+                        },
+                        None => request,
+                    };
                     let result = match error {
                         Some(error) => Err(RpcError::from_value(&error)),
                         None => Ok(result.unwrap_or(Value::Null)),
@@ -335,6 +350,12 @@ impl Hub {
                 }
                 Call::NotifyWhenIdle { turns_ended, text } => {
                     Value::Bool(self.notify_when_idle(id, turns_ended, text).await)
+                }
+                Call::RestartTurn { notice } => {
+                    self.restart_turn(id, notice)
+                        .await
+                        .map_err(|why| RpcError::of(ErrorKind::Conflict, why))?;
+                    Value::Null
                 }
                 Call::Ask { questions } => {
                     let key = self.ask(id, questions).await.map_err(question_failed)?;

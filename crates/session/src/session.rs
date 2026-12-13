@@ -1670,12 +1670,19 @@ impl Hub {
         self.claim_taking(id, false).await
     }
 
-    /// Whether this replica holds session `id`'s lease, as far as its entry knows: its writes find out if it's stale.
+    /// Whether this replica holds session `id`'s lease, as far as its entry knows (its writes find out if it's stale),
+    /// and its entry has loaded what the session left in the store: a call that comes while a claim is loading it
+    /// claims it too ([`Hub::claim`]), which waits for the load. Calls the load makes itself, such as the wake for
+    /// what it put back in the queue, run here.
     pub(crate) async fn holds(&self, id: Uuid) -> bool {
-        match self.existing(id) {
-            Some(live) => matches!(*live.lease.lock().await, Lease::Held(_)),
-            None => false,
+        if LOADING.try_with(|loading| *loading == id).unwrap_or(false) {
+            return true;
         }
+        let Some(live) = self.existing(id) else {
+            return false;
+        };
+        matches!(*live.lease.lock().await, Lease::Held(_))
+            && !self.unloaded.lock().expect("hub lock").contains(&id)
     }
 
     async fn claim_taking(self: &Arc<Self>, id: Uuid, take_over: bool) -> sqlx::Result<()> {
@@ -3483,6 +3490,22 @@ impl Hub {
         result: Result<Value, RpcError>,
         by: &str,
     ) {
+        // The UI took `pid` from this replica's hub: an `ask_user` question it shows goes to the owner by the question's
+        // own id, as the owner may number it otherwise.
+        let question = match self.existing(id) {
+            Some(live) => {
+                live.state
+                    .lock()
+                    .await
+                    .permissions
+                    .get(&pid)
+                    .and_then(|p| match &p.asker {
+                        Asker::Tool { key, .. } => Some(*key),
+                        _ => None,
+                    })
+            }
+            None => None,
+        };
         let forwarded = self
             .forward(id, || {
                 let (result, error) = match &result {
@@ -3491,6 +3514,7 @@ impl Hub {
                 };
                 crate::handle::Call::Answer {
                     request: pid,
+                    question,
                     result,
                     error,
                     by: by.to_owned(),
@@ -5905,13 +5929,42 @@ impl Hub {
         .await
     }
 
+    /// The number this hub showed `ask_user` question `key` of session `id` under, while it's open.
+    pub(crate) async fn question_request(&self, id: Uuid, key: Uuid) -> Option<u64> {
+        let live = self.existing(id)?;
+        let state = live.state.lock().await;
+        state
+            .permissions
+            .iter()
+            .find_map(|(pid, p)| match &p.asker {
+                Asker::Tool { key: shown, .. } if *shown == key => Some(*pid),
+                _ => None,
+            })
+    }
+
+    /// Restarts the agent in its running turn, at the session's owner (ADR 38); why not, if it can't.
+    pub async fn restart_turn(self: &Arc<Self>, id: Uuid, notice: String) -> Result<(), String> {
+        let forwarded = self
+            .forward(id, || crate::handle::Call::RestartTurn {
+                notice: notice.clone(),
+            })
+            .await
+            .map_err(|e| e.message)?;
+        if forwarded.is_some() {
+            return Ok(());
+        }
+        self.restart_turn_here(id, notice)
+            .await
+            .map_err(str::to_owned)
+    }
+
     /// Restarts the agent in its pod in the middle of its turn, as its owner asks when it has gone quiet: one that has
     /// stopped answering may not take a cancel either. The agent loads the session again and is told `notice`; the
     /// turn's messages go to it again, as after a runtime restart, since it may not have taken them. Refused, with why,
     /// without a running turn, an agent whose supervisor restarts it, or a count from that supervisor of none of the
     /// agent's commands running: the supervisor stops only the agent's own process, and a command it leaves behind
     /// would go on beside the next agent.
-    pub async fn restart_turn(&self, id: Uuid, notice: String) -> Result<(), &'static str> {
+    async fn restart_turn_here(&self, id: Uuid, notice: String) -> Result<(), &'static str> {
         let live = self.live(id);
         let mut state = live.state.lock().await;
         if !state.turn_running {

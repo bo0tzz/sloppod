@@ -119,6 +119,23 @@ async fn a_question_asked_and_answered_on_the_other_replica_is_the_owners(db: Pg
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn an_answer_reaches_the_question_however_each_replica_numbered_it(db: PgPool) {
+    let (a, b, s) = two(&db).await;
+    let ask = |q: &str| json!([{"question": q, "options": [{"label": "Yes"}, {"label": "No"}]}]);
+    // The owner numbers the question it keeps open second, having shown and withdrawn another.
+    let gone = a.hub.ask(s, ask("Gone?")).await.unwrap();
+    a.hub.withdraw_question(s, gone, "a test").await.unwrap();
+    a.hub.ask(s, ask("Kept?")).await.unwrap();
+    // The other replica shows it first, as its startup does with every open question, and the UI answers it there.
+    b.hub.restore_questions().await.unwrap();
+    let (on_a, _, _) = a.hub.replay(s).await.unwrap().permissions[0].clone();
+    let (on_b, _, _) = b.hub.replay(s).await.unwrap().permissions[0].clone();
+    assert_ne!(on_a, on_b);
+    let answer = json!({"action": "accept", "content": {"question_0": "Yes"}});
+    b.hub.answer_permission(s, on_b, Ok(answer), "a test").await;
+    assert_eq!(a.hub.open_questions(s).await, 0);
+}
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
 async fn a_call_on_a_session_nobody_owns_claims_it_where_it_is_made(db: PgPool) {
     let (_a, b, _) = two(&db).await;
     let s = sloppod_db::test_util::session(&db, "dev").await;
@@ -129,6 +146,8 @@ async fn a_call_on_a_session_nobody_owns_claims_it_where_it_is_made(db: PgPool) 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
 async fn a_call_follows_the_session_to_its_new_owner(db: PgPool) {
     let (a, b, s) = two(&db).await;
+    // A UI followed the session on the other replica, which made an entry for it there that never held it.
+    b.hub.replay(s).await.unwrap();
     assert!(b.hub.notify(s, "sloppod: first".into()).await);
     // The owner dies; the other replica claims the session with the next call made there, loading what it kept.
     sqlx::query(

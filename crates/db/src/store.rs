@@ -954,7 +954,7 @@ pub mod memory {
                 .unwrap()
                 .get(&id)
                 .and_then(|lease| lease.0)
-                .map(|holder| (holder, None)))
+                .map(|holder| (holder, Some("memory".into()))))
         }
 
         async fn session_holder(&self, id: Uuid) -> sqlx::Result<Option<Option<Uuid>>> {
