@@ -3495,6 +3495,25 @@ async fn a_prompt_whose_link_drops_before_the_agent_gets_it_keeps_its_riding_not
 }
 
 #[tokio::test]
+async fn riding_notes_on_a_prompt_a_restart_caught_unanswered_are_sent_again_with_it() {
+    let mut h = finished_with_a_note().await;
+    let _only = h.prompt("Only");
+    h.next().await;
+
+    // The runtime restarts, and the agent no longer has the prompt open: the kept notes lead it again.
+    let (hub, agent, mut to_agent) = restarted(&h).await;
+    hub.adopt_agent(h.id, &agent, running(Vec::new())).await;
+    assert_eq!(
+        prompt_text(&next_prompt(&mut to_agent).await),
+        [
+            "sloppod: o/r#7 was merged.",
+            crate::session::FINISH_TAKEN_BACK,
+            "Only"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn riding_notes_on_a_prompt_the_agent_got_before_its_link_dropped_arent_told_again() {
     let mut h = finished_with_a_note().await;
     let _only = h.prompt("Only");
