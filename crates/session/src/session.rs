@@ -426,6 +426,26 @@ impl Drop for Turning {
     }
 }
 
+impl Live {
+    /// Holds the entry's state until the sender it gives is used or dropped, as a slow operation on it would.
+    #[cfg(test)]
+    pub(crate) async fn hold_state(self: &Arc<Self>) -> tokio::sync::oneshot::Sender<()> {
+        let (locked_tx, locked) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let live = self.clone();
+        tokio::spawn(async move {
+            let _state = live.state.lock().await;
+            let _ = locked_tx.send(());
+            let _ = released.await;
+        });
+        let _ = locked.await;
+        release
+    }
+}
+
+/// How far past the deadline a step of a hand-off under way may run ([`Hub::hand_off_all`]).
+const HAND_OFF_STEP: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// What came of handing one session off.
 enum HandOff {
     Handed,
@@ -2063,23 +2083,37 @@ impl Hub {
             .iter()
             .map(|(id, live)| (*id, live.clone()))
             .collect();
+        // Ordered by what can be read at once; one whose state is busy goes last, read then, so it holds up no other.
         let mut ordered = Vec::with_capacity(entries.len());
+        let mut busy = Vec::new();
         for (id, live) in entries {
-            // One whose state is held past the deadline is kept, as it would be once that has passed.
-            let Ok(state) = tokio::time::timeout_at(until, live.state.lock()).await else {
-                done.kept += 1;
-                continue;
-            };
-            let (agent, busy) = (state.agent.clone(), state.turn_running);
-            drop(state);
-            ordered.push((busy, id, live, agent));
+            match live.state.try_lock() {
+                Ok(state) => {
+                    let (agent, running) = (state.agent.clone(), state.turn_running);
+                    drop(state);
+                    ordered.push((running, id, live, Some(agent)));
+                }
+                Err(_) => busy.push((true, id, live, None)),
+            }
         }
-        ordered.sort_by_key(|(busy, ..)| *busy);
+        ordered.sort_by_key(|(running, ..)| *running);
+        ordered.extend(busy);
         for (_, id, live, agent) in ordered {
             if tokio::time::Instant::now() >= until {
                 done.kept += 1;
                 continue;
             }
+            let agent = match agent {
+                Some(agent) => agent,
+                // One whose state is held past the deadline is kept, as it would be once that has passed.
+                None => match tokio::time::timeout_at(until, live.state.lock()).await {
+                    Ok(state) => state.agent.clone(),
+                    Err(_) => {
+                        done.kept += 1;
+                        continue;
+                    }
+                },
+            };
             match self.hand_off(me, id, &live, agent, &address, until).await {
                 Ok(HandOff::Handed) => done.handed += 1,
                 Ok(HandOff::Released) => done.released += 1,
@@ -2132,7 +2166,10 @@ impl Hub {
         if !agent.is_up() {
             return Ok(HandOff::Kept);
         }
-        let Some((to, at)) = self.store.fewest_owned(me).await? else {
+        let Ok(target) = tokio::time::timeout_at(until, self.store.fewest_owned(me)).await else {
+            return Ok(HandOff::Kept);
+        };
+        let Some((to, at)) = target? else {
             return Ok(HandOff::Kept);
         };
         let Some(url) = address(&at) else {
@@ -2166,16 +2203,32 @@ impl Hub {
         .await;
         // One still storing it would be run again by the next owner, whose supervisor no longer has it open: the session
         // stays, and its lease goes as this replica deregisters.
+        // From here each step is bounded by the deadline, or a few seconds past it, so a hand-off under way finishes
+        // rather than stopping halfway, and the drain still fits in the pod's grace period.
+        let step = || until.max(tokio::time::Instant::now() + HAND_OFF_STEP);
         if settled.is_err() {
             tracing::warn!(session = %id, "a turn was still storing what its answer settled; keeping the session");
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_secs(2), self.detach(id, &agent))
-                    .await;
+            let _ = tokio::time::timeout_at(step(), self.detach(id, &agent)).await;
             return Ok(HandOff::Kept);
         }
-        let mut lease = live.lease.lock().await;
+        let Ok(mut lease) = tokio::time::timeout_at(step(), live.lease.lock()).await else {
+            let _ = tokio::time::timeout_at(step(), self.detach(id, &agent)).await;
+            return Ok(HandOff::Kept);
+        };
         let moved = if *lease == Lease::Held(epoch) {
-            self.store.hand_off_session(id, fence, to).await
+            match tokio::time::timeout_at(step(), self.store.hand_off_session(id, fence, to)).await
+            {
+                Ok(moved) => moved,
+                // Whether it committed isn't known: this replica writes nothing more of the session either way. If the
+                // lease stayed, it goes as this replica deregisters.
+                Err(_) => {
+                    tracing::warn!(session = %id, "moving the session's lease took too long; letting the session go");
+                    *lease = Lease::Lost;
+                    drop(lease);
+                    self.lose(id, &live.lease);
+                    return Ok(HandOff::Kept);
+                }
+            }
         } else {
             Ok(None)
         };
@@ -2183,18 +2236,21 @@ impl Hub {
             Ok(moved) => moved,
             Err(e) => {
                 drop(lease);
-                self.detach(id, &agent).await;
+                let _ = tokio::time::timeout_at(step(), self.detach(id, &agent)).await;
                 return Err(e);
             }
         };
         if moved.is_none() {
             // Another replica claimed it since, or the one picked stopped taking sessions meanwhile: the link is gone
             // either way, and its supervisor links again wherever it was sent.
-            let kept =
-                *lease == Lease::Held(epoch) && self.store.current_session(id, fence).await?;
+            let kept = *lease == Lease::Held(epoch)
+                && matches!(
+                    tokio::time::timeout_at(step(), self.store.current_session(id, fence)).await,
+                    Ok(Ok(true))
+                );
             if kept {
                 drop(lease);
-                self.detach(id, &agent).await;
+                let _ = tokio::time::timeout_at(step(), self.detach(id, &agent)).await;
                 return Ok(HandOff::Kept);
             }
             *lease = Lease::Lost;
@@ -2207,7 +2263,10 @@ impl Hub {
         self.let_go(id, live);
         tracing::info!(session = %id, replica = %to, "handed the session off");
         // The supervisor may have linked again since the sessions were ordered: the link it's on now is sent on too.
-        let current = live.state.lock().await.agent.clone();
+        let current = match tokio::time::timeout_at(step(), live.state.lock()).await {
+            Ok(state) => state.agent.clone(),
+            Err(_) => None,
+        };
         if let Some(current) = current.filter(|c| !Arc::ptr_eq(c, &agent)) {
             current.redirect(url);
             current.drop_link();

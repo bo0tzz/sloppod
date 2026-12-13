@@ -308,7 +308,7 @@ Its supervisor is sent there first (`Redirect`): it stops reading the agent and 
 Once the link has closed (or after 5 seconds, when the replica drops it), and a turn or steer answered on it has stored what that settled, the session's lease moves in one statement (a session where that takes over 3 seconds stays).
 The new owner's link waits up to 10 seconds for that lease rather than taking the session over.
 A session it owns with no link is released instead, and the replica that needs it next claims it.
-A session whose supervisor is still preparing its pod or agent doesn't follow a redirect, so it stays, as do sessions not reached within 25 seconds: their leases go as the replica deregisters, and their supervisors reconnect through the Service to whichever replica claims them.
+A session whose supervisor is still preparing its pod or agent doesn't follow a redirect, so it stays, as do sessions not reached within 20 seconds: their leases go as the replica deregisters, and their supervisors reconnect through the Service to whichever replica claims them.
 Then it closes its UIs' `/acp` connections with "going away" (1001), and they reconnect to another replica.
 With no other replica to take them (one replica, or `Recreate`), its sessions stay where they are until it exits, and their supervisors reconnect to the next runtime as before.
 Sessions on Claude or Codex aren't affected: they reach their providers through the egress listener, not the runtime.

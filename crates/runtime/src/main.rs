@@ -836,7 +836,7 @@ async fn stopping(state: &AppState, embedding: Embedding) -> bool {
                         .ok()
                         .map(|ip: std::net::IpAddr| state.config.replica_url(ip))
                 },
-                tokio::time::Instant::now() + Duration::from_secs(25),
+                tokio::time::Instant::now() + Duration::from_secs(20),
             )
             .await;
         tracing::info!(

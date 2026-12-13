@@ -8147,3 +8147,24 @@ async fn a_hand_off_waits_for_a_steer_answered_on_the_old_link_to_let_go_of_what
     assert_eq!(handed.handed, 1);
     assert!(kept_texts(&h).await.is_empty());
 }
+
+#[tokio::test]
+async fn a_session_whose_state_is_busy_holds_up_no_other_sessions_hand_off() {
+    let store = Arc::new(MemoryStore::default());
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    store.replicas.lock().unwrap().extend([a, b]);
+    let hub = replica_hub(&store, a);
+    let (busy, free) = (Uuid::new_v4(), Uuid::new_v4());
+    for id in [busy, free] {
+        store.add_session(SessionRow::for_test(id, "dev"));
+        hub.claim(id).await.unwrap();
+    }
+    // Something holds one session's state through the deadline.
+    let _held = hub.live(busy).hold_state().await;
+    hub.drain();
+    let until = tokio::time::Instant::now() + Duration::from_millis(300);
+    let handed = hub.hand_off_all(|_| Some("http://b".into()), until).await;
+    assert_eq!((handed.released, handed.kept), (1, 1));
+    assert_eq!(store.owners.lock().unwrap()[&free].0, None, "released");
+    assert_eq!(store.owners.lock().unwrap()[&busy].0, Some(a), "kept");
+}
