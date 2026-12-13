@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use sloppod_base::api_error::{ApiError, ErrorKind};
-use sloppod_protocol::link::{AgentReady, GitIdentities, StreamTarget, ToSupervisor};
+use sloppod_protocol::link::{
+    AgentReady, GitIdentities, GitIdentity, RepoIdentity, StreamTarget, ToSupervisor,
+};
 use sloppod_protocol::tool_store::ToolOutcome;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
@@ -78,6 +80,15 @@ impl std::fmt::Display for RpcError {
     }
 }
 
+/// Who commits are by, as sent to the supervisor on one link.
+#[derive(Default)]
+struct SentIdentities {
+    /// Which lookup is the latest: an earlier one that ends later doesn't send what it found.
+    lookup: u64,
+    /// The default sent last, once one was (at launch or since); within, none for one that names no one.
+    default: Option<Option<GitIdentity>>,
+}
+
 /// JSON-RPC to the agent, carried over the supervisor link.
 pub struct AgentConn {
     tx: mpsc::UnboundedSender<ToSupervisor>,
@@ -101,8 +112,8 @@ pub struct AgentConn {
     git_identities: std::sync::atomic::AtomicBool,
     /// It also takes an agent launched without them, and identities without a default (`late_git_identities`).
     late_git_identities: std::sync::atomic::AtomicBool,
-    /// Which lookup of who commits are by is the latest: an earlier one that ends later doesn't send what it found.
-    identities_lookup: Mutex<u64>,
+    /// Who commits are by, as sent to the supervisor on this link, and which lookup of it is the latest.
+    identities: Mutex<SentIdentities>,
     /// The supervisor writes sealed files into checkouts (ADR 36); older ones don't.
     write_files: std::sync::atomic::AtomicBool,
     /// The supervisor opens streams to ports and files (ADR 34); older ones don't.
@@ -131,7 +142,7 @@ impl AgentConn {
             late: std::sync::atomic::AtomicBool::new(false),
             git_identities: std::sync::atomic::AtomicBool::new(false),
             late_git_identities: std::sync::atomic::AtomicBool::new(false),
-            identities_lookup: Mutex::new(0),
+            identities: Mutex::default(),
             write_files: std::sync::atomic::AtomicBool::new(false),
             streams: std::sync::atomic::AtomicBool::new(false),
             uploads: std::sync::atomic::AtomicBool::new(false),
@@ -317,25 +328,49 @@ impl AgentConn {
 
     /// Starts a lookup of who commits are by, which [`Self::set_git_identities`] is given; any earlier one is stale.
     pub fn git_identities_lookup(&self) -> u64 {
-        let mut latest = self.identities_lookup.lock().unwrap();
-        *latest += 1;
-        *latest
+        let mut identities = self.identities.lock().unwrap();
+        identities.lookup += 1;
+        identities.lookup
     }
 
     /// Whether `lookup` is still the latest.
     pub fn is_latest_git_identities_lookup(&self, lookup: u64) -> bool {
-        *self.identities_lookup.lock().unwrap() == lookup
+        self.identities.lock().unwrap().lookup == lookup
+    }
+
+    /// Notes who commits are by as the agent was launched with on this link (`Launch::git_identities`).
+    pub fn launched_with_git_identities(&self, identities: &GitIdentities) {
+        self.identities.lock().unwrap().default = Some(identities.default.clone());
     }
 
     /// Tells the supervisor who commits are by now, as `lookup` found, if it takes that and no later lookup has started.
     /// Says whether it was sent.
     pub fn set_git_identities(&self, lookup: u64, identities: GitIdentities) -> bool {
-        let latest = self.identities_lookup.lock().unwrap();
-        if !self.takes_git_identities() || *latest != lookup {
+        let mut sent = self.identities.lock().unwrap();
+        if !self.takes_git_identities() || sent.lookup != lookup {
             return false;
         }
+        sent.default = Some(identities.default.clone());
         self.tx
             .send(ToSupervisor::GitIdentities(identities))
+            .is_ok()
+    }
+
+    /// As [`Self::set_git_identities`], for the repositories' identities alone, when the default can't be read: with
+    /// the default sent last on this link. Sends nothing when none was.
+    pub fn set_git_repo_identities(&self, lookup: u64, repos: Vec<RepoIdentity>) -> bool {
+        let sent = self.identities.lock().unwrap();
+        if !self.takes_git_identities() || sent.lookup != lookup {
+            return false;
+        }
+        let Some(default) = sent.default.clone() else {
+            return false;
+        };
+        self.tx
+            .send(ToSupervisor::GitIdentities(GitIdentities {
+                default,
+                repos,
+            }))
             .is_ok()
     }
 

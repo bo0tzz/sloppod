@@ -229,7 +229,8 @@ const IDENTITY_RETRY: Duration = Duration::from_secs(5);
 const IDENTITY_RETRY_MAX: Duration = Duration::from_secs(300);
 
 /// Sends the supervisor who the session's commits are by, from the session as it is then, once the App's identity can
-/// be read: until then the supervisor keeps what it has. Gives up when the link goes or a later lookup starts.
+/// be read. Until then it's sent the repositories' identities as they are now with the default this link sent last,
+/// or keeps what it has when this link sent none. Gives up when the link goes or a later lookup starts.
 fn send_git_identities(state: &AppState, agent: &Arc<AgentConn>, id: Uuid) {
     if !agent.takes_git_identities() {
         return;
@@ -257,6 +258,7 @@ async fn deliver_git_identities<F, Fut>(
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<IdentityLookup>>,
 {
+    let mut repos_sent = false;
     while !agent.is_closed() && agent.is_latest_git_identities_lookup(lookup) {
         let error = match read().await {
             Ok(IdentityLookup {
@@ -271,10 +273,18 @@ async fn deliver_git_identities<F, Fut>(
                 agent.set_git_identities(lookup, identities);
                 return;
             }
+            // Without the App's, the repositories' identities go with the default sent before, so one whose token grant
+            // is gone stops naming its user now.
             Ok(IdentityLookup {
-                app_error: Some(e), ..
-            })
-            | Err(e) => e,
+                identities,
+                app_error: Some(e),
+            }) => {
+                if !repos_sent {
+                    repos_sent = agent.set_git_repo_identities(lookup, identities.repos);
+                }
+                e
+            }
+            Err(e) => e,
         };
         tracing::warn!(%session, error = format!("{error:#}"), retry_in = ?delay, "can't tell the supervisor who commits are by yet");
         tokio::time::sleep(delay).await;
@@ -693,6 +703,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             .await
             {
                 Ok((launch, agent_launch, identities_owed)) => {
+                    if let Some(identities) = &launch.git_identities {
+                        agent.launched_with_git_identities(identities);
+                    }
                     let _ = tx.send(ToSupervisor::Launch(Box::new(launch)));
                     state.traces.reached(session_id, StartStage::LaunchSent);
                     let servers = crate::definitions::server_names(&context.session.grants);
@@ -1768,6 +1781,83 @@ mod git_identity_tests {
         };
         super::deliver_git_identities(&agent, Uuid::new_v4(), older, read, RETRY).await;
         assert_eq!(sent(&mut rx), [identities("ada")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn while_the_app_is_down_the_repositories_go_with_the_default_sent_last() {
+        let mine = RepoIdentity {
+            repo: "ada/mine".into(),
+            identity: GitIdentity {
+                name: "ada".into(),
+                email: "7+ada@users.noreply.github.com".into(),
+            },
+        };
+        let launched = GitIdentities {
+            repos: vec![mine],
+            ..identities("sl0pz[bot]")
+        };
+        let tries = AtomicU32::new(0);
+        // The token grant is gone, and the App can't be read for a while.
+        let read = || async {
+            match tries.fetch_add(1, Ordering::Relaxed) {
+                0 | 1 => app_down(),
+                _ => found("sl0pz[bot]"),
+            }
+        };
+
+        // A link that sent nothing yet has no default to keep, so sends nothing until the App answers.
+        let (agent, mut rx) = linked();
+        let lookup = agent.git_identities_lookup();
+        super::deliver_git_identities(&agent, Uuid::new_v4(), lookup, read, RETRY).await;
+        assert_eq!(sent(&mut rx), [identities("sl0pz[bot]")]);
+
+        let (agent, mut rx) = linked();
+        agent.allow_late_git_identities();
+        agent.launched_with_git_identities(&launched);
+        tries.store(0, Ordering::Relaxed);
+        let lookup = agent.git_identities_lookup();
+        super::deliver_git_identities(&agent, Uuid::new_v4(), lookup, read, RETRY).await;
+        assert_eq!(tries.load(Ordering::Relaxed), 3);
+        // Once while it's down, then all of it once it's back.
+        assert_eq!(
+            sent(&mut rx),
+            [identities("sl0pz[bot]"), identities("sl0pz[bot]")]
+        );
+
+        // Launched without the App's, it keeps going without one.
+        let (agent, mut rx) = linked();
+        agent.allow_late_git_identities();
+        agent.launched_with_git_identities(&GitIdentities {
+            default: None,
+            ..launched.clone()
+        });
+        let closing = agent.clone();
+        let read = move || {
+            closing.close();
+            async { app_down() }
+        };
+        let lookup = agent.git_identities_lookup();
+        super::deliver_git_identities(&agent, Uuid::new_v4(), lookup, read, RETRY).await;
+        assert_eq!(
+            sent(&mut rx),
+            [GitIdentities {
+                default: None,
+                repos: Vec::new(),
+            }]
+        );
+
+        // A later lookup started meanwhile: the earlier one sends nothing, even without the App's.
+        let (agent, mut rx) = linked();
+        agent.launched_with_git_identities(&launched);
+        let older = agent.git_identities_lookup();
+        let newer = agent.clone();
+        let read = move || {
+            newer.git_identities_lookup();
+            newer.close();
+            async { app_down() }
+        };
+        super::deliver_git_identities(&agent, Uuid::new_v4(), older, read, RETRY).await;
+        assert!(sent(&mut rx).is_empty());
     }
 
     #[tokio::test(start_paused = true)]
