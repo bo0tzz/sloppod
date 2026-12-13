@@ -15,6 +15,7 @@ pub mod fanout;
 pub mod history;
 pub mod jobs;
 pub mod notices;
+pub mod outbox;
 pub mod previews;
 pub mod pushes;
 pub mod replicas;

@@ -32,6 +32,7 @@ use sloppod_base::locks::{Held, LOCKS, Locks};
 use sloppod_db::claims::{self, kinds};
 use sloppod_db::executions;
 use sloppod_db::notices::{Receipt, fingerprint};
+use sloppod_db::outbox;
 
 pub use act_as::ActAsOwner;
 pub use code_review::{CODE_REVIEW, CodeReview, started as code_review_started};
@@ -39,7 +40,7 @@ pub use grant_request::GrantRequest;
 pub use issue_updates::IssueUpdates;
 pub use issues::Issues;
 pub use merge::{MERGE, Merge, Reapproving};
-use pull_request::{Landing, stack_layers};
+use pull_request::{Landing, Look, stack_layers};
 pub use pull_request::{PullRequest, Stack};
 pub use pull_request_updates::PullRequestUpdates;
 pub use repo_access::{
@@ -1549,48 +1550,104 @@ pub fn watch_stack(state: &AppState, proposal: &db::ProposalRow) {
                 Turn::Stop => return,
             };
             let done = 'step: {
-                let checked = match watch_client(&state, session_id, &repo).await {
-                    Ok(None) => Ok(StackWatch::Done),
-                    Ok(Some((app, span))) => {
-                        app.check_merging_stack(&repo, &top_node_id, &layers)
-                            .instrument(span)
-                            .await
-                    }
-                    Err(e) => Err(e),
+                let watching = Watching {
+                    db: &state.db,
+                    kind: KIND,
+                    id,
+                    claim,
+                    session_id,
                 };
-                let text = match checked {
-                    Ok(StackWatch::Done) => None,
-                    Ok(StackWatch::Holding) => break 'step false,
-                    Ok(StackWatch::Moved(number)) if single => {
-                        Some(match moved_head(&state, session_id, &repo, number).await {
-                            Ok(text) => text,
-                            Err(e) => format!(
-                                "sloppod: {} has new commits since it was approved to merge, so its auto-merge is \
-                                 now off, and it couldn't be proposed to merge again ({e:#}), so it needs merging by \
-                                 hand. {} It's at {}.",
-                                crate::pulls::pull_ref(&repo, number),
-                                crate::pulls::TELL_THE_USER,
-                                crate::pulls::pull_url(&repo, number)
-                            ),
-                        })
+                // A notice a worker kept and didn't get told is told first, before GitHub is looked at again: by then
+                // it's changed, and gives nothing to tell (ADR 38).
+                let pending = match watching.pending().await {
+                    Ok(pending) => pending,
+                    Err(e) => {
+                        tracing::warn!(proposal = %id, error = %e, "reading what a merge watch kept to tell");
+                        break 'step false;
                     }
-                    Ok(StackWatch::Moved(number)) => Some(format!(
-                        "sloppod: {} in your stack has new commits since it was approved, so the stack's auto-merge \
-                         is now off and it needs merging by hand. {} It's at {}.",
-                        crate::pulls::pull_ref(&repo, number),
-                        crate::pulls::TELL_THE_USER,
-                        crate::pulls::pull_url(&repo, number)
-                    )),
+                };
+                if let Some(kept) = Kept::from_value(&pending) {
+                    break 'step watching.tell_kept(&state.hub, &moved, kept).await;
+                }
+                let client = match watch_client(&state, session_id, &repo).await {
+                    Ok(client) => client,
                     Err(e) => {
                         tracing::warn!(proposal = %id, error = %e, "checking a stack that's set to merge");
                         break 'step false;
                     }
                 };
-                if let Some(text) = text {
-                    state.hub.notify_once(session_id, text, &moved).await;
-                }
-                end_watch(&state, KIND, id, claim, None).await;
-                true
+                let checked = match &client {
+                    None => Ok(StackWatch::Done),
+                    Some((app, span)) => {
+                        app.check_merging_stack(&repo, &layers)
+                            .instrument(span.clone())
+                            .await
+                    }
+                };
+                let checked = match checked {
+                    Ok(checked) => checked,
+                    Err(e) => {
+                        tracing::warn!(proposal = %id, error = %e, "checking a stack that's set to merge");
+                        break 'step false;
+                    }
+                };
+                let number = match stack_step(checked, pending["moved"].as_u64()) {
+                    StackStep::Wait => break 'step false,
+                    StackStep::Forget => {
+                        watching.forget().await;
+                        break 'step false;
+                    }
+                    StackStep::End => {
+                        end_watch(&state.db, KIND, id, claim, None).await;
+                        break 'step true;
+                    }
+                    StackStep::Tell(number) => number,
+                    StackStep::TurnOff(number) => {
+                        // Kept before auto-merge goes off, so whoever has the watch then tells it if this worker can't.
+                        if !watching.keep(&json!({"moved": number})).await {
+                            break 'step false;
+                        }
+                        let Some((app, span)) = &client else {
+                            break 'step false;
+                        };
+                        if let Err(e) = app
+                            .disable_pull_auto_merge_in(&repo, &top_node_id)
+                            .instrument(span.clone())
+                            .await
+                        {
+                            tracing::warn!(proposal = %id, error = %e, "turning a moved stack's auto-merge off");
+                            break 'step false;
+                        }
+                        number
+                    }
+                };
+                let text = if single {
+                    match moved_head(&state, session_id, &repo, number).await {
+                        Ok(text) => text,
+                        Err(e) => format!(
+                            "sloppod: {} has new commits since it was approved to merge, so its auto-merge is now \
+                             off, and it couldn't be proposed to merge again ({e:#}), so it needs merging by hand. {} \
+                             It's at {}.",
+                            crate::pulls::pull_ref(&repo, number),
+                            crate::pulls::TELL_THE_USER,
+                            crate::pulls::pull_url(&repo, number)
+                        ),
+                    }
+                } else {
+                    format!(
+                        "sloppod: {} in your stack has new commits since it was approved, so the stack's auto-merge \
+                         is now off and it needs merging by hand. {} It's at {}.",
+                        crate::pulls::pull_ref(&repo, number),
+                        crate::pulls::TELL_THE_USER,
+                        crate::pulls::pull_url(&repo, number)
+                    )
+                };
+                let kept = Kept {
+                    text,
+                    info: false,
+                    merging: None,
+                };
+                watching.tell(&state.hub, &moved, kept).await
             };
             drop(lock);
             if done {
@@ -1598,6 +1655,32 @@ pub fn watch_stack(state: &AppState, proposal: &db::ProposalRow) {
             }
         }
     });
+}
+
+/// What a stack's watch does next with what it found on GitHub, given the layer it kept as moved before turning
+/// auto-merge off, if it did.
+#[derive(Debug, PartialEq)]
+enum StackStep {
+    /// Looks again later.
+    Wait,
+    /// Forgets the layer it kept: auto-merge was never turned off, and nothing has moved now.
+    Forget,
+    /// Ends the watch, with nothing to tell.
+    End,
+    /// Keeps this layer as moved, turns auto-merge off and tells it.
+    TurnOff(u64),
+    /// Tells this layer moved: auto-merge is off already, by a worker that kept it and didn't get to tell it.
+    Tell(u64),
+}
+
+fn stack_step(checked: StackWatch, kept: Option<u64>) -> StackStep {
+    match (checked, kept) {
+        (StackWatch::Done, Some(number)) => StackStep::Tell(number),
+        (StackWatch::Done, None) => StackStep::End,
+        (StackWatch::Holding, Some(_)) => StackStep::Forget,
+        (StackWatch::Holding, None) => StackStep::Wait,
+        (StackWatch::Moved(number), _) => StackStep::TurnOff(number),
+    }
 }
 
 /// The merge watches running on this replica (ADR 38, class 2).
@@ -1664,17 +1747,18 @@ async fn turn(db: &sqlx::PgPool, locks: &Locks, kind: &'static str, id: Uuid, cl
 }
 
 /// Records that a merge watch ended, under its claim: a stack's watch ([`db::end_stack_watch`]), or, with whether it's
-/// set to merge, a pull request's wait to be on the default branch ([`db::stop_waiting_to_merge`]). Says whether it
-/// was recorded; not when the watch was taken over meanwhile, whose new holder decides.
+/// set to merge, a pull request's wait to be on the default branch ([`db::stop_waiting_to_merge`]), forgetting what it
+/// kept to tell ([`Kept`]), which was told. Says whether it was recorded; not when the watch was taken over meanwhile,
+/// whose new holder decides.
 async fn end_watch(
-    state: &AppState,
+    db: &sqlx::PgPool,
     kind: &str,
     id: Uuid,
     claim: i64,
     merging: Option<bool>,
 ) -> bool {
     let ended = async {
-        let mut tx = state.db.begin().await?;
+        let mut tx = db.begin().await?;
         if !claims::holds(&mut tx, kind, &id.to_string(), claim).await? {
             return Ok(false);
         }
@@ -1682,6 +1766,7 @@ async fn end_watch(
             None => db::end_stack_watch(&mut *tx, id).await?,
             Some(merging) => db::stop_waiting_to_merge(&mut *tx, id, merging).await?,
         }
+        outbox::clear(&mut tx, kind, &id.to_string()).await?;
         tx.commit().await?;
         Ok::<_, sqlx::Error>(true)
     };
@@ -1691,6 +1776,110 @@ async fn end_watch(
             tracing::warn!(proposal = %id, error = %e, "recording that a merge watch ended");
             false
         }
+    }
+}
+
+/// A merge watch's notice, decided: kept in the watch's outbox (`outbox`) until its session's queue has it, so a worker
+/// that dies or fails to queue it leaves it for whoever has the watch next (ADR 38). `info` is news the agent needn't
+/// act on; `merging`, what [`end_watch`] records once it's told.
+#[derive(Debug)]
+struct Kept {
+    text: String,
+    info: bool,
+    merging: Option<bool>,
+}
+
+impl Kept {
+    fn to_value(&self) -> Value {
+        json!({"text": self.text, "info": self.info, "merging": self.merging})
+    }
+
+    /// A decided notice as [`Kept::to_value`] keeps it; `None` for what's kept before it's decided.
+    fn from_value(pending: &Value) -> Option<Self> {
+        Some(Self {
+            text: pending["text"].as_str()?.to_owned(),
+            info: pending["info"] == true,
+            merging: pending["merging"].as_bool(),
+        })
+    }
+}
+
+/// A merge watch as a worker holds it, under its claim: what it keeps, tells and ends.
+#[derive(Clone, Copy)]
+struct Watching<'a> {
+    db: &'a sqlx::PgPool,
+    kind: &'static str,
+    id: Uuid,
+    claim: i64,
+    session_id: Uuid,
+}
+
+impl Watching<'_> {
+    /// What it kept to tell, `Value::Null` if nothing.
+    async fn pending(&self) -> sqlx::Result<Value> {
+        Ok(outbox::pending(self.db, self.kind, &self.id.to_string())
+            .await?
+            .map(|(_, pending)| pending)
+            .unwrap_or_default())
+    }
+
+    /// Keeps `pending` as what it's about to tell, under its claim; says whether it was kept, and nothing is to be done on
+    /// GitHub unless it was.
+    async fn keep(&self, pending: &Value) -> bool {
+        let key = self.id.to_string();
+        match outbox::put(
+            self.db,
+            self.kind,
+            &key,
+            self.claim,
+            self.session_id,
+            pending,
+        )
+        .await
+        {
+            Ok(kept) => kept,
+            Err(e) => {
+                tracing::warn!(proposal = %self.id, error = %e, "keeping what a merge watch is to tell");
+                false
+            }
+        }
+    }
+
+    /// Forgets what it kept to tell before acting, once that's seen not to have been done.
+    async fn forget(&self) {
+        if let Err(e) =
+            outbox::drop_pending(self.db, self.kind, &self.id.to_string(), self.claim).await
+        {
+            tracing::warn!(proposal = %self.id, error = %e, "forgetting what a merge watch kept to tell");
+        }
+    }
+
+    /// Keeps its decided notice, then tells it as [`Watching::tell_kept`] does; says whether the watch is done.
+    async fn tell(&self, hub: &Arc<crate::session::Hub>, receipt: &Receipt, kept: Kept) -> bool {
+        self.keep(&kept.to_value()).await && self.tell_kept(hub, receipt, kept).await
+    }
+
+    /// Tells a notice it kept under `receipt`, and once its session's queue has it ends the watch ([`end_watch`]); says
+    /// whether the watch is done. One that couldn't be queued stays kept, to be told at the next check, by whichever
+    /// worker has the watch then.
+    async fn tell_kept(
+        &self,
+        hub: &Arc<crate::session::Hub>,
+        receipt: &Receipt,
+        kept: Kept,
+    ) -> bool {
+        let queued = if kept.info {
+            hub.notify_info_once(self.session_id, kept.text, receipt)
+                .await
+        } else {
+            hub.notify_once(self.session_id, kept.text, receipt).await
+        };
+        if !queued {
+            tracing::warn!(proposal = %self.id, "a merge watch's notice wasn't queued; told at the next check");
+            return false;
+        }
+        end_watch(self.db, self.kind, self.id, self.claim, kept.merging).await;
+        true
     }
 }
 
@@ -1740,58 +1929,86 @@ pub fn watch_landing(state: &AppState, proposal: &db::ProposalRow) {
                 Turn::Stop => return,
             };
             let done = 'step: {
-                let landing = match watch_client(&state, session_id, &repo).await {
-                    Ok(None) => Ok(Landing::Gone),
-                    Ok(Some((app, span))) => pull_request::land(
-                        &app,
+                let watching = Watching {
+                    db: &state.db,
+                    kind: KIND,
+                    id,
+                    claim,
+                    session_id,
+                };
+                // As the stack's watch does: what a worker kept and didn't get told is told first.
+                let pending = match watching.pending().await {
+                    Ok(pending) => pending,
+                    Err(e) => {
+                        tracing::warn!(proposal = %id, error = %e, "reading what a merge watch kept to tell");
+                        break 'step false;
+                    }
+                };
+                if let Some(kept) = Kept::from_value(&pending) {
+                    break 'step watching.tell_kept(&state.hub, &landed, kept).await;
+                }
+                let client = match watch_client(&state, session_id, &repo).await {
+                    Ok(client) => client,
+                    Err(e) => {
+                        tracing::warn!(proposal = %id, error = %e, "checking a pull request waiting to merge");
+                        break 'step false;
+                    }
+                };
+                let looked = match &client {
+                    None => Ok(Look::Settled(Landing::Gone)),
+                    Some((app, span)) => pull_request::look(
+                        app,
                         &repo,
                         number,
                         &payload,
                         reviewed.as_deref(),
                         &*state.pushes,
                     )
-                    .instrument(span)
+                    .instrument(span.clone())
                     .await
                     .map_err(|e| anyhow::anyhow!(e.0)),
-                    Err(e) => Err(e),
                 };
-                let landing = match landing {
-                    Ok(Landing::Waiting) => break 'step false,
-                    Ok(landing) => landing,
+                let landing = match looked {
+                    Ok(Look::Settled(landing)) => match settled(landing, setting(&pending)) {
+                        LandingStep::Wait => break 'step false,
+                        LandingStep::Forget => {
+                            watching.forget().await;
+                            break 'step false;
+                        }
+                        LandingStep::Landed(landing) => landing,
+                    },
+                    Ok(Look::Ready(ready)) => {
+                        // Kept before it's set to merge, so whoever has the watch then tells it if this worker can't.
+                        if !watching
+                            .keep(&json!({"setting": [&ready.note, ready.merged_in]}))
+                            .await
+                        {
+                            break 'step false;
+                        }
+                        let Some((app, span)) = &client else {
+                            break 'step false;
+                        };
+                        match ready
+                            .enable(app, &repo, &*state.pushes)
+                            .instrument(span.clone())
+                            .await
+                        {
+                            Landing::Waiting => break 'step false,
+                            landing => landing,
+                        }
+                    }
                     Err(e) => {
                         tracing::warn!(proposal = %id, error = %e, "checking a pull request waiting to merge");
                         break 'step false;
                     }
                 };
-                let merging = matches!(landing, Landing::Merging { .. });
-                end_watch(&state, KIND, id, claim, Some(merging)).await;
-                // Told under the claim, so a replica that took the watch over meanwhile tells it instead.
-                let pull = crate::pulls::pull_ref(&repo, number);
-                match landing {
-                    Landing::Merging { note, merged_in } => {
-                        let text = format!(
-                            "sloppod: {pull} was waiting to be on the default branch to merge: {note}. It's now set \
-                             to merge once its checks pass."
-                        );
-                        // A merge pushed to its branch is something to pull; otherwise it's what was expected.
-                        if merged_in {
-                            state.hub.notify_once(session_id, text, &landed).await;
-                        } else {
-                            state.hub.notify_info_once(session_id, text, &landed).await;
-                        }
+                match landing_notice(&repo, number, landing) {
+                    Some(kept) => watching.tell(&state.hub, &landed, kept).await,
+                    None => {
+                        end_watch(&state.db, KIND, id, claim, Some(false)).await;
+                        true
                     }
-                    Landing::Off { note, why } => {
-                        let text = format!(
-                            "sloppod: {pull} was waiting to be on the default branch to merge: {note}. But {why}, so \
-                             it isn't set to merge and needs merging by hand. {} It's at {}.",
-                            crate::pulls::TELL_THE_USER,
-                            crate::pulls::pull_url(&repo, number)
-                        );
-                        state.hub.notify_once(session_id, text, &landed).await;
-                    }
-                    Landing::Waiting | Landing::Gone => {}
                 }
-                true
             };
             drop(lock);
             if done {
@@ -1799,6 +2016,67 @@ pub fn watch_landing(state: &AppState, proposal: &db::ProposalRow) {
             }
         }
     });
+}
+
+/// What a landing watch does next with a settled look at its pull request.
+#[derive(Debug, PartialEq)]
+enum LandingStep {
+    /// Looks again later.
+    Wait,
+    /// Forgets what it kept before setting it to merge: that never took, and it's still waiting.
+    Forget,
+    /// Tells this, if anything ([`landing_notice`]), and ends the watch.
+    Landed(Landing),
+}
+
+/// What the landing watch kept as it set its pull request to merge, before it did: its note, and whether that took a
+/// merge into the session's branch.
+fn setting(pending: &Value) -> Option<(String, bool)> {
+    Some((
+        pending["setting"][0].as_str()?.to_owned(),
+        pending["setting"][1].as_bool()?,
+    ))
+}
+
+/// What a landing watch makes of a settled `landing`, given what it kept as it set the pull request to merge
+/// ([`setting`]), if it did: open and set to merge already, that's what it tells, as the worker that set it didn't.
+/// Closed or merged, it tells nothing, whatever was kept.
+fn settled(landing: Landing, setting: Option<(String, bool)>) -> LandingStep {
+    match (landing, setting) {
+        (Landing::AutoMerging, Some((note, merged_in))) => {
+            LandingStep::Landed(Landing::Merging { note, merged_in })
+        }
+        (Landing::Waiting, Some(_)) => LandingStep::Forget,
+        (Landing::Waiting, None) => LandingStep::Wait,
+        (landing, _) => LandingStep::Landed(landing),
+    }
+}
+
+/// What a landing watch tells of how its pull request landed, and records ([`Kept`]); nothing when it's gone.
+fn landing_notice(repo: &str, number: u64, landing: Landing) -> Option<Kept> {
+    let pull = crate::pulls::pull_ref(repo, number);
+    match landing {
+        Landing::Merging { note, merged_in } => Some(Kept {
+            text: format!(
+                "sloppod: {pull} was waiting to be on the default branch to merge: {note}. It's now set to merge once \
+                 its checks pass."
+            ),
+            // A merge pushed to its branch is something to pull; otherwise it's what was expected.
+            info: !merged_in,
+            merging: Some(true),
+        }),
+        Landing::Off { note, why } => Some(Kept {
+            text: format!(
+                "sloppod: {pull} was waiting to be on the default branch to merge: {note}. But {why}, so it isn't set to \
+                 merge and needs merging by hand. {} It's at {}.",
+                crate::pulls::TELL_THE_USER,
+                crate::pulls::pull_url(repo, number)
+            ),
+            info: false,
+            merging: Some(false),
+        }),
+        Landing::Waiting | Landing::Gone | Landing::AutoMerging => None,
+    }
 }
 
 /// Watches the stacks still set to merge themselves, and the pull requests still waiting to, that no live replica
@@ -2614,6 +2892,166 @@ mod tests {
             turn(&small, &locks, kind, id, claim).await,
             Turn::Stop
         ));
+    }
+
+    /// A worker that changed GitHub and didn't get to tell it, having died or paused, leaves what it kept to whoever
+    /// takes the watch over, which finds GitHub changed already and tells that, not nothing (ADR 38). What it kept
+    /// before acting is forgotten once that's seen not to have taken.
+    #[test]
+    fn a_watch_taken_over_after_its_github_change_tells_what_was_kept() {
+        use crate::github::StackWatch;
+        assert_eq!(stack_step(StackWatch::Done, Some(2)), StackStep::Tell(2));
+        assert_eq!(stack_step(StackWatch::Done, None), StackStep::End);
+        assert_eq!(
+            stack_step(StackWatch::Moved(1), None),
+            StackStep::TurnOff(1)
+        );
+        assert_eq!(
+            stack_step(StackWatch::Moved(1), Some(2)),
+            StackStep::TurnOff(1)
+        );
+        assert_eq!(stack_step(StackWatch::Holding, Some(2)), StackStep::Forget);
+        assert_eq!(stack_step(StackWatch::Holding, None), StackStep::Wait);
+
+        let pending = json!({"setting": ["it's now onto `main`", true]});
+        let kept = setting(&pending);
+        assert_eq!(kept, Some(("it's now onto `main`".to_owned(), true)));
+        let LandingStep::Landed(landed) = settled(Landing::AutoMerging, kept.clone()) else {
+            panic!("set to merge already, it's told");
+        };
+        let notice = landing_notice("o/r", 8, landed).unwrap();
+        assert!(notice.text.contains("now set to merge"), "{}", notice.text);
+        assert!(!notice.info, "a merge into its branch is something to pull");
+        assert_eq!(notice.merging, Some(true));
+        assert_eq!(
+            settled(Landing::AutoMerging, None),
+            LandingStep::Landed(Landing::AutoMerging)
+        );
+        // Closed after a worker kept that it would set it to merge, and before it did: that isn't told as set.
+        assert_eq!(
+            settled(Landing::Gone, kept.clone()),
+            LandingStep::Landed(Landing::Gone)
+        );
+        assert!(landing_notice("o/r", 8, Landing::AutoMerging).is_none());
+        assert!(landing_notice("o/r", 8, Landing::Gone).is_none());
+        assert_eq!(settled(Landing::Waiting, kept), LandingStep::Forget);
+        assert_eq!(settled(Landing::Waiting, None), LandingStep::Wait);
+        let off = Landing::Off {
+            note: "n".into(),
+            why: "w".into(),
+        };
+        assert!(matches!(
+            settled(off, setting(&pending)),
+            LandingStep::Landed(Landing::Off { .. })
+        ));
+    }
+
+    /// A notice whose queueing fails stays kept and the watch goes on, rather than ending with it lost; the replica that
+    /// takes the watch over tells it, once, and ends the watch, recording how it ended.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_watch_notice_that_fails_to_queue_is_told_by_whoever_takes_the_watch_over(
+        db: sqlx::PgPool,
+    ) {
+        let (a, b) = (replica(&db).await, replica(&db).await);
+        let id = approved(&db, "github.pr.create", json!({})).await;
+        let waits = json!({"auto_merge_waits": true});
+        db::finish_proposal(&db, id, ProposalStatus::Executed, Some(&waits), None)
+            .await
+            .unwrap();
+        let session_id = db::get_proposal(&db, id).await.unwrap().unwrap().session_id;
+        let kind = kinds::LANDING_WATCH;
+        let key = id.to_string();
+        let take = |replica| {
+            let (db, key) = (db.clone(), key.clone());
+            async move {
+                claims::take(&db, kind, std::slice::from_ref(&key), replica)
+                    .await
+                    .unwrap()[&key]
+            }
+        };
+        let hub = Arc::new(crate::session::Hub::new(Arc::new(
+            sloppod_db::store::PgStore(db.clone()),
+        )));
+        let watching = |claim| Watching {
+            db: &db,
+            kind,
+            id,
+            claim,
+            session_id,
+        };
+        let receipt = |claim| Receipt::claimed(kind, claim, fingerprint(&[&key, "landed"]));
+        let waiting = || async {
+            db::get_proposal(&db, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .result
+                .unwrap()["auto_merge_waits"]
+                == true
+        };
+
+        let first = take(a).await;
+        let notice = landing_notice(
+            "o/r",
+            8,
+            Landing::Merging {
+                note: "it's now onto `main`".into(),
+                merged_in: true,
+            },
+        )
+        .unwrap();
+        let text = notice.text.clone();
+        sqlx::query("alter table notice_receipts rename to notice_receipts_away")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(
+            !watching(first).tell(&hub, &receipt(first), notice).await,
+            "not done while its notice isn't queued"
+        );
+        sqlx::query("alter table notice_receipts_away rename to notice_receipts")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(waiting().await, "the watch goes on");
+        let queued = || async {
+            db::queues(&db)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|(s, _)| *s == session_id)
+                .flat_map(|(_, messages)| messages)
+                .filter(|m| m["blocks"][0]["text"].as_str() == Some(text.as_str()))
+                .count()
+        };
+        assert_eq!(queued().await, 0);
+
+        // a dies; b takes the watch over and tells what a kept before looking at GitHub again.
+        lapse(&db, a).await;
+        let second = take(b).await;
+        let pending = watching(second).pending().await.unwrap();
+        let kept = Kept::from_value(&pending).expect("kept");
+        assert_eq!(kept.text, text);
+        assert!(
+            watching(second)
+                .tell_kept(&hub, &receipt(second), kept)
+                .await
+        );
+        assert_eq!(queued().await, 1);
+        assert!(!waiting().await, "the watch ended");
+        let result = db::get_proposal(&db, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(result["auto_merge"], true);
+        assert_eq!(watching(second).pending().await.unwrap(), Value::Null);
+
+        // a, paused rather than dead, tells its copy late: it's dropped.
+        let late = Kept::from_value(&pending).unwrap();
+        watching(first).tell_kept(&hub, &receipt(first), late).await;
+        assert_eq!(queued().await, 1);
     }
 
     /// Ages a replica's heartbeat past the point where it counts as dead.

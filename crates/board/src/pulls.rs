@@ -19,6 +19,7 @@ use uuid::Uuid;
 use sloppod_db::claims::{self, kinds};
 use sloppod_db::db;
 use sloppod_db::notices::{Receipt, fingerprint};
+use sloppod_db::outbox;
 pub use sloppod_github::names::{TELL_THE_USER, pull_ref, pull_url};
 use sloppod_state::AppState;
 use sloppod_state::webhooks::Hints;
@@ -651,24 +652,84 @@ fn watch_key(pull: &db::WatchedPull) -> String {
     format!("{}#{}", pull.repo, pull.number)
 }
 
-/// The receipt of what changed on a watched pull request, from what was seen `before` (saved at `observed_at`) to
-/// what's seen `now`, under `claim`: the same for that change however many workers tell it from the same saved
-/// observation, and new once another is saved, so the same change coming round again later is told again. Only what
-/// the ordinary notices are told from counts: activity alone (`active_at`) moving between two tries isn't a new change.
-fn change_receipt(
-    pull: &db::WatchedPull,
+/// A change a watched pull request's worker is about to tell, kept (`outbox`) until what was seen is saved: `observed`
+/// is what it saw, which the next change is told from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct KeptChange {
+    text: String,
+    act: bool,
+    /// Its receipt's notice, in hex ([`change_notice`]).
+    notice: String,
+    observed: Seen,
+}
+
+/// Tells a kept change once (ADR 38); fails when the session's queue didn't keep it, which leaves it kept for the next
+/// check to tell.
+async fn tell_change(
+    state: &AppState,
+    session: Uuid,
     claim: i64,
-    before: Option<&Seen>,
-    now: &Seen,
-) -> anyhow::Result<Receipt> {
+    change: &KeptChange,
+) -> anyhow::Result<()> {
+    let notice = u64::from_str_radix(&change.notice, 16).context("a kept change's notice")?;
+    let receipt = Receipt::claimed(kinds::PULL_WATCH, claim, notice);
+    let text = change.text.clone();
+    let queued = if change.act {
+        state
+            .hub
+            .notify_own_work_once(session, text, &receipt)
+            .await
+    } else {
+        state.hub.notify_info_once(session, text, &receipt).await
+    };
+    if !queued {
+        anyhow::bail!("its session's queue didn't keep what changed; told at the next check");
+    }
+    Ok(())
+}
+
+/// What a watched pull request's change is told from: what a worker that kept a change for the session it's for now saw
+/// ([`KeptChange`]), so that change isn't told again alongside the next; otherwise what was saved. A change kept for
+/// another session, which the watch was for before, doesn't count: this one wasn't told it.
+fn told_from<'a>(
+    kept: Option<&'a (Uuid, KeptChange)>,
+    session: Uuid,
+    before: Option<&'a Seen>,
+) -> Option<&'a Seen> {
+    match kept {
+        Some((kept_for, change)) if *kept_for == session => Some(&change.observed),
+        _ => before,
+    }
+}
+
+/// The notice of what changed on a watched pull request, from what was told `before` (seen by the time of the
+/// observation saved at `observed_at`) to what's seen `now`: the same for that change however many workers tell it
+/// from the same saved observation, and new once another is saved, so the same change coming round again later is told
+/// again. Only what the ordinary notices are told from counts: activity alone (`active_at`) moving between two tries
+/// isn't a new change.
+fn change_notice(pull: &db::WatchedPull, before: Option<&Seen>, now: &Seen) -> anyhow::Result<u64> {
     let since = pull
         .observed_at
         .map(|at| at.to_rfc3339())
         .unwrap_or_default();
     let before = serde_json::to_string(&before.map(Seen::told_from))?;
     let now = serde_json::to_string(&now.told_from())?;
-    let notice = fingerprint(&[&watch_key(pull), &since, &before, &now]);
-    Ok(Receipt::claimed(kinds::PULL_WATCH, claim, notice))
+    Ok(fingerprint(&[&watch_key(pull), &since, &before, &now]))
+}
+
+/// The receipt of [`change_notice`], under `claim`.
+#[cfg(test)]
+fn change_receipt(
+    pull: &db::WatchedPull,
+    claim: i64,
+    before: Option<&Seen>,
+    now: &Seen,
+) -> anyhow::Result<Receipt> {
+    Ok(Receipt::claimed(
+        kinds::PULL_WATCH,
+        claim,
+        change_notice(pull, before, now)?,
+    ))
 }
 
 /// The receipt of a watched pull request being told stuck, under `claim`: the same for its head commit and merge state
@@ -758,6 +819,8 @@ async fn save(
     if !claims::holds(&mut tx, kinds::PULL_WATCH, &watch_key(pull), claim).await? {
         anyhow::bail!("its claim lapsed before what it saw was saved");
     }
+    // What it kept to tell was told, and what was seen since is saved now.
+    outbox::clear(&mut tx, kinds::PULL_WATCH, &watch_key(pull)).await?;
     let mut seen = seen.clone();
     let mut rows = Vec::new();
     let archived = (owner.make.is_some() || seen.owner_highlight.is_some())
@@ -808,6 +871,22 @@ async fn save(
 }
 
 async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::Result<()> {
+    // A change a worker kept and didn't save past is told first, to the session it was for, before GitHub is read: it
+    // needs nothing of GitHub, so a repository gone or out of reach doesn't hold it back (ADR 38).
+    let key = watch_key(pull);
+    let kept = match outbox::pending(&state.db, kinds::PULL_WATCH, &key).await? {
+        Some((session, pending)) => match serde_json::from_value::<KeptChange>(pending) {
+            Ok(change) => Some((session, change)),
+            Err(e) => {
+                tracing::warn!(repo = %pull.repo, number = pull.number, error = %e, "a kept change that can't be read");
+                None
+            }
+        },
+        None => None,
+    };
+    if let Some((session, change)) = &kept {
+        tell_change(state, *session, claim, change).await?;
+    }
     // Watched as whoever the session acts as on the repository (ADR 29), which can read it.
     let session = db::get_session(&state.db, pull.session_id).await?;
     let credential = session.and_then(|session| {
@@ -879,7 +958,8 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
                 .context("telling the sessions sharing a merged pull request's files")?;
         }
     }
-    let mut changes = changes(&pull.repo, pull.number as u64, before.as_ref(), &now);
+    let told = told_from(kept.as_ref(), pull.session_id, before.as_ref());
+    let mut changes = changes(&pull.repo, pull.number as u64, told, &now);
     // Items linked to it move with it (ADR 30).
     let target = pull_ref(&pull.repo, pull.number as u64);
     let status = sloppod_work::follow::pull_status(&now.state);
@@ -894,11 +974,7 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
     {
         tracing::warn!(repo = %pull.repo, number = pull.number, error = ?e, "moving the items linked to a pull request");
     }
-    if now.state == "MERGED"
-        && before
-            .as_ref()
-            .is_none_or(|before| before.state != "MERGED")
-    {
+    if now.state == "MERGED" && told.is_none_or(|told| told.state != "MERGED") {
         match sloppod_work::follow::left_to_issues(&state.db, &pull.owner, &target, pull.session_id)
             .await
         {
@@ -908,27 +984,32 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
             }
         }
     }
-    // Told before it's saved, so a restart in between doesn't lose it, and told once (ADR 38): it's queued only while
-    // the claim is current, under a receipt for this change from what was seen before, so a worker that tells it again
-    // after its claim lapsed, or after one that died before saving, has its copy dropped.
-    if !changes.is_empty() {
+    // Kept, then told, before what was seen is saved, so neither a restart nor a failure to queue in between loses it,
+    // and told once (ADR 38): it's queued only while the claim is current, under a receipt for this change from what
+    // was told before, so a worker that tells it again after its claim lapsed, or after one that died before saving,
+    // has its copy dropped. Saving forgets it.
+    let changed_now = !changes.is_empty();
+    if changed_now {
         let texts: Vec<&str> = changes.iter().map(|c| c.text.as_str()).collect();
-        let text = format!("sloppod: {}", texts.join(" "));
-        let receipt = change_receipt(pull, claim, before.as_ref(), &now)?;
-        let kept = if changes.iter().any(|c| c.act) {
-            state
-                .hub
-                .notify_own_work_once(pull.session_id, text, &receipt)
-                .await
-        } else {
-            state
-                .hub
-                .notify_info_once(pull.session_id, text, &receipt)
-                .await
+        let change = KeptChange {
+            text: format!("sloppod: {}", texts.join(" ")),
+            act: changes.iter().any(|c| c.act),
+            notice: format!("{:016x}", change_notice(pull, told, &now)?),
+            observed: now.clone(),
         };
-        if !kept {
-            anyhow::bail!("its session's queue didn't keep what changed; told at the next check");
+        if !outbox::put(
+            &state.db,
+            kinds::PULL_WATCH,
+            &key,
+            claim,
+            pull.session_id,
+            &serde_json::to_value(&change)?,
+        )
+        .await?
+        {
+            anyhow::bail!("its claim lapsed before what changed was kept");
         }
+        tell_change(state, pull.session_id, claim, &change).await?;
     }
     // Stuck (#706): its session is told, once per head and state, unless it's archived or being archived, by the test
     // news's wake makes, read after GitHub answered; then its owner is, as what was seen is saved. A state is marked
@@ -975,7 +1056,7 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
         make: make.as_deref(),
         retract,
     };
-    let changed = before.as_ref() != Some(&now);
+    let changed = before.as_ref() != Some(&now) || kept.is_some() || changed_now;
     for row in save(&state.db, pull, claim, &now, changed, &owner).await? {
         state.hub.broadcast_highlight(&row.to_api());
     }
@@ -1666,6 +1747,93 @@ mod tests {
                 .await
                 .unwrap(),
             Saved::Kept
+        );
+    }
+
+    /// A worker that kept a change and died before saving what it saw leaves it for whoever takes the watch over, which
+    /// tells it and tells what's new from what that worker saw, not from what was saved: the change it kept isn't told
+    /// a second time alongside the new one (ADR 38). Saving forgets it.
+    #[sqlx::test(migrator = "sloppod_db::MIGRATOR")]
+    async fn a_kept_change_is_told_by_the_next_worker_and_not_again(db: sqlx::PgPool) {
+        opened(&db, 7).await;
+        let pull = db::watched_pulls(&db).await.unwrap().remove(0);
+        let (old, new) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        for replica in [old, new] {
+            sloppod_db::replicas::register(&db, replica, None)
+                .await
+                .unwrap();
+        }
+        let key = [watch_key(&pull)];
+        let stale = claims::take(&db, kinds::PULL_WATCH, &key, old)
+            .await
+            .unwrap()[&key[0]];
+        let before = seen("SUCCESS", "MERGEABLE", 0);
+        let failed = seen("FAILURE", "MERGEABLE", 0);
+        let told = changes("o/r", 7, Some(&before), &failed);
+        assert_eq!(told.len(), 1);
+        let change = KeptChange {
+            text: told[0].text.clone(),
+            act: told[0].act,
+            notice: format!(
+                "{:016x}",
+                change_notice(&pull, Some(&before), &failed).unwrap()
+            ),
+            observed: failed.clone(),
+        };
+        let value = serde_json::to_value(&change).unwrap();
+        assert!(
+            outbox::put(
+                &db,
+                kinds::PULL_WATCH,
+                &key[0],
+                stale,
+                pull.session_id,
+                &value
+            )
+            .await
+            .unwrap()
+        );
+
+        // The old worker dies before saving, and the pull request is reviewed before the new one looks.
+        sqlx::query(
+            "update runtime_replicas set heartbeat_at = now() - interval '1 minute' where id = $1",
+        )
+        .bind(old)
+        .execute(&db)
+        .await
+        .unwrap();
+        let current = claims::take(&db, kinds::PULL_WATCH, &key, new)
+            .await
+            .unwrap()[&key[0]];
+        let (kept_for, pending) = outbox::pending(&db, kinds::PULL_WATCH, &key[0])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept_for, pull.session_id);
+        let kept = (
+            kept_for,
+            serde_json::from_value::<KeptChange>(pending).unwrap(),
+        );
+        assert_eq!(kept.1, change);
+        let reviewed = seen("FAILURE", "MERGEABLE", 1);
+        let from_saved = changes("o/r", 7, Some(&before), &reviewed);
+        assert_eq!(from_saved.len(), 2, "the failure again, and the review");
+        let told = told_from(Some(&kept), pull.session_id, Some(&before));
+        let from_kept = changes("o/r", 7, told, &reviewed);
+        assert_eq!(from_kept.len(), 1);
+        assert_ne!(from_kept[0].text, change.text);
+        // A session the watch is for now that wasn't told the kept change is told from what was saved.
+        let other = uuid::Uuid::now_v7();
+        assert_eq!(told_from(Some(&kept), other, Some(&before)), Some(&before));
+
+        save(&db, &pull, current, &reviewed, true, &OwnerAlert::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            outbox::pending(&db, kinds::PULL_WATCH, &key[0])
+                .await
+                .unwrap(),
+            None
         );
     }
 
