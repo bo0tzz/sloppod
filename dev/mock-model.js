@@ -3,13 +3,15 @@
 //
 // The script is in the user's message: `e2e:{"tools": [[name, input], ...], "say": "..."}:e2e`. The answers to it
 // call each tool in turn, then say `say`, with `{result}` replaced by the last tool's result and `{prompts}` by how
-// many scripted messages the conversation holds (one after another, it shows the conversation was kept). With
+// many scripted messages the conversation holds (one after another, it shows the conversation was kept). In a tool's
+// input, `{file}` is the path of the first `file://` link in the scripted message, as the agent's adapter rendered an
+// attached file (left as it is when there's none). With
 // `"hold": true`, the first answer to the script is held until `POST /e2e/release`; `GET /e2e/held` says how many
 // answers are held. A tool is
 // named as Claude Code knows it or by its MCP name alone (`spawn_session` for `mcp__sloppod__spawn_session`).
 // Anything else, such as Claude Code's own side requests, gets a short answer; its auto-mode classifier is told
-// that nothing is blocked. It also fakes the little of GitHub's REST API the runtime needs to wait on a webhook event
-// (`/github`, below).
+// that nothing is blocked. It also fakes the little of GitHub's REST API the runtime needs to wait on a webhook event and
+// propose a pull request (`/github`, below).
 
 const http = require("node:http");
 
@@ -39,7 +41,16 @@ function scriptOf(message) {
   return null;
 }
 
-/// What to answer: `{text}` or `{tool: {name, input}}`.
+/// The path of the first `file://` link in a message's text, if it has one.
+function fileLink(message) {
+  for (const text of texts(message.content)) {
+    const match = /file:\/\/(\/[^\s)\]>"']+)/.exec(text);
+    if (match) return match[1];
+  }
+  return null;
+}
+
+/// What to answer:`{text}` or `{tool: {name, input}}`.
 function answer(body) {
   const messages = body.messages || [];
   // The classifier's prompt says which verdict format it wants; both mean "allow".
@@ -71,15 +82,17 @@ function answer(body) {
       if (block.type === "tool_result") result = resultText(block);
     }
   }
-  const reply = pick(script, steps.length > called && steps[called], tools, searched, result, messages);
+  const file = fileLink(messages[start]);
+  const reply = pick(script, steps.length > called && steps[called], tools, searched, result, messages, file);
   // Only the script's first answer in the conversation itself, not a side request carrying the same message.
   if (script.hold && start === messages.length - 1 && tools.length) reply.hold = true;
   return reply;
 }
 
-function pick(script, step, tools, searched, result, messages) {
+function pick(script, step, tools, searched, result, messages, file) {
   if (step) {
-    const [wanted, input] = step;
+    const [wanted, raw] = step;
+    const input = file ? JSON.parse(JSON.stringify(raw).replaceAll("{file}", file)) : raw;
     const known = tools.find((t) => t.name === wanted || t.name.endsWith(`__${wanted}`));
     if (known) return { tool: { name: known.name, input } };
     const full = wanted.includes("__") ? wanted : `mcp__sloppod__${wanted}`;
@@ -134,12 +147,17 @@ function stream(res, msg) {
   res.end();
 }
 
-
 // A fake of GitHub's REST API under `/github`, for the runtime's GitHub App calls when it's pointed here
 // (`SLOPPOD_GITHUB_API`): one installation, on the repository `e2e/repo`, whose App subscribes to a few webhook events.
-// Enough for a session to be granted the repository and wait on its events; nothing a session pod reads.
+// Enough for a session to be granted the repository and wait on its events, and to propose a pull request from any
+// branch: each is one commit adding `e2e.txt` on `main`, and `POST /e2e/push` moves every branch but `main` to a new
+// commit. Nothing a session pod reads.
 const GITHUB_REPO = "e2e/repo";
-function github(method, path) {
+let pushes = 0;
+const MAIN_SHA = "a".repeat(40);
+const branchSha = (branch) => (branch === "main" ? MAIN_SHA : `${"b".repeat(32)}${String(pushes).padStart(8, "0")}`);
+const sha = (ref) => (/^[0-9a-f]{40}$/.test(ref) ? ref : branchSha(ref));
+function github(method, path, accept) {
   const route = path.slice("/github".length);
   const installation = { id: 1, permissions: { metadata: "read", contents: "write", pull_requests: "write", issues: "write" } };
   if (method === "GET" && route === "/app") {
@@ -152,9 +170,36 @@ function github(method, path) {
   if (method === "GET" && route === "/installation/repositories") {
     return { total_count: 1, repositories: [{ full_name: GITHUB_REPO, private: true }] };
   }
-  if (method === "GET" && route === `/repos/${GITHUB_REPO}/installation`) return installation;
+  const repo = `/repos/${GITHUB_REPO}`;
+  if (method !== "GET" || !route.startsWith(repo)) return null;
+  const rest = decodeURIComponent(route.slice(repo.length));
+  if (rest === "/installation") return installation;
+  if (rest === "") return { full_name: GITHUB_REPO, default_branch: "main", private: true };
+  if (rest.startsWith("/branches/")) {
+    const name = rest.slice("/branches/".length);
+    return { name, commit: { sha: branchSha(name) } };
+  }
+  if (rest.startsWith("/commits/")) return { sha: sha(rest.slice("/commits/".length)) };
+  const compare = rest.match(/^\/compare\/(.+?)\.\.\.(.+)$/);
+  if (compare) {
+    const [base, head] = [sha(compare[1]), sha(compare[2])];
+    if (base === head) return { status: "identical", ahead_by: 0, behind_by: 0, commits: [], files: [] };
+    if (head === MAIN_SHA) return { status: "behind", ahead_by: 0, behind_by: 1, commits: [], files: [] };
+    if (accept.includes("diff")) {
+      return { diff: `diff --git a/e2e.txt b/e2e.txt\nnew file mode 100644\n--- /dev/null\n+++ b/e2e.txt\n@@ -0,0 +1,2 @@\n+hi\n+push ${pushes}\n` };
+    }
+    return {
+      status: "ahead",
+      ahead_by: 1,
+      behind_by: 0,
+      merge_base_commit: { sha: MAIN_SHA },
+      commits: [{ sha: head, commit: { message: "e2e change" } }],
+      files: [{ filename: "e2e.txt", status: "added" }],
+    };
+  }
   return null;
 }
+
 http
   .createServer((req, res) => {
     const chunks = [];
@@ -169,8 +214,17 @@ http
         res.writeHead(200, { "content-type": "application/json" });
         return res.end(JSON.stringify({ held: held.length }));
       }
+      if (path === "/e2e/push" && req.method === "POST") {
+        pushes++;
+        res.writeHead(200, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ sha: branchSha("e2e") }));
+      }
       if (path.startsWith("/github/")) {
-        const found = github(req.method, path);
+        const found = github(req.method, path, req.headers.accept || "");
+        if (found?.diff !== undefined) {
+          res.writeHead(200, { "content-type": "text/plain" });
+          return res.end(found.diff);
+        }
         res.writeHead(found ? 200 : 404, { "content-type": "application/json" });
         return res.end(JSON.stringify(found ?? { message: "Not Found" }));
       }

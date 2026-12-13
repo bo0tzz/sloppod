@@ -412,6 +412,23 @@ impl Traces {
         written.end_with_timestamp(SystemTime::from(span.end));
     }
 
+    /// Writes `span`, which has ended, under `session`'s running turn's prompt, or as a trace of its own when none is
+    /// running here: another replica's turn isn't known to this one.
+    pub fn finished_in_turn(&self, session: Uuid, mut span: Written) {
+        let Some(inner) = &self.0 else {
+            return;
+        };
+        span.parent = inner
+            .turns
+            .lock()
+            .unwrap()
+            .get(&session)
+            .and_then(|running| traceparent(&running.prompt));
+        span.attributes
+            .push(KeyValue::new("sloppod.session.id", session.to_string()));
+        self.write(span);
+    }
+
     /// Writes `span`, about `session`: it carries the session's attributes, as events about it do (`crate::events`).
     /// In the background, as reading them takes a query.
     pub fn finished_about(&self, session: Uuid, mut span: Written) {
@@ -636,6 +653,38 @@ mod tests {
             after.context().unwrap().trace_id(),
             root.span_context.trace_id()
         );
+    }
+
+    #[test]
+    fn a_span_written_in_a_turn_is_under_its_prompt() {
+        let (traces, exporter) = Traces::in_memory();
+        let session = Uuid::now_v7();
+        let mut turn = traces.turn(session);
+        turn.send();
+        let now = Utc::now();
+        traces.finished_in_turn(session, Written::new("sloppod.authz.check", now, now));
+        turn.end("ended", None);
+        drop(turn);
+        // With no turn running, it's a trace of its own.
+        traces.finished_in_turn(session, Written::new("sloppod.later", now, now));
+
+        let spans = exporter.get_finished_spans().unwrap();
+        let (prompt, check, later) = (
+            named(&spans, "sloppod.prompt"),
+            named(&spans, "sloppod.authz.check"),
+            named(&spans, "sloppod.later"),
+        );
+        assert_eq!(check.parent_span_id, prompt.span_context.span_id());
+        assert_eq!(
+            check.span_context.trace_id(),
+            prompt.span_context.trace_id()
+        );
+        assert!(
+            check
+                .attributes
+                .contains(&KeyValue::new("sloppod.session.id", session.to_string()))
+        );
+        assert_eq!(later.parent_span_id, opentelemetry::trace::SpanId::INVALID);
     }
 
     #[test]

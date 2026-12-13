@@ -40,8 +40,8 @@ const READ_PERMISSIONS: &[&str] = &[
 /// authorizer may admit a push and any replica may carry out a proposal (ADR 38); times are on the log's own clock.
 #[async_trait::async_trait]
 pub trait PushLog: Send + Sync {
-    /// Records that a push to `branch` is let through now.
-    async fn admit(&self, repo: &str, branch: &str) -> anyhow::Result<()>;
+    /// Records that a push to `branch` from the commit `from`, as the client saw the branch, is let through now.
+    async fn admit(&self, repo: &str, branch: &str, from: &str) -> anyhow::Result<()>;
 
     /// Now, on the log's clock: what [`PushLog::pushed_since`] is later asked about.
     async fn mark(&self) -> anyhow::Result<DateTime<Utc>>;
@@ -54,6 +54,17 @@ pub trait PushLog: Send + Sync {
         since: DateTime<Utc>,
         settle: Duration,
     ) -> anyhow::Result<Option<String>>;
+
+    /// The first of `layers`, each a branch and a commit, that a push from that commit was let through to since
+    /// `settle` before `since`. git applies a push only while its branch is still at the commit it was sent from, so
+    /// on a branch at that commit these are the only pushes that may still land. One whose commit isn't known counts.
+    async fn pushed_from(
+        &self,
+        repo: &str,
+        layers: &[(&str, &str)],
+        since: DateTime<Utc>,
+        settle: Duration,
+    ) -> anyhow::Result<Option<String>>;
 }
 
 /// A [`PushLog`] in this process's memory, for tests.
@@ -61,17 +72,50 @@ pub trait PushLog: Send + Sync {
 #[derive(Default)]
 pub struct LocalPushes {
     admitted: Mutex<HashMap<(String, String), DateTime<Utc>>>,
+    /// When a push from each commit was let through, by repository, branch and commit.
+    sources: Mutex<HashMap<(String, String, String), DateTime<Utc>>>,
 }
 
 #[cfg(any(test, feature = "test-util"))]
 #[async_trait::async_trait]
 impl PushLog for LocalPushes {
-    async fn admit(&self, repo: &str, branch: &str) -> anyhow::Result<()> {
+    async fn admit(&self, repo: &str, branch: &str, from: &str) -> anyhow::Result<()> {
+        let now = Utc::now();
         self.admitted
             .lock()
             .unwrap()
-            .insert((repo.to_lowercase(), branch.to_owned()), Utc::now());
+            .insert((repo.to_lowercase(), branch.to_owned()), now);
+        self.sources.lock().unwrap().insert(
+            (
+                repo.to_lowercase(),
+                branch.to_owned(),
+                from.to_ascii_lowercase(),
+            ),
+            now,
+        );
         Ok(())
+    }
+
+    async fn pushed_from(
+        &self,
+        repo: &str,
+        layers: &[(&str, &str)],
+        since: DateTime<Utc>,
+        settle: Duration,
+    ) -> anyhow::Result<Option<String>> {
+        let sources = self.sources.lock().unwrap();
+        Ok(layers
+            .iter()
+            .find(|(branch, sha)| {
+                sources
+                    .get(&(
+                        repo.to_lowercase(),
+                        (*branch).to_owned(),
+                        sha.to_ascii_lowercase(),
+                    ))
+                    .is_some_and(|at| *at + settle >= since)
+            })
+            .map(|(branch, _)| (*branch).to_owned()))
     }
 
     async fn mark(&self) -> anyhow::Result<DateTime<Utc>> {
@@ -121,11 +165,22 @@ where
 /// How long a push the authorizer let through may take to land, for work that needs branches to hold still.
 const PUSH_SETTLE: Duration = Duration::from_secs(10 * 60);
 
+/// What [`GitHubApp::enable_auto_merge`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoMerge {
+    /// Auto-merge is on: it merges once its required checks pass.
+    Set,
+    /// Its required checks had passed, so it was merged now.
+    Merged,
+}
+
 /// What [`GitHubApp::enable_auto_merge_held`] did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Held {
     /// Auto-merge is on.
     Enabled,
+    /// Its required checks had passed, so it was merged now, at the head given.
+    Merged,
     /// It isn't, for this reason: a push may still be landing or landed meanwhile, so it's for later.
     Unsettled(String),
 }
@@ -311,9 +366,13 @@ struct AccessToken {
     expires_at: DateTime<Utc>,
 }
 
+/// How long a cached token must still last to be handed out again.
+const FRESH: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 impl AccessToken {
-    fn fresh(&self) -> bool {
-        self.expires_at - Utc::now() > chrono::Duration::minutes(5)
+    /// Whether it lasts at least `left` more.
+    fn lasts(&self, left: std::time::Duration) -> bool {
+        chrono::Duration::from_std(left).is_ok_and(|left| self.expires_at - Utc::now() > left)
     }
 }
 
@@ -615,6 +674,15 @@ impl GitHubApp {
 
     /// A token for `scope`, or `None` if its installation is gone.
     async fn mint(&self, scope: TokenScope) -> anyhow::Result<Option<String>> {
+        self.mint_lasting(scope, FRESH).await
+    }
+
+    /// A token for `scope` that lasts at least `left` more, or `None` if its installation is gone.
+    async fn mint_lasting(
+        &self,
+        scope: TokenScope,
+        left: std::time::Duration,
+    ) -> anyhow::Result<Option<String>> {
         let slot = self
             .tokens
             .lock()
@@ -623,7 +691,7 @@ impl GitHubApp {
             .or_default()
             .clone();
         let mut slot = slot.lock().await;
-        if let Some(token) = slot.as_ref().filter(|t| t.fresh()) {
+        if let Some(token) = slot.as_ref().filter(|t| t.lasts(left)) {
             return Ok(Some(token.token.clone()));
         }
         let installation = scope.installation;
@@ -664,11 +732,24 @@ impl GitHubApp {
         F: Fn() -> Fut,
         Fut: Future<Output = anyhow::Result<Option<TokenScope>>>,
     {
+        self.mint_scoped_lasting(scope, FRESH).await
+    }
+
+    /// [`GitHubApp::mint_scoped`], for a token that lasts at least `left` more.
+    async fn mint_scoped_lasting<F, Fut>(
+        &self,
+        scope: F,
+        left: std::time::Duration,
+    ) -> anyhow::Result<Option<String>>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = anyhow::Result<Option<TokenScope>>>,
+    {
         for _ in 0..2 {
             let Some(scope) = scope().await? else {
                 continue;
             };
-            if let Some(token) = self.mint(scope).await? {
+            if let Some(token) = self.mint_lasting(scope, left).await? {
                 return Ok(Some(token));
             }
         }
@@ -722,17 +803,29 @@ impl GitHubApp {
     /// is a public one where the App has one, so the token sees nothing that isn't public; otherwise it also sees that
     /// one private repository's metadata (its name, description, topics and collaborators), never its contents.
     pub async fn public_read_token(&self) -> anyhow::Result<String> {
+        self.public_read_token_lasting(FRESH).await
+    }
+
+    /// A [`GitHubApp::public_read_token`] that lasts at least `left` more (under the hour GitHub gives a token), for
+    /// a holder that keeps it that long.
+    pub async fn public_read_token_lasting(
+        &self,
+        left: std::time::Duration,
+    ) -> anyhow::Result<String> {
         if self.user.is_some() {
             bail!("a public read token comes from the GitHub App, not a user's token");
         }
-        self.mint_scoped(|| async move {
-            let (installation, repo) = self.public_scope().await?;
-            Ok(Some(TokenScope {
-                installation,
-                repositories: Some(vec![repo]),
-                permissions: Some(BTreeMap::from([("metadata".to_owned(), "read".to_owned())])),
-            }))
-        })
+        self.mint_scoped_lasting(
+            || async move {
+                let (installation, repo) = self.public_scope().await?;
+                Ok(Some(TokenScope {
+                    installation,
+                    repositories: Some(vec![repo]),
+                    permissions: Some(BTreeMap::from([("metadata".to_owned(), "read".to_owned())])),
+                }))
+            },
+            left,
+        )
         .await?
         .context("the GitHub App's installations keep disappearing")
     }
@@ -1516,12 +1609,16 @@ impl GitHubApp {
     }
 
     /// Has GitHub merge a pull request once its required checks pass, with a merge method the repository allows.
+    /// GitHub won't set auto-merge on one that can merge already ("Pull request is in clean status"): with
+    /// `merge_if_clean`, that one is merged now instead, at the same head and with the same message, as auto-merge would
+    /// have. A stack's top leaves it out: merging the top alone would merge it into the layer below, not the stack.
     pub async fn enable_auto_merge(
         &self,
         repo: &str,
         pull_node_id: &str,
         expected_head: &str,
-    ) -> anyhow::Result<()> {
+        merge_if_clean: bool,
+    ) -> anyhow::Result<AutoMerge> {
         let info: Value = self
             .repo_get(repo, "", "application/vnd.github+json")
             .await?
@@ -1537,12 +1634,29 @@ impl GitHubApp {
         .find(|(setting, _)| info[*setting].as_bool() == Some(true))
         .map(|(_, method)| method)
         .context("the repository allows no merge method")?;
+        let pull_info = || async {
+            let pull = self
+                .graphql(
+                    repo,
+                    "query($id: ID!) { node(id: $id) { ... on PullRequest { number title body } } }",
+                    json!({"id": pull_node_id}),
+                )
+                .await?;
+            anyhow::Ok(pull["data"]["node"].clone())
+        };
         // GitHub's own message for a squash lists every commit's author as a co-author, the bot among them, so the
         // message is given: the pull request's title and description, as a person merging by hand would see them. A
         // rebase keeps the commits' own messages.
-        if method == "REBASE" {
-            return self
-                .graphql(
+        let (pull, message) = if method == "REBASE" {
+            (None, None)
+        } else {
+            let pull = pull_info().await?;
+            let message = merge_message(&pull);
+            (Some(pull), Some(message))
+        };
+        let enabled = match &message {
+            None => {
+                self.graphql(
                     repo,
                     "mutation($id: ID!, $method: PullRequestMergeMethod!, $head: GitObjectID!) { \
                      enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method, \
@@ -1550,25 +1664,56 @@ impl GitHubApp {
                     json!({"id": pull_node_id, "method": method, "head": expected_head}),
                 )
                 .await
-                .map(|_| ());
+            }
+            Some((headline, body)) => {
+                self.graphql(
+                    repo,
+                    "mutation($id: ID!, $method: PullRequestMergeMethod!, $head: GitObjectID!, $headline: String!, \
+                     $body: String!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method, \
+                     expectedHeadOid: $head, commitHeadline: $headline, commitBody: $body}) { clientMutationId } }",
+                    json!({"id": pull_node_id, "method": method, "head": expected_head, "headline": headline, "body": body}),
+                )
+                .await
+            }
+        };
+        match enabled {
+            Ok(_) => Ok(AutoMerge::Set),
+            Err(e) if merge_if_clean && e.to_string().contains("clean status") => {
+                let pull = match pull {
+                    Some(pull) => pull,
+                    None => pull_info().await?,
+                };
+                let number = pull["number"]
+                    .as_u64()
+                    .context("GitHub didn't say the pull request's number")?;
+                // The merge API pins the head (`sha`), as auto-merge does, so a push that landed meanwhile fails it; but
+                // not the base, so that is read again just before. Every caller sets to merge only pull requests onto
+                // the default branch. A retarget between this read and the merge isn't caught.
+                let now = self.pull(repo, number).await?;
+                let default = info["default_branch"].as_str().unwrap_or_default();
+                if now["base"]["ref"].as_str() != Some(default) {
+                    bail!(
+                        "#{number} is onto `{}` now, not `{default}`, so it wasn't merged",
+                        now["base"]["ref"].as_str().unwrap_or_default()
+                    );
+                }
+                let mut payload =
+                    json!({"sha": expected_head, "merge_method": method.to_lowercase()});
+                if let Some((headline, body)) = message {
+                    payload["commit_title"] = json!(headline);
+                    payload["commit_message"] = json!(body);
+                }
+                self.repo_send(
+                    reqwest::Method::PUT,
+                    repo,
+                    &format!("/pulls/{number}/merge"),
+                    Some(&payload),
+                )
+                .await?;
+                Ok(AutoMerge::Merged)
+            }
+            Err(e) => Err(e),
         }
-        let pull = self
-            .graphql(
-                repo,
-                "query($id: ID!) { node(id: $id) { ... on PullRequest { number title body } } }",
-                json!({"id": pull_node_id}),
-            )
-            .await?;
-        let (headline, body) = merge_message(&pull["data"]["node"]);
-        self.graphql(
-            repo,
-            "mutation($id: ID!, $method: PullRequestMergeMethod!, $head: GitObjectID!, $headline: String!, \
-             $body: String!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method, \
-             expectedHeadOid: $head, commitHeadline: $headline, commitBody: $body}) { clientMutationId } }",
-            json!({"id": pull_node_id, "method": method, "head": expected_head, "headline": headline, "body": body}),
-        )
-        .await
-        .map(|_| ())
     }
 
     /// An open pull request from `head` into `base`, if there is one, in `create_pull`'s result shape.
@@ -1640,19 +1785,22 @@ impl GitHubApp {
             bail!("the stack has no layers");
         };
         match self
-            .enable_auto_merge_held(repo, top_node_id, layers, top_sha, pushes, since)
+            .enable_auto_merge_held(repo, top_node_id, layers, top_sha, pushes, since, false)
             .await?
         {
-            Held::Enabled => Ok(()),
+            Held::Enabled | Held::Merged => Ok(()),
             Held::Unsettled(why) => bail!("{why}"),
         }
     }
 
     /// Turns auto-merge on for the pull request `node_id` at `sha`, only while each of `branches` is at the commit
     /// given and no push was let through to it since `since`. The push guard only turns off auto-merge that's already
-    /// on, so a push it let through lately may still land on a head unchecked: one let through within the last few
-    /// minutes keeps it off, and one let through or landed while it went on turns it off again. GitHub can't merge
+    /// on, so a push it let through lately may still land on a head unchecked: one sent from a branch's given commit
+    /// within the last few minutes keeps it off (one sent from another commit can't land while the branch is at the
+    /// given one), and one let through or landed while it went on turns it off again. GitHub can't merge
     /// commits before their required checks pass, so turning it off in time is enough. Any doubt turns it off.
+    /// With `merge_if_clean`, one whose required checks have already passed is merged now instead ([`Held::Merged`]).
+    #[allow(clippy::too_many_arguments)]
     pub async fn enable_auto_merge_held(
         &self,
         repo: &str,
@@ -1661,15 +1809,18 @@ impl GitHubApp {
         sha: &str,
         pushes: &dyn PushLog,
         since: DateTime<Utc>,
+        merge_if_clean: bool,
     ) -> anyhow::Result<Held> {
         let names: Vec<&str> = branches.iter().map(|(branch, _)| *branch).collect();
-        // The authorizer sees a push start, not land, so a push it let through lately may still be on its way.
+        // The authorizer sees a push start, not land, so a push it let through lately may still be on its way. Only one
+        // sent from the commit a branch is to be at can land on it there; any other fails git's check of the branch's
+        // old commit, as long as the branch is still at the commit given, which is checked next.
         if let Some(branch) = pushes
-            .pushed_since(repo, &names, since, PUSH_SETTLE)
+            .pushed_from(repo, branches, since, PUSH_SETTLE)
             .await?
         {
             return Ok(Held::Unsettled(format!(
-                "`{branch}` was pushed to in the last few minutes, and that push may still be landing"
+                "a push to `{branch}` from the last few minutes may still be landing on its proposed commit"
             )));
         }
         if let Some(branch) = self.moved_layer(repo, branches).await? {
@@ -1677,7 +1828,14 @@ impl GitHubApp {
                 "`{branch}` moved since it was proposed"
             )));
         }
-        self.enable_auto_merge(repo, node_id, sha).await?;
+        // A merge made now is pinned to `sha`, so nothing landed on it since: there is nothing to turn off.
+        if self
+            .enable_auto_merge(repo, node_id, sha, merge_if_clean)
+            .await?
+            == AutoMerge::Merged
+        {
+            return Ok(Held::Merged);
+        }
         let doubt = match self.moved_layer(repo, branches).await {
             Ok(Some(branch)) => Some(format!("`{branch}` moved while it was being set to merge")),
             Ok(None) => match pushes
@@ -2113,14 +2271,14 @@ pub mod tests {
 
     use axum::extract::{Path, State};
     use axum::http::StatusCode;
-    use axum::routing::{get, post};
+    use axum::routing::{get, post, put};
     use axum::{Json, Router};
 
     use super::*;
 
     /// A fake GitHub for a user's token: `github_pat_good` is octo's, expiring at the end of November, and
     /// reaches `repos` repositories, every other one of which it can push to; any other token is refused.
-    async fn user_github(repos: usize) -> String {
+    pub async fn user_github(repos: usize) -> String {
         async fn user(
             headers: axum::http::HeaderMap,
         ) -> Result<impl axum::response::IntoResponse, StatusCode> {
@@ -2237,6 +2395,10 @@ pub mod tests {
         readied: Mutex<Vec<String>>,
         /// The variables of each mutation turning auto-merge on.
         auto_merges: Mutex<Vec<Value>>,
+        /// Pull requests whose required checks have passed, so GitHub refuses to set auto-merge on them.
+        clean: Mutex<Vec<u64>>,
+        /// Each pull request merged at once (its number) and what the merge asked for.
+        merged_now: Mutex<Vec<(u64, Value)>>,
         /// The current installation has no public repository; otherwise `o/site` is one.
         pub all_private: bool,
         /// How many more private repositories, `p<n>`, come between `o/r2` and `o/site`.
@@ -2342,12 +2504,25 @@ pub mod tests {
             .ok_or(StatusCode::NOT_FOUND)
     }
 
+    /// A branch of `o/r`: one with a head ([`Fake::set_head`]) or an open pull request's.
+    async fn branch(
+        State(fake): State<Arc<Fake>>,
+        Path((_, _, branch)): Path<(String, String, String)>,
+    ) -> Result<Json<Value>, StatusCode> {
+        let known = fake.heads.lock().unwrap().contains_key(&branch)
+            || fake.pulls.lock().unwrap().iter().any(|p| p.1 == branch);
+        known
+            .then(|| Json(json!({"name": branch})))
+            .ok_or(StatusCode::NOT_FOUND)
+    }
+
     fn pull_json(&(number, head, auto_merge): &(u64, &str, bool)) -> Value {
         json!({
             "number": number,
             "state": "open",
             "node_id": format!("PR{number}"),
             "head": {"ref": head, "repo": {"full_name": "o/r"}},
+            "base": {"ref": "main"},
             "title": format!("Pull request {number}"),
             "user": {"login": "renovate[bot]"},
             "html_url": format!("https://github.com/o/r/pull/{number}"),
@@ -2472,7 +2647,7 @@ pub mod tests {
     }
 
     async fn repository() -> Json<Value> {
-        Json(json!({"allow_squash_merge": true}))
+        Json(json!({"allow_squash_merge": true, "default_branch": "main"}))
     }
 
     /// Turns auto-merge on or off for the pull request whose node id the mutation names.
@@ -2490,6 +2665,20 @@ pub mod tests {
                 "title": format!("Pull {number}"),
                 "body": format!("Does {number}.\n\nCo-Authored-By: Claude <noreply@anthropic.com>"),
             }}}));
+        }
+        if query.contains("enablePullRequestAutoMerge") {
+            let id = body["variables"]["id"].as_str().unwrap_or_default();
+            if fake
+                .clean
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| format!("PR{n}") == id)
+            {
+                return Json(
+                    json!({"errors": [{"message": "Pull request Pull request is in clean status"}]}),
+                );
+            }
         }
         if query.contains("enablePullRequestAutoMerge") {
             fake.auto_merges
@@ -2519,6 +2708,16 @@ pub mod tests {
             }
         }
         Json(json!({"data": {}}))
+    }
+
+    /// Merges a pull request at once.
+    async fn merge_now(
+        State(fake): State<Arc<Fake>>,
+        Path((_, _, number)): Path<(String, String, u64)>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        fake.merged_now.lock().unwrap().push((number, body));
+        Json(json!({"merged": true}))
     }
 
     async fn installation(
@@ -2578,8 +2777,10 @@ pub mod tests {
             .route("/repos/{owner}/{name}", get(repository))
             .route("/repos/{owner}/{name}/pulls", get(pulls))
             .route("/repos/{owner}/{name}/pulls/{number}", get(pull))
+            .route("/repos/{owner}/{name}/pulls/{number}/merge", put(merge_now))
             .route("/repos/{owner}/{name}/stacks", get(stacks))
             .route("/repos/{owner}/{name}/stacks/{number}", get(stack))
+            .route("/repos/{owner}/{name}/branches/{*branch}", get(branch))
             .route("/repos/{owner}/{name}/commits/{*reference}", get(commit))
             .route("/repos/{owner}/{name}/issues/{number}", get(issue))
             .route("/repos/{owner}/{name}/compare/{*range}", get(compare))
@@ -2750,6 +2951,49 @@ pub mod tests {
         assert_eq!(merges[0]["method"], "SQUASH");
     }
 
+    #[tokio::test]
+    async fn a_pull_request_whose_checks_have_passed_merges_now_at_the_approved_head() {
+        let (fake, app) = serve(Fake {
+            clean: Mutex::new(vec![3]),
+            ..unmerged()
+        })
+        .await;
+        assert_eq!(
+            app.enable_auto_merge("o/r", "PR3", "c", true)
+                .await
+                .unwrap(),
+            AutoMerge::Merged
+        );
+        let merged = fake.merged_now.lock().unwrap().clone();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].0, 3);
+        assert_eq!(
+            merged[0].1,
+            json!({"sha": "c", "merge_method": "squash", "commit_title": "Pull 3 (#3)", "commit_message": "Does 3."})
+        );
+        // One that still waits on its checks is set to merge, not merged.
+        assert_eq!(
+            app.enable_auto_merge("o/r", "PR2", "b", true)
+                .await
+                .unwrap(),
+            AutoMerge::Set
+        );
+        assert_eq!(fake.merged_now.lock().unwrap().len(), 1);
+        assert_eq!(fake.auto_merges.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stack_s_top_isn_t_merged_alone_when_its_checks_have_passed() {
+        let (fake, app) = serve(Fake {
+            clean: Mutex::new(vec![3]),
+            ..unmerged()
+        })
+        .await;
+        let refused = app.enable_auto_merge("o/r", "PR3", "c", false).await;
+        assert!(refused.unwrap_err().to_string().contains("clean status"));
+        assert!(fake.merged_now.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn a_merge_message_without_a_description_is_its_title() {
         let (headline, body) =
@@ -2775,7 +3019,7 @@ pub mod tests {
         let pushes = LocalPushes::default();
         let since = Utc::now();
         // Let through after the stack started opening, its commits not on the branch yet.
-        pushes.admit("O/R", "s-2").await.unwrap();
+        pushes.admit("O/R", "s-2", "b").await.unwrap();
         let refused = app
             .auto_merge_stack("o/r", &merge(&[1, 2, 3]), &pushes, since)
             .await;
@@ -2787,8 +3031,8 @@ pub mod tests {
     async fn a_recent_push_that_may_still_land_keeps_auto_merge_off() {
         let (fake, app) = serve(unmerged()).await;
         let pushes = LocalPushes::default();
-        // Let through before the stack started opening, and maybe still landing.
-        pushes.admit("o/r", "s-1").await.unwrap();
+        // Sent from `s-1`'s proposed commit before the stack started opening, and maybe still landing.
+        pushes.admit("o/r", "s-1", "a").await.unwrap();
         let since = Utc::now();
         let refused = app
             .auto_merge_stack("o/r", &merge(&[1, 2, 3]), &pushes, since)
@@ -2804,6 +3048,20 @@ pub mod tests {
         // Long enough ago, with every layer at its proposed commit, it's fine.
         let settled = since + PUSH_SETTLE + Duration::from_secs(1);
         app.auto_merge_stack("o/r", &merge(&[1, 2, 3]), &pushes, settled)
+            .await
+            .unwrap();
+        assert_eq!(auto_merging(&fake), [3]);
+    }
+
+    #[tokio::test]
+    async fn a_push_from_an_earlier_commit_doesnt_hold_auto_merge_off() {
+        let (fake, app) = serve(unmerged()).await;
+        let pushes = LocalPushes::default();
+        // The push that put `s-1` at its proposed commit `a`, sent from the commit before: it has landed, and if one
+        // like it were still on its way, git would refuse it now that the branch is at `a`.
+        pushes.admit("o/r", "s-1", "a0").await.unwrap();
+        let since = Utc::now();
+        app.auto_merge_stack("o/r", &merge(&[1, 2, 3]), &pushes, since)
             .await
             .unwrap();
         assert_eq!(auto_merging(&fake), [3]);
@@ -3006,6 +3264,23 @@ pub mod tests {
 
         let user = GitHubApp::for_user_with_api(API, "t".into(), "octo".into()).unwrap();
         assert!(user.public_read_token().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_token_that_must_last_longer_than_the_cached_ones_left_is_minted_afresh() {
+        let (fake, app) = fake_github().await;
+        app.public_read_token().await.unwrap();
+        let minted = || fake.minted.lock().unwrap().len();
+        let before = minted();
+        // The fake's tokens last an hour.
+        app.public_read_token_lasting(std::time::Duration::from_secs(50 * 60))
+            .await
+            .unwrap();
+        assert_eq!(minted(), before, "the cached token lasts long enough");
+        app.public_read_token_lasting(std::time::Duration::from_secs(2 * 60 * 60))
+            .await
+            .unwrap();
+        assert_eq!(minted(), before + 1, "a new one for a longer need");
     }
 
     #[tokio::test]

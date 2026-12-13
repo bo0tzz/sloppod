@@ -175,8 +175,8 @@ pub struct PushLog(pub PgPool);
 
 #[async_trait::async_trait]
 impl sloppod_github::PushLog for PushLog {
-    async fn admit(&self, repo: &str, branch: &str) -> anyhow::Result<()> {
-        Ok(pushes::admit_push(&self.0, repo, branch).await?)
+    async fn admit(&self, repo: &str, branch: &str, from: &str) -> anyhow::Result<()> {
+        Ok(pushes::admit_push(&self.0, repo, branch, from).await?)
     }
 
     async fn mark(&self) -> anyhow::Result<DateTime<Utc>> {
@@ -191,5 +191,15 @@ impl sloppod_github::PushLog for PushLog {
         settle: Duration,
     ) -> anyhow::Result<Option<String>> {
         Ok(pushes::pushed_since(&self.0, repo, branches, since, settle).await?)
+    }
+
+    async fn pushed_from(
+        &self,
+        repo: &str,
+        layers: &[(&str, &str)],
+        since: DateTime<Utc>,
+        settle: Duration,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(pushes::pushed_from(&self.0, repo, layers, since, settle).await?)
     }
 }

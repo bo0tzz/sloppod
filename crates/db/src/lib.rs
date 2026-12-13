@@ -1,6 +1,6 @@
 //! The runtime's database layer: its queries and migrations, the sessions' histories as tools and their semantic
-//! search, the session store, tags, sessions' waits, carrying proposals out once across replicas (`executions`) and
-//! the leases of jobs that run once across them (`jobs`).
+//! search, the session store, tags, the agents' raw transcript files (`transcripts`), sessions' waits, carrying
+//! proposals out once across replicas (`executions`) and the leases of jobs that run once across them (`jobs`).
 
 pub mod autopilot;
 pub mod claims;
@@ -25,6 +25,8 @@ pub mod store;
 pub mod tags;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
+pub mod transcripts;
+pub mod uploads;
 pub mod waits;
 
 pub use db::MIGRATOR;

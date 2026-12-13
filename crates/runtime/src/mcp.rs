@@ -604,7 +604,7 @@ pub(crate) fn listed(
     tools.push(list_grants());
     tools.push(json!({
         "name": "get_proposal",
-        "description": "Check the status of a proposal you made: in_review (another model is reviewing it), changes_requested (by that review), pending (waiting for a human), approved, rejected (with the reviewer's reason), withdrawn, executed (with the result, e.g. the PR URL) or failed.",
+        "description": "Check the status of a proposal you made: in_review (another model is reviewing it), changes_requested (by that review or the user), pending (waiting for a human), approved, rejected (with the reviewer's reason), withdrawn, executed (with the result, e.g. the PR URL) or failed.",
         "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
     }));
     tools.push(json!({
@@ -681,13 +681,13 @@ pub(crate) fn listed(
     tools.push(tag_tool(REMOVE_TAG, "Take one of the user's tags off this session, e.g. when the work turned out not to be about it. Taking off one that carries instructions is a proposal the user decides."));
     tools.push(json!({
         "name": "request_review",
-        "description": "Ask for the next review round once your proposal is the version you mean: after a review asked for changes (to it, or to a branch from `request_code_review`) and you've met its findings by a fix, by narrowing the change or its claims, or by a reply; or after a push to a reviewed proposal waiting for the user, which holds it from them until you call this. It's re-pinned to your branch's new head. During a round, a pull request's `update` alone applies at once, and that round sends it back to you.",
+        "description": "Ask for the next review round once your proposal is the version you mean: after a review or the user asked for changes (to it, or to a branch from `request_code_review`) and you've met its findings by a fix, by narrowing the change or its claims, or by a reply; or after a push to a reviewed proposal waiting for the user, which holds it from them until you call this. It's re-pinned to your branch's new head. During a round, a pull request's `update` alone applies at once, and that round sends it back to you.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "id": {"type": "string"},
                 "update": {"type": "object", "description": "A new title or description when they no longer describe the change: {title?, body?} for a pull request, {pull_requests: [{title?, body?}]} by position for a stack, {title?, summary?} for a report, {focus} for a code review. What's proposed (repository, branches) can't change; withdraw and propose again for that"},
-                "replies": {"type": "string", "description": "By finding id: why one doesn't apply or isn't worth fixing here, or how you met it otherwise"},
+                "replies": {"type": "string", "description": "By finding or comment id: why one doesn't apply or isn't worth fixing here, or how you met it otherwise"},
             },
             "required": ["id"],
         },
@@ -1007,6 +1007,9 @@ async fn call(
         history::LIST | history::SEARCH | history::READ => {
             history::call(&state.db, state.semantic.as_deref(), &row, name, &arguments).await
         }
+        work::agent::UPDATE if work::agent::adds_unattended(&arguments) => {
+            add_unattended(state, session, agent, &row, &arguments).await
+        }
         work::agent::LIST | work::agent::UPDATE => {
             let result = work::agent::call(&state.db, &row.context(), name, &arguments).await;
             if result.is_ok()
@@ -1322,7 +1325,21 @@ async fn list_grants_text(state: &AppState, session: Uuid) -> Result<String, Str
                     Vec::new()
                 }),
             };
-            let mut text = grant_list(&row.to_api().grants, &requestable, &row.role());
+            let owner_hosts: Vec<String> = match db::owner_hosts(&state.db, &row.owner).await {
+                Ok(hosts) => hosts.into_iter().map(|h| h.host).collect(),
+                Err(e) => {
+                    tracing::warn!(%session, error = %e, "listing the owner's hosts");
+                    Vec::new()
+                }
+            };
+            let mut grants = grant_lines(&row.to_api().grants);
+            if !owner_hosts.is_empty() {
+                grants.push(format!(
+                    "- The user lets all their sessions reach these hosts directly, as with `host`: {}.",
+                    owner_hosts.join(", ")
+                ));
+            }
+            let mut text = grant_list(grants, &requestable, &row.role());
             let grants = row.context().grants;
             match crate::oauth::lapsed_lines(state, &row.owner, &grants).await {
                 Ok(lines) => {
@@ -1407,6 +1424,55 @@ async fn withdraw_proposal(
     }
 }
 
+/// `update_work` `add_item` with `unattended: true`: adds the item and, in the same call, files the plan proposal
+/// marking it, which only the owner decides (#542).
+async fn add_unattended(
+    state: &AppState,
+    session: Uuid,
+    agent: Option<&SpanContext>,
+    row: &db::SessionRow,
+    arguments: &Value,
+) -> Result<String, String> {
+    let added = work::agent::add_unattended(&state.db, &row.context(), arguments).await?;
+    let mut span = state.traces.span(
+        "sloppod.proposal",
+        session,
+        agent,
+        vec![KeyValue::new(
+            "sloppod.proposal.tool",
+            work::agent::UPDATE.to_owned(),
+        )],
+    );
+    let filed = proposals::propose_prepared(
+        state,
+        session,
+        work::agent::PLAN_KIND,
+        added.mark,
+        span.traceparent(),
+    )
+    .await;
+    match filed {
+        Ok(proposal) => {
+            span.set_attribute(KeyValue::new(
+                "sloppod.proposal.id",
+                proposal.id.to_string(),
+            ));
+            Ok(format!(
+                "Done: {} (item {}). Proposal {} marks it unattended, with its description as written, once the user \
+                 approves it; changing the description before then makes the mark fail.",
+                added.line, added.item.id, proposal.id
+            ))
+        }
+        Err(e) => {
+            span.fail(e.clone());
+            Err(format!(
+                "Added: {} (item {}), but proposing to mark it unattended was refused: {e}",
+                added.line, added.item.id
+            ))
+        }
+    }
+}
+
 async fn propose(
     state: &AppState,
     session: Uuid,
@@ -1468,12 +1534,9 @@ async fn propose(
     Ok(format!("{reply}{note}"))
 }
 
-fn grant_list(
-    grants: &[sloppod_protocol::api::Grant],
-    requestable: &[String],
-    role: &SessionRole,
-) -> String {
-    let mut lines: Vec<String> = grants
+/// A line for each of a session's grants, saying what it lets it do.
+fn grant_lines(grants: &[sloppod_protocol::api::Grant]) -> Vec<String> {
+    grants
         .iter()
         .map(|g| {
             let until = g
@@ -1487,7 +1550,10 @@ fn grant_list(
                 g.description.as_deref().unwrap_or_default()
             )
         })
-        .collect();
+        .collect()
+}
+
+fn grant_list(mut lines: Vec<String>, requestable: &[String], role: &SessionRole) -> String {
     if !requestable.is_empty() {
         lines.push("You can ask for these with `request_grant`:".into());
         lines.extend(requestable.iter().cloned());
@@ -1688,26 +1754,34 @@ mod tests {
 
     #[test]
     fn the_grant_list_points_to_request_repository_only_where_it_exists() {
-        assert!(grant_list(&[], &[], &SessionRole::Work).contains("request_repository"));
-        let sub = grant_list(&[], &[], &SessionRole::SubSession { parent: "p".into() });
+        assert!(grant_list(Vec::new(), &[], &SessionRole::Work).contains("request_repository"));
+        let sub = grant_list(
+            Vec::new(),
+            &[],
+            &SessionRole::SubSession { parent: "p".into() },
+        );
         assert!(!sub.contains("request_repository"), "{sub}");
         assert!(sub.contains("your report"), "{sub}");
         assert_eq!(
-            grant_list(&[], &[], &SessionRole::Review),
+            grant_list(Vec::new(), &[], &SessionRole::Review),
             "Anything else is refused."
         );
     }
 
     #[test]
     fn the_grant_list_says_what_can_be_asked_for_with_request_grant() {
-        let list = grant_list(&[], &["- packages: crates.io.".into()], &SessionRole::Work);
+        let list = grant_list(
+            Vec::new(),
+            &["- packages: crates.io.".into()],
+            &SessionRole::Work,
+        );
         assert!(
             list.starts_with(
                 "You can ask for these with `request_grant`:\n- packages: crates.io.\n"
             ),
             "{list}"
         );
-        assert!(!grant_list(&[], &[], &SessionRole::Work).contains("request_grant"));
+        assert!(!grant_list(Vec::new(), &[], &SessionRole::Work).contains("request_grant"));
     }
 
     /// A session whose tools a test sets, with the runtime's own change tracking.

@@ -8,13 +8,14 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use sloppod_contracts::blob::{BlobKey, BlobStore};
 use sloppod_contracts::{EgressSpec, Enforcer};
 use sloppod_protocol::api::{DoingKind, Phase, Proposal};
 use sloppod_protocol::link::{COMMANDS_EVERY, RunningAgent};
 use tokio::sync::{Mutex, Notify, broadcast, oneshot};
 use uuid::Uuid;
 
-use crate::agent::{AgentConn, RpcError};
+use crate::agent::{AgentConn, RpcError, UploadFailed};
 use crate::background::Background;
 use crate::db::SessionRow;
 use crate::limits;
@@ -22,6 +23,22 @@ use crate::store::SessionStore;
 use sloppod_base::api_error::ErrorKind;
 use sloppod_db::fanout::{Outbox, Signal};
 use sloppod_db::notices::{Receipt, Saved};
+use sloppod_db::uploads;
+
+/// When this process last started a turn, in milliseconds since the epoch, or 0. A turn that fails within seconds, as
+/// every turn does while the egress authorizer can't be reached, still leaves its time, where a gauge of sessions in a
+/// turn could miss it.
+static LAST_TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn turn_started() {
+    let now = Utc::now().timestamp_millis().max(0) as u64;
+    LAST_TURN.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// When this process last started a turn, in milliseconds since the epoch, or 0 if it hasn't.
+pub fn last_turn_started() -> u64 {
+    LAST_TURN.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 #[derive(Clone, Debug)]
 pub enum UiEvent {
@@ -52,6 +69,9 @@ pub struct Queued {
     /// waits with the rest of the queue and survives a restart with it, but it starts no turn and wakes no session by
     /// itself.
     pub ride_along: bool,
+    /// News about the session's own work: a pull request it opened, or its proposal decided. It wakes a session held
+    /// after its autopilot run, where other news waits (ADR 32's note of 2026-12-10).
+    pub own_work: bool,
     pub reply: Option<oneshot::Sender<Result<Value, RpcError>>>,
     /// The user's message this one replaces, when it's an edit of it (#47): recorded as such, and led by a line telling
     /// the agent so.
@@ -85,7 +105,7 @@ fn has_queued(state: &LiveState, id: Uuid) -> bool {
 
 /// How a queued prompt is kept in the store.
 fn stored(q: &Queued) -> Value {
-    json!({"id": q.id, "blocks": q.blocks, "notice": q.notice, "rideAlong": q.ride_along, "edits": q.edits, "seq": q.seq})
+    json!({"id": q.id, "blocks": q.blocks, "notice": q.notice, "rideAlong": q.ride_along, "ownWork": q.own_work, "edits": q.edits, "seq": q.seq})
 }
 
 /// A queued prompt from how it's kept in the store.
@@ -95,6 +115,7 @@ fn unstored(q: &Value) -> Queued {
         blocks: q["blocks"].as_array().cloned().unwrap_or_default(),
         notice: q["notice"] == true,
         ride_along: q["rideAlong"] == true,
+        own_work: q["ownWork"] == true,
         reply: None,
         edits: q["edits"].as_str().and_then(|s| s.parse().ok()),
         seq: q["seq"].as_u64().unwrap_or_default(),
@@ -122,6 +143,7 @@ fn notice_queued(text: &str) -> Queued {
         blocks: vec![json!({"type": "text", "text": text})],
         notice: true,
         ride_along: false,
+        own_work: false,
         reply: None,
         edits: None,
         seq: 0,
@@ -267,10 +289,19 @@ enum Take {
     Steer,
 }
 
+/// How a notice asks for the agent: information only, news to act on, or news to act on about the session's own work,
+/// which wakes it even held after its autopilot run (ADR 32's note of 2026-12-10).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tell {
+    Info,
+    Act,
+    OwnWork,
+}
+
 /// How a notice gets to the agent.
 enum Delivery {
-    /// Queued for the agent to be up; whether to wake the session for it.
-    Queued(bool),
+    /// Queued for the agent to be up; what to wake the session for, if anything.
+    Queued(Option<WakeFor>),
     Turn(Option<Arc<AgentConn>>, Queued, Option<Uuid>),
     Steer(Option<Uuid>),
 }
@@ -348,6 +379,9 @@ struct LiveState {
     /// A cancel that came while the running turn was reserved but not yet sent: the key of the batch held for it, which
     /// then isn't sent, and ends stopped (#47).
     cancel_unsent: Option<Uuid>,
+    /// A cancel that came while the first message's turn was reserved with no batch of its own held, e.g. while its
+    /// files were written: the first message then isn't sent, and the turn ends stopped.
+    cancel_first: bool,
     /// A prompt's silence, kept when its link went, for the next link to go on with if it still has that prompt open.
     silent_before_link_lost: Option<(i64, tokio::time::Instant)>,
     /// How many turns the hub sent have ended, and how the last one did. A watcher compares the count with the one it
@@ -371,8 +405,12 @@ struct LiveState {
     /// Prompts taken from the queue, and notices, on their way to the agent: kept in the stored queue until the
     /// request carrying them is answered, so a restart before then doesn't lose them (#237).
     in_flight: Vec<Held>,
-    /// For an agent a runtime restart cut off, if it has to be launched again rather than attached to.
+    /// For an agent a runtime restart cut off, or its owner restarted in its turn, if it has to be launched again
+    /// rather than attached to.
     restart_notice: Option<String>,
+    /// The notice is the owner's restart, which the supervisor refuses if a command of the agent runs by then
+    /// (`RestartRefused`).
+    restart_asked: bool,
     /// The session was stopped: nothing queued for it runs any more.
     stopped: bool,
     /// The last `seq` given to a queued prompt.
@@ -552,6 +590,8 @@ pub struct Live {
     recording: Mutex<bool>,
     /// The session's workspace-volume reports, one at a time and in the order they came in (#479).
     reports: Mutex<Reports>,
+    /// Held while files a prompt links to are written to the pod, so two prompts linking one file write it once.
+    delivering: Mutex<()>,
     /// Notified when something a steer waits for ends: a compaction, a tool call, a permission request, the turn.
     boundary: Notify,
     /// When the agent was last heard from, for telling it the time after a gap; `None` until this runtime knows.
@@ -826,6 +866,9 @@ enum Start {
     /// The first message couldn't be marked as taken, so running it could run it twice: nothing runs, its callers
     /// get an error, and the first message stays stored for the agent's next start.
     Failed(Vec<Queued>),
+    /// Someone stopped the first message's turn before it was sent: it isn't sent, and ends stopped. What was
+    /// queued behind it, taken to run next as after any turn.
+    Cancelled(Vec<Queued>, Option<(Vec<Queued>, Option<Uuid>)>),
 }
 
 /// Why a session couldn't be parked.
@@ -846,6 +889,9 @@ pub enum WakeFor {
     Message,
     /// News it has to act on (#539): it parks again once it has dealt with it, if it raised nothing for the user.
     News,
+    /// News it has to act on about its own work (`Queued::own_work`): woken as for [`WakeFor::News`], and also when
+    /// it's held after its autopilot run (ADR 32's note of 2026-12-10).
+    OwnWork,
 }
 
 /// Brings a parked session back; the runtime's is `lifecycle::wake`, or `lifecycle::wake_for_news` for news, which
@@ -915,6 +961,8 @@ pub struct Hub {
     /// The time the tests say it is, instead of the clock's.
     now: StdMutex<Option<DateTime<Utc>>>,
     limit_hit: StdMutex<Option<LimitHit>>,
+    /// Where uploaded files wait until the session's supervisor has written them (ADR 34); none in some tests.
+    pub(crate) blobs: StdMutex<Option<Arc<dyn BlobStore>>>,
     /// The runtime's traces (#487): each turn is one.
     traces: StdMutex<crate::traces::Traces>,
     /// Sessions whose `waiting`, phase or the like changed, for the owner's UIs: each connection reads the session
@@ -1011,6 +1059,7 @@ impl Hub {
             sessions: StdMutex::default(),
             agent_capabilities: StdMutex::default(),
             limit_hit: StdMutex::default(),
+            blobs: StdMutex::default(),
             traces: StdMutex::default(),
             touched: broadcast::channel(256).0,
             fanout: StdMutex::default(),
@@ -1136,6 +1185,7 @@ impl Hub {
                 blocks: notes,
                 notice: false,
                 ride_along: true,
+                own_work: false,
                 reply: None,
                 edits: None,
                 seq: 0,
@@ -1195,11 +1245,23 @@ impl Hub {
         self.traces.lock().unwrap().clone()
     }
 
+    pub fn set_blobs(&self, blobs: Arc<dyn BlobStore>) {
+        *self.blobs.lock().expect("hub lock") = Some(blobs);
+    }
+
     pub fn set_limit_hit(&self, limit_hit: LimitHit) {
         *self.limit_hit.lock().unwrap() = Some(limit_hit);
     }
 
     /// The session's agent, if it's up.
+    /// Asks the session's supervisor for a fresh launch now, if its agent isn't up and preparing the pod waits to try
+    /// again after it failed: e.g. as its grants changed, which the launch it has doesn't have.
+    pub async fn retry_launch(&self, id: Uuid) {
+        if let Some(agent) = &self.live(id).state.lock().await.agent {
+            agent.retry_launch();
+        }
+    }
+
     pub async fn agent(&self, id: Uuid) -> Option<Arc<AgentConn>> {
         self.agent_for(id).await.ok().map(|(agent, _)| agent)
     }
@@ -1221,12 +1283,12 @@ impl Hub {
     }
 
     /// Wakes the session, in the background, if it's parked, for news queued for it (#539).
-    fn wake_for_news(&self, id: Uuid) {
+    fn wake_for_news(&self, id: Uuid, why: WakeFor) {
         let Some(waker) = self.waker.lock().unwrap().clone() else {
             return;
         };
         tokio::spawn(async move {
-            if let Err(e) = waker(id, WakeFor::News).await {
+            if let Err(e) = waker(id, why).await {
                 tracing::warn!(session = %id, error = %e, "waking a session for news; it stays queued");
             }
         });
@@ -1246,6 +1308,7 @@ impl Hub {
                     switching: Mutex::default(),
                     recording: Mutex::default(),
                     reports: Mutex::default(),
+                    delivering: Mutex::default(),
                     boundary: Notify::new(),
                     heard_at: StdMutex::default(),
                     heard_shown: StdMutex::default(),
@@ -1365,8 +1428,17 @@ impl Hub {
     /// Saves the session's phase and tells its UIs, or says why it couldn't.
     pub async fn save_phase(&self, id: Uuid, phase: Phase) -> sqlx::Result<()> {
         // A turn that starts, or carries on after a question, starts its quiet afresh (`Session::heard_at`).
-        if phase == Phase::Working {
-            self.live(id).heard(self.now(), true);
+        self.save_phase_as(id, phase, phase == Phase::Working).await
+    }
+
+    /// [`Hub::save_phase`], starting the turn's quiet afresh if `fresh`; otherwise it's kept, or begins now if this
+    /// runtime knows of none.
+    async fn save_phase_as(&self, id: Uuid, phase: Phase, fresh: bool) -> sqlx::Result<()> {
+        let live = self.live(id);
+        if fresh
+            || (phase == Phase::Working && live.heard_shown.lock().expect("hub lock").is_none())
+        {
+            live.heard(self.now(), true);
         }
         // A phase goes out at once; live fields that can't be stored yet follow within a second.
         self.store_live(id).await;
@@ -1775,12 +1847,38 @@ impl Hub {
         state.background.in_process(Instant::now())
     }
 
+    /// The supervisor refused the owner's restart (`RestartInTurn`), as these of the agent's commands run: the agent
+    /// goes on, so the notice for the next one goes.
+    pub async fn restart_refused(
+        &self,
+        id: Uuid,
+        agent: &Arc<AgentConn>,
+        running: usize,
+        lines: Vec<String>,
+    ) {
+        {
+            let live = self.live(id);
+            let mut state = live.state.lock().await;
+            if std::mem::take(&mut state.restart_asked) {
+                state.restart_notice = None;
+            }
+        }
+        tracing::info!(session = %id, running, "the supervisor kept the agent its owner restarted: its commands run");
+        self.set_commands(id, agent, running, lines).await;
+    }
+
     pub async fn set_restart_notice(&self, id: Uuid, notice: String) {
-        self.live(id).state.lock().await.restart_notice = Some(notice);
+        let live = self.live(id);
+        let mut state = live.state.lock().await;
+        state.restart_notice = Some(notice);
+        state.restart_asked = false;
     }
 
     pub async fn take_restart_notice(&self, id: Uuid) -> Option<String> {
-        self.live(id).state.lock().await.restart_notice.take()
+        let live = self.live(id);
+        let mut state = live.state.lock().await;
+        state.restart_asked = false;
+        state.restart_notice.take()
     }
 
     /// Notes that the agent is told its pod's container ended `at`, and says whether that's news: a container end is
@@ -1906,7 +2004,10 @@ impl Hub {
                     {
                         state.stopped_prompt = Some((agent.clone(), request));
                     }
-                    self.set_phase(id, Phase::Working).await;
+                    // The same turn goes on: the link coming back isn't word from the agent.
+                    if let Err(e) = self.save_phase_as(id, Phase::Working, false).await {
+                        tracing::error!(session = %id, error = %e, "setting phase");
+                    }
                 }
                 let (hub, agent) = (self.clone(), agent.clone());
                 tokio::spawn(async move {
@@ -2018,6 +2119,44 @@ impl Hub {
             if was_steer {
                 self.broadcast_queue(id).await;
             }
+            // Every file the turn links to is written while the first message is still stored, so a link that goes
+            // meanwhile leaves it, and the rest of the batch, for the next agent rather than losing it.
+            let (mut pending, mut queued) = (pending, queued);
+            let originals: Vec<Vec<Value>> = queued.iter().map(|q| q.blocks.clone()).collect();
+            // A turn waiting on its files is under way, which UIs offer to stop.
+            if pending
+                .iter()
+                .flatten()
+                .chain(queued.iter().flat_map(|q| q.blocks.iter()))
+                .any(|b| uploads::linked(b).is_some())
+            {
+                // Under the lock a link's going takes, and only for the agent it was reserved on, so a link gone
+                // meanwhile keeps the session shown disconnected.
+                let live = self.live(id);
+                let state = live.state.lock().await;
+                if state
+                    .agent
+                    .as_ref()
+                    .is_some_and(|a| Arc::ptr_eq(a, &taken_for))
+                {
+                    self.set_phase(id, Phase::Working).await;
+                }
+            }
+            let pending_first = pending.is_some();
+            let mut delivered = true;
+            for blocks in pending
+                .iter_mut()
+                .chain(queued.iter_mut().map(|q| &mut q.blocks))
+            {
+                if self
+                    .deliver_uploads(id, &taken_for, blocks, Some((pending_first, held)))
+                    .await
+                    .is_err()
+                {
+                    delivered = false;
+                    break;
+                }
+            }
             // The notes about seen highlights come first, whatever order they joined the queue in (#462): a note leads
             // the user's message, which is what the prompt's guidance about them tells the agent to expect.
             let mut blocks: Vec<Value> = queued
@@ -2041,7 +2180,29 @@ impl Hub {
                     .agent
                     .as_ref()
                     .is_some_and(|a| Arc::ptr_eq(a, &taken_for));
+                let current = current && delivered;
+                let cancel_first =
+                    current && pending.is_some() && std::mem::take(&mut state.cancel_first);
                 match (&state.agent_session_id, current) {
+                    (Some(_), true) if cancel_first => {
+                        // Stopped while its files were written: the first message isn't sent at all.
+                        self.release(id, &mut state, held).await;
+                        match self.store.clear_pending_prompt(id).await {
+                            Ok(()) => {
+                                live.end_work(&mut state);
+                                let next = self.take_queue_to_run(id, &mut state).await;
+                                Start::Cancelled(queued, next)
+                            }
+                            // Still stored, so it'd run on the next start: its callers hear the stop didn't hold,
+                            // and nothing queued overtakes it.
+                            Err(e) => {
+                                tracing::error!(session = %id, error = %e, "clearing a stopped first message");
+                                state.turn_running = false;
+                                self.set_phase(id, Phase::Idle).await;
+                                Start::Failed(queued)
+                            }
+                        }
+                    }
                     (Some(agent_session_id), true) => {
                         let agent_session_id = agent_session_id.clone();
                         // The first message is kept until now, so an agent that went before it ran leaves it for
@@ -2053,6 +2214,7 @@ impl Hub {
                         match cleared {
                             Ok(()) => {
                                 self.set_phase(id, Phase::Working).await;
+                                turn_started();
                                 Start::Run(agent_session_id, queued)
                             }
                             Err(e) => {
@@ -2073,7 +2235,13 @@ impl Hub {
                         // recorded already so not shown as waiting behind a turn. A newer agent that's up and idle
                         // runs it now. The first message isn't requeued: it's still stored, and the next agent to
                         // be ready reads it from there.
-                        let requeued = queued.into_iter().map(|q| Queued { id: None, ..q });
+                        // As they came, so a file that failed or was refused this time is tried again with them.
+                        let requeued =
+                            queued.into_iter().zip(originals).map(|(q, blocks)| Queued {
+                                id: None,
+                                blocks,
+                                ..q
+                            });
                         let rest = std::mem::take(&mut state.queue);
                         state.queue = requeued.chain(rest).collect();
                         self.release(id, &mut state, held).await;
@@ -2105,6 +2273,13 @@ impl Hub {
                     }
                     return;
                 }
+                Start::Cancelled(queued, next) => {
+                    for reply in queued.into_iter().filter_map(|q| q.reply) {
+                        let _ = reply.send(Ok(json!({"stopReason": "cancelled"})));
+                    }
+                    self.run_taken(id, &taken_for, next).await;
+                    return;
+                }
                 Start::Failed(queued) => {
                     for reply in queued.into_iter().filter_map(|q| q.reply) {
                         let _ = reply.send(Err(RpcError::of(
@@ -2124,7 +2299,7 @@ impl Hub {
             };
             let agent = taken_for;
             let result = self
-                .turn_on(id, &agent, &agent_session_id, blocks, notice, held)
+                .turn_on(id, &agent, &agent_session_id, blocks, notice, held, true)
                 .await;
             if let Err(e) = &result {
                 tracing::warn!(session = %id, error = %e, "queued prompt failed");
@@ -2376,6 +2551,11 @@ impl Hub {
             let asks = asks_for_agent(&restored);
             let on_its_way = !held.is_empty();
             let messages = restored.iter().any(|q| !q.notice && !q.ride_along);
+            let news = if restored.iter().any(|q| q.own_work) {
+                WakeFor::OwnWork
+            } else {
+                WakeFor::News
+            };
             {
                 let live = self.live(id);
                 let mut state = live.state.lock().await;
@@ -2400,7 +2580,7 @@ impl Hub {
                 continue;
             }
             if !messages && !on_its_way {
-                self.wake_for_news(id);
+                self.wake_for_news(id, news);
                 continue;
             }
             if let Err(e) = self.wake_for_message(id).await {
@@ -2944,6 +3124,7 @@ impl Hub {
                     blocks: blocks.clone(),
                     notice: false,
                     ride_along: false,
+                    own_work: false,
                     reply: None,
                     edits,
                     seq: 0,
@@ -2959,11 +3140,16 @@ impl Hub {
                     blocks: blocks.clone(),
                     notice: false,
                     ride_along: false,
+                    own_work: false,
                     reply: Some(reply),
                     edits,
                     seq: 0,
                 });
                 self.save_queue(id, &state).await;
+                // A pod waiting to try preparing again after it failed tries at once for the user.
+                if !waiting && let Some(agent) = &state.agent {
+                    agent.retry_launch();
+                }
                 (Some(receiver), waiting, None)
             }
         };
@@ -3008,7 +3194,7 @@ impl Hub {
             self.live(id).state.lock().await.turn_running = false;
             return Err(self.unsent(id, held).await);
         };
-        self.turn_on(id, &agent, &agent_session_id, blocks, false, held)
+        self.turn_on(id, &agent, &agent_session_id, blocks, false, held, false)
             .await
     }
 
@@ -3041,10 +3227,14 @@ impl Hub {
         };
         let started = (agent.clone(), agent_session_id.clone());
         self.set_phase(id, Phase::Working).await;
+        turn_started();
         Some(started)
     }
 
-    /// Runs a turn on `agent`; `held`, what it carries, stays kept until the agent answers.
+    /// Runs a turn on `agent`; `held`, what it carries, stays kept until the agent answers. `delivered`: the files
+    /// `blocks` link to are in the pod already, so nothing stands between a first message cleared from the store and
+    /// its sending.
+    #[allow(clippy::too_many_arguments)]
     async fn turn_on(
         self: &Arc<Self>,
         id: Uuid,
@@ -3053,13 +3243,25 @@ impl Hub {
         blocks: Vec<Value>,
         notice: bool,
         held: Option<Uuid>,
+        delivered: bool,
     ) -> Result<Value, RpcError> {
         // Taken for this turn, and put back if it turns out not to be sent: the agent hears them with whatever goes
         // after it instead (#462).
         let mut trace = self.traces().turn(id);
         let riding = self.take_riding_notes(id).await;
         self.unfinish(id).await;
-        let prompt = self.with_time(id, blocks, notice, riding.clone()).await;
+        let mut prompt = self.with_time(id, blocks, notice, riding.clone()).await;
+        // The files it links to are in the pod before the agent reads it; a link that goes meanwhile leaves it unsent.
+        if !delivered
+            && self
+                .deliver_uploads(id, agent, &mut prompt, Some((false, held)))
+                .await
+                .is_err()
+        {
+            trace.end("unsent", None);
+            self.return_riding_notes(id, riding).await;
+            return Err(self.unsent(id, held).await);
+        }
         #[cfg(test)]
         self.send_gate.pass().await;
         // Sent and noted under the lock a link's going takes, so that either finds the other done: a turn sent on a
@@ -3458,7 +3660,7 @@ impl Hub {
     /// it's up, waking it if it's parked (#539). Kept in the stored queue until it reaches the agent, so a restart
     /// doesn't lose it (#237); says whether it was kept.
     pub async fn notify(self: &Arc<Self>, id: Uuid, text: String) -> bool {
-        self.tell(id, text, None, true).await
+        self.tell(id, text, None, Tell::Act).await
     }
 
     /// Tells the agent news that's information only, which nothing has to be done about: like [`Hub::notify`] while
@@ -3466,7 +3668,7 @@ impl Hub {
     /// declared itself done (`finish_session`) given a turn for it. It waits for whatever next reaches the agent, and
     /// rides along with that (#462).
     pub async fn notify_info(self: &Arc<Self>, id: Uuid, text: String) -> bool {
-        self.tell(id, text, None, false).await
+        self.tell(id, text, None, Tell::Info).await
     }
 
     /// A notice the UI shows folded as `summary`, e.g. a message from another session; the agent gets all of it. It
@@ -3477,7 +3679,7 @@ impl Hub {
         text: String,
         summary: Option<String>,
     ) -> bool {
-        self.tell(id, text, summary, true).await
+        self.tell(id, text, summary, Tell::Act).await
     }
 
     async fn tell(
@@ -3485,9 +3687,9 @@ impl Hub {
         id: Uuid,
         text: String,
         summary: Option<String>,
-        act: bool,
+        tell: Tell,
     ) -> bool {
-        self.tell_once(id, text, summary, act, None).await
+        self.tell_once(id, text, summary, tell, None).await
     }
 
     /// Tells the agent news it has to act on, as [`Hub::notify`] does, that must land once however many times it's sent
@@ -3496,7 +3698,26 @@ impl Hub {
     /// told. Says whether the session has it, in its queue and its log: `false` when keeping the queue failed, which leaves
     /// nothing behind, or the log couldn't be made to have it; either way for the producer to try again.
     pub async fn notify_once(self: &Arc<Self>, id: Uuid, text: String, receipt: &Receipt) -> bool {
-        self.tell_once(id, text, None, true, Some(receipt)).await
+        self.tell_once(id, text, None, Tell::Act, Some(receipt))
+            .await
+    }
+
+    /// News about the session's own work it has to act on, as [`Hub::notify`] tells it: its proposal decided. It wakes
+    /// the session even when it's held after its autopilot run (ADR 32's note of 2026-12-10).
+    pub async fn notify_own_work(self: &Arc<Self>, id: Uuid, text: String) -> bool {
+        self.tell(id, text, None, Tell::OwnWork).await
+    }
+
+    /// News about a pull request the session opened, as [`Hub::notify_own_work`] tells it, that must land once, as
+    /// [`Hub::notify_once`] says.
+    pub async fn notify_own_work_once(
+        self: &Arc<Self>,
+        id: Uuid,
+        text: String,
+        receipt: &Receipt,
+    ) -> bool {
+        self.tell_once(id, text, None, Tell::OwnWork, Some(receipt))
+            .await
     }
 
     /// News the agent needn't act on, as [`Hub::notify_info`] tells it, that must land once, as [`Hub::notify_once`]
@@ -3507,7 +3728,8 @@ impl Hub {
         text: String,
         receipt: &Receipt,
     ) -> bool {
-        self.tell_once(id, text, None, false, Some(receipt)).await
+        self.tell_once(id, text, None, Tell::Info, Some(receipt))
+            .await
     }
 
     async fn tell_once(
@@ -3515,10 +3737,12 @@ impl Hub {
         id: Uuid,
         text: String,
         summary: Option<String>,
-        act: bool,
+        tell: Tell,
         receipt: Option<&Receipt>,
     ) -> bool {
+        let act = tell != Tell::Info;
         let mut notice = notice_queued(&text);
+        notice.own_work = tell == Tell::OwnWork;
         let blocks = notice.blocks.clone();
         // A turn of its own would take back a session's finish for news it has nothing to do about, so the session
         // wouldn't settle.
@@ -3533,7 +3757,10 @@ impl Hub {
                 || (finished && !state.turn_running)
             {
                 // One waiting for its usage limit is woken when that ends.
-                let wake = act && !up && !state.held_for_limit();
+                let wake = (act && !up && !state.held_for_limit()).then_some(match tell {
+                    Tell::OwnWork => WakeFor::OwnWork,
+                    _ => WakeFor::News,
+                });
                 if !act {
                     notice.notice = false;
                     notice.ride_along = true;
@@ -3636,9 +3863,9 @@ impl Hub {
         kept: bool,
     ) -> bool {
         match delivery {
-            Delivery::Queued(false) => {}
+            Delivery::Queued(None) => {}
             // In the background, so whoever tells it doesn't wait for its pod. A no-op unless it's parked.
-            Delivery::Queued(true) => self.wake_for_news(id),
+            Delivery::Queued(Some(why)) => self.wake_for_news(id, why),
             Delivery::Turn(agent, notice, held) => {
                 if let Some(agent) = agent {
                     tokio::spawn(self.clone().run_queued(id, agent, None, vec![notice], held));
@@ -3658,6 +3885,102 @@ impl Hub {
             }
         }
         kept
+    }
+
+    /// Has the session's supervisor write the files a prompt links to into the pod, before the agent reads it: one
+    /// written already isn't sent again, and its link names where it went. Once written, its content leaves the blob
+    /// store. A file the pod can't take is named in the prompt as one that didn't arrive, and the log shows why. `Err`
+    /// when the link goes meanwhile, for the prompt to wait for the next one. `turn`, for a turn Stop can cancel
+    /// before it's sent (whether it carries the first message, and its held batch): once stopped, no further file is
+    /// sent, and the caller cancels the turn.
+    async fn deliver_uploads(
+        &self,
+        id: Uuid,
+        agent: &Arc<AgentConn>,
+        prompt: &mut [Value],
+        turn: Option<(bool, Option<Uuid>)>,
+    ) -> Result<(), RpcError> {
+        if !prompt.iter().any(|b| uploads::linked(b).is_some()) {
+            return Ok(());
+        }
+        let live = self.live(id);
+        let _delivering = live.delivering.lock().await;
+        for block in prompt.iter_mut() {
+            let Some(upload) = uploads::linked(block) else {
+                continue;
+            };
+            if let Some((first, held)) = turn {
+                let state = live.state.lock().await;
+                let stopped = (first && state.cancel_first)
+                    || (held.is_some() && state.cancel_unsent == held);
+                if stopped {
+                    return Ok(());
+                }
+            }
+            let name = block["name"].as_str().unwrap_or("a file").to_owned();
+            let written = match self.store.upload(id, upload).await {
+                Ok(Some(stored)) if stored.written => Ok(stored.path),
+                Ok(Some(stored)) => match self.upload_content(upload).await {
+                    Ok(Some(data)) => {
+                        match agent.write_upload(upload, &stored.file_name, &data).await {
+                            Ok(path) => {
+                                self.upload_delivered(id, upload, &path).await;
+                                Ok(path)
+                            }
+                            Err(UploadFailed::Gone) => return Err(RpcError::disconnected()),
+                            Err(UploadFailed::Refused(why)) => Err(why),
+                        }
+                    }
+                    Ok(None) => Err("it isn't kept any more".to_owned()),
+                    Err(e) => {
+                        tracing::error!(session = %id, %upload, error = %e, "reading an upload's content");
+                        Err("the runtime couldn't read it".to_owned())
+                    }
+                },
+                Ok(None) => Err("it isn't kept any more".to_owned()),
+                Err(e) => {
+                    tracing::error!(session = %id, %upload, error = %e, "reading an upload");
+                    Err("the runtime couldn't read it".to_owned())
+                }
+            };
+            match written {
+                Ok(path) => block["uri"] = json!(format!("file://{path}")),
+                Err(why) => {
+                    tracing::warn!(session = %id, %upload, %why, "an upload didn't reach the pod");
+                    let text = format!(
+                        "sloppod: the user attached {name}, but it couldn't be put in your workspace: {why}."
+                    );
+                    *block = json!({"type": "text", "text": text});
+                    let summary = format!("{name} didn't reach the session's workspace");
+                    self.record_notice(id, block, Some(&summary), None).await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// An uploaded file's content, from the blob store; `None` when it isn't there.
+    async fn upload_content(&self, upload: Uuid) -> sloppod_contracts::Result<Option<Vec<u8>>> {
+        let blobs = self.blobs.lock().expect("hub lock").clone();
+        match blobs {
+            Some(blobs) => blobs.get(&BlobKey::upload(upload)).await,
+            None => Ok(None),
+        }
+    }
+
+    /// Notes that the supervisor wrote an uploaded file to `path`, and lets its content go.
+    async fn upload_delivered(&self, id: Uuid, upload: Uuid, path: &str) {
+        if let Err(e) = self.store.upload_written(upload, path).await {
+            tracing::warn!(session = %id, %upload, error = %e, "noting an upload written");
+            return;
+        }
+        let blobs = self.blobs.lock().expect("hub lock").clone();
+        if let Some(blobs) = blobs
+            && let Err(e) = blobs.delete(&BlobKey::upload(upload)).await
+        {
+            // The sweep takes it later: its record says it's written.
+            tracing::warn!(session = %id, %upload, error = %e, "deleting a written upload's content");
+        }
     }
 
     /// Shows a notice in the session's log as a message to the agent; `notice_id` for one that must land once, so a
@@ -3717,6 +4040,7 @@ impl Hub {
                 blocks: vec![json!({"type": "text", "text": line})],
                 notice: false,
                 ride_along: true,
+                own_work: false,
                 reply: None,
                 edits: None,
                 seq: 0,
@@ -3750,9 +4074,17 @@ impl Hub {
                 }
             };
             self.unfinish(id).await;
-            let prompt = self
+            let mut prompt = self
                 .with_time(id, blocks.clone(), notice, riding.clone())
                 .await;
+            if self
+                .deliver_uploads(id, &agent, &mut prompt, None)
+                .await
+                .is_err()
+            {
+                self.return_riding_notes(id, riding).await;
+                return Err(RpcError::disconnected());
+            }
             // New work for the running turn: its silence ends with the steer, under the lock the settling of a silent
             // turn decides under (#633), and the agent's next model call's end starts another.
             let (request, answer) = {
@@ -3802,6 +4134,7 @@ impl Hub {
                     blocks,
                     notice,
                     ride_along: false,
+                    own_work: false,
                     reply: None,
                     edits: None,
                     seq: 0,
@@ -3856,6 +4189,7 @@ impl Hub {
                     blocks,
                     notice: false,
                     ride_along: false,
+                    own_work: false,
                     reply: None,
                     edits: None,
                     seq: 0,
@@ -3877,6 +4211,7 @@ impl Hub {
                 blocks: blocks.clone(),
                 notice: false,
                 ride_along: false,
+                own_work: false,
                 reply: None,
                 edits: None,
                 seq: 0,
@@ -4024,6 +4359,7 @@ impl Hub {
                 .iter()
                 .find(|h| h.request.is_none() && !h.steer && !h.restored)
                 .map(|h| h.key);
+            state.cancel_first = state.cancel_unsent.is_none();
         }
         state.force_settled = None;
         state.silent_since = None;
@@ -4807,10 +5143,55 @@ impl Hub {
             let Some(agent) = agent else {
                 anyhow::bail!("the session has no agent");
             };
-            agent.restart();
+            if !agent.restart() {
+                anyhow::bail!("the agent's link has gone");
+            }
             Ok(())
         })
         .await
+    }
+
+    /// Restarts the agent in its pod in the middle of its turn, as its owner asks when it has gone quiet: one that has
+    /// stopped answering may not take a cancel either. The agent loads the session again and is told `notice`; the
+    /// turn's messages go to it again, as after a runtime restart, since it may not have taken them. Refused, with why,
+    /// without a running turn, an agent whose supervisor restarts it, or a count from that supervisor of none of the
+    /// agent's commands running: the supervisor stops only the agent's own process, and a command it leaves behind
+    /// would go on beside the next agent.
+    pub async fn restart_turn(&self, id: Uuid, notice: String) -> Result<(), &'static str> {
+        let live = self.live(id);
+        let mut state = live.state.lock().await;
+        if !state.turn_running {
+            return Err("no turn is running");
+        }
+        let Some(agent) = state.agent.clone() else {
+            return Err("the session's agent isn't linked");
+        };
+        if !agent.restarts_in_turn() {
+            return Err(
+                "the session's pod is too old to restart its agent; it gets a newer one when it's next recreated",
+            );
+        }
+        if live.running_commands() != Some(0) {
+            return Err(
+                "the agent's commands are running, or its supervisor hasn't said whether they are",
+            );
+        }
+        // A command it started since it was last heard from (as a tool call), or since its turn started or carried
+        // on, may not be in the count yet.
+        let heard = (*live.heard_at.lock().expect("hub lock"))
+            .max(*live.heard_shown.lock().expect("hub lock"));
+        if heard.is_some_and(|at| self.now() - at < settle_after()) {
+            return Err(
+                "the agent was heard from just now; the count of its commands may not cover what it started",
+            );
+        }
+        if !agent.restart_in_turn() {
+            return Err("the session's agent isn't linked");
+        }
+        tracing::info!(session = %id, "restarting the agent in its turn, as its owner asked");
+        state.restart_notice = Some(notice);
+        state.restart_asked = true;
+        Ok(())
     }
 
     /// Restarts a quiet session's agent like [`Hub::restart_agent`] if it's out of date for `servers`, the MCP servers
@@ -5013,6 +5394,7 @@ impl Hub {
                     let held = self.hold(id, &mut state, &queued).await;
                     state.turn_running = true;
                     self.set_phase(id, Phase::Working).await;
+                    turn_started();
                     Some((agent, queued, held))
                 }
                 Some(_) => {
@@ -5057,7 +5439,8 @@ impl Hub {
         }
     }
 
-    /// Denies a stopping session's pod all egress, once any apply already under way has landed.
+    /// Denies a stopping session's pod all egress but its link to the runtime, once any apply already under way has
+    /// landed.
     pub async fn release_egress(&self, id: Uuid, enforcer: &dyn Enforcer) -> anyhow::Result<()> {
         let (_egress, _) = self.store.lock_egress(id).await?;
         let session = id.to_string();

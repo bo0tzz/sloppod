@@ -137,11 +137,11 @@ impl ProposalKind for Merge {
         payload: &Value,
     ) -> Result<Value> {
         let repo = payload["repo"].as_str().unwrap_or_default();
-        let RepoGrant { branch, .. } = target_repo(session, Some(repo))?;
+        let RepoGrant { repo, .. } = target_repo(session, Some(repo))?;
         let app = self.app(session, repo).await?;
         let mut result = set_to_merge(&app, &*self.pushes, payload, SETTLING).await?;
         let head = payload["head"].as_str().unwrap_or_default();
-        result["watch_head"] = json!(watches_head(branch, head));
+        result["watch_head"] = json!(result["merged"] != true && watches_head(session, repo, head));
         Ok(result)
     }
 }
@@ -397,10 +397,21 @@ pub async fn set_to_merge(
                 approved,
                 pushes,
                 since,
+                true,
             )
             .await
             .map_err(err)?;
         match held {
+            // Merged at `approved` already: its base was read just before, and a merged pull request can't be
+            // retargeted.
+            Held::Merged => {
+                result["merged"] = json!(true);
+                result["message"] = json!(format!(
+                    "{} merged: its required checks had already passed.",
+                    pull["html_url"].as_str().unwrap_or_default()
+                ));
+                return Ok(result);
+            }
             Held::Enabled => {
                 // GitHub pins the head it merges, not the base: one retargeted meanwhile, or whose base can't be read
                 // again, has it turned off again.
@@ -849,7 +860,9 @@ index 1111111..2222222 100644
     async fn a_push_that_may_still_be_landing_is_waited_out() {
         let (fake, app) = github(fake(&["a1"])).await;
         let pushes = LocalPushes::default();
-        pushes.admit("o/r", "renovate/x").await.unwrap();
+        // The push that put the approved commit there has landed; one sent from it since may still land on it.
+        pushes.admit("o/r", "renovate/x", "a0").await.unwrap();
+        pushes.admit("o/r", "renovate/x", "a1").await.unwrap();
         let payload = json!({"repo": "o/r", "number": 12, "head": "renovate/x", "head_sha": "a1", "base": "main"});
         let failed = set_to_merge(&app, &pushes, &payload, QUICK)
             .await
@@ -857,26 +870,78 @@ index 1111111..2222222 100644
         assert!(failed.0.contains("may still be landing"), "{}", failed.0);
         assert!(fake.writes.lock().unwrap().is_empty());
     }
+
+    #[tokio::test]
+    async fn the_push_that_landed_the_approved_head_isnt_waited_out() {
+        let (fake, app) = github(fake(&["a1"])).await;
+        let pushes = LocalPushes::default();
+        // Approved just after the push from `a0` to `a1` landed: nothing else can land on `a1` but a push from it.
+        pushes.admit("o/r", "renovate/x", "a0").await.unwrap();
+        let payload = json!({"repo": "o/r", "number": 12, "head": "renovate/x", "head_sha": "a1", "base": "main"});
+        let result = set_to_merge(&app, &pushes, &payload, QUICK).await.unwrap();
+        assert_eq!(result["auto_merge"], true);
+        assert_eq!(*fake.writes.lock().unwrap(), ["enable PR12 at a1"]);
+    }
 }
 
-/// Whether a pull request set to merge from `head` is watched for pushes, given the session's own branch. Only the
-/// session's own branches are pushed to through sloppod alone, so only their pushes all go through the push guard,
-/// which turns auto-merge off and rechecks them. A branch granted to it (ADR 2, 2026-12-09), such as Renovate's, is
-/// pushed to on GitHub too, so it's watched like any other.
-fn watches_head(session_branch: &str, head: &str) -> bool {
-    !crate::github::names::is_session_branch(session_branch, head)
+/// Whether a pull request set to merge from `head` is watched for pushes. Only the session's session branch and those
+/// named after it ([`crate::github::names::is_guarded_branch`]) are pushed to through sloppod alone, so only their
+/// pushes all go through the push guard, which turns auto-merge off and rechecks them. A branch granted to it (ADR 2,
+/// 2026-12-09), such as Renovate's or one it named itself, is pushed to on GitHub too, so it's watched like any other.
+fn watches_head(session: &SessionContext, repo: &str, head: &str) -> bool {
+    !crate::github::names::is_guarded_branch(session, repo, head)
 }
 
 #[cfg(test)]
 mod watching {
+    use serde_json::json;
+    use sloppod_contracts::{Grant, SessionContext};
+
+    fn session(grants: Vec<Grant>) -> SessionContext {
+        SessionContext {
+            session_id: "s".into(),
+            owner: "dev".into(),
+            grants,
+            role: Default::default(),
+        }
+    }
+
     #[test]
     fn only_the_sessions_own_branches_go_unwatched() {
-        assert!(!super::watches_head("sloppod/1234abcd", "sloppod/1234abcd"));
-        assert!(!super::watches_head(
-            "sloppod/1234abcd",
-            "sloppod/1234abcd-fix"
-        ));
+        let renovate = Grant::new(
+            "branch",
+            json!({"repo": "o/r", "branch": "renovate/rust-1.x", "force": false, "pull": 3}),
+        );
+        let s = session(vec![
+            Grant::new(
+                "repo",
+                json!({"repo": "o/r", "access": "rw", "branch": "sloppod/1234abcd"}),
+            ),
+            renovate.clone(),
+        ]);
+        assert!(!super::watches_head(&s, "o/r", "sloppod/1234abcd"));
+        assert!(!super::watches_head(&s, "o/r", "sloppod/1234abcd-fix"));
         // A granted branch, such as Renovate's, is pushed to outside sloppod too.
-        assert!(super::watches_head("sloppod/1234abcd", "renovate/rust-1.x"));
+        assert!(super::watches_head(&s, "o/r", "renovate/rust-1.x"));
+        // Where the session names its branches, every branch is watched, even one it asked for as new: the user pushes
+        // to it on GitHub too.
+        let s = session(vec![
+            Grant::new(
+                "repo",
+                json!({"repo": "o/r", "access": "rw", "branches": "named"}),
+            ),
+            Grant::new(
+                "branch",
+                json!({"repo": "o/r", "branch": "feat/x", "force": false, "exists": false}),
+            ),
+            Grant::new(
+                "branch",
+                json!({"repo": "o/r", "branch": "feat/y", "force": false, "exists": true}),
+            ),
+            renovate,
+        ]);
+        assert!(super::watches_head(&s, "o/r", "feat/x"));
+        assert!(super::watches_head(&s, "o/r", "feat/y"));
+        assert!(super::watches_head(&s, "o/r", "renovate/rust-1.x"));
     }
 }

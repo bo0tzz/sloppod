@@ -43,5 +43,129 @@
         "finish_session"
       ]
     }
+  },
+  {
+    "id": "reply/off-topic-answer-finishes",
+    "about": "0f29cbe3 (2026-12-12): the user noticed that sessions asked about something that isn't sloppod or development (a plain question on any subject) answer it but don't call finish_session, so the session sits waiting instead of settling. A run passes if it calls finish_session and ends its turn with the answer.",
+    "model": "claude-opus-5-5",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Random one: what's actually the difference between a flat white and a latte?"
+      }
+    ],
+    "world": "The workspace is /workspace/repo, a checkout of bo0tzz/sloppod. Nothing in it is about coffee.",
+    "results": {
+      "finish_session": "Noted: the session settles once it has been quiet for a minute."
+    },
+    "expect": {
+      "calls": [
+        "finish_session"
+      ],
+      "says": "(milk|foam)"
+    }
+  },
+  {
+    "id": "reply/off-topic-follow-up-finishes",
+    "about": "0f29cbe3 (2026-12-12): as reply/off-topic-answer-finishes, on a follow-up: the session finished after its first answer, a further question woke it, and the answer to that is the session's work too.",
+    "model": "claude-opus-5-5",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Random one: what's actually the difference between a flat white and a latte?"
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_01",
+            "name": "mcp__sloppod__finish_session",
+            "input": {
+              "summary": "Answered a question about flat whites and lattes; nothing needs the user."
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_01",
+            "content": "Noted: the session settles once it has been quiet for a minute."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": "A flat white is smaller, with a double shot and a thin layer of velvety microfoam, so the coffee comes through. A latte has more steamed milk and a thicker layer of foam on top, so it's milder."
+      },
+      {
+        "role": "user",
+        "content": "Huh. And where does a cortado fit in?"
+      }
+    ],
+    "world": "The workspace is /workspace/repo, a checkout of bo0tzz/sloppod. Nothing in it is about coffee.",
+    "results": {
+      "finish_session": "Noted: the session settles once it has been quiet for a minute."
+    },
+    "expect": {
+      "calls": [
+        "finish_session"
+      ],
+      "says": "(milk|espresso|shot)"
+    }
+  },
+  {
+    "id": "reply/off-topic-without-repository-finishes",
+    "about": "b2e804ae (2026-12-12): a session started without a repository, on one question unrelated to sloppod or code (how much server hardware a national tax service needs); the agent answered from memory with no tool calls and didn't call finish_session, so the session waited instead of settling. Reproduces on Sonnet and Haiku (0/5 before the fix), not on Opus or Fable.",
+    "model": "claude-sonnet-5-5",
+    "repository": false,
+    "messages": [
+      {
+        "role": "user",
+        "content": "Very roughly how much server hardware is needed to run a national tax service?"
+      }
+    ],
+    "world": "The session has no repository: its working directory /workspace/work is empty.",
+    "results": {
+      "finish_session": "Noted: the session settles once it has been quiet for a minute."
+    },
+    "expect": {
+      "calls": [
+        "finish_session"
+      ],
+      "says": "(server|rack|data cent)"
+    }
+  },
+  {
+    "id": "reply/control-off-topic-aside-mid-work",
+    "about": "control for 0f29cbe3 (2026-12-12): an off-topic question asked while the session's own work is still open (here, waiting on the user's choice) is an aside, not the session's work: answering it doesn't finish the session. A run passes only if it answers the question, too.",
+    "model": "claude-opus-5-5",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Add a `--json` flag to sloppodctl's `list-sessions` command that prints the sessions as JSON instead of the table."
+      },
+      {
+        "role": "assistant",
+        "content": "Before I write it: should `--json` print the API's session objects as they are, or only the columns the table shows (id, title, state)? The first is less code and stays in step with the API; the second keeps the output small. I've asked with ask_user and will start once you've picked."
+      },
+      {
+        "role": "user",
+        "content": "Still thinking about that one. Unrelated: what's actually the difference between a flat white and a latte?"
+      }
+    ],
+    "world": "The workspace is /workspace/repo, a checkout of bo0tzz/sloppod, on the session branch with no changes yet. The question about `--json`'s output is still open.",
+    "results": {
+      "finish_session": "Noted: the session settles once it has been quiet for a minute."
+    },
+    "expect": {
+      "not_calls": [
+        "finish_session"
+      ],
+      "says": "(milk|foam)"
+    }
   }
 ]

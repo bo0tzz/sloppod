@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Alert, Badge, Button, Field, ModalBody, Select, Text, type MenuItems } from '@immich/ui';
+  import { Alert, Badge, Button, Field, Input, ModalBody, Select, Text, type MenuItems } from '@immich/ui';
   import MenuButton from './MenuButton.svelte';
   import Dialog from './Dialog.svelte';
   import Markdown from './Markdown.svelte';
@@ -18,7 +18,7 @@
   }: { session: Session; onChange: (session: Session) => void; onAddRepo?: () => void; onClose: () => void } = $props();
 
   /** What can be granted while a session runs; repositories are added on their own. */
-  const builtIn = ['model', 'github', 'packages', 'docs', 'codex', 'work', 'subsessions', 'history'];
+  const builtIn = ['model', 'github', 'packages', 'host', 'docs', 'codex', 'work', 'subsessions', 'history'];
   /** The user's own capabilities, offered by name after the built-ins; without them, only the built-ins. */
   let own = $state<string[]>([]);
   /** Servers the cluster offers that need no credential and aren't the user's yet: granting one adds it as theirs. */
@@ -57,6 +57,8 @@
     { value: 'plan', label: 'Plan' },
   ];
   let graph = $state<string>();
+  /** For a `host` grant: the one host it reaches directly. */
+  let host = $state('');
   let level = $state<WorkLevel>('track');
   const grantable = $derived([...builtIn, ...own]);
   const durations: Record<string, number> = { hour: 3600_000, day: 24 * 3600_000, week: 7 * 24 * 3600_000 };
@@ -71,7 +73,9 @@
   const changeable = $derived(session.phase !== 'stopped' && session.kind === 'work');
   const missing = $derived(
     grantable.filter((capability) =>
-      capability === 'work' ? ungranted.length > 0 : !session.grants.some((grant) => grant.capability === capability),
+      capability === 'work'
+        ? ungranted.length > 0
+        : capability === 'host' || !session.grants.some((grant) => grant.capability === capability),
     ),
   );
   /** What the picker offers: the capabilities by name, then the offered servers, by a value no capability's name has. */
@@ -100,7 +104,13 @@
   ];
   /** What a grant is of, beside its capability: a repository or a graph. */
   const target = (grant: Grant) =>
-    grant.capability === 'repo' ? String(grant.params.repo ?? '') : grant.capability === 'work' ? String(grant.params.name ?? '') : '';
+    grant.capability === 'repo'
+      ? String(grant.params.repo ?? '')
+      : grant.capability === 'work'
+        ? String(grant.params.name ?? '')
+        : grant.capability === 'host'
+          ? String(grant.params.host ?? '')
+          : '';
 
   /** The kind of account a model grant names (`capabilities::account_kind`). */
   const accountKinds: Record<string, string> = { model: 'claude', codex: 'chatgpt' };
@@ -139,10 +149,17 @@
   const revoke = (grant: Grant) => act(() => api.revokeGrant(session.id, grant.id!));
   async function add() {
     const chosen = capability;
-    if (!chosen || (chosen === 'work' && !graph)) return;
+    if (!chosen || (chosen === 'work' && !graph) || (chosen === 'host' && !host.trim())) return;
     const offer = offers.find((o) => `offered:${o.reference}` === chosen);
     const name = offer?.name ?? chosen;
-    const params = chosen === 'work' && graph ? { graph, level } : offer ? { offered: offer.reference } : undefined;
+    const params =
+      chosen === 'work' && graph
+        ? { graph, level }
+        : chosen === 'host'
+          ? { host: host.trim() }
+          : offer
+            ? { offered: offer.reference }
+            : undefined;
     if (await act(() => api.grantSession(session.id, name, expiry(lasts) ?? undefined, params))) {
       if (offer) {
         offers = offers.filter((o) => o !== offer);
@@ -150,6 +167,7 @@
       }
       capability = undefined;
       graph = undefined;
+      host = '';
     }
   }
 </script>
@@ -272,12 +290,19 @@
                   </Field>
                 </div>
               {/if}
+              {#if capability === 'host'}
+                <div class="w-48">
+                  <Field label="Host">
+                    <Input size="small" bind:value={host} autocomplete="off" placeholder="git.example.com" class="font-mono" />
+                  </Field>
+                </div>
+              {/if}
               <div class="w-36">
                 <Field label="Runs out">
                   <Select size="small" options={runsOut} bind:value={lasts} />
                 </Field>
               </div>
-              <Button size="small" shape="round" disabled={!capability || (capability === 'work' && !graph) || busy} onclick={add}>Grant</Button>
+              <Button size="small" shape="round" disabled={!capability || (capability === 'work' && !graph) || (capability === 'host' && !host.trim()) || busy} onclick={add}>Grant</Button>
             </div>
           {/if}
         </div>

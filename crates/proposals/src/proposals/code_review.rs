@@ -162,8 +162,8 @@ impl ProposalKind for CodeReview {
     }
 
     async fn prepare(&self, session: &SessionContext, arguments: Value) -> Result<Value> {
-        let RepoGrant { repo, branch } = target_repo(session, arguments["repo"].as_str())?;
-        let head = head_branch(session, repo, branch, arguments["head"].as_str())?;
+        let RepoGrant { repo, .. } = target_repo(session, arguments["repo"].as_str())?;
+        let head = head_branch(session, repo, arguments["head"].as_str())?;
         let app = super::github_for(&self.credentials, session, repo).await?;
         let focus = focus(&arguments["focus"])?;
         if whole(&arguments) {

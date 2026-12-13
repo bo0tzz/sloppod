@@ -169,7 +169,13 @@ pub fn stamp(
                                 })
                             }
                             Some(Data::ExponentialHistogram(histogram)) => {
+                                let totals = exported(&metric.name) == MetricExport::Totals;
                                 histogram.data_points.iter_mut().for_each(|p| {
+                                    if totals {
+                                        p.positive = None;
+                                        p.negative = None;
+                                        p.zero_count = 0;
+                                    }
                                     strip_point(
                                         &mut p.attributes,
                                         histogram.aggregation_temporality,

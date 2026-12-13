@@ -2,7 +2,7 @@
 //! while the user writes it (#232), edited by them, and checked when the session is created.
 
 use serde_json::{Value, json};
-use sloppod_contracts::{Grant, READ_WRITE, capability, find_repo};
+use sloppod_contracts::{Grant, capability, find_repo};
 use uuid::Uuid;
 
 use sloppod_protocol::api::StartingGrant;
@@ -68,7 +68,7 @@ pub fn grants(
     if let Some(repo) = repo {
         grants.push(Grant::new(
             capability::REPO,
-            json!({"repo": repo, "access": READ_WRITE, "branch": crate::github::names::session_branch(session)}),
+            crate::github::names::writable_repo_params(repo, session, None)?,
         ));
     }
     Ok(grants)
@@ -165,7 +165,24 @@ pub async fn from_grants(
 ) -> anyhow::Result<Result<Starting, String>> {
     let offered = offered(state, owner).await?;
     let app_repos = accessible_repos(state, owner).await;
-    let tokens = state.credentials.github_users(owner).await?;
+    let mut tokens = state.credentials.github_users(owner).await?;
+    // A token that doesn't reach a repository it's named for, as last read, is read again: it may have been
+    // widened on GitHub since.
+    for want in wanted {
+        let (Some(id), Some(asked)) = (&want.credential, want.params["repo"].as_str()) else {
+            continue;
+        };
+        if want.capability.trim() != capability::REPO {
+            continue;
+        }
+        if let Some(token) = tokens.iter_mut().find(|t| t.id.to_string() == *id) {
+            *token = state
+                .credentials
+                .reaching(token.clone(), asked.trim())
+                .await
+                .0;
+        }
+    }
     // A server a source offers (`{offered}`) is granted as the owner's definition following it, added if need be.
     let mut wanted = wanted.to_vec();
     let mut adoptions: Vec<Adoption> = Vec::new();
@@ -290,7 +307,13 @@ fn build(
                 }) {
                     return Err(format!("{found} is in the starting set twice"));
                 }
-                let mut params = json!({"repo": found, "access": READ_WRITE, "branch": crate::github::names::session_branch(session)});
+                let branches = match &want.params["branches"] {
+                    Value::Null => None,
+                    Value::String(branches) => Some(branches.as_str()),
+                    _ => return Err("`branches` is `session` or `named`".to_owned()),
+                };
+                let mut params =
+                    crate::github::names::writable_repo_params(&found, session, branches)?;
                 if let Some(token) = token {
                     params["credential"] = json!(token.id.to_string());
                     params["as"] = json!(token.config("login").unwrap_or_default());

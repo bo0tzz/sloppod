@@ -103,6 +103,19 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_SESSION_STORAGE_CLASS")]
     pub session_storage_class: Option<String>,
 
+    /// The tool store's claim (ADR 12), ReadWriteMany: its installer mounts it read-write. Without it the runtime has
+    /// no tool store.
+    #[arg(
+        long,
+        env = "SLOPPOD_TOOL_STORE_CLAIM",
+        requires = "tool_store_cache_claim"
+    )]
+    pub tool_store_claim: Option<String>,
+
+    /// The tool store installer's own download cache.
+    #[arg(long, env = "SLOPPOD_TOOL_STORE_CACHE_CLAIM")]
+    pub tool_store_cache_claim: Option<String>,
+
     /// How full a session's workspace volume may get before the runtime grows it, as a fraction (#479).
     #[arg(
         long,

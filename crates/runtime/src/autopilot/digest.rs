@@ -4,7 +4,8 @@
 //! truth; the digest sits at the top of the run's view and links into it.
 //!
 //! Like a run's groomer it isn't one of the run's sessions: it holds no slot and has no standing approval. Past the
-//! run's end it's held to the run as they are ([`hold_past_end`]), so it spends nothing after the time picked.
+//! run's end it's held to the run as they are ([`hold_past_end`]), unless the usage limit stopped it until then or
+//! later: the limit's reset carries it on, and the digest is written just after it.
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
@@ -198,7 +199,8 @@ pub fn prompt(report: &Report) -> String {
          says. Link what you mention: a session as [its title](/sessions/<id>), an item as [its \
          title](/work/{graph_id}?item=<id>), a pull request by its URL. If nothing is worth saying beyond the \
          list, say that in a line. Then call `finish_session`. The account is the user's again at {end} UTC: be \
-         done before then.\n\nThe run's sessions:",
+         done before then. If the account's usage limit stops you and its reset carries you on \
+         after then, still write the digest and finish, reading no more than it needs.\n\nThe run's sessions:",
         graph = report.graph,
         start = report.started_at.format("%Y-%m-%d %H:%M"),
         end = report.ends_at.format("%H:%M"),
@@ -406,26 +408,41 @@ pub async fn write(db: &PgPool, session: Uuid, arguments: &Value) -> Result<Stri
     Ok("Kept: it shows at the top of the run's view. Call `finish_session` once what you propose is proposed.".into())
 }
 
+/// Records that the digest session `session` stopped at its account's usage limit and waits until `until`, if it's
+/// one: one that waits until its run's end or later isn't held at the end ([`hold_past_end`]), and the limit's reset
+/// carries it on. Recorded as the limit is hit, before the session waits, so no reset can come before it.
+pub async fn limited(db: &PgPool, session: Uuid, until: DateTime<Utc>) -> sqlx::Result<()> {
+    sqlx::query("update autopilot_runs set digest_limited_until = $2 where digest_session = $1")
+        .bind(session)
+        .bind(until)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 /// Holds the digest sessions of runs whose end has passed to their run, once each, as the run's own sessions are
-/// held (ADR 32): parked, woken by nothing but the owner, and with no usage limit's reset carrying them on, so nothing
-/// the run started spends the account after the time picked. Gives the sessions it held. One the owner wakes after is
-/// let go as any held session is, and isn't held again.
+/// held (ADR 32): parked, and woken by nothing but the owner, so it spends nothing after the time picked. A digest the
+/// usage limit last stopped until the end or later ([`limited`]) isn't held: the owner wants that digest, so the reset
+/// carries it on, and it writes it then. One the reset carried on before the end is held as any other. Gives the
+/// sessions it held. One the owner wakes after is let go as any held session is, and isn't held again.
 pub async fn hold_past_end(db: &PgPool) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(
         "with due as ( \
            update autopilot_runs set digest_held_at = now() \
            where digest_session is not null and digest_held_at is null and stopped_at is not null \
              and ends_at <= now() \
-           returning id, digest_session) \
+           returning id, digest_session, ends_at, digest_limited_until) \
          update sessions s set autopilot_run = due.id from due \
-         where s.id = due.digest_session and s.deleted_at is null and s.settled_at is null \
+         where s.id = due.digest_session and not coalesce(due.digest_limited_until >= due.ends_at, false) \
+           and s.deleted_at is null and s.settled_at is null \
          returning s.id",
     )
     .fetch_all(db)
     .await
 }
 
-/// [`hold_past_end`], dropping any wait for a usage limit's reset; the controller's [`super::park_held`] parks them.
+/// [`hold_past_end`], dropping the held ones' wait for a usage limit's reset, as the run's own sessions' are: a quota
+/// update may have moved it past the end since it was recorded. The controller's [`super::park_held`] parks them.
 pub async fn hold_due(state: &AppState) {
     match hold_past_end(&state.db).await {
         Ok(held) => {
