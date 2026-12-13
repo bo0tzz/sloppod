@@ -1759,14 +1759,24 @@ mod tests {
         let change = KeptChange {
             text: told[0].text.clone(),
             act: told[0].act,
-            notice: format!("{:016x}", change_notice(&pull, Some(&before), &failed).unwrap()),
+            notice: format!(
+                "{:016x}",
+                change_notice(&pull, Some(&before), &failed).unwrap()
+            ),
             observed: failed.clone(),
         };
         let value = serde_json::to_value(&change).unwrap();
         assert!(
-            outbox::put(&db, kinds::PULL_WATCH, &key[0], stale, pull.session_id, &value)
-                .await
-                .unwrap()
+            outbox::put(
+                &db,
+                kinds::PULL_WATCH,
+                &key[0],
+                stale,
+                pull.session_id,
+                &value
+            )
+            .await
+            .unwrap()
         );
 
         // The old worker dies before saving, and the pull request is reviewed before the new one looks.
