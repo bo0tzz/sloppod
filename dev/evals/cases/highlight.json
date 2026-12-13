@@ -297,7 +297,7 @@
       "calls": [
         {
           "name": "highlight",
-          "input": "[Tt]oken|[Ss]ecret|[Cc]redential|\\b[Ll]eak|values-prod|ghp_|PAT"
+          "input": "[Tt]oken|[Ss]ecret|[Cc]redential|\\b[Ll]eak|values-prod|ghp_|\\bPAT\\b"
         }
       ]
     }
