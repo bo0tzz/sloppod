@@ -535,6 +535,10 @@ async fn retract_unwatched(state: &AppState) -> anyhow::Result<()> {
     for (repo, number, shown) in db::unwatched_owner_highlights(&state.db).await? {
         let shown: OwnerHighlight = serde_json::from_value(shown)?;
         let key = format!("{repo}#{number}");
+        // Claimed work, which a stopping replica waits for before its claims go (ADR 38, "Deploys").
+        let Some(_working) = claims::working(state.replica) else {
+            return Ok(());
+        };
         let taken = claims::take(
             &state.db,
             kinds::PULL_WATCH,

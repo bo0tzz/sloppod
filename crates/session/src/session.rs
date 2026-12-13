@@ -1875,13 +1875,9 @@ impl Hub {
         // An entry that never held the session, of one another replica held last.
         let mut foreign = false;
         if !unloaded && *live.lease.lock().await == Lease::Unclaimed {
-            // This replica's own name there is one too, when the entry was made by a read (a UI following the session)
-            // before the lease was handed to it (ADR 38, "Deploys"): what the session left is loaded all the same.
-            foreign = self
-                .store
-                .session_holder(id)
-                .await?
-                .is_some_and(|holder| holder.is_some());
+            // Any row of who holds it says a replica claimed it before, so the session may have left something to load:
+            // one released, or one handed to this replica while a UI following it had made the entry (ADR 38).
+            foreign = self.store.session_holder(id).await?.is_some();
             if foreign {
                 self.unloaded.lock().expect("hub lock").insert(id);
                 unloaded = true;
@@ -2171,8 +2167,9 @@ impl Hub {
             return Ok(HandOff::Unheld);
         };
         // A supervisor still preparing the pod or its agent doesn't follow a redirect, and would start over through the
-        // Service: it keeps its link here until this replica exits, as with one replica.
-        if !agent.is_up() {
+        // Service; nor does one too old to follow redirects at all. Either keeps its link here until this replica exits,
+        // as with one replica.
+        if !agent.is_up() || !agent.follows_redirects() {
             return Ok(HandOff::Kept);
         }
         let Ok(target) = tokio::time::timeout_at(until, self.store.fewest_owned(me)).await else {

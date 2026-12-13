@@ -513,6 +513,9 @@ async fn a_draining_replicas_sessions_go_to_the_other_and_their_turns_carry_on(d
     // Another it owns has no link: there's nothing live to hand over.
     let unlinked = sloppod_db::test_util::session(&db, "dev").await;
     a.hub.claim(unlinked).await.unwrap();
+    // It has a notice kept for its agent, and a UI on `b` follows it.
+    a.hub.notify_info(unlinked, "Kept at a".into()).await;
+    let _following_unlinked = b.hub.subscribe(unlinked);
 
     a.hub.drain();
     replicas::drain(&db, a.id).await.unwrap();
@@ -561,6 +564,20 @@ async fn a_draining_replicas_sessions_go_to_the_other_and_their_turns_carry_on(d
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), turn).await;
     // `a` takes nothing back as it drains.
     assert!(a.hub.claim(unlinked).await.is_err());
+    // `b` claims the released one and loads what it kept: its next write keeps the notice queued at `a`.
+    b.hub.claim(unlinked).await.unwrap();
+    b.hub.notify_info(unlinked, "Kept at b".into()).await;
+    let queue = sloppod_db::db::queues(&db)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(id, _)| *id == unlinked)
+        .map(|(_, queue)| json!(queue).to_string())
+        .unwrap_or_default();
+    assert!(
+        queue.contains("Kept at a") && queue.contains("Kept at b"),
+        "{queue}"
+    );
 
     // The supervisor links to `b`, its agent still in the turn, and `b` attaches.
     let (agent, mut to_b) = link();
