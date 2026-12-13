@@ -270,6 +270,10 @@ jobs:
         if: env.E2E == 'true'
         env:
           SLOPPOD_DEV_BUILT: 1
+          # One-off, not for merge: pre-#755 -> #755 and back.
+          SLOPPOD_ROLLBACK_FROM: 5823f4fcd358bdf61661bdeb99a759d8f11f5c04
+          SLOPPOD_ROLLBACK_TO: 38097507655fcb5ae4d027461a4518a95d9fdce1
+          SLOPPOD_ROLLBACK_FORGET_MIGRATIONS: "1"
           SLOPPODCTL: ${{ runner.temp }}/cli/sloppodctl
         run: |
           while [ ! -f "$RUNNER_TEMP/up.status" ]; do sleep 5; done
@@ -277,7 +281,7 @@ jobs:
           [ "$(cat "$RUNNER_TEMP/up.status")" = 0 ]
           dev/rollback.sh
       - name: End-to-end tests
-        if: env.E2E == 'true'
+        if: false
         env:
           SLOPPODCTL: ${{ runner.temp }}/cli/sloppodctl
           SLOPPOD_E2E_BROWSER: 1
