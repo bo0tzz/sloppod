@@ -1935,9 +1935,9 @@ A check is a WebAssembly module of the session's that the runtime runs on a sche
 **Deploys.**
 A wait with `deployed` fires (`ended`: `deployed`) once the runtime's build (`SLOPPOD_BUILD`, the one the session's `.sloppod/runtime.json` names) has the commit in its history.
 That's GitHub's compare API on the repository the runtime is built from (`SLOPPOD_SOURCE_REPO`, `bo0tzz/sloppod` by default): the build is the commit or the commit `ahead` of it.
-It's read with the owner's GitHub App's public read token (their own token for a user's App), so `wait_for` refuses a `deployed` wait for an owner without one, from a runtime that reports no build, and for a commit GitHub doesn't know on that repository.
+It's read with the owner's GitHub App's public read token, so `wait_for` refuses a `deployed` wait for an owner without one, from a runtime that reports no build, and for a commit GitHub doesn't know on that repository.
 When the build already has the commit, `wait_for` sets no wait and says so.
-A build doesn't change while the runtime runs, so each replica asks about each open wait once, unless asking failed: at startup, which is what a deploy is, and at its next check of the timers for one set since.
+A build doesn't change while the runtime runs, so each replica asks about each open wait once, unless asking failed: at startup, which is what a deploy is, and every minute after (`SLOPPOD_WAIT_TICK`) for one set since, on a loop of its own, so a slow GitHub (each ask gets 15 seconds) doesn't hold up the timers.
 During a rolling update a new replica can fire it while the session is still linked to an old one, until that one goes and the session's pod reconnects.
 The notice names the build and the commit.
 

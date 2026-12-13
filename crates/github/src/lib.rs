@@ -1155,17 +1155,14 @@ impl GitHubApp {
     }
 
     /// [`GitHubApp::descends_from`] on a public repository the App needn't be installed on, such as the one sloppod is
-    /// built from: read with the user's token, or the App's [`GitHubApp::public_read_token`].
+    /// built from: read with the App's [`GitHubApp::public_read_token`].
     pub async fn descends_from_public(
         &self,
         repo: &str,
         ancestor: &str,
         commit: &str,
     ) -> anyhow::Result<Option<bool>> {
-        let token = match self.user_token() {
-            Some(token) => token,
-            None => self.public_read_token().await?,
-        };
+        let token = self.public_read_token().await?;
         self.descends_from_with(&token, repo, ancestor, commit)
             .await
     }

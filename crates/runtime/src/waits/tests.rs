@@ -944,7 +944,14 @@ async fn a_wait_for_a_deploy_fires_once_a_build_with_the_commit_runs(db: PgPool)
     assert_eq!(waits::open(&db, s).await.unwrap().len(), 2);
 
     // A deploy restarts the runtime on a build with the fix: the wait fires, and only it.
+    // Asking fails at first (GitHub or the owner's App unreachable): it's asked again next time.
     let mut checked = HashSet::new();
+    let failing = |_owner: String, _commit: String| async { anyhow::bail!("unreachable") };
+    assert!(
+        end_deployed(&db, "ccccccc", &mut checked, failing)
+            .await
+            .is_empty()
+    );
     let ended = end_deployed(&db, "ccccccc", &mut checked, has("ccccccc")).await;
     assert_eq!(ended.len(), 1);
     let wait = &ended[0];

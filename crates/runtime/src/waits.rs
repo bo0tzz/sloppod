@@ -731,30 +731,45 @@ fn trimmed(payload: &Value) -> String {
 /// `wait_tick`) and at startup.
 pub async fn run(state: AppState) {
     let mut every = tokio::time::interval(state.config.wait_tick.unwrap_or(EVERY));
-    let mut checked = HashSet::new();
+    tokio::spawn(run_deployed(state.clone()));
     loop {
         every.tick().await;
         tell_untold(&state).await;
         for wait in end_due(&state.db, Utc::now()).await {
             fired(&state, &wait).await;
         }
-        check_deployed(&state, &mut checked).await;
     }
 }
 
-/// Fires the waits for a deploy that this runtime's build brings. A build doesn't change while the runtime runs, so
-/// each wait is asked about once (`checked`), unless asking failed: at startup, which is what a deploy is, and for the
-/// waits set since, on this replica or another.
-async fn check_deployed(state: &AppState, checked: &mut HashSet<Uuid>) {
-    let Some(build) = state.config.build.as_deref() else {
+/// How long asking GitHub about one wait's commit may take, so an outage doesn't hold up the others for long.
+const DEPLOYED_ASK_TIME: Duration = Duration::from_secs(15);
+
+/// Fires the waits for a deploy that this runtime's build brings, every [`EVERY`] (or `wait_tick`) and at startup, on
+/// a loop of its own, since it asks GitHub and the timers' loop mustn't wait on that. A build doesn't change while the
+/// runtime runs, so each wait is asked about once (`checked`), unless asking failed: at startup, which is what a
+/// deploy is, and for the waits set since, on this replica or another.
+async fn run_deployed(state: AppState) {
+    let Some(build) = state.config.build.clone() else {
         return;
     };
+    let mut every = tokio::time::interval(state.config.wait_tick.unwrap_or(EVERY));
+    let mut checked = HashSet::new();
+    loop {
+        every.tick().await;
+        check_deployed(&state, &build, &mut checked).await;
+    }
+}
+
+async fn check_deployed(state: &AppState, build: &str, checked: &mut HashSet<Uuid>) {
     let repo = state.config.source_repo.as_str();
     let has = |owner: String, commit: String| async move {
-        let Ok(github) = state.credentials.github(&owner).await else {
-            return Ok(None);
+        let ask = async {
+            let github = state.credentials.github(&owner).await?;
+            github.descends_from_public(repo, &commit, build).await
         };
-        github.descends_from_public(repo, &commit, build).await
+        tokio::time::timeout(DEPLOYED_ASK_TIME, ask)
+            .await
+            .map_err(|_| anyhow::anyhow!("GitHub took over {DEPLOYED_ASK_TIME:?}"))?
     };
     for wait in end_deployed(&state.db, build, checked, has).await {
         fired(state, &wait).await;
@@ -762,8 +777,8 @@ async fn check_deployed(state: &AppState, checked: &mut HashSet<Uuid>) {
 }
 
 /// Ends the open waits for a deploy whose commit `build` has, as `has` says for the wait's owner and commit, each
-/// with the notice its session gets. Those `build` lacks, or that can't be told (GitHub knows neither, or the owner
-/// has no GitHub App), go into `checked` and aren't asked about again; those whose asking failed are, next time.
+/// with the notice its session gets. Those `build` lacks, or that GitHub knows nothing of, go into `checked` and aren't
+/// asked about again; those whose asking failed (GitHub or the owner's App unreachable) are, next time.
 async fn end_deployed<F>(
     db: &PgPool,
     build: &str,
