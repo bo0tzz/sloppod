@@ -106,6 +106,18 @@ fn judge_prompt(case: &Value) -> String {
             .map(|about| (about, false))
             .collect(),
         questions: in_flight["questions"].as_u64().unwrap_or(0) as usize,
+        waits: in_flight["waits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|wait| match &wait.as_array().map(Vec::as_slice) {
+                Some([reason, Value::Number(minutes)]) => (
+                    reason.as_str().unwrap().to_owned(),
+                    chrono::TimeDelta::minutes(minutes.as_i64().unwrap()),
+                ),
+                _ => panic!("case {id}: a wait is [reason, minutes left]"),
+            })
+            .collect(),
         background: 0,
     };
     let message = case["message"]
