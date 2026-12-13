@@ -7342,7 +7342,7 @@ async fn a_dropped_quiet_session_releases_its_lease() {
     store.add_session(SessionRow::for_test(id, "dev"));
     let a = Uuid::new_v4();
     let hub = replica_hub(&store, a);
-    hub.record(id, chunk("hi")).await;
+    hub.save_phase(id, Phase::Idle).await.unwrap();
     assert_eq!(hub.drop_quiet(Duration::ZERO), 1);
     tokio::time::timeout(Duration::from_secs(5), async {
         while store.owners.lock().unwrap()[&id].0.is_some() {
@@ -7352,7 +7352,7 @@ async fn a_dropped_quiet_session_releases_its_lease() {
     .await
     .unwrap();
     // The next entry claims it afresh.
-    hub.record(id, chunk("again")).await;
+    hub.save_phase(id, Phase::Idle).await.unwrap();
     assert_eq!(store.owners.lock().unwrap()[&id], (Some(a), 2));
 }
 
