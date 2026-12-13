@@ -80,17 +80,23 @@ forward() {
   until_ok 'get me' 60 || fail "the runtime isn't answering"
 }
 restore_env() { :; }
-# A GitHub App this run made is its own to take away: one left behind by a run that failed would look like the user's
-# own App to the next run, which would then skip the webhook and pull request steps.
+# Credentials this run made are its own to take away: an App left behind would look like the user's own to the next
+# run, which would then skip the webhook and pull request steps, and a user token left behind keeps reaching e2e/repo
+# once the runtime reads real GitHub again. One the run reused is the user's, and stays.
 app_created=
 cleanup_app() {
   [[ -n ${app_created:-} ]] || return 0
   curl -fsS -X DELETE "$api/credentials/$app_created" >/dev/null 2>&1
 }
+token_created=
+cleanup_token() {
+  [[ -n ${token_created:-} ]] || return 0
+  curl -fsS -X DELETE "$api/credentials/$token_created" >/dev/null 2>&1
+}
 previews_forwarder=
-# The App first, while the runtime's port is still forwarded, and the port last, after the settings are put back. A
-# run that stops early still says here what it leaves behind.
-trap 'cleanup_app || echo "the e2e-app credential $app_created could not be deleted: it stays" >&2; [[ -n $forwarder ]] && { kill $forwarder 2>/dev/null || true; }; [[ -n $previews_forwarder ]] && { kill $previews_forwarder 2>/dev/null || true; }; restore_env' EXIT
+# The credentials first, while the runtime's port is still forwarded, and the port last, after the settings are put
+# back. A run that stops early still says here what it leaves behind.
+trap 'cleanup_app || echo "the e2e-app credential $app_created could not be deleted: it stays" >&2; cleanup_token || echo "the e2e-token credential $token_created could not be deleted: it stays" >&2; [[ -n $forwarder ]] && { kill $forwarder 2>/dev/null || true; }; [[ -n $previews_forwarder ]] && { kill $previews_forwarder 2>/dev/null || true; }; restore_env' EXIT
 
 step "the scripted model"
 # The mock serves the fake repository too, from dev/e2e-repo beside its script: one commit of that directory's
@@ -120,13 +126,17 @@ park_before=$(env_before SLOPPOD_WAIT_PARK_AFTER)
 tick_before=$(env_before SLOPPOD_WAIT_TICK)
 store_before=$(env_before SLOPPOD_TOOL_STORE_CLAIM)
 cache_before=$(env_before SLOPPOD_TOOL_STORE_CACHE_CLAIM)
+git_base_before=$(env_before SLOPPOD_GIT_BASE)
+egress_pods_before=$(env_before SLOPPOD_EGRESS_PODS)
 # `NAME=value` to put it back, `NAME-` to remove one that wasn't set.
 env_back() { if [[ -n $2 ]]; then echo "$1=$2"; else echo "$1-"; fi; }
 restore_env() {
-  k set env deploy/sloppod SLOPPOD_GITHUB_API- SLOPPOD_GIT_BASE- SLOPPOD_EGRESS_PODS- SLOPPOD_PUBLIC_URL- \
-    SLOPPOD_OAUTH_INSECURE_HTTP- "$(env_back SLOPPOD_WAIT_PARK_AFTER "$park_before")" \
-    "$(env_back SLOPPOD_WAIT_TICK "$tick_before")" "$(env_back SLOPPOD_TOOL_STORE_CLAIM "$store_before")" \
+  k set env deploy/sloppod SLOPPOD_GITHUB_API- SLOPPOD_PUBLIC_URL- SLOPPOD_OAUTH_INSECURE_HTTP- \
+    "$(env_back SLOPPOD_WAIT_PARK_AFTER "$park_before")" "$(env_back SLOPPOD_WAIT_TICK "$tick_before")" \
+    "$(env_back SLOPPOD_TOOL_STORE_CLAIM "$store_before")" \
     "$(env_back SLOPPOD_TOOL_STORE_CACHE_CLAIM "$cache_before")" \
+    "$(env_back SLOPPOD_GIT_BASE "$git_base_before")" \
+    "$(env_back SLOPPOD_EGRESS_PODS "$egress_pods_before")" \
     "SLOPPOD_WAIT_MIN=${min_before:-10m}" "SLOPPOD_WAIT_CHECK_EVERY_MIN=${every_before:-15m}" \
     "SLOPPOD_WAIT_CHECK_TIMEOUT=${timeout_before:-10s}" >/dev/null 2>&1 || true
 }
@@ -142,11 +152,15 @@ k set env deploy/sloppod SLOPPOD_GITHUB_API=http://mock-model:8000/github "SLOPP
 k rollout status deploy/sloppod --timeout 5m
 forward
 # The token the session on the fake repository is granted its repository by: one of the user's (`github-user`), which
-# the fake GitHub serves through `/user` and `/user/repos`. Not the App's: the runtime would hand the installer's Job a
-# token minted from the fake GitHub, and mise's calls to the real GitHub refuse it (401), so no tool would install.
+# the fake GitHub serves through `/user` and `/user/repos`. A fine-grained token's shape (`github_pat_`) is checked
+# before the fake GitHub is asked anything. Not the App's: a grant made as the App leaves the installer's Job a token
+# minted from the fake GitHub, and mise's calls to the real GitHub refuse it (401). The installer's own token comes from
+# the owner's default App, which this doesn't change: a user with an App of their own mints one from the fake GitHub
+# too, so the fixture is for a user without one, as the webhook and pull request steps already are.
 token=$(get credentials | jq -r '[.[] | select(.kind == "github-user" and .name == "e2e-token")][0].id // empty')
 if [[ -z $token ]]; then
-  token=$(post credentials '{"kind": "github-user", "name": "e2e-token", "secret": "e2e-user-token"}' | jq -r .id)
+  token=$(post credentials '{"kind": "github-user", "name": "e2e-token", "secret": "github_pat_e2e_user_token"}' | jq -r .id)
+  token_created=$token
 fi
 credential=$(get credentials | jq -r '[.[] | select(.kind == "endpoint" and .name == "e2e-mock")][0].id // empty')
 if [[ -z $credential ]]; then
@@ -647,9 +661,12 @@ step "clean up"
 curl -fsS -X DELETE "$api/sessions/$id" >/dev/null
 curl -fsS -X DELETE "$api/sessions/$id2" >/dev/null
 curl -fsS -X DELETE "$api/work/graphs/$graph" >/dev/null
-# The App goes before the run says it passed: one left behind would make the next run take it for the user's own and
-# skip the webhook and pull request steps, so a run that can't delete it fails (the trap takes it away on an early
-# stop, and says so if it can't).
+# The credentials go before the run says it passed: an App left behind would make the next run take it for the user's
+# own and skip the webhook and pull request steps, so a run that can't delete it fails; a token left behind keeps
+# reaching `e2e/repo` once the runtime reads real GitHub again, which the run says but doesn't fail for. The trap takes
+# both away on an early stop, and says so if it can't.
 cleanup_app || fail "the e2e-app credential $app_created could not be deleted: it stays"
 app_created=
+cleanup_token || echo "the e2e-token credential $token_created could not be deleted: it stays" >&2
+token_created=
 echo PASS
