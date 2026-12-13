@@ -135,13 +135,14 @@ impl Harness {
             .collect()
     }
 
-    async fn phase(&self) -> String {
+    async fn phase(&self) -> &'static str {
         self.store
             .get_session(self.id)
             .await
             .unwrap()
             .expect("session")
             .phase
+            .as_str()
     }
 
     /// The ids of the messages waiting behind the running turn.
@@ -7456,7 +7457,7 @@ async fn claiming_a_session_loads_what_it_left_in_the_store() {
     let store = Arc::new(MemoryStore::default());
     let id = Uuid::new_v4();
     let mut row = SessionRow::for_test(id, "dev");
-    row.phase = "parked".into();
+    row.phase = Phase::Parked;
     store.add_session(row);
     let queued = json!({"id": Uuid::new_v4(), "blocks": [{"type": "text", "text": "left behind"}]});
     store.save_queue(id, &[queued], None).await.unwrap();

@@ -61,6 +61,146 @@ mod migration_tests {
         }
     }
 
+    /// The newest migration from before the check below. Older ones aren't checked: #685 and #771 broke the rule.
+    const LAST_BEFORE_CONTRACT_CHECK: i64 = 20261213150613;
+
+    /// What a migration does that the previous release may not survive, found by keywords in its SQL: what each is,
+    /// in words. Comments and string literals are left out first. It's a list of patterns, not a parser: other
+    /// changes (a new meaning for existing values, or anything said in a way it doesn't know) still need the
+    /// author's own care.
+    fn contractions(sql: &str) -> Vec<&'static str> {
+        use regex::Regex;
+        let comments_and_strings = Regex::new(r"(?s)--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'").unwrap();
+        let sql = comments_and_strings.replace_all(sql, " ").to_lowercase();
+        let mut found = Vec::new();
+        let mut note = |what| {
+            if !found.contains(&what) {
+                found.push(what);
+            }
+        };
+        let drop_table = Regex::new(r"\bdrop\s+table\b").unwrap();
+        let rename = Regex::new(r"\brename\b").unwrap();
+        let set_not_null = Regex::new(r"\bset\s+not\s+null\b").unwrap();
+        let constraint =
+            Regex::new(r"\badd\s+(?:constraint|primary\s+key|unique|foreign\s+key|check)\b")
+                .unwrap();
+        let alter_table = Regex::new(r"^\s*alter\s+table\b").unwrap();
+        // `drop` in `alter table`, with what it drops. Dropping a constraint, a default or NOT NULL only loosens.
+        let drop = Regex::new(r"\bdrop\s+(column\s+)?(?:if\s+exists\s+)?([a-z_]+)").unwrap();
+        let retype = Regex::new(r"\balter\s+(?:column\s+)?\S+\s+(?:set\s+data\s+)?type\b").unwrap();
+        for statement in sql.split(';') {
+            if drop_table.is_match(statement) {
+                note("drops a table");
+            }
+            if rename.is_match(statement) {
+                note("renames something");
+            }
+            if set_not_null.is_match(statement) {
+                note("sets NOT NULL");
+            }
+            if constraint.is_match(statement) {
+                note("adds a constraint");
+            }
+            if !alter_table.is_match(statement) {
+                continue;
+            }
+            if drop.captures_iter(statement).any(|c| {
+                c.get(1).is_some()
+                    || !["constraint", "default", "not", "expression", "identity"].contains(&&c[2])
+            }) {
+                note("drops a column");
+            }
+            if retype.is_match(statement) {
+                note("changes a column's type");
+            }
+        }
+        found
+    }
+
+    /// Whether a migration says which change stopped using what it drops, renames or tightens.
+    fn says_contract(sql: &str) -> bool {
+        regex::Regex::new(r"(?im)^\s*--\s*contract:.*#\d+")
+            .unwrap()
+            .is_match(sql)
+    }
+
+    /// Migrations are expand, then contract (ADR 38): the previous release has to keep running on the schema after a
+    /// rollback (`docs/deploy.md`, "Rolling back"). A new migration that matches one of `contractions`' patterns (drops,
+    /// renames, NOT NULL, constraints, type changes) fails here unless it says, in a `-- contract:` comment, which pull
+    /// request's code stopped using the old shape. It can't see a change in meaning, like #771's rename of owners'
+    /// `branch` capabilities by `update`, or a change it has no pattern for.
+    #[test]
+    fn new_migrations_are_additive_or_say_what_stopped_using_the_old_shape() {
+        for m in MIGRATOR
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+            .filter(|m| m.version > LAST_BEFORE_CONTRACT_CHECK)
+        {
+            let sql = m.sql.as_str();
+            let found = contractions(sql);
+            assert!(
+                found.is_empty() || says_contract(sql),
+                "migration {}_{} {}. Migrations are expand, then contract (ADR 38; docs/deploy.md, \"Rolling \
+                 back\"): the previous release must still run on the new schema after a rollback, so a migration \
+                 only adds, and drops, renames or tightens only a release after the code stopped using the old \
+                 shape. If that's so, say where, with a comment such as `-- contract: the code stopped using this \
+                 in #NNN`; otherwise add the new shape now and remove the old one in a later release. This check \
+                 only looks for a few patterns in the SQL: it can't see a change in what existing values mean (like \
+                 #771's), or one said in a way it has no pattern for, so other changes need the same care",
+                m.version,
+                m.description.replace(' ', "_"),
+                found.join(", ")
+            );
+        }
+    }
+
+    #[test]
+    fn the_contract_check_tells_contractions_from_additions() {
+        // #685's migration, which the check would have refused.
+        let dropped = MIGRATOR
+            .iter()
+            .find(|m| m.version == 20261206194119)
+            .expect("the migration that dropped autopilot_suggest_left");
+        assert_eq!(contractions(dropped.sql.as_str()), ["drops a column"]);
+        assert!(!says_contract(dropped.sql.as_str()));
+
+        for sql in [
+            "drop table if exists old_things;",
+            "ALTER TABLE t RENAME COLUMN a TO b;",
+            "alter table t rename to u;",
+            "alter table t alter column a set not null;",
+            "alter table t add constraint t_a check (a > 0);",
+            "alter table t add constraint t_a check (a > 0) not valid;",
+            "alter table t add primary key (a);",
+            "alter table user_settings drop timezone;",
+            "alter table t drop constraint t_a, drop if exists b;",
+            "alter table t alter column a type bigint;",
+            "alter table t alter a set data type bigint;",
+        ] {
+            assert!(!contractions(sql).is_empty(), "{sql}");
+        }
+        for sql in [
+            "create table t (a text not null);",
+            "alter table t add column b text;",
+            "create index t_a on t (a);",
+            "alter table t alter column a drop not null, alter column b drop default;",
+            "alter table t drop constraint t_a;",
+            "alter table t add column kind text not null default 'rename';",
+            "insert into t (a) values ('-- drop table t; rename');",
+            "-- this doesn't drop column a or rename anything\nalter table t add column c int;",
+        ] {
+            assert!(contractions(sql).is_empty(), "{sql}");
+        }
+
+        assert!(says_contract(
+            "-- contract: the code stopped using this in #685\nalter table t drop column a;"
+        ));
+        assert!(!says_contract(
+            "-- contract: later\nalter table t drop column a;"
+        ));
+        assert!(!says_contract("alter table t drop column a;"));
+    }
+
     /// `crates/db/latest-migration` names the newest migration. Every pull request that adds one changes that line,
     /// so two open at once conflict in git, and the second can't merge until it's rebased on the first and these
     /// tests have run on both. Without it, two pull requests that each passed CI against an older main merged with
@@ -235,6 +375,54 @@ mod migration_tests {
     }
 }
 
+/// A row of a list that this release may not be able to read: after a rollback, the previous release reads rows a newer
+/// one wrote, which can hold a value it doesn't know (a session's kind, review policy or phase, a proposal's status).
+/// A list read through it skips such a row with a warning instead of failing as a whole, so one row can't stop the
+/// runtime's work on the others (docs/deploy.md, "Rolling back"). Other errors still fail the list.
+pub struct Readable<T>(Option<T>);
+
+impl<'r, T: FromRow<'r, sqlx::postgres::PgRow>> FromRow<'r, sqlx::postgres::PgRow> for Readable<T> {
+    fn from_row(row: &'r sqlx::postgres::PgRow) -> sqlx::Result<Self> {
+        match T::from_row(row) {
+            Ok(read) => Ok(Readable(Some(read))),
+            Err(sqlx::Error::ColumnDecode { index, source }) => {
+                let id = row.try_get::<Uuid, _>("id").ok();
+                tracing::warn!(
+                    row = std::any::type_name::<T>(),
+                    id = ?id,
+                    column = %index,
+                    error = %source,
+                    "skipping a row this release can't read; a newer release may have written it"
+                );
+                Ok(Readable(None))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The rows of a list read through [`Readable`] that this release could read.
+pub fn readable_rows<T>(rows: Vec<Readable<T>>) -> Vec<T> {
+    rows.into_iter().filter_map(|row| row.0).collect()
+}
+
+/// A condition on a row of `sessions`: its kind, review policy and phase are ones this release knows. For a query that
+/// changes the rows it returns, such as a claim, which mustn't change one that [`Readable`] then leaves out.
+fn known_session() -> String {
+    fn any(names: impl Iterator<Item = &'static str>) -> String {
+        names
+            .map(|name| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+    format!(
+        "kind in ({}) and review in ({}) and phase in ({})",
+        any(SessionKind::ALL.iter().map(|k| k.as_str())),
+        any(ReviewPolicy::ALL.iter().map(|r| r.as_str())),
+        any(Phase::ALL.iter().map(|p| p.as_str())),
+    )
+}
+
 /// Whether the row of `sessions` in a query is held after its run ended (the runtime's `autopilot::held`, ADR 32).
 pub const HELD: &str = "exists (select 1 from autopilot_runs r where r.id = sessions.autopilot_run \
                         and r.stopped_at is not null)";
@@ -246,7 +434,10 @@ pub struct SessionRow {
     pub title: String,
     /// Whether a person or a parent session chose the title: the agent doesn't name the session then.
     pub custom_title: bool,
-    pub phase: String,
+    /// Read strictly, like `kind` and `review`: a phase a newer release wrote fails the row, which lists skip
+    /// ([`Readable`]), rather than reading as a phase this release would act on.
+    #[sqlx(try_from = "String")]
+    pub phase: Phase,
     /// The agent the session runs, e.g. `claude-code`.
     pub agent: String,
     #[sqlx(try_from = "String")]
@@ -368,7 +559,7 @@ impl SessionRow {
             owner: owner.to_owned(),
             title: String::new(),
             custom_title: false,
-            phase: "starting".to_owned(),
+            phase: Phase::Starting,
             agent: "claude-code".to_owned(),
             kind: SessionKind::Work,
             review: ReviewPolicy::Off,
@@ -486,7 +677,7 @@ impl SessionRow {
                     expires_at: row["expires_at"].as_str().map(str::to_owned),
                 })
                 .collect(),
-            phase: Phase::parse(&self.phase),
+            phase: self.phase,
             agent: self.agent.clone(),
             model: self.model.clone(),
             pending_model: self.pending_model.clone(),
@@ -571,7 +762,7 @@ impl SessionRow {
     }
 
     pub fn phase(&self) -> Phase {
-        Phase::parse(&self.phase)
+        self.phase
     }
 
     /// Why the session can't act any more, if it can't: it's stopped, parked or deleted. A pod of it that's still up
@@ -670,6 +861,7 @@ pub async fn children(db: &PgPool, parent: Uuid) -> sqlx::Result<Vec<SessionRow>
     .bind(parent)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Whether `session` or any session it's a sub-session of is deleted.
@@ -685,6 +877,8 @@ pub async fn deleted_in_line(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
 }
 
 /// Every sub-session below `session` that isn't deleted, at any depth, also below sub-sessions that are.
+/// Read strictly, unlike other lists: deleting a session stops each of these, so one this release can't read fails
+/// the whole list rather than being left running.
 pub async fn descendants(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "with recursive down as (select id from sessions where parent_id = $1 \
@@ -773,6 +967,7 @@ pub async fn list_sessions(db: &PgPool, owner: &str) -> sqlx::Result<Vec<Session
     .bind(owner)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// The owner's work sessions that are live: not deleted, and not below a deleted one (restoring a sub-session leaves its
@@ -795,6 +990,7 @@ pub async fn live_work_sessions(
     .bind(only)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// The owner's sessions that are deleted but not purged yet, most recently deleted first.
@@ -806,6 +1002,7 @@ pub async fn deleted_sessions(db: &PgPool, owner: &str) -> sqlx::Result<Vec<Sess
     .bind(owner)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Ends a session's preview logins and the tokens not yet used (ADR 34), in the transaction that deletes or archives
@@ -875,14 +1072,16 @@ pub async fn claim_purges(
     age: chrono::Duration,
     only: Option<Uuid>,
 ) -> sqlx::Result<Vec<SessionRow>> {
+    let known = known_session();
     sqlx::query_as(AssertSqlSafe(format!(
         "update sessions set purge_started_at = coalesce(purge_started_at, now()) \
-         where deleted_at < $1 and purged_at is null and ($2::uuid is null or id = $2) returning {SESSION_COLUMNS}"
+         where deleted_at < $1 and purged_at is null and ($2::uuid is null or id = $2) and {known} returning {SESSION_COLUMNS}"
     )))
     .bind(Utc::now() - age)
     .bind(only)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Records that a purge removed everything of the session, its volume's disk use with it, in one update (#455).
@@ -1009,6 +1208,7 @@ pub async fn utility_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Keeps what was last seen of a pull request.
@@ -1098,6 +1298,7 @@ pub async fn active_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Notes whether the session was woken by news it has to act on (#539); any other wake, or the user writing to it,
@@ -1136,6 +1337,7 @@ pub async fn settled_after_news(
     .bind(quiet_since)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// The work sessions, sub-sessions included, idle since `quiet_since` with no question open for the user: what idle
@@ -1150,6 +1352,7 @@ pub async fn idle_since(db: &PgPool, quiet_since: DateTime<Utc>) -> sqlx::Result
     .bind(quiet_since)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// The work sessions, not sub-sessions, whose work has landed (#509): they opened at least one pull request or
@@ -1171,6 +1374,7 @@ pub async fn settled_after_pulls(
     .bind(finished_quiet_since)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// The parked work sessions held to an autopilot run, during it or after it (ADR 32), whose work has landed as
@@ -1184,6 +1388,7 @@ pub async fn landed_in_runs(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Whether a session of an autopilot run's can still move it (ADR 32): one held to it that holds a slot, or is parked
@@ -1251,6 +1456,7 @@ pub async fn idle_and_clear_since(
     .bind(quiet_since)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Notes that the session settled (#509), or that the park meant to follow didn't happen: cleared again unless it's
@@ -1361,6 +1567,7 @@ pub async fn parked_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 pub async fn get_session(
@@ -1589,6 +1796,7 @@ pub async fn due_for_archive_check(
     .bind(quiet_since)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Notes that a parked session is woken to check it for archiving: once, and its quiet counts from before this.
@@ -1621,6 +1829,7 @@ pub async fn checked_for_archive(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Something other than a check for archiving woke the session: its quiet counts from its activity again.
@@ -1648,6 +1857,7 @@ pub async fn due_for_archive(
     .bind(only)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Notes that archiving a session begins, if it's still due for it ([`archive_due`], decided on the row as it is now,
@@ -1928,6 +2138,7 @@ pub async fn unreleased(db: &PgPool, only: Option<Uuid>) -> sqlx::Result<Vec<Ses
     .bind(only)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Of `ids`, the parked and stopped sessions whose volumes are still there, each with whether its egress was released
@@ -1951,17 +2162,20 @@ pub async fn claim_stopped_purges(
     age: chrono::Duration,
     only: Option<Uuid>,
 ) -> sqlx::Result<Vec<SessionRow>> {
+    let known = known_session();
     sqlx::query_as(AssertSqlSafe(format!(
         "update sessions set volume_removal_started_at = coalesce(volume_removal_started_at, now()) \
          where phase = 'stopped' and (stopped_at < $1 or volume_removal_started_at is not null) and not volume_kept \
          and volume_removed_at is null and deleted_at is null and purged_at is null \
          and ($2::uuid is null or id = $2) \
+         and {known} \
          returning {SESSION_COLUMNS}"
     )))
     .bind(Utc::now() - age)
     .bind(only)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Records that a stopped session's volume was removed, and forgets its disk use, in one update.
@@ -2072,6 +2286,7 @@ pub async fn copied_workspaces(db: &PgPool, only: Option<Uuid>) -> sqlx::Result<
 }
 
 /// The sessions with these ids, whoever owns them and whatever became of them.
+/// Read strictly, unlike other lists: a session left out would make its volume look like nobody's.
 pub async fn sessions_by_id(db: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select {SESSION_COLUMNS} from sessions where id = any($1)"
@@ -2733,6 +2948,7 @@ pub async fn proposals_with_status(
     .bind(status.as_str())
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// The executions that set pull request `$2` of repository `$1` to merge, the one in effect first: opened with
@@ -2807,6 +3023,7 @@ pub async fn merging_stacks(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> {
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Pull requests approved to merge themselves but opened onto another branch, still waiting to be on the default
@@ -2818,6 +3035,7 @@ pub async fn pulls_waiting_to_merge(db: &PgPool) -> sqlx::Result<Vec<ProposalRow
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Records that the watch of a stack set to merge itself ([`merging_stacks`]) ended: it merged, or moved and was told,
@@ -2881,6 +3099,7 @@ pub async fn withdraw_sent_back_of_archived(db: &PgPool) -> sqlx::Result<Vec<Pro
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 pub async fn get_proposal(db: &PgPool, id: Uuid) -> sqlx::Result<Option<ProposalRow>> {
@@ -2907,6 +3126,7 @@ pub async fn list_proposals(
     .bind(status.map(ProposalStatus::as_str))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Moves a pending proposal to a decided state; returns `None` if it was no longer pending.
@@ -3803,7 +4023,8 @@ pub async fn room_candidates(
     )))
     .bind(quiet_since)
     .fetch_all(db)
-    .await?;
+    .await
+    .map(readable_rows)?;
     let mut candidates = Vec::with_capacity(rows.len());
     for row in rows {
         let kept = row.kind == SessionKind::Review && !reviewing(db, row.id).await?;
@@ -3842,6 +4063,7 @@ pub async fn retired_reviewers(db: &PgPool, since: DateTime<Utc>) -> sqlx::Resul
     .bind(since)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Whether a review session is reviewing a proposal now, as opposed to waiting on its author's fixes.
@@ -4222,6 +4444,7 @@ pub async fn proposals_in_review(db: &PgPool, session: Uuid) -> sqlx::Result<Vec
     .bind(session)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Follows an undecided proposal (#141) under its row's lock: `work` runs only while it's still `pending` or
@@ -4313,6 +4536,7 @@ pub async fn undecided_proposals(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> 
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// The proposal a review session reviews.

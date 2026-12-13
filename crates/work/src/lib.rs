@@ -8,7 +8,7 @@ pub mod estimates;
 pub mod rules;
 mod text;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -455,36 +455,47 @@ async fn snapshot_assuming(
     .bind(settled)
     .fetch_all(&mut *tx)
     .await?;
+    let mut unknown: HashSet<Uuid> = HashSet::new();
+    let links: Vec<rules::Link> =
+        links
+            .into_iter()
+            .filter_map(|(item, kind, role, status)| {
+                let link = parse(&kind).zip(parse(&role)).zip(parse(&status)).map(
+                    |((kind, role), status)| rules::Link {
+                        item,
+                        kind,
+                        role,
+                        status,
+                    },
+                );
+                if link.is_none() {
+                    unknown.insert(item);
+                }
+                link
+            })
+            .collect();
     let mut rules = rules::Graph::new(
         items
             .into_iter()
-            .map(
-                |(id, parent, state, rank, automatic, settled_at, until)| rules::Item {
+            .map(|(id, parent, state, rank, automatic, settled_at, until)| {
+                let known = State::parse(&state);
+                rules::Item {
                     id,
                     parent,
-                    state: State::parse(&state).unwrap_or(State::Open),
+                    state: known.unwrap_or(State::Open),
                     rank,
                     automatic,
                     settled_at,
                     until,
-                },
-            )
+                    unknown: known.is_none() || unknown.contains(&id),
+                }
+            })
             .collect(),
         edges
             .iter()
             .map(|&(blocker, blocked, _)| (blocker, blocked))
             .collect(),
-        links
-            .into_iter()
-            .filter_map(|(item, kind, role, status)| {
-                Some(rules::Link {
-                    item,
-                    kind: parse(&kind)?,
-                    role: parse(&role)?,
-                    status: parse(&status)?,
-                })
-            })
-            .collect(),
+        links,
     );
     rules.delays = delays(edges.into_iter());
     Ok(rules)
@@ -774,6 +785,7 @@ fn rules_item(item: &Item) -> rules::Item {
         automatic: false,
         settled_at: item.settled_at,
         until: item.blocked_until,
+        unknown: State::parse(&item.state).is_none(),
     }
 }
 
