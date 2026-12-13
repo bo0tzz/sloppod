@@ -735,7 +735,12 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     }
     // The session is owned where its supervisor links (ADR 38). One that follows redirects found no other owner above:
     // it doesn't take the session over from one that claimed it since, or started handing it off, but tries again.
-    let claimed = if redirect {
+    // One whose owner gave no address to be sent to is linked here, taking the session over, as before redirects.
+    let unaddressed = redirect
+        && sloppod_db::owners::owned_unaddressed(&state.db, session_id, state.replica)
+            .await
+            .unwrap_or(false);
+    let claimed = if redirect && !unaddressed {
         state.hub.claim_unless_owned(session_id).await
     } else {
         state.hub.claim(session_id).await

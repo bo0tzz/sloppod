@@ -109,6 +109,21 @@ pub async fn owned_elsewhere(
     Ok(address.flatten())
 }
 
+/// Whether a live replica other than `replica` that isn't draining, and gave no address to redirect to, owns session
+/// `session`: a supervisor can't be sent there, so the replica it reached takes the session over (ADR 38).
+pub async fn owned_unaddressed(db: &PgPool, session: Uuid, replica: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "select exists (select 1 from session_owners o join runtime_replicas r on r.id = o.replica_id
+         where o.session_id = $1 and o.replica_id <> $2 and not r.draining and r.address is null
+         and r.heartbeat_at > now() - make_interval(secs => $3))",
+    )
+    .bind(session)
+    .bind(replica)
+    .bind(DEAD_AFTER.as_secs_f64())
+    .fetch_one(db)
+    .await
+}
+
 /// Whether a live replica other than `replica` that is draining owns session `session`: it's handing the session off
 /// (ADR 38, "Deploys"), and its lease moves once the session's link there has closed.
 pub async fn draining_elsewhere(db: &PgPool, session: Uuid, replica: Uuid) -> sqlx::Result<bool> {
@@ -672,6 +687,19 @@ mod tests {
         assert_eq!(hand_off(&db, t, on_t, c).await.unwrap(), None, "draining");
         assert_eq!(hand_off(&db, t, on_t, b).await.unwrap(), None, "dead");
         assert_eq!(owner(&db, t).await.unwrap(), Some((a, on_t.epoch)));
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_live_owner_with_no_address_is_one_a_supervisor_cant_be_sent_to(db: PgPool) {
+        let (a, b) = (replica(&db).await, replica(&db).await);
+        let s = session(&db).await;
+        claim(&db, s, a).await.unwrap().unwrap();
+        assert!(owned_unaddressed(&db, s, b).await.unwrap());
+        assert!(!owned_unaddressed(&db, s, a).await.unwrap(), "not its own");
+        // A draining one is waited for instead.
+        replicas::drain(&db, a).await.unwrap();
+        assert!(!owned_unaddressed(&db, s, b).await.unwrap());
+        assert!(draining_elsewhere(&db, s, b).await.unwrap());
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]

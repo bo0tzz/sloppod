@@ -302,7 +302,9 @@ With the chart's `Recreate` strategy the next runtime starts only after this one
 
 **What else a stopping runtime does (ADR 38, "Deploys").**
 On `SIGTERM` a replica drains: its readiness probe (`/readyz`; liveness stays on `/healthz`) fails, and it marks itself `draining`, so it takes no session, job or row on.
-It stops its job runs and the background work it claimed rows for, waits up to 20 seconds for them, and then lets their leases and claims go, so the other replicas take them over at once.
+It stops its job runs and the background work it claimed rows for, and waits up to 20 seconds for them.
+Once they have all stopped, and its gauges' reporting with them, it lets their leases and claims go, so the other replicas take them over at once.
+If any is still going after the wait, it keeps every lease and claim and doesn't delete its replica row, so nothing taken over overlaps it: the other replicas take them over once its heartbeat lapses (20 seconds after it exits).
 It then hands each session it owns whose agent is up to the live replica that isn't draining and owns the fewest, quiet ones first, while its agent keeps running, mid-turn or not.
 Its supervisor is sent there first (`Redirect`): it stops reading the agent and ends the link, so what it sent before is recorded by the old owner, and what the agent says after waits for the new one.
 Once the link's handler has finished with it (or after 5 seconds, when the replica drops it; a handler still busy 2 seconds after that keeps the session), and a turn or steer answered on it has stored what that settled, the session's lease moves in one statement (a session where that takes over 3 seconds stays).
