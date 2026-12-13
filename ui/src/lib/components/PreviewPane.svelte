@@ -84,6 +84,15 @@
     void key;
     untrack(() => void load());
   });
+  /** The file framed from its copy because it was gone from the running pod: once it's back (shown again), what's
+   * framed is loaded again live, as the line then says. */
+  let goneId: string | null = null;
+  $effect(() => {
+    const id = file?.id ?? null;
+    const gone = file?.gone ?? false;
+    if (goneId !== null && goneId === id && !gone) untrack(() => void load());
+    goneId = gone ? id : null;
+  });
 
   /**
    * Opens what the pane shows in a new tab, with a login of its own. The tab is opened at once, while the click still

@@ -4067,7 +4067,18 @@ test('a shown file gone from a running pod says how old its copy is, in the pane
   await expect(paneFrame(page).locator('#shape')).toBeVisible();
   // The session runs, but what the frame got is the copy: the records read again on its load say so.
   await expect(page.getByTestId('pane-as-of')).toContainText('as of');
-  await expect(card.getByTestId('shown-as-of')).toContainText('as of');
+  await expect(card.first().getByTestId('shown-as-of')).toContainText('as of');
+  const copied = await page.getByTestId('pane-frame').getAttribute('src');
+
+  // Written and shown again, it's framed live again, as the line no longer says otherwise.
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('Show: out/chart.svg');
+  await box.press('Enter');
+  await expect(agentMessages(page).filter({ hasText: 'Those are the files.' })).toHaveCount(2);
+  await expect(page.getByTestId('pane-as-of')).toHaveCount(0);
+  await expect(page.getByTestId('pane-frame')).not.toHaveAttribute('src', copied!);
+  await expect(paneFrame(page).locator('#shape')).toBeVisible();
+  await expect(card.getByTestId('shown-as-of')).toHaveCount(0);
 });
 
 test('open in new tab opens what the pane shows with a fresh login and no opener', async ({ page, context }) => {
