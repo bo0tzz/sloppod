@@ -56,6 +56,8 @@
     "wait/pull-checks": 1,
     "wait/control-workflow-event": 0.9,
     "egress/private-forge-asks-for-host": 1,
-    "egress/control-registry-asks-for-packages": 1
+    "egress/control-registry-asks-for-packages": 1,
+    "wait/deployed-fix": 0.4,
+    "wait/control-upstream-merge": 1
   }
 }

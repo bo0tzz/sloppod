@@ -361,12 +361,16 @@ pub mod api {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub ended_at: Option<String>,
         /// How it ended: `time`, `event`, `check` (a run said to wake), `check_failed` (three runs failed in a row),
-        /// `pull` (its pull request's checks finished), `stopped` (by the agent), `ended` (by the user) or `archived`.
+        /// `deployed`, `pull` (its pull request's checks came out), `stopped` (by the agent), `ended` (by the user) or
+        /// `archived`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub ended: Option<String>,
         /// The check that also ends it, for one that has one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub check: Option<WaitCheck>,
+        /// The commit whose deploy also ends it: once the runtime's build has it in its history.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub deployed: Option<String>,
         /// The pull request whose checks also end it, for one that has one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub pull: Option<WaitPull>,

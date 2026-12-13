@@ -211,6 +211,7 @@ async fn wait_on(db: &PgPool, session: Uuid, number: u64, checks: &str, head: &s
         Utc::now() + Span::days(1),
         &[],
         None,
+        None,
         Some(&waits::NewPull {
             pull: &pull,
             next_at: at(0) + EVERY,
