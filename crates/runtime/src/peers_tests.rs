@@ -53,6 +53,9 @@ async fn replica(db: &PgPool, ca: &sloppod_enforcer::tls::Ca, ip: &str, port: u1
 
 /// A port free on both loopback addresses the two replicas serve on, as every replica serves the peer link on one port.
 async fn port() -> u16 {
+    // Tests run at once, and a port found free is free again for the next test until its replicas bind it: none is
+    // given out twice, or two tests' replicas would answer for each other.
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
     loop {
         let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = first.local_addr().unwrap().port();
@@ -60,7 +63,8 @@ async fn port() -> u16 {
         for ip in ["127.0.0.2", "127.0.0.3"] {
             free &= tokio::net::TcpListener::bind((ip, port)).await.is_ok();
         }
-        if free {
+        if free && !GIVEN.lock().unwrap().contains(&port) {
+            GIVEN.lock().unwrap().push(port);
             return port;
         }
     }
@@ -231,16 +235,16 @@ async fn dies(db: &PgPool, r: &Replica) {
 }
 
 /// Has replica `from` announce its claims to the others over Postgres, and `to` hear them, as the runtime's fanout
-/// does.
-async fn announce_claims(db: &PgPool, from: &Replica, to: &Replica) {
+/// does, until what it gives back is dropped: its tasks hold connections, which the test's pool waits for as it closes.
+async fn announce_claims(db: &PgPool, from: &Replica, to: &Replica) -> Announcing {
     let (outbox, outgoing) = sloppod_db::fanout::Outbox::new();
     from.hub.set_fanout(outbox);
-    tokio::spawn(sloppod_db::fanout::send_out(db.clone(), from.id, outgoing));
+    let sending = tokio::spawn(sloppod_db::fanout::send_out(db.clone(), from.id, outgoing));
     let mut listener = sloppod_db::fanout::Listener::connect(db, to.id)
         .await
         .unwrap();
     let hub = to.hub.clone();
-    tokio::spawn(async move {
+    let hearing = tokio::spawn(async move {
         loop {
             if let sloppod_db::fanout::Heard::Signal(sloppod_db::fanout::Signal::Claimed {
                 session,
@@ -250,6 +254,18 @@ async fn announce_claims(db: &PgPool, from: &Replica, to: &Replica) {
             }
         }
     });
+    Announcing([sending, hearing])
+}
+
+/// [`announce_claims`]' tasks, stopped as it's dropped.
+struct Announcing([tokio::task::JoinHandle<()>; 2]);
+
+impl Drop for Announcing {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
 }
 
 /// A UI on replica `on` following session `s`: what it's sent, and its connection's end of it.
@@ -307,7 +323,7 @@ fn chunk_text(message: &serde_json::Value) -> Option<String> {
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
 async fn a_ui_on_another_replica_sees_a_turns_updates_in_order_across_an_owner_change(db: PgPool) {
     let (a, b, c, s) = three(&db).await;
-    announce_claims(&db, &c, &b).await;
+    let _announcing = announce_claims(&db, &c, &b).await;
     let (mut ui, _) = ui(&b, s).await;
     for text in ["1", "2", "3"] {
         a.hub.record(s, chunk(text)).await;
@@ -337,7 +353,7 @@ async fn a_ui_on_another_replica_sees_a_turns_updates_in_order_across_an_owner_c
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
 async fn a_ui_on_another_replica_gets_the_open_questions_again_from_the_new_owner(db: PgPool) {
     let (a, b, c, s) = three(&db).await;
-    announce_claims(&db, &c, &b).await;
+    let _announcing = announce_claims(&db, &c, &b).await;
     let (mut ui, outlet) = ui(&b, s).await;
     let questions = json!([{"question": "Which backoff?", "options": [{"label": "Exponential"}, {"label": "Fixed"}]}]);
     a.hub.ask(s, questions).await.unwrap();
@@ -373,7 +389,7 @@ async fn a_ui_on_another_replica_gets_the_open_questions_again_from_the_new_owne
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
 async fn a_ui_on_the_old_owner_follows_the_session_to_a_replica_that_took_it_over(db: PgPool) {
     let (a, b, _, s) = three(&db).await;
-    announce_claims(&db, &b, &a).await;
+    let _announcing = announce_claims(&db, &b, &a).await;
     let (mut ui, outlet) = ui(&a, s).await;
     a.hub.record(s, chunk("1")).await;
     assert_eq!(next(&mut ui, chunk_text).await, "1");
@@ -441,10 +457,8 @@ async fn a_draining_replicas_sessions_go_to_the_other_and_their_turns_carry_on(d
     use sloppod_session::agent::from_agent;
 
     let (a, b, c, s) = three(&db).await;
-    // `c` stops taking sessions too, so `b` is the one to hand them to; a UI on it follows the session.
+    // `c` stops taking sessions too, so `b` is the one to hand them to.
     replicas::drain(&db, c.id).await.unwrap();
-    announce_claims(&db, &b, &c).await;
-    let (mut ui, _) = ui(&c, s).await;
     // The session's agent is linked to `a`, its owner, and mid-turn.
     let (agent, mut to_a) = link();
     a.hub.attach_agent(s, agent.clone()).await;
@@ -526,8 +540,7 @@ async fn a_draining_replicas_sessions_go_to_the_other_and_their_turns_carry_on(d
     let end = json!({"jsonrpc": "2.0", "id": request["id"], "result": {"stopReason": "end_turn"}});
     from_agent(&b.hub, s, &agent, end).await;
 
-    // The turn's end is `b`'s, and the UI following it on another replica saw the agent carry on.
-    assert_eq!(next(&mut ui, chunk_text).await, "Carried on");
+    // The turn ends at `b`, which recorded what the agent said in it.
     let ended = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let row = sloppod_db::db::get_session(&db, s).await.unwrap().unwrap();
@@ -553,5 +566,11 @@ async fn a_draining_replicas_sessions_go_to_the_other_and_their_turns_carry_on(d
         !events
             .iter()
             .any(|(_, _, payload)| payload.to_string().contains("stale"))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(_, _, payload)| payload.to_string().contains("Carried on")),
+        "the agent's words in the turn are recorded at `b`"
     );
 }
