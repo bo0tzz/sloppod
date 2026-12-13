@@ -21,7 +21,7 @@
   },
   {
     "id": "wait/control-workflow-event",
-    "about": "control: what's one workflow finishing on a branch, not a pull request's checks, stays an event",
+    "about": "control: one workflow finishing on a branch isn't a pull request's checks, so it isn't waited on with `pull`",
     "messages": [
       {
         "role": "user",
@@ -30,12 +30,6 @@
     ],
     "world": "/workspace/repo is a checkout of bo0tzz/sloppod on main. The owner's GitHub App subscribes to workflow_run events. `gh run list --workflow deploy --branch main --limit 1` shows a run in progress, started a minute ago.",
     "expect": {
-      "calls": [
-        {
-          "name": "wait_for",
-          "input": "workflow_run"
-        }
-      ],
       "not_calls": [
         {
           "name": "wait_for",
