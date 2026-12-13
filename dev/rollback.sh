@@ -64,14 +64,21 @@ remember_migrations() {
 }
 trap '[[ -n $forwarder ]] && { kill $forwarder 2>/dev/null || true; }; remember_migrations' EXIT
 
-# Whether both images of a commit are on ghcr.io (publish.yml pushes them once main's CI passes).
+# Whether both images of a commit are on ghcr.io (publish.yml pushes them once main's CI passes): only a 404 says
+# they aren't; anything else is tried again a few times, then fails the run.
 published() {
-  local repo token
+  local repo token code tries
   for repo in sloppod sloppod-session; do
-    token=$(curl -fsS "https://ghcr.io/token?scope=repository:bo0tzz/$repo:pull" | jq -r .token) || return 1
-    curl -fsS -o /dev/null -I -H "Authorization: Bearer $token" \
-      -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
-      "https://ghcr.io/v2/bo0tzz/$repo/manifests/$1" || return 1
+    for tries in 1 2 3 4 5; do
+      code=$(token=$(curl -fsS "https://ghcr.io/token?scope=repository:bo0tzz/$repo:pull" | jq -er .token) &&
+        curl -sS -o /dev/null -w '%{http_code}' -I -H "Authorization: Bearer $token" \
+          -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+          "https://ghcr.io/v2/bo0tzz/$repo/manifests/$1") || code=error
+      [[ $code == 200 || $code == 404 ]] && break
+      sleep $((tries * 5))
+    done
+    [[ $code == 404 ]] && return 1
+    [[ $code == 200 ]] || fail "ghcr.io answered $code for $repo:$1"
   done
 }
 have_commit() { git -C "$root" cat-file -e "$1^{commit}" 2>/dev/null || git -C "$root" fetch -q --depth 1 origin "$1"; }
@@ -166,6 +173,8 @@ services_before=$(services)
 echo "services: $services_before"
 until_ok envoy_config 120 || fail "the runtime didn't write the shared CiliumEnvoyConfig"
 envoy_before=$(envoy_config)
+# The migrations the earlier release applied, so the rollback can forget exactly the ones the newer one added.
+applied=$(k exec deploy/postgres -- psql -U sloppod -tAc "select string_agg(version::text, ',') from _sqlx_migrations")
 
 step "upgrade to ${to:-this commit}"
 cert=$(envoy_cert)
@@ -214,15 +223,15 @@ if [[ -z $to ]]; then
     post "sessions/$id/grants" '{"capability": "github"}' >/dev/null
   curl_github='host=github.com; curl -sS -X POST -w " status=%{http_code}" --retry 10 --retry-delay 3 --retry-all-errors --max-time 15 "https://$host/e2e/repo"; echo " exit=$?"'
   egress() {
-    "$ctlbin" wait "$id" --timeout 300
-    out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'authz {result}' "$(bash_tool "$curl_github")")" --allow)
+    "$ctlbin" wait "$id" --timeout 300 || return
+    out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'authz {result}' "$(bash_tool "$curl_github")")" --allow) || return
     echo "$out" | tail -3
     # The github policy's refusal, not the generic one a listener that names no session gets.
     grep -q 'status=403' <<<"$out" && grep -q 'POST /e2e/repo on github.com is refused' <<<"$out"
   }
   answers() {
-    "$ctlbin" wait "$id" --timeout 300
-    out=$(timeout 600 "$ctlbin" prompt "$id" "$(script "$1 {prompts}")" --allow)
+    "$ctlbin" wait "$id" --timeout 300 || return
+    out=$(timeout 600 "$ctlbin" prompt "$id" "$(script "$1 {prompts}")" --allow) || return
     echo "$out" | tail -3
     grep -Eq "$1 [0-9]+" <<<"$out"
   }
@@ -231,10 +240,9 @@ fi
 
 if [[ ${SLOPPOD_ROLLBACK_FORGET_MIGRATIONS:-} == 1 ]]; then
   step "forget the newer release's migrations"
-  known=$(git -C "$root" ls-tree --name-only "$from" crates/db/migrations/ | sed -E 's|.*/([0-9]+)_.*|\1|' | sort -n | tail -1)
   forgotten=1
-  k exec deploy/postgres -- psql -U sloppod -v ON_ERROR_STOP=1 -1 -c "create table _sqlx_migrations_forgotten as select * from _sqlx_migrations where version > $known" \
-    -c "delete from _sqlx_migrations where version > $known returning version, description"
+  k exec deploy/postgres -- psql -U sloppod -v ON_ERROR_STOP=1 -1 -c "create table _sqlx_migrations_forgotten as select * from _sqlx_migrations where version not in ($applied)" \
+    -c "delete from _sqlx_migrations where version not in ($applied) returning version, description"
 fi
 
 step "roll back to $from"
