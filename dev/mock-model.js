@@ -152,10 +152,10 @@ function stream(res, msg) {
 }
 
 // A fake of GitHub's REST API under `/github`, for the runtime's GitHub App calls when it's pointed here
-// (`SLOPPOD_GITHUB_API`): one installation, on the repository `e2e/repo`, whose App subscribes to a few webhook events.
-// Enough for a session to be granted the repository and wait on its events, and to propose a pull request from any
-// branch: each is one commit adding `e2e.txt` on `main`, and `POST /e2e/push` moves every branch but `main` to a new
-// commit. Nothing a session pod reads.
+// (`SLOPPOD_GITHUB_API`): one installation, on the repository `e2e/repo`, whose App subscribes to a few webhook events,
+// and one user, whose token reaches the same repository (`/user` and `/user/repos`). Enough for a session to be granted
+// the repository and wait on its events, and to propose a pull request from any branch: each is one commit adding
+// `e2e.txt` on `main`, and `POST /e2e/push` moves every branch but `main` to a new commit. Nothing a session pod reads.
 const GITHUB_REPO = "e2e/repo";
 let pushes = 0;
 const MAIN_SHA = "a".repeat(40);
@@ -168,6 +168,11 @@ function github(method, path, accept) {
     return { slug: "e2e", events: ["pull_request", "issues", "issue_comment", "release", "workflow_run"] };
   }
   if (method === "GET" && route === "/app/installations") return [installation];
+  // A `github-user` token is inspected with these: whose it is, and what it reaches. Only `e2e/repo`, writable.
+  if (method === "GET" && route === "/user") return { login: "e2e" };
+  if (method === "GET" && route === "/user/repos") {
+    return [{ full_name: GITHUB_REPO, private: true, permissions: { push: true } }];
+  }
   if (method === "POST" && route === "/app/installations/1/access_tokens") {
     return { token: "e2e-installation-token", expires_at: new Date(Date.now() + 3600_000).toISOString() };
   }

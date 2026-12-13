@@ -19,9 +19,10 @@
 # repository and `SLOPPOD_EGRESS_PODS` at the mock's pod, and sets `SLOPPOD_PUBLIC_URL` and
 # `SLOPPOD_OAUTH_INSECURE_HTTP`, putting them back at the end. The run takes the deployment over while it lasts: it's
 # for the dev cluster up.sh and deploy.sh made, not one other sessions are using (a session placed meanwhile gets the
-# run's settings too). It adds a GitHub App
-# `e2e-app` (the fake GitHub's one installation, on `e2e/repo`), which the fake repository's session is granted and
-# the webhook and pull request steps run as, and are skipped for a user who has an App of their own.
+# run's settings too). The session on the fake repository is granted its repository with a `github-user` token of the
+# fake GitHub's (`e2e-token`), so the installer's Job is given none of the fake GitHub's tokens. It adds a GitHub App
+# `e2e-app` (the fake GitHub's one installation, on `e2e/repo`), which the webhook and pull request steps run as, and
+# are skipped for a user who has an App of their own.
 set -euo pipefail
 
 name=${SLOPPOD_KIND_NAME:-sloppod}
@@ -140,14 +141,12 @@ k set env deploy/sloppod SLOPPOD_GITHUB_API=http://mock-model:8000/github "SLOPP
   SLOPPOD_TOOL_STORE_CLAIM=sloppod-e2e-tool-store SLOPPOD_TOOL_STORE_CACHE_CLAIM=sloppod-e2e-tool-store-cache >/dev/null
 k rollout status deploy/sloppod --timeout 5m
 forward
-# The App the runtime acts as on GitHub. The fake GitHub has one installation, on e2e/repo: the session on the fake
-# repository is granted that repository as it, and the webhook and pull request steps run as it. A user who has an App
-# of their own keeps it, and those steps are skipped for them.
-app=
-if get credentials | jq -e '[.[] | select(.kind == "github-app")] | length == 0' >/dev/null; then
-  key=$(openssl genrsa -traditional 2048 2>/dev/null)
-  app=$(post credentials "$(jq -nc --arg key "$key" '{kind: "github-app", name: "e2e-app", config: {app_id: "1"}, secret: $key}')" | jq -r .id)
-  app_created=$app
+# The token the session on the fake repository is granted its repository by: one of the user's (`github-user`), which
+# the fake GitHub serves through `/user` and `/user/repos`. Not the App's: the runtime would hand the installer's Job a
+# token minted from the fake GitHub, and mise's calls to the real GitHub refuse it (401), so no tool would install.
+token=$(get credentials | jq -r '[.[] | select(.kind == "github-user" and .name == "e2e-token")][0].id // empty')
+if [[ -z $token ]]; then
+  token=$(post credentials '{"kind": "github-user", "name": "e2e-token", "secret": "e2e-user-token"}' | jq -r .id)
 fi
 credential=$(get credentials | jq -r '[.[] | select(.kind == "endpoint" and .name == "e2e-mock")][0].id // empty')
 if [[ -z $credential ]]; then
@@ -193,8 +192,9 @@ for tool in sops age; do
 done
 sops --version
 age --version'
-id2=$(post sessions "$(jq -nc --arg p "$(script 'ready {prompts}')" --arg m "$model" \
-  '{prompt: $p, title: "e2e tool store", model: $m, grants: [{capability: "repo", params: {repo: "e2e/repo"}}]}')" | jq -r .id)
+id2=$(post sessions "$(jq -nc --arg p "$(script 'ready {prompts}')" --arg m "$model" --arg t "$token" \
+  '{prompt: $p, title: "e2e tool store", model: $m,
+    grants: [{capability: "repo", params: {repo: "e2e/repo"}, credential: $t}]}')" | jq -r .id)
 echo "$id2"
 # The session's first answer comes after its pod has started, which is after the installer answered: what it locks
 # installs before it, not in the background.
@@ -421,10 +421,14 @@ echo "$out" | tail -3
 [[ $(open_waits) == 0 ]] || fail "stop_waiting left the wait open"
 
 step "an event wait fires at a signed webhook delivery its filter matches, and not at one it doesn't"
-if [[ -z $app ]]; then
+if get credentials | jq -e '[.[] | select(.kind == "github-app")] | length > 0' >/dev/null; then
   # Its webhook secret would have to change; the waits' own tests cover this.
   echo "skipped: the user has a GitHub App of their own"
 else
+  # The App the webhook and pull request steps run as: the fake GitHub's one installation, on e2e/repo.
+  key=$(openssl genrsa -traditional 2048 2>/dev/null)
+  app=$(post credentials "$(jq -nc --arg key "$key" '{kind: "github-app", name: "e2e-app", config: {app_id: "1"}, secret: $key}')" | jq -r .id)
+  app_created=$app
   webhook_secret=e2e-webhook-secret
   curl -fsS -X PUT -H 'content-type: application/json' -d "{\"secret\": \"$webhook_secret\"}" "$api/credentials/$app/webhook-secret" >/dev/null
   post "sessions/$id/repos" '{"repo": "e2e/repo"}' >/dev/null
