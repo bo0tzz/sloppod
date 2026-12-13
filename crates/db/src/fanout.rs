@@ -44,6 +44,8 @@ pub enum Signal {
     Branch { repo: String, branch: String },
     /// A webhook delivery about a repository as a whole.
     Repo { repo: String },
+    /// A replica claimed a session's lease: UIs that follow the session elsewhere subscribe at its new owner.
+    Claimed { session: Uuid },
     /// Signals were lost before they went out: anything may have changed.
     Everything,
 }

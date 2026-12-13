@@ -37,6 +37,21 @@ pub enum Frame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<Value>,
     },
+    /// Subscribes to session `session`'s updates, which the receiving replica owns, for a UI on the sender (ADR 38,
+    /// "/acp"); numbered with the sender's calls. Answered as a call is, with what the UI is sent besides the log; then
+    /// its updates come as [`Frame::Event`]s until [`Frame::Ended`] or [`Frame::Unsubscribe`].
+    Subscribe { id: u64, session: Uuid },
+    /// One of subscription `id`'s updates.
+    Event { id: u64, event: Value },
+    /// Subscription `id` has ended at the owner: it lost the session, or the updates came faster than the link took
+    /// them (`lagged`).
+    Ended {
+        id: u64,
+        #[serde(default)]
+        lagged: bool,
+    },
+    /// The subscriber is done with subscription `id`.
+    Unsubscribe { id: u64 },
 }
 
 #[cfg(test)]

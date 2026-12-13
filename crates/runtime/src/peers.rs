@@ -22,10 +22,11 @@ use serde_json::Value;
 use sloppod_base::api_error::ErrorKind;
 use sloppod_protocol::peer::{self, Frame};
 use sloppod_session::agent::RpcError;
-use sloppod_session::handle::{Call, Peer, Peers};
+use sloppod_session::handle::{Call, Followed, Peer, PeerLink, Peers, Subscription};
+use sloppod_session::session::{Hub, UiEvent};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
@@ -38,6 +39,8 @@ const HANDSHAKE_WITHIN: Duration = Duration::from_secs(5);
 const PING_EVERY: Duration = Duration::from_secs(20);
 /// How long a link may carry nothing, pings included, before it's taken for dead.
 const IDLE_FOR: Duration = Duration::from_secs(60);
+/// How many of a subscription's updates the subscribing end keeps for its UI before it takes the UI for too slow.
+const FOLLOW_BUFFER: usize = 1024;
 
 /// This replica's ends of the peer link's TLS: a certificate from the runtime's CA, good for serving and dialling, and
 /// trust in that CA alone.
@@ -137,8 +140,9 @@ async fn serve_call(state: &AppState, session: Uuid, call: Call) -> Result<Value
     }
 }
 
-/// Serves the peer port: each connection is another replica's link to this one.
-pub async fn serve(listener: TcpListener, tls: Tls, me: Uuid, serve: Serve) {
+/// Serves the peer port: each connection is another replica's link to this one. Calls go to `serve`; subscriptions to
+/// sessions' updates are `hub`'s.
+pub async fn serve(listener: TcpListener, tls: Tls, me: Uuid, serve: Serve, hub: Arc<Hub>) {
     let acceptor = tokio_rustls::TlsAcceptor::from(tls.server);
     loop {
         let (stream, from) = match listener.accept().await {
@@ -151,8 +155,9 @@ pub async fn serve(listener: TcpListener, tls: Tls, me: Uuid, serve: Serve) {
         };
         let acceptor = acceptor.clone();
         let serve = serve.clone();
+        let hub = hub.clone();
         tokio::spawn(async move {
-            if let Err(e) = accept(stream, acceptor, me, serve).await {
+            if let Err(e) = accept(stream, acceptor, me, serve, hub).await {
                 tracing::warn!(%from, error = %e, "a peer link ended");
             }
         });
@@ -164,6 +169,7 @@ async fn accept(
     acceptor: tokio_rustls::TlsAcceptor,
     me: Uuid,
     serve: Serve,
+    hub: Arc<Hub>,
 ) -> anyhow::Result<()> {
     let tls = tokio::time::timeout(HANDSHAKE_WITHIN, acceptor.accept(stream))
         .await
@@ -192,6 +198,8 @@ async fn accept(
     tracing::info!(peer = %replica, version, "a peer linked");
     let (sink, mut stream) = ws.split();
     let out = writer(sink, None);
+    // The subscriptions served on this link, by number: they end with it.
+    let mut subscriptions = Subscriptions::default();
     loop {
         let message = match tokio::time::timeout(IDLE_FOR, stream.next()).await {
             Ok(Some(Ok(message))) => message,
@@ -205,9 +213,23 @@ async fn accept(
             }
             continue;
         };
-        let Ok(Frame::Call { id, session, call }) = serde_json::from_str::<Frame>(&text) else {
-            tracing::warn!(peer = %replica, "a frame that isn't a call on the peer link");
-            continue;
+        let (id, session, call) = match serde_json::from_str::<Frame>(&text) {
+            Ok(Frame::Call { id, session, call }) => (id, session, call),
+            Ok(Frame::Subscribe { id, session }) => {
+                let task = tokio::spawn(subscription(hub.clone(), id, session, out.clone()));
+                subscriptions.0.insert(id, task.abort_handle());
+                continue;
+            }
+            Ok(Frame::Unsubscribe { id }) => {
+                if let Some(task) = subscriptions.0.remove(&id) {
+                    task.abort();
+                }
+                continue;
+            }
+            _ => {
+                tracing::warn!(peer = %replica, "a frame that isn't a call or subscription on the peer link");
+                continue;
+            }
         };
         let serve = serve.clone();
         let out = out.clone();
@@ -224,6 +246,51 @@ async fn accept(
     }
 }
 
+/// The subscriptions one link serves, which end as it does.
+#[derive(Default)]
+struct Subscriptions(HashMap<u64, tokio::task::AbortHandle>);
+
+impl Drop for Subscriptions {
+    fn drop(&mut self) {
+        for task in self.0.values() {
+            task.abort();
+        }
+    }
+}
+
+/// Serves subscription `id` to session `session`'s updates here, for a UI on the replica at the other end of `out`:
+/// answers it with what the UI is sent besides the log, then sends the updates until they end here.
+async fn subscription(hub: Arc<Hub>, id: u64, session: Uuid, out: mpsc::UnboundedSender<Message>) {
+    let (replay, mut events) = match hub.serve_subscription(session).await {
+        Ok(subscribed) => subscribed,
+        Err(e) => {
+            let _ = out.send(answer_frame(id, Err(e)));
+            return;
+        }
+    };
+    let replay = serde_json::to_value(&replay).expect("a replay serializes");
+    if out.send(answer_frame(id, Ok(replay))).is_err() {
+        return;
+    }
+    let lagged = loop {
+        match events.recv().await {
+            Ok(event) => {
+                let event = serde_json::to_value(&event).expect("an update serializes");
+                if out.send(frame(&Frame::Event { id, event })).is_err() {
+                    return;
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => break true,
+            Err(broadcast::error::RecvError::Closed) => break false,
+        }
+    };
+    let _ = out.send(frame(&Frame::Ended { id, lagged }));
+}
+
+fn frame(frame: &Frame) -> Message {
+    Message::text(serde_json::to_string(frame).expect("frames serialize"))
+}
+
 fn answer_frame(id: u64, answer: Result<Value, RpcError>) -> Message {
     let frame = match answer {
         Ok(result) => Frame::Answer {
@@ -237,7 +304,7 @@ fn answer_frame(id: u64, answer: Result<Value, RpcError>) -> Message {
             error: serde_json::to_value(e).ok(),
         },
     };
-    Message::text(serde_json::to_string(&frame).expect("frames serialize"))
+    self::frame(&frame)
 }
 
 async fn next_frame<S>(ws: &mut WebSocketStream<S>) -> anyhow::Result<Option<Frame>>
@@ -294,6 +361,9 @@ where
 
 type Pending = HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>;
 
+/// The subscriptions on a link, by number, as the subscribing end takes their updates.
+type Subscribed = HashMap<u64, mpsc::Sender<Followed>>;
+
 /// Where the link to one replica is kept, once it's dialled.
 type Slot = Arc<tokio::sync::Mutex<Option<Arc<Link>>>>;
 
@@ -302,6 +372,8 @@ struct Link {
     out: mpsc::UnboundedSender<Message>,
     /// The calls on their way, by number; `None` once the link has ended.
     pending: Arc<StdMutex<Option<Pending>>>,
+    /// The subscriptions on it; `None` once the link has ended.
+    subscribed: Arc<StdMutex<Option<Subscribed>>>,
     next: AtomicU64,
 }
 
@@ -332,34 +404,48 @@ impl Links {
 
     /// The hub's way to reach the other replicas.
     pub fn peers(self: &Arc<Self>) -> Peers {
-        let links = self.clone();
-        Arc::new(move |peer, session, call| {
-            let links = links.clone();
-            Box::pin(async move { links.call(&peer, session, &call).await })
-        })
+        Arc::new(Linked(self.clone()))
     }
 
     /// Sends `call` on session `session` to `peer`, which owns it, and waits for its answer.
     pub async fn call(&self, peer: &Peer, session: Uuid, call: &Call) -> Result<Value, RpcError> {
-        let unreachable = |e: anyhow::Error| {
-            tracing::warn!(peer = %peer.replica, error = %e, "reaching another runtime replica");
-            RpcError::of(
-                ErrorKind::Unavailable,
-                "the runtime replica that owns the session can't be reached; try again",
-            )
-        };
-        let link = self.link(peer).await.map_err(unreachable)?;
+        let link = self.link(peer).await.map_err(|e| unreachable(peer, e))?;
         let id = link.next.fetch_add(1, Ordering::Relaxed);
+        let call =
+            serde_json::to_value(call).map_err(|e| RpcError::internal(anyhow::Error::from(e)))?;
+        Self::request(&link, id, Frame::Call { id, session, call }).await
+    }
+
+    /// Subscribes to session `session`'s updates at `peer`, which owns it, for a UI here.
+    pub async fn subscribe(&self, peer: &Peer, session: Uuid) -> Result<Subscription, RpcError> {
+        let link = self.link(peer).await.map_err(|e| unreachable(peer, e))?;
+        let id = link.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, events) = mpsc::channel(FOLLOW_BUFFER);
+        match link.subscribed.lock().expect("peer lock").as_mut() {
+            Some(subscribed) => subscribed.insert(id, tx),
+            None => return Err(dropped()),
+        };
+        let guard = Unsubscribe {
+            id,
+            out: link.out.clone(),
+            subscribed: link.subscribed.clone(),
+        };
+        let replay = Self::request(&link, id, Frame::Subscribe { id, session }).await?;
+        let replay = serde_json::from_value(replay)
+            .map_err(|e| RpcError::internal(anyhow::Error::from(e)))?;
+        Ok(Subscription {
+            replay,
+            events,
+            guard: Box::new(guard),
+        })
+    }
+
+    /// Sends `frame`, numbered `id`, on `link`, and waits for its answer.
+    async fn request(link: &Link, id: u64, frame: Frame) -> Result<Value, RpcError> {
         let (tx, rx) = oneshot::channel();
         match link.pending.lock().expect("peer lock").as_mut() {
             Some(pending) => pending.insert(id, tx),
             None => return Err(dropped()),
-        };
-        let frame = Frame::Call {
-            id,
-            session,
-            call: serde_json::to_value(call)
-                .map_err(|e| RpcError::internal(anyhow::Error::from(e)))?,
         };
         let text = serde_json::to_string(&frame)
             .map_err(|e| RpcError::internal(anyhow::Error::from(e)))?;
@@ -430,10 +516,13 @@ impl Links {
         tracing::info!(peer = %replica, version, "linked to a peer");
         let (sink, mut stream) = ws.split();
         let pending: Arc<StdMutex<Option<Pending>>> = Arc::new(StdMutex::new(Some(HashMap::new())));
+        let subscribed: Arc<StdMutex<Option<Subscribed>>> =
+            Arc::new(StdMutex::new(Some(HashMap::new())));
         let out = writer(sink, Some(PING_EVERY));
         let link = Arc::new(Link {
             out: out.clone(),
             pending: pending.clone(),
+            subscribed: subscribed.clone(),
             next: AtomicU64::new(1),
         });
         tokio::spawn(async move {
@@ -444,9 +533,24 @@ impl Links {
                 };
                 match message {
                     Message::Text(text) => {
-                        let Ok(Frame::Answer { id, result, error }) = serde_json::from_str(&text)
-                        else {
-                            continue;
+                        let (id, result, error) = match serde_json::from_str(&text) {
+                            Ok(Frame::Answer { id, result, error }) => (id, result, error),
+                            Ok(Frame::Event { id, event }) => {
+                                followed(&subscribed, &out, id, event);
+                                continue;
+                            }
+                            Ok(Frame::Ended { id, lagged }) => {
+                                let tx = subscribed
+                                    .lock()
+                                    .expect("peer lock")
+                                    .as_mut()
+                                    .and_then(|s| s.remove(&id));
+                                if lagged && let Some(tx) = tx {
+                                    let _ = tx.try_send(Followed::Lagged);
+                                }
+                                continue;
+                            }
+                            _ => continue,
                         };
                         let answer = match error {
                             Some(error) => Err(RpcError::from_value(&error)),
@@ -467,6 +571,8 @@ impl Links {
             }
             // Calls on their way are answered that the link dropped, as the senders' channels close.
             pending.lock().expect("peer lock").take();
+            // Subscriptions end, as their channels close.
+            subscribed.lock().expect("peer lock").take();
             drop(out);
             tracing::info!(peer = %replica, "the link to a peer ended");
         });
@@ -480,4 +586,82 @@ fn dropped() -> RpcError {
         ErrorKind::Unavailable,
         "the link to the runtime replica that owns the session dropped; the call may not have been made",
     )
+}
+
+/// What a link that can't be made answers.
+fn unreachable(peer: &Peer, e: anyhow::Error) -> RpcError {
+    tracing::warn!(peer = %peer.replica, error = %e, "reaching another runtime replica");
+    RpcError::of(
+        ErrorKind::Unavailable,
+        "the runtime replica that owns the session can't be reached; try again",
+    )
+}
+
+/// Passes one of subscription `id`'s updates on to its UI. One whose UI takes them too slowly ends with
+/// [`Followed::Lagged`], in the slot kept for it, and at the owner, rather than holding up the link's other calls.
+fn followed(
+    subscribed: &StdMutex<Option<Subscribed>>,
+    out: &mpsc::UnboundedSender<Message>,
+    id: u64,
+    event: Value,
+) {
+    let Ok(event) = serde_json::from_value::<UiEvent>(event) else {
+        tracing::warn!("an update on the peer link this replica doesn't know");
+        return;
+    };
+    let mut subscribed = subscribed.lock().expect("peer lock");
+    let Some(subscribed) = subscribed.as_mut() else {
+        return;
+    };
+    let Some(tx) = subscribed.get(&id) else {
+        return;
+    };
+    // The link's reader is the only sender, so the room it sees stays.
+    if tx.capacity() > 1 {
+        let _ = tx.try_send(Followed::Event(event));
+        return;
+    }
+    let _ = tx.try_send(Followed::Lagged);
+    subscribed.remove(&id);
+    let _ = out.send(frame(&Frame::Unsubscribe { id }));
+}
+
+/// Ends a subscription at the owner as the subscriber drops it ([`Subscription::guard`]).
+struct Unsubscribe {
+    id: u64,
+    out: mpsc::UnboundedSender<Message>,
+    subscribed: Arc<StdMutex<Option<Subscribed>>>,
+}
+
+impl Drop for Unsubscribe {
+    fn drop(&mut self) {
+        if let Some(subscribed) = self.subscribed.lock().expect("peer lock").as_mut() {
+            subscribed.remove(&self.id);
+        }
+        let _ = self.out.send(frame(&Frame::Unsubscribe { id: self.id }));
+    }
+}
+
+/// [`Links`] as the hub reaches the other replicas through them.
+struct Linked(Arc<Links>);
+
+impl PeerLink for Linked {
+    fn call(
+        &self,
+        peer: Peer,
+        session: Uuid,
+        call: Call,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, RpcError>> + Send>> {
+        let links = self.0.clone();
+        Box::pin(async move { links.call(&peer, session, &call).await })
+    }
+
+    fn subscribe(
+        &self,
+        peer: Peer,
+        session: Uuid,
+    ) -> Pin<Box<dyn Future<Output = Result<Subscription, RpcError>> + Send>> {
+        let links = self.0.clone();
+        Box::pin(async move { links.subscribe(&peer, session).await })
+    }
 }

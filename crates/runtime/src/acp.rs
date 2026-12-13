@@ -15,10 +15,11 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::link::RpcError;
-use crate::session::{Hub, UiEvent, event_time, session_update_at};
+use crate::session::{Hub, Replay, UiEvent, event_time, session_update_at};
 use crate::users::User;
 use crate::{AppState, db, quota};
 use sloppod_base::api_error::ErrorKind;
+use sloppod_session::handle::{Followed, Source};
 
 pub async fn handler(
     State(state): State<AppState>,
@@ -42,19 +43,24 @@ struct Conn {
     state: AppState,
     /// Every session this connection touches must be theirs (ADR 23).
     user: String,
-    /// Bounded, so a UI that reads slowly slows its replay down rather than having it pile up here.
-    out: mpsc::Sender<Value>,
-    /// Our outgoing permission requests: UI request id -> (session, permission).
-    permissions: Mutex<HashMap<i64, (Uuid, u64)>>,
-    next_id: std::sync::atomic::AtomicI64,
+    outlet: Arc<Outlet>,
     loaded: Mutex<HashMap<Uuid, JoinHandle<()>>>,
     /// Ends the connection: a UI that fell too far behind reconnects and replays rather than missing updates.
     drop_connection: tokio::sync::Notify,
 }
 
+/// What a connection sends its UI, with the requests it has open on it.
+pub(crate) struct Outlet {
+    /// Bounded, so a UI that reads slowly slows its replay down rather than having it pile up here.
+    out: mpsc::Sender<Value>,
+    /// Our outgoing permission requests: UI request id -> (session, permission).
+    permissions: Mutex<HashMap<i64, (Uuid, u64)>>,
+    next_id: std::sync::atomic::AtomicI64,
+}
+
 impl Conn {
     async fn send(&self, message: Value) {
-        let _ = self.out.send(message).await;
+        self.outlet.send(message).await;
     }
 
     async fn reply(&self, id: Value, result: Result<Value, RpcError>) {
@@ -64,65 +70,217 @@ impl Conn {
         })
         .await;
     }
+}
+
+impl Outlet {
+    pub(crate) fn new(out: mpsc::Sender<Value>) -> Self {
+        Self {
+            out,
+            permissions: Mutex::default(),
+            next_id: std::sync::atomic::AtomicI64::new(1),
+        }
+    }
+
+    async fn send(&self, message: Value) {
+        let _ = self.out.send(message).await;
+    }
 
     async fn send_permission(&self, session: Uuid, pid: u64, method: String, params: Value) {
-        let id = self
-            .next_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.permissions.lock().await.insert(id, (session, pid));
+        let id = {
+            let mut permissions = self.permissions.lock().await;
+            // Sent already: it was open as the UI loaded the session, and came from its updates too.
+            if permissions.values().any(|open| *open == (session, pid)) {
+                return;
+            }
+            let id = self
+                .next_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            permissions.insert(id, (session, pid));
+            id
+        };
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
             .await;
     }
 
-    async fn forward(
-        self: Arc<Self>,
-        session: Uuid,
-        mut events: broadcast::Receiver<UiEvent>,
-        after: i64,
-    ) {
+    /// Passes session `session`'s updates on to the UI from where they're made (ADR 38, "/acp"): this replica's hub
+    /// while it owns the session or nobody does, the owner's over the peer link while another replica does. When the
+    /// owner changes (a claim is announced, or the updates end where they came from), it follows the session at its new
+    /// owner from the last update it passed on, `last`: the log's updates since, then the open requests and the queue
+    /// again. The UI sees a pause, not a reload.
+    /// Returns when the UI is better off reloading the session.
+    pub(crate) async fn follow(&self, hub: &Arc<Hub>, session: Uuid, mut followed: Feed) {
         loop {
-            match events.recv().await {
-                Ok(UiEvent::Notification { seq, message }) => {
-                    if seq.is_some_and(|seq| seq <= after) {
-                        continue;
-                    }
-                    self.send(message).await;
-                }
-                Ok(UiEvent::PermissionRequest { id, method, params }) => {
-                    self.send_permission(session, id, method, params).await
-                }
-                Ok(UiEvent::PermissionResolved { id, tool_call_id }) => {
-                    let request_id = {
-                        let mut permissions = self.permissions.lock().await;
-                        let request_id = permissions
-                            .iter()
-                            .find(|(_, (s, p))| *s == session && *p == id)
-                            .map(|(request_id, _)| *request_id);
-                        permissions.retain(|_, (s, p)| !(*s == session && *p == id));
-                        request_id
-                    };
-                    self.send(json!({
-                        "jsonrpc": "2.0",
-                        "method": "_sloppod/permission_resolved",
-                        "params": {"sessionId": session, "toolCallId": tool_call_id, "requestId": request_id},
-                    }))
-                    .await;
-                }
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!(%session, skipped = n, "UI fell behind; dropping it so it reloads");
-                    self.drop_connection.notify_one();
-                    return;
-                }
-                // The session was dropped here: another replica owns it now, or this one stepped down (ADR 38). The UI
-                // reconnects and loads it again from its last event.
-                Err(broadcast::error::RecvError::Closed) => {
-                    self.drop_connection.notify_one();
-                    return;
-                }
+            let local_closed = match self.forward(hub, session, &mut followed).await {
+                Next::Follow { local_closed } => local_closed,
+                Next::Reload => return,
+            };
+            if !self
+                .follow_again(hub, session, &mut followed, local_closed)
+                .await
+            {
+                return;
             }
         }
     }
 
+    /// Passes on what comes from where `followed` follows the session, until it's to be followed elsewhere.
+    async fn forward(&self, hub: &Arc<Hub>, session: Uuid, followed: &mut Feed) -> Next {
+        loop {
+            let remote = followed.remote();
+            let event = tokio::select! {
+                event = followed.local.recv() => match event {
+                    // Here while the session's owner is another replica: only what this replica tells its UIs itself.
+                    Ok(event @ UiEvent::Notification { seq: None, .. }) => event,
+                    Ok(_) if remote.is_some() => continue,
+                    Ok(event) => event,
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::warn!(%session, skipped = n, "UI fell behind; dropping it so it reloads");
+                        return Next::Reload;
+                    }
+                    // The session was dropped here: another replica owns it now, or this one stepped down.
+                    Err(broadcast::error::RecvError::Closed) => return Next::Follow { local_closed: true },
+                },
+                event = next_remote(&mut followed.source) => match event {
+                    Some(Followed::Event(event)) => event,
+                    Some(Followed::Lagged) => {
+                        tracing::warn!(%session, "UI fell behind the session's owner; dropping it so it reloads");
+                        return Next::Reload;
+                    }
+                    // The owner stopped sending them: it lost the session, or the link to it dropped.
+                    None => return Next::Follow { local_closed: false },
+                },
+                claimed = followed.claims.recv() => match claimed {
+                    Ok(id) if id != session => continue,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        match hub.follows_at(session).await {
+                            Ok(at) if at == remote => continue,
+                            _ => return Next::Follow { local_closed: false },
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return Next::Reload,
+                },
+            };
+            self.pass(session, event, &mut followed.last).await;
+        }
+    }
+
+    /// Follows the session again from where its owner is now, catching the UI up from the log; `false` when the UI is
+    /// better off reloading it: this replica stepped down, the owner can't be reached for a while, or the UI missed
+    /// more than a page.
+    async fn follow_again(
+        &self,
+        hub: &Arc<Hub>,
+        session: Uuid,
+        followed: &mut Feed,
+        local_closed: bool,
+    ) -> bool {
+        // A replica that stepped down closes its UIs' connections (ADR 38).
+        if hub.stepped_down() {
+            return false;
+        }
+        if local_closed {
+            followed.local = hub.subscribe(session);
+        }
+        // Done with where it followed the session before, which ends that subscription.
+        followed.source = Source::Local;
+        let mut tries = 0;
+        let following = loop {
+            match hub.follow(session).await {
+                Ok(following) => break following,
+                Err(e) => {
+                    tries += 1;
+                    if tries >= FOLLOW_TRIES {
+                        tracing::warn!(%session, error = %e, "following the session at its owner; dropping the UI so it reloads");
+                        return false;
+                    }
+                    tokio::time::sleep(FOLLOW_AGAIN_AFTER).await;
+                }
+            }
+        };
+        let missed = match hub.last_event(session).await {
+            Ok(until) => hub
+                .events_after(session, followed.last, until + 1, HISTORY_PAGE + 1)
+                .await
+                .map(|missed| (until, missed)),
+            Err(e) => Err(e),
+        };
+        let (until, missed) = match missed {
+            Ok(missed) if missed.1.len() as i64 <= HISTORY_PAGE => missed,
+            Ok(_) => return false,
+            Err(e) => {
+                tracing::warn!(%session, error = %e, "reading what a UI missed");
+                return false;
+            }
+        };
+        for (seq, at, update) in &missed {
+            self.send(session_update_at(session, *seq, *at, update))
+                .await;
+        }
+        followed.last = followed.last.max(until);
+        // The open requests as the owner numbers them now: the UI drops those it has, and gets them again.
+        let stale: Vec<i64> = {
+            let mut permissions = self.permissions.lock().await;
+            let stale = permissions
+                .iter()
+                .filter(|(_, (s, _))| *s == session)
+                .map(|(request_id, _)| *request_id)
+                .collect();
+            permissions.retain(|_, (s, _)| *s != session);
+            stale
+        };
+        for request_id in stale {
+            self.send(json!({
+                "jsonrpc": "2.0",
+                "method": "_sloppod/permission_resolved",
+                "params": {"sessionId": session, "toolCallId": null, "requestId": request_id},
+            }))
+            .await;
+        }
+        self.send(following.replay.queue).await;
+        for (pid, method, params) in following.replay.permissions {
+            self.send_permission(session, pid, method, params).await;
+        }
+        followed.source = following.source;
+        true
+    }
+
+    /// Sends the UI one of the session's updates; a recorded one it was already sent is left out.
+    async fn pass(&self, session: Uuid, event: UiEvent, last: &mut i64) {
+        match event {
+            UiEvent::Notification { seq, message } => {
+                if let Some(seq) = seq {
+                    if seq <= *last {
+                        return;
+                    }
+                    *last = seq;
+                }
+                self.send(message).await;
+            }
+            UiEvent::PermissionRequest { id, method, params } => {
+                self.send_permission(session, id, method, params).await
+            }
+            UiEvent::PermissionResolved { id, tool_call_id } => {
+                let request_id = {
+                    let mut permissions = self.permissions.lock().await;
+                    let request_id = permissions
+                        .iter()
+                        .find(|(_, (s, p))| *s == session && *p == id)
+                        .map(|(request_id, _)| *request_id);
+                    permissions.retain(|_, (s, p)| !(*s == session && *p == id));
+                    request_id
+                };
+                self.send(json!({
+                    "jsonrpc": "2.0",
+                    "method": "_sloppod/permission_resolved",
+                    "params": {"sessionId": session, "toolCallId": tool_call_id, "requestId": request_id},
+                }))
+                .await;
+            }
+        }
+    }
+}
+
+impl Conn {
     /// Replays a session; returns the load response and the permission requests still open, which go out after it.
     async fn load(
         self: &Arc<Self>,
@@ -136,15 +294,8 @@ impl Conn {
         {
             return Err(RpcError::of(ErrorKind::Invalid, "unknown session"));
         }
-        // Subscribe before reading the log, so nothing falls between the two; the sequence filter drops overlap.
-        let events = self.state.hub.subscribe(session);
-        // Up to the end of the log as it is now; what's recorded meanwhile comes from the subscription.
-        let until = self
-            .state
-            .hub
-            .last_event(session)
-            .await
-            .map_err(RpcError::internal)?;
+        let (followed, replay) = Feed::start(&self.state.hub, session).await?;
+        let until = followed.last;
         let (latest, resumed) = replay_page(&self.state.hub, session, until, after)
             .await
             .map_err(RpcError::internal)?;
@@ -152,13 +303,11 @@ impl Conn {
             self.send(session_update_at(session, *seq, *at, update))
                 .await;
         }
-        let replay = self
-            .state
-            .hub
-            .replay(session)
-            .await
-            .map_err(RpcError::internal)?;
-        let task = tokio::spawn(self.clone().forward(session, events, until));
+        let conn = self.clone();
+        let task = tokio::spawn(async move {
+            conn.outlet.follow(&conn.state.hub, session, followed).await;
+            conn.drop_connection.notify_one();
+        });
         if let Some(old) = self.loaded.lock().await.insert(session, task) {
             old.abort();
         }
@@ -211,7 +360,9 @@ impl Conn {
                     self.send(queue).await;
                     self.reply(id, Ok(state)).await;
                     for (pid, method, params) in permissions {
-                        self.send_permission(session, pid, method, params).await;
+                        self.outlet
+                            .send_permission(session, pid, method, params)
+                            .await;
                     }
                 }
                 Err(e) => self.reply(id, Err(e)).await,
@@ -224,7 +375,8 @@ impl Conn {
             if let Some(task) = self.loaded.lock().await.remove(&session) {
                 task.abort();
             }
-            self.permissions
+            self.outlet
+                .permissions
                 .lock()
                 .await
                 .retain(|_, (s, _)| *s != session);
@@ -323,7 +475,7 @@ impl Conn {
         let Some(id) = message["id"].as_i64() else {
             return;
         };
-        let Some((session, pid)) = self.permissions.lock().await.get(&id).copied() else {
+        let Some((session, pid)) = self.outlet.permissions.lock().await.get(&id).copied() else {
             return;
         };
         let result = match message.get("error") {
@@ -339,6 +491,68 @@ impl Conn {
             .await;
     }
 }
+
+/// Where a UI follows one session's updates, and how far it has them ([`Conn::follow`]).
+pub(crate) struct Feed {
+    /// This replica's hub: the session's updates while it owns the session or nobody does, and what it tells the
+    /// session's UIs itself while another replica does.
+    local: broadcast::Receiver<UiEvent>,
+    /// Sessions whose lease a replica claimed.
+    claims: broadcast::Receiver<Uuid>,
+    source: Source,
+    /// The latest recorded update passed on.
+    last: i64,
+}
+
+impl Feed {
+    /// Starts following session `session` for a UI here: the feed, from the end of the log as it is now, and what the
+    /// UI is sent besides the log.
+    pub(crate) async fn start(hub: &Arc<Hub>, session: Uuid) -> Result<(Self, Replay), RpcError> {
+        // Subscribe before reading the log, so nothing falls between the two; the sequence filter drops overlap. Claims
+        // are heard from before the owner is looked up, so a change of owner after it isn't missed.
+        let local = hub.subscribe(session);
+        let claims = hub.claims();
+        let following = hub.follow(session).await?;
+        // What's recorded after this comes from the subscription.
+        let last = hub.last_event(session).await.map_err(RpcError::internal)?;
+        let feed = Self {
+            local,
+            claims,
+            source: following.source,
+            last,
+        };
+        Ok((feed, following.replay))
+    }
+
+    /// The replica it follows the session at, if not this one.
+    fn remote(&self) -> Option<Uuid> {
+        match &self.source {
+            Source::Local => None,
+            Source::Remote { replica, .. } => Some(*replica),
+        }
+    }
+}
+
+/// The next update from another replica, where `source` is one; never otherwise.
+async fn next_remote(source: &mut Source) -> Option<Followed> {
+    match source {
+        Source::Remote { events, .. } => events.recv().await,
+        Source::Local => std::future::pending().await,
+    }
+}
+
+/// Why a UI's following of a session stopped ([`Conn::forward`]).
+enum Next {
+    /// To follow it again from its owner now; this replica dropped its entry for the session if `local_closed`.
+    Follow { local_closed: bool },
+    /// To drop the connection, so the UI reloads.
+    Reload,
+}
+
+/// How long a UI following a session waits before looking for its owner again, when it couldn't be reached.
+const FOLLOW_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+/// How many times it looks before the UI is dropped to reload: past the time a dead owner's leases lapse in.
+const FOLLOW_TRIES: u32 = 60;
 
 /// How many recorded updates a UI gets at once: the latest when it loads a session, then each older page.
 const HISTORY_PAGE: i64 = 2000;
@@ -514,9 +728,7 @@ async fn run(state: AppState, user: String, agent: String, socket: WebSocket) {
         id,
         state,
         user,
-        out,
-        permissions: Mutex::default(),
-        next_id: std::sync::atomic::AtomicI64::new(1),
+        outlet: Arc::new(Outlet::new(out)),
         loaded: Mutex::default(),
         drop_connection: tokio::sync::Notify::new(),
     });
@@ -525,7 +737,7 @@ async fn run(state: AppState, user: String, agent: String, socket: WebSocket) {
         let conn = conn.clone();
         let changes = conn.state.quotas.subscribe();
         tokio::spawn(async move {
-            let out = conn.out.clone();
+            let out = conn.outlet.out.clone();
             quota::forward(&conn.user, changes, out, || {
                 conn.drop_connection.notify_one()
             })
@@ -537,7 +749,7 @@ async fn run(state: AppState, user: String, agent: String, socket: WebSocket) {
         let conn = conn.clone();
         let changes = conn.state.spending.subscribe();
         tokio::spawn(async move {
-            let out = conn.out.clone();
+            let out = conn.outlet.out.clone();
             crate::spend::forward(&conn.user, changes, out, || {
                 conn.drop_connection.notify_one()
             })

@@ -41,6 +41,7 @@ async fn replica(db: &PgPool, ca: &sloppod_enforcer::tls::Ca, ip: &str, port: u1
             let hub = served.clone();
             Box::pin(async move { hub.serve(session, call).await })
         }),
+        hub.clone(),
     ));
     Replica {
         id,
@@ -55,10 +56,11 @@ async fn port() -> u16 {
     loop {
         let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = first.local_addr().unwrap().port();
-        if tokio::net::TcpListener::bind(("127.0.0.2", port))
-            .await
-            .is_ok()
-        {
+        let mut free = true;
+        for ip in ["127.0.0.2", "127.0.0.3"] {
+            free &= tokio::net::TcpListener::bind((ip, port)).await.is_ok();
+        }
+        if free {
             return port;
         }
     }
@@ -66,13 +68,20 @@ async fn port() -> u16 {
 
 /// Replicas `a` (owning a session) and `b`, and the session.
 async fn two(db: &PgPool) -> (Replica, Replica, Uuid) {
+    let (a, b, _, s) = three(db).await;
+    (a, b, s)
+}
+
+/// Replicas `a` (owning a session), `b` and `c`, and the session.
+async fn three(db: &PgPool) -> (Replica, Replica, Replica, Uuid) {
     let ca = sloppod_enforcer::tls::Ca::ephemeral().unwrap();
     let port = port().await;
     let a = replica(db, &ca, "127.0.0.1", port).await;
     let b = replica(db, &ca, "127.0.0.2", port).await;
+    let c = replica(db, &ca, "127.0.0.3", port).await;
     let s = sloppod_db::test_util::session(db, "dev").await;
     a.hub.claim(s).await.unwrap();
-    (a, b, s)
+    (a, b, c, s)
 }
 
 async fn owner(db: &PgPool, s: Uuid) -> Option<Uuid> {
@@ -208,4 +217,140 @@ async fn only_the_runtimes_replicas_link(db: PgPool) {
         address: "127.0.0.1".into(),
     };
     assert!(a.links.call(&not_a, s, &call).await.is_err());
+}
+
+/// Says replica `r` is dead: it hasn't written its heartbeat for longer than a lease lasts.
+async fn dies(db: &PgPool, r: &Replica) {
+    sqlx::query(
+        "update runtime_replicas set heartbeat_at = now() - interval '21 seconds' where id = $1",
+    )
+    .bind(r.id)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+/// Has replica `from` announce its claims to the others over Postgres, and `to` hear them, as the runtime's fanout
+/// does.
+async fn announce_claims(db: &PgPool, from: &Replica, to: &Replica) {
+    let (outbox, outgoing) = sloppod_db::fanout::Outbox::new();
+    from.hub.set_fanout(outbox);
+    tokio::spawn(sloppod_db::fanout::send_out(db.clone(), from.id, outgoing));
+    let mut listener = sloppod_db::fanout::Listener::connect(db, to.id)
+        .await
+        .unwrap();
+    let hub = to.hub.clone();
+    tokio::spawn(async move {
+        loop {
+            if let sloppod_db::fanout::Heard::Signal(sloppod_db::fanout::Signal::Claimed {
+                session,
+            }) = listener.next().await
+            {
+                hub.claimed_elsewhere(session);
+            }
+        }
+    });
+}
+
+/// A UI on replica `on` following session `s`: what it's sent.
+async fn ui(on: &Replica, s: Uuid) -> tokio::sync::mpsc::Receiver<serde_json::Value> {
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let (feed, _) = crate::acp::Feed::start(&on.hub, s).await.unwrap();
+    let hub = on.hub.clone();
+    tokio::spawn(async move {
+        crate::acp::Outlet::new(tx).follow(&hub, s, feed).await;
+    });
+    rx
+}
+
+fn chunk(text: &str) -> serde_json::Value {
+    json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
+}
+
+/// The next message the UI is sent that `wanted` picks something from.
+async fn next<T>(
+    ui: &mut tokio::sync::mpsc::Receiver<serde_json::Value>,
+    wanted: impl Fn(&serde_json::Value) -> Option<T>,
+) -> T {
+    let found = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let message = ui.recv().await.expect("the UI's feed ended");
+            if let Some(found) = wanted(&message) {
+                return found;
+            }
+        }
+    })
+    .await;
+    found.expect("the UI was sent nothing it waited for")
+}
+
+/// The text of a message chunk the UI is sent.
+fn chunk_text(message: &serde_json::Value) -> Option<String> {
+    (message["method"] == "session/update"
+        && message["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+        .then(|| {
+            message["params"]["update"]["content"]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_ui_on_another_replica_sees_a_turns_updates_in_order_across_an_owner_change(db: PgPool) {
+    let (a, b, c, s) = three(&db).await;
+    announce_claims(&db, &c, &b).await;
+    let mut ui = ui(&b, s).await;
+    for text in ["1", "2", "3"] {
+        a.hub.record(s, chunk(text)).await;
+    }
+    for want in ["1", "2", "3"] {
+        assert_eq!(next(&mut ui, chunk_text).await, want);
+    }
+    // The owner dies, still connected; a third replica claims the session and carries on with the turn at once,
+    // perhaps before the UI's replica hears of the claim.
+    dies(&db, &a).await;
+    c.hub.claim(s).await.unwrap();
+    for text in ["4", "5"] {
+        c.hub.record(s, chunk(text)).await;
+    }
+    // The old owner's write is fenced off, and comes to nobody.
+    a.hub.record(s, chunk("stale")).await;
+    c.hub.record(s, chunk("6")).await;
+    for want in ["4", "5", "6"] {
+        assert_eq!(next(&mut ui, chunk_text).await, want);
+    }
+    // Nothing comes twice or out of order after.
+    c.hub.record(s, chunk("7")).await;
+    assert_eq!(next(&mut ui, chunk_text).await, "7");
+    assert_eq!(owner(&db, s).await, Some(c.id));
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_ui_on_another_replica_gets_the_open_questions_again_from_the_new_owner(db: PgPool) {
+    let (a, b, c, s) = three(&db).await;
+    announce_claims(&db, &c, &b).await;
+    let mut ui = ui(&b, s).await;
+    let questions = json!([{"question": "Which backoff?", "options": [{"label": "Exponential"}, {"label": "Fixed"}]}]);
+    a.hub.ask(s, questions).await.unwrap();
+    let request = |message: &serde_json::Value| {
+        (message["method"] == "elicitation/create").then(|| message["id"].clone())
+    };
+    let first = next(&mut ui, request).await;
+    dies(&db, &a).await;
+    c.hub.claim(s).await.unwrap();
+    // The UI drops the request as the old owner numbered it, and gets it as the new one does.
+    let resolved = next(&mut ui, |message| {
+        (message["method"] == "_sloppod/permission_resolved")
+            .then(|| message["params"]["requestId"].clone())
+    })
+    .await;
+    assert_eq!(resolved, first);
+    let again = next(&mut ui, request).await;
+    assert_ne!(again, first);
+    // Answered on the UI's replica, it closes at the new owner.
+    let pid = c.hub.replay(s).await.unwrap().permissions[0].0;
+    let answer = json!({"action": "accept", "content": {"question_0": "Fixed"}});
+    b.hub.answer_permission(s, pid, Ok(answer), "a test").await;
+    assert_eq!(c.hub.open_questions(s).await, 0);
 }

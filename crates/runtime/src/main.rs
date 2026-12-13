@@ -599,6 +599,7 @@ async fn main() -> anyhow::Result<()> {
         peer_tls,
         replica,
         peers::serve_state(state.clone()),
+        state.hub.clone(),
     );
     let ui = csp::ui(&config.ui_dir, config.preview_domain.as_deref());
     let app = Router::new()

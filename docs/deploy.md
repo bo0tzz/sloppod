@@ -903,7 +903,7 @@ It serves only sloppod's public client metadata document and acts as no user.
 
 Route only port 8080 (`http`), and 8082 (`previews`) for the preview hosts (below).
 Port 8081 (`sessions`) serves the supervisor link and the MCP endpoint for session pods, which can reach nothing else on the runtime; port 9001 is Envoy's authorizer and its listeners' access log.
-Port 8083 (`peers`) is the peer link between the runtime's replicas ([ADR 38](adr/0038-several-runtime-replicas.md)), mutual TLS from the runtime's CA: one replica forwards calls on a session another owns there.
+Port 8083 (`peers`) is the peer link between the runtime's replicas ([ADR 38](adr/0038-several-runtime-replicas.md)), mutual TLS from the runtime's CA: one replica forwards calls on a session another owns there, and follows the session's updates there for its UIs.
 The chart's network policy enforces this inside the cluster.
 
 ## Previews

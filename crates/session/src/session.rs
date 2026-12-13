@@ -41,7 +41,8 @@ pub fn last_turn_started() -> u64 {
     LAST_TURN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
 pub enum UiEvent {
     /// A notification to forward as-is; `seq` is the event-log position for recorded updates.
     Notification { seq: Option<i64>, message: Value },
@@ -1083,6 +1084,8 @@ pub struct Hub {
     /// stored ([`Hub::drop_quiet`]).
     uncleared: Arc<StdMutex<HashMap<Uuid, i64>>>,
     touched: broadcast::Sender<Uuid>,
+    /// Sessions whose lease a replica claimed, this one or another (ADR 38): a UI's subscription follows the owner.
+    claims: broadcast::Sender<Uuid>,
     /// Where `touched` sessions go for the other replicas' UIs (ADR 38).
     fanout: StdMutex<Outbox>,
     /// Hold a turn just before it starts, and just before it's sent, until released; for tests of a link going
@@ -1166,6 +1169,7 @@ pub fn session_update_at(session: Uuid, seq: i64, at: DateTime<Utc>, update: &Va
     )
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Replay {
     pub agent_state: Value,
     /// Open permission requests and questions: id, method, params.
@@ -1193,6 +1197,7 @@ impl Hub {
             blobs: StdMutex::default(),
             traces: StdMutex::default(),
             touched: broadcast::channel(256).0,
+            claims: broadcast::channel(256).0,
             fanout: StdMutex::default(),
             replica: StdMutex::default(),
             peers: StdMutex::default(),
@@ -1382,6 +1387,21 @@ impl Hub {
         let _ = self.touched.send(id);
     }
 
+    /// Sessions whose lease a replica claims from now on, this one or another ([`Hub::claimed_elsewhere`]).
+    pub fn claims(&self) -> broadcast::Receiver<Uuid> {
+        self.claims.subscribe()
+    }
+
+    /// Another replica claimed session `id`'s lease, as its signal says (ADR 38).
+    pub fn claimed_elsewhere(&self, id: Uuid) {
+        let _ = self.claims.send(id);
+    }
+
+    /// Whether this replica has stepped down from owning sessions ([`Hub::step_down`]).
+    pub fn stepped_down(&self) -> bool {
+        self.ownership.lock().expect("hub lock").stepped_down
+    }
+
     pub fn set_traces(&self, traces: crate::traces::Traces) {
         *self.traces.lock().unwrap() = traces;
     }
@@ -1539,6 +1559,11 @@ impl Hub {
                     return Err(Unfenced::Failed(stepped_down()));
                 }
                 *lease = Lease::Held(epoch);
+                let _ = self.claims.send(id);
+                self.fanout
+                    .lock()
+                    .unwrap()
+                    .send(Signal::Claimed { session: id });
                 Ok(Some(Fence { replica, epoch }))
             }
         }
