@@ -286,6 +286,11 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_BUILD")]
     pub build: Option<String>,
 
+    /// The public GitHub repository the runtime is built from, whose history says which commits a build has (a wait
+    /// for a deploy, ADR 5).
+    #[arg(long, env = "SLOPPOD_SOURCE_REPO", default_value = "bo0tzz/sloppod")]
+    pub source_repo: String,
+
     /// The version this runtime was released as, e.g. `0.1.2`, or `0.1.2-main.153` for a build of main.
     #[arg(long, env = "SLOPPOD_VERSION")]
     pub version: Option<String>,
