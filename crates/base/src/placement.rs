@@ -95,6 +95,9 @@ pub struct AgentSandbox {
     claims: Api<k8s_openapi::api::core::v1::PersistentVolumeClaim>,
     service_account: String,
     pull_policy: String,
+    /// The PriorityClass every session pod runs at: one for all of them, which room-making relies on (`room` in
+    /// sloppod-lifecycle).
+    priority_class: Option<String>,
     /// The tool store's installer (ADR 12), where the chart provisions a store.
     tool_store: Option<crate::tool_store::Installer>,
     /// What's known of session pods, e.g. whether one can't be scheduled.
@@ -117,9 +120,16 @@ impl AgentSandbox {
             claims: Api::namespaced(client, namespace),
             service_account,
             pull_policy,
+            priority_class: None,
             index,
             tool_store: None,
         }
+    }
+
+    /// With the PriorityClass session pods run at. It has to exist already: the chart doesn't create it.
+    pub fn with_priority_class(mut self, class: String) -> Self {
+        self.priority_class = Some(class);
+        self
     }
 
     /// With the tool store's installer (ADR 12).
@@ -143,6 +153,7 @@ fn sandbox(
     spec: &PlacementSpec,
     service_account: &str,
     pull_policy: &str,
+    priority_class: Option<&str>,
     store_claim: Option<&str>,
 ) -> serde_json::Value {
     let mut env: Vec<_> = spec
@@ -191,7 +202,7 @@ fn sandbox(
     if let Some(from) = &spec.clone_from {
         claim["dataSource"] = json!({"kind": "PersistentVolumeClaim", "name": claim_name(from)});
     }
-    json!({
+    let mut sandbox = json!({
         "apiVersion": "agents.x-k8s.io/v1beta1",
         "kind": "Sandbox",
         "metadata": {"name": sandbox_name(&spec.session_id), "labels": spec.labels},
@@ -239,7 +250,11 @@ fn sandbox(
             },
             "volumeClaimTemplates": [{"metadata": {"name": "workdir"}, "spec": claim}],
         },
-    })
+    });
+    if let Some(class) = priority_class {
+        sandbox["spec"]["podTemplate"]["spec"]["priorityClassName"] = json!(class);
+    }
+    sandbox
 }
 
 /// Whether a Sandbox is set to run its pod: not suspended (`Running` is the default), and not being deleted.
@@ -260,6 +275,7 @@ impl PlacementBackend for AgentSandbox {
             spec,
             &self.service_account,
             &self.pull_policy,
+            self.priority_class.as_deref(),
             self.tool_store.as_ref().map(|installer| installer.claim()),
         );
         self.api
@@ -571,7 +587,8 @@ mod tests {
             clone_from: clone_from.map(str::to_owned),
         };
         let claim = |spec: &PlacementSpec| {
-            sandbox(spec, "session", "IfNotPresent", None)["spec"]["volumeClaimTemplates"][0]["spec"]
+            sandbox(spec, "session", "IfNotPresent", None, None)["spec"]["volumeClaimTemplates"][0]
+                ["spec"]
                 .clone()
         };
         let copied = claim(&spec(Some("0194f0a2-0000-7000-8000-0000000000aa")));
@@ -614,7 +631,8 @@ mod tests {
             clone_from: None,
         };
         let pod = |store| {
-            sandbox(&spec, "session", "IfNotPresent", store)["spec"]["podTemplate"]["spec"].clone()
+            sandbox(&spec, "session", "IfNotPresent", None, store)["spec"]["podTemplate"]["spec"]
+                .clone()
         };
 
         let with = pod(Some("sloppod-tool-store"));
@@ -658,5 +676,30 @@ mod tests {
                 {"name": "sloppod-token", "mountPath": TOKEN_DIR, "readOnly": true},
             ])
         );
+    }
+
+    /// Session pods run at the configured PriorityClass, and at none (the cluster's default) without one.
+    #[test]
+    fn a_session_pod_runs_at_the_configured_priority_class() {
+        let spec = PlacementSpec {
+            session_id: "0194f0a2-0000-7000-8000-000000000000".into(),
+            image: "session:1".into(),
+            labels: Default::default(),
+            env: Vec::new(),
+            cpu: None,
+            memory: None,
+            storage_size: "30Gi".into(),
+            storage_class: None,
+            clone_from: None,
+        };
+        let pod = |class| {
+            sandbox(&spec, "session", "IfNotPresent", class, None)["spec"]["podTemplate"]["spec"]
+                .clone()
+        };
+        assert_eq!(
+            pod(Some("sloppod-sessions"))["priorityClassName"],
+            json!("sloppod-sessions")
+        );
+        assert_eq!(pod(None).get("priorityClassName"), None);
     }
 }

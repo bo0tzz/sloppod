@@ -122,6 +122,10 @@ spec:
             - name: SLOPPOD_SESSION_MEMORY
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.session.priorityClassName }}
+            - name: SLOPPOD_SESSION_PRIORITY_CLASS
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.session.directHosts }}
             - name: SLOPPOD_DIRECT_HOSTS
               value: {{ join "," . | quote }}
@@ -286,6 +290,9 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

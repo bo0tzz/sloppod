@@ -231,6 +231,16 @@ jobs:
             fi
             grep -q "blobs.s3.bucket and blobs.s3.existingSecret are required" <<< "$out"
           done
+      # Pod priorities: the runtime pod's and session pods' PriorityClass when set, and nothing when not.
+      - name: The chart sets priority classes only when asked
+        run: |
+          base="--set database.existingSecret=db --set masterKey.existingSecret=key --set blobs.s3.bucket=b --set blobs.s3.existingSecret=s3"
+          out=$(helm template charts/sloppod $base)
+          if grep -q 'priorityClassName\|SLOPPOD_SESSION_PRIORITY_CLASS' <<< "$out"; then exit 1; fi
+          out=$(helm template charts/sloppod $base --set priorityClassName=runtime-high \
+            --set session.priorityClassName=sessions)
+          grep -q 'priorityClassName: "runtime-high"' <<< "$out"
+          grep -A1 'name: SLOPPOD_SESSION_PRIORITY_CLASS' <<< "$out" | grep -q 'value: "sessions"'
       # The dashboards' JSON and the rules' names are checked by the runtime's tests (#563); this renders them.
       - name: The chart renders its dashboards and alert rules
         run: |

@@ -246,6 +246,10 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_SESSION_MEMORY", default_value = "4Gi")]
     pub session_memory: Option<String>,
 
+    /// The PriorityClass every session pod runs at. It has to exist already.
+    #[arg(long, env = "SLOPPOD_SESSION_PRIORITY_CLASS")]
+    pub session_priority_class: Option<String>,
+
     /// 32 bytes, base64: encrypts stored credentials (ADR 21). Losing it makes them unreadable.
     #[arg(long, env = "SLOPPOD_SECRET_KEY", hide_env_values = true)]
     pub secret_key: String,

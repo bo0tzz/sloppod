@@ -199,6 +199,9 @@ async fn main() -> anyhow::Result<()> {
         config.session_image_pull_policy.clone(),
         pods.clone(),
     );
+    if let Some(class) = &config.session_priority_class {
+        placement = placement.with_priority_class(class.clone());
+    }
     if let (Some(claim), Some(cache_claim)) =
         (&config.tool_store_claim, &config.tool_store_cache_claim)
     {
