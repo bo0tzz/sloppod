@@ -4,6 +4,7 @@
 //! ends with some.
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -87,15 +88,28 @@ pub async fn trees(
     workdir: &Path,
 ) -> Option<(BTreeMap<PathBuf, bool>, bool)> {
     let mut repos = children(workdir).ok()?;
-    // Other repositories the session was given are cloned at `repos/<owner>/<name>`, and a session without a
-    // repository clones into `work`; neither may exist.
-    for owner in children(&workdir.join(REPOS)).unwrap_or_default() {
-        repos.extend(children(&owner).unwrap_or_default());
+    let mut complete = true;
+    // Other repositories the session was given are cloned at `repos/<owner>/<name>` (older workspaces have some at
+    // `repos/<name>`), and a session without a repository clones into `work`. Either may be missing; one that can't be
+    // read may hide work, so the report isn't complete.
+    let mut below = |dir: &Path| match children(dir) {
+        Ok(found) => found,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Vec::new(),
+        Err(_) => {
+            complete = false;
+            Vec::new()
+        }
+    };
+    let given = below(&workdir.join(REPOS));
+    for owner in &given {
+        if owner.is_dir() && !owner.join(".git").exists() {
+            repos.extend(below(owner));
+        }
     }
-    repos.extend(children(&workdir.join(WORK)).unwrap_or_default());
+    repos.extend(given);
+    repos.extend(below(&workdir.join(WORK)));
     repos.retain(|path| path.join(".git").exists());
     repos.sort();
-    let mut complete = true;
     // A worktree directly under `workdir` is listed by its repository too.
     let mut trees = BTreeMap::new();
     for repo in repos {
@@ -109,10 +123,9 @@ pub async fn trees(
 
 /// The entries of `dir`.
 fn children(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
-    Ok(std::fs::read_dir(dir)?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .collect())
+    std::fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect()
 }
 
 /// The repository's worktrees, each with whether it's the main one (which git lists first); `None` when git can't
@@ -351,7 +364,7 @@ mod tests {
 
         let workdir = root.join("workspace");
         std::fs::create_dir_all(&workdir).unwrap();
-        for path in ["repos/o/r", "work/w", "tmp/scratch"] {
+        for path in ["repos/o/r", "repos/flat", "work/w", "tmp/scratch"] {
             let dest = workdir.join(path);
             run(
                 &root,
@@ -364,8 +377,21 @@ mod tests {
         let env = env();
         assert_eq!(
             summary(&report(&env, &workdir).await),
-            [("repos/o/r", false, 1), ("work/w", false, 1)]
+            [
+                ("repos/flat", false, 1),
+                ("repos/o/r", false, 1),
+                ("work/w", false, 1)
+            ]
         );
+
+        // An owner's directory that can't be read may hide work (unless the tests run as root, who reads it anyway).
+        use std::os::unix::fs::PermissionsExt;
+        let owner = workdir.join("repos/o");
+        std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&owner).is_err() {
+            assert!(!report(&env, &workdir).await.complete);
+        }
+        std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 
