@@ -45,10 +45,13 @@ until_ok() {
 }
 forwarder=
 forward() {
-  [[ -n $forwarder ]] && kill "$forwarder" 2>/dev/null || true
-  k port-forward svc/sloppod "$port:8080" >/dev/null 2>&1 &
+  if [[ -n $forwarder ]]; then
+    kill "$forwarder" 2>/dev/null || true
+    wait "$forwarder" 2>/dev/null || true
+  fi
+  kubectl --context "$ctx" -n sloppod port-forward svc/sloppod "$port:8080" >/dev/null 2>&1 &
   forwarder=$!
-  until_ok 'get me' 60 || fail "the runtime isn't answering"
+  until_ok 'kill -0 $forwarder && get me' 60 || fail "the runtime isn't answering"
 }
 trap '[[ -n $forwarder ]] && { kill $forwarder 2>/dev/null || true; }' EXIT
 
@@ -116,6 +119,12 @@ envoy_config() {
     jq -cS '{annotations: (.metadata.annotations // {} | with_entries(select(.key | startswith("cec.cilium.io")))),
       spec: (.spec | .resources |= map(select(."@type" | endswith(".Secret") | not)))}'
 }
+# The listeners' certificate, which each write issues anew: it changes only when a runtime writes the config.
+envoy_cert() {
+  k get ciliumenvoyconfig sloppod-egress -o json |
+    jq -r '.spec.resources[] | select(."@type" | endswith(".Secret")) | .tls_certificate.certificate_chain.inline_string' |
+    sha256sum
+}
 
 step "install $from"
 # The tool store's volumes, as deploy.sh makes them.
@@ -129,13 +138,14 @@ until_ok envoy_config 120 || fail "the runtime didn't write the shared CiliumEnv
 envoy_before=$(envoy_config)
 
 step "upgrade to ${to:-this commit}"
+cert=$(envoy_cert)
 if [[ -n $to ]]; then
   install_commit "$to"
 else
   "$here/deploy.sh"
 fi
 echo "services: $(services)"
-until_ok envoy_config 120 || fail "the shared CiliumEnvoyConfig is gone"
+until_ok '[[ $(envoy_cert) != "$cert" ]]' 120 || fail "the newer runtime didn't write the shared CiliumEnvoyConfig"
 if [[ $(envoy_config) == "$envoy_before" ]]; then
   echo "the shared CiliumEnvoyConfig has the same shape in both"
 else
@@ -170,12 +180,13 @@ if [[ -z $to ]]; then
   # github.com goes through the session's Envoy listener, so its refusal comes from the authorizer, with a 403; Envoy
   # answers 503 when it can't reach one. Granted on the newer release, so the earlier one finds it in place.
   post "sessions/$id/grants" '{"capability": "github"}' >/dev/null
-  curl_github='host=github.com; curl -sS -X POST -o /dev/null -w "status=%{http_code}" --retry 10 --retry-delay 3 --retry-all-errors --max-time 15 "https://$host/e2e/repo"; echo " exit=$?"'
+  curl_github='host=github.com; curl -sS -X POST -w " status=%{http_code}" --retry 10 --retry-delay 3 --retry-all-errors --max-time 15 "https://$host/e2e/repo"; echo " exit=$?"'
   egress() {
     "$ctlbin" wait "$id" --timeout 300
     out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'authz {result}' "$(bash_tool "$curl_github")")" --allow)
     echo "$out" | tail -3
-    grep -q 'status=403' <<<"$out"
+    # The github policy's refusal, not the generic one a listener that names no session gets.
+    grep -q 'status=403' <<<"$out" && grep -q 'POST /e2e/repo on github.com is refused' <<<"$out"
   }
   answers() {
     "$ctlbin" wait "$id" --timeout 300
@@ -195,6 +206,7 @@ if [[ ${SLOPPOD_ROLLBACK_FORGET_MIGRATIONS:-} == 1 ]]; then
 fi
 
 step "roll back to $from"
+cert=$(envoy_cert)
 h rollback sloppod 1 --wait --timeout 5m || fail "the rollback failed; the runtime: $(k logs deploy/sloppod --tail 50 2>&1)"
 k rollout status deploy/sloppod --timeout 5m || fail "the earlier runtime didn't get ready"
 [[ $(runtime_image) == "ghcr.io/bo0tzz/sloppod:$from" ]] || fail "the runtime runs $(runtime_image)"
@@ -205,8 +217,9 @@ echo "services: $services_after"
 [[ $services_after == "$services_before" ]] || fail "the Services differ from the earlier revision's: $services_before"
 
 step "the earlier runtime writes the shared CiliumEnvoyConfig in its own shape"
-# A runtime from #755 on writes it once the newer replica's lease lapses, within about 20 seconds.
-until_ok '[[ $(envoy_config) == "$envoy_before" ]]' 120 ||
+# A runtime from #755 on writes it once the newer replica's lease lapses, within about 20 seconds. A new certificate
+# says it was written since the rollback, so the shape checked is the earlier runtime's write, not what the newer left.
+until_ok '[[ $(envoy_cert) != "$cert" && $(envoy_config) == "$envoy_before" ]]' 120 ||
   fail "the shared CiliumEnvoyConfig isn't in the earlier runtime's shape: $(envoy_config)"
 
 step "the earlier chart's Helm test"
