@@ -69,14 +69,15 @@
       </FileChip>
       {#if !file.upload && !file.error}
         <div
-          class="bg-primary absolute bottom-0 left-0 h-0.5 rounded-full transition-[width]"
-          style:width="{percent(file)}%"
+          class="bg-light-200 absolute inset-x-1 bottom-0 h-0.5 overflow-hidden rounded-full"
           role="progressbar"
           aria-label="Uploading {file.name}"
           aria-valuenow={percent(file)}
           aria-valuemin={0}
           aria-valuemax={100}
-        ></div>
+        >
+          <div class="bg-primary h-full transition-[width]" style:width="{percent(file)}%"></div>
+        </div>
       {/if}
     </li>
   {/each}

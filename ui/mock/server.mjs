@@ -2612,7 +2612,7 @@ async function readBody(req) {
 const uploaded = new Map();
 const MAX_UPLOAD_BYTES = 25 << 20;
 const MAX_UPLOADS_PER_MESSAGE = 10;
-/** Set by `/_mock/fail-next-upload`: the next upload fails as a dropped connection would. */
+/** Set by `/_mock/fail-next-upload`: the next upload fails. */
 let failNextUpload = false;
 
 /** Like the runtime: takes a file's bytes, refusing one over the cap as soon as the body passes it. */
@@ -2621,8 +2621,8 @@ async function upload(req, res, url, session) {
   if (!name) return json(res, 400, { error: { code: 'invalid', message: 'a file needs a name' } });
   if (failNextUpload) {
     failNextUpload = false;
-    req.socket.destroy();
-    return;
+    for await (const _ of req);
+    return json(res, 502, { error: { code: 'unavailable', message: 'the upload was cut off' } });
   }
   let size = 0;
   for await (const chunk of req) {
