@@ -20,6 +20,8 @@ struct Replica {
     hub: Arc<Hub>,
     links: Arc<Links>,
     port: u16,
+    /// The test's turn among those running at once ([`three`]), held by its first replica.
+    _turn: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 async fn replica(db: &PgPool, ca: &sloppod_enforcer::tls::Ca, ip: &str, port: u16) -> Replica {
@@ -48,6 +50,7 @@ async fn replica(db: &PgPool, ca: &sloppod_enforcer::tls::Ca, ip: &str, port: u1
         hub,
         links,
         port,
+        _turn: None,
     }
 }
 
@@ -78,9 +81,15 @@ async fn two(db: &PgPool) -> (Replica, Replica, Uuid) {
 
 /// Replicas `a` (owning a session), `b` and `c`, and the session.
 async fn three(db: &PgPool) -> (Replica, Replica, Replica, Uuid) {
+    // Each test takes up to five of the twenty connections every `sqlx::test` in the process shares, and its replicas
+    // call each other while holding some: a few at a time, or tests running at once starve each other of them.
+    static TURNS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(3)));
+    let turn = TURNS.clone().acquire_owned().await.unwrap();
     let ca = sloppod_enforcer::tls::Ca::ephemeral().unwrap();
     let port = port().await;
-    let a = replica(db, &ca, "127.0.0.1", port).await;
+    let mut a = replica(db, &ca, "127.0.0.1", port).await;
+    a._turn = Some(turn);
     let b = replica(db, &ca, "127.0.0.2", port).await;
     let c = replica(db, &ca, "127.0.0.3", port).await;
     let s = sloppod_db::test_util::session(db, "dev").await;
