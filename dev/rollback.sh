@@ -53,7 +53,16 @@ forward() {
   forwarder=$!
   until_ok 'kill -0 $forwarder && get me' 60 || fail "the runtime isn't answering"
 }
-trap '[[ -n $forwarder ]] && { kill $forwarder 2>/dev/null || true; }' EXIT
+forgotten=
+# Puts back the migrations forgotten for the rollback (SLOPPOD_ROLLBACK_FORGET_MIGRATIONS), on the way forward or out:
+# their tables are still there, so the newer release running them again would fail.
+remember_migrations() {
+  [[ -n $forgotten ]] || return 0
+  k exec deploy/postgres -- psql -U sloppod -v ON_ERROR_STOP=1 -1 \
+    -c "insert into _sqlx_migrations select * from _sqlx_migrations_forgotten" -c "drop table _sqlx_migrations_forgotten"
+  forgotten=
+}
+trap '[[ -n $forwarder ]] && { kill $forwarder 2>/dev/null || true; }; remember_migrations' EXIT
 
 # Whether both images of a commit are on ghcr.io (publish.yml pushes them once main's CI passes).
 published() {
@@ -70,16 +79,34 @@ have_commit() { git -C "$root" cat-file -e "$1^{commit}" 2>/dev/null || git -C "
 step "the commits"
 from=${SLOPPOD_ROLLBACK_FROM:-}
 if [[ -z $from ]]; then
-  # HEAD's first parent: on a pull request CI checks out its merge into main, whose first parent is main's tip. Main's
-  # newest commits may not be published yet, so it goes back until one is.
-  for commit in $(git -C "$root" rev-list --first-parent --max-count 30 HEAD^1); do
-    if published "$commit"; then
-      from=$commit
-      break
-    fi
-    echo "$commit has no published images"
+  # Where main's history starts for this commit: on a pull request CI checks out its merge into main, whose first
+  # parent is main's tip; elsewhere, where the branch left main (or main's commit before HEAD, when HEAD is on main).
+  if [[ ${GITHUB_EVENT_NAME:-} == pull_request ]]; then
+    start=$(git -C "$root" rev-parse HEAD^1)
+  else
+    git -C "$root" fetch -q origin main
+    start=$(git -C "$root" merge-base HEAD FETCH_HEAD)
+    [[ $start != "$(git -C "$root" rev-parse HEAD)" ]] || start=$(git -C "$root" rev-parse HEAD^1)
+  fi
+  # Main's newest commits may not be published yet, so it goes back along main until one is, deepening a shallow
+  # checkout (CI's) as it goes.
+  checked=0
+  while [[ -z $from ]]; do
+    commits=$(git -C "$root" rev-list --first-parent "$start" | tail -n +$((checked + 1)))
+    for commit in $commits; do
+      checked=$((checked + 1))
+      if published "$commit"; then
+        from=$commit
+        break
+      fi
+      echo "$commit has no published images"
+    done
+    [[ -z $from ]] || break
+    [[ $(git -C "$root" rev-parse --is-shallow-repository) == true ]] ||
+      fail "no commit of main's before $start has published images; set SLOPPOD_ROLLBACK_FROM"
+    ((checked < 300)) || fail "none of main's last 300 commits has published images; set SLOPPOD_ROLLBACK_FROM"
+    git -C "$root" fetch -q --depth $((checked + 50)) origin "$start"
   done
-  [[ -n $from ]] || fail "none of HEAD's last 30 first parents has published images; set SLOPPOD_ROLLBACK_FROM"
 fi
 published "$from" || fail "$from has no published images"
 have_commit "$from"
@@ -203,8 +230,8 @@ fi
 if [[ ${SLOPPOD_ROLLBACK_FORGET_MIGRATIONS:-} == 1 ]]; then
   step "forget the newer release's migrations"
   known=$(git -C "$root" ls-tree --name-only "$from" crates/db/migrations/ | sed -E 's|.*/([0-9]+)_.*|\1|' | sort -n | tail -1)
-  # Kept aside, and put back before rolling forward: the tables are still there, so running them again would fail.
-  k exec deploy/postgres -- psql -U sloppod -v ON_ERROR_STOP=1 -c "create table _sqlx_migrations_forgotten as select * from _sqlx_migrations where version > $known" \
+  forgotten=1
+  k exec deploy/postgres -- psql -U sloppod -v ON_ERROR_STOP=1 -1 -c "create table _sqlx_migrations_forgotten as select * from _sqlx_migrations where version > $known" \
     -c "delete from _sqlx_migrations where version > $known returning version, description"
 fi
 
@@ -238,10 +265,7 @@ if [[ -n $id ]]; then
 fi
 
 step "roll forward again"
-if [[ ${SLOPPOD_ROLLBACK_FORGET_MIGRATIONS:-} == 1 ]]; then
-  k exec deploy/postgres -- psql -U sloppod -v ON_ERROR_STOP=1 -c "insert into _sqlx_migrations select * from _sqlx_migrations_forgotten" \
-    -c "drop table _sqlx_migrations_forgotten"
-fi
+remember_migrations
 if [[ -n $to ]]; then
   install_commit "$to"
 else
