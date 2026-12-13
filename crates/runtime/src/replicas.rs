@@ -108,9 +108,13 @@ pub async fn heartbeat(db: PgPool, id: Uuid, address: Option<IpAddr>, hub: Arc<H
 
 /// Deletes the replica's row as it stops, so what it held is free at once.
 pub async fn deregister(db: &PgPool, id: Uuid) {
-    // After any writing of the row again that's under way, and before any queued: none writes it after this.
-    let _registering = tokio::time::timeout(STOPPING_WAIT, REGISTERING.lock()).await;
+    // A writing of the row again still queued writes nothing from here; one under way is waited for, and if it doesn't
+    // finish in time the row is left to lapse, since it could land after the delete.
     DEREGISTERED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let Ok(_registering) = tokio::time::timeout(STOPPING_WAIT, REGISTERING.lock()).await else {
+        tracing::warn!(replica = %id, "writing the runtime replica's row again is still under way; it lapses with its heartbeat");
+        return;
+    };
     match tokio::time::timeout(STOPPING_WAIT, replicas::deregister(db, id)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
