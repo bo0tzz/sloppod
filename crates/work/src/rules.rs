@@ -84,6 +84,9 @@ pub struct Item {
     pub settled_at: Option<DateTime<Utc>>,
     /// The date it waits for, if it's blocked until one.
     pub until: Option<DateTime<Utc>>,
+    /// Its state, or one of its links, is one this release doesn't know: a newer release wrote it before a rollback.
+    /// Its state is read as open then, and the rules leave it as it is ([`Graph::known`]).
+    pub unknown: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -218,6 +221,13 @@ impl Graph {
         self.children(id).next().is_some()
     }
 
+    /// Whether this release knows what the rules settle the item by: its state, its links and its parts' states. One it
+    /// doesn't, a newer release wrote, and settling it could undo what that release set.
+    pub fn known(&self, id: Uuid) -> bool {
+        self.items.get(&id).is_some_and(|item| !item.unknown)
+            && self.children(id).all(|child| !child.unknown)
+    }
+
     /// The item's completing links that still count: a completing link that was abandoned doesn't finish the item.
     fn completing(&self, id: Uuid) -> impl Iterator<Item = &Link> {
         self.links.iter().filter(move |link| {
@@ -278,6 +288,9 @@ impl Graph {
         let Some(item) = self.items.get(&id) else {
             return State::Open;
         };
+        if !self.known(id) {
+            return item.state;
+        }
         if item.state == State::Dropped {
             return State::Dropped;
         }
@@ -312,6 +325,7 @@ impl Graph {
         self.items
             .get(&id)
             .is_some_and(|item| item.state != State::Dropped)
+            && self.known(id)
             && (self.finished(id) || self.worked_on(id))
     }
 
@@ -503,6 +517,7 @@ mod tests {
             automatic: false,
             settled_at: None,
             until: None,
+            unknown: false,
         }
     }
 
@@ -616,6 +631,29 @@ mod tests {
         assert_eq!(was_finished.settle(id(1)), Open);
         was_finished.items.get_mut(&id(1)).unwrap().state = Active;
         assert_eq!(was_finished.settle(id(1)), Open);
+    }
+
+    #[test]
+    fn the_rules_leave_alone_an_item_a_newer_release_wrote() {
+        let pr = link(1, PullRequest, Completes, Finished);
+        // Its own state or a link unknown: read as open, but not settled from there.
+        let mut own = Graph::new(vec![item(1, None, Open, 1.0)], vec![], vec![pr.clone()]);
+        own.items.get_mut(&id(1)).unwrap().unknown = true;
+        assert_eq!(own.settle(id(1)), Open);
+        assert!(!own.derived(id(1)));
+        own.resettle(id(1));
+        assert_eq!(own.items[&id(1)].state, Open);
+        // A part's state unknown: the parent, done by hand, isn't opened again by it.
+        let mut parent = item(1, None, Done, 1.0);
+        parent.automatic = true;
+        let mut part = item(2, Some(1), Open, 1.0);
+        part.unknown = true;
+        let graph = Graph::new(vec![parent, part], vec![], vec![]);
+        assert_eq!(graph.settle(id(1)), Done);
+        // Known, the same graph opens it.
+        let mut known = graph.clone();
+        known.items.get_mut(&id(2)).unwrap().unknown = false;
+        assert_eq!(known.settle(id(1)), Open);
     }
 
     #[test]

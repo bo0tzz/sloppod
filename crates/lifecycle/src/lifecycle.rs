@@ -2279,7 +2279,7 @@ mod tests {
     fn only_a_work_session_long_idle_is_asked_about_its_commands() {
         let now = chrono::Utc::now();
         let mut session = db::SessionRow::for_test(Uuid::new_v4(), "dev");
-        session.phase = "idle".to_owned();
+        session.phase = sloppod_protocol::api::Phase::Idle;
         session.active_at = now - chrono::Duration::hours(1);
         assert!(due_to_ask_about_commands(&session, now));
         // Not while recently active, nor in a turn, nor a reviewer, which is parked when stuck instead.
@@ -2287,7 +2287,7 @@ mod tests {
         recent.active_at = now - chrono::Duration::minutes(10);
         assert!(!due_to_ask_about_commands(&recent, now));
         let mut working = session.clone();
-        working.phase = "working".to_owned();
+        working.phase = sloppod_protocol::api::Phase::Working;
         assert!(!due_to_ask_about_commands(&working, now));
         let mut reviewer = session;
         reviewer.kind = sloppod_protocol::api::SessionKind::Review;
@@ -2306,7 +2306,7 @@ mod tests {
         let now = Utc::now();
         let session = |phase: Phase, quiet_minutes: i64| {
             let mut row = db::SessionRow::for_test(Uuid::now_v7(), "dev");
-            row.phase = phase.as_str().to_owned();
+            row.phase = phase;
             row.active_at = now - Duration::minutes(quiet_minutes);
             row
         };
@@ -2343,7 +2343,7 @@ mod tests {
         let now = Utc::now();
         let session = |nudged: Option<&str>, quiet_minutes: i64| {
             let mut row = db::SessionRow::for_test(Uuid::now_v7(), "dev");
-            row.phase = Phase::Idle.as_str().to_owned();
+            row.phase = Phase::Idle;
             row.active_at = now - Duration::minutes(quiet_minutes);
             row.image_nudged = nudged.map(str::to_owned);
             row

@@ -650,7 +650,7 @@ pub mod memory {
             }
             let mut sessions = self.sessions.lock().unwrap();
             Ok(Fenced::Written(sessions.get_mut(&id).map(|row| {
-                row.phase = phase.as_str().to_owned();
+                row.phase = phase;
                 row.clone()
             })))
         }

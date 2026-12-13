@@ -287,7 +287,7 @@ async fn read(state: &AppState) -> anyhow::Result<Readings> {
     let quotas = crate::quota::all(&state.db, Utc::now()).await?;
     let mut in_turn: HashMap<Uuid, u64> = HashMap::new();
     for session in db::active_sessions(&state.db).await? {
-        if session.phase != "working" {
+        if session.phase != sloppod_protocol::api::Phase::Working {
             continue;
         }
         if let Some(account) = account(state, &session).await? {

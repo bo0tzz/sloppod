@@ -225,22 +225,23 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   The previous release still has the renamed definitions.
   A grant of the new built-in `branch` finds no definition of that name there (not tried).
 - **Rows the newer release wrote.**
-  Enum-like columns are text, and most are read leniently.
-  These ones aren't:
-  - `sessions.kind` and `sessions.review` are read strictly.
-    A query fails whole when a row it returns has an unknown value.
-    On an active session, that includes the sweep that claims the sessions nobody owns (ADR 38), at startup and every minute: the runtime still serves, but it doesn't place their pods or restore their queues, questions or limits.
-    Startup carries on to resume approved proposals and merge watches.
-    The periodic reconcile fails the same way each time.
-  - An unknown `sessions.phase` is read as `starting`, and the sweep places that session's pod when nobody owns it.
-  - An unknown work-item state is read as `open`.
-    A link with an unknown kind, role or status is dropped.
-    So settling an item can overwrite a state the newer release set.
-  - `proposals.status`, `work_items.wrapped_up` and `push_rechecks.pulls` fail the list that reads them, but not startup.
+  Enum-like columns are text.
+  Since the release that added `db::Readable`, the runtime reads values it doesn't know in them like this:
+  - A session whose `kind`, `review` or `phase` it doesn't know is left out of the lists of sessions, with a warning that names it.
+    So the sweep that claims the sessions nobody owns (ADR 38) and the periodic reconcile carry on with the others, and leave that session alone: an unknown phase is no longer read as `starting`, which placed its pod.
+    Read on its own (opening it, its pod calling in), such a session is an error for that session only.
+    Where leaving it out would act on it wrongly, the list fails instead: deleting a session with such a sub-session, and the storage page, which would show its volume as nobody's.
+    A purge doesn't claim it.
+  - A proposal whose `status` it doesn't know is left out of the lists of proposals the same way.
+  - A work item whose state it doesn't know, or that has a link whose kind, role or status it doesn't know, is shown with the state it has stored.
+    The rules don't settle it automatically, nor the item it's part of, so nothing overwrites the state the newer release set.
+    (They read an unknown state as `open` only to judge the items around it, such as what it blocks.)
+  - `work_items.wrapped_up` and `push_rechecks.pulls` fail the list that reads them, but not startup.
   - A proposal of a kind the previous release doesn't know stays approved, and nothing carries it out.
   - Everything else is read as raw JSON, or falls back to a default.
 
-  So the previous release survives rows written by the newer one only while the newer one adds no new values to these columns.
+  A release before that one fails every list of sessions on an unknown `kind` or `review` (the sweep that claims the sessions nobody owns then doesn't place their pods or restore their queues, questions or limits), reads an unknown phase as `starting`, settles work items over states it doesn't know, and fails the list of proposals on an unknown status.
+  So a rollback to such a release survives rows written by the newer one only while the newer one adds no new values to these columns.
 - **Transcripts on the blob store** (`20261210020500_transcript_segments`).
   A release before it reads a transcript file's row as the whole file, while from this release on the row holds only the tail not yet moved onto the bucket.
   Rolled back past it, a resumed session would get only that tail, and the older runtime's resync would replace the row without resetting `sealed`, so a roll forward again would read the bucket's segments and the whole file after them.

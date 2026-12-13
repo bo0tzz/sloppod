@@ -3898,3 +3898,120 @@ async fn a_request_for_changes_holds_only_the_version_the_user_saw(db: PgPool) {
         .unwrap();
     assert!(db::open_change_request(&db, other).await.unwrap().is_none());
 }
+
+/// After a rollback, the previous release reads rows a newer one wrote (docs/deploy.md, "Rolling back"): a session of a
+/// kind, review policy or phase it doesn't know is left out of the lists, rather than failing them for every other
+/// session, or being read as a phase the runtime would act on (`starting` places its pod).
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn lists_skip_a_session_a_newer_release_wrote(db: PgPool) {
+    let known = session(&db, "dev").await;
+    let mut newer = Vec::new();
+    for (column, value) in [
+        ("kind", "planner"),
+        ("review", "sometimes"),
+        ("phase", "hibernating"),
+    ] {
+        let id = session(&db, "dev").await;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update sessions set {column} = $2 where id = $1"
+        )))
+        .bind(id)
+        .bind(value)
+        .execute(&db)
+        .await
+        .unwrap();
+        newer.push(id);
+    }
+
+    let ids = |rows: Vec<db::SessionRow>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
+    assert_eq!(ids(db::active_sessions(&db).await.unwrap()), vec![known]);
+    // The sweep that claims sessions nobody owns (ADR 38) carries on with the others.
+    let unowned = crate::owners::unowned(&db, Utc::now() + Duration::minutes(1))
+        .await
+        .unwrap();
+    assert_eq!(ids(unowned), vec![known]);
+    // `list_sessions` lists work sessions, so the one of another kind isn't in it anyway.
+    assert_eq!(
+        ids(db::list_sessions(&db, "dev").await.unwrap()),
+        vec![known]
+    );
+    // Read on its own, such a session is an error for that session only.
+    for &id in &newer {
+        assert!(db::get_session(&db, id).await.is_err());
+    }
+    assert!(db::get_session(&db, known).await.unwrap().is_some());
+    // Where leaving one out would act on it wrongly, the list fails instead: its volume would look like nobody's, or
+    // deleting its parent would leave it running.
+    let mut all = newer.clone();
+    all.push(known);
+    assert!(db::sessions_by_id(&db, &all).await.is_err());
+    let parent = session(&db, "dev").await;
+    sqlx::query("update sessions set parent_id = $1 where id = $2")
+        .bind(parent)
+        .bind(newer[2])
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(db::descendants(&db, parent).await.is_err());
+    // A purge doesn't claim one, which would leave it neither restorable nor purged.
+    sqlx::query("update sessions set deleted_at = now() - interval '30 days' where id = any($1)")
+        .bind(&all)
+        .execute(&db)
+        .await
+        .unwrap();
+    let claimed = db::claim_purges(&db, Duration::days(7), None)
+        .await
+        .unwrap();
+    assert_eq!(ids(claimed), vec![known]);
+    let unclaimed: i64 = sqlx::query_scalar(
+        "select count(*) from sessions where id = any($1) and purge_started_at is null",
+    )
+    .bind(&newer)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(unclaimed, 3);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn lists_skip_a_proposal_whose_status_a_newer_release_wrote(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let known = db::insert_proposal(
+        &db,
+        s,
+        "github.pr.create",
+        ProposalStatus::Pending,
+        &json!({}),
+    )
+    .await
+    .unwrap()
+    .id;
+    let newer = db::insert_proposal(
+        &db,
+        s,
+        "github.pr.create",
+        ProposalStatus::Pending,
+        &json!({}),
+    )
+    .await
+    .unwrap()
+    .id;
+    sqlx::query("update proposals set status = 'deferred' where id = $1")
+        .bind(newer)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let listed = db::list_proposals(&db, "dev", None, None).await.unwrap();
+    assert_eq!(listed.iter().map(|p| p.id).collect::<Vec<_>>(), vec![known]);
+    assert!(db::get_proposal(&db, newer).await.is_err());
+}
+
+#[test]
+fn an_unknown_phase_is_an_error() {
+    assert_eq!("parked".parse::<Phase>(), Ok(Phase::Parked));
+    assert!("hibernating".parse::<Phase>().is_err());
+    for phase in Phase::ALL {
+        assert_eq!(phase.as_str().parse::<Phase>(), Ok(*phase));
+    }
+}
