@@ -269,9 +269,9 @@ impl Hub {
         };
         let forwarded = FORWARDED.try_with(|s| *s == id).unwrap_or(false);
         for _ in 0..TRIES {
-            if self.holds(id).await {
-                return Ok(SessionHandle::Local);
-            }
+            let held = self.holds(id).await;
+            // The lease as the database has it: another replica may have taken the session over from this one, whose
+            // entry hears of that only at its next write.
             let owner = self
                 .store
                 .session_owner(id)
@@ -294,6 +294,7 @@ impl Hub {
                         session: id,
                     }));
                 }
+                _ if held => return Ok(SessionHandle::Local),
                 _ => match self.claim_for_call(id).await {
                     Ok(()) => return Ok(SessionHandle::Local),
                     Err(e) if owned_elsewhere(&e) => continue,

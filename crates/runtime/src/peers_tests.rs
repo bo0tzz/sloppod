@@ -374,7 +374,7 @@ async fn a_ui_on_another_replica_gets_the_open_questions_again_from_the_new_owne
 async fn a_ui_on_the_old_owner_follows_the_session_to_a_replica_that_took_it_over(db: PgPool) {
     let (a, b, _, s) = three(&db).await;
     announce_claims(&db, &b, &a).await;
-    let (mut ui, _) = ui(&a, s).await;
+    let (mut ui, outlet) = ui(&a, s).await;
     a.hub.record(s, chunk("1")).await;
     assert_eq!(next(&mut ui, chunk_text).await, "1");
     // Another replica takes the session over, as one an old supervisor links to does; the old owner, which writes
@@ -386,4 +386,15 @@ async fn a_ui_on_the_old_owner_follows_the_session_to_a_replica_that_took_it_ove
     for want in ["2", "3"] {
         assert_eq!(next(&mut ui, chunk_text).await, want);
     }
+    // A question the new owner asks shows on the UI, and the UI's answer, given on the old owner, reaches it.
+    let questions = json!([{"question": "Which backoff?", "options": [{"label": "Exponential"}, {"label": "Fixed"}]}]);
+    b.hub.ask(s, questions).await.unwrap();
+    let request = next(&mut ui, |message| {
+        (message["method"] == "elicitation/create").then(|| message["id"].as_i64().unwrap())
+    })
+    .await;
+    let (_, pid) = outlet.answered(request).await.unwrap();
+    let answer = json!({"action": "accept", "content": {"question_0": "Fixed"}});
+    a.hub.answer_permission(s, pid, Ok(answer), "a test").await;
+    assert_eq!(b.hub.open_questions(s).await, 0);
 }
