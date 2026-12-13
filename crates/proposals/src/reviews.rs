@@ -265,6 +265,27 @@ fn stall(ended: Option<&TurnEnd>, retries: u32, nudged: bool, timed_out: bool) -
     }
 }
 
+/// Whether round `round` of `proposal` is over as stored: it has a verdict, or the proposal left review or is gone. A
+/// failed read says it isn't, to look again at the next check.
+async fn round_over(state: &AppState, proposal: Uuid, round: i32) -> bool {
+    match tokio::try_join!(
+        db::reviews(&state.db, proposal),
+        db::get_proposal(&state.db, proposal)
+    ) {
+        Ok((rounds, current)) => {
+            rounds
+                .iter()
+                .find(|r| r.round == round)
+                .is_none_or(|r| r.verdict.is_some())
+                || current.is_none_or(|p| p.status != ProposalStatus::InReview)
+        }
+        Err(e) => {
+            tracing::warn!(%proposal, error = %e, "checking a review round");
+            false
+        }
+    }
+}
+
 /// The review rounds this process watches, by proposal and round.
 static WATCHED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(Uuid, i32)>>> =
     std::sync::LazyLock::new(Default::default);
@@ -276,11 +297,9 @@ impl Watching {
     /// Notes that round `round` of `proposal` is watched here; `None` if it is already.
     fn start(proposal: Uuid, round: i32) -> Option<Self> {
         let key = (proposal, round);
-        WATCHED
-            .lock()
-            .expect("watched lock")
-            .insert(key)
-            .then_some(Self(key))
+        // The lock is let go before a `Watching` is made, whose drop takes it.
+        let new = WATCHED.lock().expect("watched lock").insert(key);
+        new.then(|| Self(key))
     }
 }
 
@@ -314,6 +333,10 @@ fn watch_round(state: &AppState, proposal: Uuid, session: Uuid, round: i32) {
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
             if !state.hub.owns(session).await {
+                // Ended where the reviewer is owned: nothing more to watch here.
+                if round_over(&state, proposal, round).await {
+                    return;
+                }
                 seen = None;
                 continue;
             }
@@ -1927,6 +1950,22 @@ pub fn review_texts() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_round_is_watched_once_per_process_until_its_watch_ends() {
+        let (proposal, round) = (Uuid::now_v7(), 1);
+        let watching = Watching::start(proposal, round).expect("the first watch");
+        assert!(
+            Watching::start(proposal, round).is_none(),
+            "watched already"
+        );
+        assert!(Watching::start(proposal, 2).is_some(), "another round");
+        drop(watching);
+        assert!(
+            Watching::start(proposal, round).is_some(),
+            "its watch ended"
+        );
+    }
 
     #[test]
     fn a_users_request_for_changes_is_checked_and_its_comments_numbered() {

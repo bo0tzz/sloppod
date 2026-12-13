@@ -7931,3 +7931,27 @@ async fn a_usage_limit_resets_only_on_the_replica_that_owns_the_session() {
     );
     assert_eq!(b.limited_until(id).await, None, "the owner carried it on");
 }
+
+/// A claim whose load fails lets the lease go (ADR 38), so the next sweep, here or on another replica, claims and loads
+/// the session again rather than finding it owned and passing it by.
+#[tokio::test]
+async fn a_claim_whose_load_fails_lets_the_session_go() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    store.add_session(SessionRow::for_test(id, "dev"));
+    store.owners.lock().unwrap().insert(id, (None, 3));
+    let a = replica_hub(&store, Uuid::new_v4());
+    store
+        .fail_reading_questions
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(a.claim_unowned(id).await.is_err());
+    assert_eq!(store.owners.lock().unwrap()[&id].0, None, "released");
+    assert!(!a.owns(id).await);
+    assert_eq!(a.entries(), 0);
+
+    store
+        .fail_reading_questions
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(a.claim_unowned(id).await.unwrap());
+    assert!(a.owns(id).await);
+}

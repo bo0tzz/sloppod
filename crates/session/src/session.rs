@@ -1777,6 +1777,32 @@ impl Hub {
                 self.unloaded.lock().expect("hub lock").remove(&id);
             }
         }
+        // A lease taken for a load that failed is let go, with the entry, so the next claim loads the session afresh:
+        // the sweep's here or another replica's (ADR 38). One it can't release lapses with this replica.
+        if claimed.is_err() && unloaded {
+            let held = {
+                let mut lease = live.lease.lock().await;
+                match *lease {
+                    Lease::Held(epoch) => {
+                        *lease = Lease::Lost;
+                        Some(epoch)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(epoch) = held {
+                if !new {
+                    self.lose(id, &live.lease);
+                }
+                if let Err(e) = self
+                    .store
+                    .release_session(id, Fence { replica: me, epoch })
+                    .await
+                {
+                    tracing::warn!(session = %id, error = %e, "releasing a session whose load failed");
+                }
+            }
+        }
         claimed
     }
 
@@ -1839,7 +1865,7 @@ impl Hub {
     /// as its heartbeat came back late, which is no other claim). One another replica claimed meanwhile goes; the
     /// session's next entry loads what that replica kept. One whose claim fails stays suspended, and claims again before
     /// its next write or at the next recovery.
-    pub async fn recover(&self) {
+    pub async fn recover(self: &Arc<Self>) {
         self.ownership.lock().expect("hub lock").stepped_down = false;
         if self.replica().is_none() {
             return;
@@ -1860,6 +1886,14 @@ impl Hub {
                 Ok(()) if *lease == Lease::Lost => {
                     drop(lease);
                     self.lose(id, &live.lease);
+                }
+                Ok(()) if matches!(*lease, Lease::Held(_)) => {
+                    drop(lease);
+                    // A wait for its usage limit whose timer ran out while it was stepped down carries on now.
+                    let until = live.state.lock().await.limited_until;
+                    if let Some(until) = until {
+                        self.resume_at(id, until);
+                    }
                 }
                 Ok(()) => {}
                 // Still suspended: its next write, or the next recovery, tries again.

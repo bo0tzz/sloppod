@@ -98,27 +98,34 @@ pub async fn claim_unowned(state: &AppState) {
 /// as startup did for every session (its pod may be gone with the replica that placed it), and notes that its turn
 /// was cut off if it was in one, for its agent to hear if it has to be launched again.
 async fn take_on(state: &AppState, id: Uuid) -> anyhow::Result<()> {
-    // Read again now that it's claimed, as it may have moved on since it was listed.
-    let Some(session) = db::get_session(&state.db, id).await? else {
-        return Ok(());
-    };
-    // A session whose copied workspace is still being removed is left to the sweep (#478): placing it now would
-    // apply to a Sandbox that's on its way out, which goes with it, and the session would go with it.
-    if session.not_acting().is_some()
-        || session.workspace_copy_stage.as_deref() == Some(lifecycle::COPY_DROPPING)
-        || state.hub.agent(id).await.is_some()
-    {
-        return Ok(());
-    }
-    let interrupted = matches!(session.phase(), Phase::Working | Phase::Waiting);
-    state.hub.set_phase(id, Phase::Disconnected).await;
-    lifecycle::place(state, &session, "runtime_restarted").await?;
-    if interrupted {
-        state
-            .hub
-            .set_restart_notice(id, restart_notice(state.config.build.as_deref()))
-            .await;
-    }
+    // Read again now that it's claimed, and decided and done under its transition lock, so a park or a wake meanwhile
+    // isn't undone. A session whose copied workspace is still being removed is left to the sweep (#478): placing it
+    // now would apply to a Sandbox that's on its way out, which goes with it, and the session would go with it.
+    state
+        .hub
+        .while_so(
+            id,
+            |row| {
+                row.not_acting().is_none()
+                    && row.workspace_copy_stage.as_deref() != Some(lifecycle::COPY_DROPPING)
+            },
+            |session| async move {
+                if state.hub.agent(id).await.is_some() {
+                    return Ok(());
+                }
+                let interrupted = matches!(session.phase(), Phase::Working | Phase::Waiting);
+                state.hub.save_phase(id, Phase::Disconnected).await?;
+                lifecycle::place(state, &session, "runtime_restarted").await?;
+                if interrupted {
+                    state
+                        .hub
+                        .set_restart_notice(id, restart_notice(state.config.build.as_deref()))
+                        .await;
+                }
+                Ok(())
+            },
+        )
+        .await?;
     Ok(())
 }
 
