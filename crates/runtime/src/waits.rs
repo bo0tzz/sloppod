@@ -17,6 +17,7 @@ use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sloppod_contracts::{SessionRole, same_repo};
+use sloppod_db::claims;
 use sloppod_db::notices::Receipt;
 use sloppod_db::waits::{self, WaitRow};
 use sloppod_protocol::api::WaitEvent;
@@ -775,12 +776,16 @@ fn trimmed(payload: &Value) -> String {
 }
 
 /// Fires the waits whose timers have run out, and tells the sessions of those that fired untold, every [`EVERY`] (or
-/// `wait_tick`) and at startup. Waiting pull requests are read by [`pull::run`].
+/// `wait_tick`) and at startup, until the replica drains (ADR 38): a tick under way then finishes, telling what it
+/// ended, and another replica's loop fires the rest. Waiting pull requests are read by [`pull::run`].
 pub async fn run(state: AppState) {
     let mut every = tokio::time::interval(state.config.wait_tick.unwrap_or(EVERY));
     tokio::spawn(run_deployed(state.clone()));
     loop {
         every.tick().await;
+        let Some(_working) = claims::working(state.replica) else {
+            return;
+        };
         tell_untold(&state).await;
         for wait in end_due(&state.db, Utc::now()).await {
             fired(&state, &wait).await;
@@ -818,20 +823,22 @@ async fn check_deployed(state: &AppState, build: &str, checked: &mut HashSet<Uui
             .await
             .map_err(|_| anyhow::anyhow!("GitHub took over {DEPLOYED_ASK_TIME:?}"))?
     };
-    for wait in end_deployed(&state.db, build, checked, has).await {
+    for (wait, _working) in end_deployed(&state.db, state.replica, build, checked, has).await {
         fired(state, &wait).await;
     }
 }
 
 /// Ends the open waits for a deploy whose commit `build` has, as `has` says for the wait's owner and commit, each
 /// with the notice its session gets. Those `build` lacks, or that GitHub knows nothing of, go into `checked` and aren't
-/// asked about again; those whose asking failed (GitHub or the owner's App unreachable) are, next time.
+/// asked about again; those whose asking failed (GitHub or the owner's App unreachable) are, next time. Each comes with
+/// the claimed work that telling it is, which `replica` draining waits for; once it's draining, it ends none.
 async fn end_deployed<F>(
     db: &PgPool,
+    replica: Uuid,
     build: &str,
     checked: &mut HashSet<Uuid>,
     has: impl Fn(String, String) -> F,
-) -> Vec<WaitRow>
+) -> Vec<(WaitRow, claims::Working)>
 where
     F: Future<Output = anyhow::Result<Option<bool>>>,
 {
@@ -869,6 +876,9 @@ where
         }
         let notice = deployed_notice(&wait, commit, build);
         let what = json!({"commit": commit, "build": build});
+        let Some(working) = claims::working(replica) else {
+            return ended;
+        };
         match waits::end(
             db,
             wait.session_id,
@@ -879,7 +889,7 @@ where
         )
         .await
         {
-            Ok(Some(wait)) => ended.push(wait),
+            Ok(Some(wait)) => ended.push((wait, working)),
             // A timer, an event or a stop got there first.
             Ok(None) => {}
             Err(e) => tracing::warn!(wait = %wait.id, error = %e, "ending a wait a deploy fired"),

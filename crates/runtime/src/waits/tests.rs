@@ -933,12 +933,12 @@ async fn a_wait_for_a_deploy_fires_once_a_build_with_the_commit_runs(db: PgPool)
     // Not yet: the runtime runs a build from before the fix, and asks about the wait once.
     let mut checked = HashSet::new();
     assert!(
-        end_deployed(&db, "aaaaaaa", &mut checked, has("aaaaaaa"))
+        end_deployed(&db, Uuid::now_v7(), "aaaaaaa", &mut checked, has("aaaaaaa"))
             .await
             .is_empty()
     );
     assert!(
-        end_deployed(&db, "aaaaaaa", &mut checked, has("aaaaaaa"))
+        end_deployed(&db, Uuid::now_v7(), "aaaaaaa", &mut checked, has("aaaaaaa"))
             .await
             .is_empty()
     );
@@ -950,13 +950,27 @@ async fn a_wait_for_a_deploy_fires_once_a_build_with_the_commit_runs(db: PgPool)
     let mut checked = HashSet::new();
     let failing = |_owner: String, _commit: String| async { anyhow::bail!("unreachable") };
     assert!(
-        end_deployed(&db, "ccccccc", &mut checked, failing)
+        end_deployed(&db, Uuid::now_v7(), "ccccccc", &mut checked, failing)
             .await
             .is_empty()
     );
-    let ended = end_deployed(&db, "ccccccc", &mut checked, has("ccccccc")).await;
+    // A draining replica ends none, leaving them to another (ADR 38).
+    let draining = Uuid::now_v7();
+    assert!(sloppod_db::claims::stop(draining, std::time::Duration::from_secs(1)).await);
+    assert!(
+        end_deployed(
+            &db,
+            draining,
+            "ccccccc",
+            &mut HashSet::new(),
+            has("ccccccc")
+        )
+        .await
+        .is_empty()
+    );
+    let ended = end_deployed(&db, Uuid::now_v7(), "ccccccc", &mut checked, has("ccccccc")).await;
     assert_eq!(ended.len(), 1);
-    let wait = &ended[0];
+    let wait = &ended[0].0;
     assert_eq!(
         (wait.id, wait.ended_how.as_deref()),
         (fix.id, Some("deployed"))
@@ -969,9 +983,15 @@ async fn a_wait_for_a_deploy_fires_once_a_build_with_the_commit_runs(db: PgPool)
         "{notice}"
     );
     assert!(
-        end_deployed(&db, "ccccccc", &mut HashSet::new(), has("ccccccc"))
-            .await
-            .is_empty(),
+        end_deployed(
+            &db,
+            Uuid::now_v7(),
+            "ccccccc",
+            &mut HashSet::new(),
+            has("ccccccc")
+        )
+        .await
+        .is_empty(),
         "once only"
     );
     let open: Vec<Uuid> = waits::open(&db, s)

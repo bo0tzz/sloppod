@@ -437,11 +437,9 @@ pub async fn listening(
 
 /// Claims wait `id`'s notice for `replica` to tell (ADR 38), if it fired and its session hasn't been told: unclaimed,
 /// claimed by a replica that died since, or by `replica` itself, which is trying again. The row comes back with the
-/// claim's number, which the notice is queued and marked told under.
+/// claim's number, which the notice is queued and marked told under. A draining replica still claims the notice of a
+/// wait it ended: the loops that end waits stop ending them as it drains, and finish telling those they ended.
 pub async fn claim_notice(db: &PgPool, id: Uuid, replica: Uuid) -> sqlx::Result<Option<WaitRow>> {
-    if crate::claims::stopping(replica) {
-        return Ok(None);
-    }
     sqlx::query_as(AssertSqlSafe(format!(
         "update session_waits set claimed_by = $2, claim = claim + 1 \
          where id = $1 and notice is not null and notified_at is null and (claimed_by = $2 or {}) \

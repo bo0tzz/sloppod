@@ -46,9 +46,16 @@ pub async fn heartbeat(db: PgPool, id: Uuid, address: Option<IpAddr>, hub: Arc<H
         let attempt = tokio::time::timeout(replicas::HEARTBEAT_EVERY, async {
             match replicas::heartbeat(&db, id).await {
                 Ok(true) => Ok(()),
+                // On a task of its own, which the attempt's timeout only stops waiting for: the lock is held until
+                // the database answers, so a commit still under way can't land after the hub starts draining.
                 Ok(false) => {
-                    let _registering = REGISTERING.lock().await;
-                    replicas::register_as(&db, id, address, hub.draining()).await
+                    let (db, hub) = (db.clone(), hub.clone());
+                    tokio::spawn(async move {
+                        let _registering = REGISTERING.lock().await;
+                        replicas::register_as(&db, id, address, hub.draining()).await
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(sqlx::Error::Protocol(e.to_string())))
                 }
                 Err(e) => Err(e),
             }
@@ -120,9 +127,10 @@ pub async fn forget_dead(db: &PgPool) {
 static REGISTERING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Starts the hub draining (ADR 38, "Deploys"), after any writing of the replica's row again that read it as not
-/// draining yet.
+/// draining yet. One the database takes longer than [`STOPPING_WAIT`] over isn't waited for: the hub drains anyway,
+/// and if that row lands after [`drain`] last tries, the replica isn't marked and hands nothing off.
 pub async fn start_draining(hub: &Hub) {
-    let _registering = REGISTERING.lock().await;
+    let _registering = tokio::time::timeout(STOPPING_WAIT, REGISTERING.lock()).await;
     hub.drain();
 }
 
