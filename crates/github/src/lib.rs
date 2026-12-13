@@ -1784,6 +1784,41 @@ impl GitHubApp {
         }))
     }
 
+    /// The base branch of the open pull request from `branch` of `repo`: `pull`'s if it's still open from there,
+    /// otherwise the first open one's from it, if any.
+    pub async fn open_pull_base(
+        &self,
+        repo: &str,
+        branch: &str,
+        pull: Option<u64>,
+    ) -> anyhow::Result<Option<String>> {
+        if let Some(number) = pull {
+            let pull = self.pull(repo, number).await?;
+            let head = &pull["head"];
+            if pull["state"] == "open"
+                && head["ref"] == branch
+                && head["repo"]["full_name"]
+                    .as_str()
+                    .is_some_and(|r| sloppod_contracts::same_repo(r, repo))
+            {
+                return Ok(pull["base"]["ref"].as_str().map(str::to_owned));
+            }
+        }
+        let pulls: Vec<Value> = self
+            .repo_json(
+                repo,
+                &format!(
+                    "/pulls{}",
+                    query(&[("state", "open"), ("head", &head_ref(repo, branch))])
+                ),
+            )
+            .await?;
+        Ok(pulls
+            .first()
+            .and_then(|p| p["base"]["ref"].as_str())
+            .map(str::to_owned))
+    }
+
     /// The number of the stack a pull request is in, if any (GitHub's stacked pull requests).
     /// None too when the repository doesn't have stacked pull requests, which GitHub answers with a 404.
     pub async fn stack_of(&self, repo: &str, pull: u64) -> anyhow::Result<Option<u64>> {
@@ -3244,6 +3279,20 @@ pub mod tests {
             query(&[("head", &head_ref("o/r", "a#b")), ("base", "m&x=1")]),
             "?head=o%3Aa%23b&base=m%26x%3D1"
         );
+    }
+
+    #[tokio::test]
+    async fn an_open_pull_base_is_the_named_pull_requests_or_any_open_from_the_branch() {
+        let (_, app) = serve(stacked()).await;
+        let base = |branch: &'static str, pull: Option<u64>| {
+            let app = &app;
+            async move { app.open_pull_base("o/r", branch, pull).await.unwrap() }
+        };
+        assert_eq!(base("s-1", Some(1)).await.as_deref(), Some("main"));
+        // #1 isn't from `other`, so the open one from it is.
+        assert_eq!(base("other", Some(1)).await.as_deref(), Some("main"));
+        assert_eq!(base("s-2", None).await.as_deref(), Some("main"));
+        assert_eq!(base("nothing", Some(1)).await, None);
     }
 
     #[tokio::test]
