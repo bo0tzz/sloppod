@@ -133,17 +133,47 @@ impl Runner for Commands {
         if output.status.success() {
             return Ok(());
         }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stderr = stderr.trim();
-        // The end of what it said, where the reason is.
-        let start = stderr.char_indices().rev().nth(1500).map_or(0, |(i, _)| i);
         Err(format!(
             "{} {} failed: {}",
             program.display(),
             args.join(" "),
-            &stderr[start..]
+            failure_reason(&String::from_utf8_lossy(&output.stderr))
         ))
     }
+}
+
+/// Why a mise command failed, from what it wrote to stderr: the lines that say something went wrong, of the end of
+/// it. mise runs verbose (`mise_env`), and its last lines only say that a step failed ("lock-time provenance
+/// verification failed"); the cause is in a debug line before them ("could not load the TUF trust root"), among many
+/// that aren't about the failure.
+fn failure_reason(stderr: &str) -> String {
+    let telling = [
+        "error",
+        "fail",
+        "denied",
+        "could not",
+        "couldn't",
+        "cannot",
+        "warn",
+    ];
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            let line = line.to_lowercase();
+            telling.iter().any(|word| line.contains(word))
+                && !line.contains("run with --verbose")
+                && !line.starts_with("mise error version:")
+        })
+        .collect();
+    let said = if lines.is_empty() {
+        stderr.trim().to_owned()
+    } else {
+        lines.join("\n")
+    };
+    // The end of it, where the reason is.
+    let start = said.char_indices().rev().nth(1500).map_or(0, |(i, _)| i);
+    said[start..].to_owned()
 }
 
 /// The installer's entry point: reads its job, installs, and prints its answer.
@@ -173,6 +203,8 @@ fn mise_env(work: &Path, locked: bool) -> Vec<(String, String)> {
             work.join("no-global-config.toml").display().to_string(),
         ),
         ("MISE_CEILING_PATHS".into(), parent.display().to_string()),
+        // A failure's cause is often only in a debug line; `failure_reason` picks it out, and the pod's log has all of it.
+        ("MISE_VERBOSE".into(), "1".into()),
     ];
     if locked {
         env.push(("MISE_LOCKED".into(), "1".into()));
@@ -588,6 +620,31 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    #[test]
+    fn a_failures_reason_keeps_the_debug_line_with_its_cause() {
+        // A verbose `mise lock` whose provenance check couldn't write sigstore's trust root (2026-12-13).
+        let stderr = "DEBUG GET https://api.github.com/repos/getsops/sops/releases/tags/v3.13.3 200 OK\n\
+            mise downloading artifact for lock-time provenance verification: sops-v3.13.3.linux.amd64\n\
+            DEBUG GitHub attestation verification method failed; continuing with other attestations: could not load \
+            the TUF trust root needed to verify the signature\n\
+            mise ERROR failed to resolve aqua:getsops/sops for linux-x64: lock-time provenance verification failed\n\
+            mise ERROR Version: 2026.12.4 linux-x64 (2026-12-06)\n\
+            mise ERROR Run with --verbose or MISE_VERBOSE=1 for more information\n";
+        let reason = failure_reason(stderr);
+        assert!(
+            reason.contains("could not load the TUF trust root"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("failed to resolve aqua:getsops/sops"),
+            "{reason}"
+        );
+        assert!(!reason.contains("200 OK"), "{reason}");
+        assert!(!reason.contains("MISE_VERBOSE"), "{reason}");
+        // Nothing that looks like a reason: all of its end.
+        assert_eq!(failure_reason("  something odd\n"), "something odd");
+    }
 
     /// mise and rustup as far as the installer sees them: `mise lock` writes `lock`, or fails for a config with a
     /// backend in `unlockable`; `mise install` puts the version in the store, or fails for the backends in `failing`.
