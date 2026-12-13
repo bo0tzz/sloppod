@@ -209,7 +209,9 @@ if [[ -z $to ]]; then
   "$ctlbin" wait "$id" --timeout 120
   # github.com goes through the session's Envoy listener, so its refusal comes from the authorizer, with a 403; Envoy
   # answers 503 when it can't reach one. Granted on the newer release, so the earlier one finds it in place.
-  post "sessions/$id/grants" '{"capability": "github"}' >/dev/null
+  # A new session may hold it already.
+  get "sessions/$id" | jq -e '[.grants[].capability] | index("github")' >/dev/null ||
+    post "sessions/$id/grants" '{"capability": "github"}' >/dev/null
   curl_github='host=github.com; curl -sS -X POST -w " status=%{http_code}" --retry 10 --retry-delay 3 --retry-all-errors --max-time 15 "https://$host/e2e/repo"; echo " exit=$?"'
   egress() {
     "$ctlbin" wait "$id" --timeout 300
