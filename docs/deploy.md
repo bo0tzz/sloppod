@@ -249,6 +249,8 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   A runtime from before #755 writes it at every start (server-side apply as `sloppod`, forced), so its own shape replaces #755's: a `STATIC` cluster on the main Service's `authz` port, with `backendServices` dropped.
   A runtime from #755 on writes it only when it takes the listener's job (ADR 38).
   At startup it accepts the one that's there, and writes its own once the newer replica's lease lapses, within about 20 seconds.
+  Tried on kind on 2026-12-13 (`dev/rollback.sh`, in #873): 5823f4f (before #755) upgraded to #755, which wrote its shape (`backendServices` on `sloppod-peers`), then rolled back with #755's migration forgotten.
+  The earlier runtime wrote the config again (a new certificate) in its own shape.
   A release that changes the listener's shape and the chart's Services together depends on this.
   Per-session policies and listeners are re-applied in the previous release's shape at startup, when it places every active session nobody owns, and then when a session's egress changes, reconcile finds them missing, or an idle pod is rolled to its image.
 - **Session pods.**
@@ -262,6 +264,7 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   It deletes resources that only the newer revision has, such as #755's headless `-peers` Service, and puts back removed fields, such as the main Service's `authz` port.
   Tried on 2026-12-13 with Helm 4.3.1 against a bare API server (envtest), on the charts of 5823f4f (before #755), #755 and #757: rolled back from #755, `-peers` went and `authz` came back on the main Service; rolled back from #757 to #755, `-authz` and `-peers` swapped; rolled back to before #755 from either, both were gone and `authz` was back.
   `-authz` comes back with a new ClusterIP each time, which nothing uses.
+  The same rollback from #755 on kind (#873) left the Services as 5823f4f had them.
   (#757 replaced `-peers` with the ClusterIP Service `<release>-authz`, so a rollback across #757 swaps those two.)
   Nothing in the chart is `helm.sh/resource-policy: keep`.
   If the rolled-back runtime never gets ready, the rollback fails too: rolled back to a release from before `ignore_missing`, past a migration, Flux's remediation doesn't help.
