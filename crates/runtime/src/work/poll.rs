@@ -82,7 +82,9 @@ pub async fn run(state: AppState) {
             let fresh = listed
                 .get(&(key.0.clone(), key.1.clone()))
                 .is_some_and(|(at, open)| {
-                    open.contains(&number) && polled.get(&key).is_none_or(|last| last < at)
+                    open.contains(&number)
+                        && at.elapsed() + POLL / 2 < state.github_events.every(repo, POLL)
+                        && polled.get(&key).is_none_or(|last| last < at)
                 });
             if hints.is_none() && fresh {
                 polled.insert(key.clone(), Instant::now());
