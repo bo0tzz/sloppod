@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end tests on the kind cluster from up.sh + deploy.sh, against a scripted model (#477): no Claude account,
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on
-# it, and has the session go through what the mock scripts: answering, egress with and without a grant, a request the
+# it, and has the session go through what the mock scripts (after the chart's Helm test: egress through the canary):
+# answering, egress with and without a grant, a request the
 # authorizer decides (ext_authz, through the session's Envoy listener) and its access log, a proposal
 # decided, a sub-session's report, an uploaded file read at its link, parking and waking, a port it serves opened
 # through its preview host (ADR 34; in Chromium too, by dev/e2e-browser.mjs: no service worker registers there), a file
@@ -60,6 +61,10 @@ forward() {
 restore_env() { :; }
 previews_forwarder=
 trap '[[ -n $forwarder ]] && { kill $forwarder 2>/dev/null || true; }; [[ -n $previews_forwarder ]] && { kill $previews_forwarder 2>/dev/null || true; }; restore_env' EXIT
+
+step "the Helm test: egress through the canary's listener reaches the authorizer"
+# What Flux runs after an upgrade, rolling back if it fails (docs/deploy.md, "Rolling back").
+helm test sloppod --kube-context "$ctx" -n sloppod --logs --timeout 5m
 
 step "the scripted model"
 script_changed=$(k create configmap mock-model --from-file="$here/mock-model.js" --dry-run=client -o yaml | k apply -f -)
