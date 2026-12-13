@@ -142,19 +142,21 @@ pub async fn stopped(replica: Uuid) {
 }
 
 /// Stops `replica`'s claimed work as it drains (ADR 38): it claims nothing more, its long-lived watches stop, and the
-/// workers acting on a row finish it. Waits for them for up to `within`, then lets go of its claims in `row_claims`,
-/// so other replicas take the rows at once; says whether they all finished in time. Claims left by workers still going
-/// lapse with the replica instead, so nobody acts beside them.
-pub async fn stop(db: &PgPool, replica: Uuid, within: std::time::Duration) -> bool {
+/// workers acting on a row finish it. Waits for them for up to `within`; says whether they all finished in time. Only
+/// then may its claims go ([`release_replica`]): those of workers still going lapse with the replica instead, so
+/// nobody acts beside them.
+pub async fn stop(replica: Uuid, within: std::time::Duration) -> bool {
     let stop = stop_of(replica);
     stop.0.send_modify(|(stopping, _)| *stopping = true);
     let mut stops = stop.0.subscribe();
-    let finished = tokio::time::timeout(within, stops.wait_for(|(_, working)| *working == 0))
+    tokio::time::timeout(within, stops.wait_for(|(_, working)| *working == 0))
         .await
-        .is_ok();
-    if !finished {
-        return false;
-    }
+        .is_ok()
+}
+
+/// Lets go of every claim in `row_claims` that `replica` holds, once its claimed work has stopped ([`stop`]), so other
+/// replicas take the rows at once rather than when it's gone.
+pub async fn release_replica(db: &PgPool, replica: Uuid) {
     let released = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         sqlx::query("delete from row_claims where claimed_by = $1")
@@ -174,7 +176,6 @@ pub async fn stop(db: &PgPool, replica: Uuid, within: std::time::Duration) -> bo
             tracing::warn!("letting go of the replica's claims timed out; they lapse with it")
         }
     }
-    true
 }
 
 /// Lets go of a claim, once its loop is done with the row; says whether it was still the row's claim.
@@ -537,10 +538,7 @@ mod tests {
             .expect("started");
         let worker = working(a).expect("not stopping yet");
 
-        let stopping = tokio::spawn({
-            let db = db.clone();
-            async move { stop(&db, a, std::time::Duration::from_secs(10)).await }
-        });
+        let stopping = tokio::spawn(stop(a, std::time::Duration::from_secs(10)));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !super::stopping(a) {
                 tokio::task::yield_now().await;
@@ -560,6 +558,9 @@ mod tests {
         assert!(take(&db, "k", &keys(&["one"]), b).await.unwrap().is_empty());
         drop(worker);
         assert!(stopping.await.unwrap());
+        // Stopping lets nothing go by itself: that's for the caller, once everything it waits for has stopped.
+        assert!(take(&db, "k", &keys(&["one"]), b).await.unwrap().is_empty());
+        release_replica(&db, a).await;
         // Its claims go at once, though it's still alive.
         assert_eq!(take(&db, "k", &keys(&["one"]), b).await.unwrap().len(), 1);
         // Another replica in the process isn't stopped.

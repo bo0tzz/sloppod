@@ -182,29 +182,42 @@ pub async fn release_all(db: &PgPool, replica: Uuid) -> sqlx::Result<u64> {
 }
 
 /// Hands session `session`'s lease to replica `to`, at the next epoch, as the replica of `fence` drains (ADR 38,
-/// "Deploys"): only if `fence` is still the lease and `to` is alive and not draining itself. One statement, so the
-/// session is never without an owner, and it waits for a write under `fence` that holds the lease ([`hold`]). Returns
-/// the new epoch; `None` if `fence` is stale or `to` can't take it.
+/// "Deploys"): only if `fence` is still the lease and `to` is alive and not draining itself. The lease moves in one
+/// statement, so the session is never without an owner, and it waits for a write under `fence` that holds the lease
+/// ([`hold`]). `to`'s row is held meanwhile, so `to` starting to drain ([`replicas::drain`]) comes wholly before the
+/// move, which then refuses it, or after it. Returns the new epoch; `None` if `fence` is stale or `to` can't take it.
 pub async fn hand_off(
     db: &PgPool,
     session: Uuid,
     fence: Fence,
     to: Uuid,
 ) -> sqlx::Result<Option<i64>> {
-    sqlx::query_scalar(
+    let mut tx = db.begin().await?;
+    let open: Option<i32> = sqlx::query_scalar(
+        "select 1 from runtime_replicas
+         where id = $1 and not draining and heartbeat_at > now() - make_interval(secs => $2)
+         for share",
+    )
+    .bind(to)
+    .bind(DEAD_AFTER.as_secs_f64())
+    .fetch_optional(&mut *tx)
+    .await?;
+    if open.is_none() {
+        return Ok(None);
+    }
+    let epoch = sqlx::query_scalar(
         "update session_owners set replica_id = $4, epoch = epoch + 1, claimed_at = now()
          where session_id = $1 and replica_id = $2 and epoch = $3
-           and exists (select 1 from runtime_replicas r
-                       where r.id = $4 and not r.draining and r.heartbeat_at > now() - make_interval(secs => $5))
          returning epoch",
     )
     .bind(session)
     .bind(fence.replica)
     .bind(fence.epoch)
     .bind(to)
-    .bind(DEAD_AFTER.as_secs_f64())
-    .fetch_optional(db)
-    .await
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(epoch)
 }
 
 /// The live replica other than `except`, not draining and with an address, that owns the fewest sessions, and its
@@ -624,6 +637,35 @@ mod tests {
         assert_eq!(hand_off(&db, t, on_t, c).await.unwrap(), None, "draining");
         assert_eq!(hand_off(&db, t, on_t, b).await.unwrap(), None, "dead");
         assert_eq!(owner(&db, t).await.unwrap(), Some((a, on_t.epoch)));
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_replica_starting_to_drain_waits_for_a_hand_off_to_it(db: PgPool) {
+        let (a, b) = (replica(&db).await, replica(&db).await);
+        let s = session(&db).await;
+        let held = fence(a, claim(&db, s, a).await.unwrap().unwrap());
+        // `a` is mid-write, holding its lease, as the hand-off to `b` starts.
+        let mut write = db.begin().await.unwrap();
+        assert!(hold(&mut write, s, held).await.unwrap());
+        let handing = tokio::spawn({
+            let db = db.clone();
+            async move { hand_off(&db, s, held, b).await.unwrap() }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let draining = tokio::spawn({
+            let db = db.clone();
+            async move { replicas::drain(&db, b).await.unwrap() }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!handing.is_finished(), "the hand-off waits for the write");
+        assert!(
+            !draining.is_finished(),
+            "and `b` starts to drain only after it"
+        );
+        write.commit().await.unwrap();
+        assert_eq!(handing.await.unwrap(), Some(held.epoch + 1));
+        draining.await.unwrap();
+        assert_eq!(owner(&db, s).await.unwrap(), Some((b, held.epoch + 1)));
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]

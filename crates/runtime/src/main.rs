@@ -548,10 +548,11 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(costs::run(state.clone()));
     tokio::spawn(autopilot::run_controller(state.clone()));
     tokio::spawn(history::backfill(state.db.clone()));
-    let embedding = state
-        .semantic
-        .clone()
-        .map(|semantic| tokio::spawn(semantic.run(state.db.clone(), state.replica)));
+    // Shared with the drain, which stops it before it frees the replica's claims.
+    let embedding =
+        Arc::new(tokio::sync::Mutex::new(state.semantic.clone().map(
+            |semantic| tokio::spawn(semantic.run(state.db.clone(), state.replica)),
+        )));
     metrics::start(&state, meters.clone());
     {
         let state = state.clone();
@@ -690,15 +691,10 @@ async fn main() -> anyhow::Result<()> {
         result = previews => result?,
         result = authz => result??,
         () = peer_link => {}
-        stopped = stopping(&state) => runs_stopped = stopped,
+        stopped = stopping(&state, embedding.clone()) => runs_stopped = stopped,
     }
     // The heartbeat stops first, or it would write the row again after it was deleted.
-    // Embedding claims its rows without their locks, so it stops before its claims are freed, or another replica would
-    // embed them again beside it.
-    if let Some(embedding) = embedding {
-        embedding.abort();
-        let _ = embedding.await;
-    }
+    stop_embedding(&embedding).await;
     heartbeat.abort();
     let _ = heartbeat.await;
     if runs_stopped {
@@ -771,10 +767,22 @@ const LISTENER_WRITE: Duration = Duration::from_secs(30);
 /// How long writing the egress canary may hold up the start.
 const CANARY_WRITE: Duration = Duration::from_secs(10);
 
+/// The semantic embedding loop, while it runs.
+type Embedding = Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>;
+
+/// Stops the embedding loop and waits for it: it claims its rows without their locks, so it stops before its claims are
+/// freed, or another replica would embed them again beside it.
+async fn stop_embedding(embedding: &Embedding) {
+    if let Some(embedding) = embedding.lock().await.take() {
+        embedding.abort();
+        let _ = embedding.await;
+    }
+}
+
 /// Waits for the runtime to be told to stop, then lets model answers in flight finish (#461): a deploy would otherwise
 /// cut every one of them. The agents try a cut answer again, but that costs the tokens already spent on it. New ones
 /// are refused meanwhile, and the agents try those again against the next runtime.
-async fn stopping(state: &AppState) -> bool {
+async fn stopping(state: &AppState, embedding: Embedding) -> bool {
     let mut terminate = match tokio::signal::unix::signal(
         tokio::signal::unix::SignalKind::terminate(),
     ) {
@@ -798,15 +806,18 @@ async fn stopping(state: &AppState) -> bool {
         replicas::drain(db.clone(), replica).await;
         // Before any lease goes: the replica that takes the gauges over reports them from then on.
         let gauges = metrics::stop_reporting(Duration::from_secs(5)).await;
-        // A run still going keeps its lease until the process is gone, as does a claim of the gauges' that didn't end,
-        // and claims of work still going.
+        // Embedding claims its rows without a worker's count, so it stops before its claims can go.
+        stop_embedding(&embedding).await;
         let (runs, claimed) = tokio::join!(
             jobs::RUNS.stop(Duration::from_secs(20)),
-            sloppod_db::claims::stop(db, replica, Duration::from_secs(20)),
+            sloppod_db::claims::stop(replica, Duration::from_secs(20)),
         );
+        // A run or a worker still going keeps its lease and claims until the process is gone, as does a claim of the
+        // gauges' that didn't end, so nothing taken over overlaps it.
         let stopped = runs && claimed && gauges;
         if stopped {
             jobs::release(db, replica).await;
+            sloppod_db::claims::release_replica(db, replica).await;
         } else {
             tracing::warn!(
                 "job runs or claimed work didn't finish in time; their leases and claims lapse once the process is gone"
@@ -828,6 +839,21 @@ async fn stopping(state: &AppState) -> bool {
         );
         // Its UIs reconnect to another replica, and resume there.
         state.hub.go_away();
+        // The redirects and closes are sent by each connection's own writer: the process waits for them, or a stop
+        // with nothing else to wait for would cut them off. Links the replica kept stay open until it exits.
+        let sent = tokio::time::timeout(Duration::from_secs(5), async {
+            while state.connections.acp.get() > 0 || state.connections.links.get() > handed.kept {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        if sent.is_err() {
+            tracing::warn!(
+                acp = state.connections.acp.get(),
+                links = state.connections.links.get(),
+                "connections still open after the drain; they're cut as the replica exits"
+            );
+        }
         stopped
     });
     let open = state.inference_streams.open();

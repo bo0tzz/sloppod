@@ -665,6 +665,13 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             }
         }
     }
+    // A replica that drains links nothing, not even a session it still owns, which it's about to hand off (ADR 38): the
+    // supervisor tries again, and is linked to, or sent to, the session's next owner.
+    if state.hub.draining() {
+        tracing::info!(session = %session_id, "refusing a supervisor's link while draining");
+        writer.abort();
+        return;
+    }
     tracing::info!(session = %session_id, %version, attach = running.is_some(), "supervisor connected");
     // A pod is running: whatever it does from here, a report taken before it was the workspace as it was left
     // can't say (ADR 25). Here as well as on placing, for a pod the cluster replaced by itself.
@@ -706,6 +713,13 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
         return;
     }
     state.hub.attach_agent(session_id, agent.clone()).await;
+    // Handed off while it attached, as the replica started to drain: it's to link to the next owner instead.
+    if state.hub.draining() && !state.hub.owns(session_id).await {
+        agent.close();
+        state.hub.detach_agent(session_id, &agent).await;
+        writer.abort();
+        return;
+    }
     let restart_notice = state.hub.take_restart_notice(session_id).await;
 
     let (agent_launch, identities_owed) = match running {

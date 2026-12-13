@@ -2090,6 +2090,11 @@ impl Hub {
         drop(lease);
         self.let_go(id, live);
         tracing::info!(session = %id, replica = %to, "handed the session off");
+        // The supervisor may have linked again since the sessions were ordered: the link it's on now is the one sent on.
+        let current = live.state.lock().await.agent.clone();
+        if let Some(current) = current.filter(|c| !Arc::ptr_eq(c, &agent)) {
+            current.redirect(url.clone());
+        }
         agent.redirect(url);
         Ok(HandOff::Handed)
     }
