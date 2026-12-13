@@ -1177,7 +1177,12 @@ async function imageLink(url: string): Promise<Blob | null> {
  * Uploads a file to a session, or for the first message of one about to start (`session` null). Through
  * XMLHttpRequest, since fetch doesn't report how much of a body is sent.
  */
-function uploadFile(session: string | null, file: File, onProgress?: (sent: number) => void): Promise<Upload> {
+function uploadFile(
+  session: string | null,
+  file: File,
+  onProgress?: (sent: number) => void,
+  signal?: AbortSignal,
+): Promise<Upload> {
   const path = session ? `/sessions/${encodeURIComponent(session)}/uploads` : '/uploads';
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
@@ -1185,6 +1190,8 @@ function uploadFile(session: string | null, file: File, onProgress?: (sent: numb
     request.setRequestHeader('content-type', file.type || 'application/octet-stream');
     request.upload.onprogress = (event) => onProgress?.(event.loaded);
     request.onerror = () => reject(new Error("the upload didn't get through"));
+    request.onabort = () => reject(new Error('the upload was cancelled'));
+    signal?.addEventListener('abort', () => request.abort(), { once: true });
     request.onload = () => {
       if (request.status >= 200 && request.status < 300) {
         try {

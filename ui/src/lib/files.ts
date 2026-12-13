@@ -27,8 +27,17 @@ export const fileLink = (upload: Upload): ContentBlock => ({
   _meta: { sloppod: { upload: upload.id } },
 });
 
-/** A file linked from a message, as its chip shows it. */
-export type LinkedFile = { name: string; mimeType: string | null; size: number | null; path: string };
+/** A file linked from a message, as its chip shows it, with the id of its upload. */
+export type LinkedFile = { upload: string; name: string; mimeType: string | null; size: number | null; path: string };
+
+/** A linked file as the upload a message can link to again, e.g. one taken back out of the queue. */
+export const asUpload = (file: LinkedFile): Upload => ({
+  id: file.upload,
+  name: file.name,
+  path: file.path,
+  mimeType: file.mimeType ?? 'application/octet-stream',
+  size: file.size ?? 0,
+});
 
 /** The file a `resource_link` block links to, when it's one the user uploaded (`_meta.sloppod.upload`). */
 export function linkedFile(block: ContentBlock): LinkedFile | null {
@@ -36,6 +45,7 @@ export function linkedFile(block: ContentBlock): LinkedFile | null {
   const sloppod = block._meta?.sloppod as { upload?: unknown } | undefined;
   if (typeof sloppod?.upload !== 'string') return null;
   return {
+    upload: sloppod.upload,
     name: block.name,
     mimeType: block.mimeType ?? null,
     size: typeof block.size === 'number' ? block.size : null,

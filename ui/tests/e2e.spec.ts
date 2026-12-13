@@ -699,6 +699,35 @@ test('a file sent while a turn runs shows in the queue, and steered in, in the c
   await expect(steered.getByTestId('file-chip')).toHaveText(/spec\.pdf/);
 });
 
+test('a queued message with a file comes back to edit with its file', async ({ page }) => {
+  await createSession(page, 'Edit my queue in sloppod');
+  await expect(permissionCard(page)).toBeVisible();
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await page.getByTestId('file-picker').setInputFiles({ name: 'spec.pdf', mimeType: 'application/pdf', buffer: PDF });
+  await expect(page.getByTestId('attached-file')).toHaveAttribute('data-state', 'uploaded');
+  await box.fill('Read this sepc');
+  await page.getByRole('button', { name: 'Send' }).click();
+  await expect(page.getByTestId('queued-message').getByTestId('file-chip')).toHaveText(/spec\.pdf/);
+
+  await page.getByTestId('queued-message').getByRole('button', { name: 'Edit' }).click();
+  await expect(page.getByTestId('queued-messages')).toBeHidden();
+  await expect(box).toHaveValue('Read this sepc');
+  await expect(page.getByTestId('attached-file')).toHaveAttribute('data-state', 'uploaded');
+  await box.fill('Read this spec');
+  await page.getByRole('button', { name: 'Send' }).click();
+  await expect(page.getByTestId('queued-message').getByTestId('file-chip')).toHaveText(/spec\.pdf/);
+  await expect(page.getByTestId('queued-message')).toContainText('Read this spec');
+});
+
+test('an image the browser cannot prepare is attached as a file', async ({ page }) => {
+  await createSession(page, 'Read my documents in sloppod');
+  await finishTurn(page);
+  await page.getByTestId('file-picker').setInputFiles({ name: 'scan.tiff', mimeType: 'image/tiff', buffer: Buffer.from('not really a tiff') });
+  await expect(page.getByTestId('attached-file')).toHaveAttribute('data-state', 'uploaded');
+  await expect(page.getByTestId('attached-file')).toContainText('scan.tiff');
+  await expect(page.getByTestId('attachment')).toHaveCount(0);
+});
+
 test("a new session's first message can be files alone", async ({ page }) => {
   await page.goto('/new');
   await page.getByTestId('file-picker').setInputFiles({ name: 'brief.pdf', mimeType: 'application/pdf', buffer: PDF });

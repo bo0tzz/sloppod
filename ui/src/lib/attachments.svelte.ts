@@ -20,7 +20,7 @@ export type AttachedFile = {
 };
 
 /** Uploads a file for the message, reporting how many bytes are sent. */
-export type Uploader = (file: File, onProgress: (sent: number) => void) => Promise<Upload>;
+export type Uploader = (file: File, onProgress: (sent: number) => void, signal: AbortSignal) => Promise<Upload>;
 
 /**
  * What's attached in a message box, until it's sent: pasted, dropped or picked. Images go inline, once prepared, when
@@ -35,6 +35,8 @@ export class Attachments {
   locked = $state(false);
   /** Additions run one after another, so each appends to the list as it is when its image is ready. */
   #adding: Promise<void> = Promise.resolve();
+  /** Uploads under way, by key, to cancel when their file is removed. */
+  #uploading = new Map<string, AbortController>();
   #upload: Uploader;
   #inlineImages: () => boolean;
 
@@ -80,8 +82,9 @@ export class Attachments {
         try {
           const image = await attach(file);
           this.images = [...this.images, image];
-        } catch (error) {
-          toastManager.danger({ title: "Couldn't add the image", description: errorMessage(error) });
+        } catch {
+          // One the browser can't prepare (a TIFF, say) still goes, as a file.
+          this.#addFiles([file]);
         } finally {
           this.attaching--;
         }
@@ -122,19 +125,24 @@ export class Attachments {
     if (!entry?.file) return;
     entry.error = null;
     entry.sent = 0;
-    this.#upload(entry.file, (sent) => {
+    const controller = new AbortController();
+    this.#uploading.set(key, controller);
+    const progress = (sent: number) => {
       const current = this.#find(key);
       if (current) current.sent = sent;
-    }).then(
-      (upload) => {
-        const current = this.#find(key);
-        if (current) current.upload = upload;
-      },
-      (error) => {
-        const current = this.#find(key);
-        if (current) current.error = errorMessage(error);
-      },
-    );
+    };
+    this.#upload(entry.file, progress, controller.signal)
+      .finally(() => this.#uploading.delete(key))
+      .then(
+        (upload) => {
+          const current = this.#find(key);
+          if (current) current.upload = upload;
+        },
+        (error) => {
+          const current = this.#find(key);
+          if (current) current.error = errorMessage(error);
+        },
+      );
   }
 
   /** Uploads a file whose upload failed again. */
@@ -151,6 +159,7 @@ export class Attachments {
 
   removeFile(key: string) {
     if (this.locked) return;
+    this.#uploading.get(key)?.abort();
     this.files = this.files.filter((file) => file.key !== key);
   }
 

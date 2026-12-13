@@ -30,7 +30,7 @@
   let sending = $state(false);
   // Not kept as part of the draft: they're only in the box until sent.
   const attachments = new Attachments(
-    (file, onProgress) => api.uploadFile(null, file, onProgress),
+    (file, onProgress, signal) => api.uploadFile(null, file, onProgress, signal),
     () => app.imagesSupported,
   );
   const canSend = $derived(

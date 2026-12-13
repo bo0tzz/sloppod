@@ -11,7 +11,8 @@
   import AttachmentList from './AttachmentList.svelte';
   import FilePicker from './FilePicker.svelte';
   import FileChip from './FileChip.svelte';
-  import { linkedFile, MAX_FILES } from '#lib/files.ts';
+  import { asUpload, linkedFile, MAX_FILES } from '#lib/files.ts';
+  import type { ContentBlock } from '#lib/acp/types.ts';
   import { MAX_IMAGES } from '#lib/images.ts';
   import Composer from './Composer.svelte';
 
@@ -24,7 +25,7 @@
   let textarea = $state<HTMLTextAreaElement | null>(null);
   // Not kept across a reload: they're only in the box until sent.
   const attachments = new Attachments(
-    (file, onProgress) => api.uploadFile(view.id, file, onProgress),
+    (file, onProgress, signal) => api.uploadFile(view.id, file, onProgress, signal),
     () => view.imagesSupported,
   );
 
@@ -125,17 +126,21 @@
     }
   }
 
-  /** Puts a message back in the box, after any draft there, e.g. one that didn't arrive. */
-  function putBack(message: Outgoing) {
+  /** Whether what a message carries fits in the box beside what's there; says so if not. */
+  function fits(message: Outgoing) {
     const images = attachments.images.length + (message.images?.length ?? 0);
     const files = attachments.files.length + (message.files?.length ?? 0);
-    if (images > MAX_IMAGES || files > MAX_FILES) {
-      toastManager.warning({
-        title: "It doesn't fit in the box",
-        description: `A message carries up to ${MAX_IMAGES} images and ${MAX_FILES} files: send or remove some of what's there first.`,
-      });
-      return;
-    }
+    if (images <= MAX_IMAGES && files <= MAX_FILES) return true;
+    toastManager.warning({
+      title: "It doesn't fit in the box",
+      description: `A message carries up to ${MAX_IMAGES} images and ${MAX_FILES} files: send or remove some of what's there first.`,
+    });
+    return false;
+  }
+
+  /** Puts a message back in the box, after any draft there, e.g. one that didn't arrive. */
+  function putBack(message: Outgoing) {
+    if (!fits(message)) return;
     if (message.text) text = text.trim() ? `${text.trimEnd()}\n\n${message.text}` : message.text;
     attachments.putBack(message);
     dismiss(message.id);
@@ -270,19 +275,30 @@
     }
   }
 
-  // The box only holds text, so editing a message with anything else in it would lose that.
-  const editable = (message: QueuedMessage) => message.prompt.every((block) => block.type === 'text');
+  // The box holds text and uploaded files, so editing a message with anything else in it (images) would lose that.
+  const editable = (message: QueuedMessage) =>
+    message.prompt.every((block) => block.type === 'text' || linkedFile(block) !== null);
+
+  /** A queued message as it goes back in the box. */
+  const backInBox = (id: string, prompt: ContentBlock[]): Outgoing => {
+    const files = prompt.flatMap((block) => {
+      const file = linkedFile(block);
+      return file ? [asUpload(file)] : [];
+    });
+    return { id, text: queuedText({ id, prompt }), ...(files.length ? { files } : {}) };
+  };
 
   /** Takes a queued message out of the queue; with `edit`, into the box, after any draft there. */
   async function unqueue(message: QueuedMessage, edit: boolean) {
+    if (edit && !fits(backInBox(message.id, message.prompt))) return;
     removingId = message.id;
     try {
       const prompt = await view.removeQueued(message.id);
-      if (edit) putBack({ id: message.id, text: queuedText({ id: message.id, prompt }) });
+      if (edit) putBack(backInBox(message.id, prompt));
     } catch (error) {
       // It may have been taken out before the connection dropped: rather than lose it, it's in the box, and if it
       // wasn't taken out it shows in the queue again once the session reloads.
-      if (edit && error instanceof ConnectionClosedError) putBack({ id: message.id, text: queuedText(message) });
+      if (edit && error instanceof ConnectionClosedError) putBack(backInBox(message.id, message.prompt));
       else toastManager.danger({ title: "Couldn't take the message back", description: errorMessage(error) });
     } finally {
       removingId = null;
