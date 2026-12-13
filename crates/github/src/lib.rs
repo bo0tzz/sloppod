@@ -337,6 +337,18 @@ pub fn record_credential(credential: Option<&str>) {
     tracing::Span::current().record("credential", credential.unwrap_or("app"));
 }
 
+/// The GitHub App isn't installed anywhere, so it has no installation token to give.
+#[derive(Debug)]
+pub struct NoInstallations;
+
+impl std::fmt::Display for NoInstallations {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the GitHub App has no installations")
+    }
+}
+
+impl std::error::Error for NoInstallations {}
+
 /// A GitHub client acting with one identity (ADR 29): the owner's GitHub App, through its installations' tokens, or
 /// one of the owner's personal access tokens, used as it is.
 pub struct GitHubApp {
@@ -508,16 +520,17 @@ impl GitHubApp {
                     .await?;
                 let slug = app["slug"].as_str().context("app without slug")?;
                 let login = format!("{slug}[bot]");
-                let user: Value = self
+                let mut request = self
                     .http
                     .get(self.url(&format!("/users/{login}")))
-                    .bearer_auth(self.any_token().await?)
-                    .header("accept", "application/vnd.github+json")
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
-                    .await?;
+                    .header("accept", "application/vnd.github+json");
+                // The bot user is public, so an App installed nowhere is read without a token.
+                match self.any_token().await {
+                    Ok(token) => request = request.bearer_auth(token),
+                    Err(e) if e.is::<NoInstallations>() => {}
+                    Err(e) => return Err(e),
+                }
+                let user: Value = request.send().await?.error_for_status()?.json().await?;
                 let id = user["id"].as_u64().context("bot user without id")?;
                 Ok(GitIdentity {
                     email: format!("{id}+{login}@users.noreply.github.com"),
@@ -916,7 +929,8 @@ impl GitHubApp {
         .with_context(|| format!("the GitHub App's installation on {repo} keeps disappearing"))
     }
 
-    /// A token from any of the app's installations, for the runtime's reads that aren't tied to one repository.
+    /// A token from any of the app's installations, for the runtime's reads that aren't tied to one repository. Fails
+    /// with [`NoInstallations`] when it has none.
     pub async fn any_token(&self) -> anyhow::Result<String> {
         if let Some(token) = self.user_token() {
             return Ok(token);
@@ -937,10 +951,9 @@ impl GitHubApp {
                         .error_for_status()?
                         .json()
                         .await?;
-                    installations
-                        .first()
-                        .and_then(|i| i["id"].as_u64())
-                        .context("the GitHub App has no installations")?
+                    installations.first().ok_or(NoInstallations)?["id"]
+                        .as_u64()
+                        .context("an installation without an id")?
                 }
             };
             Ok(Some(TokenScope::full(installation)))
@@ -2399,6 +2412,10 @@ pub mod tests {
         clean: Mutex<Vec<u64>>,
         /// Each pull request merged at once (its number) and what the merge asked for.
         merged_now: Mutex<Vec<(u64, Value)>>,
+        /// The App is installed nowhere: its installations are an empty list.
+        pub uninstalled: bool,
+        /// Whether each read of a user came with a token.
+        pub user_reads_authorized: Mutex<Vec<bool>>,
         /// The current installation has no public repository; otherwise `o/site` is one.
         pub all_private: bool,
         /// How many more private repositories, `p<n>`, come between `o/r2` and `o/site`.
@@ -2460,7 +2477,7 @@ pub mod tests {
         State(fake): State<Arc<Fake>>,
         axum::extract::Query(page): axum::extract::Query<HashMap<String, usize>>,
     ) -> Json<Value> {
-        if page.get("page").copied().unwrap_or(1) > 1 {
+        if fake.uninstalled || page.get("page").copied().unwrap_or(1) > 1 {
             return Json(json!([]));
         }
         Json(json!([{"id": fake.installation.load(Ordering::SeqCst)}]))
@@ -2637,7 +2654,15 @@ pub mod tests {
         )
     }
 
-    async fn bot(Path(login): Path<String>) -> Json<Value> {
+    async fn bot(
+        State(fake): State<Arc<Fake>>,
+        headers: axum::http::HeaderMap,
+        Path(login): Path<String>,
+    ) -> Json<Value> {
+        fake.user_reads_authorized
+            .lock()
+            .unwrap()
+            .push(headers.contains_key("authorization"));
         Json(json!({"login": login, "id": 3}))
     }
 
@@ -3375,6 +3400,32 @@ pub mod tests {
         let identity = user.identity().await.unwrap();
         assert_eq!(identity.name, "ada");
         assert_eq!(identity.email, "7+ada@users.noreply.github.com");
+    }
+
+    #[tokio::test]
+    async fn commits_by_the_app_are_by_its_bot_user() {
+        let (fake, app) = fake_github().await;
+        let identity = app.identity().await.unwrap();
+        assert_eq!(identity.name, "sloppod-test[bot]");
+        assert_eq!(
+            identity.email,
+            "3+sloppod-test[bot]@users.noreply.github.com"
+        );
+        assert_eq!(*fake.user_reads_authorized.lock().unwrap(), vec![true]);
+    }
+
+    #[tokio::test]
+    async fn an_app_installed_nowhere_still_has_its_bot_user() {
+        let (fake, app) = serve(Fake {
+            uninstalled: true,
+            ..Fake::default()
+        })
+        .await;
+        let error = app.any_token().await.unwrap_err();
+        assert!(error.is::<NoInstallations>(), "{error:#}");
+        let identity = app.identity().await.unwrap();
+        assert_eq!(identity.name, "sloppod-test[bot]");
+        assert_eq!(*fake.user_reads_authorized.lock().unwrap(), vec![false]);
     }
 
     #[test]
