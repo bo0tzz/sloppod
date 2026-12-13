@@ -793,7 +793,7 @@ Its pod has to be gone first, and it's decided again on the session as it is the
 The check runs every minute.
 The web UI lists archived sessions under **Archived**, folded, and shows an archived session read-only, with a Resume button in place of the composer; a parked one with work not pushed says "unpushed work" in the list.
 
-**Unpushed work** ([ADR 25](adr/0025-session-lifecycle.md)): a session's supervisor reports the state of its checkouts (each repository directly under the workspace and its worktrees) every 5 minutes, as its pod stops, and when a work session's turn ends, and the runtime keeps it as the session's `unpushed_work`.
+**Unpushed work** ([ADR 25](adr/0025-session-lifecycle.md)): a session's supervisor reports the state of its checkouts (each repository directly under the workspace, under `/workspace/repos/<owner>/<name>` or directly under `/workspace/work`, and their worktrees; clones elsewhere, such as in `tmp`, aren't counted) every 5 minutes, as its pod stops, and when a work session's turn ends, and the runtime keeps it as the session's `unpushed_work`.
 When a turn ends with work there (changes not committed, commits on no remote, a local branch not checked out with commits on no remote, or a stash) and the session is still idle, the agent is told at once, while the prompt cache is still warm, to push what's worth keeping, naming each checkout and what's in it.
 Each state is raised once: a session keeping changes local on purpose is asked again only when a checkout moves to another commit, its counts change, or the branches it names change.
 
