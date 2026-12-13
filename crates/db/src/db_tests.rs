@@ -3925,22 +3925,52 @@ async fn lists_skip_a_session_a_newer_release_wrote(db: PgPool) {
 
     let ids = |rows: Vec<db::SessionRow>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
     assert_eq!(ids(db::active_sessions(&db).await.unwrap()), vec![known]);
-    let mut all = newer.clone();
-    all.push(known);
-    assert_eq!(
-        ids(db::sessions_by_id(&db, &all).await.unwrap()),
-        vec![known]
-    );
+    // The sweep that claims sessions nobody owns (ADR 38) carries on with the others.
+    let unowned = crate::owners::unowned(&db, Utc::now() + Duration::minutes(1))
+        .await
+        .unwrap();
+    assert_eq!(ids(unowned), vec![known]);
     // `list_sessions` lists work sessions, so the one of another kind isn't in it anyway.
     assert_eq!(
         ids(db::list_sessions(&db, "dev").await.unwrap()),
         vec![known]
     );
     // Read on its own, such a session is an error for that session only.
-    for id in newer {
+    for &id in &newer {
         assert!(db::get_session(&db, id).await.is_err());
     }
     assert!(db::get_session(&db, known).await.unwrap().is_some());
+    // Where leaving one out would act on it wrongly, the list fails instead: its volume would look like nobody's, or
+    // deleting its parent would leave it running.
+    let mut all = newer.clone();
+    all.push(known);
+    assert!(db::sessions_by_id(&db, &all).await.is_err());
+    let parent = session(&db, "dev").await;
+    sqlx::query("update sessions set parent_id = $1 where id = $2")
+        .bind(parent)
+        .bind(newer[2])
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(db::descendants(&db, parent).await.is_err());
+    // A purge doesn't claim one, which would leave it neither restorable nor purged.
+    sqlx::query("update sessions set deleted_at = now() - interval '30 days' where id = any($1)")
+        .bind(&all)
+        .execute(&db)
+        .await
+        .unwrap();
+    let claimed = db::claim_purges(&db, Duration::days(7), None)
+        .await
+        .unwrap();
+    assert_eq!(ids(claimed), vec![known]);
+    let unclaimed: i64 = sqlx::query_scalar(
+        "select count(*) from sessions where id = any($1) and purge_started_at is null",
+    )
+    .bind(&newer)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(unclaimed, 3);
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]

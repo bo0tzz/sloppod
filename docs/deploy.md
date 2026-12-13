@@ -227,12 +227,15 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
 - **Rows the newer release wrote.**
   Enum-like columns are text.
   Since the release that added `db::Readable`, the runtime reads values it doesn't know in them like this:
-  - A session whose `kind`, `review` or `phase` it doesn't know is left out of every list of sessions, with a warning that names it.
+  - A session whose `kind`, `review` or `phase` it doesn't know is left out of the lists of sessions, with a warning that names it.
     So the sweep that claims the sessions nobody owns (ADR 38) and the periodic reconcile carry on with the others, and leave that session alone: an unknown phase is no longer read as `starting`, which placed its pod.
     Read on its own (opening it, its pod calling in), such a session is an error for that session only.
+    Where leaving it out would act on it wrongly, the list fails instead: deleting a session with such a sub-session, and the storage page, which would show its volume as nobody's.
+    A purge doesn't claim it.
   - A proposal whose `status` it doesn't know is left out of the lists of proposals the same way.
-  - A work item whose state it doesn't know, or that has a link whose kind, role or status it doesn't know, is shown as `open`, but the rules don't settle it, nor the item it's part of.
-    So nothing overwrites the state the newer release set.
+  - A work item whose state it doesn't know, or that has a link whose kind, role or status it doesn't know, is shown with the state it has stored.
+    The rules don't settle it automatically, nor the item it's part of, so nothing overwrites the state the newer release set.
+    (They read an unknown state as `open` only to judge the items around it, such as what it blocks.)
   - `work_items.wrapped_up` and `push_rechecks.pulls` fail the list that reads them, but not startup.
   - A proposal of a kind the previous release doesn't know stays approved, and nothing carries it out.
   - Everything else is read as raw JSON, or falls back to a default.

@@ -266,6 +266,23 @@ pub fn readable_rows<T>(rows: Vec<Readable<T>>) -> Vec<T> {
     rows.into_iter().filter_map(|row| row.0).collect()
 }
 
+/// A condition on a row of `sessions`: its kind, review policy and phase are ones this release knows. For a query that
+/// changes the rows it returns, such as a claim, which mustn't change one that [`Readable`] then leaves out.
+fn known_session() -> String {
+    fn any(names: impl Iterator<Item = &'static str>) -> String {
+        names
+            .map(|name| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+    format!(
+        "kind in ({}) and review in ({}) and phase in ({})",
+        any(SessionKind::ALL.iter().map(|k| k.as_str())),
+        any(ReviewPolicy::ALL.iter().map(|r| r.as_str())),
+        any(Phase::ALL.iter().map(|p| p.as_str())),
+    )
+}
+
 /// Whether the row of `sessions` in a query is held after its run ended (the runtime's `autopilot::held`, ADR 32).
 pub const HELD: &str = "exists (select 1 from autopilot_runs r where r.id = sessions.autopilot_run \
                         and r.stopped_at is not null)";
@@ -720,6 +737,8 @@ pub async fn deleted_in_line(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
 }
 
 /// Every sub-session below `session` that isn't deleted, at any depth, also below sub-sessions that are.
+/// Read strictly, unlike other lists: deleting a session stops each of these, so one this release can't read fails
+/// the whole list rather than being left running.
 pub async fn descendants(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "with recursive down as (select id from sessions where parent_id = $1 \
@@ -730,7 +749,6 @@ pub async fn descendants(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<Session
     .bind(session)
     .fetch_all(db)
     .await
-    .map(readable_rows)
 }
 
 /// Whether `session` is below `ancestor` at any depth, deleted or not. A session isn't its own descendant.
@@ -914,9 +932,10 @@ pub async fn claim_purges(
     age: chrono::Duration,
     only: Option<Uuid>,
 ) -> sqlx::Result<Vec<SessionRow>> {
+    let known = known_session();
     sqlx::query_as(AssertSqlSafe(format!(
         "update sessions set purge_started_at = coalesce(purge_started_at, now()) \
-         where deleted_at < $1 and purged_at is null and ($2::uuid is null or id = $2) returning {SESSION_COLUMNS}"
+         where deleted_at < $1 and purged_at is null and ($2::uuid is null or id = $2) and {known} returning {SESSION_COLUMNS}"
     )))
     .bind(Utc::now() - age)
     .bind(only)
@@ -2003,11 +2022,13 @@ pub async fn claim_stopped_purges(
     age: chrono::Duration,
     only: Option<Uuid>,
 ) -> sqlx::Result<Vec<SessionRow>> {
+    let known = known_session();
     sqlx::query_as(AssertSqlSafe(format!(
         "update sessions set volume_removal_started_at = coalesce(volume_removal_started_at, now()) \
          where phase = 'stopped' and (stopped_at < $1 or volume_removal_started_at is not null) and not volume_kept \
          and volume_removed_at is null and deleted_at is null and purged_at is null \
          and ($2::uuid is null or id = $2) \
+         and {known} \
          returning {SESSION_COLUMNS}"
     )))
     .bind(Utc::now() - age)
@@ -2125,6 +2146,7 @@ pub async fn copied_workspaces(db: &PgPool, only: Option<Uuid>) -> sqlx::Result<
 }
 
 /// The sessions with these ids, whoever owns them and whatever became of them.
+/// Read strictly, unlike other lists: a session left out would make its volume look like nobody's.
 pub async fn sessions_by_id(db: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select {SESSION_COLUMNS} from sessions where id = any($1)"
@@ -2132,7 +2154,6 @@ pub async fn sessions_by_id(db: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<Sessi
     .bind(ids)
     .fetch_all(db)
     .await
-    .map(readable_rows)
 }
 
 /// Of `ids`, the sessions the database knows, and of those the ones it has purged: whose objects may go.
