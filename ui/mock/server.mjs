@@ -18,7 +18,7 @@ import { handleBoards, setBoardPosts } from './boards.mjs';
 import { mintPreview, startPreviewHost } from './previews.mjs';
 import { handleSkills, proposedSkill, proposedSkillDetail, saveProposedSkill } from './skills.mjs';
 import { createTagOnSession, handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
-import { autopilotGoing, autopilotNothingReady, autopilotPast, autopilotRun, autopilotSet, autopilotStopped, dashboardItems, groomersDone, handleWork, itemsOf, linkNewSession, setCosts, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
+import { autopilotGoing, autopilotNothingReady, autopilotPast, autopilotRun, autopilotSet, autopilotStopped, dashboardItems, groomersDone, handleWork, itemsOf, linkNewSession, setCosts, sweepIntoInbox, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
 
 const { values: args } = parseArgs({
   options: {
@@ -1754,7 +1754,12 @@ function createIssues(session, issues) {
       repo: session.data.repo,
       issues: issues ?? [
         { title: 'Steers should land at the next tool boundary', body: 'Steering interrupts the running generation.', labels: ['dogfood'] },
-        { title: 'Fail fast on blocked egress', body: 'Blocked connections hang until the client times out.', labels: ['dogfood', 'enforcement'] },
+        {
+          title: 'Fail fast on blocked egress',
+          body: 'Blocked connections hang until the client times out.',
+          labels: ['dogfood', 'enforcement'],
+          work: { graph: '0192f000-0000-7000-8000-000000000001', item: '0192f000-0000-7000-8000-0000000000aa', role: 'completes' },
+        },
         { title: 'Show the version in the UI', body: '', labels: [] },
       ],
     },
@@ -4178,6 +4183,11 @@ const server = http.createServer(async (req, res) => {
       // What a graph's items cost, as the runtime reads them: { graph, ...WorkCosts }.
       const { graph, ...costs } = await readBody(req);
       return json(res, 200, setCosts(graph, costs));
+    }
+    if (url.pathname === '/_mock/inbox' && req.method === 'POST') {
+      // The sweep filing open issues into a graph's Inbox (#611): { graph, titles }.
+      const { graph, titles } = await readBody(req);
+      return json(res, 200, sweepIntoInbox(graph, titles));
     }
     if (url.pathname === '/_mock/groomers-done' && req.method === 'POST') {
       groomersDone();

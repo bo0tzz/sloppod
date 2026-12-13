@@ -92,7 +92,12 @@ fn events(kind: &str, payload: &Value) -> Vec<Event> {
                 .into_iter()
                 .collect()
         }
-        "issues" if matches!(payload["action"].as_str(), Some("closed" | "reopened")) => {
+        "issues"
+            if matches!(
+                payload["action"].as_str(),
+                Some("closed" | "reopened" | "opened" | "transferred" | "unlabeled")
+            ) =>
+        {
             payload["issue"]["number"]
                 .as_u64()
                 .map(About::Issue)
@@ -291,6 +296,14 @@ mod tests {
                 &json!({"action": "closed", "repository": repo, "issue": {"number": 9}})
             ),
             [on(About::Issue(9))]
+        );
+        // A new issue is swept into its graph's Inbox (#611).
+        assert_eq!(
+            events(
+                "issues",
+                &json!({"action": "opened", "repository": repo, "issue": {"number": 10}})
+            ),
+            [on(About::Issue(10))]
         );
         assert!(
             events(

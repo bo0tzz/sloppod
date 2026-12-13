@@ -66,7 +66,7 @@ pub fn builtin(
     let mut proposals = ProposalKinds::default();
     proposals.register(Arc::new(PullRequest::new(credentials.clone())));
     proposals.register(Arc::new(Stack::new(credentials.clone(), pushes.clone())));
-    proposals.register(Arc::new(Issues::new(credentials.clone())));
+    proposals.register(Arc::new(Issues::new(db.clone(), credentials.clone())));
     proposals.register(Arc::new(IssueUpdates::new(credentials.clone())));
     proposals.register(Arc::new(PullRequestUpdates::new(credentials.clone())));
     proposals.register(Arc::new(Merge::new(credentials.clone(), pushes.clone())));
@@ -203,12 +203,7 @@ pub async fn github_for(
         .map_err(|e| Error::new(e.to_string()))
 }
 
-/// A hidden mark for the `item`th thing a proposal puts on GitHub (an issue, a comment). Carrying the proposal out
-/// again (a restart before its outcome was recorded) looks for this, rather than for something that only says the
-/// same, which could be anyone's (#346).
-pub(crate) fn marker(proposal: Uuid, item: usize) -> String {
-    format!("<!-- sloppod:proposal/{proposal}/{item} -->")
-}
+pub use crate::github::names::proposal_marker as marker;
 
 /// Whether a proposal is being carried out for the first time, or after an attempt whose outcome isn't known
 /// (ADR 38): then a kind whose creates GitHub would repeat looks for what its marks say it made, and creates nothing.

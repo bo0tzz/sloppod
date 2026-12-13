@@ -704,9 +704,11 @@ Kinds:
   The reviewer is told it's reviewing the code, not a change, so its instructions for a change (findings on what the change introduces, a description to hold it to) give way, and `focus` says what matters most.
   A reviewer reads the checkout itself, so no size is refused; past about 1 MB of code (`READABLE_BYTES`, about a model context) it can't read it all in a round's 30 minutes, so it reads what matters most and says what it left unread, and the session is told so when the review starts.
   Later rounds go as for a change: `git diff` from the last round's commit.
-- `github.issue.create`: issues to file in a repository the session can push to; payload `{repo, issues: {title, body, labels}[]}`; the detail adds nothing.
+- `github.issue.create`: issues to file in a repository the session can push to; payload `{repo, issues: {title, body, labels, work?}[]}`; the detail adds nothing.
   Labels that don't exist yet are created.
-  The result lists the issues filed, and any that failed.
+  An issue's `work` is where it goes in a work graph the session holds at `track` once it's filed ([#611](https://github.com/bo0tzz/sloppod/issues/611)), as the proposal keeps it: `{graph, item, role}` links it from an item, `{graph, parent_id}` makes it a new item of its own, titled as the issue, that's part of that one and completes with it.
+  It's checked when proposed and again when filed (a named parent must still have parts), in the same step; an issue an item of the owner's links already, in any state, is left where it is, so carrying the proposal out again doesn't place it twice.
+  The result lists the issues filed, and any that failed; its message says where each placed issue went, or why it wasn't placed.
 - `github.issue.update`: changes to existing issues in a repository the session can push to; payload `{repo, updates: {number, comment?, close?, reopen?, title?, body?, add_labels?, remove_labels?}[]}`, with `close` one of `completed`, `not_planned` or `duplicate`; the detail adds `current: {number, title, body}[]`, every issue the updates touch as it is on GitHub now (once, however many updates name it), so a UI can name it and show a rewritten one as a diff.
   Each update posts its comment first, then relabels, then edits and closes or reopens.
   Labels that don't exist yet are created.
@@ -956,6 +958,9 @@ An item links the issues, pull requests, sessions and proposals that carry it ou
 Every change is an event in the item's history, and a change can be undone from there.
 Owners see and change only their own graphs.
 The runtime also moves links as what they point at moves, recorded as `sloppod`'s changes: pull requests as the PR watcher sees them, issues and other pull requests polled every minute while their link is open, sessions by whether they act, have reported or have settled (a session autopilot parked keeps its link open, see Autopilot), proposals by their status (finished once executed; abandoned once rejected, withdrawn or failed), and a proposal's pull request joins the items its session is linked to (ADR 30, 2026-10-29, stage 3, and 2026-12-04, #533).
+And the runtime sweeps each graph's repositories (those its items link issues or pull requests of) as often as linked issues are polled, and as an `issues` delivery tells of an issue opened, reopened, transferred or unlabelled, for open issues no item of the owner's links in any state ([#611](https://github.com/bo0tzz/sloppod/issues/611)): each gets an item of its own, completing with it, under the graph's Inbox, a top-level item made when first needed (again if it's dropped).
+Pull requests, and issues with a label the deployment skips (`work.skipLabels`, `docs/deploy.md`), are left alone, as is an issue an approved `propose_issues` is still placing; a repository two of the owner's graphs cover files into the first.
+The list of graphs gives each one's `inbox_id` and `inbox_waiting` (how many of its parts are open or active) once it has an Inbox that isn't dropped; the home page shows the count.
 The owner can also set a link's `status` here.
 
 ```
@@ -983,7 +988,7 @@ POST   /api/v1/work/events/{id}/undo           -> WorkEvent (201)  the inverse c
 ```
 
 ```ts
-type WorkGraph = { id: string; name: string; created_at: string };
+type WorkGraph = { id: string; name: string; created_at: string; inbox_id?: string; inbox_waiting?: number };
 
 type WorkItem = {
   id: string;
@@ -2010,7 +2015,9 @@ The agent reaches them through its supervisor, which serves them on localhost an
     With a granted `head`, `auto_merge` is refused (for a stack, with one in it), and one an edit adds isn't set when it opens: others push to that branch on GitHub, where the push guard doesn't see them, so it's set to merge with `propose_merge`, which watches its head.
     The base defaults to the repository's default branch.
     A base that's a session branch the work started from (the session's own, or for a sub-session the parent's it branched off) and is behind the default branch with nothing of its own gives way to the default branch ([#373](https://github.com/bo0tzz/sloppod/issues/373)), so commits already there never show as the change's; the same holds for a stack's base, a report's and a code review's.
-  - `propose_issues {issues: {title, body?, labels?}[], repo?}` creates a `github.issue.create` proposal (up to 50 issues; `repo` as for pull requests).
+  - `propose_issues {issues: {title, body?, labels?, work?}[], repo?}` creates a `github.issue.create` proposal (up to 50 issues; `repo` as for pull requests).
+    `work` is `{item, role?}` (`role` completes by default) or `{parent_id}`, with `graph` when the session holds several: an item of a graph it holds at `track`, or the parent of a new item for the issue, which has parts already, since a first part takes a split (`update_work`'s `split`).
+    The prompt of a session holding a graph at `track` tells it to set it.
   - `propose_issue_updates {updates: {number, comment?, close?, reopen?, title?, body?, add_labels?, remove_labels?}[], repo?}` creates a `github.issue.update` proposal (up to 50 updates), e.g. to close issues the session's work finished, or merge duplicates.
     `close` is `completed`, `not_planned` or `duplicate`; an update with any other field, or one of the wrong type, is refused.
   - `propose_pull_request_updates {updates: {number, comment?, close?, reopen?, ready?, title?, body?, add_labels?, remove_labels?}[], repo?}` creates a `github.pr.update` proposal (up to 50 updates), e.g. to close a draft another pull request replaced, or mark a draft ready; `close`, `reopen` and `ready` are `true`.

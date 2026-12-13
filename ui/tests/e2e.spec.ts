@@ -1246,6 +1246,9 @@ test('files issues, leaving one out and editing another', async ({ page }) => {
   const drafts = page.getByTestId('issue-draft');
   await expect(drafts).toHaveCount(3);
   await expect(drafts.nth(1)).toContainText('enforcement');
+  // Where filing it puts it in the work graph (#611) shows, since approving it approves that too.
+  await expect(drafts.nth(1).getByTestId('issue-work')).toContainText('Linked from 0192f000-0000-7000-8000-0000000000aa, which it completes');
+  await expect(drafts.nth(0).getByTestId('issue-work')).toHaveCount(0);
   // Labels are the agent's until the reviewer edits, which is when they become changeable (#108).
   await expect(drafts.nth(1).getByTestId('issue-labels')).toHaveCount(0);
   await drafts.nth(2).getByRole('checkbox', { name: 'File this issue' }).click();
@@ -1276,6 +1279,7 @@ test('files issues, leaving one out and editing another', async ({ page }) => {
     ['dogfood'],
     ['dogfood', 'priority'],
   ]);
+  expect((filed.payload.issues as { work?: { item: string } }[])[1].work?.item).toBe('0192f000-0000-7000-8000-0000000000aa');
 });
 
 test('the sidebar does not scroll sideways', async ({ page }) => {
@@ -7490,6 +7494,22 @@ test('items rerank by dragging, and the home page shows what is ready', async ({
   await frontier.getByRole('link', { name: 'Second' }).click();
   await expect(page.getByRole('dialog')).toContainText('Second');
   await expect(page.getByTestId('work-item-detail')).toBeVisible();
+});
+
+test('the home page says how many swept issues wait in a graph’s Inbox, and opens it', async ({ page }) => {
+  const name = await workGraph(page, ['Planned']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  await page.goto('/');
+  const frontier = page.locator(`[data-testid="work-frontier-graph"][data-graph="${name}"]`);
+  await expect(frontier.getByRole('link', { name: 'Planned' })).toBeVisible();
+  await expect(frontier.getByTestId('work-inbox')).toHaveCount(0);
+
+  await page.request.post('/_mock/inbox', { data: { graph, titles: ['Flaky test', 'Unpruned deliveries'] } });
+  await page.reload();
+  await expect(frontier.getByTestId('work-inbox')).toHaveText('Inbox: 2 issues to triage');
+  await frontier.getByTestId('work-inbox').click();
+  await expect(page.getByRole('dialog')).toContainText('Inbox');
+  await expect(page.getByTestId('work-item-detail')).toContainText('Flaky test');
 });
 
 test('work graphs are a click away in the sidebar', async ({ page }) => {

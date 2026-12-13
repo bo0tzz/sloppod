@@ -392,7 +392,8 @@ export type BoardPlan = { id: string; text: string; paths: string[]; branch: str
 export type Board = { repo: string; sessions: BoardSession[] };
 
 /** One of the user's work graphs (ADR 30). */
-export type WorkGraph = { id: string; name: string; created_at: string };
+/** `inbox_id` and `inbox_waiting` (#611) come with the list of graphs, once the sweep has made an Inbox. */
+export type WorkGraph = { id: string; name: string; created_at: string; inbox_id?: string; inbox_waiting?: number };
 /** What a `work` grant lets a session do with its graph. */
 export type WorkLevel = 'read' | 'track' | 'plan';
 
@@ -707,7 +708,8 @@ export type MergePayload = {
 };
 /** `branches: 'named'`: the session names its own branches there, each granted by a person (ADR 2, 2026-12-10). */
 export type RepoGrantPayload = { repo: string; reason: string; branch: string; branches?: 'session' | 'named' };
-export type IssueDraft = { title: string; body: string; labels: string[] };
+/** `work`, where it goes in a work graph once filed, is the session's and kept as it is through edits. */
+export type IssueDraft = { title: string; body: string; labels: string[]; work?: Record<string, unknown> };
 export type IssuesPayload = { repo: string; issues: IssueDraft[] };
 /** An update to an issue, or to a pull request: a pull request's `close` is just `true`, and it can be marked `ready`. */
 export type IssueUpdate = {
