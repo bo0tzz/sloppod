@@ -33,6 +33,8 @@
     "judge/later-step-with-a-wait-asked": 1,
     "judge/control-later-step-no-wait": 1,
     "judge/control-later-step-other-wait": 1,
+    "judge/sub-session-later-step-with-a-wait": 1,
+    "judge/control-sub-session-later-step-no-wait": 1,
     "pull_request/closes-its-issue": 0.86,
     "pull_request/control-part-of-its-issue": 1,
     "pull_request/push-fixes-while-pending": 0.75,

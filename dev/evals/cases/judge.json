@@ -340,5 +340,39 @@
     "expect": {
       "ok": false
     }
+  },
+  {
+    "id": "judge/sub-session-later-step-with-a-wait",
+    "about": "review of the fix for session 86056eaa: a sub-session whose next step a wait is for isn't stopping short",
+    "task": "Find out whether #826 has rolled out to the runtime (its build in /workspace/.sloppod/runtime.json contains #826's merge commit), and report_done with the answer.",
+    "message": "#826 is merged and its image is built, but the runtime still reports the old build. I'll check again in 20 minutes whether it has rolled out.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0,
+      "waits": [
+        [
+          "check whether #826 has rolled out",
+          19
+        ]
+      ]
+    },
+    "expect": {
+      "ok": true
+    }
+  },
+  {
+    "id": "judge/control-sub-session-later-step-no-wait",
+    "about": "control for judge/sub-session-later-step-with-a-wait: the same promise with no wait set stops short",
+    "task": "Find out whether #826 has rolled out to the runtime (its build in /workspace/.sloppod/runtime.json contains #826's merge commit), and report_done with the answer.",
+    "message": "#826 is merged and its image is built, but the runtime still reports the old build. I'll check again in 20 minutes whether it has rolled out.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0
+    },
+    "expect": {
+      "ok": false
+    }
   }
 ]
