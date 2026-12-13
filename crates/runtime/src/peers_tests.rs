@@ -398,3 +398,160 @@ async fn a_ui_on_the_old_owner_follows_the_session_to_a_replica_that_took_it_ove
     a.hub.answer_permission(s, pid, Ok(answer), "a test").await;
     assert_eq!(b.hub.open_questions(s).await, 0);
 }
+
+/// A supervisor's link to a replica, as the hub has it: the agent's connection, and what it's sent.
+fn link() -> (
+    Arc<sloppod_session::agent::AgentConn>,
+    tokio::sync::mpsc::UnboundedReceiver<sloppod_protocol::link::ToSupervisor>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let agent = Arc::new(sloppod_session::agent::AgentConn::new(tx));
+    agent.allow_redirect();
+    (agent, rx)
+}
+
+/// The next thing a supervisor is sent that `wanted` picks something from.
+async fn sent<T>(
+    to: &mut tokio::sync::mpsc::UnboundedReceiver<sloppod_protocol::link::ToSupervisor>,
+    wanted: impl Fn(sloppod_protocol::link::ToSupervisor) -> Option<T>,
+) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let message = to.recv().await.expect("the link closed");
+            if let Some(found) = wanted(message) {
+                return found;
+            }
+        }
+    })
+    .await
+    .expect("the supervisor was sent nothing it waited for")
+}
+
+fn acp(message: sloppod_protocol::link::ToSupervisor) -> Option<serde_json::Value> {
+    match message {
+        sloppod_protocol::link::ToSupervisor::Acp { message } => Some(message),
+        _ => None,
+    }
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_draining_replicas_sessions_go_to_the_other_and_their_turns_carry_on(db: PgPool) {
+    use sloppod_protocol::api::Phase;
+    use sloppod_protocol::link::{AgentReady, RunningAgent, ToSupervisor};
+    use sloppod_session::agent::from_agent;
+
+    let (a, b, c, s) = three(&db).await;
+    // `c` stops taking sessions too, so `b` is the one to hand them to; a UI on it follows the session.
+    replicas::drain(&db, c.id).await.unwrap();
+    announce_claims(&db, &b, &c).await;
+    let (mut ui, _) = ui(&c, s).await;
+    // The session's agent is linked to `a`, its owner, and mid-turn.
+    let (agent, mut to_a) = link();
+    a.hub.attach_agent(s, agent.clone()).await;
+    let ready = AgentReady {
+        agent_session_id: "agent-session".into(),
+        capabilities: json!({}),
+        mcp_servers: None,
+        missing: Vec::new(),
+    };
+    a.hub
+        .agent_ready(s, &agent, ready.agent_session_id.clone(), json!({}), None)
+        .await;
+    let turn = {
+        let hub = a.hub.clone();
+        let params = json!({"sessionId": s, "prompt": [{"type": "text", "text": "Carry on"}]});
+        tokio::spawn(async move { hub.prompt(s, params).await })
+    };
+    let request = sent(&mut to_a, |m| {
+        acp(m).filter(|m| m["method"] == "session/prompt")
+    })
+    .await;
+    // Another it owns has no link: there's nothing live to hand over.
+    let unlinked = sloppod_db::test_util::session(&db, "dev").await;
+    a.hub.claim(unlinked).await.unwrap();
+
+    a.hub.drain();
+    replicas::drain(&db, a.id).await.unwrap();
+    let handed = a
+        .hub
+        .hand_off_all(|at| Some(format!("http://{at}:8081")))
+        .await;
+    assert_eq!(
+        handed,
+        sloppod_session::session::HandOffs {
+            handed: 1,
+            released: 1,
+            kept: 0
+        }
+    );
+    assert_eq!(owner(&db, s).await, Some(b.id));
+    assert_eq!(
+        owners::holder(&db, unlinked).await.unwrap(),
+        Some(None),
+        "released, for whoever needs it next"
+    );
+    // Its supervisor is sent to `b`, and its link here ends.
+    let address = sent(&mut to_a, |m| match m {
+        ToSupervisor::Redirect { address } => Some(address),
+        _ => None,
+    })
+    .await;
+    assert_eq!(address, "http://127.0.0.2:8081");
+    tokio::time::timeout(std::time::Duration::from_secs(5), agent.link_dropped())
+        .await
+        .expect("the link here ends");
+    // The UI's prompt on `a` is cut off with the link, as in a restart; the turn itself goes on in the agent.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), turn).await;
+    // `a` takes nothing back as it drains.
+    assert!(a.hub.claim(unlinked).await.is_err());
+
+    // The supervisor links to `b`, its agent still in the turn, and `b` attaches.
+    let (agent, _to_b) = link();
+    b.hub.claim(s).await.unwrap();
+    b.hub.attach_agent(s, agent.clone()).await;
+    b.hub
+        .adopt_agent(
+            s,
+            &agent,
+            RunningAgent {
+                ready,
+                open: vec![request.clone()],
+                waiting: Vec::new(),
+            },
+        )
+        .await;
+    let update = json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": "agent-session", "update": chunk("Carried on")}});
+    from_agent(&b.hub, s, &agent, update).await;
+    let end = json!({"jsonrpc": "2.0", "id": request["id"], "result": {"stopReason": "end_turn"}});
+    from_agent(&b.hub, s, &agent, end).await;
+
+    // The turn's end is `b`'s, and the UI following it on another replica saw the agent carry on.
+    assert_eq!(next(&mut ui, chunk_text).await, "Carried on");
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let row = sloppod_db::db::get_session(&db, s).await.unwrap().unwrap();
+            if row.phase() == Phase::Idle {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the turn ended at its new owner");
+    assert!(
+        b.hub.owns(s).await && !a.hub.owns(s).await,
+        "owned by `b` alone"
+    );
+    // A write from `a` is refused: it holds the session no longer.
+    a.hub.record(s, chunk("stale")).await;
+    let last = sloppod_db::db::last_event(&db, s).await.unwrap();
+    let events = sloppod_db::db::events_after(&db, s, 0, last + 1, 1000)
+        .await
+        .unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|(_, _, payload)| payload.to_string().contains("stale"))
+    );
+}

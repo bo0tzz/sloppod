@@ -439,6 +439,9 @@ pub async fn listening(
 /// claimed by a replica that died since, or by `replica` itself, which is trying again. The row comes back with the
 /// claim's number, which the notice is queued and marked told under.
 pub async fn claim_notice(db: &PgPool, id: Uuid, replica: Uuid) -> sqlx::Result<Option<WaitRow>> {
+    if crate::claims::stopping(replica) {
+        return Ok(None);
+    }
     sqlx::query_as(AssertSqlSafe(format!(
         "update session_waits set claimed_by = $2, claim = claim + 1 \
          where id = $1 and notice is not null and notified_at is null and (claimed_by = $2 or {}) \
@@ -460,6 +463,9 @@ pub async fn claim_untold(
     ended_before: DateTime<Utc>,
     replica: Uuid,
 ) -> sqlx::Result<Vec<WaitRow>> {
+    if crate::claims::stopping(replica) {
+        return Ok(Vec::new());
+    }
     sqlx::query_as(AssertSqlSafe(format!(
         "update session_waits set claimed_by = $2, claim = claim + 1 \
          where id in (select id from session_waits \

@@ -33,6 +33,7 @@ pub struct Execution {
     /// An earlier claim was taken and not finished: what that attempt did is unknown. It may have acted, or its
     /// requests may still land, so a create GitHub would repeat isn't tried again.
     pub uncertain: bool,
+    _working: crate::claims::Working,
 }
 
 #[derive(FromRow)]
@@ -57,6 +58,10 @@ pub async fn claimable(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> {
 /// Takes approved proposal `id` for `replica` to carry out; `None` if it isn't to be: another replica holds its lock or
 /// a live claim on it, or it isn't approved any more.
 pub async fn take(db: &PgPool, id: Uuid, replica: Uuid) -> sqlx::Result<Option<Execution>> {
+    // A replica that drains carries nothing more out, and waits for what it's carrying out (ADR 38).
+    let Some(working) = crate::claims::working(replica) else {
+        return Ok(None);
+    };
     let mut conn = db.acquire().await?;
     let locked: bool = sqlx::query_scalar(AssertSqlSafe(format!(
         "select pg_try_advisory_lock({LOCK})"
@@ -86,6 +91,7 @@ pub async fn take(db: &PgPool, id: Uuid, replica: Uuid) -> sqlx::Result<Option<E
     };
     Ok(Some(Execution {
         conn: held.0.take(),
+        _working: working,
         proposal: claimed.proposal,
         claim: claimed.claim,
         uncertain: claimed.uncertain,

@@ -181,6 +181,48 @@ pub async fn release_all(db: &PgPool, replica: Uuid) -> sqlx::Result<u64> {
     Ok(released.rows_affected())
 }
 
+/// Hands session `session`'s lease to replica `to`, at the next epoch, as the replica of `fence` drains (ADR 38,
+/// "Deploys"): only if `fence` is still the lease and `to` is alive and not draining itself. One statement, so the
+/// session is never without an owner, and it waits for a write under `fence` that holds the lease ([`hold`]). Returns
+/// the new epoch; `None` if `fence` is stale or `to` can't take it.
+pub async fn hand_off(
+    db: &PgPool,
+    session: Uuid,
+    fence: Fence,
+    to: Uuid,
+) -> sqlx::Result<Option<i64>> {
+    sqlx::query_scalar(
+        "update session_owners set replica_id = $4, epoch = epoch + 1, claimed_at = now()
+         where session_id = $1 and replica_id = $2 and epoch = $3
+           and exists (select 1 from runtime_replicas r
+                       where r.id = $4 and not r.draining and r.heartbeat_at > now() - make_interval(secs => $5))
+         returning epoch",
+    )
+    .bind(session)
+    .bind(fence.replica)
+    .bind(fence.epoch)
+    .bind(to)
+    .bind(DEAD_AFTER.as_secs_f64())
+    .fetch_optional(db)
+    .await
+}
+
+/// The live replica other than `except`, not draining and with an address, that owns the fewest sessions, and its
+/// address: where a draining replica hands its next session (ADR 38, "Deploys"). `None` when there's none.
+pub async fn fewest_owned(db: &PgPool, except: Uuid) -> sqlx::Result<Option<(Uuid, String)>> {
+    sqlx::query_as(
+        "select r.id, r.address from runtime_replicas r
+         where r.id <> $1 and not r.draining and r.address is not null
+           and r.heartbeat_at > now() - make_interval(secs => $2)
+         order by (select count(*) from session_owners o where o.replica_id = r.id), r.started_at desc
+         limit 1",
+    )
+    .bind(except)
+    .bind(DEAD_AFTER.as_secs_f64())
+    .fetch_optional(db)
+    .await
+}
+
 /// The live replica that owns session `session`, with the address it registered, where calls on the session are
 /// forwarded (ADR 38); `None` when nobody does. A draining owner still owns its sessions until it hands them off.
 pub async fn owner_at(db: &PgPool, session: Uuid) -> sqlx::Result<Option<(Uuid, Option<String>)>> {
@@ -541,6 +583,46 @@ mod tests {
             found(hour_ago).await,
             sorted(vec![idle, queued, asking, limited])
         );
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_draining_replica_hands_its_sessions_to_the_live_one_with_fewest(db: PgPool) {
+        let ip = |n: u8| Some(std::net::IpAddr::from([10, 0, 0, n]));
+        let (a, b, c) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        for (id, n) in [(a, 1), (b, 2), (c, 3)] {
+            replicas::register(&db, id, ip(n)).await.unwrap();
+        }
+        // One with no address can't be linked to.
+        replica(&db).await;
+        let (s, t, u) = (session(&db).await, session(&db).await, session(&db).await);
+        let held = fence(a, claim(&db, s, a).await.unwrap().unwrap());
+        let on_t = fence(a, claim(&db, t, a).await.unwrap().unwrap());
+        claim(&db, u, b).await.unwrap();
+
+        assert_eq!(
+            fewest_owned(&db, a).await.unwrap(),
+            Some((c, "10.0.0.3".into()))
+        );
+        replicas::drain(&db, a).await.unwrap();
+        assert_eq!(
+            hand_off(&db, s, held, c).await.unwrap(),
+            Some(held.epoch + 1)
+        );
+        assert_eq!(owner(&db, s).await.unwrap(), Some((c, held.epoch + 1)));
+        assert!(!current(&db, s, held).await.unwrap());
+        assert_eq!(
+            hand_off(&db, s, held, b).await.unwrap(),
+            None,
+            "not its lease any more"
+        );
+        // `b` and `c` own one each now: either will do, but not a draining or dead one.
+        assert!(matches!(fewest_owned(&db, a).await.unwrap(), Some((r, _)) if r == b || r == c));
+        replicas::drain(&db, c).await.unwrap();
+        kill(&db, b).await;
+        assert_eq!(fewest_owned(&db, a).await.unwrap(), None);
+        assert_eq!(hand_off(&db, t, on_t, c).await.unwrap(), None, "draining");
+        assert_eq!(hand_off(&db, t, on_t, b).await.unwrap(), None, "dead");
+        assert_eq!(owner(&db, t).await.unwrap(), Some((a, on_t.epoch)));
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]

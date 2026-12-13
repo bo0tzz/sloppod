@@ -127,6 +127,10 @@ pub struct AgentConn {
     uploads: std::sync::atomic::AtomicBool,
     /// Uploaded files sent to the supervisor (`ToSupervisor::Upload`), waiting to hear where they were written.
     writes: Mutex<HashMap<Uuid, oneshot::Sender<Result<String, String>>>>,
+    /// The supervisor follows `Redirect` to the replica that owns the session (ADR 38); older ones don't.
+    redirects: std::sync::atomic::AtomicBool,
+    /// The link was ended with a `Redirect`, which its writer sends before it closes.
+    redirected: std::sync::atomic::AtomicBool,
     /// The supervisor has its agent up (attached, or started), so what it's sent now isn't dropped while it prepares.
     up: std::sync::atomic::AtomicBool,
 }
@@ -155,6 +159,8 @@ impl AgentConn {
             uploads: std::sync::atomic::AtomicBool::new(false),
             writes: Mutex::default(),
             up: std::sync::atomic::AtomicBool::new(false),
+            redirects: std::sync::atomic::AtomicBool::new(false),
+            redirected: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -596,6 +602,27 @@ impl AgentConn {
     pub fn drop_link(&self) {
         self.close();
         self.dropped.notify_one();
+    }
+
+    pub fn allow_redirect(&self) {
+        self.redirects.store(true, Ordering::Relaxed);
+    }
+
+    /// Sends the supervisor to the replica at `address`, which owns the session now (ADR 38, "Deploys"), and ends the
+    /// link. One that doesn't follow redirects only loses its link, and links again wherever it lands.
+    pub fn redirect(&self, address: String) {
+        if self.redirects.load(Ordering::Relaxed)
+            && self.tx.send(ToSupervisor::Redirect { address }).is_ok()
+        {
+            self.redirected.store(true, Ordering::SeqCst);
+        }
+        self.drop_link();
+    }
+
+    /// Whether the link was ended with a `Redirect` ([`AgentConn::redirect`]), which is to reach the supervisor before
+    /// the link closes.
+    pub fn redirected(&self) -> bool {
+        self.redirected.load(Ordering::SeqCst)
     }
 
     /// Returns once the runtime dropped the link ([`AgentConn::drop_link`]).

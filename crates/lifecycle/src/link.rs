@@ -592,7 +592,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     let _open = state.connections.links.open();
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ToSupervisor>();
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         let mut ping = tokio::time::interval(Duration::from_secs(20));
         loop {
             tokio::select! {
@@ -600,6 +600,11 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                     let Some(message) = message else { break };
                     let Ok(text) = serde_json::to_string(&message) else { continue };
                     if sink.send(Message::Text(text.into())).await.is_err() { break; }
+                    // The last word on a link this replica hands off (ADR 38): the supervisor goes to the new owner.
+                    if matches!(message, ToSupervisor::Redirect { .. }) {
+                        let _ = sink.close().await;
+                        break;
+                    }
                 }
                 _ = ping.tick() => {
                     if sink.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
@@ -687,6 +692,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     }
     if streams_to {
         agent.allow_streams_to();
+    }
+    if redirect {
+        agent.allow_redirect();
     }
     if uploads {
         agent.allow_uploads();
@@ -1061,7 +1069,17 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     tracing::info!(session = %session_id, "supervisor disconnected");
     agent.close();
     state.hub.detach_agent(session_id, &agent).await;
-    writer.abort();
+    // A redirect is to reach the supervisor before the link closes; the writer ends once it has sent it.
+    if agent.redirected() {
+        if tokio::time::timeout(Duration::from_secs(5), &mut writer)
+            .await
+            .is_err()
+        {
+            writer.abort();
+        }
+    } else {
+        writer.abort();
+    }
 }
 
 /// The transcript files a retry is pending for after a storage error, so each has at most one (#350).

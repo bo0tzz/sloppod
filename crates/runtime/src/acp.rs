@@ -764,8 +764,23 @@ async fn run(state: AppState, user: String, agent: String, socket: WebSocket) {
     let _open = state.connections.acp.open();
     let (mut sink, mut stream) = socket.split();
     let (out, mut rx) = mpsc::channel::<Value>(64);
-    let writer = tokio::spawn(async move {
-        while let Some(message) = rx.recv().await {
+    // A replica that drains closes the connection with "going away" (ADR 38, "Deploys"): the UI reconnects to another.
+    let (go_away, mut gone) = oneshot::channel::<()>();
+    let mut writer = tokio::spawn(async move {
+        loop {
+            let message = tokio::select! {
+                message = rx.recv() => message,
+                _ = &mut gone => {
+                    let _ = sink
+                        .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                            code: axum::extract::ws::close_code::AWAY,
+                            reason: "this runtime replica is stopping".into(),
+                        })))
+                        .await;
+                    break;
+                }
+            };
+            let Some(message) = message else { break };
             if sink
                 .send(Message::Text(message.to_string().into()))
                 .await
@@ -823,8 +838,11 @@ async fn run(state: AppState, user: String, agent: String, socket: WebSocket) {
     // it's stepped down: they reconnect to another.
     let mut step_downs = conn.state.hub.step_downs();
     let stepped_down = conn.state.hub.stepped_down();
+    let mut going_away = conn.state.hub.going_away();
+    let mut away = false;
     loop {
-        if stepped_down {
+        if stepped_down || *going_away.borrow() {
+            away = !stepped_down;
             break;
         }
         let message = tokio::select! {
@@ -832,6 +850,10 @@ async fn run(state: AppState, user: String, agent: String, socket: WebSocket) {
             _ = conn.drop_connection.notified() => break,
             _ = missed.recv() => break,
             _ = step_downs.recv() => break,
+            _ = going_away.wait_for(|away| *away) => {
+                away = true;
+                break;
+            }
         };
         let Some(Ok(message)) = message else { break };
         let text = match message {
@@ -883,7 +905,17 @@ async fn run(state: AppState, user: String, agent: String, socket: WebSocket) {
     quotas.abort();
     spend.abort();
     sessions.abort();
-    writer.abort();
+    if away {
+        let _ = go_away.send(());
+        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut writer)
+            .await
+            .is_err()
+        {
+            writer.abort();
+        }
+    } else {
+        writer.abort();
+    }
     tracing::info!(connection = %conn.id, "UI disconnected");
 }
 

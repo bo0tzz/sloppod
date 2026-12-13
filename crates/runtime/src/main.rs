@@ -612,6 +612,7 @@ async fn main() -> anyhow::Result<()> {
         .route(oauth::CLIENT_PATH, get(oauth::client_document))
         .route(oauth::CALLBACK_PATH, get(oauth::callback))
         .route("/healthz", get(|| async { "ok" }))
+        .route("/readyz", get(ready))
         .fallback_service(ui)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -713,6 +714,15 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The readiness probe: failed once the replica drains (ADR 38, "Deploys"), so the Service sends it nothing new.
+async fn ready(state: axum::extract::State<AppState>) -> axum::http::StatusCode {
+    if state.hub.draining() {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        axum::http::StatusCode::OK
+    }
+}
+
 /// A session's request to its endpoint model, which comes to the runtime rather than through the egress authorizer, so
 /// a turn on one doesn't look like egress refused (`SloppodAuthorizerSilent`).
 async fn endpoint_proxy(
@@ -778,22 +788,46 @@ async fn stopping(state: &AppState) -> bool {
         _ = terminate.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
-    // Alongside, so a slow database doesn't eat into the time model answers have to finish. Draining first, so the
-    // replica takes no job back; its job runs stop before their leases go, so the next holder's don't overlap them.
-    let (db, replica) = (state.db.clone(), state.replica);
+    // The drain (ADR 38, "Deploys"), alongside, so a slow database doesn't eat into the time model answers have to
+    // finish. Draining first, so the replica takes no job, row or session back, and fails its readiness; its job runs
+    // and claimed work stop before their leases and claims go, so the next holder's don't overlap them.
+    let held = state.clone();
     let handoff = tokio::spawn(async move {
+        let (state, db, replica) = (&held, &held.db, held.replica);
+        state.hub.drain();
         replicas::drain(db.clone(), replica).await;
         // Before any lease goes: the replica that takes the gauges over reports them from then on.
         let gauges = metrics::stop_reporting(Duration::from_secs(5)).await;
-        // A run still going keeps its lease until the process is gone, as does a claim of the gauges' that didn't end.
-        let stopped = jobs::RUNS.stop(Duration::from_secs(20)).await && gauges;
+        // A run still going keeps its lease until the process is gone, as does a claim of the gauges' that didn't end,
+        // and claims of work still going.
+        let (runs, claimed) = tokio::join!(
+            jobs::RUNS.stop(Duration::from_secs(20)),
+            sloppod_db::claims::stop(db, replica, Duration::from_secs(20)),
+        );
+        let stopped = runs && claimed && gauges;
         if stopped {
-            jobs::release(&db, replica).await;
+            jobs::release(db, replica).await;
         } else {
             tracing::warn!(
-                "job runs didn't finish in time; their leases lapse once the process is gone"
+                "job runs or claimed work didn't finish in time; their leases and claims lapse once the process is gone"
             );
         }
+        let handed = state
+            .hub
+            .hand_off_all(|at| {
+                at.parse()
+                    .ok()
+                    .map(|ip: std::net::IpAddr| state.config.replica_url(ip))
+            })
+            .await;
+        tracing::info!(
+            handed = handed.handed,
+            released = handed.released,
+            kept = handed.kept,
+            "handed the replica's sessions off"
+        );
+        // Its UIs reconnect to another replica, and resume there.
+        state.hub.go_away();
         stopped
     });
     let open = state.inference_streams.open();

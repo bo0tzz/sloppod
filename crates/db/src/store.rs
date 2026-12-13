@@ -159,6 +159,15 @@ pub trait SessionStore: Send + Sync {
     /// Who held session `id`'s lease last, alive or not, if it has ever been claimed: `Some(None)` once it was
     /// released (`owners::holder`).
     async fn session_holder(&self, id: Uuid) -> sqlx::Result<Option<Option<Uuid>>>;
+    /// Hands session `id`'s lease under `fence` to replica `to` (`owners::hand_off`): its new epoch, or `None` if
+    /// `fence` is stale or `to` can't take it.
+    async fn hand_off_session(&self, id: Uuid, fence: Fence, to: Uuid)
+    -> sqlx::Result<Option<i64>>;
+    /// The live replica other than `except` that a draining one hands its next session to, and its address
+    /// (`owners::fewest_owned`).
+    async fn fewest_owned(&self, except: Uuid) -> sqlx::Result<Option<(Uuid, String)>>;
+    /// Whether `fence` is still session `id`'s lease (`owners::current`).
+    async fn current_session(&self, id: Uuid, fence: Fence) -> sqlx::Result<bool>;
     /// The session's first message as prompt blocks, until a turn has started with it.
     async fn pending_prompt(&self, id: Uuid) -> sqlx::Result<Option<Vec<Value>>>;
     /// Forgets the session's first message, once a turn has started with it.
@@ -419,6 +428,23 @@ impl SessionStore for PgStore {
         crate::owners::holder(&self.0, id).await
     }
 
+    async fn hand_off_session(
+        &self,
+        id: Uuid,
+        fence: Fence,
+        to: Uuid,
+    ) -> sqlx::Result<Option<i64>> {
+        crate::owners::hand_off(&self.0, id, fence, to).await
+    }
+
+    async fn fewest_owned(&self, except: Uuid) -> sqlx::Result<Option<(Uuid, String)>> {
+        crate::owners::fewest_owned(&self.0, except).await
+    }
+
+    async fn current_session(&self, id: Uuid, fence: Fence) -> sqlx::Result<bool> {
+        crate::owners::current(&self.0, id, fence).await
+    }
+
     async fn save_question(&self, id: Uuid, question: Uuid, questions: &Value) -> sqlx::Result<()> {
         db::save_question(&self.0, id, question, questions).await
     }
@@ -481,6 +507,8 @@ pub mod memory {
     pub struct MemoryStore {
         /// Which replica holds each session's lease (ADR 38), if one does, and its epoch. Its replicas are always alive.
         pub owners: Mutex<HashMap<Uuid, (Option<Uuid>, i64)>>,
+        /// The replicas a draining one may hand its sessions to, in the order it picks them.
+        pub replicas: Mutex<Vec<Uuid>>,
         /// The waits for a usage limit ended, and when, for tests.
         pub limits_ended: Mutex<Vec<(Uuid, DateTime<Utc>)>>,
         sessions: Mutex<HashMap<Uuid, SessionRow>>,
@@ -959,6 +987,36 @@ pub mod memory {
 
         async fn session_holder(&self, id: Uuid) -> sqlx::Result<Option<Option<Uuid>>> {
             Ok(self.owners.lock().unwrap().get(&id).map(|lease| lease.0))
+        }
+
+        async fn hand_off_session(
+            &self,
+            id: Uuid,
+            fence: Fence,
+            to: Uuid,
+        ) -> sqlx::Result<Option<i64>> {
+            let mut owners = self.owners.lock().unwrap();
+            match owners.get_mut(&id) {
+                Some(lease) if *lease == (Some(fence.replica), fence.epoch) => {
+                    *lease = (Some(to), fence.epoch + 1);
+                    Ok(Some(fence.epoch + 1))
+                }
+                _ => Ok(None),
+            }
+        }
+
+        async fn current_session(&self, id: Uuid, fence: Fence) -> sqlx::Result<bool> {
+            Ok(self.owners.lock().unwrap().get(&id) == Some(&(Some(fence.replica), fence.epoch)))
+        }
+
+        async fn fewest_owned(&self, except: Uuid) -> sqlx::Result<Option<(Uuid, String)>> {
+            Ok(self
+                .replicas
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|r| **r != except)
+                .map(|r| (*r, "memory".into())))
         }
 
         async fn save_question(

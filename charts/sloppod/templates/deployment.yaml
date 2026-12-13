@@ -263,9 +263,10 @@ spec:
             - name: previews
               containerPort: 8082
             {{- end }}
+          # Fails once the runtime drains on SIGTERM (ADR 38), so the Service sends it nothing new.
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: http
           # Startup checks the bucket (up to a minute) and more before the port answers; liveness waits for it.
           startupProbe:

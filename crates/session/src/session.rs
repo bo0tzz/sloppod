@@ -395,6 +395,27 @@ impl Settling {
     }
 }
 
+/// What came of a draining replica handing off its sessions ([`Hub::hand_off_all`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HandOffs {
+    /// Sessions with a link, whose lease moved to another replica, and whose supervisor was sent there.
+    pub handed: usize,
+    /// Sessions without one, whose lease was released.
+    pub released: usize,
+    /// Sessions kept, with no other replica to take them, or after an error: their leases go as this replica
+    /// deregisters.
+    pub kept: usize,
+}
+
+/// What came of handing one session off.
+enum HandOff {
+    Handed,
+    Released,
+    Kept,
+    /// This replica's entry held no lease of it, or no longer did.
+    Unheld,
+}
+
 /// This replica's lease on a session (ADR 38), as the hub's entry for it holds it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Lease {
@@ -1044,6 +1065,8 @@ struct Ownership {
     stepped_down: bool,
     /// How many times it stepped down: a claim that started before one installs nothing.
     generation: u64,
+    /// It's draining (ADR 38, "Deploys"): it claims nothing more while it hands off what it owns.
+    draining: bool,
 }
 
 pub struct Hub {
@@ -1088,6 +1111,8 @@ pub struct Hub {
     claims: broadcast::Sender<Uuid>,
     /// Each time this replica steps down ([`Hub::step_down`]): its UIs' connections close.
     step_downs: broadcast::Sender<()>,
+    /// Whether this replica, draining, has closed its UIs' connections and takes no more ([`Hub::go_away`]).
+    going_away: tokio::sync::watch::Sender<bool>,
     /// Where `touched` sessions go for the other replicas' UIs (ADR 38).
     fanout: StdMutex<Outbox>,
     /// Hold a turn just before it starts, and just before it's sent, until released; for tests of a link going
@@ -1201,6 +1226,7 @@ impl Hub {
             touched: broadcast::channel(256).0,
             claims: broadcast::channel(256).0,
             step_downs: broadcast::channel(1).0,
+            going_away: tokio::sync::watch::channel(false).0,
             fanout: StdMutex::default(),
             replica: StdMutex::default(),
             peers: StdMutex::default(),
@@ -1608,11 +1634,16 @@ impl Hub {
         Ok(())
     }
 
-    /// How many times this replica has stepped down, while it isn't stepped down now; an error while it is.
+    /// How many times this replica has stepped down, while it isn't stepped down now; an error while it is, or while it drains.
     fn owning(&self) -> sqlx::Result<u64> {
         let ownership = *self.ownership.lock().expect("hub lock");
         if ownership.stepped_down {
             return Err(stepped_down());
+        }
+        if ownership.draining {
+            return Err(sqlx::Error::Protocol(
+                "this runtime replica is draining, and takes no session on".into(),
+            ));
         }
         Ok(ownership.generation)
     }
@@ -1946,6 +1977,134 @@ impl Hub {
                 }
             }
         }
+    }
+
+    /// This replica starts to drain (ADR 38, "Deploys"): it claims no session from now on, so it takes none on while it
+    /// hands off those it owns ([`Hub::hand_off_all`]). Its entries' leases are kept until then.
+    pub fn drain(&self) {
+        self.ownership.lock().expect("hub lock").draining = true;
+    }
+
+    /// Whether this replica is draining ([`Hub::drain`]).
+    pub fn draining(&self) -> bool {
+        self.ownership.lock().expect("hub lock").draining
+    }
+
+    /// This replica, draining, closes its UIs' connections with "going away" and takes no more: they reconnect to
+    /// another replica and resume (ADR 38, "Deploys").
+    pub fn go_away(&self) {
+        self.going_away.send_replace(true);
+    }
+
+    /// Whether this replica has gone away ([`Hub::go_away`]), and when it does.
+    pub fn going_away(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.going_away.subscribe()
+    }
+
+    /// Hands each session this replica owns to another as it drains (ADR 38, "Deploys"), quiet ones first; one mid-turn
+    /// is handed off like the rest, since attaching takes a turn over. A session with a link goes to the live replica
+    /// that isn't draining and owns the fewest: its lease moves there in one statement, and its supervisor is sent
+    /// there (`Redirect`, built from the replica's registered address by `address`) as the link closes. Its agent
+    /// keeps running, and the other replica attaches as its supervisor links. A session with no link has no live state
+    /// to carry over: its lease is released, and whichever replica needs it next claims it (the sweep of sessions
+    /// nobody owns, or a call). With no other replica to take them, sessions are kept, and their leases go as this
+    /// replica deregisters.
+    pub async fn hand_off_all(&self, address: impl Fn(&str) -> Option<String>) -> HandOffs {
+        let mut done = HandOffs::default();
+        let Some(me) = self.replica() else {
+            return done;
+        };
+        let entries: Vec<(Uuid, Arc<Live>)> = self
+            .sessions
+            .lock()
+            .expect("hub lock")
+            .iter()
+            .map(|(id, live)| (*id, live.clone()))
+            .collect();
+        let mut ordered = Vec::with_capacity(entries.len());
+        for (id, live) in entries {
+            let (agent, busy) = {
+                let state = live.state.lock().await;
+                (state.agent.clone(), state.turn_running)
+            };
+            ordered.push((busy, id, live, agent));
+        }
+        ordered.sort_by_key(|(busy, ..)| *busy);
+        for (_, id, live, agent) in ordered {
+            match self.hand_off(me, id, &live, agent, &address).await {
+                Ok(HandOff::Handed) => done.handed += 1,
+                Ok(HandOff::Released) => done.released += 1,
+                Ok(HandOff::Kept) => done.kept += 1,
+                Ok(HandOff::Unheld) => {}
+                Err(e) => {
+                    tracing::warn!(session = %id, error = %e, "handing the session off; its lease goes as this replica deregisters");
+                    done.kept += 1;
+                }
+            }
+        }
+        done
+    }
+
+    async fn hand_off(
+        &self,
+        me: Uuid,
+        id: Uuid,
+        live: &Arc<Live>,
+        agent: Option<Arc<AgentConn>>,
+        address: &impl Fn(&str) -> Option<String>,
+    ) -> sqlx::Result<HandOff> {
+        let mut lease = live.lease.lock().await;
+        let Lease::Held(epoch) = *lease else {
+            return Ok(HandOff::Unheld);
+        };
+        let fence = Fence { replica: me, epoch };
+        let Some(agent) = agent else {
+            let released = self.store.release_session(id, fence).await?;
+            *lease = Lease::Lost;
+            drop(lease);
+            if released {
+                self.let_go(id, live);
+                return Ok(HandOff::Released);
+            }
+            self.lose(id, &live.lease);
+            return Ok(HandOff::Unheld);
+        };
+        let Some((to, at)) = self.store.fewest_owned(me).await? else {
+            return Ok(HandOff::Kept);
+        };
+        let Some(url) = address(&at) else {
+            tracing::warn!(session = %id, replica = %to, address = at, "the replica to hand the session to has no address to send its supervisor to");
+            return Ok(HandOff::Kept);
+        };
+        if self.store.hand_off_session(id, fence, to).await?.is_none() {
+            // Another replica claimed it since, or the one picked stopped taking sessions meanwhile.
+            if self.store.current_session(id, fence).await? {
+                return Ok(HandOff::Kept);
+            }
+            *lease = Lease::Lost;
+            drop(lease);
+            self.lose(id, &live.lease);
+            return Ok(HandOff::Unheld);
+        }
+        *lease = Lease::Lost;
+        drop(lease);
+        self.let_go(id, live);
+        tracing::info!(session = %id, replica = %to, "handed the session off");
+        agent.redirect(url);
+        Ok(HandOff::Handed)
+    }
+
+    /// Drops entry `live` of session `id`, whose lease this replica let go of, as [`Hub::lose`] does: it writes nothing
+    /// more, and its UIs' streams end, so they follow the session to its next owner. Its link is left to the caller.
+    fn let_go(&self, id: Uuid, live: &Arc<Live>) {
+        {
+            let mut sessions = self.sessions.lock().expect("hub lock");
+            if sessions.get(&id).is_some_and(|l| Arc::ptr_eq(l, live)) {
+                sessions.remove(&id);
+            }
+        }
+        self.unloaded.lock().expect("hub lock").insert(id);
+        live.events.lock().expect("hub lock").take();
     }
 
     /// The sessions that changed, as they do, whoever owns them.

@@ -70,6 +70,10 @@ const STARTING_FOR: chrono::Duration = chrono::Duration::minutes(10);
 /// would be, its turn noted as cut off if it was in one. A running pod's supervisor connects again by itself, and is
 /// sent to the replica that claimed it.
 pub async fn claim_unowned(state: &AppState) {
+    // A replica that drains takes nothing on: the others sweep them.
+    if state.hub.draining() {
+        return;
+    }
     let sessions =
         match sloppod_db::owners::unowned(&state.db, chrono::Utc::now() - STARTING_FOR).await {
             Ok(sessions) => sessions,

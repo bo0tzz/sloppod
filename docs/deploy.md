@@ -287,6 +287,14 @@ On `SIGTERM` the runtime stops taking new model requests (they get `503` with `r
 An answer still streaming after that is cut.
 Claude Code tries a cut answer again at once, and a refused or unreachable request again with backoff for about three minutes (checked against Claude Code 2.1.310), so a turn carries on once the next runtime is up: what it loses is the tokens spent on the cut answer, which the endpoint bills again.
 With the chart's `Recreate` strategy the next runtime starts only after this one exits, so a deploy takes up to a minute longer while answers finish.
+
+**What else a stopping runtime does (ADR 38, "Deploys").**
+On `SIGTERM` a replica drains: its readiness probe (`/readyz`; liveness stays on `/healthz`) fails, and it marks itself `draining`, so it takes no session, job or row on.
+It stops its job runs and the background work it claimed rows for, waits up to 20 seconds for them, and then lets their leases and claims go, so the other replicas take them over at once.
+It then hands each session it owns with a link to the live replica that isn't draining and owns the fewest, quiet ones first: the session's lease moves in one statement, and its supervisor is sent there (`Redirect`) as the link closes, while its agent keeps running, mid-turn or not.
+A session it owns with no link is released instead, and the replica that needs it next claims it.
+Then it closes its UIs' `/acp` connections with "going away" (1001), and they reconnect to another replica.
+With no other replica to take them (one replica, or `Recreate`), its sessions stay where they are until it exits, and their supervisors reconnect to the next runtime as before.
 Sessions on Claude or Codex aren't affected: they reach their providers through the egress listener, not the runtime.
 
 **Context windows.**
