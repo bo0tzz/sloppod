@@ -305,7 +305,7 @@ On `SIGTERM` a replica drains: its readiness probe (`/readyz`; liveness stays on
 It stops its job runs and the background work it claimed rows for, waits up to 20 seconds for them, and then lets their leases and claims go, so the other replicas take them over at once.
 It then hands each session it owns whose agent is up to the live replica that isn't draining and owns the fewest, quiet ones first, while its agent keeps running, mid-turn or not.
 Its supervisor is sent there first (`Redirect`): it stops reading the agent and ends the link, so what it sent before is recorded by the old owner, and what the agent says after waits for the new one.
-Once the link has closed (or after 5 seconds, when the replica drops it), and a turn or steer answered on it has stored what that settled, the session's lease moves in one statement (a session where that takes over 3 seconds stays).
+Once the link's handler has finished with it (or after 5 seconds, when the replica drops it; a handler still busy 2 seconds after that keeps the session), and a turn or steer answered on it has stored what that settled, the session's lease moves in one statement (a session where that takes over 3 seconds stays).
 The new owner's link waits up to 10 seconds for that lease rather than taking the session over, and is refused, to try again, if the old owner still has it by then.
 A session it owns with no link is released instead, and the replica that needs it next claims it.
 A session whose supervisor is still preparing its pod or agent doesn't follow a redirect, so it stays, as do sessions not reached within 20 seconds: their leases go as the replica deregisters, and their supervisors reconnect through the Service to whichever replica claims them.
