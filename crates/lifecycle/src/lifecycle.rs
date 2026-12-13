@@ -675,7 +675,10 @@ async fn delete_shown(state: &AppState, session: Uuid) -> anyhow::Result<()> {
 /// Parks a session (ADR 5): its pod ends, and its volume, transcript, branch, grants and keys stay. `why` is recorded
 /// with the event. At the session's owner, if that's another replica (ADR 38).
 pub async fn park(state: &AppState, session: &db::SessionRow, why: &str) -> Result<(), ParkError> {
-    if park_at_owner(state, session.id, why, false).await?.is_some() {
+    if park_at_owner(state, session.id, why, false)
+        .await?
+        .is_some()
+    {
         return Ok(());
     }
     state
@@ -755,12 +758,7 @@ async fn suspend(state: &AppState, id: Uuid, why: &str) -> anyhow::Result<()> {
 
 /// Ends the session's active stretch, as its pod went (`parked`, with why, or `stopped`), and writes it as a span
 /// from when the pod came up (#487).
-async fn trace_stretch(
-    state: &AppState,
-    id: Uuid,
-    end: &'static str,
-    parked: Option<&str>,
-) {
+async fn trace_stretch(state: &AppState, id: Uuid, end: &'static str, parked: Option<&str>) {
     state.traces.start_ended(id, end);
     let (started, woken) = match db::end_stretch(&state.db, id).await {
         Ok(Some(stretch)) => stretch,

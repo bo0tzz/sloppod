@@ -419,7 +419,9 @@ pub async fn act(
         "session/set_config_option" => {
             // To or from an endpoint's model, the runtime moves the session itself, at its next message (#461).
             let endpoint = match (params["configId"].as_str(), params["value"].as_str()) {
-                (Some("model"), Some(value)) => crate::endpoint::choose(state, session, value).await,
+                (Some("model"), Some(value)) => {
+                    crate::endpoint::choose(state, session, value).await
+                }
                 _ => None,
             };
             match endpoint {

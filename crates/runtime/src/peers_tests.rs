@@ -19,6 +19,7 @@ struct Replica {
     id: Uuid,
     hub: Arc<Hub>,
     links: Arc<Links>,
+    port: u16,
 }
 
 async fn replica(db: &PgPool, ca: &sloppod_enforcer::tls::Ca, ip: &str, port: u16) -> Replica {
@@ -41,7 +42,12 @@ async fn replica(db: &PgPool, ca: &sloppod_enforcer::tls::Ca, ip: &str, port: u1
             Box::pin(async move { hub.serve(session, call).await })
         }),
     ));
-    Replica { id, hub, links }
+    Replica {
+        id,
+        hub,
+        links,
+        port,
+    }
 }
 
 /// A port free on both loopback addresses the two replicas serve on, as every replica serves the peer link on one port.
@@ -70,22 +76,24 @@ async fn two(db: &PgPool) -> (Replica, Replica, Uuid) {
 }
 
 async fn owner(db: &PgPool, s: Uuid) -> Option<Uuid> {
-    owners::owner(db, s).await.unwrap().map(|(replica, _)| replica)
+    owners::owner(db, s)
+        .await
+        .unwrap()
+        .map(|(replica, _)| replica)
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
 async fn a_notice_given_to_the_replica_that_doesnt_own_the_session_reaches_its_owner(db: PgPool) {
     let (a, b, s) = two(&db).await;
-    assert!(
-        b.hub
-            .notify(s, "sloppod: news from elsewhere".into())
-            .await
-    );
+    assert!(b.hub.notify(s, "sloppod: news from elsewhere".into()).await);
 
-    let queue = sloppod_db::store::PgStore(db.clone()).queue_of(s).await.unwrap();
+    let queue = sloppod_db::store::PgStore(db.clone())
+        .queue_of(s)
+        .await
+        .unwrap();
     assert_eq!(queue.len(), 1, "{queue:?}");
     assert!(queue[0].to_string().contains("news from elsewhere"));
-    assert!(a.hub.replay(s).await.unwrap().queue.to_string().contains("news from elsewhere"));
+    assert_eq!(owner(&db, s).await, Some(a.id), "the owner stays the owner");
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
@@ -116,7 +124,6 @@ async fn a_call_on_a_session_nobody_owns_claims_it_where_it_is_made(db: PgPool) 
     let s = sloppod_db::test_util::session(&db, "dev").await;
     assert!(b.hub.notify(s, "sloppod: news".into()).await);
     assert_eq!(owner(&db, s).await, Some(b.id));
-
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
@@ -133,7 +140,10 @@ async fn a_call_follows_the_session_to_its_new_owner(db: PgPool) {
     .unwrap();
     assert!(b.hub.notify(s, "sloppod: second".into()).await);
     assert_eq!(owner(&db, s).await, Some(b.id));
-    let queue = sloppod_db::store::PgStore(db.clone()).queue_of(s).await.unwrap();
+    let queue = sloppod_db::store::PgStore(db.clone())
+        .queue_of(s)
+        .await
+        .unwrap();
     assert_eq!(queue.len(), 2, "{queue:?}");
 }
 
@@ -163,24 +173,20 @@ async fn only_the_runtimes_replicas_link(db: PgPool) {
     // A client whose certificate another CA signed is turned away, as is a dial to an address that's another replica.
     let stranger = Links::new(
         Uuid::now_v7(),
-        a.links_port(),
+        a.port,
         &Tls::new(&sloppod_enforcer::tls::Ca::ephemeral().unwrap()).unwrap(),
     );
     let to_a = Peer {
         replica: a.id,
         address: "127.0.0.1".into(),
     };
-    let call = Call::Cancel { by: "a test".into() };
+    let call = Call::Cancel {
+        by: "a test".into(),
+    };
     assert!(stranger.call(&to_a, s, &call).await.is_err());
     let not_a = Peer {
         replica: Uuid::now_v7(),
         address: "127.0.0.1".into(),
     };
     assert!(a.links.call(&not_a, s, &call).await.is_err());
-}
-
-impl Replica {
-    fn links_port(&self) -> u16 {
-        self.links.port()
-    }
 }

@@ -220,7 +220,11 @@ impl Hub {
             if self.holds(id).await {
                 return Ok(SessionHandle::Local);
             }
-            let owner = self.store.session_owner(id).await.map_err(RpcError::internal)?;
+            let owner = self
+                .store
+                .session_owner(id)
+                .await
+                .map_err(RpcError::internal)?;
             match owner {
                 Some((replica, address)) if replica != me => {
                     if forwarded {
@@ -321,7 +325,10 @@ impl Hub {
                     receipt,
                 } => {
                     let receipt = receipt.as_ref().map(WireReceipt::receipt);
-                    Value::Bool(self.tell_kind(id, text, summary, tell, receipt.as_ref()).await)
+                    Value::Bool(
+                        self.tell_kind(id, text, summary, tell, receipt.as_ref())
+                            .await,
+                    )
                 }
                 Call::NotifyOrRecord { title, text } => {
                     Value::Bool(self.notify_or_record(id, &title, text).await)

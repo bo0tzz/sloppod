@@ -1585,9 +1585,7 @@ impl Hub {
             return Ok(epoch);
         }
         if !take_over {
-            return Err(sqlx::Error::Protocol(
-                crate::handle::OWNED_ELSEWHERE.into(),
-            ));
+            return Err(sqlx::Error::Protocol(crate::handle::OWNED_ELSEWHERE.into()));
         }
         let epoch = self
             .store
@@ -5042,7 +5040,9 @@ impl Hub {
         {
             Ok(Some(_)) => return,
             Ok(None) => {}
-            Err(e) => tracing::warn!(session = %id, error = %e, "cancelling at the session's owner"),
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "cancelling at the session's owner")
+            }
         }
         {
             let live = self.live(id);
@@ -5455,9 +5455,14 @@ impl Hub {
     /// Shows one of session `id`'s unanswered questions again ([`Hub::restore_questions`]).
     async fn restore_question(&self, id: Uuid, key: Uuid, questions: Value) {
         // Shown already: by startup's restore, before the entry loaded what its session left on its first claim.
-        let shown = self.live(id).state.lock().await.permissions.values().any(
-            |p| matches!(&p.asker, Asker::Tool { key: shown, .. } if *shown == key),
-        );
+        let shown = self
+            .live(id)
+            .state
+            .lock()
+            .await
+            .permissions
+            .values()
+            .any(|p| matches!(&p.asker, Asker::Tool { key: shown, .. } if *shown == key));
         if shown {
             return;
         }

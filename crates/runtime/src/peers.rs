@@ -181,7 +181,14 @@ async fn accept(
         let _ = ws.close(None).await;
         anyhow::bail!("replica {replica} speaks none of our peer link's versions ({versions:?})");
     };
-    send_frame(&mut ws, &Frame::Welcome { replica: me, version }).await?;
+    send_frame(
+        &mut ws,
+        &Frame::Welcome {
+            replica: me,
+            version,
+        },
+    )
+    .await?;
     tracing::info!(peer = %replica, version, "a peer linked");
     let (sink, mut stream) = ws.split();
     let out = writer(sink, None);
@@ -251,7 +258,8 @@ async fn send_frame<S>(ws: &mut WebSocketStream<S>, frame: &Frame) -> anyhow::Re
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    ws.send(Message::text(serde_json::to_string(frame)?)).await?;
+    ws.send(Message::text(serde_json::to_string(frame)?))
+        .await?;
     Ok(())
 }
 
@@ -319,11 +327,6 @@ impl Links {
         })
     }
 
-    /// The port it dials the other replicas on.
-    pub fn port(&self) -> u16 {
-        self.port
-    }
-
     /// The hub's way to reach the other replicas.
     pub fn peers(self: &Arc<Self>) -> Peers {
         let links = self.clone();
@@ -352,9 +355,11 @@ impl Links {
         let frame = Frame::Call {
             id,
             session,
-            call: serde_json::to_value(call).map_err(|e| RpcError::internal(anyhow::Error::from(e)))?,
+            call: serde_json::to_value(call)
+                .map_err(|e| RpcError::internal(anyhow::Error::from(e)))?,
         };
-        let text = serde_json::to_string(&frame).map_err(|e| RpcError::internal(anyhow::Error::from(e)))?;
+        let text = serde_json::to_string(&frame)
+            .map_err(|e| RpcError::internal(anyhow::Error::from(e)))?;
         if link.out.send(Message::text(text)).is_err() {
             return Err(dropped());
         }
