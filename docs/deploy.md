@@ -575,6 +575,8 @@ What each session holds in the cluster, by its phase ([ADR 25](adr/0025-session-
 - **Archived:** nothing in the cluster: its Sandbox, volume, policy, listener and keys are removed.
   A session parked and quiet for `session.archiveAfter` (default `14d`, `off` to turn it off) is archived by itself unless it's pinned, its last report shows work not pushed, or it has a wait open (its quiet counts from when its last wait ended).
   One that has no report from as its pod last stopped (parked before archiving was built) is woken once, one at a time and without a model turn, and parked again to take that report.
+  The runtime logs each session it holds back, once per reason while that lasts, as `a parked session is held back from archiving` with `session` and `reason`: `no_final_report` once its pod is gone and it has had its one check (with `missing`: `never reported`, `incomplete` or `not final`; a warning goes with it, since it waits then for a fresh final report, from being woken and stopping again, or for its owner to archive it), `unpushed_work` (with the `checkouts` that have it), `open_wait`, or `held_after_autopilot_run` (ADR 32: held, it isn't checked).
+  A runtime that restarts, or a replica that takes the checks over, logs them again once.
   The owner archives one by hand from its menu.
   Resuming it places it afresh: a new volume, its repository cloned at its session branch, its keys minted again.
 - **Stopped** (it can't start again): its pod is ended, fenced in while it goes, and then its policy, listener and keys go.

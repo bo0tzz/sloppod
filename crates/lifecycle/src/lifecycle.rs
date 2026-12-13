@@ -1595,6 +1595,7 @@ const ARCHIVE_CHECK_MAY_TAKE: chrono::Duration = chrono::Duration::minutes(10);
 /// and parked again as soon as it's idle, which takes the report. One at a time, so they don't crowd the cluster; and
 /// its quiet still counts from before the wake unless a turn or another wake comes meanwhile.
 async fn check_for_archive(state: &AppState, quiet_since: chrono::DateTime<chrono::Utc>) {
+    log_held_from_archive(state, quiet_since).await;
     match db::checked_for_archive(&state.db).await {
         Ok(checked) => {
             for session in checked {
@@ -1645,6 +1646,102 @@ async fn check_for_archive(state: &AppState, quiet_since: chrono::DateTime<chron
             }
         }
     }
+}
+
+/// The holds on archiving logged already, by session, so each is logged once while it lasts rather than every sweep.
+/// A replica's own: one that takes the checks over logs what's held again, once.
+static LOGGED_HOLDS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<Uuid, std::collections::HashSet<&'static str>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Logs, once each, why the parked sessions quiet for long enough are held back from archiving
+/// ([`db::held_from_archive`]), so the logs say what keeps their volumes.
+async fn log_held_from_archive(state: &AppState, quiet_since: chrono::DateTime<chrono::Utc>) {
+    let held = match db::held_from_archive(&state.db, quiet_since).await {
+        Ok(held) => held,
+        Err(e) => {
+            tracing::warn!(error = %e, "listing parked sessions held back from archiving");
+            return;
+        }
+    };
+    let logged = LOGGED_HOLDS.lock().unwrap().clone();
+    let mut holds = Vec::with_capacity(held.len());
+    for h in &held {
+        let mut reasons = h.reasons();
+        let logged = logged.get(&h.id);
+        // Asked only of a hold not logged yet, so not every sweep.
+        if waits_for_pod(&reasons, logged)
+            && !state
+                .placement
+                .pod_gone(&h.id.to_string())
+                .await
+                .unwrap_or(false)
+        {
+            reasons.retain(|r| !unlogged_report_hold(r, logged));
+        }
+        holds.push((h.id, reasons));
+    }
+    let new = new_holds(&mut LOGGED_HOLDS.lock().unwrap(), holds);
+    for (session, reason) in new {
+        let kind = reason.kind();
+        match reason {
+            db::HoldReason::NoFinalReport(missing) => {
+                let missing = missing.as_str();
+                tracing::info!(%session, reason = kind, missing, "a parked session is held back from archiving");
+                tracing::warn!(%session, missing, "a parked session has no final checkout report and has had its one check for archiving: it stays parked until it stops again with a final report or its owner archives it");
+            }
+            db::HoldReason::Unpushed(checkouts) => {
+                let checkouts = checkouts.join(", ");
+                tracing::info!(%session, reason = kind, checkouts, "a parked session is held back from archiving");
+            }
+            db::HoldReason::Waiting | db::HoldReason::HeldAfterRun => {
+                tracing::info!(%session, reason = kind, "a parked session is held back from archiving");
+            }
+        }
+    }
+}
+
+/// Whether a hold among `reasons`, not `logged` yet, is about the final checkout report: that arrives as the pod stops,
+/// after the session is saved as parked, so what it lacks counts only once the pod is gone, as archiving goes by.
+fn waits_for_pod(
+    reasons: &[db::HoldReason],
+    logged: Option<&std::collections::HashSet<&'static str>>,
+) -> bool {
+    reasons.iter().any(|r| unlogged_report_hold(r, logged))
+}
+
+fn unlogged_report_hold(
+    reason: &db::HoldReason,
+    logged: Option<&std::collections::HashSet<&'static str>>,
+) -> bool {
+    matches!(
+        reason,
+        db::HoldReason::NoFinalReport(_) | db::HoldReason::HeldAfterRun
+    ) && !logged.is_some_and(|l| l.contains(reason.kind()))
+}
+
+/// The holds in `holds` not in `logged`, which it then holds as they are now: a session or reason no longer held is
+/// dropped from it, so it's logged again should it be held again.
+fn new_holds(
+    logged: &mut std::collections::HashMap<Uuid, std::collections::HashSet<&'static str>>,
+    holds: Vec<(Uuid, Vec<db::HoldReason>)>,
+) -> Vec<(Uuid, db::HoldReason)> {
+    let mut now = std::collections::HashMap::new();
+    let mut new = Vec::new();
+    for (id, reasons) in holds {
+        let before = logged.get(&id);
+        let kinds: std::collections::HashSet<_> = reasons.iter().map(|r| r.kind()).collect();
+        for reason in reasons {
+            if !before.is_some_and(|b| b.contains(reason.kind())) {
+                new.push((id, reason));
+            }
+        }
+        if !kinds.is_empty() {
+            now.insert(id, kinds);
+        }
+    }
+    *logged = now;
+    new
 }
 
 /// Wakes a parked session to check it for archiving ([`check_for_archive`]), if it's still one to check.
@@ -1840,6 +1937,55 @@ pub async fn remove_keys(state: &AppState, session: &db::SessionRow) -> anyhow::
 
 #[cfg(test)]
 mod tests {
+    /// Each hold on archiving is logged once while it lasts, and again if it comes back after it ended.
+    #[test]
+    fn a_hold_on_archiving_is_logged_once_while_it_lasts() {
+        use crate::db::HoldReason;
+        let (a, b) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let mut logged = Default::default();
+        let new = super::new_holds(
+            &mut logged,
+            vec![(a, vec![HoldReason::Waiting]), (b, vec![])],
+        );
+        assert_eq!(new, [(a, HoldReason::Waiting)]);
+        let new = super::new_holds(
+            &mut logged,
+            vec![(a, vec![HoldReason::Waiting, HoldReason::HeldAfterRun])],
+        );
+        assert_eq!(new, [(a, HoldReason::HeldAfterRun)]);
+        let unpushed = HoldReason::Unpushed(vec!["repo".to_owned()]);
+        let new = super::new_holds(&mut logged, vec![(a, vec![unpushed.clone()])]);
+        assert_eq!(new, [(a, unpushed.clone())]);
+        assert!(super::new_holds(&mut logged, vec![(a, vec![unpushed])]).is_empty());
+        assert!(super::new_holds(&mut logged, vec![]).is_empty());
+        let new = super::new_holds(&mut logged, vec![(a, vec![HoldReason::Waiting])]);
+        assert_eq!(new, [(a, HoldReason::Waiting)], "held again after it ended");
+    }
+
+    /// A session saved as parked whose pod is still stopping hasn't sent its final report yet: its lack isn't logged
+    /// until the pod is gone, and a clean report arriving meanwhile leaves nothing to log.
+    #[test]
+    fn a_missing_final_report_waits_for_the_pod_to_be_gone() {
+        use crate::db::{HoldReason, MissingReport};
+        let a = uuid::Uuid::now_v7();
+        let mut logged = Default::default();
+        let missing = HoldReason::NoFinalReport(MissingReport::NotFinal);
+        let mut reasons = vec![missing.clone(), HoldReason::Waiting];
+        assert!(super::waits_for_pod(&reasons, None));
+        // Its pod isn't gone yet.
+        reasons.retain(|r| !super::unlogged_report_hold(r, None));
+        let new = super::new_holds(&mut logged, vec![(a, reasons)]);
+        assert_eq!(new, [(a, HoldReason::Waiting)]);
+        // Its pod is gone and the report didn't come.
+        let reasons = vec![missing.clone(), HoldReason::Waiting];
+        assert!(super::waits_for_pod(&reasons, logged.get(&a)));
+        let new = super::new_holds(&mut logged, vec![(a, reasons)]);
+        assert_eq!(new, [(a, missing.clone())]);
+        // Logged, it isn't asked about again.
+        assert!(!super::waits_for_pod(&[missing], logged.get(&a)));
+        assert!(!super::waits_for_pod(&[HoldReason::Waiting], None));
+    }
+
     /// A workspace copied from another session's is given up on only once its claim is there and has stayed
     /// unprovisioned well past the time a clone the storage class takes would have (#478).
     #[test]

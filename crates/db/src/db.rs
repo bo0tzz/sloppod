@@ -1859,6 +1859,124 @@ pub async fn due_for_archive_check(
     .map(readable_rows)
 }
 
+/// The parked sessions quiet since `$1` that archiving by time holds back: not pinned, nor archived, asked to be or
+/// being, so the hold is one the owner didn't choose ([`ArchiveHold::reasons`] says what it is).
+pub async fn held_from_archive(
+    db: &PgPool,
+    quiet_since: DateTime<Utc>,
+) -> sqlx::Result<Vec<ArchiveHold>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select id, checkouts, checkouts_complete, checkouts_final, archive_checked_at is not null as checked, \
+           {WAITING} as waiting, {HELD} as held_by_run from sessions where phase = 'parked' \
+           and archived_at is null and archive_started_at is null and archive_requested_at is null \
+           and deleted_at is null and purged_at is null and not pinned and {QUIET_SINCE} <= $1 \
+           and not ({FINAL_REPORT} and not {HAS_UNPUSHED_WORK} and not {WAITING}) order by active_at"
+    )))
+    .bind(quiet_since)
+    .fetch_all(db)
+    .await
+}
+
+/// A parked session that archiving by time holds back ([`held_from_archive`]).
+#[derive(Debug, Clone, FromRow)]
+pub struct ArchiveHold {
+    pub id: Uuid,
+    checkouts: Option<Value>,
+    checkouts_complete: bool,
+    checkouts_final: bool,
+    /// Whether it was woken once to take a final checkout report ([`begin_archive_check`]).
+    checked: bool,
+    waiting: bool,
+    /// Whether it's held after its autopilot run (ADR 32), which keeps it from being checked.
+    held_by_run: bool,
+}
+
+/// Why archiving by time holds a parked session back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoldReason {
+    /// It has no final checkout report though it was checked for one: this part of it is missing.
+    NoFinalReport(MissingReport),
+    /// Its last report shows work not pushed, in the checkouts at these paths.
+    Unpushed(Vec<String>),
+    /// It has a wait open (#72).
+    Waiting,
+    /// It has no final checkout report and is held after its autopilot run, which keeps it from being checked.
+    HeldAfterRun,
+}
+
+/// Which part of a final checkout report a session lacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingReport {
+    /// Its supervisor never reported.
+    NeverReported,
+    /// Its last report couldn't read every checkout.
+    Incomplete,
+    /// Its last report wasn't taken as its pod stopped.
+    NotFinal,
+}
+
+impl MissingReport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MissingReport::NeverReported => "never reported",
+            MissingReport::Incomplete => "incomplete",
+            MissingReport::NotFinal => "not final",
+        }
+    }
+}
+
+impl HoldReason {
+    /// The kind of hold, the same whatever its details.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            HoldReason::NoFinalReport(_) => "no_final_report",
+            HoldReason::Unpushed(_) => "unpushed_work",
+            HoldReason::Waiting => "open_wait",
+            HoldReason::HeldAfterRun => "held_after_autopilot_run",
+        }
+    }
+}
+
+impl ArchiveHold {
+    /// What holds it back. One without a final report that's still to be checked for one has no reason for that
+    /// yet: the check decides it.
+    pub fn reasons(&self) -> Vec<HoldReason> {
+        let mut reasons = Vec::new();
+        let missing = if self.checkouts.is_none() {
+            Some(MissingReport::NeverReported)
+        } else if !self.checkouts_complete {
+            Some(MissingReport::Incomplete)
+        } else if !self.checkouts_final {
+            Some(MissingReport::NotFinal)
+        } else {
+            None
+        };
+        if let Some(missing) = missing {
+            if self.checked {
+                reasons.push(HoldReason::NoFinalReport(missing));
+            } else if self.held_by_run {
+                reasons.push(HoldReason::HeldAfterRun);
+            }
+        }
+        let unpushed: Vec<String> = self
+            .checkouts
+            .clone()
+            .and_then(|c| serde_json::from_value::<Vec<Checkout>>(c).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(Checkout::has_unpushed_work)
+            .map(|c| c.path)
+            .collect();
+        if !unpushed.is_empty() {
+            reasons.push(HoldReason::Unpushed(unpushed));
+        }
+        if self.waiting {
+            reasons.push(HoldReason::Waiting);
+        }
+        reasons
+    }
+}
+
 /// Notes that a parked session is woken to check it for archiving: once, and its quiet counts from before this.
 pub async fn begin_archive_check(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
     sqlx::query(
