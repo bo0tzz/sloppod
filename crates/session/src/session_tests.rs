@@ -7449,8 +7449,8 @@ async fn a_hub_that_steps_down_writes_nothing_until_it_recovers_and_keeps_what_i
     assert_eq!(store.queues().await.unwrap()[0].1.len(), 2);
     assert_eq!(
         store.owners.lock().unwrap()[&id].1,
-        1,
-        "under the lease it held"
+        2,
+        "claimed again, as nobody claimed it since"
     );
 }
 
@@ -7487,4 +7487,41 @@ async fn a_hub_that_recovers_after_another_replica_took_a_session_writes_nothing
     // Its next write finds the lease stale: the entry goes, and what the other replica kept stays.
     hub.notify(id, "stale news".into()).await;
     assert_eq!(store.queues().await.unwrap(), [(id, theirs)]);
+}
+
+#[tokio::test]
+async fn a_hub_whose_leases_lapsed_while_it_was_stepped_down_keeps_its_sessions_when_nobody_took_them()
+ {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let (hub, _agent) = claimed_with_a_queue(&store, id).await;
+    let replica = store.owners.lock().unwrap()[&id].0;
+    hub.step_down();
+    // Its heartbeat came back late, which dropped its leases.
+    store.owners.lock().unwrap().get_mut(&id).unwrap().0 = None;
+    hub.recover().await;
+    assert_eq!(store.owners.lock().unwrap()[&id], (replica, 2));
+    hub.notify(id, "more news".into()).await;
+    assert_eq!(
+        store.queues().await.unwrap()[0].1.len(),
+        2,
+        "it kept its queue"
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_while_the_hub_is_stepped_down_is_refused_and_not_kept() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let (hub, _agent) = claimed_with_a_queue(&store, id).await;
+    hub.step_down();
+    let prompt = json!({"sessionId": id, "prompt": [{"type": "text", "text": "hello"}]});
+    assert!(hub.prompt(id, prompt).await.is_err());
+    hub.recover().await;
+    hub.notify(id, "more news".into()).await;
+    assert_eq!(
+        store.queues().await.unwrap()[0].1.len(),
+        2,
+        "the refused prompt isn't queued"
+    );
 }

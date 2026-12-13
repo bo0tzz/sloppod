@@ -149,6 +149,8 @@ pub trait SessionStore: Send + Sync {
     async fn claim_session(&self, id: Uuid, replica: Uuid) -> sqlx::Result<Option<i64>>;
     /// Takes session `id`'s lease for `replica` whoever holds it (`owners::take_over`).
     async fn take_over_session(&self, id: Uuid, replica: Uuid) -> sqlx::Result<Option<i64>>;
+    /// Claims session `id` again under `fence` if nobody claimed it since (`owners::reclaim`).
+    async fn reclaim_session(&self, id: Uuid, fence: Fence) -> sqlx::Result<Option<i64>>;
     /// Releases session `id`'s lease if `fence` is still it (`owners::release`).
     async fn release_session(&self, id: Uuid, fence: Fence) -> sqlx::Result<bool>;
     /// The session's first message as prompt blocks, until a turn has started with it.
@@ -393,6 +395,10 @@ impl SessionStore for PgStore {
 
     async fn take_over_session(&self, id: Uuid, replica: Uuid) -> sqlx::Result<Option<i64>> {
         crate::owners::take_over(&self.0, id, replica).await
+    }
+
+    async fn reclaim_session(&self, id: Uuid, fence: Fence) -> sqlx::Result<Option<i64>> {
+        crate::owners::reclaim(&self.0, id, fence).await
     }
 
     async fn release_session(&self, id: Uuid, fence: Fence) -> sqlx::Result<bool> {
@@ -895,6 +901,20 @@ pub mod memory {
 
         async fn take_over_session(&self, id: Uuid, replica: Uuid) -> sqlx::Result<Option<i64>> {
             Ok(self.claim_if(id, replica, |_| true))
+        }
+
+        async fn reclaim_session(&self, id: Uuid, fence: Fence) -> sqlx::Result<Option<i64>> {
+            let mut owners = self.owners.lock().unwrap();
+            match owners.get_mut(&id) {
+                Some(lease)
+                    if lease.1 == fence.epoch
+                        && lease.0.is_none_or(|holder| holder == fence.replica) =>
+                {
+                    *lease = (Some(fence.replica), fence.epoch + 1);
+                    Ok(Some(fence.epoch + 1))
+                }
+                _ => Ok(None),
+            }
         }
 
         async fn release_session(&self, id: Uuid, fence: Fence) -> sqlx::Result<bool> {

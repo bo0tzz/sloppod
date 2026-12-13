@@ -121,6 +121,23 @@ pub async fn hold(
     Ok(held.is_some())
 }
 
+/// Claims session `session` again for the replica of `fence`, at the next epoch, if nobody claimed it since `fence`:
+/// it still holds it, or its lease was dropped as its heartbeat came back late, at that epoch. For a replica that
+/// stepped down and kept what it held of the session, which is still current only then. `None` if another claim came
+/// between.
+pub async fn reclaim(db: &PgPool, session: Uuid, fence: Fence) -> sqlx::Result<Option<i64>> {
+    sqlx::query_scalar(
+        "update session_owners set replica_id = $2, epoch = epoch + 1, claimed_at = now()
+         where session_id = $1 and epoch = $3 and (replica_id = $2 or replica_id is null)
+         returning epoch",
+    )
+    .bind(session)
+    .bind(fence.replica)
+    .bind(fence.epoch)
+    .fetch_optional(db)
+    .await
+}
+
 /// Releases session `session`'s lease, if `fence` is still it, as its owner drops a quiet session: the next replica
 /// that needs the session claims it at once. Says whether it was released.
 pub async fn release(db: &PgPool, session: Uuid, fence: Fence) -> sqlx::Result<bool> {
@@ -355,5 +372,22 @@ mod tests {
         // And a write that comes after the claim finds its lease stale, though it started reading before.
         let mut tx = db.begin().await.unwrap();
         assert!(!hold(&mut tx, s, old).await.unwrap());
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_lease_is_reclaimed_only_if_nobody_claimed_it_since(db: PgPool) {
+        let (a, b) = (replica(&db).await, replica(&db).await);
+        let s = session(&db).await;
+        let held = fence(a, claim(&db, s, a).await.unwrap().unwrap());
+        // Still held, or dropped as its heartbeat came back late: reclaimed at the next epoch.
+        assert_eq!(reclaim(&db, s, held).await.unwrap(), Some(2));
+        kill(&db, a).await;
+        assert!(replicas::heartbeat(&db, a).await.unwrap());
+        assert_eq!(owner(&db, s).await.unwrap(), None);
+        assert_eq!(reclaim(&db, s, fence(a, 2)).await.unwrap(), Some(3));
+        // Claimed by another since: not reclaimed.
+        assert_eq!(take_over(&db, s, b).await.unwrap(), Some(4));
+        assert_eq!(reclaim(&db, s, fence(a, 3)).await.unwrap(), None);
+        assert_eq!(owner(&db, s).await.unwrap(), Some((b, 4)));
     }
 }
