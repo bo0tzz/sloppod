@@ -54,6 +54,8 @@
     "review_author/narrows-a-claim": 0.4,
     "review_author/control-fixes-a-bug": 1,
     "egress/private-forge-asks-for-host": 1,
-    "egress/control-registry-asks-for-packages": 1
+    "egress/control-registry-asks-for-packages": 1,
+    "wait/deployed-fix": 0.4,
+    "wait/control-upstream-merge": 1
   }
 }
