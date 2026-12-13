@@ -194,6 +194,32 @@ pub async fn owner_at(db: &PgPool, session: Uuid) -> sqlx::Result<Option<(Uuid, 
     .await
 }
 
+/// The sessions no live replica owns that need an owner (ADR 38): the active ones not deleted, whose pod is starting
+/// or lost or whose link is down, and those with a queue, a question or a usage limit kept, which their owner carries
+/// on. One that has been starting since after `starting_since` is left to the replica starting it, which claims it as
+/// it records its first message.
+pub async fn unowned(
+    db: &PgPool,
+    starting_since: chrono::DateTime<chrono::Utc>,
+) -> sqlx::Result<Vec<crate::db::SessionRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {} from sessions
+         where ((phase not in ('stopped', 'parked') and deleted_at is null)
+                or (limited_until is not null and phase <> 'stopped' and deleted_at is null)
+                or exists (select 1 from session_queues q where q.session_id = sessions.id)
+                or exists (select 1 from session_questions q where q.session_id = sessions.id))
+           and not (phase = 'starting' and updated_at > $1)
+           and not exists (select 1 from session_owners o join runtime_replicas r on r.id = o.replica_id
+                           where o.session_id = sessions.id and r.heartbeat_at > now() - make_interval(secs => $2))
+         order by created_at",
+        crate::db::SESSION_COLUMNS
+    )))
+    .bind(starting_since)
+    .bind(DEAD_AFTER.as_secs_f64())
+    .fetch_all(db)
+    .await
+}
+
 /// Who held session `session`'s lease last, alive or not: `None` if it has never been claimed, `Some(None)` once it
 /// was released.
 pub async fn holder(db: &PgPool, session: Uuid) -> sqlx::Result<Option<Option<Uuid>>> {
@@ -443,6 +469,78 @@ mod tests {
         // And a write that comes after the claim finds its lease stale, though it started reading before.
         let mut tx = db.begin().await.unwrap();
         assert!(!hold(&mut tx, s, old).await.unwrap());
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn the_sessions_nobody_owns_that_need_an_owner_are_found(db: PgPool) {
+        let (a, b) = (replica(&db).await, replica(&db).await);
+        let phase = |s: Uuid, phase: Phase| {
+            let db = db.clone();
+            async move {
+                crate::db::set_phase(&db, s, phase).await.unwrap();
+            }
+        };
+        let idle = session(&db).await;
+        phase(idle, Phase::Idle).await;
+        let parked = session(&db).await;
+        phase(parked, Phase::Parked).await;
+        let queued = session(&db).await;
+        phase(queued, Phase::Parked).await;
+        crate::db::save_queue(&db, queued, &[json!({"blocks": []})])
+            .await
+            .unwrap();
+        let asking = session(&db).await;
+        phase(asking, Phase::Parked).await;
+        crate::db::save_question(&db, asking, Uuid::now_v7(), &json!([]))
+            .await
+            .unwrap();
+        let limited = session(&db).await;
+        phase(limited, Phase::Parked).await;
+        crate::db::set_limited_until(&db, limited, Some(chrono::Utc::now()))
+            .await
+            .unwrap();
+        let starting = session(&db).await;
+        let stopped = session(&db).await;
+        phase(stopped, Phase::Stopped).await;
+
+        let found = |since: chrono::DateTime<chrono::Utc>| {
+            let db = db.clone();
+            async move {
+                let mut ids: Vec<Uuid> = unowned(&db, since)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|s| s.id)
+                    .collect();
+                ids.sort();
+                ids
+            }
+        };
+        let sorted = |mut ids: Vec<Uuid>| {
+            ids.sort();
+            ids
+        };
+        let hour_ago = chrono::Utc::now() - chrono::Duration::hours(1);
+        // One that started just now is its starter's to claim; one starting for long is anyone's.
+        assert_eq!(
+            found(hour_ago).await,
+            sorted(vec![idle, queued, asking, limited])
+        );
+        assert_eq!(
+            found(chrono::Utc::now() + chrono::Duration::seconds(1)).await,
+            sorted(vec![idle, queued, asking, limited, starting])
+        );
+
+        // Owned by a live replica, it's not for the sweep; once its owner is dead or let it go, it is again.
+        claim(&db, idle, a).await.unwrap();
+        let held = fence(b, claim(&db, queued, b).await.unwrap().unwrap());
+        assert_eq!(found(hour_ago).await, sorted(vec![asking, limited]));
+        kill(&db, a).await;
+        assert!(release(&db, queued, held).await.unwrap());
+        assert_eq!(
+            found(hour_ago).await,
+            sorted(vec![idle, queued, asking, limited])
+        );
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]

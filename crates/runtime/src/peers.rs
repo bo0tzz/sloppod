@@ -140,6 +140,14 @@ async fn serve_call(state: &AppState, session: Uuid, call: Call) -> Result<Value
                 })
                 .await
         }
+        Call::OpenStream { stream, target, to } => {
+            state
+                .hub
+                .forwarded(session, || async {
+                    Ok(crate::streams::open_for(state, session, stream, target, to).await)
+                })
+                .await
+        }
         call => state.hub.serve(session, call).await,
     }
 }

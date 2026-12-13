@@ -7883,3 +7883,114 @@ async fn a_call_that_comes_while_a_claim_loads_the_session_waits_for_the_load() 
         "{kept:?}"
     );
 }
+
+/// The jobs that decide from sessions' live state go over the sessions their replica owns (ADR 38's class 1): not
+/// another replica's, nor one nobody owns; a hub that is no replica owns them all, as one runtime does.
+#[tokio::test]
+async fn a_job_goes_over_only_the_sessions_its_replica_owns() {
+    let store = Arc::new(MemoryStore::default());
+    let [mine, theirs, nobodys] = [(); 3].map(|_| {
+        let id = Uuid::new_v4();
+        store.add_session(SessionRow::for_test(id, "dev"));
+        id
+    });
+    let a = replica_hub(&store, Uuid::new_v4());
+    let b = replica_hub(&store, Uuid::new_v4());
+    a.claim(mine).await.unwrap();
+    b.claim(theirs).await.unwrap();
+
+    let all = vec![mine, theirs, nobodys];
+    assert_eq!(a.owned(all.clone(), |s| *s).await, [mine]);
+    assert_eq!(b.owned(all.clone(), |s| *s).await, [theirs]);
+    assert_eq!(a.entries(), 1, "looking holds nothing of the others");
+    let single = Arc::new(Hub::new(store.clone()));
+    assert_eq!(single.owned(all.clone(), |s| *s).await, all);
+
+    // Taken over by another replica, it's that one's once this one finds out, as its next write does.
+    b.claim(mine).await.unwrap();
+    a.set_phase(mine, Phase::Idle).await;
+    assert!(!a.owns(mine).await);
+    assert_eq!(b.owned(all, |s| *s).await, [mine, theirs]);
+}
+
+/// The sweep claims a session nobody owns (ADR 38's class 2), loading what it left, such as its wait for its usage
+/// limit; another replica's it leaves alone, holding nothing of it.
+#[tokio::test]
+async fn the_sweep_claims_a_session_nobody_owns_and_loads_what_it_left() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let until: chrono::DateTime<chrono::Utc> = "2026-10-27T20:00:00Z".parse().unwrap();
+    let mut row = SessionRow::for_test(id, "dev");
+    row.limited_until = Some(until);
+    store.add_session(row);
+    // Released by the replica that held it last.
+    store.owners.lock().unwrap().insert(id, (None, 3));
+    let (a, b) = (
+        replica_hub(&store, Uuid::new_v4()),
+        replica_hub(&store, Uuid::new_v4()),
+    );
+
+    assert!(a.claim_unowned(id).await.unwrap());
+    assert!(a.owns(id).await);
+    assert_eq!(a.limited_until(id).await, Some(until));
+    assert!(a.claim_unowned(id).await.unwrap(), "its own already");
+
+    assert!(
+        !b.claim_unowned(id).await.unwrap(),
+        "another replica owns it"
+    );
+    assert!(!b.owns(id).await);
+    assert_eq!(b.entries(), 0);
+}
+
+/// A wait for a usage limit carries on only where the session is owned (ADR 38): a replica that lost the session
+/// leaves the reset to the one that claimed it, which loaded the wait.
+#[tokio::test(start_paused = true)]
+async fn a_usage_limit_resets_only_on_the_replica_that_owns_the_session() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let until =
+        START.parse::<chrono::DateTime<chrono::Utc>>().unwrap() + chrono::TimeDelta::seconds(60);
+    let mut row = SessionRow::for_test(id, "dev");
+    row.limited_until = Some(until);
+    store.add_session(row);
+    let a = replica_hub(&store, Uuid::new_v4());
+    a.claim(id).await.unwrap();
+    // Another replica takes it over, and `a` finds out at its next write.
+    let b = replica_hub(&store, Uuid::new_v4());
+    b.claim(id).await.unwrap();
+    a.set_phase(id, Phase::Idle).await;
+    assert_eq!(a.entries(), 0);
+
+    tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+    assert_eq!(
+        a.entries(),
+        0,
+        "the replica that lost it carried the wait on"
+    );
+    assert_eq!(b.limited_until(id).await, None, "the owner carried it on");
+}
+
+/// A claim whose load fails lets the lease go (ADR 38), so the next sweep, here or on another replica, claims and loads
+/// the session again rather than finding it owned and passing it by.
+#[tokio::test]
+async fn a_claim_whose_load_fails_lets_the_session_go() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    store.add_session(SessionRow::for_test(id, "dev"));
+    store.owners.lock().unwrap().insert(id, (None, 3));
+    let a = replica_hub(&store, Uuid::new_v4());
+    store
+        .fail_reading_questions
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(a.claim_unowned(id).await.is_err());
+    assert_eq!(store.owners.lock().unwrap()[&id].0, None, "released");
+    assert!(!a.owns(id).await);
+    assert_eq!(a.entries(), 0);
+
+    store
+        .fail_reading_questions
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(a.claim_unowned(id).await.unwrap());
+    assert!(a.owns(id).await);
+}

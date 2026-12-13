@@ -379,8 +379,12 @@ pub async fn follow_grants(state: &AppState, id: Uuid) {
 
 /// Restarts a session's agent in its pod if it's out of date (`AgentConn::restart_due`): its grants now serve it
 /// other MCP servers, which an agent only takes up when its session starts, or endpoints it started without answer
-/// now (#323). Only while it's quiet; a busy one is restarted when its turn ends, or by [`restart_out_of_date`].
+/// now (#323). Only while it's quiet; a busy one is restarted when its turn ends, or by [`restart_out_of_date`]. Only on
+/// the replica that owns the session (ADR 38): another's finds it out of date at its next sweep.
 pub async fn restart_if_due(state: &AppState, id: Uuid) {
+    if !state.hub.owns(id).await {
+        return;
+    }
     match db::get_session(&state.db, id).await {
         Ok(Some(session)) => restart_if_out_of_date(state, &session).await,
         Ok(None) => {}
@@ -405,11 +409,12 @@ async fn restart_if_out_of_date(state: &AppState, session: &db::SessionRow) {
     }
 }
 
-/// Restarts the out-of-date agents that were busy when they became so, once they're quiet.
+/// Restarts the out-of-date agents that were busy when they became so, once they're quiet: those of the sessions this
+/// replica owns (ADR 38).
 pub async fn restart_out_of_date(state: &AppState) {
     match db::active_sessions(&state.db).await {
         Ok(sessions) => {
-            for session in sessions {
+            for session in state.hub.owned(sessions, |s| s.id).await {
                 restart_if_out_of_date(state, &session).await;
             }
         }
@@ -1020,7 +1025,8 @@ pub async fn sweep_copied_workspaces(state: &AppState) {
 
 /// Gives idle sessions whose pods run an older session image a new pod (#28). The pod is deleted and the Sandbox's
 /// controller starts a new one from the current spec, the same path an evicted pod takes: the supervisor reports and
-/// syncs on its way out, and the agent resumes its conversation in the new pod.
+/// syncs on its way out, and the agent resumes its conversation in the new pod. Only the sessions this replica owns
+/// (ADR 38).
 pub async fn roll_images(state: &AppState) {
     // A pod replaced now would take room one that can't be placed is waiting for, or wait itself (#454).
     if crate::room::short_of_room(&state.placement.unschedulable()) {
@@ -1034,7 +1040,7 @@ pub async fn roll_images(state: &AppState) {
         }
     };
     let current = &state.config.session_image;
-    for session in sessions {
+    for session in state.hub.owned(sessions, |s| s.id).await {
         let pod = state.pods.session_pod(session.id);
         let running = pod.as_ref().map(|pod| pod.image.clone());
         let busy = state.hub.busy(session.id).await;
@@ -1061,6 +1067,9 @@ pub async fn roll_images(state: &AppState) {
         let replaced = state
             .hub
             .replace_pod(session.id, || async {
+                // Its Sandbox is given the current image first: the replica that owns the session may have claimed it
+                // as its supervisor linked, placing nothing, rather than placed it since the image changed (ADR 38).
+                place(state, &session, "image").await?;
                 state.placement.replace_pod(&id).await?;
                 Ok(())
             })
@@ -1117,7 +1126,8 @@ fn commands_notice(lines: &[String]) -> String {
 }
 
 /// Asks the agents of work sessions long idle with commands running about them, once per stretch of them running
-/// ([`Hub::ask_about_commands`](crate::session::Hub::ask_about_commands)).
+/// ([`Hub::ask_about_commands`](crate::session::Hub::ask_about_commands)), among the sessions this replica owns
+/// (ADR 38).
 pub async fn ask_about_commands(state: &AppState) {
     let sessions = match db::active_sessions(&state.db).await {
         Ok(sessions) => sessions,
@@ -1127,7 +1137,7 @@ pub async fn ask_about_commands(state: &AppState) {
         }
     };
     let now = chrono::Utc::now();
-    for session in sessions {
+    for session in state.hub.owned(sessions, |s| s.id).await {
         if due_to_ask_about_commands(&session, now)
             && state
                 .hub
@@ -1428,7 +1438,7 @@ const FINISHED_AFTER: chrono::Duration = chrono::Duration::minutes(1);
 /// whose pull requests have all merged or closed, or that declared themselves done (quiet for [`FINISHED_AFTER`]),
 /// which settle (#509), and those
 /// woken for news (#539) that have dealt with it. One that raised something for the user stays up until that's dealt
-/// with too.
+/// with too. Only the sessions this replica owns (ADR 38).
 pub async fn park_settled(state: &AppState) {
     let now = chrono::Utc::now();
     let quiet_since = now - SETTLED_AFTER;
@@ -1438,6 +1448,7 @@ pub async fn park_settled(state: &AppState) {
             tracing::warn!(error = %e, "listing sessions whose pull requests have landed");
             Vec::new()
         });
+    let landed = state.hub.owned(landed, |s| s.id).await;
     for session in &landed {
         // Noted before it parks, so the parked session as the UIs hear of it is a settled one.
         if let Err(e) = db::set_settled(&state.db, session.id, true).await {
@@ -1472,7 +1483,7 @@ pub async fn park_settled(state: &AppState) {
         }
     }
     let settled = match db::settled_after_news(&state.db, quiet_since).await {
-        Ok(settled) => settled,
+        Ok(settled) => state.hub.owned(settled, |s| s.id).await,
         Err(e) => {
             tracing::warn!(error = %e, "listing sessions woken for news");
             return;
@@ -1498,7 +1509,7 @@ pub async fn park_settled(state: &AppState) {
 /// no open question or permission request, and none of the agent's commands running. Pinned ones too: parking keeps
 /// everything, and a message wakes them. No turn is taken for it. Those with nothing at stake park sooner, after
 /// `session.parkClearAfter` ([`db::idle_and_clear_since`]): a backstop for an agent that didn't declare its session
-/// done.
+/// done. Only the sessions this replica owns (ADR 38).
 pub async fn park_idle(state: &AppState) {
     let now = chrono::Utc::now();
     if let Some(after) = state.config.session_park_clear_after.get() {
@@ -1518,7 +1529,7 @@ pub async fn park_idle(state: &AppState) {
 }
 
 async fn park_all_idle(state: &AppState, sessions: Vec<db::SessionRow>, why: &'static str) {
-    for session in sessions {
+    for session in state.hub.owned(sessions, |s| s.id).await {
         match park_quiet(state, &session, why).await {
             Ok(true) => tracing::info!(session = %session.id, why, "parked an idle session"),
             Ok(false) => {}

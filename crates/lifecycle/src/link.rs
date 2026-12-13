@@ -620,6 +620,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
         streams,
         uploads,
         redirect,
+        streams_to,
     }) = hello(&mut stream).await
     else {
         tracing::warn!(session = %session_id, "supervisor connected without a hello");
@@ -683,6 +684,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     }
     if streams {
         agent.allow_streams();
+    }
+    if streams_to {
+        agent.allow_streams_to();
     }
     if uploads {
         agent.allow_uploads();

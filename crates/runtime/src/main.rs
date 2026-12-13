@@ -62,7 +62,6 @@ use sloppod_lifecycle::{
 };
 use sloppod_observe::{config, events, traces};
 use sloppod_proposals::{proposals, reviews};
-use sloppod_protocol::api::Phase;
 use sloppod_provisions::{
     adapter, checkouts, definitions, fetch, grants, limits, memory, quota, skills, sources, spend,
 };
@@ -468,6 +467,8 @@ async fn main() -> anyhow::Result<()> {
             let mut every = tokio::time::interval(std::time::Duration::from_secs(60));
             loop {
                 every.tick().await;
+                // Sessions nobody owns, e.g. those a replica that died held, before the jobs over the ones this owns.
+                reconcile::claim_unowned(&state).await;
                 // First, so a review session that ought to be parked isn't given a new pod instead.
                 reviews::settle_reviewers(&state).await;
                 lifecycle::roll_images(&state).await;
@@ -476,6 +477,8 @@ async fn main() -> anyhow::Result<()> {
                 proposals::resume_approved(&state).await;
                 // Merge watches no live replica holds: a dead replica's, or ones it couldn't claim before.
                 proposals::resume_merge_watches(&state).await;
+                // Review rounds another replica started, which this one follows if it owns the reviewer.
+                reviews::resume_round_watches(&state).await;
             }
         });
     }
@@ -800,34 +803,10 @@ async fn stopping(state: &AppState) -> bool {
 /// How long nothing needs a session before the hub drops its live state (ADR 38).
 const QUIET: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// Brings session pods and policies back in line with the database after a restart.
+/// Brings session pods and policies back in line with the database after a restart. The sessions themselves are taken
+/// on one by one as this replica claims them (ADR 38): the ones nobody owns by the sweep here and every minute after
+/// ([`reconcile::claim_unowned`]), and running ones as their supervisors connect again.
 async fn reconcile(state: &AppState) {
-    let sessions = match db::active_sessions(&state.db).await {
-        Ok(sessions) => sessions,
-        Err(e) => {
-            tracing::error!(error = %e, "listing sessions to reconcile");
-            return;
-        }
-    };
-    for session in sessions {
-        // A session whose copied workspace is still being removed is left to the sweep (#478): placing it now would
-        // apply to a Sandbox that's on its way out, which goes with it, and the session would go with it.
-        if session.workspace_copy_stage.as_deref() == Some(lifecycle::COPY_DROPPING) {
-            continue;
-        }
-        let interrupted = matches!(session.phase(), Phase::Working | Phase::Waiting);
-        state.hub.set_phase(session.id, Phase::Disconnected).await;
-        if let Err(e) = lifecycle::place(state, &session, "runtime_restarted").await {
-            tracing::error!(session = %session.id, error = %e, "reconciling session");
-        }
-        if interrupted {
-            // Delivered if the agent has to be launched again; one that kept running carries on.
-            state
-                .hub
-                .set_restart_notice(session.id, restart_notice(state.config.build.as_deref()))
-                .await;
-        }
-    }
     // Parking releases a session's egress, but one that failed to, or was parked before it did, still holds it.
     match db::parked_sessions(&state.db).await {
         Ok(parked) => {
@@ -847,53 +826,8 @@ async fn reconcile(state: &AppState) {
         }
         Err(e) => tracing::error!(error = %e, "listing parked sessions"),
     }
-    // Before the queues, so a session waiting for its usage limit keeps what was queued for it until then.
-    let limited = state.hub.restore_limits().await;
-    // After the pods are placed, so a queue for a running session waits for its agent and a parked one wakes for it;
-    // before anything that can queue a notice, which would otherwise replace the kept queue before it's read.
-    // Nothing is listening yet, so nothing can queue a message or answer a question until this is done.
-    until_done("restoring queued messages", || state.hub.restore_queues()).await;
-    until_done("restoring unanswered questions", || {
-        state.hub.restore_questions()
-    })
-    .await;
-    state.hub.resume_limits(limited);
+    reconcile::claim_unowned(state).await;
     proposals::resume_approved(state).await;
     reviews::resume_round_watches(state).await;
     proposals::resume_merge_watches(state).await;
-}
-
-/// Tells an agent whose turn a runtime restart cut off what it lost, so it can carry on without the user.
-fn restart_notice(build: Option<&str>) -> String {
-    let build = build
-        .map(|b| format!(" (now running {b})"))
-        .unwrap_or_default();
-    format!(
-        "sloppod: the runtime restarted{build} while you worked, ending your turn: the running tool call, your \
-         background tasks and any question you awaited are gone; your files are intact. Check what finished, then \
-         carry on."
-    )
-}
-
-/// Retries a startup step that reads the database until it succeeds, e.g. through a brief database outage.
-async fn until_done<F, Fut>(what: &str, step: F)
-where
-    F: Fn() -> Fut,
-    Fut: std::future::Future<Output = sqlx::Result<()>>,
-{
-    while let Err(e) = step().await {
-        tracing::error!(error = %e, "{what}; trying again");
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn restart_notice_names_the_build() {
-        assert!(restart_notice(Some("4f1a32e")).contains("restarted (now running 4f1a32e) while"));
-        assert!(restart_notice(None).contains("restarted while"));
-    }
 }

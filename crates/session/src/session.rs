@@ -1727,6 +1727,41 @@ impl Hub {
             && !self.unloaded.lock().expect("hub lock").contains(&id)
     }
 
+    /// Whether this replica owns session `id` (ADR 38), for the jobs that decide from its live state ([`Hub::owned`]):
+    /// it holds the session's lease and has loaded what the session left. A hub that isn't one of the runtime's
+    /// replicas (tests) owns every session, as one replica does.
+    pub async fn owns(&self, id: Uuid) -> bool {
+        self.replica().is_none() || self.holds(id).await
+    }
+
+    /// Those of `items` whose session this replica owns ([`Hub::owns`]), by `session`: what a job that decides from
+    /// sessions' live state goes over (ADR 38's class 1). Another replica's sessions are for that one to decide, and a
+    /// session nobody owns has no live state to decide from until it's claimed.
+    pub async fn owned<T>(&self, items: Vec<T>, session: impl Fn(&T) -> Uuid) -> Vec<T> {
+        let mut owned = Vec::with_capacity(items.len());
+        for item in items {
+            if self.owns(session(&item)).await {
+                owned.push(item);
+            }
+        }
+        owned
+    }
+
+    /// Claims session `id` for this replica if nobody owns it (ADR 38): for the sweep that claims sessions with no
+    /// owner (an active one whose link is down or whose pod is lost, or one with a queue, a question or a usage limit
+    /// kept), loading what it left as any claim does. Says whether this replica owns it now; `false` when another live
+    /// replica holds it. A hub that isn't one of the runtime's replicas owns every session already.
+    pub async fn claim_unowned(self: &Arc<Self>, id: Uuid) -> sqlx::Result<bool> {
+        if self.replica().is_none() || self.holds(id).await {
+            return Ok(true);
+        }
+        match self.claim_for_call(id).await {
+            Ok(()) => Ok(true),
+            Err(sqlx::Error::Protocol(m)) if m == crate::handle::OWNED_ELSEWHERE => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     async fn claim_taking(self: &Arc<Self>, id: Uuid, take_over: bool) -> sqlx::Result<()> {
         let Some(me) = self.replica() else {
             return Ok(());
@@ -1783,6 +1818,32 @@ impl Hub {
             if sessions.get(&id).is_some_and(|l| Arc::ptr_eq(l, &live)) {
                 sessions.remove(&id);
                 self.unloaded.lock().expect("hub lock").remove(&id);
+            }
+        }
+        // A lease taken for a load that failed is let go, with the entry, so the next claim loads the session afresh:
+        // the sweep's here or another replica's (ADR 38). One it can't release lapses with this replica.
+        if claimed.is_err() && unloaded {
+            let held = {
+                let mut lease = live.lease.lock().await;
+                match *lease {
+                    Lease::Held(epoch) => {
+                        *lease = Lease::Lost;
+                        Some(epoch)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(epoch) = held {
+                if !new {
+                    self.lose(id, &live.lease);
+                }
+                if let Err(e) = self
+                    .store
+                    .release_session(id, Fence { replica: me, epoch })
+                    .await
+                {
+                    tracing::warn!(session = %id, error = %e, "releasing a session whose load failed");
+                }
             }
         }
         claimed
@@ -1848,7 +1909,7 @@ impl Hub {
     /// as its heartbeat came back late, which is no other claim). One another replica claimed meanwhile goes; the
     /// session's next entry loads what that replica kept. One whose claim fails stays suspended, and claims again before
     /// its next write or at the next recovery.
-    pub async fn recover(&self) {
+    pub async fn recover(self: &Arc<Self>) {
         self.ownership.lock().expect("hub lock").stepped_down = false;
         if self.replica().is_none() {
             return;
@@ -1869,6 +1930,14 @@ impl Hub {
                 Ok(()) if *lease == Lease::Lost => {
                     drop(lease);
                     self.lose(id, &live.lease);
+                }
+                Ok(()) if matches!(*lease, Lease::Held(_)) => {
+                    drop(lease);
+                    // A wait for its usage limit whose timer ran out while it was stepped down carries on now.
+                    let until = live.state.lock().await.limited_until;
+                    if let Some(until) = until {
+                        self.resume_at(id, until);
+                    }
                 }
                 Ok(()) => {}
                 // Still suspended: its next write, or the next recovery, tries again.
@@ -5765,13 +5834,16 @@ impl Hub {
         }
     }
 
-    /// Carries the session on at `until`, unless its wait has ended or moved meanwhile.
+    /// Carries the session on at `until`, unless its wait has ended or moved meanwhile, or this replica no longer owns
+    /// the session (ADR 38): the replica that claimed it since loaded its wait, and carries it on itself.
     fn resume_at(self: &Arc<Self>, id: Uuid, until: DateTime<Utc>) {
         let hub = self.clone();
         tokio::spawn(async move {
             let wait = (until - hub.now()).to_std().unwrap_or_default();
             tokio::time::sleep(wait).await;
-            hub.resume_after_limit(id, until).await;
+            if hub.owns(id).await {
+                hub.resume_after_limit(id, until).await;
+            }
         });
     }
 

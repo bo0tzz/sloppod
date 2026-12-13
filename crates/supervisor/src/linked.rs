@@ -75,6 +75,19 @@ pub fn checked(address: &str) -> anyhow::Result<String> {
     Ok(address.trim_end_matches('/').to_owned())
 }
 
+/// Where a stream the runtime asked for is dialled back (ADR 38): to `to`, the replica that holds the request for it, or
+/// to where the pod's traffic goes now when the runtime names none, or something that's no replica's address.
+pub fn dial_back_to(to: Option<&str>, runtime: &Runtime) -> String {
+    match to.map(checked) {
+        Some(Ok(to)) => to,
+        Some(Err(e)) => {
+            tracing::warn!(to, error = %e, "a stream's dial-back address; dialling the linked replica");
+            runtime.url()
+        }
+        None => runtime.url(),
+    }
+}
+
 /// Follows redirects: at once, up to [`REDIRECTS_AT_ONCE`] in a row before a link is answered.
 #[derive(Default)]
 pub struct Redirects {
@@ -128,6 +141,21 @@ mod tests {
         assert_eq!(runtime.url(), "http://sloppod.ns.svc:8081");
         runtime.link(Some("http://10.0.0.5:8081/mcp"));
         assert_eq!(runtime.url(), "http://sloppod.ns.svc:8081");
+    }
+
+    #[test]
+    fn a_stream_is_dialled_back_where_the_runtime_says() {
+        let runtime = Runtime::new("http://sloppod.ns.svc:8081");
+        runtime.link(Some("http://10.0.0.5:8081"));
+        assert_eq!(
+            dial_back_to(Some("http://10.0.0.6:8081/"), &runtime),
+            "http://10.0.0.6:8081"
+        );
+        assert_eq!(dial_back_to(None, &runtime), "http://10.0.0.5:8081");
+        assert_eq!(
+            dial_back_to(Some("http://10.0.0.6:8081/streams"), &runtime),
+            "http://10.0.0.5:8081"
+        );
     }
 
     #[test]

@@ -133,10 +133,11 @@ async fn agent_up(state: &AppState, session: Uuid) -> anyhow::Result<Arc<AgentCo
     }
 }
 
-/// Parks utility sessions that haven't been asked anything for a while.
+/// Parks utility sessions that haven't been asked anything for a while. Only those this replica owns (ADR 38): a judgement
+/// runs on the replica its utility session's agent is linked to.
 pub async fn park_idle(state: &AppState) {
     let sessions = match db::utility_sessions(&state.db).await {
-        Ok(sessions) => sessions,
+        Ok(sessions) => state.hub.owned(sessions, |s| s.id).await,
         Err(e) => {
             tracing::warn!(error = %e, "listing utility sessions");
             return;
