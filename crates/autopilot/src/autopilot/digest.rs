@@ -190,7 +190,8 @@ pub fn prompt(report: &Report) -> String {
          request. A few lines with links, not the list again; if the run landed nothing, say so in a line. The \
          list below doesn't tell you all of that, so check before you count something: that a pull request merged \
          during the run, not before it (a session woken from an earlier run lists what it opened then too), or is \
-         ready to merge (not a draft, its checks passing: `gh pr view --json mergedAt,isDraft,statusCheckRollup`), \
+         ready to merge (not a draft, not conflicting with its base, its checks passing: `gh pr view --json \
+         mergedAt,isDraft,mergeable,statusCheckRollup`), \
          and that an item is done (`list_work`).\n\n\
          Then say what a list can't:\n\
          - pull requests that conflict or overlap: the same files or code, one undoing or repeating another (`gh pr \

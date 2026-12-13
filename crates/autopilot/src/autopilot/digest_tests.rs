@@ -292,7 +292,7 @@ fn the_digest_session_is_told_what_the_run_did_and_what_to_write() {
         "Open it with a short overview of what the run landed",
         "grouped by what they do for the user rather than by session or pull request",
         "a session woken from an earlier run lists what it opened then too",
-        "`gh pr view --json mergedAt,isDraft,statusCheckRollup`",
+        "`gh pr view --json mergedAt,isDraft,mergeable,statusCheckRollup`",
         "Then say what a list can't",
         "conflict or overlap",
         "patterns across sessions",
