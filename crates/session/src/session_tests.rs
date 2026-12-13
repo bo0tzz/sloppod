@@ -7995,3 +7995,54 @@ async fn a_claim_whose_load_fails_lets_the_session_go() {
     assert!(a.claim_unowned(id).await.unwrap());
     assert!(a.owns(id).await);
 }
+
+#[tokio::test]
+async fn a_hand_off_waits_for_a_turn_answered_on_the_old_link_to_let_go_of_what_it_carried() {
+    let mut h = Harness::starting().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    h.hub.set_replica(a);
+    h.store.replicas.lock().unwrap().extend([a, b]);
+    h.agent.allow_redirect();
+    h.agent.set_up();
+    h.hub.claim(h.id).await.unwrap();
+    h.agent_ready().await;
+    let turn = h.prompt("Once only");
+    let request = h.next().await;
+    assert_eq!(prompt_text(&request), ["Once only"]);
+
+    h.hub.answer_gate.on.store(true, Ordering::SeqCst);
+    h.hub.drain();
+    let handing = {
+        let hub = h.hub.clone();
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + Duration::from_secs(20);
+            hub.hand_off_all(|_| Some("http://b".into()), until).await
+        })
+    };
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), h.to_agent.recv())
+            .await
+            .expect("the supervisor was sent no redirect")
+            .expect("the link closed");
+        if matches!(message, ToSupervisor::Redirect { .. }) {
+            break;
+        }
+    }
+    // The agent answered the turn just before the supervisor read the redirect, and the link closes straight after,
+    // before the turn has stored how it ended.
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    h.hub.answer_gate.reached.notified().await;
+    h.hub.answer_gate.on.store(false, Ordering::SeqCst);
+    h.drop_link().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!handing.is_finished(), "the hand-off waits for the turn");
+    assert_eq!(h.store.owners.lock().unwrap()[&h.id].0, Some(a));
+
+    h.hub.answer_gate.released.notify_one();
+    let handed = handing.await.unwrap();
+    assert_eq!(handed.handed, 1);
+    assert_eq!(h.store.owners.lock().unwrap()[&h.id].0, Some(b));
+    // Nothing is kept for the next owner to send the agent again: its supervisor has no request open for it.
+    assert!(kept_texts(&h).await.is_empty());
+    assert_eq!(turn.await.unwrap().unwrap()["stopReason"], "end_turn");
+}

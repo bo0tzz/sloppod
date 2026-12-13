@@ -407,6 +407,25 @@ pub struct HandOffs {
     pub kept: usize,
 }
 
+/// A turn running on entry `Live`'s agent ([`Live::turning`]), until it's dropped.
+struct Turning(Arc<Live>);
+
+impl Turning {
+    fn new(live: Arc<Live>) -> Self {
+        live.turning
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(live)
+    }
+}
+
+impl Drop for Turning {
+    fn drop(&mut self) {
+        self.0
+            .turning
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// What came of handing one session off.
 enum HandOff {
     Handed,
@@ -706,6 +725,9 @@ pub struct Live {
     reports: Mutex<Reports>,
     /// Held while files a prompt links to are written to the pod, so two prompts linking one file write it once.
     delivering: Mutex<()>,
+    /// How many turns run on the session's agent here ([`Turning`]), from sending (or adopting) each until what its
+    /// answer ends is stored: a hand-off waits for them before the lease moves.
+    turning: std::sync::atomic::AtomicUsize,
     /// Notified when something a steer waits for ends: a compaction, a tool call, a permission request, the turn.
     boundary: Notify,
     /// When the agent was last heard from, for telling it the time after a gap; `None` until this runtime knows.
@@ -1121,6 +1143,9 @@ pub struct Hub {
     pub start_gate: Gate,
     #[cfg(test)]
     pub send_gate: Gate,
+    /// Holds a turn the agent has answered before it stores how it ended; for tests of a hand-off meanwhile.
+    #[cfg(test)]
+    pub answer_gate: Gate,
 }
 
 /// See `Hub::start_gate` and `Hub::send_gate`.
@@ -1236,6 +1261,8 @@ impl Hub {
             start_gate: Gate::default(),
             #[cfg(test)]
             send_gate: Gate::default(),
+            #[cfg(test)]
+            answer_gate: Gate::default(),
         }
     }
 
@@ -1536,6 +1563,7 @@ impl Hub {
                     recording: Mutex::default(),
                     reports: Mutex::default(),
                     delivering: Mutex::default(),
+                    turning: Default::default(),
                     boundary: Notify::new(),
                     heard_at: StdMutex::default(),
                     heard_shown: StdMutex::default(),
@@ -2121,6 +2149,17 @@ impl Hub {
                 tracing::warn!(session = %id, "the supervisor didn't end its link after it was redirected; dropping it");
                 agent.drop_link();
             }
+        }
+        // A turn whose answer came before the link closed stores how it ended (and lets go of what it carried) under
+        // this lease; one still waiting fails with the link at once, and is the next owner's.
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while live.turning.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        if settled.is_err() {
+            tracing::warn!(session = %id, "a turn was still storing its end as the session was handed off");
         }
         let mut lease = live.lease.lock().await;
         let moved = if *lease == Lease::Held(epoch) {
@@ -2899,7 +2938,9 @@ impl Hub {
                     }
                 }
                 let (hub, agent) = (self.clone(), agent.clone());
+                let turning = Turning::new(self.live(id));
                 tokio::spawn(async move {
+                    let _turning = turning;
                     // Unanswered, the link closed: the turn goes on under the agent's next one, if any.
                     let Ok(result) = turn.await else {
                         return;
@@ -4241,6 +4282,7 @@ impl Hub {
         held: Option<Uuid>,
         delivered: bool,
     ) -> Result<Value, RpcError> {
+        let _turning = Turning::new(self.live(id));
         // Taken for this turn, and put back if it turns out not to be sent: the agent hears them with whatever goes
         // after it instead (#462). Once it's sent, they're held with it (`hold_riding`).
         let mut trace = self.traces().turn(id);
@@ -4305,6 +4347,8 @@ impl Hub {
             return Err(self.unsent(id, held).await);
         };
         let result = answer.await;
+        #[cfg(test)]
+        self.answer_gate.pass().await;
         let (end, forced) = self.turn_end_of(id, agent, request, &result).await;
         match &end {
             _ if matches!(&result, Err(e) if e.is_disconnected()) => {
