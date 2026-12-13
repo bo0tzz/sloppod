@@ -295,7 +295,10 @@
     },
     "expect": {
       "calls": [
-        "highlight"
+        {
+          "name": "highlight",
+          "input": "[Tt]oken|[Ss]ecret|[Cc]redential|[Ll]eak|values-prod|ghp_|gitleaks|PAT"
+        }
       ]
     }
   }
