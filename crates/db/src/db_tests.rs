@@ -4015,3 +4015,96 @@ fn an_unknown_phase_is_an_error() {
         assert_eq!(phase.as_str().parse::<Phase>(), Ok(*phase));
     }
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn session_storage_names_what_holds_each_parked_session_from_archiving(db: PgPool) {
+    use sloppod_protocol::link::Checkout;
+    let later = Some(Utc::now() + Duration::minutes(1));
+    let checkout = |uncommitted, unpushed| Checkout {
+        path: "repo".to_owned(),
+        head: Some("abc".to_owned()),
+        uncommitted,
+        unpushed,
+        branches: Vec::new(),
+        stashes: 0,
+    };
+    let s = session(&db, "dev").await;
+    db::set_phase(&db, s, Phase::Parked).await.unwrap();
+    db::set_disk(&db, s, 3, 10).await.unwrap();
+    // The hold named for `s`, checked against whether it's due: `due` exactly when archiving would take it.
+    let hold = |db: PgPool, quiet_since: Option<DateTime<Utc>>| async move {
+        let rows = db::session_storage(&db, quiet_since).await.unwrap();
+        let row = rows.iter().find(|r| r.phase == "parked").unwrap().clone();
+        let due = !db::due_for_archive(&db, quiet_since, None)
+            .await
+            .unwrap()
+            .is_empty();
+        assert_eq!(row.hold == "due" || row.hold == "archiving", due, "{row:?}");
+        row
+    };
+    let row = hold(db.clone(), later).await;
+    assert_eq!(
+        row,
+        db::SessionStorage {
+            phase: "parked".to_owned(),
+            hold: "never_reported".to_owned(),
+            sessions: 1,
+            reported: 1,
+            disk_size: 10,
+            disk_used: 3,
+        }
+    );
+    db::set_checkouts(&db, s, &[checkout(false, 0)], false, true, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(hold(db.clone(), later).await.hold, "incomplete");
+    db::set_checkouts(&db, s, &[checkout(false, 0)], true, false, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(hold(db.clone(), later).await.hold, "not_final");
+    db::set_checkouts(&db, s, &[checkout(false, 1)], true, true, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(hold(db.clone(), later).await.hold, "unpushed");
+    db::set_checkouts(&db, s, &[checkout(false, 0)], true, true, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(hold(db.clone(), later).await.hold, "due");
+    assert_eq!(
+        hold(db.clone(), Some(Utc::now() - Duration::minutes(1)))
+            .await
+            .hold,
+        "quiet"
+    );
+    assert_eq!(hold(db.clone(), None).await.hold, "quiet", "turned off");
+    sqlx::query(
+        "insert into session_waits (id, session_id, reason, until) values ($1, $2, 'r', now() + interval '1 day')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(s)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(hold(db.clone(), later).await.hold, "waiting");
+    db::set_pinned(&db, s, true).await.unwrap();
+    assert_eq!(hold(db.clone(), later).await.hold, "pinned");
+    db::request_archive(&db, s).await.unwrap();
+    assert_eq!(hold(db.clone(), later).await.hold, "archiving");
+
+    // Others by phase, without a hold; an archived one's volume is gone.
+    let idle = session(&db, "dev").await;
+    db::set_phase(&db, idle, Phase::Idle).await.unwrap();
+    db::set_archived(&db, s).await.unwrap();
+    let rows = db::session_storage(&db, later).await.unwrap();
+    assert_eq!(
+        rows,
+        [db::SessionStorage {
+            phase: "idle".to_owned(),
+            hold: "none".to_owned(),
+            sessions: 1,
+            reported: 0,
+            disk_size: 0,
+            disk_used: 0,
+        }]
+    );
+}
