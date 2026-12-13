@@ -1227,18 +1227,15 @@ async fn prepare(
         ),
         ("push.default".to_owned(), "current".to_owned()),
     ];
-    // Without identities yet, the runtime sends them once it can read them (`late_git_identities`); until then git
-    // refuses to commit rather than make one up from the pod's user and host. A missing include is skipped.
-    if let Some(identities) = &launch.git_identities {
-        git_identity::write(&args.workdir.join(git_identity::DIR), identities, &[])?;
-    } else {
-        // An earlier launch's, which may name someone the session no longer acts as.
-        match std::fs::remove_file(git_identity::main_file(&args.workdir)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).context("removing the identities of an earlier launch");
-            }
-            _ => {}
+    // An earlier launch's identities may name someone the session no longer acts as. This launch's are written once
+    // its checkouts are in place; without them yet, the runtime sends them once it can read them
+    // (`late_git_identities`). Until then git refuses to commit rather than make one up from the pod's user and host:
+    // a missing include is skipped.
+    match std::fs::remove_file(git_identity::main_file(&args.workdir)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).context("removing the identities of an earlier launch");
         }
+        _ => {}
     }
     git_config.extend([
         (
@@ -1440,6 +1437,9 @@ async fn prepare(
             error = format!("{e:#}"),
             "linking the tool store's rust toolchains"
         );
+    }
+    if let Some(identities) = &launch.git_identities {
+        git_identity::write_for_launch(&args.workdir, &env, identities).await?;
     }
     Ok(env)
 }

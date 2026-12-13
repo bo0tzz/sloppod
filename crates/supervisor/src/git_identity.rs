@@ -79,6 +79,18 @@ pub fn keep(workdir: PathBuf, env: Vec<(String, String)>, identities: GitIdentit
     Keeper { tx, task }
 }
 
+/// Writes the config the agent is launched with, once the checkouts are in place: with their destinations, so a
+/// checkout with more than one repository as a remote, such as a fork, names the identity of the one it pushes to
+/// from the start.
+pub async fn write_for_launch(
+    workdir: &Path,
+    env: &[(String, String)],
+    identities: &GitIdentities,
+) -> anyhow::Result<()> {
+    let destinations = resolve(env, workdir).await;
+    write(&workdir.join(DIR), identities, &destinations)
+}
+
 /// Where each of the session's checkouts pushes: the URL of the remote git pushes its branch to, or `origin`.
 pub async fn resolve(env: &[(String, String)], workdir: &Path) -> Vec<Destination> {
     let mut trees = Vec::new();
@@ -452,7 +464,10 @@ mod tests {
                 ("upstream", "https://github.com/ada/mine.git"),
             ],
         );
-        write(&dir, &identities, &resolve(&env(&include), &root).await).unwrap();
+        // As the agent is launched, before the keeper's first look at the checkouts.
+        write_for_launch(&root, &env(&include), &identities)
+            .await
+            .unwrap();
         let commits = |repo: &Path| {
             std::process::Command::new("git")
                 .args(["commit", "-q", "--allow-empty", "-m", "x"])
@@ -474,6 +489,20 @@ mod tests {
         );
         // The upstream's identity would apply by its remote; the fork it pushes to has none.
         assert!(!commits(&fork));
+
+        // With a default, the fork's commits name it from the start.
+        let with_default = GitIdentities {
+            default: Some(identity("app[bot]")),
+            ..identities
+        };
+        write_for_launch(&root, &env(&include), &with_default)
+            .await
+            .unwrap();
+        assert!(commits(&fork));
+        assert_eq!(
+            git(&fork, &["log", "-1", "--format=%an"], &include),
+            "app[bot]\n"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
