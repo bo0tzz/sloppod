@@ -355,9 +355,17 @@ enum Lease {
     Unclaimed,
     /// Claimed at this epoch, which the entry's writes of the session's state carry.
     Held(i64),
-    /// Another replica claimed the session since, this one stepped down, or the entry was dropped: the entry writes
-    /// nothing more.
+    /// This replica stepped down ([`Hub::step_down`]): the entry writes nothing until it recovers, and then claims the
+    /// lease again, keeping what it holds of the session.
+    Suspended,
+    /// Another replica claimed the session since, or the entry was dropped: the entry writes nothing more.
     Lost,
+}
+
+tokio::task_local! {
+    /// The session whose stored state the current task is loading into its entry ([`Hub::claim`]): its writes go
+    /// through, while others' are refused until the load ends.
+    static LOADING: Uuid;
 }
 
 /// An entry's lease, shared by the entry and its state, so writes made under the state lock find it too.
@@ -601,6 +609,8 @@ pub struct Live {
     pub id: Uuid,
     /// This replica's lease on the session (ADR 38).
     lease: LeaseCell,
+    /// Held while a claim loads what the session left in the store into the entry, so two claims load it once.
+    loading: Mutex<()>,
     /// The session's updates to its UIs; made when the first subscribes, since a channel's slots are allocated up
     /// front (about 360 KB) and most sessions a runtime touches have none.
     events: StdMutex<Option<broadcast::Sender<UiEvent>>>,
@@ -993,10 +1003,10 @@ pub struct Hub {
     settle_silent_after: StdMutex<Option<std::time::Duration>>,
     force_settled: StdMutex<Option<ForceSettled>>,
     sessions: StdMutex<HashMap<Uuid, Arc<Live>>>,
-    /// Sessions whose entry this replica dropped as it lost their lease (ADR 38), with what they had left in the store:
-    /// their next entry loads it when it's claimed ([`Hub::claim`]), and writes nothing before. `true` for those it
-    /// dropped stepping down, which it claims again by itself once it can write its heartbeat ([`Hub::recover`]).
-    dropped: StdMutex<HashMap<Uuid, bool>>,
+    /// Sessions whose stored state their entry has yet to load (ADR 38): those whose entry this replica dropped as it
+    /// lost their lease, and those whose entry a claim is making. Their entry writes nothing until it has loaded it
+    /// ([`Hub::claim`]).
+    unloaded: StdMutex<std::collections::HashSet<Uuid>>,
     /// Whether this replica stepped down, and how many times it has.
     ownership: StdMutex<Ownership>,
     agent_capabilities: StdMutex<Option<Value>>,
@@ -1111,7 +1121,7 @@ impl Hub {
             settle_silent_after: StdMutex::default(),
             force_settled: StdMutex::default(),
             sessions: StdMutex::default(),
-            dropped: StdMutex::default(),
+            unloaded: StdMutex::default(),
             ownership: StdMutex::default(),
             agent_capabilities: StdMutex::default(),
             limit_hit: StdMutex::default(),
@@ -1371,6 +1381,7 @@ impl Hub {
                 Arc::new(Live {
                     id,
                     lease: lease.clone(),
+                    loading: Mutex::default(),
                     events: StdMutex::default(),
                     quiet_since: StdMutex::default(),
                     state: Mutex::new(LiveState {
@@ -1400,40 +1411,31 @@ impl Hub {
     }
 
     /// The lease a write of session `id`'s state goes under (ADR 38), claiming it first if the entry whose `lease` it is
-    /// hasn't yet; `None` for a hub that isn't one of the runtime's replicas (tests), whose writes aren't fenced. An
-    /// entry of a session this replica dropped doesn't claim it here: what the session left in the store has to be
-    /// loaded first, which [`Hub::claim`] does.
+    /// hasn't yet; `None` for a hub that isn't one of the runtime's replicas (tests), whose writes aren't fenced. A
+    /// session whose stored state its entry has yet to load ([`Hub::claim`]) is written only by the load.
     async fn fence(&self, id: Uuid, lease: &Mutex<Lease>) -> Result<Option<Fence>, Unfenced> {
-        self.fence_as(id, lease, false).await
-    }
-
-    /// [`Hub::fence`], claiming the lease for a session this replica dropped too if `reload`.
-    async fn fence_as(
-        &self,
-        id: Uuid,
-        lease: &Mutex<Lease>,
-        reload: bool,
-    ) -> Result<Option<Fence>, Unfenced> {
         let Some(replica) = self.replica() else {
             return Ok(None);
         };
+        let loading = LOADING.try_with(|loading| *loading == id).unwrap_or(false);
+        if !loading && self.unloaded.lock().expect("hub lock").contains(&id) {
+            return Err(Unfenced::Failed(sqlx::Error::Protocol(
+                "the session's state is to be loaded again before it's written".into(),
+            )));
+        }
         let mut lease = lease.lock().await;
         match *lease {
             Lease::Held(epoch) => Ok(Some(Fence { replica, epoch })),
+            Lease::Suspended => Err(Unfenced::Failed(stepped_down())),
             Lease::Lost => Err(Unfenced::Lost),
             Lease::Unclaimed => {
-                if !reload && self.dropped.lock().expect("hub lock").contains_key(&id) {
-                    return Err(Unfenced::Failed(sqlx::Error::Protocol(
-                        "the session's state is to be loaded again before it's written".into(),
-                    )));
-                }
                 let before = self.owning().map_err(Unfenced::Failed)?;
                 let epoch = self
                     .claim_lease(id, replica)
                     .await
                     .map_err(Unfenced::Failed)?;
-                // Stepping down meanwhile drained the entries it found, and this one may have been made after: it
-                // installs nothing, and the lease it took lapses or is claimed again at a newer epoch.
+                // Stepping down meanwhile suspended the entries' leases it could; this claim installs nothing, and the
+                // lease it took lapses or is claimed again at a newer epoch.
                 if self.owning().ok() != Some(before) {
                     return Err(Unfenced::Failed(stepped_down()));
                 }
@@ -1496,7 +1498,8 @@ impl Hub {
 
     /// The entry whose lease `lease` is lost it (ADR 38): another replica claimed session `id` since. It writes nothing
     /// more and goes, if it's still the hub's entry for the session; its link closes, so its supervisor connects again
-    /// and is owned where it lands, and its UIs' streams end, so they load the session again.
+    /// and is owned where it lands, and its UIs' streams end, so they load the session again. The session's next entry
+    /// loads what it left in the store before writing it.
     fn lose(&self, id: Uuid, lease: &LeaseCell) {
         let live = {
             let mut sessions = self.sessions.lock().expect("hub lock");
@@ -1505,27 +1508,20 @@ impl Hub {
                 _ => None,
             }
         };
-        if live.is_some() {
-            tracing::warn!(session = %id, "another runtime replica owns the session now; dropping it here");
-            self.dropped
-                .lock()
-                .expect("hub lock")
-                .entry(id)
-                .or_insert(false);
-        }
-        Self::close_lost(lease.clone(), live);
+        let Some(live) = live else {
+            return;
+        };
+        tracing::warn!(session = %id, "another runtime replica owns the session now; dropping it here");
+        self.unloaded.lock().expect("hub lock").insert(id);
+        Self::disconnect(live);
     }
 
-    /// Marks `lease` lost and closes the link and the UIs' streams of `live`, the entry it was, once that entry's state
-    /// is free: a write that found it stale may hold it.
-    fn close_lost(lease: LeaseCell, live: Option<Arc<Live>>) {
+    /// Closes the link and the UIs' streams of `live`, once its state is free: a write that found its lease stale may
+    /// hold it.
+    fn disconnect(live: Arc<Live>) {
+        live.events.lock().expect("hub lock").take();
         tokio::spawn(async move {
-            *lease.lock().await = Lease::Lost;
-            let Some(live) = live else {
-                return;
-            };
-            live.events.lock().expect("hub lock").take();
-            let agent = live.state.lock().await.agent.take();
+            let agent = live.state.lock().await.agent.clone();
             if let Some(agent) = agent {
                 agent.drop_link();
             }
@@ -1534,32 +1530,47 @@ impl Hub {
 
     /// Claims session `id` for this replica (ADR 38), as its supervisor links, taking it over if another holds it. An
     /// entry made now, or one of a session this replica dropped, loads what the session left in the store, as a runtime
-    /// does for every session at startup: its usage limit, its queue and its questions. On an error the entry goes
-    /// again, so the next claim loads it afresh.
+    /// does for every session at startup: its usage limit, its queue and its questions. Two claims load it once, and
+    /// nothing else writes the session meanwhile. On an error the load is left for the next claim.
     pub async fn claim(self: &Arc<Self>, id: Uuid) -> sqlx::Result<()> {
         if self.replica().is_none() {
             return Ok(());
         }
-        let (live, new) = self.entry(id);
-        let reload = self.dropped.lock().expect("hub lock").contains_key(&id);
-        let claimed = match self.fence_as(id, &live.lease, true).await {
-            Ok(_) if new || reload => self.restore(id).await,
-            Ok(_) => Ok(()),
-            Err(Unfenced::Lost) => Err(not_owner()),
-            Err(Unfenced::Failed(e)) => Err(e),
+        let (live, new) = {
+            // Made and marked unloaded at once, so nothing writes the new entry before it has loaded.
+            let sessions = self.sessions.lock().expect("hub lock");
+            let new = !sessions.contains_key(&id);
+            if new {
+                self.unloaded.lock().expect("hub lock").insert(id);
+            }
+            drop(sessions);
+            (self.live(id), new)
         };
-        match &claimed {
-            Ok(()) if reload => {
-                self.dropped.lock().expect("hub lock").remove(&id);
-            }
-            Ok(()) => {}
-            Err(_) if new || reload => {
-                let mut sessions = self.sessions.lock().expect("hub lock");
-                if sessions.get(&id).is_some_and(|l| Arc::ptr_eq(l, &live)) {
-                    sessions.remove(&id);
+        let _loading = live.loading.lock().await;
+        let unloaded = self.unloaded.lock().expect("hub lock").contains(&id);
+        let claimed = LOADING
+            .scope(id, async {
+                self.fence(id, &live.lease)
+                    .await
+                    .map_err(|unfenced| match unfenced {
+                        Unfenced::Lost => not_owner(),
+                        Unfenced::Failed(e) => e,
+                    })?;
+                if unloaded {
+                    self.restore(id).await?;
                 }
+                Ok(())
+            })
+            .await;
+        if claimed.is_ok() && unloaded {
+            self.unloaded.lock().expect("hub lock").remove(&id);
+        }
+        if claimed.is_err() && new {
+            let mut sessions = self.sessions.lock().expect("hub lock");
+            if sessions.get(&id).is_some_and(|l| Arc::ptr_eq(l, &live)) {
+                sessions.remove(&id);
+                self.unloaded.lock().expect("hub lock").remove(&id);
             }
-            Err(_) => {}
         }
         claimed
     }
@@ -1589,40 +1600,50 @@ impl Hub {
     }
 
     /// This replica stops acting as any session's owner (ADR 38), as it does once it hasn't written its heartbeat for
-    /// long enough that the others may soon take it for dead: every entry goes as if its lease were lost, and nothing
-    /// claims a session again until it [`Hub::recover`]s. Says how many went.
+    /// long enough that the others may soon take it for dead. Its entries keep what they hold, but write nothing and
+    /// claim nothing until it [`Hub::recover`]s; their links close, so their supervisors connect again, and their UIs'
+    /// streams end, so they load them again. Says how many sessions it held.
     pub fn step_down(&self) -> usize {
         {
             let mut ownership = self.ownership.lock().expect("hub lock");
             ownership.stepped_down = true;
             ownership.generation += 1;
         }
-        let entries: Vec<(Uuid, Arc<Live>)> =
-            self.sessions.lock().expect("hub lock").drain().collect();
+        let entries: Vec<Arc<Live>> = self
+            .sessions
+            .lock()
+            .expect("hub lock")
+            .values()
+            .cloned()
+            .collect();
         let went = entries.len();
-        let mut dropped = self.dropped.lock().expect("hub lock");
-        for (id, live) in entries {
-            dropped.insert(id, true);
-            Self::close_lost(live.lease.clone(), Some(live));
+        for live in entries {
+            // A lease being claimed now isn't installed: the claim sees the step-down.
+            if let Ok(mut lease) = live.lease.try_lock()
+                && matches!(*lease, Lease::Held(_))
+            {
+                *lease = Lease::Suspended;
+            }
+            Self::disconnect(live);
         }
         went
     }
 
-    /// This replica can write its heartbeat again after it stepped down (ADR 38): it claims sessions again, and claims
-    /// those it dropped stepping down at once, loading what they left in the store, as a runtime restarting does.
-    pub async fn recover(self: &Arc<Self>) {
+    /// This replica can write its heartbeat again after it stepped down (ADR 38): its entries claim their sessions again
+    /// as they next write them, taking them over if another replica took them meanwhile, as the only runtime would.
+    pub async fn recover(&self) {
         self.ownership.lock().expect("hub lock").stepped_down = false;
-        let again: Vec<Uuid> = self
-            .dropped
+        let entries: Vec<Arc<Live>> = self
+            .sessions
             .lock()
             .expect("hub lock")
-            .iter()
-            .filter(|(_, again)| **again)
-            .map(|(id, _)| *id)
+            .values()
+            .cloned()
             .collect();
-        for id in again {
-            if let Err(e) = self.claim(id).await {
-                tracing::warn!(session = %id, error = %e, "claiming a session again after stepping down");
+        for live in entries {
+            let mut lease = live.lease.lock().await;
+            if *lease == Lease::Suspended {
+                *lease = Lease::Unclaimed;
             }
         }
     }
