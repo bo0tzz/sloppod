@@ -136,7 +136,13 @@ impl Outlet {
             let remote = followed.remote();
             let event = tokio::select! {
                 event = followed.local.recv() => match event {
-                    // Here while the session's owner is another replica: only what this replica tells its UIs itself.
+                    // Here while the session's owner is another replica: only what this replica tells its UIs itself,
+                    // not the owner's state, such as a queue it held before another replica took the session over.
+                    Ok(UiEvent::Notification { message, .. })
+                        if remote.is_some() && message["method"] == "_sloppod/queue" =>
+                    {
+                        continue;
+                    }
                     Ok(event @ UiEvent::Notification { seq: None, .. }) => event,
                     Ok(_) if remote.is_some() => continue,
                     Ok(event) => event,
@@ -197,7 +203,8 @@ impl Outlet {
                 Ok(Err(e)) => e.message,
                 Err(_) => "timed out".into(),
             };
-            if tokio::time::Instant::now() + FOLLOW_AGAIN_AFTER >= deadline {
+            // A replica that stepped down meanwhile closes its UIs' connections all the same.
+            if hub.stepped_down() || tokio::time::Instant::now() + FOLLOW_AGAIN_AFTER >= deadline {
                 tracing::warn!(%session, error, "following the session at its owner; dropping the UI so it reloads");
                 return false;
             }
@@ -536,7 +543,16 @@ impl Feed {
         // are heard from before the owner is looked up, so a change of owner after it isn't missed.
         let local = hub.subscribe(session);
         let claims = hub.claims();
-        let following = hub.follow(session).await?;
+        // A session another replica is claiming is followed there once it has loaded what it left in the store.
+        let deadline = tokio::time::Instant::now() + START_WITHIN;
+        let following = loop {
+            match hub.follow(session).await {
+                Err(e) if e.is_moved() && tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(START_AGAIN_AFTER).await;
+                }
+                followed => break followed?,
+            }
+        };
         // What's recorded after this comes from the subscription.
         let last = hub.last_event(session).await.map_err(RpcError::internal)?;
         let feed = Self {
@@ -575,6 +591,9 @@ enum Next {
 
 /// How long a UI following a session waits before looking for its owner again, when it couldn't be reached.
 const FOLLOW_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long a load waits for a session's owner that is still claiming it, and how often it looks again meanwhile.
+const START_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+const START_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(200);
 /// How long it looks before the UI is dropped to reload: past the time a dead owner's leases lapse in.
 const FOLLOW_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 
