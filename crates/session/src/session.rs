@@ -443,6 +443,15 @@ impl Live {
     }
 }
 
+/// Whether a claim takes a session over from another live replica that holds it ([`Hub::claim_lease`]).
+#[derive(Clone, Copy)]
+enum Taking {
+    No,
+    Any,
+    /// Only from one that gave no address to redirect to and isn't draining.
+    Unaddressed,
+}
+
 /// How far past the deadline a step of a hand-off under way may run ([`Hub::hand_off_all`]).
 const HAND_OFF_STEP: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -1605,16 +1614,16 @@ impl Hub {
     /// hasn't yet; `None` for a hub that isn't one of the runtime's replicas (tests), whose writes aren't fenced. A
     /// session whose stored state its entry has yet to load ([`Hub::claim`]) is written only by the load.
     async fn fence(&self, id: Uuid, lease: &Mutex<Lease>) -> Result<Option<Fence>, Unfenced> {
-        self.fence_taking(id, lease, true).await
+        self.fence_taking(id, lease, Taking::Any).await
     }
 
-    /// [`Hub::fence`], taking the session over from another live replica that holds it if `take_over`, else failing
-    /// with [`OWNED_ELSEWHERE`](crate::handle::OWNED_ELSEWHERE).
+    /// [`Hub::fence`], taking the session over from another live replica that holds it as `take_over` allows, else
+    /// failing with [`OWNED_ELSEWHERE`](crate::handle::OWNED_ELSEWHERE).
     async fn fence_taking(
         &self,
         id: Uuid,
         lease: &Mutex<Lease>,
-        take_over: bool,
+        take_over: Taking,
     ) -> Result<Option<Fence>, Unfenced> {
         let Some(replica) = self.replica() else {
             return Ok(None);
@@ -1709,17 +1718,23 @@ impl Hub {
     /// otherwise (`take_over`) the session is taken over, as a supervisor that can't be redirected is owned where it
     /// links, and writes that reach a session outside [`Hub::handle`] are made where they're made. The one it took the
     /// session from finds its lease stale at its next write, and drops the session.
-    async fn claim_lease(&self, id: Uuid, replica: Uuid, take_over: bool) -> sqlx::Result<i64> {
+    async fn claim_lease(&self, id: Uuid, replica: Uuid, take_over: Taking) -> sqlx::Result<i64> {
         if let Some(epoch) = self.store.claim_session(id, replica).await? {
             return Ok(epoch);
         }
-        if !take_over {
+        let taken = match take_over {
+            Taking::No => None,
+            Taking::Any => Some(self.store.take_over_session(id, replica).await?),
+            Taking::Unaddressed => self
+                .store
+                .take_over_unaddressed_session(id, replica)
+                .await?
+                .map(Some),
+        };
+        let Some(taken) = taken else {
             return Err(sqlx::Error::Protocol(crate::handle::OWNED_ELSEWHERE.into()));
-        }
-        let epoch = self
-            .store
-            .take_over_session(id, replica)
-            .await?
+        };
+        let epoch = taken
             .ok_or_else(|| sqlx::Error::Protocol("this runtime replica counts as dead".into()))?;
         tracing::warn!(session = %id, epoch, "took the session over from another live runtime replica");
         Ok(epoch)
@@ -1789,21 +1804,28 @@ impl Hub {
     /// state since. Two claims load it once, and nothing else writes the session meanwhile. On an error the load is
     /// left for the next claim.
     pub async fn claim(self: &Arc<Self>, id: Uuid) -> sqlx::Result<()> {
-        self.claim_taking(id, true).await
+        self.claim_taking(id, Taking::Any).await
+    }
+
+    /// [`Hub::claim`] for a supervisor that follows redirects but whose session's owner gave no address to send it to:
+    /// takes the session over only while that owner still has none and isn't draining (ADR 38), else fails as
+    /// [`Hub::claim_unless_owned`] does.
+    pub async fn claim_from_unaddressed(self: &Arc<Self>, id: Uuid) -> sqlx::Result<()> {
+        self.claim_taking(id, Taking::Unaddressed).await
     }
 
     /// [`Hub::claim`] for a supervisor that follows redirects and found no other owner to be sent to: fails rather than
     /// taking the session over from a replica that claimed it, or still holds it as it drains, meanwhile (ADR 38), so
     /// its link is refused and it's routed again.
     pub async fn claim_unless_owned(self: &Arc<Self>, id: Uuid) -> sqlx::Result<()> {
-        self.claim_taking(id, false).await
+        self.claim_taking(id, Taking::No).await
     }
 
     /// [`Hub::claim`] for a call that found no other owner ([`Hub::handle`]): fails with
     /// [`OWNED_ELSEWHERE`](crate::handle::OWNED_ELSEWHERE) rather than taking the session over from a replica that
     /// claimed it meanwhile.
     pub(crate) async fn claim_for_call(self: &Arc<Self>, id: Uuid) -> sqlx::Result<()> {
-        self.claim_taking(id, false).await
+        self.claim_taking(id, Taking::No).await
     }
 
     /// Whether this replica holds session `id`'s lease, as far as its entry knows (its writes find out if it's stale),
@@ -1856,7 +1878,7 @@ impl Hub {
         }
     }
 
-    async fn claim_taking(self: &Arc<Self>, id: Uuid, take_over: bool) -> sqlx::Result<()> {
+    async fn claim_taking(self: &Arc<Self>, id: Uuid, take_over: Taking) -> sqlx::Result<()> {
         let Some(me) = self.replica() else {
             return Ok(());
         };

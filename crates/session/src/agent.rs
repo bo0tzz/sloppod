@@ -627,11 +627,14 @@ impl AgentConn {
     /// next; the link closes once it has ([`AgentConn::is_closed`]). One that doesn't follow redirects only loses its
     /// link, and links again wherever it lands. Says whether the supervisor was sent on.
     pub fn redirect(&self, address: String) -> bool {
-        if self.redirects.load(Ordering::Relaxed)
-            && self.tx.send(ToSupervisor::Redirect { address }).is_ok()
-        {
+        // Marked before it's sent: the link may end as soon as the supervisor reads it, and its handler is to find it
+        // redirected then, not detach it as a link that went.
+        if self.redirects.load(Ordering::Relaxed) {
             self.redirected.store(true, Ordering::SeqCst);
-            return true;
+            if self.tx.send(ToSupervisor::Redirect { address }).is_ok() {
+                return true;
+            }
+            self.redirected.store(false, Ordering::SeqCst);
         }
         self.drop_link();
         false

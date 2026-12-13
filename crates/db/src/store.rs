@@ -149,6 +149,13 @@ pub trait SessionStore: Send + Sync {
     async fn claim_session(&self, id: Uuid, replica: Uuid) -> sqlx::Result<Option<i64>>;
     /// Takes session `id`'s lease for `replica` whoever holds it (`owners::take_over`).
     async fn take_over_session(&self, id: Uuid, replica: Uuid) -> sqlx::Result<Option<i64>>;
+    /// Takes session `id`'s lease for `replica` only while its holder gave no address and isn't draining
+    /// (`owners::take_over_unaddressed`): `None` otherwise.
+    async fn take_over_unaddressed_session(
+        &self,
+        id: Uuid,
+        replica: Uuid,
+    ) -> sqlx::Result<Option<i64>>;
     /// Claims session `id` again under `fence` if nobody claimed it since (`owners::reclaim`).
     async fn reclaim_session(&self, id: Uuid, fence: Fence) -> sqlx::Result<Option<i64>>;
     /// Releases session `id`'s lease if `fence` is still it (`owners::release`).
@@ -410,6 +417,14 @@ impl SessionStore for PgStore {
 
     async fn take_over_session(&self, id: Uuid, replica: Uuid) -> sqlx::Result<Option<i64>> {
         crate::owners::take_over(&self.0, id, replica).await
+    }
+
+    async fn take_over_unaddressed_session(
+        &self,
+        id: Uuid,
+        replica: Uuid,
+    ) -> sqlx::Result<Option<i64>> {
+        crate::owners::take_over_unaddressed(&self.0, id, replica).await
     }
 
     async fn reclaim_session(&self, id: Uuid, fence: Fence) -> sqlx::Result<Option<i64>> {
@@ -944,6 +959,14 @@ pub mod memory {
         }
 
         async fn take_over_session(&self, id: Uuid, replica: Uuid) -> sqlx::Result<Option<i64>> {
+            Ok(self.claim_if(id, replica, |_| true))
+        }
+
+        async fn take_over_unaddressed_session(
+            &self,
+            id: Uuid,
+            replica: Uuid,
+        ) -> sqlx::Result<Option<i64>> {
             Ok(self.claim_if(id, replica, |_| true))
         }
 

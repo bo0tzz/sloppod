@@ -740,10 +740,12 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
         && sloppod_db::owners::owned_unaddressed(&state.db, session_id, state.replica)
             .await
             .unwrap_or(false);
-    let claimed = if redirect && !unaddressed {
-        state.hub.claim_unless_owned(session_id).await
-    } else {
+    let claimed = if !redirect {
         state.hub.claim(session_id).await
+    } else if unaddressed {
+        state.hub.claim_from_unaddressed(session_id).await
+    } else {
+        state.hub.claim_unless_owned(session_id).await
     };
     if let Err(e) = claimed {
         tracing::warn!(session = %session_id, error = %e, "claiming the session for its supervisor's link; closing it");

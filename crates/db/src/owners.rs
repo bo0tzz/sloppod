@@ -109,6 +109,27 @@ pub async fn owned_elsewhere(
     Ok(address.flatten())
 }
 
+/// [`take_over`] only from a holder a supervisor can't be redirected to ([`owned_unaddressed`]): one that gave no address
+/// and isn't draining, decided in the statement that takes the lease, so a hand-off that moved it meanwhile, or a holder
+/// that started draining, isn't taken over (ADR 38). It claims as [`claim`] does too. `None` if it takes nothing.
+pub async fn take_over_unaddressed(
+    db: &PgPool,
+    session: Uuid,
+    replica: Uuid,
+) -> sqlx::Result<Option<i64>> {
+    let condition = format!(
+        "session_owners.replica_id = excluded.replica_id or {} or exists (select 1 from runtime_replicas r
+             where r.id = session_owners.replica_id and not r.draining and r.address is null)",
+        replicas::lapsed("session_owners.replica_id", "$3")
+    );
+    sqlx::query_scalar(AssertSqlSafe(claiming(&condition)))
+        .bind(session)
+        .bind(replica)
+        .bind(DEAD_AFTER.as_secs_f64())
+        .fetch_optional(db)
+        .await
+}
+
 /// Whether a live replica other than `replica` that isn't draining, and gave no address to redirect to, owns session
 /// `session`: a supervisor can't be sent there, so the replica it reached takes the session over (ADR 38).
 pub async fn owned_unaddressed(db: &PgPool, session: Uuid, replica: Uuid) -> sqlx::Result<bool> {
@@ -696,10 +717,25 @@ mod tests {
         claim(&db, s, a).await.unwrap().unwrap();
         assert!(owned_unaddressed(&db, s, b).await.unwrap());
         assert!(!owned_unaddressed(&db, s, a).await.unwrap(), "not its own");
-        // A draining one is waited for instead.
+        // A draining one is waited for instead, and not taken over.
         replicas::drain(&db, a).await.unwrap();
         assert!(!owned_unaddressed(&db, s, b).await.unwrap());
         assert!(draining_elsewhere(&db, s, b).await.unwrap());
+        assert_eq!(take_over_unaddressed(&db, s, b).await.unwrap(), None);
+        assert_eq!(owner(&db, s).await.unwrap().map(|(r, _)| r), Some(a));
+        // Nor is one with an address; one without, not draining, is.
+        let t = session(&db).await;
+        let addressed = Uuid::now_v7();
+        replicas::register(&db, addressed, Some(std::net::IpAddr::from([10, 0, 0, 9])))
+            .await
+            .unwrap();
+        claim(&db, t, addressed).await.unwrap().unwrap();
+        assert_eq!(take_over_unaddressed(&db, t, b).await.unwrap(), None);
+        let c = replica(&db).await;
+        let u = session(&db).await;
+        claim(&db, u, c).await.unwrap().unwrap();
+        assert!(take_over_unaddressed(&db, u, b).await.unwrap().is_some());
+        assert_eq!(owner(&db, u).await.unwrap().map(|(r, _)| r), Some(b));
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
