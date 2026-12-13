@@ -1195,6 +1195,12 @@ pub mod link {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct Launch {
         pub session_id: Uuid,
+        /// Where the runtime replica this link is on takes the pod's traffic (ADR 38), e.g. `http://10.0.0.5:8081`:
+        /// a supervisor that says `redirect` sends its local proxy's requests, transcript fetches and streams dialled
+        /// back there while the link lasts, and to the Service while it's down. None from a replica that doesn't know
+        /// its own address.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub address: Option<String>,
         pub files: Vec<File>,
         pub transcript_dir: String,
         /// Transcript files inline, for a supervisor that doesn't fetch them.
@@ -1313,6 +1319,15 @@ pub mod link {
         Attach {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             runtime_build: Option<String>,
+            /// The runtime replica this link is on (`Launch::address`).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            address: Option<String>,
+        },
+        /// Another runtime replica owns the session (ADR 38): link to it at `address` instead, at once, and drop this
+        /// link. As the answer to the hello, or later, as a replica hands the session over. Only to a supervisor that
+        /// says `redirect`.
+        Redirect {
+            address: String,
         },
         AgentReady(AgentReady),
         Acp {
@@ -1425,6 +1440,10 @@ pub mod link {
             /// The supervisor writes files uploaded to the session (`Upload`); older ones don't.
             #[serde(default)]
             uploads: bool,
+            /// The supervisor follows `Redirect` to the replica that owns the session, and sends the pod's traffic to
+            /// the replica its link is on (ADR 38); older ones are linked wherever they land.
+            #[serde(default)]
+            redirect: bool,
         },
         Status {
             message: String,

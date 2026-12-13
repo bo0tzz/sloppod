@@ -423,6 +423,7 @@ async fn launch_for(
     }
     let launch = Launch {
         session_id: session.id,
+        address: state.config.own_url(),
         files: agent
             .files
             .iter()
@@ -618,6 +619,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
         write_files: writes_files,
         streams,
         uploads,
+        redirect,
     }) = hello(&mut stream).await
     else {
         tracing::warn!(session = %session_id, "supervisor connected without a hello");
@@ -630,6 +632,32 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
         tracing::error!(session = %session_id, %version, "supervisor doesn't serve the runtime's endpoints locally");
         writer.abort();
         return;
+    }
+    // A supervisor that follows redirects links where the session is owned (ADR 38); one that doesn't is linked here,
+    // taking the session over.
+    if redirect {
+        match sloppod_db::owners::owned_elsewhere(&state.db, session_id, state.replica).await {
+            Ok(Some(owner)) => match owner.parse() {
+                Ok(ip) => {
+                    let address = state.config.replica_url(ip);
+                    tracing::info!(session = %session_id, %address, "redirecting the supervisor to the session's owner");
+                    let _ = tx.send(ToSupervisor::Redirect { address });
+                    drop(tx);
+                    // The writer ends once it has sent what it was given, and the link with it.
+                    let _ = tokio::time::timeout(Duration::from_secs(5), writer).await;
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(session = %session_id, %owner, error = %e, "the session's owner has no address to redirect to");
+                }
+            },
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session = %session_id, error = %e, "looking up the session's owner; closing the link");
+                writer.abort();
+                return;
+            }
+        }
     }
     tracing::info!(session = %session_id, %version, attach = running.is_some(), "supervisor connected");
     // A pod is running: whatever it does from here, a report taken before it was the workspace as it was left
@@ -672,6 +700,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
         Some(running) => {
             let _ = tx.send(ToSupervisor::Attach {
                 runtime_build: state.config.build.clone(),
+                address: state.config.own_url(),
             });
             state.traces.found_running(session_id);
             agent.started_as(&running.ready);
