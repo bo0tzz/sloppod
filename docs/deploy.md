@@ -506,6 +506,19 @@ toolStore:
 The chart then makes both claims and grants the runtime `get`, `list`, `create` and `delete` on Jobs and `get` on `pods/log` in its namespace, where it reads each installer's answer.
 If the namespace has default-deny policies, allow the installer's pods (`app.kubernetes.io/component: sloppod-tool-installer`) egress to the internet over HTTPS: GitHub, the tools' download hosts (e.g. `nodejs.org`, `static.rust-lang.org`) and mise's aqua registry.
 
+## Work graphs' Inbox
+
+Every few minutes, and as GitHub's `issues` deliveries tell of a change, the runtime sweeps the repositories each work graph's items link issues or pull requests of, as the owner's GitHub App ([#611](https://github.com/bo0tzz/sloppod/issues/611), [ADR 30](adr/0030-work-items.md)).
+An open issue no item links, in any state, gets an item in the graph's Inbox, for triage; pull requests are never swept.
+Issues with a label listed under `work.skipLabels` are left alone; the list is empty by default.
+Labels compare without case.
+For example, to leave out what won't be done, and Renovate's Dependency Dashboard once its `dependencyDashboardLabels` gives it a label such as `dependency-dashboard`:
+
+```yaml
+work:
+  skipLabels: [wontfix, dependency-dashboard]
+```
+
 ## What a session keeps
 
 What each session holds in the cluster, by its phase ([ADR 25](adr/0025-session-lifecycle.md), #455):

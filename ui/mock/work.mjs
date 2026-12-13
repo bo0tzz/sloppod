@@ -276,7 +276,7 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
     }
     if (collection === 'graphs') {
       if (!id) {
-        if (method === 'GET') return [200, workGraphs];
+        if (method === 'GET') return [200, workGraphs.map(listedGraph)];
         if (method === 'POST') {
           const name = String((await readBody(req)).name ?? '').trim();
           if (!name || name.length > 100) throw [400, "a graph's name is 1 to 100 characters"];
@@ -852,3 +852,45 @@ export const autopilotStopped = (since) =>
       stop_reason: r.stop_reason,
       digest: Boolean(r.digest),
     }));
+
+/** The sweep (#611) filing open issues no item links into a graph's Inbox, made when first needed: one item per title. */
+export function sweepIntoInbox(graphId, titles) {
+  const graph = workGraphs.find((g) => g.id === graphId);
+  if (!graph) throw [404, 'no such graph'];
+  const add = (title, parent, description = '') => {
+    const item = {
+      id: randomUUID(),
+      graph_id: graphId,
+      parent_id: parent,
+      title,
+      description,
+      state: 'open',
+      rank: place(graphId, parent, null, undefined),
+      unattended: false,
+      wrapped_up: null,
+      blocked_until: null,
+      settled_at: null,
+      by_rules: false,
+      created_at: now(),
+      updated_at: now(),
+    };
+    items.set(item.id, item);
+    record(graphId, item.id, 'sloppod', 'create', null, { title, description, parent_id: parent, rank: item.rank });
+    return item.id;
+  };
+  if (!graph.inbox_id || items.get(graph.inbox_id)?.state === 'dropped' || !items.has(graph.inbox_id)) {
+    graph.inbox_id = add('Inbox', null, "Open issues no item linked, which sloppod's sweep files here (#611).");
+  }
+  const filed = titles.map((title) => add(title, graph.inbox_id));
+  settleFrom(graphId, 'sloppod', filed);
+  return graph;
+}
+
+/** A graph as the list of graphs gives it, with its Inbox and how many of its parts wait, once it has one. */
+export function listedGraph(graph) {
+  const { inbox_id, ...rest } = graph;
+  const inbox = inbox_id ? items.get(inbox_id) : undefined;
+  if (!inbox || inbox.state === 'dropped') return rest;
+  const waiting = children(inbox.id).filter((item) => item.state === 'open' || item.state === 'active').length;
+  return { ...rest, inbox_id, inbox_waiting: waiting };
+}

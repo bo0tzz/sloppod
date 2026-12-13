@@ -20,7 +20,7 @@ const GATHER: Duration = Duration::from_secs(2);
 pub enum About {
     /// A pull request, by number: it changed, or its checks or reviews did.
     Pull(u64),
-    /// An issue, by number: it was closed or reopened.
+    /// An issue, by number: it was opened, closed, reopened, transferred or unlabelled.
     Issue(u64),
     /// A push to a branch, which a pull request whose head it is hears of as its own event.
     Branch(String),

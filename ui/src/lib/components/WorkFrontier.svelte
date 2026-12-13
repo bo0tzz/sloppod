@@ -23,6 +23,16 @@
     {#each graphs as { graph, ready } (graph.id)}
       <div class="flex flex-col gap-1" data-testid="work-frontier-graph" data-graph={graph.name}>
         <a class="text-sm font-semibold hover:underline" href="/work/{graph.id}">{graph.name}</a>
+        {#if graph.inbox_id && graph.inbox_waiting}
+          <a
+            class="text-sm hover:underline"
+            href="/work/{graph.id}?item={encodeURIComponent(graph.inbox_id)}"
+            data-testid="work-inbox"
+          >
+            Inbox: {graph.inbox_waiting}
+            {graph.inbox_waiting === 1 ? 'issue' : 'issues'} to triage
+          </a>
+        {/if}
         {#each ready.slice(0, SHOWN) as item (item.id)}
           <a class="truncate text-sm hover:underline" href="/work/{graph.id}?item={encodeURIComponent(item.id)}">{item.title}</a>
         {:else}
