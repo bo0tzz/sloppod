@@ -113,7 +113,12 @@ impl Conn {
                     self.drop_connection.notify_one();
                     return;
                 }
-                Err(broadcast::error::RecvError::Closed) => return,
+                // The session was dropped here: another replica owns it now, or this one stepped down (ADR 38). The UI
+                // reconnects and loads it again from its last event.
+                Err(broadcast::error::RecvError::Closed) => {
+                    self.drop_connection.notify_one();
+                    return;
+                }
             }
         }
     }

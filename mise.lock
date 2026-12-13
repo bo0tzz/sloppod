@@ -53,6 +53,7 @@ provenance = "github-attestations"
 version = "0.24.1"
 backend = "github:kube-rs/kopium"
 specifiers = ["0.24.1"]
+unsupported_platforms = ["windows-x64"]
 
 [tools."github:kube-rs/kopium"."platforms.linux-arm64"]
 checksum = "sha256:43120d1741e0c643b6eddc4a95c90a8ae2510dc032a609f6e9c775e6958380e1"

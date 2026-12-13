@@ -7259,8 +7259,10 @@ async fn a_write_under_a_lease_another_replica_took_drops_the_session() {
         .unwrap();
     assert!(agent.is_closed());
 
-    // Nothing forwards a call to the owner yet, so the next call that needs the session takes it back, as the only
-    // runtime would.
+    // A write doesn't take it back before what it left is loaded; its supervisor linking again does, as the only
+    // runtime would, since nothing forwards to the owner yet.
+    assert!(hub.save_phase(id, Phase::Idle).await.is_err());
+    hub.claim(id).await.unwrap();
     hub.save_phase(id, Phase::Idle).await.unwrap();
     assert_eq!(store.owners.lock().unwrap()[&id], (Some(a), 3));
 }
@@ -7371,4 +7373,86 @@ async fn a_hub_that_steps_down_drops_every_session() {
     tokio::time::timeout(Duration::from_secs(5), agent.link_dropped())
         .await
         .unwrap();
+}
+
+/// A replica hub with session `id` claimed and a news notice kept in its queue, its agent linked but not up.
+async fn claimed_with_a_queue(store: &Arc<MemoryStore>, id: Uuid) -> (Arc<Hub>, Arc<AgentConn>) {
+    store.add_session(SessionRow::for_test(id, "dev"));
+    let hub = replica_hub(store, Uuid::new_v4());
+    hub.set_waker(Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    hub.claim(id).await.unwrap();
+    let (tx, _to_agent) = mpsc::unbounded_channel();
+    let agent = Arc::new(AgentConn::new(tx));
+    hub.attach_agent(id, agent.clone()).await;
+    hub.notify(id, "news".into()).await;
+    assert_eq!(store.queues().await.unwrap().len(), 1);
+    (hub, agent)
+}
+
+#[tokio::test]
+async fn a_hub_that_stepped_down_claims_nothing_until_it_recovers_and_then_reloads() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let (hub, agent) = claimed_with_a_queue(&store, id).await;
+    let kept = store.queues().await.unwrap();
+    hub.step_down();
+    // The dropped link's handler cleans up without making an entry.
+    hub.detach_agent(id, &agent).await;
+    assert_eq!(hub.entries(), 0);
+    // Nothing claims the session meanwhile: not a link, nor a write.
+    assert!(hub.claim(id).await.is_err());
+    hub.record(id, chunk("late")).await;
+    assert!(store.updates(id).iter().all(|u| u != &chunk("late")));
+    assert_eq!(
+        store.queues().await.unwrap(),
+        kept,
+        "what it left stays as it was"
+    );
+
+    hub.recover().await;
+    assert_eq!(hub.entries(), 1, "it claims what it dropped again");
+    // What it kept was loaded: a notice after it queues behind it.
+    hub.notify(id, "more news".into()).await;
+    assert_eq!(store.queues().await.unwrap()[0].1.len(), 2);
+}
+
+#[tokio::test]
+async fn an_entry_made_after_its_session_was_dropped_loads_it_before_writing() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let (hub, _agent) = claimed_with_a_queue(&store, id).await;
+    let kept = store.queues().await.unwrap();
+    store.take_over_session(id, Uuid::new_v4()).await.unwrap();
+    hub.record(id, chunk("stale")).await;
+    assert_eq!(hub.entries(), 0);
+    // A UI following it makes an entry, which doesn't claim the session by writing over what it left.
+    let _ui = hub.subscribe(id);
+    hub.notify(id, "more news".into()).await;
+    assert_eq!(store.queues().await.unwrap(), kept);
+    // A link claims it, and its entry loads what it left, ahead of what came since.
+    hub.claim(id).await.unwrap();
+    hub.notify(id, "later news".into()).await;
+    let kept_now = store.queues().await.unwrap();
+    assert_eq!(
+        kept_now[0].1.len(),
+        kept[0].1.len() + 2,
+        "what it left, what came since and the latest"
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_whose_admission_finds_the_lease_lost_is_refused_and_not_logged() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    store.add_session(SessionRow::for_test(id, "dev"));
+    let hub = replica_hub(&store, Uuid::new_v4());
+    hub.set_waker(Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    hub.claim(id).await.unwrap();
+    store.take_over_session(id, Uuid::new_v4()).await.unwrap();
+    let message = Uuid::new_v4();
+    let prompt = json!({"sessionId": id, "prompt": [{"type": "text", "text": "hello"}], "_meta": {"sloppod": {"messageId": message}}});
+    let refused = hub.prompt(id, prompt).await;
+    assert!(refused.is_err());
+    assert!(!store.has_message(id, message).await.unwrap());
+    assert!(store.queues().await.unwrap().is_empty());
 }
