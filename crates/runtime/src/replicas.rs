@@ -52,6 +52,11 @@ pub async fn heartbeat(db: PgPool, id: Uuid, address: Option<IpAddr>, hub: Arc<H
                     let (db, hub) = (db.clone(), hub.clone());
                     tokio::spawn(async move {
                         let _registering = REGISTERING.lock().await;
+                        // One queued behind an earlier attempt's, which may have written the row since: writing it
+                        // again would drop the leases taken after that.
+                        if replicas::heartbeat(&db, id).await? {
+                            return Ok(());
+                        }
                         replicas::register_as(&db, id, address, hub.draining()).await
                     })
                     .await
