@@ -1,0 +1,186 @@
+//! Two of the runtime's replicas against one database, linked by the peer link (ADR 38): calls on a session made on
+//! the replica that doesn't own it reach the one that does.
+
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use serde_json::json;
+use sloppod_db::store::SessionStore;
+use sloppod_db::{owners, replicas};
+use sloppod_session::handle::{Call, Peer};
+use sloppod_session::session::Hub;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::peers::{self, Links, Tls};
+
+/// One replica: its hub, serving the peer link on `ip`, and its links to the others.
+struct Replica {
+    id: Uuid,
+    hub: Arc<Hub>,
+    links: Arc<Links>,
+}
+
+async fn replica(db: &PgPool, ca: &sloppod_enforcer::tls::Ca, ip: &str, port: u16) -> Replica {
+    let id = Uuid::now_v7();
+    let ip: IpAddr = ip.parse().unwrap();
+    replicas::register(db, id, Some(ip)).await.unwrap();
+    let hub = Arc::new(Hub::new(Arc::new(sloppod_db::store::PgStore(db.clone()))));
+    hub.set_replica(id);
+    let tls = Tls::new(ca).unwrap();
+    let links = Links::new(id, port, &tls);
+    hub.set_peers(links.peers());
+    let listener = tokio::net::TcpListener::bind((ip, port)).await.unwrap();
+    let served = hub.clone();
+    tokio::spawn(peers::serve(
+        listener,
+        tls,
+        id,
+        Arc::new(move |session, call| {
+            let hub = served.clone();
+            Box::pin(async move { hub.serve(session, call).await })
+        }),
+    ));
+    Replica { id, hub, links }
+}
+
+/// A port free on both loopback addresses the two replicas serve on, as every replica serves the peer link on one port.
+async fn port() -> u16 {
+    loop {
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        if tokio::net::TcpListener::bind(("127.0.0.2", port))
+            .await
+            .is_ok()
+        {
+            return port;
+        }
+    }
+}
+
+/// Replicas `a` (owning a session) and `b`, and the session.
+async fn two(db: &PgPool) -> (Replica, Replica, Uuid) {
+    let ca = sloppod_enforcer::tls::Ca::ephemeral().unwrap();
+    let port = port().await;
+    let a = replica(db, &ca, "127.0.0.1", port).await;
+    let b = replica(db, &ca, "127.0.0.2", port).await;
+    let s = sloppod_db::test_util::session(db, "dev").await;
+    a.hub.claim(s).await.unwrap();
+    (a, b, s)
+}
+
+async fn owner(db: &PgPool, s: Uuid) -> Option<Uuid> {
+    owners::owner(db, s).await.unwrap().map(|(replica, _)| replica)
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_notice_given_to_the_replica_that_doesnt_own_the_session_reaches_its_owner(db: PgPool) {
+    let (a, b, s) = two(&db).await;
+    assert!(
+        b.hub
+            .notify(s, "sloppod: news from elsewhere".into())
+            .await
+    );
+
+    let queue = sloppod_db::store::PgStore(db.clone()).queue_of(s).await.unwrap();
+    assert_eq!(queue.len(), 1, "{queue:?}");
+    assert!(queue[0].to_string().contains("news from elsewhere"));
+    assert!(a.hub.replay(s).await.unwrap().queue.to_string().contains("news from elsewhere"));
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_question_asked_and_answered_on_the_other_replica_is_the_owners(db: PgPool) {
+    let (a, b, s) = two(&db).await;
+    let questions = json!([{"question": "Which backoff?", "options": [{"label": "Exponential"}, {"label": "Fixed"}]}]);
+    b.hub.ask(s, questions).await.unwrap();
+    assert_eq!(a.hub.open_questions(s).await, 1);
+    assert_eq!(b.hub.open_questions(s).await, 0);
+
+    // The UI saw it from the owner, and answers it on the other replica.
+    let (pid, _, _) = a.hub.replay(s).await.unwrap().permissions[0].clone();
+    let answer = json!({"action": "accept", "content": {"question_0": "Fixed"}});
+    b.hub.answer_permission(s, pid, Ok(answer), "a test").await;
+    assert_eq!(a.hub.open_questions(s).await, 0);
+    assert!(
+        sloppod_db::store::PgStore(db.clone())
+            .questions_of(s)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_call_on_a_session_nobody_owns_claims_it_where_it_is_made(db: PgPool) {
+    let (_a, b, _) = two(&db).await;
+    let s = sloppod_db::test_util::session(&db, "dev").await;
+    assert!(b.hub.notify(s, "sloppod: news".into()).await);
+    assert_eq!(owner(&db, s).await, Some(b.id));
+
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_call_follows_the_session_to_its_new_owner(db: PgPool) {
+    let (a, b, s) = two(&db).await;
+    assert!(b.hub.notify(s, "sloppod: first".into()).await);
+    // The owner dies; the other replica claims the session with the next call made there, loading what it kept.
+    sqlx::query(
+        "update runtime_replicas set heartbeat_at = now() - interval '21 seconds' where id = $1",
+    )
+    .bind(a.id)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(b.hub.notify(s, "sloppod: second".into()).await);
+    assert_eq!(owner(&db, s).await, Some(b.id));
+    let queue = sloppod_db::store::PgStore(db.clone()).queue_of(s).await.unwrap();
+    assert_eq!(queue.len(), 2, "{queue:?}");
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_call_forwarded_to_a_replica_that_doesnt_own_the_session_is_answered_moved(db: PgPool) {
+    let (a, b, s) = two(&db).await;
+    let call = Call::Tell {
+        text: "sloppod: news".into(),
+        summary: None,
+        tell: sloppod_session::handle::TellKind::Act,
+        receipt: None,
+    };
+    let answer = b.hub.serve(s, call.clone()).await.unwrap_err();
+    assert!(answer.is_moved(), "{answer:?}");
+    // Over the link too: a call sent to the wrong replica is answered so, for its sender to find the owner again.
+    let wrong = Peer {
+        replica: b.id,
+        address: "127.0.0.2".into(),
+    };
+    let answer = a.links.call(&wrong, s, &call).await.unwrap_err();
+    assert!(answer.is_moved(), "{answer:?}");
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn only_the_runtimes_replicas_link(db: PgPool) {
+    let (a, _b, s) = two(&db).await;
+    // A client whose certificate another CA signed is turned away, as is a dial to an address that's another replica.
+    let stranger = Links::new(
+        Uuid::now_v7(),
+        a.links_port(),
+        &Tls::new(&sloppod_enforcer::tls::Ca::ephemeral().unwrap()).unwrap(),
+    );
+    let to_a = Peer {
+        replica: a.id,
+        address: "127.0.0.1".into(),
+    };
+    let call = Call::Cancel { by: "a test".into() };
+    assert!(stranger.call(&to_a, s, &call).await.is_err());
+    let not_a = Peer {
+        replica: Uuid::now_v7(),
+        address: "127.0.0.1".into(),
+    };
+    assert!(a.links.call(&not_a, s, &call).await.is_err());
+}
+
+impl Replica {
+    fn links_port(&self) -> u16 {
+        self.links.port()
+    }
+}

@@ -1,0 +1,366 @@
+//! Calls on a session's live state, wherever the session's owner is (ADR 38, "UIs and REST writes"). Each replica
+//! handling one finds the session's owner: itself, and the call runs here; another live replica, and the call is
+//! forwarded to it over the peer link; none, and it claims the session and runs the call here.
+//!
+//! [`Hub::handle`] gives a [`SessionHandle`], local or remote. The hub's own calls that the runtime makes from
+//! anywhere (notices, cancelling, answering, questions) route themselves through it, as does the runtime's handling
+//! of a UI's requests and of parking and waking, through the [`Call`]s it serves at the owner.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::agent::RpcError;
+use crate::session::Hub;
+use sloppod_base::api_error::ErrorKind;
+use sloppod_db::notices::{Producer, Receipt};
+
+/// A call on a session's live state, as it crosses to the session's owner.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "call", rename_all = "snake_case")]
+pub enum Call {
+    /// A UI's request about the session over `/acp` that acts on it (a prompt, an edit, a steer, a message taken out
+    /// of the queue, the model changed), run by the owner as if the UI had sent it there.
+    Acp { method: String, params: Value },
+    /// [`Hub::cancel`].
+    Cancel { by: String },
+    /// [`Hub::answer_permission`]: `result` is the answer, or `error` the UI's error.
+    Answer {
+        request: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<Value>,
+        by: String,
+    },
+    /// The hub's notices ([`Hub::notify`] and the like).
+    Tell {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        tell: TellKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt: Option<WireReceipt>,
+    },
+    /// [`Hub::notify_or_record`].
+    NotifyOrRecord { title: String, text: String },
+    /// [`Hub::notify_when_idle`].
+    NotifyWhenIdle {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turns_ended: Option<u64>,
+        text: String,
+    },
+    /// [`Hub::ask`].
+    Ask { questions: Value },
+    /// [`Hub::withdraw_question`].
+    WithdrawQuestion { key: Uuid, reason: String },
+    /// Parks the session, as the runtime's `lifecycle::park` (or `park_quiet`) does.
+    Park { why: String, quiet: bool },
+    /// Wakes the session, as the runtime's `lifecycle::wake` and the like do; `how` says which, and `login` is a
+    /// preview's login for a wake from a preview.
+    Wake {
+        why: String,
+        how: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login: Option<sloppod_db::previews::Login>,
+    },
+}
+
+/// How a notice is told ([`Call::Tell`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TellKind {
+    Info,
+    Act,
+    OwnWork,
+}
+
+/// A notice's [`Receipt`] on the wire.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "producer", rename_all = "snake_case")]
+pub enum WireReceipt {
+    Wait {
+        id: Uuid,
+        claim: i64,
+    },
+    Claimed {
+        kind: String,
+        claim: i64,
+        notice: u64,
+    },
+}
+
+impl From<&Receipt> for WireReceipt {
+    fn from(receipt: &Receipt) -> Self {
+        match receipt.producer {
+            Producer::Wait { id, claim } => WireReceipt::Wait { id, claim },
+            Producer::Claimed {
+                kind,
+                claim,
+                notice,
+            } => WireReceipt::Claimed {
+                kind: kind.to_owned(),
+                claim,
+                notice,
+            },
+        }
+    }
+}
+
+impl WireReceipt {
+    pub fn receipt(&self) -> Receipt {
+        match self {
+            WireReceipt::Wait { id, claim } => Receipt::wait(*id, *claim),
+            WireReceipt::Claimed {
+                kind,
+                claim,
+                notice,
+            } => Receipt::claimed(intern(kind), *claim, *notice),
+        }
+    }
+}
+
+/// A claimed row's kind as the `&'static str` a [`Receipt`] holds. Kinds are a handful of names in the code, and only
+/// the other replicas, authenticated on the peer link, send them, so each is kept once for good.
+fn intern(kind: &str) -> &'static str {
+    static KINDS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut kinds = KINDS.lock().expect("kinds lock");
+    if let Some(known) = kinds.iter().find(|k| **k == kind) {
+        return known;
+    }
+    let kept: &'static str = Box::leak(kind.to_owned().into_boxed_str());
+    kinds.push(kept);
+    kept
+}
+
+/// Another replica, as the peer link reaches it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peer {
+    pub replica: Uuid,
+    /// Its pod's IP, as it registered it.
+    pub address: String,
+}
+
+/// Sends a call to the replica that owns the session, and brings back its answer: the runtime's peer link.
+pub type Peers = Arc<
+    dyn Fn(Peer, Uuid, Call) -> Pin<Box<dyn Future<Output = Result<Value, RpcError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Where a call on a session runs.
+pub enum SessionHandle {
+    /// This replica owns the session.
+    Local,
+    /// Another replica does: the call goes to it.
+    Remote(Remote),
+}
+
+/// A session owned by another replica ([`SessionHandle::Remote`]).
+pub struct Remote {
+    peers: Peers,
+    pub peer: Peer,
+    pub session: Uuid,
+}
+
+impl Remote {
+    pub async fn call(&self, call: Call) -> Result<Value, RpcError> {
+        (self.peers)(self.peer.clone(), self.session, call).await
+    }
+}
+
+const MOVED: &str = "the session's owner changed while the call was on its way";
+
+/// What a replica answers a call forwarded to it for a session it doesn't own (any more).
+pub fn moved() -> RpcError {
+    RpcError::of(ErrorKind::Unavailable, MOVED)
+}
+
+impl RpcError {
+    /// Whether this is [`moved`]'s answer.
+    pub fn is_moved(&self) -> bool {
+        self.code == ErrorKind::Unavailable.rpc_code() && self.message == MOVED
+    }
+}
+
+/// What claiming a session while finding its owner comes back with when another replica claimed it first.
+pub(crate) const OWNED_ELSEWHERE: &str = "another runtime replica owns the session";
+
+/// How many times a call finds the session's owner again when it moves while the call is on its way.
+const TRIES: usize = 3;
+
+tokio::task_local! {
+    /// The session whose call the current task runs for another replica that forwarded it here: it runs here, or is
+    /// answered [`moved`], rather than being forwarded on.
+    static FORWARDED: Uuid;
+}
+
+impl Hub {
+    /// Says how this hub reaches the other replicas (ADR 38). Without it, every call runs here, as for one replica.
+    pub fn set_peers(&self, peers: Peers) {
+        *self.peers.lock().expect("hub lock") = Some(peers);
+    }
+
+    fn peers(&self) -> Option<Peers> {
+        self.peers.lock().expect("hub lock").clone()
+    }
+
+    /// Where a call on session `id` runs: here if this replica owns it or nobody does, in which case it claims it
+    /// first (loading what it left in the store, [`Hub::claim`]); at its owner if that's another live replica.
+    pub async fn handle(self: &Arc<Self>, id: Uuid) -> Result<SessionHandle, RpcError> {
+        let (Some(me), Some(peers)) = (self.replica(), self.peers()) else {
+            return Ok(SessionHandle::Local);
+        };
+        let forwarded = FORWARDED.try_with(|s| *s == id).unwrap_or(false);
+        for _ in 0..TRIES {
+            if self.holds(id).await {
+                return Ok(SessionHandle::Local);
+            }
+            let owner = self.store.session_owner(id).await.map_err(RpcError::internal)?;
+            match owner {
+                Some((replica, address)) if replica != me => {
+                    if forwarded {
+                        return Err(moved());
+                    }
+                    let Some(address) = address else {
+                        return Err(RpcError::of(
+                            ErrorKind::Unavailable,
+                            "the runtime replica that owns the session didn't say where it is",
+                        ));
+                    };
+                    return Ok(SessionHandle::Remote(Remote {
+                        peers,
+                        peer: Peer { replica, address },
+                        session: id,
+                    }));
+                }
+                _ => match self.claim_for_call(id).await {
+                    Ok(()) => return Ok(SessionHandle::Local),
+                    Err(e) if owned_elsewhere(&e) => continue,
+                    Err(e) => return Err(RpcError::internal(e)),
+                },
+            }
+        }
+        Err(moved())
+    }
+
+    /// Runs `call` at session `id`'s owner if that's another replica, finding it again if it moves meanwhile: its
+    /// answer, or `None` when the call is for this replica to run, as it now owns the session. `call` is made only if
+    /// it's forwarded.
+    pub async fn forward(
+        self: &Arc<Self>,
+        id: Uuid,
+        call: impl FnOnce() -> Call,
+    ) -> Result<Option<Value>, RpcError> {
+        let mut call = Some(call);
+        let mut made: Option<Call> = None;
+        for _ in 0..TRIES {
+            let SessionHandle::Remote(remote) = self.handle(id).await? else {
+                return Ok(None);
+            };
+            let sent = match made.take() {
+                Some(c) => c,
+                None => (call.take().expect("made once"))(),
+            };
+            match remote.call(sent.clone()).await {
+                Err(e) if e.is_moved() => made = Some(sent),
+                answer => return answer.map(Some),
+            }
+        }
+        Err(moved())
+    }
+
+    /// Runs `run`, the call another replica forwarded here for session `id`, if this replica owns the session or can
+    /// claim it; otherwise it's answered [`moved`], and the sender finds the owner again. Calls on `id` that `run`
+    /// makes run here.
+    pub async fn forwarded<F, Fut>(self: &Arc<Self>, id: Uuid, run: F) -> Result<Value, RpcError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Value, RpcError>>,
+    {
+        FORWARDED
+            .scope(id, async {
+                match self.handle(id).await? {
+                    SessionHandle::Local => run().await,
+                    SessionHandle::Remote(_) => Err(moved()),
+                }
+            })
+            .await
+    }
+
+    /// Runs one of the hub's own calls forwarded here for session `id` ([`Hub::forwarded`]); the runtime serves the
+    /// others ([`Call::Acp`], [`Call::Park`] and [`Call::Wake`]) itself.
+    pub async fn serve(self: &Arc<Self>, id: Uuid, call: Call) -> Result<Value, RpcError> {
+        self.forwarded(id, || async move {
+            Ok(match call {
+                Call::Cancel { by } => {
+                    self.cancel(id, &by).await;
+                    Value::Null
+                }
+                Call::Answer {
+                    request,
+                    result,
+                    error,
+                    by,
+                } => {
+                    let result = match error {
+                        Some(error) => Err(RpcError::from_value(&error)),
+                        None => Ok(result.unwrap_or(Value::Null)),
+                    };
+                    self.answer_permission(id, request, result, &by).await;
+                    Value::Null
+                }
+                Call::Tell {
+                    text,
+                    summary,
+                    tell,
+                    receipt,
+                } => {
+                    let receipt = receipt.as_ref().map(WireReceipt::receipt);
+                    Value::Bool(self.tell_kind(id, text, summary, tell, receipt.as_ref()).await)
+                }
+                Call::NotifyOrRecord { title, text } => {
+                    Value::Bool(self.notify_or_record(id, &title, text).await)
+                }
+                Call::NotifyWhenIdle { turns_ended, text } => {
+                    Value::Bool(self.notify_when_idle(id, turns_ended, text).await)
+                }
+                Call::Ask { questions } => {
+                    let key = self.ask(id, questions).await.map_err(question_failed)?;
+                    Value::String(key.to_string())
+                }
+                Call::WithdrawQuestion { key, reason } => {
+                    self.withdraw_question(id, key, &reason)
+                        .await
+                        .map_err(question_failed)?;
+                    Value::Null
+                }
+                Call::Acp { .. } | Call::Park { .. } | Call::Wake { .. } => {
+                    return Err(RpcError::of(
+                        ErrorKind::Invalid,
+                        "the hub doesn't serve this call by itself",
+                    ));
+                }
+            })
+        })
+        .await
+    }
+}
+
+/// A question's refusal as it crosses the peer link: its words are what the agent is told.
+fn question_failed(message: String) -> RpcError {
+    RpcError::of(ErrorKind::Invalid, message)
+}
+
+/// The words of a question's refusal that came back over the peer link.
+pub(crate) fn question_refusal(e: RpcError) -> String {
+    e.message
+}
+
+fn owned_elsewhere(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Protocol(m) if m == OWNED_ELSEWHERE)
+}

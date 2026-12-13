@@ -41,6 +41,11 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_AUTHZ_LISTEN", default_value = "0.0.0.0:9001")]
     pub authz_listen: SocketAddr,
 
+    /// The peer link (ADR 38): the other replicas forward calls on the sessions this one owns here, over mutual TLS
+    /// from the runtime's CA. Every replica serves it on the same port, where the others dial it.
+    #[arg(long, env = "SLOPPOD_PEER_LISTEN", default_value = "0.0.0.0:8083")]
+    pub peer_listen: SocketAddr,
+
     #[arg(long, env = "DATABASE_URL")]
     pub database_url: String,
 

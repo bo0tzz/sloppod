@@ -162,6 +162,28 @@ pub async fn release_all(db: &PgPool, replica: Uuid) -> sqlx::Result<u64> {
     Ok(released.rows_affected())
 }
 
+/// The live replica that owns session `session`, with the address it registered, where calls on the session are
+/// forwarded (ADR 38); `None` when nobody does. A draining owner still owns its sessions until it hands them off.
+pub async fn owner_at(db: &PgPool, session: Uuid) -> sqlx::Result<Option<(Uuid, Option<String>)>> {
+    sqlx::query_as(
+        "select o.replica_id, r.address from session_owners o join runtime_replicas r on r.id = o.replica_id
+         where o.session_id = $1 and r.heartbeat_at > now() - make_interval(secs => $2)",
+    )
+    .bind(session)
+    .bind(DEAD_AFTER.as_secs_f64())
+    .fetch_optional(db)
+    .await
+}
+
+/// Who held session `session`'s lease last, alive or not: `None` if it has never been claimed, `Some(None)` once it
+/// was released.
+pub async fn holder(db: &PgPool, session: Uuid) -> sqlx::Result<Option<Option<Uuid>>> {
+    sqlx::query_scalar("select replica_id from session_owners where session_id = $1")
+        .bind(session)
+        .fetch_optional(db)
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

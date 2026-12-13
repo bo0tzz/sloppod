@@ -257,6 +257,8 @@ spec:
               containerPort: 8081
             - name: authz
               containerPort: 9001
+            - name: peers
+              containerPort: 8083
             {{- if .Values.previews.domain }}
             - name: previews
               containerPort: 8082

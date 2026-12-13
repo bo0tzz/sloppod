@@ -1,0 +1,467 @@
+//! The peer link between the runtime's replicas (ADR 38, "UIs and REST writes"): calls on a session that reach a
+//! replica other than its owner are forwarded to the owner over it. Each replica serves a peer port, authenticated
+//! with mutual TLS from the runtime's CA, and keeps at most one connection to each other replica, carrying any number
+//! of calls at once. The frames and versions are `sloppod_protocol::peer`'s; what's called is
+//! `sloppod_session::handle::Call`.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use anyhow::Context;
+use futures::{SinkExt, StreamExt};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use serde_json::Value;
+use sloppod_base::api_error::ErrorKind;
+use sloppod_protocol::peer::{self, Frame};
+use sloppod_session::agent::RpcError;
+use sloppod_session::handle::{Call, Peer, Peers};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use uuid::Uuid;
+
+use crate::AppState;
+
+/// How long dialling a peer, its TLS handshake, and the hellos may each take.
+const HANDSHAKE_WITHIN: Duration = Duration::from_secs(5);
+/// How often the dialling end pings, so a peer that went silent is noticed.
+const PING_EVERY: Duration = Duration::from_secs(20);
+/// How long a link may carry nothing, pings included, before it's taken for dead.
+const IDLE_FOR: Duration = Duration::from_secs(60);
+
+/// This replica's ends of the peer link's TLS: a certificate from the runtime's CA, good for serving and dialling, and
+/// trust in that CA alone.
+#[derive(Clone)]
+pub struct Tls {
+    server: Arc<ServerConfig>,
+    client: Arc<ClientConfig>,
+}
+
+impl Tls {
+    pub fn new(ca: &sloppod_enforcer::tls::Ca) -> anyhow::Result<Self> {
+        let (cert, key) = ca.issue_peer(peer::SERVER_NAME)?;
+        let chain = CertificateDer::pem_slice_iter(cert.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .context("reading the peer certificate")?;
+        let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).context("reading the peer key")?;
+        let mut roots = RootCertStore::empty();
+        for ca in CertificateDer::pem_slice_iter(ca.cert_pem.as_bytes()) {
+            roots.add(ca.context("reading the CA certificate")?)?;
+        }
+        let roots = Arc::new(roots);
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone()).build()?;
+        let server = ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(chain.clone(), key.clone_key())?;
+        let client = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_client_auth_cert(chain, key)?;
+        Ok(Self {
+            server: Arc::new(server),
+            client: Arc::new(client),
+        })
+    }
+}
+
+/// What runs a call forwarded to this replica: [`serve_state`] in the runtime.
+pub type Serve = Arc<
+    dyn Fn(Uuid, Call) -> Pin<Box<dyn Future<Output = Result<Value, RpcError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Runs calls forwarded here as the runtime does: a UI's requests as `/acp` runs them, parking and waking as the
+/// lifecycle does, and the rest in the hub.
+pub fn serve_state(state: AppState) -> Serve {
+    Arc::new(move |session, call| {
+        let state = state.clone();
+        Box::pin(async move { serve_call(&state, session, call).await })
+    })
+}
+
+async fn serve_call(state: &AppState, session: Uuid, call: Call) -> Result<Value, RpcError> {
+    match call {
+        Call::Acp { method, params } => {
+            state
+                .hub
+                .forwarded(session, || crate::acp::act(state, session, &method, params))
+                .await
+        }
+        Call::Park { why, quiet } => {
+            state
+                .hub
+                .forwarded(session, || async {
+                    let row = sloppod_db::db::get_session(&state.db, session)
+                        .await
+                        .map_err(RpcError::internal)?
+                        .ok_or_else(|| RpcError::of(ErrorKind::NotFound, "no such session"))?;
+                    let parked = if quiet {
+                        crate::lifecycle::park_quiet(state, &row, &why).await
+                    } else {
+                        crate::lifecycle::park(state, &row, &why)
+                            .await
+                            .map(|()| true)
+                    };
+                    parked
+                        .map(Value::Bool)
+                        .map_err(crate::lifecycle::park_error_to_rpc)
+                })
+                .await
+        }
+        Call::Wake { why, how, login } => {
+            state
+                .hub
+                .forwarded(session, || async {
+                    crate::lifecycle::wake_forwarded(state, session, &why, &how, login)
+                        .await
+                        .map(Value::Bool)
+                        .map_err(|e| RpcError::of(ErrorKind::Unavailable, format!("{e:#}")))
+                })
+                .await
+        }
+        call => state.hub.serve(session, call).await,
+    }
+}
+
+/// Serves the peer port: each connection is another replica's link to this one.
+pub async fn serve(listener: TcpListener, tls: Tls, me: Uuid, serve: Serve) {
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls.server);
+    loop {
+        let (stream, from) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                tracing::warn!(error = %e, "accepting a peer connection");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let acceptor = acceptor.clone();
+        let serve = serve.clone();
+        tokio::spawn(async move {
+            if let Err(e) = accept(stream, acceptor, me, serve).await {
+                tracing::warn!(%from, error = %e, "a peer link ended");
+            }
+        });
+    }
+}
+
+async fn accept(
+    stream: TcpStream,
+    acceptor: tokio_rustls::TlsAcceptor,
+    me: Uuid,
+    serve: Serve,
+) -> anyhow::Result<()> {
+    let tls = tokio::time::timeout(HANDSHAKE_WITHIN, acceptor.accept(stream))
+        .await
+        .context("TLS handshake timed out")??;
+    let mut ws = tokio::time::timeout(HANDSHAKE_WITHIN, tokio_tungstenite::accept_async(tls))
+        .await
+        .context("WebSocket handshake timed out")??;
+    let hello = tokio::time::timeout(HANDSHAKE_WITHIN, next_frame(&mut ws))
+        .await
+        .context("no hello")??;
+    let Some(Frame::Hello { replica, versions }) = hello else {
+        anyhow::bail!("the link didn't open with a hello");
+    };
+    let Some(version) = peer::agree(peer::VERSIONS, &versions) else {
+        let _ = ws.close(None).await;
+        anyhow::bail!("replica {replica} speaks none of our peer link's versions ({versions:?})");
+    };
+    send_frame(&mut ws, &Frame::Welcome { replica: me, version }).await?;
+    tracing::info!(peer = %replica, version, "a peer linked");
+    let (sink, mut stream) = ws.split();
+    let out = writer(sink, None);
+    loop {
+        let message = match tokio::time::timeout(IDLE_FOR, stream.next()).await {
+            Ok(Some(Ok(message))) => message,
+            Ok(Some(Err(e))) => return Err(e.into()),
+            Ok(None) => return Ok(()),
+            Err(_) => anyhow::bail!("the peer went silent"),
+        };
+        let Message::Text(text) = message else {
+            if matches!(message, Message::Close(_)) {
+                return Ok(());
+            }
+            continue;
+        };
+        let Ok(Frame::Call { id, session, call }) = serde_json::from_str::<Frame>(&text) else {
+            tracing::warn!(peer = %replica, "a frame that isn't a call on the peer link");
+            continue;
+        };
+        let serve = serve.clone();
+        let out = out.clone();
+        tokio::spawn(async move {
+            let answer = match serde_json::from_value::<Call>(call) {
+                Ok(call) => serve(session, call).await,
+                Err(e) => Err(RpcError::of(
+                    ErrorKind::Invalid,
+                    format!("a call this replica doesn't know: {e}"),
+                )),
+            };
+            let _ = out.send(answer_frame(id, answer));
+        });
+    }
+}
+
+fn answer_frame(id: u64, answer: Result<Value, RpcError>) -> Message {
+    let frame = match answer {
+        Ok(result) => Frame::Answer {
+            id,
+            result: Some(result),
+            error: None,
+        },
+        Err(e) => Frame::Answer {
+            id,
+            result: None,
+            error: serde_json::to_value(e).ok(),
+        },
+    };
+    Message::text(serde_json::to_string(&frame).expect("frames serialize"))
+}
+
+async fn next_frame<S>(ws: &mut WebSocketStream<S>) -> anyhow::Result<Option<Frame>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    while let Some(message) = ws.next().await {
+        match message? {
+            Message::Text(text) => return Ok(Some(serde_json::from_str(&text)?)),
+            Message::Close(_) => return Ok(None),
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+async fn send_frame<S>(ws: &mut WebSocketStream<S>, frame: &Frame) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    ws.send(Message::text(serde_json::to_string(frame)?)).await?;
+    Ok(())
+}
+
+/// Writes what's sent on the channel it returns to `sink`, pinging every `ping` if given, until the channel or the
+/// sink closes.
+fn writer<K>(mut sink: K, ping: Option<Duration>) -> mpsc::UnboundedSender<Message>
+where
+    K: futures::Sink<Message> + Unpin + Send + 'static,
+{
+    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    tokio::spawn(async move {
+        let mut ticks = ping.map(tokio::time::interval);
+        loop {
+            let message = match &mut ticks {
+                Some(ticks) => tokio::select! {
+                    message = rx.recv() => message,
+                    _ = ticks.tick() => Some(Message::Ping(Default::default())),
+                },
+                None => rx.recv().await,
+            };
+            let Some(message) = message else {
+                let _ = sink.close().await;
+                return;
+            };
+            if sink.send(message).await.is_err() {
+                return;
+            }
+        }
+    });
+    tx
+}
+
+type Pending = HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>;
+
+/// One link to another replica, as the dialling end holds it.
+struct Link {
+    out: mpsc::UnboundedSender<Message>,
+    /// The calls on their way, by number; `None` once the link has ended.
+    pending: Arc<StdMutex<Option<Pending>>>,
+    next: AtomicU64,
+}
+
+impl Link {
+    fn ended(&self) -> bool {
+        self.pending.lock().expect("peer lock").is_none() || self.out.is_closed()
+    }
+}
+
+/// This replica's links to the others, made as calls need them: at most one to each.
+pub struct Links {
+    me: Uuid,
+    /// The peer port, which every replica serves on.
+    port: u16,
+    tls: Arc<ClientConfig>,
+    links: tokio::sync::Mutex<HashMap<Uuid, Arc<Link>>>,
+}
+
+impl Links {
+    pub fn new(me: Uuid, port: u16, tls: &Tls) -> Arc<Self> {
+        Arc::new(Self {
+            me,
+            port,
+            tls: tls.client.clone(),
+            links: tokio::sync::Mutex::default(),
+        })
+    }
+
+    /// The port it dials the other replicas on.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The hub's way to reach the other replicas.
+    pub fn peers(self: &Arc<Self>) -> Peers {
+        let links = self.clone();
+        Arc::new(move |peer, session, call| {
+            let links = links.clone();
+            Box::pin(async move { links.call(&peer, session, &call).await })
+        })
+    }
+
+    /// Sends `call` on session `session` to `peer`, which owns it, and waits for its answer.
+    pub async fn call(&self, peer: &Peer, session: Uuid, call: &Call) -> Result<Value, RpcError> {
+        let unreachable = |e: anyhow::Error| {
+            tracing::warn!(peer = %peer.replica, error = %e, "reaching another runtime replica");
+            RpcError::of(
+                ErrorKind::Unavailable,
+                "the runtime replica that owns the session can't be reached; try again",
+            )
+        };
+        let link = self.link(peer).await.map_err(unreachable)?;
+        let id = link.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        match link.pending.lock().expect("peer lock").as_mut() {
+            Some(pending) => pending.insert(id, tx),
+            None => return Err(dropped()),
+        };
+        let frame = Frame::Call {
+            id,
+            session,
+            call: serde_json::to_value(call).map_err(|e| RpcError::internal(anyhow::Error::from(e)))?,
+        };
+        let text = serde_json::to_string(&frame).map_err(|e| RpcError::internal(anyhow::Error::from(e)))?;
+        if link.out.send(Message::text(text)).is_err() {
+            return Err(dropped());
+        }
+        rx.await.unwrap_or_else(|_| Err(dropped()))
+    }
+
+    /// The link to `peer`, dialled now if there's none that's up.
+    async fn link(&self, peer: &Peer) -> anyhow::Result<Arc<Link>> {
+        let mut links = self.links.lock().await;
+        if let Some(link) = links.get(&peer.replica)
+            && !link.ended()
+        {
+            return Ok(link.clone());
+        }
+        links.remove(&peer.replica);
+        let link = self.dial(peer).await?;
+        links.insert(peer.replica, link.clone());
+        Ok(link)
+    }
+
+    async fn dial(&self, peer: &Peer) -> anyhow::Result<Arc<Link>> {
+        let ip: IpAddr = peer
+            .address
+            .parse()
+            .with_context(|| format!("{:?} is no IP address", peer.address))?;
+        let to = SocketAddr::new(ip, self.port);
+        let tcp = tokio::time::timeout(HANDSHAKE_WITHIN, TcpStream::connect(to))
+            .await
+            .with_context(|| format!("connecting to {to} timed out"))??;
+        let connector = tokio_rustls::TlsConnector::from(self.tls.clone());
+        let name = ServerName::try_from(peer::SERVER_NAME)?;
+        let tls = tokio::time::timeout(HANDSHAKE_WITHIN, connector.connect(name, tcp))
+            .await
+            .context("TLS handshake timed out")??;
+        let url = format!("wss://{}/peer", peer::SERVER_NAME);
+        let (mut ws, _) =
+            tokio::time::timeout(HANDSHAKE_WITHIN, tokio_tungstenite::client_async(url, tls))
+                .await
+                .context("WebSocket handshake timed out")??;
+        send_frame(
+            &mut ws,
+            &Frame::Hello {
+                replica: self.me,
+                versions: peer::VERSIONS.to_vec(),
+            },
+        )
+        .await?;
+        let welcome = tokio::time::timeout(HANDSHAKE_WITHIN, next_frame(&mut ws))
+            .await
+            .context("no welcome")??;
+        let Some(Frame::Welcome { replica, version }) = welcome else {
+            anyhow::bail!("the peer didn't welcome the link (no version in common?)");
+        };
+        if replica != peer.replica {
+            anyhow::bail!("{to} is replica {replica} now, not {}", peer.replica);
+        }
+        tracing::info!(peer = %replica, version, "linked to a peer");
+        let (sink, mut stream) = ws.split();
+        let pending: Arc<StdMutex<Option<Pending>>> = Arc::new(StdMutex::new(Some(HashMap::new())));
+        let out = writer(sink, Some(PING_EVERY));
+        let link = Arc::new(Link {
+            out: out.clone(),
+            pending: pending.clone(),
+            next: AtomicU64::new(1),
+        });
+        tokio::spawn(async move {
+            loop {
+                let message = match tokio::time::timeout(IDLE_FOR, stream.next()).await {
+                    Ok(Some(Ok(message))) => message,
+                    _ => break,
+                };
+                match message {
+                    Message::Text(text) => {
+                        let Ok(Frame::Answer { id, result, error }) = serde_json::from_str(&text)
+                        else {
+                            continue;
+                        };
+                        let answer = match error {
+                            Some(error) => Err(RpcError::from_value(&error)),
+                            None => Ok(result.unwrap_or(Value::Null)),
+                        };
+                        let waiting = pending
+                            .lock()
+                            .expect("peer lock")
+                            .as_mut()
+                            .and_then(|p| p.remove(&id));
+                        if let Some(waiting) = waiting {
+                            let _ = waiting.send(answer);
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            // Calls on their way are answered that the link dropped, as the senders' channels close.
+            pending.lock().expect("peer lock").take();
+            drop(out);
+            tracing::info!(peer = %replica, "the link to a peer ended");
+        });
+        Ok(link)
+    }
+}
+
+/// The answer to a call whose link dropped before its answer came: the call may or may not have been made.
+fn dropped() -> RpcError {
+    RpcError::of(
+        ErrorKind::Unavailable,
+        "the link to the runtime replica that owns the session dropped; the call may not have been made",
+    )
+}

@@ -87,6 +87,7 @@ Each image records what it was built from, and the runtime reports it: a page's 
 - **Network policies:** if the namespace has default-deny policies, allow:
   - session pods → the runtime on port 8080
   - Cilium's Envoy → the runtime's pods on port 9001 (`ext_authz` and the listeners' access log, through the endpoints of the Service `<release>-authz`, which Cilium hands Envoy, so it reaches every replica; Envoy runs on the host network, so it shows up as `host`/`remote-node`), and the kubelet → port 8080 for probes
+  - the runtime's pods → each other on port 8083 (`peers`, the peer link between replicas, [ADR 38](adr/0038-several-runtime-replicas.md))
   - the runtime → the Kubernetes API, GitHub, Postgres and the bucket
 
   sloppod writes its own CiliumNetworkPolicy per session pod.
@@ -902,6 +903,7 @@ It serves only sloppod's public client metadata document and acts as no user.
 
 Route only port 8080 (`http`), and 8082 (`previews`) for the preview hosts (below).
 Port 8081 (`sessions`) serves the supervisor link and the MCP endpoint for session pods, which can reach nothing else on the runtime; port 9001 is Envoy's authorizer and its listeners' access log.
+Port 8083 (`peers`) is the peer link between the runtime's replicas ([ADR 38](adr/0038-several-runtime-replicas.md)), mutual TLS from the runtime's CA: one replica forwards calls on a session another owns there.
 The chart's network policy enforces this inside the cluster.
 
 ## Previews

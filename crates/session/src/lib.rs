@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod background;
+pub mod handle;
 pub mod limits;
 pub mod proposal_kinds;
 pub mod session;
