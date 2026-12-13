@@ -61,6 +61,146 @@ mod migration_tests {
         }
     }
 
+    /// The newest migration from before the check below. Older ones aren't checked: #685 and #771 broke the rule.
+    const LAST_BEFORE_CONTRACT_CHECK: i64 = 20261213150613;
+
+    /// What a migration does that the previous release may not survive, found by keywords in its SQL: what each is,
+    /// in words. Comments and string literals are left out first. It's a list of patterns, not a parser: other
+    /// changes (a new meaning for existing values, or anything said in a way it doesn't know) still need the
+    /// author's own care.
+    fn contractions(sql: &str) -> Vec<&'static str> {
+        use regex::Regex;
+        let comments_and_strings = Regex::new(r"(?s)--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'").unwrap();
+        let sql = comments_and_strings.replace_all(sql, " ").to_lowercase();
+        let mut found = Vec::new();
+        let mut note = |what| {
+            if !found.contains(&what) {
+                found.push(what);
+            }
+        };
+        let drop_table = Regex::new(r"\bdrop\s+table\b").unwrap();
+        let rename = Regex::new(r"\brename\b").unwrap();
+        let set_not_null = Regex::new(r"\bset\s+not\s+null\b").unwrap();
+        let constraint =
+            Regex::new(r"\badd\s+(?:constraint|primary\s+key|unique|foreign\s+key|check)\b")
+                .unwrap();
+        let alter_table = Regex::new(r"^\s*alter\s+table\b").unwrap();
+        // `drop` in `alter table`, with what it drops. Dropping a constraint, a default or NOT NULL only loosens.
+        let drop = Regex::new(r"\bdrop\s+(column\s+)?(?:if\s+exists\s+)?([a-z_]+)").unwrap();
+        let retype = Regex::new(r"\balter\s+(?:column\s+)?\S+\s+(?:set\s+data\s+)?type\b").unwrap();
+        for statement in sql.split(';') {
+            if drop_table.is_match(statement) {
+                note("drops a table");
+            }
+            if rename.is_match(statement) {
+                note("renames something");
+            }
+            if set_not_null.is_match(statement) {
+                note("sets NOT NULL");
+            }
+            if constraint.is_match(statement) {
+                note("adds a constraint");
+            }
+            if !alter_table.is_match(statement) {
+                continue;
+            }
+            if drop.captures_iter(statement).any(|c| {
+                c.get(1).is_some()
+                    || !["constraint", "default", "not", "expression", "identity"].contains(&&c[2])
+            }) {
+                note("drops a column");
+            }
+            if retype.is_match(statement) {
+                note("changes a column's type");
+            }
+        }
+        found
+    }
+
+    /// Whether a migration says which change stopped using what it drops, renames or tightens.
+    fn says_contract(sql: &str) -> bool {
+        regex::Regex::new(r"(?im)^\s*--\s*contract:.*#\d+")
+            .unwrap()
+            .is_match(sql)
+    }
+
+    /// Migrations are expand, then contract (ADR 38): the previous release has to keep running on the schema after a
+    /// rollback (`docs/deploy.md`, "Rolling back"). A new migration that matches one of `contractions`' patterns (drops,
+    /// renames, NOT NULL, constraints, type changes) fails here unless it says, in a `-- contract:` comment, which pull
+    /// request's code stopped using the old shape. It can't see a change in meaning, like #771's rename of owners'
+    /// `branch` capabilities by `update`, or a change it has no pattern for.
+    #[test]
+    fn new_migrations_are_additive_or_say_what_stopped_using_the_old_shape() {
+        for m in MIGRATOR
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+            .filter(|m| m.version > LAST_BEFORE_CONTRACT_CHECK)
+        {
+            let sql = m.sql.as_str();
+            let found = contractions(sql);
+            assert!(
+                found.is_empty() || says_contract(sql),
+                "migration {}_{} {}. Migrations are expand, then contract (ADR 38; docs/deploy.md, \"Rolling \
+                 back\"): the previous release must still run on the new schema after a rollback, so a migration \
+                 only adds, and drops, renames or tightens only a release after the code stopped using the old \
+                 shape. If that's so, say where, with a comment such as `-- contract: the code stopped using this \
+                 in #NNN`; otherwise add the new shape now and remove the old one in a later release. This check \
+                 only looks for a few patterns in the SQL: it can't see a change in what existing values mean (like \
+                 #771's), or one said in a way it has no pattern for, so other changes need the same care",
+                m.version,
+                m.description.replace(' ', "_"),
+                found.join(", ")
+            );
+        }
+    }
+
+    #[test]
+    fn the_contract_check_tells_contractions_from_additions() {
+        // #685's migration, which the check would have refused.
+        let dropped = MIGRATOR
+            .iter()
+            .find(|m| m.version == 20261206194119)
+            .expect("the migration that dropped autopilot_suggest_left");
+        assert_eq!(contractions(dropped.sql.as_str()), ["drops a column"]);
+        assert!(!says_contract(dropped.sql.as_str()));
+
+        for sql in [
+            "drop table if exists old_things;",
+            "ALTER TABLE t RENAME COLUMN a TO b;",
+            "alter table t rename to u;",
+            "alter table t alter column a set not null;",
+            "alter table t add constraint t_a check (a > 0);",
+            "alter table t add constraint t_a check (a > 0) not valid;",
+            "alter table t add primary key (a);",
+            "alter table user_settings drop timezone;",
+            "alter table t drop constraint t_a, drop if exists b;",
+            "alter table t alter column a type bigint;",
+            "alter table t alter a set data type bigint;",
+        ] {
+            assert!(!contractions(sql).is_empty(), "{sql}");
+        }
+        for sql in [
+            "create table t (a text not null);",
+            "alter table t add column b text;",
+            "create index t_a on t (a);",
+            "alter table t alter column a drop not null, alter column b drop default;",
+            "alter table t drop constraint t_a;",
+            "alter table t add column kind text not null default 'rename';",
+            "insert into t (a) values ('-- drop table t; rename');",
+            "-- this doesn't drop column a or rename anything\nalter table t add column c int;",
+        ] {
+            assert!(contractions(sql).is_empty(), "{sql}");
+        }
+
+        assert!(says_contract(
+            "-- contract: the code stopped using this in #685\nalter table t drop column a;"
+        ));
+        assert!(!says_contract(
+            "-- contract: later\nalter table t drop column a;"
+        ));
+        assert!(!says_contract("alter table t drop column a;"));
+    }
+
     /// `crates/db/latest-migration` names the newest migration. Every pull request that adds one changes that line,
     /// so two open at once conflict in git, and the second can't merge until it's rebased on the first and these
     /// tests have run on both. Without it, two pull requests that each passed CI against an older main merged with
