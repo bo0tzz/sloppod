@@ -93,13 +93,10 @@ pub async fn write_for_launch(
 
 /// Where each of the session's checkouts pushes: the URL of the remote git pushes its branch to, or `origin`.
 pub async fn resolve(env: &[(String, String)], workdir: &Path) -> Vec<Destination> {
-    let mut trees = Vec::new();
-    // The session's own repository is directly in the workspace, others it was given in `repos`.
-    for root in [workdir.to_owned(), workdir.join("repos")] {
-        if let Some((found, _)) = checkouts::trees(env, &root).await {
-            trees.extend(found.into_keys());
-        }
-    }
+    let trees = checkouts::trees(env, workdir)
+        .await
+        .map(|(found, _)| found.into_keys().collect::<Vec<_>>())
+        .unwrap_or_default();
     let mut destinations = Vec::new();
     for tree in trees {
         if let Some(destination) = destination(env, &tree).await {

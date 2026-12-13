@@ -11,6 +11,11 @@ use std::time::Duration;
 use sloppod_protocol::link::{Checkout, FromSupervisor};
 use tokio::process::Command;
 
+/// Where in the workspace the other repositories a session was given are cloned, as `<owner>/<name>`.
+const REPOS: &str = "repos";
+/// Where a session without a repository works, cloning what it works on there.
+const WORK: &str = "work";
+
 /// How long one git command may take; a checkout that doesn't answer in time makes the report incomplete.
 const GIT_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -43,8 +48,9 @@ pub async fn message(
     }
 }
 
-/// The state of each repository directly under `workdir`, and of each of its worktrees, wherever they are. Clones
-/// further down (scratch clones in `tmp`, say) aren't the session's work.
+/// The state of each of the session's repositories (directly under `workdir`, at `repos/<owner>/<name>` and directly
+/// under `work`), and of each of their worktrees, wherever they are. Clones elsewhere (scratch clones in `tmp`, say)
+/// aren't the session's work.
 pub async fn report(env: &[(String, String)], workdir: &Path) -> Report {
     let Some((trees, mut complete)) = trees(env, workdir).await else {
         return Report::default();
@@ -73,19 +79,21 @@ pub async fn report(env: &[(String, String)], workdir: &Path) -> Report {
     }
 }
 
-/// The session's checkouts: each repository directly under `workdir` and each of its worktrees, wherever they are,
+/// The session's checkouts: each of its repositories (as `report` says) and each of their worktrees, wherever they are,
 /// each with whether it's its repository's main worktree, and whether all of them could be listed. `None` when
 /// `workdir` can't be read.
 pub async fn trees(
     env: &[(String, String)],
     workdir: &Path,
 ) -> Option<(BTreeMap<PathBuf, bool>, bool)> {
-    let entries = std::fs::read_dir(workdir).ok()?;
-    let mut repos: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.join(".git").exists())
-        .collect();
+    let mut repos = children(workdir).ok()?;
+    // Other repositories the session was given are cloned at `repos/<owner>/<name>`, and a session without a
+    // repository clones into `work`; neither may exist.
+    for owner in children(&workdir.join(REPOS)).unwrap_or_default() {
+        repos.extend(children(&owner).unwrap_or_default());
+    }
+    repos.extend(children(&workdir.join(WORK)).unwrap_or_default());
+    repos.retain(|path| path.join(".git").exists());
     repos.sort();
     let mut complete = true;
     // A worktree directly under `workdir` is listed by its repository too.
@@ -97,6 +105,14 @@ pub async fn trees(
         }
     }
     Some((trees, complete))
+}
+
+/// The entries of `dir`.
+fn children(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    Ok(std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect())
 }
 
 /// The repository's worktrees, each with whether it's the main one (which git lists first); `None` when git can't
@@ -319,6 +335,36 @@ mod tests {
         assert_eq!(
             summary(&report().await),
             [("repo", false, 0), ("wt/other", false, 0)]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn reports_clones_of_other_repositories_and_in_work_but_not_in_tmp() {
+        let root = scratch("checkouts-repos");
+        let origin = root.join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        run(&origin, &["init", "-b", "main"]).await;
+        std::fs::write(origin.join("file"), "one\n").unwrap();
+        run(&origin, &["add", "."]).await;
+        run(&origin, &["commit", "-m", "first"]).await;
+
+        let workdir = root.join("workspace");
+        std::fs::create_dir_all(&workdir).unwrap();
+        for path in ["repos/o/r", "work/w", "tmp/scratch"] {
+            let dest = workdir.join(path);
+            run(
+                &root,
+                &["clone", origin.to_str().unwrap(), dest.to_str().unwrap()],
+            )
+            .await;
+            std::fs::write(dest.join("file"), format!("{path}\n")).unwrap();
+            run(&dest, &["commit", "-am", "only here"]).await;
+        }
+        let env = env();
+        assert_eq!(
+            summary(&report(&env, &workdir).await),
+            [("repos/o/r", false, 1), ("work/w", false, 1)]
         );
         let _ = std::fs::remove_dir_all(&root);
     }
