@@ -260,6 +260,8 @@ export type Wait = {
   created_at: string;
   /** A wasm module of the agent's the runtime runs every so often, which ends the wait once a run says to wake. */
   check?: WaitCheck;
+  /** A sloppod commit that also ends it, once the runtime's build has it in its history (a deploy brings it). */
+  deployed?: string;
 };
 
 export type WaitCheck = {

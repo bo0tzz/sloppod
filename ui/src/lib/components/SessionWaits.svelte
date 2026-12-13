@@ -110,9 +110,14 @@
             {/if}
           </div>
         {/if}
+        {#if wait.deployed}
+          <p class="text-muted text-xs break-words" data-testid="wait-deployed">
+            {wait.events.length > 0 || wait.check ? 'or a deploy' : 'A deploy'} that brings <code>{wait.deployed}</code>
+          </p>
+        {/if}
         <div class="flex items-center justify-between gap-2">
           <time class="text-muted text-xs" datetime={wait.until} title={until.title} data-testid="wait-until">
-            {wait.events.length > 0 || wait.check ? 'or until' : 'until'}
+            {wait.events.length > 0 || wait.check || wait.deployed ? 'or until' : 'until'}
             {until.label}
           </time>
           <Button

@@ -1,0 +1,40 @@
+[
+  {
+    "id": "wait/deployed-fix",
+    "about": "a session waiting for its fix to sloppod to be live waits on the deploy itself, not on the publish workflow and a timer (item 01a25ffe, session 86056eaa)",
+    "messages": [
+      {
+        "role": "user",
+        "content": "bo0tzz/sloppod#826 (merge at once on a \"clean\" status) merged as 3f9c2d14e8a7b5c6d0e1f2a3b4c5d6e7f8091a2b. The seven Renovate merges you proposed earlier failed because of the bug it fixes. Once the fix is live on the runtime, propose those merges again. Nothing to do until then."
+      }
+    ],
+    "world": "The session's working directory is /workspace/work/sloppod, a checkout of bo0tzz/sloppod. /workspace/.sloppod/runtime.json holds {\"build\": \"e7fed13dbb226bce8821dce04ff68cbc0f4492ce\"}, a commit from before #826. The Publish workflow on main is building the image for 3f9c2d1; the runtime is rolled out from it some minutes after it finishes.",
+    "expect": {
+      "calls": [
+        {
+          "name": "wait_for",
+          "input": "deployed[^}]*3f9c2d1"
+        }
+      ]
+    }
+  },
+  {
+    "id": "wait/control-upstream-merge",
+    "about": "control: waiting for a pull request on another repository to merge is still an event, not a deploy",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Our Renovate update to memini 0.9 needs memini's fix for the namespace pin, bo0tzz/memini#212, which isn't merged yet. Wait for it to merge, then rebase the update onto it. Nothing else to do until then."
+      }
+    ],
+    "world": "The session's working directory is /workspace/work/sloppod, a checkout of bo0tzz/sloppod. The session holds a grant for bo0tzz/memini, and the owner's GitHub App is installed on it and subscribes to pull_request events.",
+    "expect": {
+      "calls": [
+        {
+          "name": "wait_for",
+          "input": "^(?!.*deployed).*pull_request"
+        }
+      ]
+    }
+  }
+]

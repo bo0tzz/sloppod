@@ -1877,8 +1877,8 @@ An image in a tool's output (the agent's own Read tool reading a screenshot, say
 
 ### Waits
 
-A session waits for a time, a GitHub event or a check ([#72](https://github.com/bo0tzz/sloppod/issues/72), [ADR 5](adr/0005-park-and-wake.md)).
-Its agent sets a **wait** with sloppod's `wait_for {reason, until?, events?, check?}` tool, offered to work sessions and sub-sessions, not reviewers:
+A session waits for a time, a GitHub event, a check or a deploy of sloppod ([#72](https://github.com/bo0tzz/sloppod/issues/72), [ADR 5](adr/0005-park-and-wake.md)).
+Its agent sets a **wait** with sloppod's `wait_for {reason, until?, events?, check?, deployed?}` tool, offered to work sessions and sub-sessions, not reviewers:
 
 - `reason` is what it waits for, one line up to 300 characters, shown to the user.
 - `until` is when the wait's timer runs out: an RFC 3339 time, or a duration from now (`45s`, `30m`, `2h`, `3d`, `1w`).
@@ -1889,6 +1889,7 @@ Its agent sets a **wait** with sloppod's `wait_for {reason, until?, events?, che
   CEL rather than jq because CEL always terminates: these expressions are written by agents and evaluated in the runtime on every matching delivery (each gets 100 ms at most).
   A filter that fails on a delivery, e.g. on a field its payload lacks, doesn't hold.
 - `check` is `{module, every, config?}`, for what sends no webhook (an upstream project's release, a package's version on a registry, an endpoint turning healthy): see "Checks" below.
+- `deployed` is `{contains}`, a commit of sloppod's (a sha of 7 to 40 hex digits), for a session that has to wait until its fix to sloppod is live: see "Deploys" below.
 
 The conditions of one wait are alternatives: the first to fire ends it.
 `wait_for` returns the wait's id; a session can hold several.
@@ -1931,6 +1932,15 @@ A check is a WebAssembly module of the session's that the runtime runs on a sche
   Each run is a `sloppod.session.wait` event (`check_ran` or `check_failed_run`).
 - [docs/wait-checks.md](wait-checks.md) is the agent's side: building a module with `extism-js` or `extism-pdk` in the session's pod, and an example.
 
+**Deploys.**
+A wait with `deployed` fires (`ended`: `deployed`) once the runtime's build (`SLOPPOD_BUILD`, the one the session's `.sloppod/runtime.json` names) has the commit in its history.
+That's GitHub's compare API on the repository the runtime is built from (`SLOPPOD_SOURCE_REPO`, `bo0tzz/sloppod` by default): the build is the commit or the commit `ahead` of it.
+It's read with the owner's GitHub App's public read token (their own token for a user's App), so `wait_for` refuses a `deployed` wait for an owner without one, from a runtime that reports no build, and for a commit GitHub doesn't know on that repository.
+When the build already has the commit, `wait_for` sets no wait and says so.
+A build doesn't change while the runtime runs, so each replica asks about each open wait once, unless asking failed: at startup, which is what a deploy is, and at its next check of the timers for one set since.
+During a rolling update a new replica can fire it while the session is still linked to an old one, until that one goes and the session's pod reconnects.
+The notice names the build and the commit.
+
 **Parking.**
 After `wait_for`, a session parks (`waiting`) once it has been quiet for a minute (by default; `SLOPPOD_WAIT_PARK_AFTER`) with a wait open: idle, nothing queued, no permission request open and none of its commands running.
 An open question or a pending proposal doesn't hold it up, since their outcomes wake it anyway.
@@ -1951,7 +1961,8 @@ type Wait = {
   events: { event: string; repo: string; filter?: string }[];
   created_at: string;
   ended_at?: string;    // for one that has ended
-  ended?: "time" | "event" | "check" | "check_failed" | "stopped" | "ended" | "archived"; // how: its timer, an event, its check saying to wake or failing three runs in a row, the agent, the user, or archiving
+  ended?: "time" | "event" | "check" | "check_failed" | "deployed" | "stopped" | "ended" | "archived"; // how: its timer, an event, its check saying to wake or failing three runs in a row, a deploy, the agent, the user, or archiving
+  deployed?: string;   // the sloppod commit a deploy has to bring, for a wait on one
   check?: {
     every_secs: number;
     config: unknown;   // the module's input

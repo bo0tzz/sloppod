@@ -1149,13 +1149,46 @@ impl GitHubApp {
         ancestor: &str,
         commit: &str,
     ) -> anyhow::Result<Option<bool>> {
-        let range = format!(
-            "/compare/{}...{}",
+        let token = self.token_for(repo).await?;
+        self.descends_from_with(&token, repo, ancestor, commit)
+            .await
+    }
+
+    /// [`GitHubApp::descends_from`] on a public repository the App needn't be installed on, such as the one sloppod is
+    /// built from: read with the user's token, or the App's [`GitHubApp::public_read_token`].
+    pub async fn descends_from_public(
+        &self,
+        repo: &str,
+        ancestor: &str,
+        commit: &str,
+    ) -> anyhow::Result<Option<bool>> {
+        let token = match self.user_token() {
+            Some(token) => token,
+            None => self.public_read_token().await?,
+        };
+        self.descends_from_with(&token, repo, ancestor, commit)
+            .await
+    }
+
+    async fn descends_from_with(
+        &self,
+        token: &str,
+        repo: &str,
+        ancestor: &str,
+        commit: &str,
+    ) -> anyhow::Result<Option<bool>> {
+        let path = format!(
+            "/repos/{repo}/compare/{}...{}",
             branch_in_path(ancestor),
             branch_in_path(commit)
         );
+        self.audit("GET", &path);
         let response = self
-            .repo_get(repo, &range, "application/vnd.github+json")
+            .http
+            .get(self.url(&path))
+            .bearer_auth(token)
+            .header("accept", "application/vnd.github+json")
+            .send()
             .await?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
