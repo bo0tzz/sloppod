@@ -46,7 +46,7 @@ pub async fn heartbeat(db: PgPool, id: Uuid, address: Option<IpAddr>, hub: Arc<H
         let attempt = tokio::time::timeout(replicas::HEARTBEAT_EVERY, async {
             match replicas::heartbeat(&db, id).await {
                 Ok(true) => Ok(()),
-                Ok(false) => replicas::register(&db, id, address).await,
+                Ok(false) => replicas::register_as(&db, id, address, hub.draining()).await,
                 Err(e) => Err(e),
             }
         });
@@ -118,7 +118,12 @@ pub async fn drain(db: PgPool, id: Uuid) -> bool {
     let until = tokio::time::Instant::now() + STOPPING_WAIT;
     loop {
         match tokio::time::timeout_at(until, replicas::drain(&db, id)).await {
-            Ok(Ok(())) => return true,
+            Ok(Ok(true)) => return true,
+            // Its row went while its heartbeat was down: the heartbeat writes it again, marked draining, and this tries
+            // again.
+            Ok(Ok(false)) => {
+                tracing::warn!(replica = %id, "no row to mark as draining yet");
+            }
             Ok(Err(e)) => {
                 tracing::warn!(replica = %id, error = %e, "marking the runtime replica as draining");
             }

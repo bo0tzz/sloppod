@@ -43,13 +43,26 @@ pub struct ReplicaRow {
 /// One registered again comes back holding no job or session leases (`jobs`, `owners`): it takes them anew, at a new
 /// epoch.
 pub async fn register(db: &PgPool, id: Uuid, address: Option<IpAddr>) -> sqlx::Result<()> {
+    register_as(db, id, address, false).await
+}
+
+/// [`register`], marking the row draining from the start if `draining`: a replica whose row went while it was down,
+/// and that writes it again as it drains, isn't taken for one that takes sessions on (ADR 38).
+pub async fn register_as(
+    db: &PgPool,
+    id: Uuid,
+    address: Option<IpAddr>,
+    draining: bool,
+) -> sqlx::Result<()> {
     let mut tx = db.begin().await?;
     sqlx::query(
-        "insert into runtime_replicas (id, address) values ($1, $2)
-         on conflict (id) do update set address = excluded.address, heartbeat_at = now()",
+        "insert into runtime_replicas (id, address, draining) values ($1, $2, $3)
+         on conflict (id) do update set address = excluded.address, heartbeat_at = now(),
+             draining = runtime_replicas.draining or excluded.draining",
     )
     .bind(id)
     .bind(address.map(|a| a.to_string()))
+    .bind(draining)
     .execute(&mut *tx)
     .await?;
     sqlx::query("update job_leases set replica_id = null where replica_id = $1")
@@ -89,12 +102,14 @@ pub async fn heartbeat(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
 }
 
 /// Marks the replica as draining, as it starts to stop: it takes nothing new on, and others needn't send it any.
-pub async fn drain(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
-    sqlx::query("update runtime_replicas set draining = true where id = $1")
+/// Says whether its row was there to mark.
+pub async fn drain(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
+    let marked = sqlx::query("update runtime_replicas set draining = true where id = $1")
         .bind(id)
         .execute(db)
-        .await?;
-    Ok(())
+        .await?
+        .rows_affected();
+    Ok(marked > 0)
 }
 
 /// Deletes the replica's row, as it stops: what it held is free at once rather than when its heartbeat ages.

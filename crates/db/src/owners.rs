@@ -110,24 +110,49 @@ pub async fn owned_elsewhere(
 }
 
 /// [`take_over`] only from a holder a supervisor can't be redirected to ([`owned_unaddressed`]): one that gave no address
-/// and isn't draining, decided in the statement that takes the lease, so a hand-off that moved it meanwhile, or a holder
-/// that started draining, isn't taken over (ADR 38). It claims as [`claim`] does too. `None` if it takes nothing.
+/// and isn't draining. The lease's row is locked, then its holder's replica row, and both are read as they are then and
+/// held through the takeover, so a hand-off that moved the lease meanwhile, or a holder that starts draining, is
+/// ordered before it or after it (ADR 38). It claims as [`claim`] does too. `None` if it takes nothing.
 pub async fn take_over_unaddressed(
     db: &PgPool,
     session: Uuid,
     replica: Uuid,
 ) -> sqlx::Result<Option<i64>> {
-    let condition = format!(
-        "session_owners.replica_id = excluded.replica_id or {} or exists (select 1 from runtime_replicas r
-             where r.id = session_owners.replica_id and not r.draining and r.address is null)",
-        replicas::lapsed("session_owners.replica_id", "$3")
-    );
-    sqlx::query_scalar(AssertSqlSafe(claiming(&condition)))
+    let mut tx = db.begin().await?;
+    sqlx::query("set local lock_timeout = '2s'")
+        .execute(&mut *tx)
+        .await?;
+    let holder: Option<Option<Uuid>> = sqlx::query_scalar(
+        "select replica_id from session_owners where session_id = $1 for update",
+    )
+    .bind(session)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(Some(holder)) = holder.filter(|h| *h != Some(replica)) {
+        let state: Option<(bool, bool, bool)> = sqlx::query_as(
+            "select draining, address is null, heartbeat_at > now() - make_interval(secs => $2)
+             from runtime_replicas where id = $1 for share",
+        )
+        .bind(holder)
+        .bind(DEAD_AFTER.as_secs_f64())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let takeable = match state {
+            None | Some((_, _, false)) => true,
+            Some((draining, unaddressed, true)) => !draining && unaddressed,
+        };
+        if !takeable {
+            return Ok(None);
+        }
+    }
+    let epoch = sqlx::query_scalar(AssertSqlSafe(claiming("true")))
         .bind(session)
         .bind(replica)
         .bind(DEAD_AFTER.as_secs_f64())
-        .fetch_optional(db)
-        .await
+        .fetch_optional(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(epoch)
 }
 
 /// Whether a live replica other than `replica` that isn't draining, and gave no address to redirect to, owns session
@@ -736,6 +761,30 @@ mod tests {
         claim(&db, u, c).await.unwrap().unwrap();
         assert!(take_over_unaddressed(&db, u, b).await.unwrap().is_some());
         assert_eq!(owner(&db, u).await.unwrap().map(|(r, _)| r), Some(b));
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_takeover_waiting_on_a_write_sees_its_holder_start_draining(db: PgPool) {
+        let (a, b) = (replica(&db).await, replica(&db).await);
+        let s = session(&db).await;
+        let held = fence(a, claim(&db, s, a).await.unwrap().unwrap());
+        // `a` is mid-write, holding its lease, as `b` starts to take the session over from it.
+        let mut write = db.begin().await.unwrap();
+        assert!(hold(&mut write, s, held).await.unwrap());
+        let taking = tokio::spawn({
+            let db = db.clone();
+            async move { take_over_unaddressed(&db, s, b).await.unwrap() }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // `a` starts to drain meanwhile, then its write ends.
+        replicas::drain(&db, a).await.unwrap();
+        write.commit().await.unwrap();
+        assert_eq!(
+            taking.await.unwrap(),
+            None,
+            "a draining holder isn't taken over"
+        );
+        assert_eq!(owner(&db, s).await.unwrap(), Some((a, held.epoch)));
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
