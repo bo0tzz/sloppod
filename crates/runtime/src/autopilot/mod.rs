@@ -1431,10 +1431,10 @@ pub fn wrap_up_notice(ends_at: DateTime<Utc>, items: &[(Uuid, String)]) -> Strin
     let minutes = (ends_at - Utc::now()).num_minutes().max(0);
     let mut text = format!(
         "sloppod: this session's autopilot run ends at {} UTC, in about {minutes} minutes: wrap up now and start \
-         nothing new. If your work is proposed and only waits on review, checks or a merge, just stop. Otherwise \
-         commit and push, then hand the item back with `update_work`, `action: \"wrap_up\"`, its `item` and a \
-         `note` of what's done, what's left and what the next session should know. At the end, a running turn is \
-         stopped and the session parked.",
+         nothing new. If your work is proposed and only waits on review, checks or a merge, there's nothing to wrap \
+         up: stop. Otherwise commit and push, then hand the item back with `update_work`, `action: \"wrap_up\"`, its \
+         `item` and a `note` of what's done, what's left and what the next session should know. At the end, a \
+         running turn is stopped and the session parked.",
         ends_at.format("%H:%M"),
     );
     if !items.is_empty() {
