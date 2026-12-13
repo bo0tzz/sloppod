@@ -10,7 +10,9 @@
 # and for a check (dev/checks), a pull request the user asks for changes on lines of its diff and its session sends
 # back (#52), signing in to OAuth-only MCP servers (dev/mock-oauth.js: discovery, CIMD, dynamic
 # registration and a client given by hand, a refresh and a revoked refresh token), and a runtime restart in the middle
-# of a turn. CI runs it on pull requests. It adds an
+# of a turn. It runs the runtime as two replicas (ADR 38), putting the count back at the end: a session reached through
+# the replica that doesn't own it, a proposal and a wait's notice done once, and the owner killed mid-turn. CI runs it
+# on pull requests. It adds an
 # endpoint credential `e2e-mock` for the user if they have none, and deletes the session and work graph it made. For the
 # waits it sets the runtime's `SLOPPOD_WAIT_MIN`, `SLOPPOD_WAIT_CHECK_EVERY_MIN`, `SLOPPOD_WAIT_CHECK_TIMEOUT`,
 # `SLOPPOD_WAIT_PARK_AFTER` and `SLOPPOD_WAIT_TICK` to seconds and points
@@ -52,15 +54,32 @@ until_ok() {
 }
 
 forwarder=
+# Forwards the API's port to `$1`: the Service (which picks a replica) by default, or a given pod. kubectl itself is
+# the background job, not a subshell around `k`, so stopping the last forward frees the port before the next binds it.
 forward() {
-  [[ -n $forwarder ]] && kill "$forwarder" 2>/dev/null || true
-  k port-forward svc/sloppod "$port:8080" >/dev/null 2>&1 &
+  if [[ -n $forwarder ]]; then
+    kill "$forwarder" 2>/dev/null || true
+    wait "$forwarder" 2>/dev/null || true
+  fi
+  kubectl --context "$ctx" -n sloppod port-forward "${1:-svc/sloppod}" "$port:8080" >/dev/null 2>&1 &
   forwarder=$!
-  until_ok 'get me' 60 || fail "the runtime isn't answering"
+  until_ok 'kill -0 $forwarder && get me' 60 || fail "the runtime isn't answering through ${1:-svc/sloppod}"
 }
 restore_env() { :; }
+selector=app.kubernetes.io/name=sloppod,app.kubernetes.io/component=runtime
 previews_forwarder=
-trap '[[ -n $forwarder ]] && { kill $forwarder 2>/dev/null || true; }; [[ -n $previews_forwarder ]] && { kill $previews_forwarder 2>/dev/null || true; }; restore_env' EXIT
+# On a failure, every replica's log is printed before restore_env rolls the runtime and they go.
+on_exit() {
+  local status=$?
+  [[ -n $forwarder ]] && { kill "$forwarder" 2>/dev/null || true; }
+  [[ -n $previews_forwarder ]] && { kill "$previews_forwarder" 2>/dev/null || true; }
+  if ((status != 0)); then
+    echo "== the runtime's replicas' logs" >&2
+    k logs -l "$selector" --prefix --tail=300 --max-log-requests=5 >&2 || true
+  fi
+  restore_env
+}
+trap on_exit EXIT
 
 step "the Helm test: egress through the canary's listener reaches the authorizer"
 # What Flux runs after an upgrade, rolling back if it fails (docs/deploy.md, "Rolling back").
@@ -87,6 +106,7 @@ every_before=$(env_before SLOPPOD_WAIT_CHECK_EVERY_MIN)
 timeout_before=$(env_before SLOPPOD_WAIT_CHECK_TIMEOUT)
 park_before=$(env_before SLOPPOD_WAIT_PARK_AFTER)
 tick_before=$(env_before SLOPPOD_WAIT_TICK)
+replicas_before=$(k get deploy sloppod -o jsonpath='{.spec.replicas}')
 # `NAME=value` to put it back, `NAME-` to remove one that wasn't set.
 env_back() { if [[ -n $2 ]]; then echo "$1=$2"; else echo "$1-"; fi; }
 restore_env() {
@@ -94,7 +114,11 @@ restore_env() {
     "$(env_back SLOPPOD_WAIT_PARK_AFTER "$park_before")" "$(env_back SLOPPOD_WAIT_TICK "$tick_before")" \
     "SLOPPOD_WAIT_MIN=${min_before:-10m}" "SLOPPOD_WAIT_CHECK_EVERY_MIN=${every_before:-15m}" \
     "SLOPPOD_WAIT_CHECK_TIMEOUT=${timeout_before:-10s}" >/dev/null 2>&1 || true
+  k scale deploy/sloppod "--replicas=${replicas_before:-1}" >/dev/null 2>&1 || true
 }
+# Two replicas (ADR 38; still Recreate), so every step below runs against both, and the ones that say so go where a
+# session's owner is and isn't.
+k scale deploy/sloppod --replicas=2 >/dev/null
 # A check's run times out after 2 seconds, and checks run every 5 seconds at the most often, which leaves room for one
 # run's wasm call before the next.
 k set env deploy/sloppod SLOPPOD_GITHUB_API=http://mock-model:8000/github SLOPPOD_WAIT_MIN=10s \
@@ -174,7 +198,7 @@ step "the listener's access log reaches the runtime"
 # Envoy sends its entries every second; the runtime logs each one it decodes with the labels the authorizer stamped on
 # it, so the refusal above shows up with what decided it and its status. The logs are captured in a variable before
 # matching, so a match that stops reading early can't fail the pipe, and nothing is left on disk.
-runtime_logs() { runtime_log=$(k logs deploy/sloppod --since=15m); }
+runtime_logs() { runtime_log=$(k logs -l "$selector" --since=15m --tail=-1 --max-log-requests=5); }
 logged='runtime_logs && grep "an egress request" <<<"$runtime_log" | grep "sloppod.egress.decided_by=github" |
   grep "sloppod.egress.decision=deny" | grep "sloppod.egress.status=4xx" | grep "seconds=" >/dev/null'
 until_ok "$logged" 60 || fail "the refusal's access-log entry didn't reach the runtime with its labels"
@@ -240,7 +264,7 @@ url=$(post "sessions/$id/previews" '{"port": 8765, "path": "/hello"}' | jq -r .u
 host=${url#https://}
 host=${host%%/*}
 [[ $host == "$(tr -d - <<<"$id" | cut -c1-12)-8765.preview.localhost" ]] || fail "unexpected preview host $host"
-k port-forward deploy/sloppod 18082:8082 >/dev/null 2>&1 &
+kubectl --context "$ctx" -n sloppod port-forward deploy/sloppod 18082:8082 >/dev/null 2>&1 &
 previews_forwarder=$!
 until_ok "curl -sS -o /dev/null http://localhost:18082/" 30 || fail "the previews port isn't answering"
 landed=$(curl -sS -o /dev/null -D - -H "Host: $host" "http://localhost:18082/${url#https://*/}")
@@ -396,6 +420,26 @@ else
   get "proposals/$pr/change-requests" | jq -e 'length == 1 and .[0].replies == "c1: e2e done" and .[0].answered_at != null
     and .[0].comments[0].id == "c1"' >/dev/null || fail "the request for changes doesn't hold the replies"
   post "proposals/$pr/reject" '{"reason": "e2e"}' >/dev/null
+
+  step "two replicas: an approved proposal is carried out once"
+  # The replica the approval reaches carries it out, and every replica's minute sweep (`resume_approved`) carries out
+  # what's approved and not yet done; the fake GitHub counts the issues filed.
+  ctl wait "$id" --timeout 120
+  filed=$(mock issues | jq .filed)
+  tools=$(jq -nc '[["propose_issues", {repo: "e2e/repo", issues: [{title: "e2e filed once", body: "e2e"}]}]]')
+  out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'filing: {result}' "$tools")" --allow)
+  echo "$out" | tail -3
+  filing=$(get "proposals?session=$id&status=pending" | jq -r '[.[] | select(.kind == "github.issue.create")][0].id // empty')
+  [[ -n $filing ]] || fail "no pending issue"
+  ctl approve "$filing" >/dev/null
+  until_ok "get proposals/$filing | jq -e '.status == \"executed\"'" 60 ||
+    fail "the issue wasn't filed: $(get "proposals/$filing" | jq -c '{status, error}')"
+  # Past both replicas' next sweeps, then a turn that takes the outcome's news.
+  sleep 65
+  out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'counted')" --allow)
+  [[ $(mock issues | jq .filed) == $((filed + 1)) ]] || fail "the issue was filed $(($(mock issues | jq .filed) - filed)) times"
+  told=$(ctl log "$id" | grep -c 'your proposal (issue "e2e filed once" on e2e/repo) was approved' || true)
+  [[ $told == 1 ]] || fail "the proposal's outcome was told $told times"
   curl -fsS -X DELETE "$api/credentials/$app" >/dev/null
 fi
 step "a check's first run says how it went: refused a host no grant reaches, and timed out"
@@ -539,13 +583,97 @@ for scenario in cimd dcr manual; do
   curl -fsS -X DELETE "$api/capabilities/${defs[$scenario]}" >/dev/null
 done
 
+# The pod of the live replica that owns session `$1` (ADR 38): its lease's replica, by the address that replica
+# registered, which is its pod's IP.
+owner_pod() {
+  local ip
+  ip=$(k exec deploy/postgres -- psql -U sloppod -tAc "select r.address from session_owners o
+    join runtime_replicas r on r.id = o.replica_id
+    where o.session_id = '$1' and r.heartbeat_at > now() - interval '20 seconds'")
+  [[ -n $ip ]] || return 1
+  k get pod -l "$selector" -o json | jq -er --arg ip "$ip" \
+    'first(.items[] | select(.status.podIP == $ip and .metadata.deletionTimestamp == null) | .metadata.name)'
+}
+# A ready replica's pod other than `$1`.
+other_pod() {
+  k get pod -l "$selector" -o json | jq -er --arg not "$1" 'first(.items[] | select(.metadata.name != $not
+    and .metadata.deletionTimestamp == null and any(.status.conditions[]?; .type == "Ready" and .status == "True"))
+    | .metadata.name)'
+}
+
+step "two replicas: the UI and REST reach a session through the replica that doesn't own it"
+k rollout status deploy/sloppod --timeout 5m
+ctl wait "$id" --timeout 120
+until_ok "owner_pod $id" 120 || fail "no live replica owns the session"
+owner=$(owner_pod "$id")
+other=$(other_pod "$owner") || fail "no second replica: $(k get pod -l "$selector" -o wide)"
+echo "owned by $owner, reached through $other"
+forward "pod/$other"
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'through the other: {result}' "$(bash_tool 'echo forwarded')")" --allow)
+echo "$out" | tail -3
+grep -q 'through the other: forwarded' <<<"$out" || fail "a prompt through the replica that doesn't own the session wasn't answered"
+[[ $(owner_pod "$id") == "$owner" ]] || fail "the session moved to the replica its UI is on"
+ctl log "$id" | grep -q 'through the other: forwarded' || fail "the log read through the other replica doesn't have the answer"
+ctl wait "$id" --timeout 120
+post "sessions/$id/park" >/dev/null
+until_ok "phase_is parked" 120 || fail "parking through the replica that doesn't own the session didn't park it"
+out=$(timeout 600 "$ctlbin" prompt "$id" "$(script 'woken through the other after {prompts}')" --allow)
+echo "$out" | tail -3
+grep -Eq 'woken through the other after [0-9]+' <<<"$out" || fail "a prompt through the other replica didn't wake the session"
+
+step "two replicas: a wait's notice is sent once"
+# Every replica's tick looks for waits to fire; each wait must fire on one of them.
+ctl wait "$id" --timeout 120
+tools=$(jq -nc '[["wait_for", {reason: "e2e: once", until: "20s"}]]')
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'once: {result}' "$tools")" --allow)
+echo "$out" | tail -3
+once_wait=$(wait_id "$out")
+[[ -n $once_wait ]] || fail "wait_for didn't set a wait"
+until_ok "ctl log $id | grep -q 'your wait $once_wait (\"e2e: once\") fired'" 300 || fail "the wait didn't fire"
+until_ok "! phase_is parked" 120 || fail "the session wasn't woken"
+ctl wait "$id" --timeout 120
+# Many ticks (SLOPPOD_WAIT_TICK) later, on both replicas.
+sleep 20
+fired=$(ctl log "$id" | grep -c "your wait $once_wait (\"e2e: once\") fired" || true)
+[[ $fired == 1 ]] || fail "the wait's notice was sent $fired times"
+
+step "two replicas: the owner is killed mid-turn, and the session carries on from the other"
+ctl wait "$id" --timeout 120
+until_ok "owner_pod $id" 120 || fail "no live replica owns the session"
+owner=$(owner_pod "$id")
+other=$(other_pod "$owner") || fail "no second replica: $(k get pod -l "$selector" -o wide)"
+echo "killing $owner; the UI is on $other"
+forward "pod/$other"
+# A UI that stays connected to the surviving replica throughout, following the session's updates.
+followed=$(mktemp)
+"$ctlbin" log "$id" --follow >"$followed" 2>&1 &
+follower=$!
+until_ok "grep -q 'once: ' $followed" 60 || fail "the following UI didn't load the session: $(cat "$followed")"
+timeout 600 "$ctlbin" prompt "$id" "$(script 'carried on from the other: {result}' "$(bash_tool 'echo survived')" true)" \
+  --allow >/dev/null 2>&1 &
+until_ok "mock held | jq -e '.held > 0'" 120 || fail "the model wasn't asked"
+first=$(mock held | jq '.ids[0]')
+k delete pod "$owner" --grace-period=0 --force >/dev/null 2>&1
+# The held answer's caller dies with the replica, before anything is let go. The agent asks again once its link is
+# back, on a live replica; that answer is let go.
+until_ok "mock held | jq -e --argjson id $first 'all(.ids[]; . != \$id)'" 60 || fail "the held request outlived its replica"
+until_ok "mock release >/dev/null; grep -q 'carried on from the other: survived' $followed" 300 ||
+  fail "the UI on the surviving replica didn't see the turn carry on after its owner was killed: $(tail -20 "$followed")"
+kill "$follower" 2>/dev/null || true
+rm -f "$followed"
+now=$(owner_pod "$id") || fail "no live replica owns the session after its owner was killed"
+[[ $now != "$owner" ]] || fail "the killed replica still owns the session"
+echo "now owned by $now"
+k rollout status deploy/sloppod --timeout 5m
+forward
+
 step "the runtime restarts mid-turn"
 ctl wait "$id" --timeout 120
-# The model's first answer is held while the runtime restarts, and let go once the old runtime is stopping: it lets
-# that answer finish before it exits, and the turn's next requests can only go to the new one, once the session's
+# The model's first answer is held while the runtime restarts, and let go once the session's owner is stopping: it lets
+# that answer finish before it exits, and the turn's next requests can only go to a new replica, once the session's
 # link is back. (A slow command wouldn't hold the turn open: Claude Code moves one to the background after 15 seconds.)
-selector=app.kubernetes.io/name=sloppod,app.kubernetes.io/component=runtime
-old=$(k get pod -l "$selector" -o jsonpath='{.items[0].metadata.name}')
+until_ok "owner_pod $id" 120 || fail "no live replica owns the session"
+old=$(owner_pod "$id")
 timeout 600 "$ctlbin" prompt "$id" "$(script 'carried on: {result}' "$(bash_tool 'echo slept')" true)" --allow >/dev/null 2>&1 &
 until_ok "mock held | jq -e '.held > 0'" 120 || fail "the model wasn't asked"
 k rollout restart deploy/sloppod >/dev/null
