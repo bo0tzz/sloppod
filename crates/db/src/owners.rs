@@ -183,10 +183,10 @@ pub async fn release_all(db: &PgPool, replica: Uuid) -> sqlx::Result<u64> {
 
 /// Hands session `session`'s lease to replica `to`, at the next epoch, as the replica of `fence` drains (ADR 38,
 /// "Deploys"): only if `fence` is still the lease and `to` is alive and not draining itself. The lease moves in one
-/// transaction, so the session is never without an owner. It first waits for a write under `fence` that holds the
-/// lease ([`hold`]), and only then holds `to`'s row while it moves the lease, so `to` starting to drain
-/// ([`replicas::drain`]) comes wholly before the move, which then refuses it, or after it, and `to`'s heartbeat isn't
-/// held up by the wait. Returns the new epoch; `None` if `fence` is stale or `to` can't take it.
+/// transaction, so the session is never without an owner. It first waits, for up to 2 s (an error after), for a write
+/// under `fence` that holds the lease ([`hold`]), and only then holds `to`'s row while it moves the lease, so `to`
+/// starting to drain ([`replicas::drain`]) comes wholly before the move, which then refuses it, or after it, and `to`'s
+/// heartbeat isn't held up by the wait. Returns the new epoch; `None` if `fence` is stale or `to` can't take it.
 pub async fn hand_off(
     db: &PgPool,
     session: Uuid,
@@ -194,6 +194,11 @@ pub async fn hand_off(
     to: Uuid,
 ) -> sqlx::Result<Option<i64>> {
     let mut tx = db.begin().await?;
+    // A write that holds the lease for long is left to finish: the session is kept, and its lease goes as this replica
+    // deregisters, rather than holding up the hand-off of the others.
+    sqlx::query("set local lock_timeout = '2s'")
+        .execute(&mut *tx)
+        .await?;
     let held: Option<i32> = sqlx::query_scalar(
         "select 1 from session_owners where session_id = $1 and replica_id = $2 and epoch = $3 for update",
     )

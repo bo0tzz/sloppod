@@ -1600,6 +1600,14 @@ impl Hub {
                 // Stepping down meanwhile suspended the entries' leases it could; this claim installs nothing, and the
                 // lease it took lapses or is claimed again at a newer epoch.
                 if self.owning().ok() != Some(before) {
+                    // One that started to drain meanwhile lets it go at once, or nobody else could claim the session
+                    // until it's gone: it hands off only the leases its entries hold.
+                    if self.draining() {
+                        let fence = Fence { replica, epoch };
+                        if let Err(e) = self.store.release_session(id, fence).await {
+                            tracing::warn!(session = %id, error = %e, "releasing a lease claimed as the replica started to drain");
+                        }
+                    }
                     return Err(Unfenced::Failed(stepped_down()));
                 }
                 *lease = Lease::Held(epoch);
@@ -2069,6 +2077,11 @@ impl Hub {
             self.lose(id, &live.lease);
             return Ok(HandOff::Unheld);
         };
+        // A supervisor still preparing the pod or its agent doesn't follow a redirect, and would start over through the
+        // Service: it keeps its link here until this replica exits, as with one replica.
+        if !agent.is_up() {
+            return Ok(HandOff::Kept);
+        }
         let Some((to, at)) = self.store.fewest_owned(me).await? else {
             return Ok(HandOff::Kept);
         };

@@ -431,6 +431,12 @@ impl AgentConn {
         self.up.store(true, Ordering::SeqCst);
     }
 
+    /// Whether the supervisor has the agent up ([`AgentConn::set_up`]): one still preparing the pod or the agent doesn't
+    /// follow a `Redirect` yet.
+    pub fn is_up(&self) -> bool {
+        self.up.load(Ordering::SeqCst)
+    }
+
     /// Asks the supervisor to write a sealed file into a checkout (ADR 36), if it writes files and has its agent up;
     /// says whether it was asked. Its answer comes as `FileWritten`.
     pub fn write_file(&self, id: Uuid, dir: String, path: String, content: String) -> bool {

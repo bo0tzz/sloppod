@@ -423,6 +423,7 @@ fn link() -> (
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let agent = Arc::new(sloppod_session::agent::AgentConn::new(tx));
     agent.allow_redirect();
+    agent.set_up();
     (agent, rx)
 }
 
