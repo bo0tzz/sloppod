@@ -647,7 +647,13 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     // then could run again what the owner has yet to store.
     let handing_until = tokio::time::Instant::now() + HAND_OFF_WAIT;
     while redirect && !state.hub.draining() {
-        match sloppod_db::owners::draining_elsewhere(&state.db, session_id, state.replica).await {
+        let draining = tokio::time::timeout_at(
+            handing_until,
+            sloppod_db::owners::draining_elsewhere(&state.db, session_id, state.replica),
+        )
+        .await
+        .unwrap_or(Ok(true));
+        match draining {
             Ok(true) if tokio::time::Instant::now() >= handing_until => {
                 tracing::info!(session = %session_id, "the session's owner is still handing it off; refusing the link");
                 writer.abort();

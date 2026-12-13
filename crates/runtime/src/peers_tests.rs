@@ -490,6 +490,26 @@ async fn a_draining_replicas_sessions_go_to_the_other_and_their_turns_carry_on(d
         acp(m).filter(|m| m["method"] == "session/prompt")
     })
     .await;
+    // A message waits behind the turn, kept in the store.
+    let next = {
+        let hub = a.hub.clone();
+        let params = json!({"sessionId": s, "prompt": [{"type": "text", "text": "Then this"}]});
+        tokio::spawn(async move { hub.prompt(s, params).await })
+    };
+    let kept = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !sloppod_db::db::queues(&db)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(id, queue)| *id == s && json!(queue).to_string().contains("Then this"))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(kept.is_ok(), "the queued message is kept");
+    // A UI on `b` follows the session already, so `b` has an entry for it that never held it.
+    let _following = b.hub.subscribe(s);
     // Another it owns has no link: there's nothing live to hand over.
     let unlinked = sloppod_db::test_util::session(&db, "dev").await;
     a.hub.claim(unlinked).await.unwrap();
@@ -543,7 +563,7 @@ async fn a_draining_replicas_sessions_go_to_the_other_and_their_turns_carry_on(d
     assert!(a.hub.claim(unlinked).await.is_err());
 
     // The supervisor links to `b`, its agent still in the turn, and `b` attaches.
-    let (agent, _to_b) = link();
+    let (agent, mut to_b) = link();
     b.hub.claim(s).await.unwrap();
     b.hub.attach_agent(s, agent.clone()).await;
     b.hub
@@ -562,8 +582,16 @@ async fn a_draining_replicas_sessions_go_to_the_other_and_their_turns_carry_on(d
     from_agent(&b.hub, s, &agent, update).await;
     let end = json!({"jsonrpc": "2.0", "id": request["id"], "result": {"stopReason": "end_turn"}});
     from_agent(&b.hub, s, &agent, end).await;
+    // `b` loaded what the session kept as it claimed it, so the message queued at `a` runs next, at `b`.
+    let then = sent(&mut to_b, |m| {
+        acp(m).filter(|m| m["method"] == "session/prompt" && m.to_string().contains("Then this"))
+    })
+    .await;
+    let end = json!({"jsonrpc": "2.0", "id": then["id"], "result": {"stopReason": "end_turn"}});
+    from_agent(&b.hub, s, &agent, end).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), next).await;
 
-    // The turn ends at `b`, which recorded what the agent said in it.
+    // The turns end at `b`, which recorded what the agent said in them.
     let ended = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let row = sloppod_db::db::get_session(&db, s).await.unwrap().unwrap();

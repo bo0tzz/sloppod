@@ -1875,11 +1875,13 @@ impl Hub {
         // An entry that never held the session, of one another replica held last.
         let mut foreign = false;
         if !unloaded && *live.lease.lock().await == Lease::Unclaimed {
+            // This replica's own name there is one too, when the entry was made by a read (a UI following the session)
+            // before the lease was handed to it (ADR 38, "Deploys"): what the session left is loaded all the same.
             foreign = self
                 .store
                 .session_holder(id)
                 .await?
-                .is_some_and(|holder| holder != Some(me));
+                .is_some_and(|holder| holder.is_some());
             if foreign {
                 self.unloaded.lock().expect("hub lock").insert(id);
                 unloaded = true;
@@ -2934,9 +2936,10 @@ impl Hub {
                     let turning = Turning::new(self.live(id));
                     tokio::spawn(async move {
                         let _turning = turning;
-                        let answer = reply
-                            .await
-                            .unwrap_or_else(|_| Err(RpcError::disconnected()));
+                        // Unanswered, the link closed: it stays held, and the next link says whether the agent has it.
+                        let Ok(answer) = reply.await else {
+                            return;
+                        };
                         hub.steer_answered(id, request_id, answer).await;
                     });
                 }
