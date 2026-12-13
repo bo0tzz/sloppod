@@ -50,12 +50,42 @@ pub struct Authz {
     pub port: u16,
 }
 
+/// A pod sessions reach besides the runtime's, for an end-to-end test whose fake host is one of the deployment's pods:
+/// its namespace, labels and port. They're reached by identity (`toEndpoints`), not by a host: Cilium's DNS-based rules
+/// don't select Cilium's own endpoints, and a Service's address is translated to an endpoint's, on the endpoint's
+/// port, before a session's egress policy sees the connection.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct Pod {
+    pub namespace: String,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    pub port: u16,
+}
+
+/// The rule that lets a session reach `pod`, on its port.
+fn pod_rule(pod: &Pod) -> Value {
+    let mut labels: serde_json::Map<String, Value> = pod
+        .labels
+        .iter()
+        .map(|(name, value)| (name.clone(), json!(value)))
+        .collect();
+    labels.insert(
+        "k8s:io.kubernetes.pod.namespace".to_owned(),
+        json!(pod.namespace),
+    );
+    json!({
+        "toEndpoints": [{"matchLabels": labels}],
+        "toPorts": [{"ports": [{"port": pod.port.to_string(), "protocol": "TCP"}]}],
+    })
+}
+
 pub struct Cilium {
     namespace: String,
     policies: Api<DynamicObject>,
     envoy_configs: Api<DynamicObject>,
     runtime_labels: Vec<(String, String)>,
     runtime_port: u16,
+    pods: Vec<Pod>,
     cluster_domain: String,
     ca: Arc<Ca>,
 }
@@ -79,6 +109,7 @@ impl Cilium {
         namespace: &str,
         runtime_labels: Vec<(String, String)>,
         runtime_port: u16,
+        pods: Vec<Pod>,
         cluster_domain: &str,
         ca: Arc<Ca>,
     ) -> Self {
@@ -93,6 +124,7 @@ impl Cilium {
             envoy_configs: api(client, namespace, "CiliumEnvoyConfig", "ciliumenvoyconfigs"),
             runtime_labels,
             runtime_port,
+            pods,
             cluster_domain: cluster_domain.to_owned(),
             ca,
         }
@@ -553,6 +585,10 @@ impl Enforcer for Cilium {
                 }],
             }),
         ];
+        // Pods the deployment lets sessions reach besides the runtime's (an end-to-end test's fake host).
+        for pod in &self.pods {
+            rules.push(pod_rule(pod));
+        }
         if !egress.direct_hosts.is_empty() {
             rules.push(json!({
                 "toFQDNs": fqdns(&egress.direct_hosts),
@@ -699,6 +735,31 @@ mod tests {
             fqdn_selector("productionresultssa*.blob.core.windows.net"),
             json!({"matchPattern": "productionresultssa*.blob.core.windows.net"})
         );
+    }
+
+    #[test]
+    fn a_reachable_pod_is_selected_by_identity_on_its_port() {
+        let pod = Pod {
+            namespace: "slop".into(),
+            labels: BTreeMap::from([("app".into(), "mock".into())]),
+            port: 8000,
+        };
+        assert_eq!(
+            pod_rule(&pod),
+            json!({
+                "toEndpoints": [{"matchLabels": {
+                    "app": "mock",
+                    "k8s:io.kubernetes.pod.namespace": "slop",
+                }}],
+                "toPorts": [{"ports": [{"port": "8000", "protocol": "TCP"}]}],
+            })
+        );
+        // Read the way the runtime's setting gives it.
+        let read: Pod = serde_json::from_str(
+            r#"{"namespace": "slop", "labels": {"app": "mock"}, "port": 8000}"#,
+        )
+        .unwrap();
+        assert_eq!(read, pod);
     }
 
     #[test]

@@ -11,9 +11,13 @@
 // named as Claude Code knows it or by its MCP name alone (`spawn_session` for `mcp__sloppod__spawn_session`).
 // Anything else, such as Claude Code's own side requests, gets a short answer; its auto-mode classifier is told
 // that nothing is blocked. It also fakes the little of GitHub's REST API the runtime needs to wait on a webhook event and
-// propose a pull request (`/github`, below).
+// propose a pull request (`/github`, below), and serves a git repository of its own over dumb HTTP (below), which is
+// what the session dev/e2e.sh starts on clones — the one that has the runtime's installer install tools for real.
 
 const http = require("node:http");
+const fs = require("node:fs");
+const path = require("node:path");
+const { execFileSync } = require("node:child_process");
 
 const MARKER = /e2e:(\{[\s\S]*\}):e2e/;
 
@@ -200,12 +204,79 @@ function github(method, path, accept) {
   return null;
 }
 
+// A fake git host: `/e2e/repo.git`, the repository dev/e2e.sh starts a session on, as dumb HTTP (a static file server
+// is enough once `git update-server-info` has been run), so the session's supervisor clones it as it clones any
+// repository. The files beside this script that are a repository's (`mise.toml`, `mise.lock`) are committed to it at
+// startup: what they lock is what the runtime's installer installs into the tool store, from GitHub, for real. Only
+// what a clone reads is served: no pushes, no other repository. It's on the port the mock runs on, and a session
+// reaches it by the mock pod's identity (`SLOPPOD_EGRESS_PODS`): a host's DNS rules don't select Cilium's own
+// endpoints, and a Service's address is translated to an endpoint's before the session's egress policy sees it.
+const GIT_ROOT = process.env.MOCK_GIT_ROOT || "/tmp/mock-git";
+const GIT_FILES = ["mise.toml", "mise.lock"];
+
+function git(dir, args) {
+  return execFileSync("git", args, { cwd: dir, stdio: ["ignore", "pipe", "pipe"] }).toString();
+}
+
+/// Builds `<root>/e2e/repo.git`, one commit of `GIT_FILES` on `main`, with `info/refs` a dumb clone reads.
+function buildRepo() {
+  const bare = path.join(GIT_ROOT, "e2e", "repo.git");
+  const work = path.join(GIT_ROOT, "work");
+  fs.rmSync(GIT_ROOT, { recursive: true, force: true });
+  fs.mkdirSync(bare, { recursive: true });
+  fs.mkdirSync(work);
+  git(GIT_ROOT, ["init", "-q", "--bare", "-b", "main", bare]);
+  git(work, ["init", "-q", "-b", "main"]);
+  for (const name of GIT_FILES) {
+    fs.copyFileSync(path.join(__dirname, name), path.join(work, name));
+  }
+  git(work, ["add", ...GIT_FILES]);
+  git(work, [
+    "-c",
+    "user.name=e2e",
+    "-c",
+    "user.email=e2e@e2e.invalid",
+    "commit",
+    "-q",
+    "-m",
+    "the e2e repository",
+  ]);
+  // Pushed locally, so the objects land loose: a clone of them needs no pack and no ranges.
+  git(work, ["push", "-q", bare, "main:refs/heads/main"]);
+  git(bare, ["update-server-info"]);
+  return bare;
+}
+
+/// The file `pathname` names in the served repositories, or none: `/<owner>/<name>.git/<what>`.
+function gitFile(pathname) {
+  const match = /^\/([^/]+)\/([^/]+)\.git\/?(.*)$/.exec(pathname);
+  if (!match) return null;
+  const file = path.join(GIT_ROOT, match[1], `${match[2]}.git`, match[3]);
+  if (file !== GIT_ROOT && !file.startsWith(GIT_ROOT + path.sep)) return null;
+  return fs.existsSync(file) && fs.statSync(file).isFile() ? file : null;
+}
+
+// Built before the server takes requests: what a clone reads, every time.
+const repo = buildRepo();
+
 http
   .createServer((req, res) => {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
       const path = req.url.split("?")[0];
+      if (req.method === "GET" || req.method === "HEAD") {
+        const file = gitFile(path);
+        if (file) {
+          res.writeHead(200, {
+            // Not the smart protocol's content type, so git asks for the dumb one.
+            "content-type": "application/octet-stream",
+            "content-length": fs.statSync(file).size,
+          });
+          if (req.method === "HEAD") return res.end();
+          return fs.createReadStream(file).pipe(res);
+        }
+      }
       if (path === "/e2e/held" || path === "/e2e/release") {
         if (path === "/e2e/release" && req.method === "POST") {
           held.forEach((send) => send());
@@ -252,4 +323,8 @@ http
       reply.hold ? held.push(send) : send();
     });
   })
-  .listen(Number(process.env.PORT || 8000), () => console.log("mock model listening"));
+  .listen(Number(process.env.PORT || 8000), () =>
+    console.log(
+      `mock listening on ${Number(process.env.PORT || 8000)}, serving the repository ${repo}`,
+    ),
+  );

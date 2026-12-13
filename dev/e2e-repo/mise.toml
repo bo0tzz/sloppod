@@ -1,0 +1,6 @@
+# The fake repository dev/e2e.sh starts a session on: what its mise.toml locks is what the runtimes installer
+# installs into the tool store (ADR 12), from GitHub, for real. Kept small on purpose: a run installs it in the
+# installer Job, so rust (the longest) and everything else stays out.
+[tools]
+sops = "3.13.3"
+age = "1.4.0"

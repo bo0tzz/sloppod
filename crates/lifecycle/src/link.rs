@@ -446,7 +446,7 @@ async fn launch_for(
                     .or_else(|| context.session.readable_repo_for(repo))
             })
             .map(|grant| Repo {
-                clone_url: format!("https://github.com/{}.git", grant.repo),
+                clone_url: sloppod_contracts::clone_url(&state.config.git_base, grant.repo),
                 branch: grant.branch.map(str::to_owned),
                 path: REPO_DIR.to_owned(),
                 commit: context

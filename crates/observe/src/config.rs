@@ -168,6 +168,24 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_GITHUB_API", hide = true)]
     pub github_api: Option<String>,
 
+    /// The git host the repositories sessions are given are cloned from
+    /// ([`sloppod_contracts::clone_url`]), for end-to-end tests: dev/e2e.sh points it at a fake (`dev/mock-model.js`,
+    /// which serves a repository over dumb HTTP), so a run installs tools from a repository of its own.
+    #[arg(
+        long,
+        env = "SLOPPOD_GIT_BASE",
+        default_value = "https://github.com",
+        hide = true
+    )]
+    pub git_base: String,
+
+    /// Pods sessions reach besides the runtime's, for an end-to-end test whose fake host is one of the deployment's
+    /// pods: a JSON list of `{"namespace", "labels", "port"}`, e.g.
+    /// `[{"namespace": "sloppod", "labels": {"app": "mock-model"}, "port": 8000}]`. Unset, sessions reach only the
+    /// runtime's pods.
+    #[arg(long, env = "SLOPPOD_EGRESS_PODS", hide = true)]
+    pub egress_pods: Option<String>,
+
     /// The runtime's address outside the cluster, `https` (ADR 21, 2026-12-08), e.g. `https://sloppod.example.com`.
     /// Signing in to an MCP server that only takes OAuth needs it: the client ID metadata document is served at
     /// `<public_url>/oauth/client` and the sign-in comes back to `<public_url>/oauth/callback`. It's never taken from a

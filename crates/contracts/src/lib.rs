@@ -278,6 +278,13 @@ pub fn same_repo(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
+/// The URL a session clones `repo` from, on the git host `base` (`SLOPPOD_GIT_BASE`): GitHub's, or a fake one an
+/// end-to-end test's mock serves. Every clone URL a session is given is built here, so one place decides what a
+/// session's checkout comes from.
+pub fn clone_url(base: &str, repo: &str) -> String {
+    format!("{}/{repo}.git", base.trim_end_matches('/'))
+}
+
 /// Whether `repo` is shaped like a GitHub repository, `owner/name`, in the characters GitHub allows: safe to put in a
 /// URL or a path as it is.
 pub fn is_repo_name(repo: &str) -> bool {
@@ -1251,6 +1258,19 @@ mod repo_tests {
         ] {
             assert!(!is_repo_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_clone_url_is_the_repository_on_the_deployments_git_host() {
+        assert_eq!(
+            clone_url("https://github.com", "o/r"),
+            "https://github.com/o/r.git"
+        );
+        // A base with a trailing slash is one URL, not two.
+        assert_eq!(
+            clone_url("http://mock-git:8000/", "o/r"),
+            "http://mock-git:8000/o/r.git"
+        );
     }
 
     #[test]
