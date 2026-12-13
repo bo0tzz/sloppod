@@ -12,6 +12,9 @@ use crate::pods::SESSION_LABEL;
 pub use crate::pods::pod_labels;
 use crate::policies::SESSION_KEY;
 use crate::session::{ParkError, WakeFor};
+use sloppod_base::api_error::ErrorKind;
+use sloppod_session::agent::RpcError;
+use sloppod_session::handle::Call;
 use uuid::Uuid;
 
 use crate::{AppState, db};
@@ -670,12 +673,14 @@ async fn delete_shown(state: &AppState, session: Uuid) -> anyhow::Result<()> {
 }
 
 /// Parks a session (ADR 5): its pod ends, and its volume, transcript, branch, grants and keys stay. `why` is recorded
-/// with the event.
-pub async fn park(
-    state: &AppState,
-    session: &db::SessionRow,
-    why: &'static str,
-) -> Result<(), ParkError> {
+/// with the event. At the session's owner, if that's another replica (ADR 38).
+pub async fn park(state: &AppState, session: &db::SessionRow, why: &str) -> Result<(), ParkError> {
+    if park_at_owner(state, session.id, why, false)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
     state
         .hub
         .park(session.id, || suspend(state, session.id, why))
@@ -688,15 +693,58 @@ pub async fn park(
 pub async fn park_quiet(
     state: &AppState,
     session: &db::SessionRow,
-    why: &'static str,
+    why: &str,
 ) -> Result<bool, ParkError> {
+    if let Some(parked) = park_at_owner(state, session.id, why, true).await? {
+        return Ok(parked);
+    }
     state
         .hub
         .park_quiet(session.id, || suspend(state, session.id, why))
         .await
 }
 
-async fn suspend(state: &AppState, id: Uuid, why: &'static str) -> anyhow::Result<()> {
+/// Parks session `id` at its owner if that's another replica, saying whether it parked it; `None` when it's for this
+/// replica to park.
+async fn park_at_owner(
+    state: &AppState,
+    id: Uuid,
+    why: &str,
+    quiet: bool,
+) -> Result<Option<bool>, ParkError> {
+    let parked = state
+        .hub
+        .forward(id, || Call::Park {
+            why: why.to_owned(),
+            quiet,
+        })
+        .await
+        .map_err(park_error_from_rpc)?;
+    Ok(parked.map(|parked| parked.as_bool().unwrap_or(false)))
+}
+
+/// A [`ParkError`] as it crosses the peer link (ADR 38).
+pub fn park_error_to_rpc(e: ParkError) -> RpcError {
+    let (kind, why) = match &e {
+        ParkError::InTurn => (ErrorKind::Conflict, "in_turn"),
+        ParkError::Stopped => (ErrorKind::Conflict, "stopped"),
+        ParkError::Failed(_) => (ErrorKind::Unavailable, "failed"),
+    };
+    let mut rpc = RpcError::of(kind, format!("{e:#}"));
+    rpc.data = Some(json!({"park": why}));
+    rpc
+}
+
+/// A [`ParkError`] that came back over the peer link, or a failure to reach the owner.
+fn park_error_from_rpc(e: RpcError) -> ParkError {
+    match e.data.as_ref().and_then(|d| d["park"].as_str()) {
+        Some("in_turn") => ParkError::InTurn,
+        Some("stopped") => ParkError::Stopped,
+        _ => ParkError::Failed(anyhow::anyhow!(e.message)),
+    }
+}
+
+async fn suspend(state: &AppState, id: Uuid, why: &str) -> anyhow::Result<()> {
     state.placement.suspend(&id.to_string()).await?;
     state.events.emit(id, crate::events::parked(why));
     trace_stretch(state, id, "parked", Some(why)).await;
@@ -710,12 +758,7 @@ async fn suspend(state: &AppState, id: Uuid, why: &'static str) -> anyhow::Resul
 
 /// Ends the session's active stretch, as its pod went (`parked`, with why, or `stopped`), and writes it as a span
 /// from when the pod came up (#487).
-async fn trace_stretch(
-    state: &AppState,
-    id: Uuid,
-    end: &'static str,
-    parked: Option<&'static str>,
-) {
+async fn trace_stretch(state: &AppState, id: Uuid, end: &'static str, parked: Option<&str>) {
     state.traces.start_ended(id, end);
     let (started, woken) = match db::end_stretch(&state.db, id).await {
         Ok(Some(stretch)) => stretch,
@@ -731,7 +774,7 @@ async fn trace_stretch(
             .attribute("sloppod.session.end", end);
     if let Some(why) = parked {
         span = span
-            .attribute("sloppod.park.why", why)
+            .attribute("sloppod.park.why", why.to_owned())
             .attribute("sloppod.session.finished", why == "finished");
     }
     state.traces.finished_about(id, span);
@@ -1159,6 +1202,39 @@ enum By {
     Preview,
 }
 
+impl By {
+    const ALL: [By; 4] = [By::Hand, By::News, By::OwnWork, By::Preview];
+
+    /// Its name on the peer link (`Call::Wake`).
+    fn name(self) -> &'static str {
+        match self {
+            By::Hand => "hand",
+            By::News => "news",
+            By::OwnWork => "own_work",
+            By::Preview => "preview",
+        }
+    }
+}
+
+/// Wakes session `id` as another replica asked, forwarding it here as the session's owner (ADR 38): `how` is the
+/// [`By`] it was asked as, and `login` a preview's login for a wake from a preview. Whether it woke it.
+pub async fn wake_forwarded(
+    state: &AppState,
+    id: Uuid,
+    why: &str,
+    how: &str,
+    login: Option<sloppod_db::previews::Login>,
+) -> anyhow::Result<bool> {
+    let by = By::ALL
+        .into_iter()
+        .find(|by| by.name() == how)
+        .ok_or_else(|| anyhow::anyhow!("no such way to wake a session: {how}"))?;
+    let Some(session) = db::get_session(&state.db, id).await? else {
+        anyhow::bail!("the session is gone");
+    };
+    wake_as(state, &session, why, by, login.as_ref()).await
+}
+
 /// Whether a wake `by` gets past autopilot's hold (ADR 32). Once its run has ended, only the owner or the next run wakes
 /// a session, and news waits for then; but news about its own work (a pull request it opened or set to merge, its
 /// proposal decided) wakes it anyway (the note of 2026-12-10), and the session stays held. Asked once the session is
@@ -1185,6 +1261,19 @@ async fn wake_as(
     by: By,
     login: Option<&sloppod_db::previews::Login>,
 ) -> anyhow::Result<bool> {
+    // At the session's owner, if that's another replica (ADR 38).
+    let forwarded = state
+        .hub
+        .forward(session.id, || Call::Wake {
+            why: why.to_owned(),
+            how: by.name().to_owned(),
+            login: login.cloned(),
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!(e.message))?;
+    if let Some(woke) = forwarded {
+        return Ok(woke.as_bool().unwrap_or(false));
+    }
     let news = matches!(by, By::News | By::OwnWork);
     let requested = chrono::Utc::now();
     // An archived one is resumed by the owner or a message, not by news (ADR 25); the news waits for then. A preview

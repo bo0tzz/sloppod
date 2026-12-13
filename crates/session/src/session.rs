@@ -327,6 +327,26 @@ enum Tell {
     OwnWork,
 }
 
+impl From<Tell> for crate::handle::TellKind {
+    fn from(tell: Tell) -> Self {
+        match tell {
+            Tell::Info => Self::Info,
+            Tell::Act => Self::Act,
+            Tell::OwnWork => Self::OwnWork,
+        }
+    }
+}
+
+impl From<crate::handle::TellKind> for Tell {
+    fn from(tell: crate::handle::TellKind) -> Self {
+        match tell {
+            crate::handle::TellKind::Info => Self::Info,
+            crate::handle::TellKind::Act => Self::Act,
+            crate::handle::TellKind::OwnWork => Self::OwnWork,
+        }
+    }
+}
+
 /// How a notice gets to the agent.
 enum Delivery {
     /// Queued for the agent to be up; what to wake the session for, if anything.
@@ -1027,7 +1047,7 @@ struct Ownership {
 }
 
 pub struct Hub {
-    store: Arc<dyn SessionStore>,
+    pub(crate) store: Arc<dyn SessionStore>,
     /// Why the cluster can't place each session pod it can't place, in words (`room::check`).
     unschedulable: StdMutex<HashMap<Uuid, String>>,
     waker: StdMutex<Option<Waker>>,
@@ -1058,6 +1078,8 @@ pub struct Hub {
     /// This process as one of the runtime's replicas (ADR 38), which the live fields it stores are good for as long
     /// as it lives; `None` (tests) stores them with no replica, good for as long as they're there.
     replica: StdMutex<Option<Uuid>>,
+    /// How calls reach the replica that owns a session, when that's another (ADR 38); `None` runs every call here.
+    pub(crate) peers: StdMutex<Option<crate::handle::Peers>>,
     /// What dropped entries stored of their sessions' live fields that's still to be cleared, by the version they last
     /// stored ([`Hub::drop_quiet`]).
     uncleared: Arc<StdMutex<HashMap<Uuid, i64>>>,
@@ -1174,6 +1196,7 @@ impl Hub {
             touched: broadcast::channel(256).0,
             fanout: StdMutex::default(),
             replica: StdMutex::default(),
+            peers: StdMutex::default(),
             uncleared: Arc::default(),
             now: StdMutex::default(),
             #[cfg(test)]
@@ -1194,7 +1217,7 @@ impl Hub {
         self.live(id).fields()
     }
 
-    fn replica(&self) -> Option<Uuid> {
+    pub(crate) fn replica(&self) -> Option<Uuid> {
         *self.replica.lock().expect("hub lock")
     }
 
@@ -1471,6 +1494,17 @@ impl Hub {
     /// hasn't yet; `None` for a hub that isn't one of the runtime's replicas (tests), whose writes aren't fenced. A
     /// session whose stored state its entry has yet to load ([`Hub::claim`]) is written only by the load.
     async fn fence(&self, id: Uuid, lease: &Mutex<Lease>) -> Result<Option<Fence>, Unfenced> {
+        self.fence_taking(id, lease, true).await
+    }
+
+    /// [`Hub::fence`], taking the session over from another live replica that holds it if `take_over`, else failing
+    /// with [`OWNED_ELSEWHERE`](crate::handle::OWNED_ELSEWHERE).
+    async fn fence_taking(
+        &self,
+        id: Uuid,
+        lease: &Mutex<Lease>,
+        take_over: bool,
+    ) -> Result<Option<Fence>, Unfenced> {
         let Some(replica) = self.replica() else {
             return Ok(None);
         };
@@ -1497,7 +1531,7 @@ impl Hub {
             Lease::Unclaimed => {
                 let before = self.owning().map_err(Unfenced::Failed)?;
                 let epoch = self
-                    .claim_lease(id, replica)
+                    .claim_lease(id, replica, take_over)
                     .await
                     .map_err(Unfenced::Failed)?;
                 // Stepping down meanwhile suspended the entries' leases it could; this claim installs nothing, and the
@@ -1541,13 +1575,17 @@ impl Hub {
         Ok(ownership.generation)
     }
 
-    /// Claims session `id`'s lease for `replica`, taking it over if another live replica holds it. Until replicas
-    /// forward calls to a session's owner (ADR 38, step 4), each acts on the sessions it's asked about as the only
-    /// runtime did, as a supervisor that can't be redirected is owned where it links; the one it took the session from
-    /// finds its lease stale at its next write, and drops the session.
-    async fn claim_lease(&self, id: Uuid, replica: Uuid) -> sqlx::Result<i64> {
+    /// Claims session `id`'s lease for `replica`. If another live replica holds it, a call that found no owner
+    /// ([`Hub::handle`]) fails with [`OWNED_ELSEWHERE`](crate::handle::OWNED_ELSEWHERE), to be forwarded to it instead;
+    /// otherwise (`take_over`) the session is taken over, as a supervisor that can't be redirected is owned where it
+    /// links, and writes that reach a session outside [`Hub::handle`] are made where they're made. The one it took the
+    /// session from finds its lease stale at its next write, and drops the session.
+    async fn claim_lease(&self, id: Uuid, replica: Uuid, take_over: bool) -> sqlx::Result<i64> {
         if let Some(epoch) = self.store.claim_session(id, replica).await? {
             return Ok(epoch);
+        }
+        if !take_over {
+            return Err(sqlx::Error::Protocol(crate::handle::OWNED_ELSEWHERE.into()));
         }
         let epoch = self
             .store
@@ -1617,12 +1655,40 @@ impl Hub {
 
     /// Claims session `id` for this replica (ADR 38), as its supervisor links, taking it over if another holds it. An
     /// entry made now, or one of a session this replica dropped, loads what the session left in the store, as a runtime
-    /// does for every session at startup: its usage limit, its queue and its questions. Two claims load it once, and
-    /// nothing else writes the session meanwhile. On an error the load is left for the next claim.
+    /// does for every session at startup: its usage limit, its queue and its questions. So does one that has never held
+    /// the session while another replica held it last: it was made by a read here, and the other replica may have kept
+    /// state since. Two claims load it once, and nothing else writes the session meanwhile. On an error the load is
+    /// left for the next claim.
     pub async fn claim(self: &Arc<Self>, id: Uuid) -> sqlx::Result<()> {
-        if self.replica().is_none() {
-            return Ok(());
+        self.claim_taking(id, true).await
+    }
+
+    /// [`Hub::claim`] for a call that found no other owner ([`Hub::handle`]): fails with
+    /// [`OWNED_ELSEWHERE`](crate::handle::OWNED_ELSEWHERE) rather than taking the session over from a replica that
+    /// claimed it meanwhile.
+    pub(crate) async fn claim_for_call(self: &Arc<Self>, id: Uuid) -> sqlx::Result<()> {
+        self.claim_taking(id, false).await
+    }
+
+    /// Whether this replica holds session `id`'s lease, as far as its entry knows (its writes find out if it's stale),
+    /// and its entry has loaded what the session left in the store: a call that comes while a claim is loading it
+    /// claims it too ([`Hub::claim`]), which waits for the load. Calls the load makes itself, such as the wake for
+    /// what it put back in the queue, run here.
+    pub(crate) async fn holds(&self, id: Uuid) -> bool {
+        if LOADING.try_with(|loading| *loading == id).unwrap_or(false) {
+            return true;
         }
+        let Some(live) = self.existing(id) else {
+            return false;
+        };
+        matches!(*live.lease.lock().await, Lease::Held(_))
+            && !self.unloaded.lock().expect("hub lock").contains(&id)
+    }
+
+    async fn claim_taking(self: &Arc<Self>, id: Uuid, take_over: bool) -> sqlx::Result<()> {
+        let Some(me) = self.replica() else {
+            return Ok(());
+        };
         let (live, new) = {
             // Made and marked unloaded at once, so nothing writes the new entry before it has loaded.
             let sessions = self.sessions.lock().expect("hub lock");
@@ -1634,10 +1700,23 @@ impl Hub {
             (self.live(id), new)
         };
         let _loading = live.loading.lock().await;
-        let unloaded = self.unloaded.lock().expect("hub lock").contains(&id);
+        let mut unloaded = self.unloaded.lock().expect("hub lock").contains(&id);
+        // An entry that never held the session, of one another replica held last.
+        let mut foreign = false;
+        if !unloaded && *live.lease.lock().await == Lease::Unclaimed {
+            foreign = self
+                .store
+                .session_holder(id)
+                .await?
+                .is_some_and(|holder| holder != Some(me));
+            if foreign {
+                self.unloaded.lock().expect("hub lock").insert(id);
+                unloaded = true;
+            }
+        }
         let claimed = LOADING
             .scope(id, async {
-                self.fence(id, &live.lease)
+                self.fence_taking(id, &live.lease, take_over)
                     .await
                     .map_err(|unfenced| match unfenced {
                         Unfenced::Lost => not_owner(),
@@ -1653,7 +1732,8 @@ impl Hub {
                 Ok(())
             })
             .await;
-        if claimed.is_ok() && unloaded {
+        // One marked only as it found another replica held it last is left as it was, unloaded only if it's claimed.
+        if (claimed.is_ok() && unloaded) || (claimed.is_err() && foreign) {
             self.unloaded.lock().expect("hub lock").remove(&id);
         }
         if claimed.is_err() && new {
@@ -3410,6 +3490,42 @@ impl Hub {
         result: Result<Value, RpcError>,
         by: &str,
     ) {
+        // The UI took `pid` from this replica's hub: an `ask_user` question it shows goes to the owner by the question's
+        // own id, as the owner may number it otherwise.
+        let question = match self.existing(id) {
+            Some(live) => {
+                live.state
+                    .lock()
+                    .await
+                    .permissions
+                    .get(&pid)
+                    .and_then(|p| match &p.asker {
+                        Asker::Tool { key, .. } => Some(*key),
+                        _ => None,
+                    })
+            }
+            None => None,
+        };
+        let forwarded = self
+            .forward(id, || {
+                let (result, error) = match &result {
+                    Ok(answer) => (Some(answer.clone()), None),
+                    Err(e) => (None, serde_json::to_value(e).ok()),
+                };
+                crate::handle::Call::Answer {
+                    request: pid,
+                    question,
+                    result,
+                    error,
+                    by: by.to_owned(),
+                }
+            })
+            .await;
+        match forwarded {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(e) => tracing::warn!(session = %id, error = %e, "answering at the session's owner"),
+        }
         let permission = {
             let live = self.live(id);
             let mut state = live.state.lock().await;
@@ -4060,6 +4176,20 @@ impl Hub {
         turns_ended: Option<u64>,
         text: String,
     ) -> bool {
+        let forwarded = self
+            .forward(id, || crate::handle::Call::NotifyWhenIdle {
+                turns_ended,
+                text: text.clone(),
+            })
+            .await;
+        match forwarded {
+            Ok(Some(sent)) => return sent.as_bool().unwrap_or(false),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "telling the session at its owner");
+                return false;
+            }
+        }
         let notice = notice_queued(&text);
         let (agent, held) = {
             let live = self.live(id);
@@ -4138,6 +4268,20 @@ impl Hub {
     /// read and telling afterwards would let a park take the agent away in between, leaving the notice queued behind
     /// the parked session, which its next start would then wake for.
     pub async fn notify_or_record(self: &Arc<Self>, id: Uuid, title: &str, text: String) -> bool {
+        let forwarded = self
+            .forward(id, || crate::handle::Call::NotifyOrRecord {
+                title: title.to_owned(),
+                text: text.clone(),
+            })
+            .await;
+        match forwarded {
+            Ok(Some(told)) => return told.as_bool().unwrap_or(false),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "telling the session at its owner");
+                return false;
+            }
+        }
         let live = self.live(id);
         let _transition = live.transition.lock().await;
         match self.store.get_session(id).await {
@@ -4263,6 +4407,19 @@ impl Hub {
             .await
     }
 
+    /// A notice forwarded from another replica ([`crate::handle::Call::Tell`]).
+    pub(crate) async fn tell_kind(
+        self: &Arc<Self>,
+        id: Uuid,
+        text: String,
+        summary: Option<String>,
+        tell: crate::handle::TellKind,
+        receipt: Option<&Receipt>,
+    ) -> bool {
+        self.tell_once(id, text, summary, tell.into(), receipt)
+            .await
+    }
+
     async fn tell_once(
         self: &Arc<Self>,
         id: Uuid,
@@ -4271,6 +4428,23 @@ impl Hub {
         tell: Tell,
         receipt: Option<&Receipt>,
     ) -> bool {
+        // Told where the session lives (ADR 38). One that can't reach it isn't kept, for its producer to try again.
+        let forwarded = self
+            .forward(id, || crate::handle::Call::Tell {
+                text: text.clone(),
+                summary: summary.clone(),
+                tell: tell.into(),
+                receipt: receipt.map(crate::handle::WireReceipt::from),
+            })
+            .await;
+        match forwarded {
+            Ok(Some(kept)) => return kept.as_bool().unwrap_or(false),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "telling the session at its owner");
+                return false;
+            }
+        }
         let act = tell != Tell::Info;
         let mut notice = notice_queued(&text);
         notice.own_work = tell == Tell::OwnWork;
@@ -4883,6 +5057,17 @@ impl Hub {
 
     /// Cancels the running turn; `by` says who did, for the log.
     pub async fn cancel(self: &Arc<Self>, id: Uuid, by: &str) {
+        // A cancel that can't reach the session's owner is made here, where it does nothing worse than nothing.
+        match self
+            .forward(id, || crate::handle::Call::Cancel { by: by.to_owned() })
+            .await
+        {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "cancelling at the session's owner")
+            }
+        }
         {
             let live = self.live(id);
             let mut state = live.state.lock().await;
@@ -5175,7 +5360,19 @@ impl Hub {
 
     /// Shows the user questions from the agent's `ask_user` tool, without the agent waiting: the answer reaches it
     /// as a notice.
-    pub async fn ask(&self, id: Uuid, questions: Value) -> Result<Uuid, String> {
+    pub async fn ask(self: &Arc<Self>, id: Uuid, questions: Value) -> Result<Uuid, String> {
+        let forwarded = self
+            .forward(id, || crate::handle::Call::Ask {
+                questions: questions.clone(),
+            })
+            .await
+            .map_err(crate::handle::question_refusal)?;
+        if let Some(key) = forwarded {
+            return key
+                .as_str()
+                .and_then(|k| k.parse().ok())
+                .ok_or_else(|| "the session's owner kept the question, but didn't say how".into());
+        }
         let params = crate::questions::elicitation(&questions, &id.to_string())?;
         let key = Uuid::new_v4();
         self.store
@@ -5196,7 +5393,22 @@ impl Hub {
     /// The agent takes back a question it asked with `ask_user` that no longer applies, saying why: it closes for the
     /// user, stops counting as waiting, and is kept out of the restart's restore; the chat says it was withdrawn. The
     /// agent is told nothing: it did this itself, and nothing answers it.
-    pub async fn withdraw_question(&self, id: Uuid, key: Uuid, reason: &str) -> Result<(), String> {
+    pub async fn withdraw_question(
+        self: &Arc<Self>,
+        id: Uuid,
+        key: Uuid,
+        reason: &str,
+    ) -> Result<(), String> {
+        let forwarded = self
+            .forward(id, || crate::handle::Call::WithdrawQuestion {
+                key,
+                reason: reason.to_owned(),
+            })
+            .await
+            .map_err(crate::handle::question_refusal)?;
+        if forwarded.is_some() {
+            return Ok(());
+        }
         let live = self.live(id);
         let open = |state: &LiveState| {
             state
@@ -5266,6 +5478,18 @@ impl Hub {
 
     /// Shows one of session `id`'s unanswered questions again ([`Hub::restore_questions`]).
     async fn restore_question(&self, id: Uuid, key: Uuid, questions: Value) {
+        // Shown already: by startup's restore, before the entry loaded what its session left on its first claim.
+        let shown = self
+            .live(id)
+            .state
+            .lock()
+            .await
+            .permissions
+            .values()
+            .any(|p| matches!(&p.asker, Asker::Tool { key: shown, .. } if *shown == key));
+        if shown {
+            return;
+        }
         match crate::questions::elicitation(&questions, &id.to_string()) {
             Ok(params) => self.show_question(id, key, questions, params).await,
             Err(e) => tracing::warn!(session = %id, error = %e, "restoring a question"),
@@ -5705,13 +5929,42 @@ impl Hub {
         .await
     }
 
+    /// The number this hub showed `ask_user` question `key` of session `id` under, while it's open.
+    pub(crate) async fn question_request(&self, id: Uuid, key: Uuid) -> Option<u64> {
+        let live = self.existing(id)?;
+        let state = live.state.lock().await;
+        state
+            .permissions
+            .iter()
+            .find_map(|(pid, p)| match &p.asker {
+                Asker::Tool { key: shown, .. } if *shown == key => Some(*pid),
+                _ => None,
+            })
+    }
+
+    /// Restarts the agent in its running turn, at the session's owner (ADR 38); why not, if it can't.
+    pub async fn restart_turn(self: &Arc<Self>, id: Uuid, notice: String) -> Result<(), String> {
+        let forwarded = self
+            .forward(id, || crate::handle::Call::RestartTurn {
+                notice: notice.clone(),
+            })
+            .await
+            .map_err(|e| e.message)?;
+        if forwarded.is_some() {
+            return Ok(());
+        }
+        self.restart_turn_here(id, notice)
+            .await
+            .map_err(str::to_owned)
+    }
+
     /// Restarts the agent in its pod in the middle of its turn, as its owner asks when it has gone quiet: one that has
     /// stopped answering may not take a cancel either. The agent loads the session again and is told `notice`; the
     /// turn's messages go to it again, as after a runtime restart, since it may not have taken them. Refused, with why,
     /// without a running turn, an agent whose supervisor restarts it, or a count from that supervisor of none of the
     /// agent's commands running: the supervisor stops only the agent's own process, and a command it leaves behind
     /// would go on beside the next agent.
-    pub async fn restart_turn(&self, id: Uuid, notice: String) -> Result<(), &'static str> {
+    async fn restart_turn_here(&self, id: Uuid, notice: String) -> Result<(), &'static str> {
         let live = self.live(id);
         let mut state = live.state.lock().await;
         if !state.turn_running {

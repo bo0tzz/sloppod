@@ -153,6 +153,12 @@ pub trait SessionStore: Send + Sync {
     async fn reclaim_session(&self, id: Uuid, fence: Fence) -> sqlx::Result<Option<i64>>;
     /// Releases session `id`'s lease if `fence` is still it (`owners::release`).
     async fn release_session(&self, id: Uuid, fence: Fence) -> sqlx::Result<bool>;
+    /// The live replica that owns session `id`, and the address it registered (`owners::owner_at`); `None` when
+    /// nobody does.
+    async fn session_owner(&self, id: Uuid) -> sqlx::Result<Option<(Uuid, Option<String>)>>;
+    /// Who held session `id`'s lease last, alive or not, if it has ever been claimed: `Some(None)` once it was
+    /// released (`owners::holder`).
+    async fn session_holder(&self, id: Uuid) -> sqlx::Result<Option<Option<Uuid>>>;
     /// The session's first message as prompt blocks, until a turn has started with it.
     async fn pending_prompt(&self, id: Uuid) -> sqlx::Result<Option<Vec<Value>>>;
     /// Forgets the session's first message, once a turn has started with it.
@@ -403,6 +409,14 @@ impl SessionStore for PgStore {
 
     async fn release_session(&self, id: Uuid, fence: Fence) -> sqlx::Result<bool> {
         crate::owners::release(&self.0, id, fence).await
+    }
+
+    async fn session_owner(&self, id: Uuid) -> sqlx::Result<Option<(Uuid, Option<String>)>> {
+        crate::owners::owner_at(&self.0, id).await
+    }
+
+    async fn session_holder(&self, id: Uuid) -> sqlx::Result<Option<Option<Uuid>>> {
+        crate::owners::holder(&self.0, id).await
     }
 
     async fn save_question(&self, id: Uuid, question: Uuid, questions: &Value) -> sqlx::Result<()> {
@@ -931,6 +945,20 @@ pub mod memory {
                 }
                 _ => Ok(false),
             }
+        }
+
+        async fn session_owner(&self, id: Uuid) -> sqlx::Result<Option<(Uuid, Option<String>)>> {
+            Ok(self
+                .owners
+                .lock()
+                .unwrap()
+                .get(&id)
+                .and_then(|lease| lease.0)
+                .map(|holder| (holder, Some("memory".into()))))
+        }
+
+        async fn session_holder(&self, id: Uuid) -> sqlx::Result<Option<Option<Uuid>>> {
+            Ok(self.owners.lock().unwrap().get(&id).map(|lease| lease.0))
         }
 
         async fn save_question(

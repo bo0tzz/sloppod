@@ -6752,7 +6752,7 @@ async fn the_owner_restarts_an_agent_in_its_turn_and_it_carries_on_with_it_told_
     let mut h = Harness::ready().await;
     assert_eq!(
         h.hub.restart_turn(h.id, "restarted".into()).await,
-        Err("no turn is running")
+        Err("no turn is running".into())
     );
     let restarted = |h: &mut Harness| {
         let mut asked = false;
@@ -7731,5 +7731,116 @@ async fn a_prompt_to_an_unclaimed_session_while_the_hub_is_stepped_down_is_refus
         store.queues().await.unwrap()[0].1.len(),
         1,
         "the refused prompt isn't queued in memory either"
+    );
+}
+
+/// Hub `edge` sends calls on sessions another replica owns to `owner`, as the peer link does (ADR 38).
+fn linked(edge: &Arc<Hub>, owner: &Arc<Hub>) {
+    let owner = Arc::downgrade(owner);
+    edge.set_peers(Arc::new(move |_, id, call| {
+        let owner = owner.upgrade().expect("owner");
+        Box::pin(async move { owner.serve(id, call).await })
+    }));
+}
+
+#[tokio::test]
+async fn the_owner_restarts_an_agent_in_its_turn_asked_on_another_replica() {
+    let mut h = Harness::ready().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    h.hub.set_replica(a);
+    h.hub.claim(h.id).await.unwrap();
+    let edge = replica_hub(&h.store, b);
+    linked(&edge, &h.hub);
+    let turn = h.prompt("Build it");
+    h.next().await;
+    h.agent.allow_restart();
+    h.agent.allow_restart_in_turn();
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    h.hub.set_now(
+        START.parse::<chrono::DateTime<chrono::Utc>>().unwrap() + chrono::TimeDelta::seconds(30),
+    );
+
+    // The edge has no turn of the session's; the owner, which has, restarts its agent.
+    assert_eq!(edge.restart_turn(h.id, "restarted".into()).await, Ok(()));
+    let mut asked = false;
+    while let Ok(message) = h.to_agent.try_recv() {
+        asked |= matches!(message, ToSupervisor::RestartInTurn);
+    }
+    assert!(
+        asked,
+        "the owner's supervisor wasn't asked to restart the agent"
+    );
+    assert_eq!(edge.entries(), 0, "the edge holds nothing of the session");
+    drop(turn);
+}
+
+#[tokio::test]
+async fn a_call_that_comes_while_a_claim_loads_the_session_waits_for_the_load() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    store.add_session(SessionRow::for_test(id, "dev"));
+    // The replica that held it last kept a message, which loading it wakes the session for.
+    store.queues.lock().unwrap().insert(
+        id,
+        vec![json!({"id": Uuid::new_v4(), "blocks": [{"type": "text", "text": "Kept elsewhere"}], "notice": false, "seq": 1})],
+    );
+    let hub = replica_hub(&store, Uuid::new_v4());
+    hub.set_peers(Arc::new(|_, _, _| {
+        Box::pin(async { panic!("nobody else owns the session") })
+    }));
+    let (reached, release) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let (r, l) = (reached.clone(), release.clone());
+    hub.set_waker(Arc::new(move |_, why| {
+        let (r, l) = (r.clone(), l.clone());
+        Box::pin(async move {
+            // Only the load's wake for the message it put back is held up.
+            if why == WakeFor::Message {
+                r.notify_one();
+                l.notified().await;
+            }
+            Ok(())
+        })
+    }));
+
+    let first = tokio::spawn({
+        let hub = hub.clone();
+        async move { hub.notify(id, "sloppod: first".into()).await }
+    });
+    reached.notified().await;
+    let second = tokio::spawn({
+        let hub = hub.clone();
+        async move { hub.notify_info(id, "sloppod: second".into()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!second.is_finished(), "a call ran before the load ended");
+    release.notify_one();
+    assert!(first.await.unwrap());
+    assert!(
+        second.await.unwrap(),
+        "the second call's notice wasn't kept"
+    );
+
+    let kept: Vec<String> = store.queues.lock().unwrap()[&id]
+        .iter()
+        .map(|q| {
+            q["blocks"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(kept.len(), 3, "{kept:?}");
+    assert_eq!(
+        kept.iter().filter(|t| t.contains("second")).count(),
+        1,
+        "{kept:?}"
+    );
+    assert_eq!(
+        kept.iter().filter(|t| t.contains("Kept elsewhere")).count(),
+        1,
+        "{kept:?}"
     );
 }

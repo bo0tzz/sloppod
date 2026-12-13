@@ -67,6 +67,8 @@ sqlx.workspace = true
 tar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
 tower-http.workspace = true
@@ -91,4 +93,3 @@ sloppod-state = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["test-util"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 wat.workspace = true
-tokio-tungstenite.workspace = true

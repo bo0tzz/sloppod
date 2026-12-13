@@ -117,4 +117,31 @@ impl Ca {
         let cert = params.signed_by(&key, &issuer)?;
         Ok((cert.pem(), key.serialize_pem()))
     }
+
+    /// A certificate for one end of the peer link between the runtime's replicas (ADR 38), as (cert PEM, key PEM): for
+    /// `name` (`sloppod_protocol::peer::SERVER_NAME`), good for both serving and dialling, so each replica proves
+    /// itself to the other. Only the runtime holds the CA's key, so only its replicas can have one.
+    pub fn issue_peer(&self, name: &str) -> anyhow::Result<(String, String)> {
+        let issuer = Issuer::new(ca_params(), &self.key);
+        let key = KeyPair::generate()?;
+        let mut params = CertificateParams::new(vec![name.to_owned()])?;
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "sloppod runtime peer");
+        // Made anew each start, and only ever seen by the other replicas.
+        params.not_before = rcgen::date_time_ymd(2026, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2036, 1, 1);
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let cert = params.signed_by(&key, &issuer)?;
+        Ok((cert.pem(), key.serialize_pem()))
+    }
+
+    /// A CA of its own, kept nowhere, for tests.
+    pub fn ephemeral() -> anyhow::Result<Self> {
+        Ok(Self::generate("test")?.0)
+    }
 }
