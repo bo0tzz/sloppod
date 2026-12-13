@@ -1703,8 +1703,8 @@ where
 
 /// What a merge watch does at its next check.
 enum Turn {
-    /// Checks, and acts on GitHub, under the watch's lock.
-    Go(Held),
+    /// Checks, and acts on GitHub, under the watch's lock, as a step a stopping replica lets finish.
+    Go((Held, claims::Step)),
     /// Waits for the next check: the database couldn't say.
     Skip,
     /// Stops: another replica took the watch over, or it's no longer to be watched (another worker ended it).
@@ -1736,7 +1736,7 @@ async fn turn(db: &sqlx::PgPool, locks: &Locks, kind: &'static str, id: Uuid, cl
         Ok::<_, sqlx::Error>(watched.then_some(lock))
     };
     match checked.await {
-        Ok(Some(lock)) => Turn::Go(lock),
+        Ok(Some(lock)) => Turn::Go((lock, claims::step())),
         Ok(None) => Turn::Stop,
         Err(e) => {
             tracing::warn!(proposal = %id, error = %e, "checking a merge watch's claim");

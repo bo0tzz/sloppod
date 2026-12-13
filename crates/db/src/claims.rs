@@ -371,9 +371,23 @@ impl Watches {
         let db = db.clone();
         Some(tokio::spawn(async move {
             let _running = running;
-            tokio::select! {
-                () = watch(claim) => {}
-                () = stopped(replica) => {}
+            let steps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let watching = STEPS.scope(steps.clone(), watch(claim));
+            tokio::pin!(watching);
+            let ended = tokio::select! {
+                () = &mut watching => true,
+                () = stopped(replica) => false,
+            };
+            // Stopping, it lets a step under way ([`step`]) finish first, under its lock and claim: one cut off halfway
+            // could leave a call to GitHub in flight as the next replica takes the watch over. It holds the replica's
+            // stop as long as it takes; past the stop's wait, the claim isn't let go, and lapses with the replica.
+            if !ended {
+                while steps.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                    tokio::select! {
+                        () = &mut watching => break,
+                        () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+                    }
+                }
             }
             let_go(&db, kind, &key, claim).await;
             drop(working);
@@ -383,6 +397,35 @@ impl Watches {
     /// Whether the watch of row `id` under `kind` runs here.
     pub fn running(&self, kind: &'static str, id: Uuid) -> bool {
         self.0.lock().unwrap().contains(&(kind, id))
+    }
+}
+
+tokio::task_local! {
+    /// The steps under way of the watch this task runs ([`Watches::start`]).
+    static STEPS: std::sync::Arc<std::sync::atomic::AtomicUsize>;
+}
+
+/// A step of a watch ([`Watches::start`]) acting on its row, until it's dropped: a replica that stops lets it finish
+/// before the watch goes. Outside a watch it marks nothing.
+pub struct Step(Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>);
+
+/// Starts a step of the watch this task runs ([`Step`]).
+pub fn step() -> Step {
+    Step(
+        STEPS
+            .try_with(|steps| {
+                steps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                steps.clone()
+            })
+            .ok(),
+    )
+}
+
+impl Drop for Step {
+    fn drop(&mut self) {
+        if let Some(steps) = &self.0 {
+            steps.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
@@ -565,6 +608,59 @@ mod tests {
         assert_eq!(take(&db, "k", &keys(&["one"]), b).await.unwrap().len(), 1);
         // Another replica in the process isn't stopped.
         assert!(working(b).is_some());
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_stopping_replicas_watch_finishes_the_step_it_is_in(db: PgPool) {
+        let (a, b) = (replica(&db).await, replica(&db).await);
+        let id = Uuid::now_v7();
+        let (in_step, mut stepping) = tokio::sync::mpsc::unbounded_channel();
+        let (finish, finishing) = tokio::sync::oneshot::channel::<()>();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watches = std::sync::Arc::new(Watches::default());
+        let watch = watches
+            .start(&db, a, "w", id, {
+                let done = done.clone();
+                move |_| async move {
+                    let _step = step();
+                    let _ = in_step.send(());
+                    let _ = finishing.await;
+                    done.store(true, std::sync::atomic::Ordering::SeqCst);
+                    drop(_step);
+                    std::future::pending::<()>().await
+                }
+            })
+            .await
+            .expect("started");
+        stepping.recv().await.unwrap();
+
+        let stopping = tokio::spawn(stop(a, std::time::Duration::from_secs(10)));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // Mid-step, the watch goes on, and keeps its claim.
+        assert!(!watch.is_finished(), "the step under way finishes first");
+        assert!(!stopping.is_finished());
+        let key = id.to_string();
+        assert!(
+            take(&db, "w", std::slice::from_ref(&key), b)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Once the step is done, the watch goes at its next wait, and lets its claim go.
+        finish.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), watch)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(stopping.await.unwrap());
+        assert_eq!(
+            take(&db, "w", std::slice::from_ref(&key), b)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]

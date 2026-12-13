@@ -2184,26 +2184,27 @@ impl Hub {
         };
         // Writes under the lease need it while the link ends.
         drop(lease);
-        if agent.redirect(url.clone()) {
-            // What the supervisor sent before it read the redirect is recorded here, as its owner, before the lease
-            // moves: it reads no more of the agent until it links to the next owner. One that doesn't close the link
-            // in time loses it.
-            let over = |within| {
-                tokio::time::timeout(within, async {
-                    while !agent.link_over() {
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    }
-                })
-            };
-            if over(std::time::Duration::from_secs(5)).await.is_err() {
+        // What the supervisor sent before it read the redirect is recorded here, as its owner, before the lease moves: it
+        // reads no more of the agent until it links to the next owner. One that doesn't close the link in time loses it,
+        // as does one the redirect couldn't be sent on (its link was going already).
+        let over = |within| {
+            tokio::time::timeout(within, async {
+                while !agent.link_over() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+        };
+        let sent = agent.redirect(url.clone());
+        if !sent || over(std::time::Duration::from_secs(5)).await.is_err() {
+            if sent {
                 tracing::warn!(session = %id, "the supervisor didn't end its link after it was redirected; dropping it");
                 agent.drop_link();
-                // A message the link's handler is still handling may yet write: the lease stays until it's done, or until
-                // this replica exits.
-                if over(HAND_OFF_STEP).await.is_err() {
-                    tracing::warn!(session = %id, "the link's handler is still busy; keeping the session");
-                    return Ok(HandOff::Kept);
-                }
+            }
+            // A message the link's handler is still handling may yet write: the lease stays until it's done, or until this
+            // replica exits.
+            if over(HAND_OFF_STEP).await.is_err() {
+                tracing::warn!(session = %id, "the link's handler is still busy; keeping the session");
+                return Ok(HandOff::Kept);
             }
         }
         // A turn whose answer came before the link closed stores how it ended (and lets go of what it carried) under
