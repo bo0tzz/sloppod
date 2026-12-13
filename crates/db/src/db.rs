@@ -1755,17 +1755,77 @@ const HAS_UNPUSHED_WORK: &str = "exists (select 1 from jsonb_array_elements(chec
 
 /// Which parked sessions are to be archived (ADR 25), with `$1` the time they have to have been quiet since (null
 /// when archiving by time is off): one whose archiving began and didn't finish, one the owner asked to have archived,
-/// and one quiet since then that isn't pinned and whose last checkout report read every checkout and shows no work
-/// unpushed. One whose supervisor never reported is left: it may have work no report has shown, until a check takes
-/// one ([`due_for_archive_check`]), whose wake doesn't count as it being active. Not deleted ones, nor archived already.
-/// Not one with an open wait either (#72): its quiet counts from when its last wait ended.
+/// and one held by none of [`ARCHIVE_HOLDS`]. Not deleted ones, nor archived already.
 fn archive_due() -> String {
+    let free = ARCHIVE_HOLDS
+        .iter()
+        .map(|(_, held)| format!("({}) is false", held()))
+        .collect::<Vec<_>>()
+        .join(" and ");
     format!(
         "phase = 'parked' and archived_at is null and deleted_at is null and purged_at is null \
-         and (archive_started_at is not null or archive_requested_at is not null \
-           or (not pinned and {QUIET_SINCE} <= $1 and {FINAL_REPORT} \
-               and not {HAS_UNPUSHED_WORK} and not {WAITING}))"
+         and (archive_started_at is not null or archive_requested_at is not null or ({free}))"
     )
+}
+
+/// A condition on a session's row, as SQL.
+type Condition = fn() -> String;
+
+/// What holds a parked session from being archived by time, in the order [`session_storage`] names a session's hold
+/// by, each with the condition that holds it, `$1` as in [`archive_due`]. A session is free of a hold only where its
+/// condition is false, so a null holds it. Pinned; no final checkout report (one whose supervisor never reported may
+/// have work no report has shown, until a check takes one ([`due_for_archive_check`]), whose wake doesn't count as it
+/// being active); work not pushed; an open wait (#72); not quiet since `$1`, its quiet counting from when its last
+/// wait ended.
+const ARCHIVE_HOLDS: [(&str, Condition); 7] = [
+    ("pinned", || "pinned".to_owned()),
+    ("never_reported", || "checkouts is null".to_owned()),
+    ("incomplete", || "not checkouts_complete".to_owned()),
+    ("not_final", || "not checkouts_final".to_owned()),
+    ("unpushed", || HAS_UNPUSHED_WORK.to_owned()),
+    ("waiting", || WAITING.to_owned()),
+    ("quiet", || format!("not ({QUIET_SINCE} <= $1)")),
+];
+
+/// What a session's volume holds, as last reported, and why it's still there: one row per phase and hold, with the
+/// sessions in it and their volumes' provisioned and used bytes (none for those without a disk report, counted
+/// apart). Every session whose volume isn't gone (archived, removed or purged). Its hold is `deleted` for a deleted
+/// one waiting to be purged, `none` for one that isn't parked, `archiving` for one whose archiving began or was
+/// asked for, the first of [`ARCHIVE_HOLDS`] that holds a parked one, with `$1` as in [`archive_due`], or `due`.
+pub async fn session_storage(
+    db: &PgPool,
+    quiet_since: Option<DateTime<Utc>>,
+) -> sqlx::Result<Vec<SessionStorage>> {
+    let holds: String = ARCHIVE_HOLDS
+        .iter()
+        .map(|(name, held)| format!("when ({}) is not false then '{name}' ", held()))
+        .collect();
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select phase, hold, count(*) as sessions, count(disk_size) as reported, \
+           coalesce(sum(disk_size), 0)::bigint as disk_size, coalesce(sum(disk_used), 0)::bigint as disk_used \
+         from (select phase, disk_size, disk_used, case \
+             when deleted_at is not null then 'deleted' \
+             when phase <> 'parked' then 'none' \
+             when archive_started_at is not null or archive_requested_at is not null then 'archiving' \
+             {holds}else 'due' end as hold \
+           from sessions where archived_at is null and volume_removed_at is null and purged_at is null) s \
+         group by phase, hold order by phase, hold"
+    )))
+    .bind(quiet_since)
+    .fetch_all(db)
+    .await
+}
+
+/// A group of sessions' volumes ([`session_storage`]).
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct SessionStorage {
+    pub phase: String,
+    pub hold: String,
+    pub sessions: i64,
+    /// How many of them have a disk report.
+    pub reported: i64,
+    pub disk_size: i64,
+    pub disk_used: i64,
 }
 
 /// Whether the session has a wait open (#72).
