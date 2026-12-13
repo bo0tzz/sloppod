@@ -77,6 +77,18 @@ pub fn job_spec(
             })
         }))
         .collect();
+    let (mounts, volumes) = mounts(&[
+        (
+            "store",
+            json!({"persistentVolumeClaim": {"claimName": settings.claim}}),
+            store,
+        ),
+        (
+            "cache",
+            json!({"persistentVolumeClaim": {"claimName": settings.cache_claim}}),
+            cache,
+        ),
+    ]);
     json!({
         "apiVersion": "batch/v1",
         "kind": "Job",
@@ -112,33 +124,51 @@ pub fn job_spec(
                             "requests": {"cpu": "250m", "memory": "512Mi"},
                             "limits": {"memory": "2Gi"},
                         },
-                        "volumeMounts": [
-                            {"name": "work", "mountPath": WORKDIR},
-                            // The runtime makes the directories above a mount point as root, which the installer
-                            // can't write: mise's data directory (its downloads and shims, around the store) and
-                            // its state each get a writable mount of their own. The container runtime mounts
-                            // parents first, so the store lands inside `data`.
-                            {"name": "data", "mountPath": mise_data_dir()},
-                            {"name": "store", "mountPath": store},
-                            {"name": "cache", "mountPath": cache},
-                            {"name": "state", "mountPath": format!("{home}/.local/state")},
-                        ],
+                        "volumeMounts": mounts,
                         "securityContext": {
                             "allowPrivilegeEscalation": false,
                             "capabilities": {"drop": ["ALL"]},
                         },
                     }],
-                    "volumes": [
-                        {"name": "work", "emptyDir": {}},
-                        {"name": "data", "emptyDir": {}},
-                        {"name": "state", "emptyDir": {}},
-                        {"name": "store", "persistentVolumeClaim": {"claimName": settings.claim}},
-                        {"name": "cache", "persistentVolumeClaim": {"claimName": settings.cache_claim}},
-                    ],
+                    "volumes": volumes,
                 },
             },
         },
     })
+}
+
+/// The installer's volume mounts and volumes: each of `claims` (name, volume source, path), and a writable `emptyDir`
+/// at `WORKDIR` and at every directory between it and a claim's path. The container runtime makes a missing directory
+/// above a mount point as root, which the installer (UID 1000) can't write in, and mise and what it runs write all
+/// over `HOME`: rustup its `CARGO_HOME`, sigstore its trust root under `~/.cache`, mise its state under `~/.local`.
+/// So no directory from `WORKDIR` down to a mount point is left to the container runtime. It mounts parents first,
+/// so each claim lands inside the directories above it.
+fn mounts(
+    claims: &[(&str, serde_json::Value, String)],
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let mut dirs = std::collections::BTreeSet::from([WORKDIR.to_owned()]);
+    for (_, _, path) in claims {
+        let mut dir = std::path::Path::new(path).parent();
+        while let Some(d) = dir.filter(|d| d.starts_with(WORKDIR)) {
+            dirs.insert(d.display().to_string());
+            dir = d.parent();
+        }
+    }
+    let mut mounts = Vec::new();
+    let mut volumes = Vec::new();
+    let claimed = |dir: &str| claims.iter().any(|(_, _, path)| path == dir);
+    for (i, dir) in dirs.iter().filter(|d| !claimed(d)).enumerate() {
+        let name = format!("dir-{i}");
+        mounts.push(json!({"name": name, "mountPath": dir}));
+        volumes.push(json!({"name": name, "emptyDir": {}}));
+    }
+    for (name, source, path) in claims {
+        mounts.push(json!({"name": name, "mountPath": path}));
+        let mut volume = source.clone();
+        volume["name"] = json!(name);
+        volumes.push(volume);
+    }
+    (mounts, volumes)
 }
 
 fn err(e: impl std::fmt::Display) -> Error {
@@ -392,22 +422,44 @@ mod tests {
         };
         assert_eq!(claim("store").as_deref(), Some("sloppod-tool-store"));
         assert_eq!(claim("cache").as_deref(), Some("sloppod-tool-store-cache"));
-        // Every directory mise writes outside the store and the cache is a writable mount of its own, not a
-        // directory the runtime made as root for a mount point below it.
-        for (name, path) in [
-            ("data", "/workspace/home/.local/share/mise"),
-            ("state", "/workspace/home/.local/state"),
+        // No directory from the workdir down to a mount point is one the container runtime makes as root: each is a
+        // writable mount of its own. HOME among them, where rustup makes `.cargo`, and `~/.cache`, where sigstore
+        // keeps its trust root for mise's provenance checks; both failed for every install while they weren't.
+        let writable = |dir: &str| {
+            mounts.iter().any(|m| {
+                m.mount_path == dir
+                    && m.read_only != Some(true)
+                    && volumes.iter().any(|v| {
+                        v.name == m.name
+                            && (v.empty_dir.is_some() || v.persistent_volume_claim.is_some())
+                    })
+            })
+        };
+        for dir in [
+            "/workspace",
+            "/workspace/home",
+            "/workspace/home/.cache",
+            "/workspace/home/.local",
+            "/workspace/home/.local/share",
+            "/workspace/home/.local/share/mise",
         ] {
-            let mount = mounts.iter().find(|m| m.name == name).unwrap();
-            assert_eq!(mount.mount_path, path);
-            assert_ne!(mount.read_only, Some(true), "{name} is mounted read-write");
-            assert!(
-                volumes
-                    .iter()
-                    .any(|v| v.name == name && v.empty_dir.is_some()),
-                "{name} is writable"
-            );
+            assert!(writable(dir), "{dir} is a writable mount of its own");
         }
+        for mount in mounts {
+            let above = std::path::Path::new(&mount.mount_path).ancestors().skip(1);
+            for dir in above.take_while(|d| d.starts_with(WORKDIR)) {
+                let dir = dir.display().to_string();
+                assert!(
+                    writable(&dir),
+                    "{dir}, above {}, is writable",
+                    mount.mount_path
+                );
+            }
+        }
+        let names: std::collections::HashSet<&str> =
+            volumes.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names.len(), volumes.len(), "volume names are unique");
+        assert_eq!(mounts.len(), volumes.len(), "every volume is mounted once");
         let env: Vec<(String, String)> = container
             .env
             .as_ref()
