@@ -166,7 +166,8 @@ Now every open issue of a repository a graph covers is linked from some item, th
 - **Filing places it.** `propose_issues` takes a `work` per issue: an item to link it from (`item`, completing it unless `role` says related), or the parent of a new item for it (`parent_id`), titled as the issue and completing with it.
   It's checked when proposed and again as the issue is filed (a named parent must still have parts), and the item is linked or added in the same step.
   The prompt of a session holding a graph at `track` tells it to set it.
-- **A sweep catches the rest.** Every five minutes, and at once when GitHub's webhook tells of an issue opened, reopened, transferred or unlabelled, the runtime looks at the open issues of each graph's repositories (those its items link issues or pull requests of), as the owner's GitHub App.
+- **A sweep catches the rest.** As often as linked issues are polled (every minute for a repository that sends no deliveries, every five minutes once it does), and at once when GitHub's webhook tells of an issue opened, reopened, transferred or unlabelled, the runtime looks at the open issues of each graph's repositories (those its items link issues or pull requests of), as the owner's GitHub App.
+  Its listing of a repository's open issues stands in for reading each linked issue it lists, so a repository with many linked issues costs a listing per poll rather than a read of each; only a linked issue it no longer lists open is read on its own.
   An open issue no item of the owner's links gets an item of its own, completing with it, under the graph's Inbox: a top-level item the sweep makes when it first needs one, and makes again if it's dropped.
   Triage is moving each where it belongs, or dropping it.
   The Inbox shows on the graph like any item, and the home page shows how many issues wait in each graph's.

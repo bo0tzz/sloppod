@@ -2,6 +2,8 @@
 //! the session names or as a new item under a parent it names; and a sweep files any other open issue of a graph's
 //! repositories in its Inbox.
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 use sloppod_contracts::SessionContext;
 use sqlx::{PgConnection, PgPool};
@@ -188,16 +190,25 @@ pub async fn inbox_of(db: &PgPool, graph: Uuid) -> sqlx::Result<Option<(Uuid, i6
     .await
 }
 
+/// What a sweep did: how many issues it filed, and the open issues it listed in each repository it read, by owner and
+/// repository (lowercased), which stand in for reading each of them on its own (#611).
+#[derive(Debug, Default)]
+pub struct Swept {
+    pub filed: usize,
+    pub open: Vec<(String, String, HashSet<u64>)>,
+}
+
 /// Sweeps each graph's repositories (those its items link issues or pull requests of) that are `due` (given the owner
 /// and the repository) for open issues no item of the owner's links, in any state, and files each in the graph's
 /// Inbox, as the runtime. Pull requests, and issues with a label in `skip`, are left alone. A repository two of the
-/// owner's graphs cover files its issues in the first. Returns how many it filed.
+/// owner's graphs cover files its issues in the first. A repository that fails is left for the next sweep, and the
+/// rest are swept.
 pub async fn sweep(
     db: &PgPool,
     credentials: &Credentials,
     skip: &[String],
     mut due: impl FnMut(&str, &str) -> bool,
-) -> WorkResult<usize> {
+) -> WorkResult<Swept> {
     let covered: Vec<(String, Uuid, String)> = sqlx::query_as(
         "select g.owner, g.id, lower(split_part(l.target, '#', 1)) as repo from work_links l \
          join work_items i on i.id = l.item_id join work_graphs g on g.id = i.graph_id \
@@ -206,15 +217,15 @@ pub async fn sweep(
     )
     .fetch_all(db)
     .await?;
-    let mut filed = 0;
-    let mut swept: Option<(String, String)> = None;
+    let mut swept = Swept::default();
+    let mut last: Option<(String, String)> = None;
     for (owner, graph, repo) in covered {
         // Each repository is swept once per owner, into the first of their graphs that covers it.
         let key = (owner.clone(), repo.clone());
-        if swept.as_ref() == Some(&key) {
+        if last.as_ref() == Some(&key) {
             continue;
         }
-        swept = Some(key);
+        last = Some(key);
         if !due(&owner, &repo) {
             continue;
         }
@@ -229,41 +240,65 @@ pub async fn sweep(
                 continue;
             }
         };
-        let actor = Actor {
-            user: follow::RUNTIME,
-            session: None,
+        let numbers = open
+            .iter()
+            .filter_map(|issue| issue["number"].as_u64())
+            .collect();
+        match sweep_repo(db, &owner, graph, &repo, &open, skip).await {
+            Ok(filed) => {
+                swept.filed += filed;
+                swept.open.push((owner, repo, numbers));
+            }
+            Err(e) => {
+                tracing::warn!(%owner, %repo, error = ?e, "filing a repository's issues in the Inbox")
+            }
+        }
+    }
+    Ok(swept)
+}
+
+/// Files the issues of `open`, one repository's, that no item of the owner's links in `graph`'s Inbox.
+async fn sweep_repo(
+    db: &PgPool,
+    owner: &str,
+    graph: Uuid,
+    repo: &str,
+    open: &[Value],
+    skip: &[String],
+) -> WorkResult<usize> {
+    let actor = Actor {
+        user: follow::RUNTIME,
+        session: None,
+    };
+    // By number, as a link's may have been written with leading zeros.
+    let linked: HashSet<u64> = sqlx::query_scalar::<_, String>(
+        "select split_part(l.target, '#', 2) from work_links l join work_items i on i.id = l.item_id \
+         join work_graphs g on g.id = i.graph_id where g.owner = $1 and l.kind = 'issue' \
+         and split_part(lower(l.target), '#', 1) = $2",
+    )
+    .bind(owner)
+    .bind(repo)
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .filter_map(|number| number.parse().ok())
+    .collect();
+    let mut filed = 0;
+    for issue in open {
+        let Some(number) = issue["number"].as_u64() else {
+            continue;
         };
-        let linked: std::collections::HashSet<String> = sqlx::query_scalar(
-            "select lower(l.target) from work_links l join work_items i on i.id = l.item_id \
-             join work_graphs g on g.id = i.graph_id where g.owner = $1 and l.kind = 'issue' \
-             and split_part(lower(l.target), '#', 1) = $2",
-        )
-        .bind(&owner)
-        .bind(&repo)
-        .fetch_all(db)
-        .await?
-        .into_iter()
-        .collect();
-        for issue in open {
-            let Some(number) = issue["number"].as_u64() else {
-                continue;
-            };
-            if skipped(&issue, skip) {
-                continue;
-            }
-            let target = sloppod_github::names::pull_ref(&repo, number);
-            if linked.contains(&target) {
-                continue;
-            }
-            if placing(db, issue["body"].as_str().unwrap_or_default()).await? {
-                continue;
-            }
-            let title = issue["title"].as_str().unwrap_or_default();
-            let placed =
-                place_issue(db, &owner, actor, graph, &target, title, &Place::Inbox).await?;
-            if placed.now {
-                filed += 1;
-            }
+        if linked.contains(&number) || skipped(issue, skip) {
+            continue;
+        }
+        if placing(db, issue["body"].as_str().unwrap_or_default()).await? {
+            continue;
+        }
+        let target = sloppod_github::names::pull_ref(repo, number);
+        let title = issue["title"].as_str().unwrap_or_default();
+        let placed = place_issue(db, owner, actor, graph, &target, title, &Place::Inbox).await?;
+        if placed.now {
+            filed += 1;
         }
     }
     Ok(filed)
@@ -619,6 +654,7 @@ mod tests {
             {"number": 4, "title": "A pull request", "labels": [], "pull_request": {}},
             {"number": 5, "title": "Its item was dropped", "labels": []},
             {"number": 6, "title": "Its item is done", "labels": []},
+            {"number": 7, "title": "Linked with leading zeros", "labels": []},
         ]))
         .await;
         let credentials = credentials(&db, app).await;
@@ -645,16 +681,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(item(&db, "dev", done).await.unwrap().unwrap().state, "done");
+        let padded = NewLink {
+            kind: LinkKind::Issue,
+            target: "o/r#007".into(),
+            role: Role::Completes,
+        };
+        add_link(&db, dev, covered, &padded).await.unwrap();
 
         let skip = vec!["wontfix".to_owned()];
         let mut asked = Vec::new();
-        let filed = sweep(&db, &credentials, &skip, |owner, repo| {
+        let swept = sweep(&db, &credentials, &skip, |owner, repo| {
             asked.push((owner.to_owned(), repo.to_owned()));
             true
         })
         .await
         .unwrap();
-        assert_eq!(filed, 1);
+        assert_eq!(swept.filed, 1);
+        assert_eq!(
+            swept.open,
+            [(
+                "dev".to_owned(),
+                "o/r".to_owned(),
+                HashSet::from([1, 2, 3, 5, 6, 7])
+            )],
+            "what it listed stands in for reading each open issue"
+        );
         assert_eq!(
             asked,
             [("dev".to_owned(), "o/r".to_owned())],
@@ -683,24 +734,37 @@ mod tests {
         for settled in [5, 6] {
             assert_eq!(linking(&db, &format!("o/r#{settled}")).await.len(), 1);
         }
+        assert!(linking(&db, "o/r#7").await.is_empty(), "o/r#007 is o/r#7");
 
         // Swept again, nothing is filed twice, and the Inbox stays the one.
         assert_eq!(
-            sweep(&db, &credentials, &skip, |_, _| true).await.unwrap(),
+            sweep(&db, &credentials, &skip, |_, _| true)
+                .await
+                .unwrap()
+                .filed,
             0
         );
         assert_eq!(linking(&db, "o/r#2").await.len(), 1);
         assert_eq!(inbox_of(&db, graph).await.unwrap().unwrap().0, inbox);
         // What isn't due isn't swept.
         assert_eq!(
-            sweep(&db, &credentials, &[], |_, _| false).await.unwrap(),
+            sweep(&db, &credentials, &[], |_, _| false)
+                .await
+                .unwrap()
+                .filed,
             0
         );
         assert!(linking(&db, "o/r#3").await.is_empty());
 
         // A dropped Inbox gives way to a new one.
         move_state(&db, dev, inbox, State::Dropped).await.unwrap();
-        assert_eq!(sweep(&db, &credentials, &[], |_, _| true).await.unwrap(), 1);
+        assert_eq!(
+            sweep(&db, &credentials, &[], |_, _| true)
+                .await
+                .unwrap()
+                .filed,
+            1
+        );
         let (again, _) = inbox_of(&db, graph).await.unwrap().unwrap();
         assert_ne!(again, inbox);
         assert_eq!(linking(&db, "o/r#3").await.len(), 1);
@@ -747,14 +811,26 @@ mod tests {
         };
         add_link(&db, dev, covered, &other).await.unwrap();
 
-        assert_eq!(sweep(&db, &credentials, &[], |_, _| true).await.unwrap(), 0);
+        assert_eq!(
+            sweep(&db, &credentials, &[], |_, _| true)
+                .await
+                .unwrap()
+                .filed,
+            0
+        );
         assert!(linking(&db, "o/r#1").await.is_empty());
         sqlx::query("update proposals set status = 'failed' where id = $1")
             .bind(proposal)
             .execute(&db)
             .await
             .unwrap();
-        assert_eq!(sweep(&db, &credentials, &[], |_, _| true).await.unwrap(), 1);
+        assert_eq!(
+            sweep(&db, &credentials, &[], |_, _| true)
+                .await
+                .unwrap()
+                .filed,
+            1
+        );
         assert_eq!(linking(&db, "o/r#1").await.len(), 1);
     }
 
