@@ -643,9 +643,16 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     // taking the session over.
     // One sent here by a replica that drains may link before that replica has moved the session's lease here: it waits
     // for the lease to move, a few seconds at most, rather than taking the session over.
+    // One whose owner is still handing it off when the wait ends is refused, and tries again: taking the session over
+    // then could run again what the owner has yet to store.
     let handing_until = tokio::time::Instant::now() + HAND_OFF_WAIT;
-    while redirect && tokio::time::Instant::now() < handing_until {
+    while redirect {
         match sloppod_db::owners::draining_elsewhere(&state.db, session_id, state.replica).await {
+            Ok(true) if tokio::time::Instant::now() >= handing_until => {
+                tracing::info!(session = %session_id, "the session's owner is still handing it off; refusing the link");
+                writer.abort();
+                return;
+            }
             Ok(true) => tokio::time::sleep(Duration::from_millis(50)).await,
             Ok(false) => break,
             Err(e) => {
@@ -727,8 +734,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
         return;
     }
     state.hub.attach_agent(session_id, agent.clone()).await;
-    // Handed off while it attached, as the replica started to drain: it's to link to the next owner instead.
-    if state.hub.draining() && !state.hub.owns(session_id).await {
+    // Linked as the replica started to drain: whether the hand-off found it or not, it's to link to the next owner
+    // instead, so a session it took as unlinked and released keeps no link here.
+    if state.hub.draining() {
         agent.close();
         state.hub.detach_agent(session_id, &agent).await;
         writer.abort();
