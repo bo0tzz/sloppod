@@ -123,7 +123,7 @@ async fn open(
         answer = &mut asked => {
             let answer = answer.map_err(|e| DialbackError::Failed(e.message))?;
             match serde_json::from_value(answer) {
-                Ok(Asked::Asked) => Ok(arrived.await?),
+                Ok(Asked::Opening) => Ok(arrived.await?),
                 Ok(Asked::Refused(refused)) => Err(StreamRefused::from(refused).into()),
                 Ok(Asked::Failed(reason)) => Err(DialbackError::Failed(reason).into()),
                 Err(e) => Err(DialbackError::Failed(format!("the session's owner answered something else: {e}")).into()),
@@ -137,7 +137,7 @@ async fn open(
 #[serde(rename_all = "snake_case")]
 enum Asked {
     /// The pod was asked, and didn't say it couldn't open the stream in the time the asker waits for it.
-    Asked,
+    Opening,
     Refused(Refusal),
     /// The pod said why it couldn't open the stream.
     Failed(String),
@@ -190,7 +190,7 @@ pub async fn open_for(
                 Err(refused) => Asked::Refused(refused.into()),
                 Ok(()) => match relayed.failure().await {
                     Some(reason) => Asked::Failed(reason),
-                    None => Asked::Asked,
+                    None => Asked::Opening,
                 },
             }
         }
