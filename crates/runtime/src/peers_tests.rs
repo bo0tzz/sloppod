@@ -433,6 +433,7 @@ fn link() -> (
     let agent = Arc::new(sloppod_session::agent::AgentConn::new(tx));
     agent.allow_redirect();
     agent.set_up();
+    agent.set_attachable();
     (agent, rx)
 }
 

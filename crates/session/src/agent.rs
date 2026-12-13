@@ -135,6 +135,9 @@ pub struct AgentConn {
     over: std::sync::atomic::AtomicBool,
     /// The supervisor has its agent up (attached, or started), so what it's sent now isn't dropped while it prepares.
     up: std::sync::atomic::AtomicBool,
+    /// The supervisor was sent `AgentReady` on this link, or found its agent running ([`AgentConn::set_attachable`]):
+    /// one redirected now reconnects with the agent to attach to, rather than starting it over.
+    attachable: std::sync::atomic::AtomicBool,
 }
 
 impl AgentConn {
@@ -161,6 +164,7 @@ impl AgentConn {
             uploads: std::sync::atomic::AtomicBool::new(false),
             writes: Mutex::default(),
             up: std::sync::atomic::AtomicBool::new(false),
+            attachable: std::sync::atomic::AtomicBool::new(false),
             redirects: std::sync::atomic::AtomicBool::new(false),
             redirected: std::sync::atomic::AtomicBool::new(false),
             over: std::sync::atomic::AtomicBool::new(false),
@@ -228,6 +232,8 @@ impl AgentConn {
     pub fn ready(&self, ready: AgentReady) {
         self.started_as(&ready);
         let _ = self.tx.send(ToSupervisor::AgentReady(ready));
+        // After it's queued, so a `Redirect` sent once this holds comes behind it.
+        self.set_attachable();
     }
 
     pub fn allow_restart(&self) {
@@ -438,6 +444,17 @@ impl AgentConn {
     /// follow a `Redirect` yet.
     pub fn is_up(&self) -> bool {
         self.up.load(Ordering::SeqCst)
+    }
+
+    /// The supervisor's agent is one it attaches to on its next link: it found it running, or was sent `AgentReady`.
+    pub fn set_attachable(&self) {
+        self.attachable.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the supervisor would attach to its agent on its next link ([`AgentConn::set_attachable`]), so a
+    /// `Redirect` doesn't start it over.
+    pub fn attachable(&self) -> bool {
+        self.attachable.load(Ordering::SeqCst)
     }
 
     /// Asks the supervisor to write a sealed file into a checkout (ADR 36), if it writes files and has its agent up;

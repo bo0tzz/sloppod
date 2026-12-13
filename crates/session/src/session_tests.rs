@@ -8004,6 +8004,7 @@ async fn a_hand_off_waits_for_a_turn_answered_on_the_old_link_to_let_go_of_what_
     h.store.replicas.lock().unwrap().extend([a, b]);
     h.agent.allow_redirect();
     h.agent.set_up();
+    h.agent.set_attachable();
     h.hub.claim(h.id).await.unwrap();
     h.agent_ready().await;
     let turn = h.prompt("Once only");
@@ -8056,6 +8057,7 @@ async fn a_hand_off_keeps_a_session_whose_answered_turn_is_slow_to_store_its_end
     h.store.replicas.lock().unwrap().extend([a, b]);
     h.agent.allow_redirect();
     h.agent.set_up();
+    h.agent.set_attachable();
     h.hub.claim(h.id).await.unwrap();
     h.agent_ready().await;
     let turn = h.prompt("Once only");
@@ -8102,6 +8104,7 @@ async fn a_hand_off_waits_for_a_steer_answered_on_the_old_link_to_let_go_of_what
     h.store.replicas.lock().unwrap().extend([a, b]);
     h.agent.allow_redirect();
     h.agent.set_up();
+    h.agent.set_attachable();
     h.hub.claim(h.id).await.unwrap();
     h.agent_ready().await;
     let first = h.prompt("First");
@@ -8180,6 +8183,7 @@ async fn a_hand_off_keeps_a_session_whose_old_link_is_still_busy() {
     h.store.replicas.lock().unwrap().extend([a, b]);
     h.agent.allow_redirect();
     h.agent.set_up();
+    h.agent.set_attachable();
     h.hub.claim(h.id).await.unwrap();
     h.agent_ready().await;
     h.hub.drain();
@@ -8193,4 +8197,46 @@ async fn a_hand_off_keeps_a_session_whose_old_link_is_still_busy() {
         Some(a),
         "the lease stays"
     );
+}
+
+#[tokio::test]
+async fn a_hand_off_keeps_a_session_whose_agent_is_still_starting() {
+    let mut h = Harness::starting().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    h.hub.set_replica(a);
+    h.store.replicas.lock().unwrap().extend([a, b]);
+    h.agent.allow_redirect();
+    // The supervisor started the agent, which the runtime is still initializing: it hasn't been sent `AgentReady`, so
+    // a redirected supervisor would start the agent over.
+    h.agent.set_up();
+    h.hub.claim(h.id).await.unwrap();
+    h.hub.drain();
+    let until = tokio::time::Instant::now() + Duration::from_secs(20);
+    let handed = h.hub.hand_off_all(|_| Some("http://b".into()), until).await;
+    assert_eq!((handed.handed, handed.kept), (0, 1));
+    while let Ok(sent) = h.to_agent.try_recv() {
+        assert!(
+            !matches!(sent, ToSupervisor::Redirect { .. }),
+            "no redirect"
+        );
+    }
+    assert!(!h.agent.is_closed(), "the link stays");
+
+    // Once `AgentReady` is queued, a redirect comes behind it.
+    h.agent.ready(AgentReady {
+        agent_session_id: "agent-session".into(),
+        capabilities: json!({}),
+        mcp_servers: None,
+        missing: Vec::new(),
+    });
+    assert!(h.agent.attachable());
+    assert!(h.agent.redirect("http://b".into()));
+    assert!(matches!(
+        h.to_agent.try_recv(),
+        Ok(ToSupervisor::AgentReady(_))
+    ));
+    assert!(matches!(
+        h.to_agent.try_recv(),
+        Ok(ToSupervisor::Redirect { .. })
+    ));
 }

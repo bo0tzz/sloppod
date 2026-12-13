@@ -776,13 +776,17 @@ fn trimmed(payload: &Value) -> String {
 }
 
 /// Fires the waits whose timers have run out, and tells the sessions of those that fired untold, every [`EVERY`] (or
-/// `wait_tick`) and at startup, until the replica drains (ADR 38): a tick under way then finishes, telling what it
+/// `wait_tick`) and at startup, until the hub drains (ADR 38): a tick under way then finishes, telling what it
 /// ended, and another replica's loop fires the rest. Waiting pull requests are read by [`pull::run`].
 pub async fn run(state: AppState) {
     let mut every = tokio::time::interval(state.config.wait_tick.unwrap_or(EVERY));
     tokio::spawn(run_deployed(state.clone()));
     loop {
         every.tick().await;
+        // Not once the hub drains either: it claims no session then, so it couldn't tell one it doesn't own.
+        if state.hub.draining() {
+            return;
+        }
         let Some(_working) = claims::working(state.replica) else {
             return;
         };

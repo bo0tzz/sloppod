@@ -2188,10 +2188,10 @@ impl Hub {
             self.lose(id, &live.lease);
             return Ok(HandOff::Unheld);
         };
-        // A supervisor still preparing the pod or its agent doesn't follow a redirect, and would start over through the
-        // Service; nor does one too old to follow redirects at all. Either keeps its link here until this replica exits,
-        // as with one replica.
-        if !agent.is_up() || !agent.follows_redirects() {
+        // A supervisor still preparing the pod or its agent, or not yet sent `AgentReady` for it, would start the agent
+        // over on its next link; one too old to follow redirects doesn't follow one at all. Either keeps its link here
+        // until this replica exits, as with one replica.
+        if !agent.attachable() || !agent.follows_redirects() {
             return Ok(HandOff::Kept);
         }
         let Ok(target) = tokio::time::timeout_at(until, self.store.fewest_owned(me)).await else {

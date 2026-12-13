@@ -774,6 +774,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             agent.started_as(&running.ready);
             state.hub.adopt_agent(session_id, &agent, running).await;
             agent.set_up();
+            agent.set_attachable();
             crate::sealed::deliver(&state, session_id).await;
             // The grants may have changed while the link was down.
             send_git_identities(&state, &agent, session_id);
