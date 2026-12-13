@@ -530,7 +530,9 @@ mod tests {
         assert_eq!(take(&db, "k", &keys(&["one"]), a).await.unwrap().len(), 1);
         let watches = std::sync::Arc::new(Watches::default());
         let watch = watches
-            .start(&db, a, "w", Uuid::now_v7(), |_| std::future::pending::<()>())
+            .start(&db, a, "w", Uuid::now_v7(), |_| {
+                std::future::pending::<()>()
+            })
             .await
             .expect("started");
         let worker = working(a).expect("not stopping yet");
