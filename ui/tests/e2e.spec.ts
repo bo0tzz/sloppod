@@ -4114,15 +4114,15 @@ test('the docked pane keeps to the room beside the chat, whatever width was kept
   expect(screen.width - (await pane.boundingBox())!.width).toBeGreaterThanOrEqual(480 - 1);
 });
 
-test('a shown PDF opens in the pane, or in a new tab where the browser can not show it framed @firefox', async ({ page, context, browserName }) => {
+test('a shown PDF opens in the pane, or in a new tab where the browser can not show it framed @firefox @pdf-off', async ({ page, context, browserName }, testInfo) => {
   await page.setViewportSize({ width: 1400, height: 900 });
   await createSession(page, 'Show: out/report.pdf');
   await page.locator('[data-testid="shown-card"][data-kind="file"]').getByTestId('shown-open').click();
   await expect(page.getByTestId('pane-title')).toHaveText('report.pdf');
   // Firefox's viewer runs in the sandboxed frame (the config turns on the viewer Playwright's Firefox has off); Chromium's
-  // refuses to, so it gets a new tab, as would a Firefox whose viewer is off.
+  // refuses to, so it gets a new tab, as does a Firefox whose viewer is off (the `firefox-pdf-off` project).
   const framed = await page.evaluate(() => navigator.pdfViewerEnabled && /\bFirefox\//.test(navigator.userAgent));
-  expect(framed).toBe(browserName === 'firefox');
+  expect(framed).toBe(browserName === 'firefox' && testInfo.project.name !== 'firefox-pdf-off');
   if (framed) {
     await expect(page.getByTestId('pane-pdf-link')).toHaveCount(0);
     await expect.poll(() => page.frames().some((frame) => /\/files\/[0-9a-f-]+\/report\.pdf/.test(frame.url()))).toBe(true);
