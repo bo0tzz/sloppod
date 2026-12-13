@@ -685,6 +685,20 @@ test('an upload shows its progress, and a failed one can be retried or removed, 
   await expect(userMessages(page).filter({ hasText: 'Summarise this' }).getByTestId('file-chip')).toHaveText(/report\.pdf/);
 });
 
+test('a file sent while a turn runs shows in the queue, and steered in, in the chat', async ({ page }) => {
+  await createSession(page, 'Steer me in sloppod');
+  await expect(permissionCard(page)).toBeVisible();
+  await page.getByTestId('file-picker').setInputFiles({ name: 'spec.pdf', mimeType: 'application/pdf', buffer: PDF });
+  await expect(page.getByTestId('attached-file')).toHaveAttribute('data-state', 'uploaded');
+  await page.getByRole('button', { name: 'Send' }).click();
+  const queued = page.getByTestId('queued-message');
+  await expect(queued.getByTestId('file-chip')).toHaveText(/spec\.pdf/);
+  await queued.getByRole('button', { name: 'Steer' }).click();
+  await expect(page.getByTestId('queued-messages')).toBeHidden();
+  const steered = userMessages(page).and(page.locator('[data-steering="true"]'));
+  await expect(steered.getByTestId('file-chip')).toHaveText(/spec\.pdf/);
+});
+
 test("a new session's first message can be files alone", async ({ page }) => {
   await page.goto('/new');
   await page.getByTestId('file-picker').setInputFiles({ name: 'brief.pdf', mimeType: 'application/pdf', buffer: PDF });

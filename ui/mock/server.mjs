@@ -2505,20 +2505,20 @@ function handleCall(conn, message) {
       if (!message) return;
       if (session.turn) {
         const deliver = () => {
-          echoUser(session, message.text, { steering: true, messageId: message.id });
+          echoUser(session, message.text, { steering: true, messageId: message.id, images: promptExtras(message.prompt ?? []) });
           session.turn?.steers.push({ text: message.text });
           conn.respond(id, { outcome: 'injected' });
           message.resolve('end_turn');
         };
         // Like an agent too busy to take it: on its way, shown as steered in, until the test lets it through.
         if (session.holdSteers) {
-          steeringList(session).push({ id: message.id, text: message.text, deliver });
+          steeringList(session).push({ id: message.id, text: message.text, prompt: message.prompt, deliver });
           broadcastQueue(session);
           return;
         }
         deliver();
       } else {
-        runTurn(session, message.text).then(message.resolve, message.reject);
+        runTurn(session, message.text, { images: promptExtras(message.prompt ?? []) }).then(message.resolve, message.reject);
         conn.respond(id, { outcome: 'startedNewTurn' });
       }
       return;

@@ -10,6 +10,9 @@
   import { Attachments } from '#lib/attachments.svelte.ts';
   import AttachmentList from './AttachmentList.svelte';
   import FilePicker from './FilePicker.svelte';
+  import FileChip from './FileChip.svelte';
+  import { linkedFile, MAX_FILES } from '#lib/files.ts';
+  import { MAX_IMAGES } from '#lib/images.ts';
   import Composer from './Composer.svelte';
 
   let { view, onSend }: { view: SessionView; /** Called when a message is sent, so the chat can scroll to it (#48). */ onSend?: () => void } = $props();
@@ -124,6 +127,15 @@
 
   /** Puts a message back in the box, after any draft there, e.g. one that didn't arrive. */
   function putBack(message: Outgoing) {
+    const images = attachments.images.length + (message.images?.length ?? 0);
+    const files = attachments.files.length + (message.files?.length ?? 0);
+    if (images > MAX_IMAGES || files > MAX_FILES) {
+      toastManager.warning({
+        title: "It doesn't fit in the box",
+        description: `A message carries up to ${MAX_IMAGES} images and ${MAX_FILES} files: send or remove some of what's there first.`,
+      });
+      return;
+    }
     if (message.text) text = text.trim() ? `${text.trimEnd()}\n\n${message.text}` : message.text;
     attachments.putBack(message);
     dismiss(message.id);
@@ -232,9 +244,14 @@
         if (error instanceof ConnectionClosedError) return;
         // The agent's link dropped (a restart) with the message in hand: the runtime keeps it for the agent's return.
         if (error instanceof RpcError && error.code === UNAVAILABLE && view.received(id)) return;
-        if (!view.received(id) && !text && attachments.empty) {
-          text = content;
-          attachments.putBack({ images: sent, files });
+        if (!view.received(id)) {
+          // Back in the box if that's empty; otherwise listed as not arrived, to put back once there's room.
+          if (!text && attachments.empty) {
+            text = content;
+            attachments.putBack({ images: sent, files });
+          } else {
+            view.undelivered.push(message);
+          }
         }
         toastManager.danger({ title: "Couldn't send the prompt", description: errorMessage(error) });
       },
@@ -354,7 +371,7 @@
       {#each view.steering as message (message.id)}
         <li class="bg-light-100 flex items-center gap-2 rounded-xl px-3 py-1.5 text-sm" data-testid="steering-message">
           <span class="text-muted shrink-0 text-xs">Steered in, waiting for the agent</span>
-          <span class="min-w-0 grow truncate" title={queuedText(message)}>{queuedText(message) || 'An image'}</span>
+          {@render queuedContent(message)}
         </li>
       {/each}
     </ul>
@@ -367,7 +384,7 @@
       {#each view.queue as message (message.id)}
         <li class="bg-light-100 flex items-center gap-2 rounded-xl px-3 py-1.5 text-sm" data-testid="queued-message">
           <span class="text-muted shrink-0 text-xs">Queued</span>
-          <span class="min-w-0 grow truncate" title={queuedText(message)}>{queuedText(message)}</span>
+          {@render queuedContent(message)}
           {#if view.steeringSupported && !message.edits}
             <Button
               size="tiny"
@@ -476,4 +493,17 @@
 
 {#snippet attachmentList()}
   <AttachmentList {attachments} />
+{/snippet}
+
+{#snippet queuedContent(message: QueuedMessage)}
+  {@const said = queuedText(message)}
+  {@const files = message.prompt.flatMap((block) => linkedFile(block) ?? [])}
+  <span class="flex min-w-0 grow items-center gap-1 overflow-hidden">
+    {#if said || files.length === 0}
+      <span class="min-w-0 truncate" title={said}>{said || 'An image'}</span>
+    {/if}
+    {#each files as file, index (index)}
+      <FileChip name={file.name} mimeType={file.mimeType} size={file.size} title={file.path} />
+    {/each}
+  </span>
 {/snippet}

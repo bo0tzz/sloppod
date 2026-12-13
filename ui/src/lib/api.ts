@@ -1187,7 +1187,11 @@ function uploadFile(session: string | null, file: File, onProgress?: (sent: numb
     request.onerror = () => reject(new Error("the upload didn't get through"));
     request.onload = () => {
       if (request.status >= 200 && request.status < 300) {
-        resolve(JSON.parse(request.responseText) as Upload);
+        try {
+          resolve(JSON.parse(request.responseText) as Upload);
+        } catch {
+          reject(new Error("the runtime's answer wasn't an upload"));
+        }
         return;
       }
       const response = new Response(request.responseText, { status: request.status, statusText: request.statusText });
