@@ -250,6 +250,40 @@ fn connection_manager(namespace: &str, session_id: &str) -> Value {
     })
 }
 
+/// A CiliumEnvoyConfig with one listener, `session_id`'s, labelled `labels`: plain HTTP, or terminating TLS with
+/// `transport_socket`.
+fn listener_config(
+    namespace: &str,
+    session_id: &str,
+    labels: Value,
+    transport_socket: Option<Value>,
+) -> Value {
+    let mut chain = json!({
+        "filters": [{
+            "name": "envoy.filters.network.http_connection_manager",
+            "typed_config": connection_manager(namespace, session_id),
+        }],
+    });
+    if let Some(socket) = transport_socket {
+        chain["transport_socket"] = socket;
+    }
+    json!({
+        "apiVersion": "cilium.io/v2",
+        "kind": "CiliumEnvoyConfig",
+        "metadata": {
+            "name": listener_name(session_id),
+            "labels": labels,
+            // Upstream connections come from Envoy itself, as in the ADR 11 spike.
+            "annotations": {"cec.cilium.io/use-original-source-address": "false"},
+        },
+        "spec": {"resources": [{
+            "@type": "type.googleapis.com/envoy.config.listener.v3.Listener",
+            "name": listener_name(session_id),
+            "filter_chains": [chain],
+        }]},
+    })
+}
+
 /// A session's CiliumEnvoyConfig: one listener, terminating TLS with the shared certificate, or with `own`, a
 /// certificate of the session's own as (cert, key) PEM, for a session the shared one doesn't cover all the hosts of:
 /// those of links the user sent it (#507).
@@ -258,36 +292,22 @@ fn session_config(namespace: &str, session_id: &str, own: Option<(String, String
         Some(_) => format!("{namespace}/{}/{CERT}", listener_name(session_id)),
         None => shared(namespace, CERT),
     };
-    let mut config = json!({
-        "apiVersion": "cilium.io/v2",
-        "kind": "CiliumEnvoyConfig",
-        "metadata": {
-            "name": listener_name(session_id),
-            "labels": {"sloppod.dev/session": session_id},
-            // Upstream connections come from Envoy itself, as in the ADR 11 spike.
-            "annotations": {"cec.cilium.io/use-original-source-address": "false"},
+    let tls = json!({
+        "name": "envoy.transport_sockets.tls",
+        "typed_config": {
+            "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext",
+            "common_tls_context": {
+                "alpn_protocols": ["http/1.1"],
+                "tls_certificate_sds_secret_configs": [{"name": certificate}],
+            },
         },
-        "spec": {"resources": [{
-            "@type": "type.googleapis.com/envoy.config.listener.v3.Listener",
-            "name": listener_name(session_id),
-            "filter_chains": [{
-                "transport_socket": {
-                    "name": "envoy.transport_sockets.tls",
-                    "typed_config": {
-                        "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext",
-                        "common_tls_context": {
-                            "alpn_protocols": ["http/1.1"],
-                            "tls_certificate_sds_secret_configs": [{"name": certificate}],
-                        },
-                    },
-                },
-                "filters": [{
-                    "name": "envoy.filters.network.http_connection_manager",
-                    "typed_config": connection_manager(namespace, session_id),
-                }],
-            }],
-        }]},
     });
+    let mut config = listener_config(
+        namespace,
+        session_id,
+        json!({"sloppod.dev/session": session_id}),
+        Some(tls),
+    );
     if let Some((cert, key)) = own {
         config["spec"]["resources"]
             .as_array_mut()
@@ -476,6 +496,58 @@ impl Cilium {
     }
 }
 
+/// A policy rule's redirect to the session's listener.
+fn redirect(session_id: &str) -> Value {
+    json!({
+        "envoyConfig": {"kind": "CiliumEnvoyConfig", "name": listener_name(session_id)},
+        "name": listener_name(session_id),
+    })
+}
+
+/// The egress canary's pseudo-session (`docs/deploy.md`, "Rolling back"): a session's listener and policy, written with
+/// the shared config, for the chart's Helm test to send a request through. The authorizer answers every request on it
+/// with a fixed refusal, so a test that gets the authorizer's answer back knows Envoy reached the authorizer; Envoy's
+/// own 503, or no answer, means sessions' egress is down.
+pub const CANARY: &str = "canary";
+
+/// The label the canary's pods carry, which its policy selects: the chart's Helm test pod.
+pub const CANARY_LABEL: &str = "sloppod.dev/egress-canary";
+
+/// Where the canary's request goes: an address in TEST-NET-1, which nothing routes. The listener takes the connection
+/// before it leaves the node, so nothing needs to be there.
+pub const CANARY_ADDRESS: &str = "192.0.2.1";
+
+/// The canary's listener: a session's, on plain HTTP, so the test needs no CA.
+fn canary_config(namespace: &str) -> Value {
+    listener_config(namespace, CANARY, json!({CANARY_LABEL: "true"}), None)
+}
+
+/// The canary's policy: a session's, whose only way out is port 80 of [`CANARY_ADDRESS`], redirected to its listener.
+fn canary_policy() -> Value {
+    let pod = BTreeMap::from([(CANARY_LABEL.to_owned(), "true".to_owned())]);
+    let rules = vec![json!({
+        "toCIDR": [format!("{CANARY_ADDRESS}/32")],
+        "toPorts": [{
+            "ports": [{"port": "80", "protocol": "TCP"}],
+            "listener": redirect(CANARY),
+        }],
+    })];
+    let mut policy = session_policy(CANARY, &pod, "egress", rules);
+    // Not a session's: reconcile and `in_force` go by this label.
+    policy["metadata"]["labels"] = json!({CANARY_LABEL: "true"});
+    policy
+}
+
+impl Cilium {
+    /// Writes the canary's listener, then its policy.
+    pub async fn install_canary(&self) -> anyhow::Result<()> {
+        self.patch_listener(CANARY, &canary_config(&self.namespace))
+            .await?;
+        self.patch_policy(CANARY, canary_policy()).await?;
+        Ok(())
+    }
+}
+
 /// A session's CiliumNetworkPolicy: the pod is denied all egress but what `rules` (under `key`) allow, and all
 /// ingress.
 fn session_policy(
@@ -546,10 +618,7 @@ impl Enforcer for Cilium {
                 "toFQDNs": fqdns(&[egress.intercepted_hosts.as_slice(), &egress.linked_hosts].concat()),
                 "toPorts": [{
                     "ports": [{"port": "443", "protocol": "TCP"}],
-                    "listener": {
-                        "envoyConfig": {"kind": "CiliumEnvoyConfig", "name": listener_name(&egress.session_id)},
-                        "name": listener_name(&egress.session_id),
-                    },
+                    "listener": redirect(&egress.session_id),
                 }],
             }),
         ];
@@ -754,6 +823,59 @@ mod tests {
             json!({"cluster_name": "slop/sloppod-egress/sloppod-authz", "authority": "sloppod-authz"})
         );
         assert_eq!(logger["log_name"], "sloppod-egress");
+    }
+
+    /// The canary's listener is a session's, but for TLS: what breaks between Envoy and the authorizer breaks for both.
+    #[test]
+    fn the_canary_listener_is_a_session_s_on_plain_http() {
+        let canary = canary_config("slop");
+        let mut session = session_config("slop", CANARY, None);
+        let chain = &mut session["spec"]["resources"][0]["filter_chains"][0];
+        assert!(chain["transport_socket"].is_object());
+        chain.as_object_mut().unwrap().remove("transport_socket");
+        session["metadata"]["labels"] = json!({CANARY_LABEL: "true"});
+        assert_eq!(canary, session);
+        let manager =
+            &canary["spec"]["resources"][0]["filter_chains"][0]["filters"][0]["typed_config"];
+        assert_eq!(
+            manager["route_config"]["virtual_hosts"][0]["typed_per_filter_config"]["envoy.filters.http.ext_authz"]
+                ["check_settings"]["context_extensions"]["session"],
+            "canary"
+        );
+    }
+
+    /// Only the canary's own pods are selected, and only port 80 of an unrouted address goes out, through its listener.
+    /// It isn't labelled as a session's, so reconcile leaves it alone.
+    #[test]
+    fn the_canary_policy_lets_out_only_port_80_through_its_listener() {
+        let policy = canary_policy();
+        assert_eq!(policy["metadata"]["name"], "sloppod-session-canary");
+        assert_eq!(
+            policy["metadata"]["labels"],
+            json!({"sloppod.dev/egress-canary": "true"})
+        );
+        assert_eq!(
+            policy["spec"]["endpointSelector"],
+            json!({"matchLabels": {"sloppod.dev/egress-canary": "true"}})
+        );
+        assert_eq!(
+            policy["spec"]["enableDefaultDeny"],
+            json!({"egress": true, "ingress": true})
+        );
+        assert_eq!(
+            policy["spec"]["egress"],
+            json!([{
+                "toCIDR": ["192.0.2.1/32"],
+                "toPorts": [{
+                    "ports": [{"port": "80", "protocol": "TCP"}],
+                    "listener": {
+                        "envoyConfig": {"kind": "CiliumEnvoyConfig", "name": "sloppod-egress-canary"},
+                        "name": "sloppod-egress-canary",
+                    },
+                }],
+            }])
+        );
+        assert_eq!(listener_session("sloppod-egress-canary"), None);
     }
 
     #[test]

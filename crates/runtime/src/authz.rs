@@ -60,9 +60,22 @@ fn allow(set_headers: Vec<(String, String)>, remove_headers: Vec<String>) -> Che
                 })
                 .collect(),
             headers_to_remove: remove_headers,
+            response_headers_to_add: vec![answered("allow")],
         })),
         dynamic_metadata: None,
     }
+}
+
+/// The header every answer of the authorizer's carries back to the client, allowed or refused, which Envoy's own
+/// refusals lack: a client, the Helm test above all, can tell that the authorizer answered.
+pub const ANSWERED: &str = "x-sloppod-authz";
+
+/// What the egress canary gets for every request.
+const CANARY_REFUSAL: &str =
+    "sloppod: the egress canary; the authorizer answered, and nothing goes out for it.\n";
+
+fn answered(verdict: &str) -> HeaderValueOption {
+    HeaderValueOption::new(ANSWERED, verdict, OVERWRITE_IF_EXISTS_OR_ADD)
 }
 
 fn deny(message: &str) -> CheckResponse {
@@ -78,11 +91,14 @@ fn deny_with(status: u16, message: &str, content_type: Option<&str>) -> CheckRes
         status: Some(Status::permission_denied(message.trim()).into()),
         http_response: Some(HttpResponse::Denied(DeniedHttpResponse {
             status: Some(HttpStatus { code: code.into() }),
-            headers: vec![HeaderValueOption::new(
-                "content-type",
-                content_type.unwrap_or("text/plain; charset=utf-8"),
-                APPEND_IF_EXISTS_OR_ADD,
-            )],
+            headers: vec![
+                HeaderValueOption::new(
+                    "content-type",
+                    content_type.unwrap_or("text/plain; charset=utf-8"),
+                    APPEND_IF_EXISTS_OR_ADD,
+                ),
+                answered("deny"),
+            ],
             body: message.into(),
         })),
         dynamic_metadata: None,
@@ -126,11 +142,10 @@ impl Authorizer {
     async fn checked(&self, check: CheckRequest) -> Checked {
         // Which session's listener the request came through, stamped by the listener itself (#196); Cilium chooses
         // the listener from the session's own policy, so the pod can't name another.
-        let session_id = check
-            .attributes
-            .as_ref()
-            .and_then(|a| a.context_extensions.get("session"))
-            .and_then(|s| s.parse::<uuid::Uuid>().ok());
+        if let Some(checked) = canary(&check) {
+            return checked;
+        }
+        let session_id = named_session(&check).and_then(|s| s.parse::<uuid::Uuid>().ok());
         let refused = |response, verdict, host: &str| Checked {
             response,
             decided: Decided::new(verdict, "session"),
@@ -239,6 +254,28 @@ impl Authorizer {
             host,
         }
     }
+}
+
+/// The session `check`'s listener names.
+fn named_session(check: &CheckRequest) -> Option<&str> {
+    check
+        .attributes
+        .as_ref()?
+        .context_extensions
+        .get("session")
+        .map(String::as_str)
+}
+
+/// The answer to the Helm test's request through the egress canary's listener: refused whatever it asks, so nothing
+/// goes out for it, and with no session to look up, so it needs nothing but the authorizer itself.
+fn canary(check: &CheckRequest) -> Option<Checked> {
+    (named_session(check)? == sloppod_enforcer::CANARY).then(|| Checked {
+        response: deny(CANARY_REFUSAL),
+        decided: Decided::new(Verdict::Deny, "canary"),
+        session: None,
+        of: None,
+        host: String::new(),
+    })
 }
 
 /// The few-valued attributes of `session`, which its checks are labelled by.
@@ -483,13 +520,17 @@ mod tests {
         assert_eq!(denied.status.unwrap().code, 403);
     }
 
+    // The answered header's bytes were written by hand from `external_auth.proto` (`OkHttpResponse`'s
+    // `response_headers_to_add` is field 6), on top of the bytes from envoy-types.
+
     #[test]
     fn writes_a_denial() {
         assert_eq!(
             hex(&deny_with(429, "sloppod: no.\n", None).encode_to_vec()),
             concat!(
-                "0a100807120c736c6f70706f643a206e6f2e12410a0308ad03122b0a290a0c636f6e74656e742d747970651219746578742f",
-                "706c61696e3b20636861727365743d7574662d381a0d736c6f70706f643a206e6f2e0a",
+                "0a100807120c736c6f70706f643a206e6f2e125e0a0308ad03122b0a290a0c636f6e74656e742d747970651219746578742f",
+                "706c61696e3b20636861727365743d7574662d38121b0a170a0f782d736c6f70706f642d617574687a120464656e79180",
+                "21a0d736c6f70706f643a206e6f2e0a",
             )
         );
     }
@@ -503,9 +544,60 @@ mod tests {
             )
             .encode_to_vec()),
             concat!(
-                "0a091207616c6c6f7765641a2e121d0a190a0d617574686f72697a6174696f6e1208426561726572207418022a0d617574686f",
-                "72697a6174696f6e",
+                "0a091207616c6c6f7765641a4c121d0a190a0d617574686f72697a6174696f6e1208426561726572207418022a0d617574686f",
+                "72697a6174696f6e321c0a180a0f782d736c6f70706f642d617574687a1205616c6c6f771802",
             )
         );
+    }
+
+    fn check_through(session: &str) -> CheckRequest {
+        CheckRequest {
+            attributes: Some(ext_authz::AttributeContext {
+                destination: None,
+                request: Some(ext_authz::AttributeRequest {
+                    http: Some(ext_authz::HttpRequest {
+                        method: "GET".into(),
+                        host: "192.0.2.1".into(),
+                        path: "/".into(),
+                        ..Default::default()
+                    }),
+                }),
+                context_extensions: [("session".to_owned(), session.to_owned())].into(),
+            }),
+        }
+    }
+
+    fn answer_of(response: &CheckResponse) -> Option<&str> {
+        let headers = match response.http_response.as_ref()? {
+            HttpResponse::Denied(denied) => &denied.headers,
+            HttpResponse::Ok(ok) => &ok.response_headers_to_add,
+        };
+        headers
+            .iter()
+            .filter_map(|option| option.header.as_ref())
+            .find(|header| header.key == ANSWERED)
+            .map(|header| header.value.as_str())
+    }
+
+    #[test]
+    fn every_answer_says_it_is_the_authorizer_s() {
+        assert_eq!(answer_of(&allow(vec![], vec![])), Some("allow"));
+        for status in [403, 404, 429, 503] {
+            assert_eq!(answer_of(&deny_with(status, "no", None)), Some("deny"));
+        }
+    }
+
+    /// The canary is refused without a session to look up, so its answer needs nothing but the authorizer itself.
+    #[test]
+    fn the_canary_is_always_refused_with_the_answered_header() {
+        let checked = canary(&check_through("canary")).expect("the canary's answer");
+        let Some(HttpResponse::Denied(denied)) = &checked.response.http_response else {
+            panic!("the canary was let through");
+        };
+        assert_eq!(denied.status.as_ref().unwrap().code, 403);
+        assert_eq!(answer_of(&checked.response), Some("deny"));
+        assert_eq!(checked.decided.by, "canary");
+        assert_eq!(checked.session, None);
+        assert!(canary(&check_through("0195d3a0-0000-7000-8000-000000000000")).is_none());
     }
 }

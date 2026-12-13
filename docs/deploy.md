@@ -175,25 +175,53 @@ With release `sloppod`, the runtime Service is `sloppod`, port `http` (8080).
 
 ### Rolling back
 
+A release that breaks sessions' egress at upgrade is rolled back by Flux, through the chart's Helm test.
+The runtime writes an egress canary with the shared listener: a pseudo-session named `canary`, with a session's policy and listener (built by the same code), on plain HTTP, selecting pods labelled `sloppod.dev/egress-canary: "true"`.
+The test pod carries that label and sends one request to `http://192.0.2.1/` (an unrouted address; the listener takes the connection first).
+The authorizer refuses every canary request, and every answer it gives, allowed or refused, carries the header `x-sloppod-authz`.
+Envoy's own 503, when it can't ask the authorizer, has no such header, and neither has a request that gets no answer at all.
+So the test passes only when Envoy reached the authorizer, which the readiness probe can't tell: on 2026-12-09, #755 left the runtime ready while every session's egress got Envoy's 503.
+It tries again for `tests.egress.retryFor` seconds (120), since Cilium takes a moment to program a listener written by a runtime that has just started.
+
+Turn it on in the HelmRelease:
+
+```yaml
+spec:
+  test:
+    enable: true
+  upgrade:
+    remediation:
+      retries: 1
+      strategy: rollback
+      remediateLastFailure: true
+```
+
+With `test.enable`, a failed test fails the upgrade.
+`remediation` then rolls it back and tries the upgrade once more (`retries: 1`).
+If that fails too, `remediateLastFailure` rolls it back again rather than leaving the failed release in place.
+`strategy: rollback`, and `remediateLastFailure` with `retries` above 0, are Flux's defaults; they're spelled out so they don't change unnoticed.
+The test runs within the HelmRelease's `timeout` (5 minutes by default).
+`helm test <release>` runs the same test by hand.
+It covers only what breaks at upgrade: an outage that starts later, when the runtime dies hours afterwards or Cilium is upgraded, is for the alerts (`SloppodAuthorizerSilent`).
+
 A rollback runs the previous runtime against what the newer one left behind: its database, the Cilium objects it wrote and the session pods it started.
 What happens to each (checked on 2026-12-10, against #755 and the migrations up to `20261209220000`):
 
-- **Migrations: a rollback after a release that adds one doesn't start.**
-  The runtime runs sqlx's migrator at startup with its defaults.
-  A database that has a migration the binary doesn't know fails with `VersionMissing` (sqlx 0.9's `ignore_missing` is off), and one whose applied migration was edited since fails with `VersionMismatch`.
-  Both fail the start, so the old runtime crashloops.
-  With the chart's `Recreate` strategy, nothing serves then: the UI, the API and the authorizer are all down.
-  Rolling back #755 would have done this, because it added `20261209030000_push_admissions`.
-  Until the runtime ignores migrations it doesn't know, the way back is forward: a fix on top of the bad release.
-- **The schema itself is mostly fine for the previous release.**
+- **Migrations: the previous release starts on the newer schema, as long as migrations stay additive.**
+  The runtime runs sqlx's migrator at startup with `ignore_missing` on, so a migration the binary doesn't know, as the newer release leaves it, is skipped rather than refused.
+  Releases before this one have it off (sqlx 0.9's default): one fails with `VersionMissing` and crashloops, and with the chart's `Recreate` strategy nothing serves then, not even the authorizer.
+  So a rollback works only back to a release that has it.
+  An applied migration that was edited since still fails the start with `VersionMismatch`: applied migrations are never edited.
+  Migrations are expand, then contract (ADR 38): a release only adds (tables, nullable columns, columns with defaults, indexes), and drops, renames or tightens (`NOT NULL`, a constraint, a changed meaning) only what the release before it already stopped using.
+  `AGENTS.md` sets the rule for every pull request.
+- **The schema itself was mostly fine for the previous release before the rule.**
   Most migrations only add: tables, nullable columns, columns with defaults, indexes and triggers.
   The previous release ignores all of these.
-  Two of the last 32 migrations broke the release before them.
+  Two of the last 32 migrations before the rule broke the release before them.
   `20261206194119_drop_autopilot_suggest_left` (#685) dropped a column in the same release that stopped reading it, so the previous release fails every read of user settings.
   `20261209143429_branch_grants` (#771) renamed owners' `branch` capabilities and made `branch` a built-in name.
   The previous release still has the renamed definitions.
   A grant of the new built-in `branch` finds no definition of that name there (not tried).
-  So a rollback needs ADR 38's expand-then-contract rule (drop, rename or tighten only a release after the code stopped using the old shape) and its `ignore_missing`, together, before rolling deploys need them.
 - **Rows the newer release wrote.**
   Enum-like columns are text, and most are read leniently.
   These ones aren't:
@@ -232,7 +260,9 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   It deletes resources that only the newer revision has, such as #755's headless `-peers` Service, and puts back removed fields, such as the main Service's `authz` port.
   (#757 replaced `-peers` with the ClusterIP Service `<release>-authz`, so a rollback across #757 swaps those two.)
   Nothing in the chart is `helm.sh/resource-policy: keep`.
-  If the rolled-back runtime never gets ready, the rollback fails too, so Flux's remediation doesn't help with the migration problem above.
+  If the rolled-back runtime never gets ready, the rollback fails too: rolled back to a release from before `ignore_missing`, past a migration, Flux's remediation doesn't help.
+- **The egress canary** is the runtime's, not the chart's: a rollback leaves its policy and listener in place, and a release from before it ignores them.
+  They let nothing out, and a later release rewrites them.
 - **Rolling forward again** after a rollback works: the newer release's migrations are already recorded, so nothing runs twice.
   The newer release's own tables (`session_live`, `push_rechecks`, …) keep what they held before the rollback.
   `session_live` counts only rows from live replicas, so that's safe.

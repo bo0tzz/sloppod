@@ -186,6 +186,16 @@ networkPolicy:
   enabled: true
   httpFrom: [cluster, ingress]
 
+# `helm test`, which Flux runs after an upgrade with `spec.test.enable` and rolls back on failure (docs/deploy.md,
+# "Rolling back").
+tests:
+  egress:
+    # A pod with the session image sends one request through the egress canary's listener and passes only if
+    # sloppod's authorizer answered it, not Envoy on its own.
+    enabled: true
+    # Seconds it tries again for before failing.
+    retryFor: 120
+
 # The tool store (ADR 12): one volume of the tools sessions' mise.toml files ask for, installed once for every session.
 # Only the runtime's installer writes it, one install at a time, from its own lock of the versions a session asks for;
 # sessions mount it read-only. It needs ReadWriteMany storage, such as CephFS (Rook's `ceph-filesystem`); the

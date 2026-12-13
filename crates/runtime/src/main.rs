@@ -746,6 +746,10 @@ async fn install_listener(state: &AppState, lease: &jobs::Lease) -> anyhow::Resu
         return Ok(false);
     }
     tracing::info!(epoch = lease.epoch, "wrote the egress listener");
+    // Only the Helm test needs it, so a failure is no reason to fail the start; the test fails instead.
+    if let Err(e) = state.cilium.install_canary().await {
+        tracing::warn!(error = %format!("{e:#}"), "writing the egress canary");
+    }
     Ok(true)
 }
 

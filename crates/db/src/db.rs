@@ -9,7 +9,14 @@ use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{AssertSqlSafe, FromRow, Row};
 use uuid::Uuid;
 
-pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+/// The migrations, run at startup. A database that has a migration this binary doesn't know, as a newer release leaves
+/// it after a rollback, is accepted rather than refused: migrations stay additive for a release (expand, then contract
+/// in a later one), so the previous release still runs on the newer schema (`docs/deploy.md`, "Rolling back").
+/// `ignore_missing` has no const setter, so it's set on the struct `migrate!` builds.
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate::Migrator {
+    ignore_missing: true,
+    ..sqlx::migrate!("./migrations")
+};
 
 pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
     let pool = PgPoolOptions::new()
@@ -77,6 +84,20 @@ mod migration_tests {
              that isn't it, rename yours to a timestamp later than `{newest}` and write your migration's name into \
              the file instead; a new migration is always the newest"
         );
+    }
+
+    /// After a rollback, the database has the newer release's migrations, which this binary doesn't know. It runs
+    /// its own and starts rather than refusing them.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_migration_from_a_newer_release_doesnt_stop_the_start(db: sqlx::PgPool) {
+        sqlx::query(
+            "insert into _sqlx_migrations (version, description, success, checksum, execution_time) \
+             values (99991231235959, 'from a newer release', true, '\\x00', 0)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        MIGRATOR.run(&db).await.expect("starts on the newer schema");
     }
 
     /// The migration that made `branch` a built-in renames an owner's own `branch` to a name that's free for them, and
