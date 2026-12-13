@@ -7734,13 +7734,48 @@ async fn a_prompt_to_an_unclaimed_session_while_the_hub_is_stepped_down_is_refus
     );
 }
 
+/// A peer link that only carries calls, made by `F`.
+struct Calls<F>(F);
+
+impl<F> crate::handle::PeerLink for Calls<F>
+where
+    F: Fn(
+            crate::handle::Peer,
+            Uuid,
+            crate::handle::Call,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, RpcError>> + Send>>
+        + Send
+        + Sync,
+{
+    fn call(
+        &self,
+        peer: crate::handle::Peer,
+        session: Uuid,
+        call: crate::handle::Call,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, RpcError>> + Send>> {
+        (self.0)(peer, session, call)
+    }
+
+    fn subscribe(
+        &self,
+        _: crate::handle::Peer,
+        _: Uuid,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<crate::handle::Subscription, RpcError>> + Send>,
+    > {
+        Box::pin(async { Err(RpcError::internal(anyhow::anyhow!("no subscriptions here"))) })
+    }
+}
+
 /// Hub `edge` sends calls on sessions another replica owns to `owner`, as the peer link does (ADR 38).
 fn linked(edge: &Arc<Hub>, owner: &Arc<Hub>) {
     let owner = Arc::downgrade(owner);
-    edge.set_peers(Arc::new(move |_, id, call| {
+    edge.set_peers(Arc::new(Calls(move |_, id, call| {
         let owner = owner.upgrade().expect("owner");
         Box::pin(async move { owner.serve(id, call).await })
-    }));
+            as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
+    })));
 }
 
 #[tokio::test]
@@ -7785,9 +7820,13 @@ async fn a_call_that_comes_while_a_claim_loads_the_session_waits_for_the_load() 
         vec![json!({"id": Uuid::new_v4(), "blocks": [{"type": "text", "text": "Kept elsewhere"}], "notice": false, "seq": 1})],
     );
     let hub = replica_hub(&store, Uuid::new_v4());
-    hub.set_peers(Arc::new(|_, _, _| {
-        Box::pin(async { panic!("nobody else owns the session") })
-    }));
+    hub.set_peers(Arc::new(Calls(|_, _, _| {
+        Box::pin(async {
+            panic!("nobody else owns the session");
+            #[allow(unreachable_code)]
+            Ok(Value::Null)
+        }) as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
+    })));
     let (reached, release) = (
         Arc::new(tokio::sync::Notify::new()),
         Arc::new(tokio::sync::Notify::new()),

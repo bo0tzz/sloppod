@@ -14,8 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use tokio::sync::{broadcast, mpsc};
+
 use crate::agent::RpcError;
-use crate::session::Hub;
+use crate::session::{Hub, Replay, UiEvent};
 use sloppod_base::api_error::ErrorKind;
 use sloppod_db::notices::{Producer, Receipt};
 
@@ -151,12 +153,56 @@ pub struct Peer {
     pub address: String,
 }
 
-/// Sends a call to the replica that owns the session, and brings back its answer: the runtime's peer link.
-pub type Peers = Arc<
-    dyn Fn(Peer, Uuid, Call) -> Pin<Box<dyn Future<Output = Result<Value, RpcError>> + Send>>
-        + Send
-        + Sync,
->;
+type Boxed<T> = Pin<Box<dyn Future<Output = Result<T, RpcError>> + Send>>;
+
+/// The runtime's peer link, as the hub reaches the other replicas through it.
+pub trait PeerLink: Send + Sync {
+    /// Sends a call to the replica that owns the session, and brings back its answer.
+    fn call(&self, peer: Peer, session: Uuid, call: Call) -> Boxed<Value>;
+    /// Subscribes to the session's updates at the replica that owns it ([`Hub::serve_subscription`]).
+    fn subscribe(&self, peer: Peer, session: Uuid) -> Boxed<Subscription>;
+}
+
+pub type Peers = Arc<dyn PeerLink>;
+
+/// A UI's subscription to a session's updates at another replica, its owner (ADR 38, "/acp"): what a UI loading it
+/// is sent besides the log, and its updates from then on. The updates end when the owner stops sending them (it lost
+/// the session, or the link dropped), and the subscription ends at the owner once this is dropped.
+pub struct Subscription {
+    pub replay: Replay,
+    pub events: mpsc::Receiver<Followed>,
+    /// Ends the subscription at the owner as it's dropped.
+    pub guard: Box<dyn Send + Sync>,
+}
+
+/// What comes of a session's updates at its owner ([`Subscription::events`]).
+#[derive(Debug)]
+pub enum Followed {
+    Event(UiEvent),
+    /// The updates came faster than they were taken, and some were dropped: the subscription has ended.
+    Lagged,
+}
+
+/// Where a UI follows a session's updates ([`Hub::follow`]).
+pub enum Source {
+    /// Here: this replica owns the session, or nobody does.
+    Local,
+    /// At another replica, its owner.
+    Remote {
+        replica: Uuid,
+        /// [`Subscription::events`].
+        events: mpsc::Receiver<Followed>,
+        /// [`Subscription::guard`].
+        guard: Box<dyn Send + Sync>,
+    },
+}
+
+/// A UI's start on following a session ([`Hub::follow`]).
+pub struct Following {
+    /// What it's sent besides the log, from where it follows the session.
+    pub replay: Replay,
+    pub source: Source,
+}
 
 /// Where a call on a session runs.
 pub enum SessionHandle {
@@ -175,7 +221,7 @@ pub struct Remote {
 
 impl Remote {
     pub async fn call(&self, call: Call) -> Result<Value, RpcError> {
-        (self.peers)(self.peer.clone(), self.session, call).await
+        self.peers.call(self.peer.clone(), self.session, call).await
     }
 }
 
@@ -223,9 +269,9 @@ impl Hub {
         };
         let forwarded = FORWARDED.try_with(|s| *s == id).unwrap_or(false);
         for _ in 0..TRIES {
-            if self.holds(id).await {
-                return Ok(SessionHandle::Local);
-            }
+            let held = self.holds(id).await;
+            // The lease as the database has it: another replica may have taken the session over from this one, whose
+            // entry hears of that only at its next write.
             let owner = self
                 .store
                 .session_owner(id)
@@ -248,6 +294,7 @@ impl Hub {
                         session: id,
                     }));
                 }
+                _ if held => return Ok(SessionHandle::Local),
                 _ => match self.claim_for_call(id).await {
                     Ok(()) => return Ok(SessionHandle::Local),
                     Err(e) if owned_elsewhere(&e) => continue,
@@ -282,6 +329,89 @@ impl Hub {
             }
         }
         Err(moved())
+    }
+
+    /// Where a UI on this replica follows session `id`'s updates (ADR 38, "/acp"): here if this replica owns it or
+    /// nobody does, through a subscription to this hub the caller takes first; at its owner if that's another replica,
+    /// over the peer link. Following claims nothing.
+    pub async fn follow(self: &Arc<Self>, id: Uuid) -> Result<Following, RpcError> {
+        for _ in 0..TRIES {
+            let Some((peer, peers)) = self.followed_at(id).await? else {
+                let replay = self.replay(id).await.map_err(RpcError::internal)?;
+                return Ok(Following {
+                    replay,
+                    source: Source::Local,
+                });
+            };
+            match peers.subscribe(peer.clone(), id).await {
+                Ok(Subscription {
+                    replay,
+                    events,
+                    guard,
+                }) => {
+                    return Ok(Following {
+                        replay,
+                        source: Source::Remote {
+                            replica: peer.replica,
+                            events,
+                            guard,
+                        },
+                    });
+                }
+                Err(e) if e.is_moved() => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(moved())
+    }
+
+    /// The replica where a UI here would follow session `id` ([`Hub::follow`]): `None` for this one.
+    pub async fn follows_at(self: &Arc<Self>, id: Uuid) -> Result<Option<Uuid>, RpcError> {
+        Ok(self.followed_at(id).await?.map(|(peer, _)| peer.replica))
+    }
+
+    async fn followed_at(self: &Arc<Self>, id: Uuid) -> Result<Option<(Peer, Peers)>, RpcError> {
+        let (Some(me), Some(peers)) = (self.replica(), self.peers()) else {
+            return Ok(None);
+        };
+        // The lease as the database has it, not as this replica's entry remembers it: another replica may have taken the
+        // session over from this one, which hears of it only at its next write.
+        let owner = self
+            .store
+            .session_owner(id)
+            .await
+            .map_err(RpcError::internal)?;
+        match owner {
+            Some((replica, Some(address))) if replica != me => {
+                Ok(Some((Peer { replica, address }, peers)))
+            }
+            Some((replica, None)) if replica != me => Err(RpcError::of(
+                ErrorKind::Unavailable,
+                "the runtime replica that owns the session didn't say where it is",
+            )),
+            _ => Ok(None),
+        }
+    }
+
+    /// Subscribes another replica's UI to session `id`'s updates here ([`Hub::follow`]), with what it's sent besides
+    /// the log, if this replica owns the session; otherwise it's answered [`moved`], and the other finds the owner
+    /// again.
+    pub async fn serve_subscription(
+        self: &Arc<Self>,
+        id: Uuid,
+    ) -> Result<(Replay, broadcast::Receiver<UiEvent>), RpcError> {
+        // Subscribed before the check, so an owner that loses the session after it ends the subscription.
+        let events = self.subscribe(id);
+        let owner = self
+            .store
+            .session_owner(id)
+            .await
+            .map_err(RpcError::internal)?;
+        if !self.holds(id).await || owner.map(|(replica, _)| replica) != self.replica() {
+            return Err(moved());
+        }
+        let replay = self.replay(id).await.map_err(RpcError::internal)?;
+        Ok((replay, events))
     }
 
     /// Runs `run`, the call another replica forwarded here for session `id`, if this replica owns the session or can

@@ -44,6 +44,7 @@ async fn heard(state: &AppState, signal: Signal) {
                 }
             }
         }
+        Signal::Claimed { session } => state.hub.claimed_elsewhere(session),
         Signal::Spend { owner } => state.spending.heard(owner),
         Signal::Tools { session } => crate::mcp::tools_changed_here(state, session).await,
         Signal::Everything => missed(state).await,

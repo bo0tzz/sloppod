@@ -41,7 +41,8 @@ pub fn last_turn_started() -> u64 {
     LAST_TURN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
 pub enum UiEvent {
     /// A notification to forward as-is; `seq` is the event-log position for recorded updates.
     Notification { seq: Option<i64>, message: Value },
@@ -1083,6 +1084,10 @@ pub struct Hub {
     /// stored ([`Hub::drop_quiet`]).
     uncleared: Arc<StdMutex<HashMap<Uuid, i64>>>,
     touched: broadcast::Sender<Uuid>,
+    /// Sessions whose lease a replica claimed, this one or another (ADR 38): a UI's subscription follows the owner.
+    claims: broadcast::Sender<Uuid>,
+    /// Each time this replica steps down ([`Hub::step_down`]): its UIs' connections close.
+    step_downs: broadcast::Sender<()>,
     /// Where `touched` sessions go for the other replicas' UIs (ADR 38).
     fanout: StdMutex<Outbox>,
     /// Hold a turn just before it starts, and just before it's sent, until released; for tests of a link going
@@ -1166,6 +1171,7 @@ pub fn session_update_at(session: Uuid, seq: i64, at: DateTime<Utc>, update: &Va
     )
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Replay {
     pub agent_state: Value,
     /// Open permission requests and questions: id, method, params.
@@ -1193,6 +1199,8 @@ impl Hub {
             blobs: StdMutex::default(),
             traces: StdMutex::default(),
             touched: broadcast::channel(256).0,
+            claims: broadcast::channel(256).0,
+            step_downs: broadcast::channel(1).0,
             fanout: StdMutex::default(),
             replica: StdMutex::default(),
             peers: StdMutex::default(),
@@ -1382,6 +1390,35 @@ impl Hub {
         let _ = self.touched.send(id);
     }
 
+    /// Sessions whose lease a replica claims from now on, this one or another ([`Hub::claimed_elsewhere`]).
+    pub fn claims(&self) -> broadcast::Receiver<Uuid> {
+        self.claims.subscribe()
+    }
+
+    /// Another replica claimed session `id`'s lease, as its signal says (ADR 38).
+    pub fn claimed_elsewhere(&self, id: Uuid) {
+        let _ = self.claims.send(id);
+    }
+
+    /// Tells this replica's UIs and the other replicas' that this one claimed session `id` (ADR 38, "/acp").
+    fn announce_claim(&self, id: Uuid) {
+        let _ = self.claims.send(id);
+        self.fanout
+            .lock()
+            .unwrap()
+            .send(Signal::Claimed { session: id });
+    }
+
+    /// Each time this replica steps down from now on, whether or not it has recovered since.
+    pub fn step_downs(&self) -> broadcast::Receiver<()> {
+        self.step_downs.subscribe()
+    }
+
+    /// Whether this replica has stepped down from owning sessions ([`Hub::step_down`]).
+    pub fn stepped_down(&self) -> bool {
+        self.ownership.lock().expect("hub lock").stepped_down
+    }
+
     pub fn set_traces(&self, traces: crate::traces::Traces) {
         *self.traces.lock().unwrap() = traces;
     }
@@ -1465,6 +1502,7 @@ impl Hub {
                     quiet_since: StdMutex::default(),
                     state: Mutex::new(LiveState {
                         lease,
+                        next_permission: first_permission(),
                         ..LiveState::default()
                     }),
                     transition: Mutex::default(),
@@ -1539,6 +1577,7 @@ impl Hub {
                     return Err(Unfenced::Failed(stepped_down()));
                 }
                 *lease = Lease::Held(epoch);
+                self.announce_claim(id);
                 Ok(Some(Fence { replica, epoch }))
             }
         }
@@ -1558,7 +1597,11 @@ impl Hub {
             .reclaim_session(id, Fence { replica, epoch })
             .await?
         {
-            Some(epoch) if self.owning().ok() == Some(before) => Lease::Held(epoch),
+            Some(epoch) if self.owning().ok() == Some(before) => {
+                // Edges that followed the session elsewhere meanwhile come back to it here.
+                self.announce_claim(id);
+                Lease::Held(epoch)
+            }
             Some(epoch) => Lease::Suspended(epoch),
             None => Lease::Lost,
         };
@@ -1779,6 +1822,7 @@ impl Hub {
             ownership.stepped_down = true;
             ownership.generation += 1;
         }
+        let _ = self.step_downs.send(());
         let entries: Vec<Arc<Live>> = self
             .sessions
             .lock()
@@ -6650,4 +6694,12 @@ fn holds_for(state: &LiveState, agent: &Arc<AgentConn>) -> bool {
         .limit_pending
         .as_ref()
         .is_some_and(|a| Arc::ptr_eq(a, agent))
+}
+
+/// Where an entry starts numbering its permission requests and questions: at random, so a number one entry gave a UI
+/// names no request of another's, on another replica or after this one dropped the session (ADR 38). An answer that
+/// reaches the session's new owner with its old owner's number then finds nothing, and the UI is sent the request
+/// again under the new number. Below 2^52, so it stays a whole number in JavaScript too.
+fn first_permission() -> u64 {
+    (Uuid::new_v4().as_u128() as u64) >> 12
 }

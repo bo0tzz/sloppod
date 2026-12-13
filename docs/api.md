@@ -1673,6 +1673,11 @@ ACP `sessionId`s are runtime session IDs.
 Sessions are created through REST, not `session/new`.
 Like any write through the REST API, a browser can only open it from sloppod's own pages: a request whose `Origin` is neither the scheme and host it was made to (`X-Forwarded-Proto` and `X-Forwarded-Host`, or `http` and `Host`) nor one of `SLOPPOD_ALLOWED_ORIGINS` gets 403.
 Clients that send no `Origin`, like `sloppodctl`, are unaffected.
+A connection can be to any replica of the runtime ([ADR 38](adr/0038-several-runtime-replicas.md)).
+It follows each session it has loaded at the replica that owns the session.
+When the owner changes, it carries on from the last update it sent: the updates recorded in between, then `_sloppod/queue`, then the open permission requests and questions again.
+Before those, each request it sent before gets `_sloppod/permission_resolved` by its `requestId`, since the new owner numbers them anew.
+The UI sees a pause, not a reload, unless it missed more than a page of updates or the owner can't be found for a minute: then the connection is dropped, and the UI reconnects and loads the session again.
 
 UI → runtime:
 
