@@ -1443,7 +1443,9 @@ impl Hub {
         match *lease {
             Lease::Held(epoch) => Ok(Some(Fence { replica, epoch })),
             Lease::Suspended(_) => {
-                self.reclaim(id, &mut lease).await.map_err(Unfenced::Failed)?;
+                self.reclaim(id, &mut lease)
+                    .await
+                    .map_err(Unfenced::Failed)?;
                 match *lease {
                     Lease::Held(epoch) => Ok(Some(Fence { replica, epoch })),
                     Lease::Lost => Err(Unfenced::Lost),

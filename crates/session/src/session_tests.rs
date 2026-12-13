@@ -7535,9 +7535,13 @@ async fn a_failed_claim_after_a_step_down_is_tried_again_before_the_next_write()
     hub.step_down();
     // Its heartbeat came back late, which dropped its leases, and the database fails its claims for a while.
     store.owners.lock().unwrap().get_mut(&id).unwrap().0 = None;
-    store.fail_reclaims.store(true, std::sync::atomic::Ordering::SeqCst);
+    store
+        .fail_reclaims
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     hub.recover().await;
-    store.fail_reclaims.store(false, std::sync::atomic::Ordering::SeqCst);
+    store
+        .fail_reclaims
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     hub.notify(id, "more news".into()).await;
     assert_eq!(store.owners.lock().unwrap()[&id], (replica, 2));
     assert_eq!(hub.entries(), 1, "the entry stays");
