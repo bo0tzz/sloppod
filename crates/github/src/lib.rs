@@ -1998,6 +1998,31 @@ impl GitHubApp {
             .collect())
     }
 
+    /// A repository's open issues, without pull requests, each as `{number, title, body, labels}` with its labels' names.
+    pub async fn open_issues(&self, repo: &str) -> anyhow::Result<Vec<Value>> {
+        let issues = all_pages(|page| async move {
+            self.repo_json(
+                repo,
+                &format!("/issues?state=open&per_page={PAGE}&page={page}"),
+            )
+            .await
+        })
+        .await?;
+        Ok(issues
+            .into_iter()
+            .filter(|issue| issue["pull_request"].is_null())
+            .map(|issue| {
+                let labels: Vec<&Value> = issue["labels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|label| &label["name"])
+                    .collect();
+                json!({"number": issue["number"], "title": issue["title"], "body": issue["body"], "labels": labels})
+            })
+            .collect())
+    }
+
     /// An issue's title and body as they are now, `{title, body}`; a missing body is empty.
     pub async fn issue(&self, repo: &str, number: u64) -> anyhow::Result<Value> {
         let issue: Value = self.repo_json(repo, &format!("/issues/{number}")).await?;

@@ -2,13 +2,17 @@
 //! read as GitHub's deliveries tell of them and polled as `webhooks` has it, every minute for a repository that sends
 //! none and only as a backstop for one that does. Sessions and proposals are followed as they move
 //! (`follow::sessions_moving`, `follow::proposal_moved`); a slow pass over all of them, from the start, makes up what
-//! was missed.
+//! was missed. And a sweep files open issues no item links into their graph's Inbox (#611), as often as the issues are
+//! polled: its listing of a repository's open issues stands in for reading each of them, so a repository with many
+//! linked issues costs a listing a minute, not a read of each; only those it no longer lists open are read.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::AppState;
-use crate::work::follow;
+use crate::webhooks::About;
+use crate::work::{follow, issues};
+use sloppod_state::webhooks::Hints;
 
 /// How often linked issues and pull requests are looked at, for those of a repository that sends no deliveries.
 const POLL: Duration = Duration::from_secs(60);
@@ -34,6 +38,9 @@ pub async fn run(state: AppState) {
     let mut deliveries = state.github_events.listen();
     let mut reconciled: Option<Instant> = None;
     let mut polled: HashMap<(String, String, u64), Instant> = HashMap::new();
+    let mut swept: HashMap<(String, String), Instant> = HashMap::new();
+    // The open issues each sweep listed, by owner and repository, and when.
+    let mut listed: HashMap<(String, String), (Instant, HashSet<u64>)> = HashMap::new();
     loop {
         let hints = tokio::select! {
             _ = every.tick() => None,
@@ -43,9 +50,47 @@ pub async fn run(state: AppState) {
             follow::reconcile(&state.db).await;
             reconciled = Some(Instant::now());
         }
+        let sweep_due = |owner: &str, repo: &str| {
+            let key = (owner.to_owned(), repo.to_ascii_lowercase());
+            let due = match &hints {
+                Some(Hints::Everything) => true,
+                Some(Hints::Events(events)) => events
+                    .iter()
+                    .any(|event| event.on(repo) && matches!(event.about, About::Issue(_))),
+                None => state
+                    .github_events
+                    .due(None, repo, None, swept.get(&key).copied(), POLL),
+            };
+            if due {
+                swept.insert(key, Instant::now());
+            }
+            due
+        };
+        let skip = &state.config.work_skip_labels;
+        match issues::sweep(&state.db, &state.credentials, skip, sweep_due).await {
+            Ok(done) => {
+                for (owner, repo, open) in done.open {
+                    listed.insert((owner, repo), (Instant::now(), open));
+                }
+            }
+            Err(e) => tracing::warn!(error = ?e, "sweeping for issues no item links"),
+        }
         let mut seen = HashSet::new();
         let due = |owner: &str, repo: &str, number: u64| {
             let key = (owner.to_owned(), repo.to_ascii_lowercase(), number);
+            // An issue the last sweep listed open, while that's as fresh as a poll would be, needs no read of its own.
+            let fresh = listed
+                .get(&(key.0.clone(), key.1.clone()))
+                .is_some_and(|(at, open)| {
+                    open.contains(&number)
+                        && at.elapsed() + POLL / 2 < state.github_events.every(repo, POLL)
+                        && polled.get(&key).is_none_or(|last| last < at)
+                });
+            if hints.is_none() && fresh {
+                polled.insert(key.clone(), Instant::now());
+                seen.insert(key);
+                return false;
+            }
             let due = state.github_events.due(
                 hints.as_ref(),
                 repo,
