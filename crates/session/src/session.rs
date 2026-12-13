@@ -233,6 +233,11 @@ impl TurnEnd {
 pub const LIMIT_RESET_NOTICE: &str = "sloppod: your last turn stopped at the account's usage limit, which should have \
      reset by now. Carry on where you left off.";
 
+/// What leads the next thing that reaches the agent once its `finish_session` was taken back, so it knows to call it
+/// again: the tool's description says so too, but nothing else tells it when.
+pub const FINISH_TAKEN_BACK: &str =
+    "sloppod: this took back your `finish_session`; call it again once you've dealt with it.";
+
 /// The session's queue as it's kept: what's held on its way to the agent, then what waits.
 fn stored_queue(state: &LiveState) -> Vec<Value> {
     state
@@ -1118,13 +1123,26 @@ impl Hub {
     }
 
     /// Takes back the session's declaration that it's done (`finish_session`): whatever reaches the agent after it may
-    /// be more work, so it settles only once the agent declares it done again.
-    async fn unfinish(&self, id: Uuid) {
+    /// be more work, so it settles only once the agent declares it done again. Gives the note telling the agent so, to
+    /// lead what reaches it, when there was a declaration to take back.
+    async fn unfinish(&self, id: Uuid) -> Option<Value> {
         match self.store.unfinish(id).await {
-            Ok(true) => self.broadcast_session(id).await,
-            Ok(false) => {}
-            Err(e) => tracing::warn!(session = %id, error = %e, "taking back a session's finish"),
+            Ok(true) => {
+                self.broadcast_session(id).await;
+                Some(json!({"type": "text", "text": FINISH_TAKEN_BACK}))
+            }
+            Ok(false) => None,
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "taking back a session's finish");
+                None
+            }
         }
+    }
+
+    /// Tells the agent, with whatever reaches it next, that its `finish_session` was taken back by something other
+    /// than a prompt or steer: the owner waking the session, which took it back itself.
+    pub async fn note_finish_taken_back(&self, id: Uuid) {
+        self.add_riding_line(id, FINISH_TAKEN_BACK).await;
     }
 
     /// `blocks` as the agent gets them: after a gap, and always for a notice, led by a line with the time; then the
@@ -3248,8 +3266,8 @@ impl Hub {
         // Taken for this turn, and put back if it turns out not to be sent: the agent hears them with whatever goes
         // after it instead (#462).
         let mut trace = self.traces().turn(id);
-        let riding = self.take_riding_notes(id).await;
-        self.unfinish(id).await;
+        let mut riding = self.take_riding_notes(id).await;
+        riding.extend(self.unfinish(id).await);
         let mut prompt = self.with_time(id, blocks, notice, riding.clone()).await;
         // The files it links to are in the pod before the agent reads it; a link that goes meanwhile leaves it unsent.
         if !delivered
@@ -4024,6 +4042,11 @@ impl Hub {
             highlight.id,
             first_line(&highlight.text)
         );
+        self.add_riding_line(id, &line).await;
+    }
+
+    /// Adds a line to the note riding along with the agent's next prompt or steer (#462), starting one if there's none.
+    async fn add_riding_line(&self, id: Uuid, line: &str) {
         let live = self.live(id);
         let mut state = live.state.lock().await;
         match state.queue.iter_mut().find(|q| q.ride_along) {
@@ -4063,7 +4086,7 @@ impl Hub {
     ) -> Result<Value, RpcError> {
         // Taken once, and with every attempt from here on: a steer the agent turns into a prompt, or one that can't be
         // delivered at all, must not lose the notes that were meant to lead this message (#462).
-        let riding = self.take_riding_notes(id).await;
+        let mut riding = self.take_riding_notes(id).await;
         for _ in 0..10 {
             self.before_steer(id, notice).await;
             let (agent, agent_session_id) = match self.agent_for(id).await {
@@ -4073,7 +4096,7 @@ impl Hub {
                     return Err(e);
                 }
             };
-            self.unfinish(id).await;
+            riding.extend(self.unfinish(id).await);
             let mut prompt = self
                 .with_time(id, blocks.clone(), notice, riding.clone())
                 .await;

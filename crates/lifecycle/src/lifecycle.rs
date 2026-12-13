@@ -1247,8 +1247,10 @@ async fn wake_as(
                 sloppod_db::waits::set_parks(&state.db, session.id, true).await?;
             }
             db::end_archive_quiet(&state.db, session.id).await?;
-            // Woken, it has more to do, and declares itself done again once it has.
-            db::set_finished(&state.db, session.id, None).await?;
+            // Woken, it has more to do, and declares itself done again once it has: told so with what reaches it next.
+            if db::set_finished(&state.db, session.id, None).await? {
+                state.hub.note_finish_taken_back(session.id).await;
+            }
             place(state, &current, why).await?;
             db::set_unarchived(&state.db, session.id).await?;
             state
