@@ -40,9 +40,10 @@ pub async fn put(
     Ok(true)
 }
 
-/// What the watch of `kind` and `key` was about to tell and hasn't yet, if anything.
-pub async fn pending(db: &PgPool, kind: &str, key: &str) -> sqlx::Result<Option<Value>> {
-    sqlx::query_scalar("select pending from watch_outbox where kind = $1 and key = $2")
+/// What the watch of `kind` and `key` was about to tell and hasn't yet, if anything, with the session it was for:
+/// told to that one, whichever session the watch is for now.
+pub async fn pending(db: &PgPool, kind: &str, key: &str) -> sqlx::Result<Option<(Uuid, Value)>> {
+    sqlx::query_as("select session_id, pending from watch_outbox where kind = $1 and key = $2")
         .bind(kind)
         .bind(key)
         .fetch_optional(db)
@@ -109,7 +110,7 @@ mod tests {
             .unwrap()[&key];
         assert_eq!(
             pending(&db, kind, &key).await.unwrap(),
-            Some(json!({"moved": 1}))
+            Some((session, json!({"moved": 1})))
         );
 
         assert!(
@@ -126,7 +127,7 @@ mod tests {
         );
         assert_eq!(
             pending(&db, kind, &key).await.unwrap(),
-            Some(json!({"moved": 3}))
+            Some((session, json!({"moved": 3})))
         );
         assert_eq!(
             pending(&db, claims::kinds::LANDING_WATCH, &key)

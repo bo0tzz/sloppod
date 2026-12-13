@@ -1079,8 +1079,10 @@ async fn conflict_with_base(
 pub enum Landing {
     /// Still onto another branch.
     Waiting,
-    /// Merged, closed, or set to merge by someone else: nothing left to do.
+    /// Merged or closed: nothing left to do.
     Gone,
+    /// Open and set to merge already: by someone else, or by a worker of the watch that didn't get to tell it.
+    AutoMerging,
     /// On the default branch with the change that was reviewed, and now set to merge. `note` says what moved, and
     /// `merged_in` whether that took a merge into the session's branch, which it has to pull.
     Merging { note: String, merged_in: bool },
@@ -1160,10 +1162,10 @@ pub async fn land(
     )
 }
 
-/// Looks at pull request `number`, opened from `payload` onto another branch, without acting on it: whether GitHub has
-/// moved it onto the default branch, and if so whether its change is still the one reviewed, `reviewed` being the
-/// fingerprint of its diff as opened. Its old base is followed as an undecided proposal's is, so after a squash the
-/// default branch is merged into its head.
+/// Looks at pull request `number`, opened from `payload` onto another branch, without setting it to merge: whether
+/// GitHub has moved it onto the default branch, and if so whether its change is still the one reviewed, `reviewed` being
+/// the fingerprint of its diff as opened. Its old base is followed as an undecided proposal's is, so after a squash the
+/// default branch is merged into its head: the one thing it writes.
 pub async fn look(
     app: &GitHubApp,
     repo: &str,
@@ -1174,8 +1176,11 @@ pub async fn look(
 ) -> Result<Look> {
     let since = pushes.mark().await.map_err(err)?;
     let pull = app.pull(repo, number).await.map_err(err)?;
-    if pull["state"] != "open" || !pull["auto_merge"].is_null() {
+    if pull["state"] != "open" {
         return Ok(Look::Settled(Landing::Gone));
+    }
+    if !pull["auto_merge"].is_null() {
+        return Ok(Look::Settled(Landing::AutoMerging));
     }
     let default = app.default_branch(repo).await.map_err(err)?;
     if pull["base"]["ref"] != default.as_str() {
@@ -1208,7 +1213,9 @@ pub async fn look(
     }
     Ok(Look::Ready(Ready {
         note,
-        merged_in: tip != current,
+        // Against the head it was opened at, not the one read now: a worker that merged into it and stopped before
+        // telling leaves the merge there for the next to read, and the session has to pull it all the same.
+        merged_in: tip != field("head_sha"),
         node_id: pull["node_id"].as_str().unwrap_or_default().to_owned(),
         head: field("head").to_owned(),
         tip,

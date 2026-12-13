@@ -667,7 +667,7 @@ struct KeptChange {
 /// check to tell.
 async fn tell_change(
     state: &AppState,
-    pull: &db::WatchedPull,
+    session: Uuid,
     claim: i64,
     change: &KeptChange,
 ) -> anyhow::Result<()> {
@@ -677,18 +677,29 @@ async fn tell_change(
     let queued = if change.act {
         state
             .hub
-            .notify_own_work_once(pull.session_id, text, &receipt)
+            .notify_own_work_once(session, text, &receipt)
             .await
     } else {
-        state
-            .hub
-            .notify_info_once(pull.session_id, text, &receipt)
-            .await
+        state.hub.notify_info_once(session, text, &receipt).await
     };
     if !queued {
         anyhow::bail!("its session's queue didn't keep what changed; told at the next check");
     }
     Ok(())
+}
+
+/// What a watched pull request's change is told from: what a worker that kept a change for the session it's for now saw
+/// ([`KeptChange`]), so that change isn't told again alongside the next; otherwise what was saved. A change kept for
+/// another session, which the watch was for before, doesn't count: this one wasn't told it.
+fn told_from<'a>(
+    kept: Option<&'a (Uuid, KeptChange)>,
+    session: Uuid,
+    before: Option<&'a Seen>,
+) -> Option<&'a Seen> {
+    match kept {
+        Some((kept_for, change)) if *kept_for == session => Some(&change.observed),
+        _ => before,
+    }
 }
 
 /// The notice of what changed on a watched pull request, from what was told `before` (seen by the time of the
@@ -860,6 +871,22 @@ async fn save(
 }
 
 async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::Result<()> {
+    // A change a worker kept and didn't save past is told first, to the session it was for, before GitHub is read: it
+    // needs nothing of GitHub, so a repository gone or out of reach doesn't hold it back (ADR 38).
+    let key = watch_key(pull);
+    let kept = match outbox::pending(&state.db, kinds::PULL_WATCH, &key).await? {
+        Some((session, pending)) => match serde_json::from_value::<KeptChange>(pending) {
+            Ok(change) => Some((session, change)),
+            Err(e) => {
+                tracing::warn!(repo = %pull.repo, number = pull.number, error = %e, "a kept change that can't be read");
+                None
+            }
+        },
+        None => None,
+    };
+    if let Some((session, change)) = &kept {
+        tell_change(state, *session, claim, change).await?;
+    }
     // Watched as whoever the session acts as on the repository (ADR 29), which can read it.
     let session = db::get_session(&state.db, pull.session_id).await?;
     let credential = session.and_then(|session| {
@@ -931,19 +958,7 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
                 .context("telling the sessions sharing a merged pull request's files")?;
         }
     }
-    // A change a worker kept and didn't save past is told first, and what's new is told from what it saw (ADR 38):
-    // told from what was saved, the change it kept would be told again alongside the new one.
-    let key = watch_key(pull);
-    let kept: Option<KeptChange> = outbox::pending(&state.db, kinds::PULL_WATCH, &key)
-        .await?
-        .and_then(|pending| serde_json::from_value(pending).ok());
-    if let Some(kept) = &kept {
-        tell_change(state, pull, claim, kept).await?;
-    }
-    let told = match &kept {
-        Some(kept) => Some(&kept.observed),
-        None => before.as_ref(),
-    };
+    let told = told_from(kept.as_ref(), pull.session_id, before.as_ref());
     let mut changes = changes(&pull.repo, pull.number as u64, told, &now);
     // Items linked to it move with it (ADR 30).
     let target = pull_ref(&pull.repo, pull.number as u64);
@@ -994,7 +1009,7 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
         {
             anyhow::bail!("its claim lapsed before what changed was kept");
         }
-        tell_change(state, pull, claim, &change).await?;
+        tell_change(state, pull.session_id, claim, &change).await?;
     }
     // Stuck (#706): its session is told, once per head and state, unless it's archived or being archived, by the test
     // news's wake makes, read after GitHub answered; then its owner is, as what was seen is saved. A state is marked
@@ -1790,20 +1805,26 @@ mod tests {
         let current = claims::take(&db, kinds::PULL_WATCH, &key, new)
             .await
             .unwrap()[&key[0]];
-        let kept: KeptChange = serde_json::from_value(
-            outbox::pending(&db, kinds::PULL_WATCH, &key[0])
-                .await
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(kept, change);
+        let (kept_for, pending) = outbox::pending(&db, kinds::PULL_WATCH, &key[0])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept_for, pull.session_id);
+        let kept = (
+            kept_for,
+            serde_json::from_value::<KeptChange>(pending).unwrap(),
+        );
+        assert_eq!(kept.1, change);
         let reviewed = seen("FAILURE", "MERGEABLE", 1);
         let from_saved = changes("o/r", 7, Some(&before), &reviewed);
-        let from_kept = changes("o/r", 7, Some(&kept.observed), &reviewed);
         assert_eq!(from_saved.len(), 2, "the failure again, and the review");
+        let told = told_from(Some(&kept), pull.session_id, Some(&before));
+        let from_kept = changes("o/r", 7, told, &reviewed);
         assert_eq!(from_kept.len(), 1);
         assert_ne!(from_kept[0].text, change.text);
+        // A session the watch is for now that wasn't told the kept change is told from what was saved.
+        let other = uuid::Uuid::now_v7();
+        assert_eq!(told_from(Some(&kept), other, Some(&before)), Some(&before));
 
         save(&db, &pull, current, &reviewed, true, &OwnerAlert::default())
             .await

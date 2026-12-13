@@ -1819,6 +1819,7 @@ impl Watching<'_> {
     async fn pending(&self) -> sqlx::Result<Value> {
         Ok(outbox::pending(self.db, self.kind, &self.id.to_string())
             .await?
+            .map(|(_, pending)| pending)
             .unwrap_or_default())
     }
 
@@ -2038,10 +2039,11 @@ fn setting(pending: &Value) -> Option<(String, bool)> {
 }
 
 /// What a landing watch makes of a settled `landing`, given what it kept as it set the pull request to merge
-/// ([`setting`]), if it did: set to merge already, that's what it tells, as the worker that set it didn't.
+/// ([`setting`]), if it did: open and set to merge already, that's what it tells, as the worker that set it didn't.
+/// Closed or merged, it tells nothing, whatever was kept.
 fn settled(landing: Landing, setting: Option<(String, bool)>) -> LandingStep {
     match (landing, setting) {
-        (Landing::Gone, Some((note, merged_in))) => {
+        (Landing::AutoMerging, Some((note, merged_in))) => {
             LandingStep::Landed(Landing::Merging { note, merged_in })
         }
         (Landing::Waiting, Some(_)) => LandingStep::Forget,
@@ -2073,7 +2075,7 @@ fn landing_notice(repo: &str, number: u64, landing: Landing) -> Option<Kept> {
             info: false,
             merging: Some(false),
         }),
-        Landing::Waiting | Landing::Gone => None,
+        Landing::Waiting | Landing::Gone | Landing::AutoMerging => None,
     }
 }
 
@@ -2914,7 +2916,7 @@ mod tests {
         let pending = json!({"setting": ["it's now onto `main`", true]});
         let kept = setting(&pending);
         assert_eq!(kept, Some(("it's now onto `main`".to_owned(), true)));
-        let LandingStep::Landed(landed) = settled(Landing::Gone, kept.clone()) else {
+        let LandingStep::Landed(landed) = settled(Landing::AutoMerging, kept.clone()) else {
             panic!("set to merge already, it's told");
         };
         let notice = landing_notice("o/r", 8, landed).unwrap();
@@ -2922,9 +2924,15 @@ mod tests {
         assert!(!notice.info, "a merge into its branch is something to pull");
         assert_eq!(notice.merging, Some(true));
         assert_eq!(
-            settled(Landing::Gone, None),
+            settled(Landing::AutoMerging, None),
+            LandingStep::Landed(Landing::AutoMerging)
+        );
+        // Closed after a worker kept that it would set it to merge, and before it did: that isn't told as set.
+        assert_eq!(
+            settled(Landing::Gone, kept.clone()),
             LandingStep::Landed(Landing::Gone)
         );
+        assert!(landing_notice("o/r", 8, Landing::AutoMerging).is_none());
         assert!(landing_notice("o/r", 8, Landing::Gone).is_none());
         assert_eq!(settled(Landing::Waiting, kept), LandingStep::Forget);
         assert_eq!(settled(Landing::Waiting, None), LandingStep::Wait);
