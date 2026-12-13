@@ -121,10 +121,13 @@ envoy_config() {
 }
 # The listeners' certificate, which each write issues anew: it changes only when a runtime writes the config.
 envoy_cert() {
-  k get ciliumenvoyconfig sloppod-egress -o json |
-    jq -r '.spec.resources[] | select(."@type" | endswith(".Secret")) | .tls_certificate.certificate_chain.inline_string' |
-    sha256sum
+  local cert
+  cert=$(k get ciliumenvoyconfig sloppod-egress -o json |
+    jq -er '.spec.resources[] | select(."@type" | endswith(".Secret")) | .tls_certificate.certificate_chain.inline_string') &&
+    [[ -n $cert ]] && sha256sum <<<"$cert"
 }
+# Whether the certificate was read, and differs from `$cert`.
+new_cert() { local now; now=$(envoy_cert) && [[ $now != "$cert" ]]; }
 
 step "install $from"
 # The tool store's volumes, as deploy.sh makes them.
@@ -145,7 +148,7 @@ else
   "$here/deploy.sh"
 fi
 echo "services: $(services)"
-until_ok '[[ $(envoy_cert) != "$cert" ]]' 120 || fail "the newer runtime didn't write the shared CiliumEnvoyConfig"
+until_ok new_cert 120 || fail "the newer runtime didn't write the shared CiliumEnvoyConfig"
 if [[ $(envoy_config) == "$envoy_before" ]]; then
   echo "the shared CiliumEnvoyConfig has the same shape in both"
 else
@@ -219,7 +222,7 @@ echo "services: $services_after"
 step "the earlier runtime writes the shared CiliumEnvoyConfig in its own shape"
 # A runtime from #755 on writes it once the newer replica's lease lapses, within about 20 seconds. A new certificate
 # says it was written since the rollback, so the shape checked is the earlier runtime's write, not what the newer left.
-until_ok '[[ $(envoy_cert) != "$cert" && $(envoy_config) == "$envoy_before" ]]' 120 ||
+until_ok 'new_cert && [[ $(envoy_config) == "$envoy_before" ]]' 120 ||
   fail "the shared CiliumEnvoyConfig isn't in the earlier runtime's shape: $(envoy_config)"
 
 step "the earlier chart's Helm test"
