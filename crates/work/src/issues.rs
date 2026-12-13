@@ -49,7 +49,9 @@ async fn linked_from(
     sqlx::query_as(
         "select i.id, i.title from work_links l join work_items i on i.id = l.item_id \
          join work_graphs g on g.id = i.graph_id \
-         where g.owner = $1 and l.kind = 'issue' and lower(l.target) = lower($2) \
+         where g.owner = $1 and l.kind = 'issue' \
+         and split_part(lower(l.target), '#', 1) = split_part(lower($2), '#', 1) \
+         and ltrim(split_part(l.target, '#', 2), '+0') = ltrim(split_part($2, '#', 2), '+0') \
          order by l.created_at limit 1",
     )
     .bind(owner)
@@ -461,6 +463,17 @@ mod tests {
             .unwrap();
         assert!(again.contains("was linked already"), "{again}");
         assert_eq!(linking(&db, "o/r#7").await.len(), 1);
+
+        // A link written with leading zeros is the same issue.
+        sqlx::query("update work_links set target = 'o/r#007' where target = 'o/r#7'")
+            .execute(&db)
+            .await
+            .unwrap();
+        let padded = place(&db, &session, &placement, "o/r", 7, "Flaky test")
+            .await
+            .unwrap();
+        assert!(padded.contains("was linked already"), "{padded}");
+        assert!(linking(&db, "o/r#7").await.is_empty());
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
