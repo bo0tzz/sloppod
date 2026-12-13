@@ -1939,7 +1939,8 @@ It's read with the owner's GitHub App's public read token, so `wait_for` refuses
 When the build already has the commit, `wait_for` sets no wait and says so.
 A build doesn't change while the runtime runs, so each replica asks about each open wait once, unless asking failed: at startup, which is what a deploy is, and every minute after (`SLOPPOD_WAIT_TICK`) for one set since, on a loop of its own, so a slow GitHub (each ask gets 15 seconds) doesn't hold up the timers.
 During a rolling update a new replica can fire it while the session is still linked to an old one, until that one goes and the session's pod reconnects.
-The notice names the build and the commit.
+The notice names the build and the commit, and asks the agent to check that `.sloppod/runtime.json` names that build before acting on the fix, since its pod may still be linked to an older replica for a moment.
+A replica keeps what it asked only for waits still open.
 
 **Parking.**
 After `wait_for`, a session parks (`waiting`) once it has been quiet for a minute (by default; `SLOPPOD_WAIT_PARK_AFTER`) with a wait open: idle, nothing queued, no permission request open and none of its commands running.

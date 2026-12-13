@@ -962,7 +962,8 @@ async fn a_wait_for_a_deploy_fires_once_a_build_with_the_commit_runs(db: PgPool)
     let notice = wait.notice.as_deref().unwrap();
     assert!(
         notice.contains("the fix to be live")
-            && notice.contains("build (ccccccc) has bbbbbbb in its history"),
+            && notice.contains("on build ccccccc, which has bbbbbbb in its history")
+            && notice.contains("`.sloppod/runtime.json` names ccccccc"),
         "{notice}"
     );
     assert!(
