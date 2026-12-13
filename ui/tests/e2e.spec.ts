@@ -4119,13 +4119,15 @@ test('a shown PDF opens in the pane, or in a new tab where the browser can not s
   await createSession(page, 'Show: out/report.pdf');
   await page.locator('[data-testid="shown-card"][data-kind="file"]').getByTestId('shown-open').click();
   await expect(page.getByTestId('pane-title')).toHaveText('report.pdf');
-  // Firefox's viewer runs in the sandboxed frame; Chromium's refuses to, so it gets a new tab, as does a Firefox whose
-  // viewer is off (Playwright's may be).
+  // Firefox's viewer runs in the sandboxed frame (the config turns on the viewer Playwright's Firefox has off); Chromium's
+  // refuses to, so it gets a new tab, as would a Firefox whose viewer is off.
   const framed = await page.evaluate(() => navigator.pdfViewerEnabled && /\bFirefox\//.test(navigator.userAgent));
-  if (browserName !== 'firefox') expect(framed).toBe(false);
+  expect(framed).toBe(browserName === 'firefox');
   if (framed) {
     await expect(page.getByTestId('pane-pdf-link')).toHaveCount(0);
     await expect.poll(() => page.frames().some((frame) => /\/files\/[0-9a-f-]+\/report\.pdf/.test(frame.url()))).toBe(true);
+    // pdf.js renders it, with the page's text in its text layer.
+    await expect(paneFrame(page).locator('.textLayer')).toContainText('Hello PDF');
   } else {
     await expect(page.getByTestId('pane-frame')).toHaveCount(0);
     // The new tab goes to the files host through a login of its own; a browser without a viewer may download it there.

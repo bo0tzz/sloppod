@@ -31,7 +31,8 @@ export default defineConfig({
       name: 'firefox',
       testMatch: 'e2e.spec.ts',
       grep: /@scroll|@firefox/,
-      use: { ...devices['Desktop Firefox'], launchOptions: {} },
+      // Playwright's Firefox turns its PDF viewer off (pdf.js), which the pane shows a PDF in for Firefox users.
+      use: { ...devices['Desktop Firefox'], launchOptions: { firefoxUserPrefs: { 'pdfjs.disabled': false } } },
     },
     { name: 'screenshots', testMatch: 'screenshots.spec.ts' },
   ],
