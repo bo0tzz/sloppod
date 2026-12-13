@@ -183,9 +183,10 @@ pub async fn release_all(db: &PgPool, replica: Uuid) -> sqlx::Result<u64> {
 
 /// Hands session `session`'s lease to replica `to`, at the next epoch, as the replica of `fence` drains (ADR 38,
 /// "Deploys"): only if `fence` is still the lease and `to` is alive and not draining itself. The lease moves in one
-/// statement, so the session is never without an owner, and it waits for a write under `fence` that holds the lease
-/// ([`hold`]). `to`'s row is held meanwhile, so `to` starting to drain ([`replicas::drain`]) comes wholly before the
-/// move, which then refuses it, or after it. Returns the new epoch; `None` if `fence` is stale or `to` can't take it.
+/// transaction, so the session is never without an owner. It first waits for a write under `fence` that holds the
+/// lease ([`hold`]), and only then holds `to`'s row while it moves the lease, so `to` starting to drain
+/// ([`replicas::drain`]) comes wholly before the move, which then refuses it, or after it, and `to`'s heartbeat isn't
+/// held up by the wait. Returns the new epoch; `None` if `fence` is stale or `to` can't take it.
 pub async fn hand_off(
     db: &PgPool,
     session: Uuid,
@@ -193,6 +194,17 @@ pub async fn hand_off(
     to: Uuid,
 ) -> sqlx::Result<Option<i64>> {
     let mut tx = db.begin().await?;
+    let held: Option<i32> = sqlx::query_scalar(
+        "select 1 from session_owners where session_id = $1 and replica_id = $2 and epoch = $3 for update",
+    )
+    .bind(session)
+    .bind(fence.replica)
+    .bind(fence.epoch)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if held.is_none() {
+        return Ok(None);
+    }
     let open: Option<i32> = sqlx::query_scalar(
         "select 1 from runtime_replicas
          where id = $1 and not draining and heartbeat_at > now() - make_interval(secs => $2)
@@ -206,12 +218,11 @@ pub async fn hand_off(
         return Ok(None);
     }
     let epoch = sqlx::query_scalar(
-        "update session_owners set replica_id = $4, epoch = epoch + 1, claimed_at = now()
-         where session_id = $1 and replica_id = $2 and epoch = $3
+        "update session_owners set replica_id = $3, epoch = epoch + 1, claimed_at = now()
+         where session_id = $1 and epoch = $2
          returning epoch",
     )
     .bind(session)
-    .bind(fence.replica)
     .bind(fence.epoch)
     .bind(to)
     .fetch_optional(&mut *tx)
@@ -640,7 +651,7 @@ mod tests {
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
-    async fn a_replica_starting_to_drain_waits_for_a_hand_off_to_it(db: PgPool) {
+    async fn a_hand_off_waiting_on_a_write_holds_up_nothing_of_its_target(db: PgPool) {
         let (a, b) = (replica(&db).await, replica(&db).await);
         let s = session(&db).await;
         let held = fence(a, claim(&db, s, a).await.unwrap().unwrap());
@@ -652,20 +663,23 @@ mod tests {
             async move { hand_off(&db, s, held, b).await.unwrap() }
         });
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let draining = tokio::spawn({
-            let db = db.clone();
-            async move { replicas::drain(&db, b).await.unwrap() }
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(!handing.is_finished(), "the hand-off waits for the write");
+        // Meanwhile `b` keeps its heartbeat, and may start to drain itself.
+        let target = std::time::Duration::from_secs(2);
         assert!(
-            !draining.is_finished(),
-            "and `b` starts to drain only after it"
+            tokio::time::timeout(target, replicas::heartbeat(&db, b))
+                .await
+                .expect("the heartbeat isn't held up")
+                .unwrap()
         );
+        tokio::time::timeout(target, replicas::drain(&db, b))
+            .await
+            .expect("nor is draining")
+            .unwrap();
         write.commit().await.unwrap();
-        assert_eq!(handing.await.unwrap(), Some(held.epoch + 1));
-        draining.await.unwrap();
-        assert_eq!(owner(&db, s).await.unwrap(), Some((b, held.epoch + 1)));
+        // It's then refused: the lease stays with `a`, which hands it elsewhere.
+        assert_eq!(handing.await.unwrap(), None);
+        assert_eq!(owner(&db, s).await.unwrap(), Some((a, held.epoch)));
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
