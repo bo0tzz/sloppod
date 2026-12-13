@@ -19,6 +19,7 @@ use sloppod_contracts::same_repo;
 use sloppod_db::waits::{self, WaitRow};
 use sloppod_protocol::api::WaitPull;
 use sqlx::PgPool;
+use tracing::Instrument;
 
 use crate::webhooks::Delivery;
 use crate::{AppState, db};
@@ -204,16 +205,29 @@ pub fn parse(given: &Value) -> Result<WaitPull, String> {
     })
 }
 
-/// The pull request's checks as GitHub has them now, read as whoever the session acts as on the repository (ADR 29).
+/// The pull request's checks as GitHub has them now, read as whoever the session acts as on the repository (ADR 29),
+/// in a span naming the session and the credential, so the call is logged as theirs.
 async fn read(state: &AppState, session: &db::SessionRow, pull: &WaitPull) -> anyhow::Result<Seen> {
     let credential = session
         .context()
         .repo_credential(&pull.repo)
         .map(str::to_owned);
-    sloppod_github::record_credential(credential.as_deref());
+    let span = sloppod_github::acting_span(&session.id.to_string(), None);
+    span.in_scope(|| sloppod_github::record_credential(credential.as_deref()));
+    read_as(state, session, pull, credential.as_deref())
+        .instrument(span)
+        .await
+}
+
+async fn read_as(
+    state: &AppState,
+    session: &db::SessionRow,
+    pull: &WaitPull,
+    credential: Option<&str>,
+) -> anyhow::Result<Seen> {
     let app = state
         .credentials
-        .github_as(&session.owner, credential.as_deref())
+        .github_as(&session.owner, credential)
         .await?;
     let (owner, name) = pull
         .repo

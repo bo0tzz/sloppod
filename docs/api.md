@@ -1939,7 +1939,7 @@ A check suite is per workflow, so "all checks finished" is no one webhook event:
 It reads them as the wait is set, again at each delivery from the owner's GitHub App that may have changed them (a `check_suite`, `check_run` or `workflow_run` that `completed`, a `status` that isn't `pending`, a `pull_request` that was `synchronize`d, `closed` or `reopened`) naming the pull request or on the head commit it follows, and every 5 minutes besides, since webhooks get missed.
 Each read takes the head commit afresh, so a push that moves the head has the wait follow the new one; the old head's checks no longer count.
 GitHub publishes each workflow's checks only as that workflow starts, so every check passing fires the wait only once they still all pass on a read 2 minutes or more after the one that first saw them pass (the next read is due then); a check that appears or runs again in between starts that over.
-A failure fires it at once.
+With `"done"` a failed check fires it only once the rest have finished too, as failed; with `"failed"` the first failure fires it at once, even while others still run.
 This covers the checks GitHub has published by then: one a workflow adds much later (one triggered by another's `workflow_run`, say) can be missed.
 Reads are ordered by when they started, on the database's clock: one that started before the last applied is dropped, so a slow read of an old head can't fire the wait after a later one followed a push.
 Reads that are due run apart from the timers, 4 at a time, looked for every 30 seconds.
@@ -1948,7 +1948,7 @@ Without the `check_run` and `workflow_run` subscriptions (`docs/deploy.md`) the 
 - A head commit with no checks yet doesn't fire it, since CI may not have started on it; nor does one with more than the 100 checks a read takes, unless one of those fails (`checks: "failed"`): the timer covers both.
 - A pull request merged or closed fires it too, saying so.
 - It ends as `ended: "pull"`, with a notice that asks the agent to act: the pull request and its URL, the head commit, `passed` or `failed` (or `merged`, `closed`), how many failed and still run, whether a push moved the head since the wait was set, and each check's name and outcome (its conclusion, or its status while it runs), up to 50.
-- If a check has already failed, or the pull request is closed, as the wait is set, `wait_for` sets no wait and answers with that outcome; if all have passed, the wait is set, and fires once they still have 2 minutes later.
+- If the pull request is closed, or it has already failed as its `checks` mode counts it (with `"done"`, every check finished and one failed; with `"failed"`, any check failed), as the wait is set, `wait_for` sets no wait and answers with that outcome; if all have passed, the wait is set, and fires once they still have 2 minutes later.
 - `wait_for` refuses a repository the session holds no grant for, or a pull request it can't read.
   The wait's `pull` (below) shows the head commit it follows.
 
