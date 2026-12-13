@@ -3,7 +3,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::*;
-use crate::autopilot::pace::tests::{at, query_api, series};
+use crate::autopilot::pace::test_util::{at, query_api, series};
 use crate::work::rules::{LinkKind, Role};
 use crate::work::{Actor, NewItem, NewLink};
 

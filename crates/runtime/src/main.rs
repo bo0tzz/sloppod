@@ -1,7 +1,6 @@
 mod acp;
 mod api;
 mod authz;
-mod autopilot;
 mod blobs;
 mod costs;
 #[cfg(test)]
@@ -51,6 +50,7 @@ use clap::Parser;
 use k8s_openapi::api::core::v1::Service;
 use kube::api::Api;
 use sloppod_accounts::credentials;
+use sloppod_autopilot::autopilot;
 use sloppod_base::{capabilities, placement, pods, proxy, toolhive, vault};
 use sloppod_board::{board, policies, pulls, rebases, work_done};
 use sloppod_db::{db, history, semantic, store};

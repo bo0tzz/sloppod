@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 sloppod-accounts.workspace = true
+sloppod-autopilot.workspace = true
 sloppod-base.workspace = true
 sloppod-board.workspace = true
 sloppod-contracts.workspace = true
@@ -82,6 +83,7 @@ workspace = true
 
 [dev-dependencies]
 sloppod-accounts = { workspace = true, features = ["test-util"] }
+sloppod-autopilot = { workspace = true, features = ["test-util"] }
 sloppod-base = { workspace = true, features = ["test-util"] }
 sloppod-contracts = { workspace = true, features = ["test-util"] }
 sloppod-db = { workspace = true, features = ["test-util"] }
