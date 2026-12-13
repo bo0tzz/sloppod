@@ -29,6 +29,7 @@ use sloppod_protocol::api::{Phase, WaitCheckRun};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+use super::OVER;
 use crate::fetch::is_public;
 use crate::{AppState, db};
 
@@ -938,7 +939,7 @@ async fn run_one(state: &AppState, wait: WaitRow) {
 
 fn woke_notice(wait: &WaitRow, note: Option<&str>) -> String {
     format!(
-        "sloppod: your wait {} (\"{}\") fired: its check said to wake{}. The wait is over; set a new one with `wait_for` if you still need to wait.",
+        "sloppod: your wait {} (\"{}\") fired: its check said to wake{}. {OVER}",
         wait.id,
         wait.reason,
         note.map(|n| format!(": {n}")).unwrap_or_default()
@@ -947,7 +948,7 @@ fn woke_notice(wait: &WaitRow, note: Option<&str>) -> String {
 
 fn failed_notice(wait: &WaitRow, error: &str) -> String {
     format!(
-        "sloppod: your wait {} (\"{}\") ended: its check failed {FAILURES} runs in a row, the last with: {error}\nFix the module, or check for yourself, and set a new wait with `wait_for` if you still need to wait.",
+        "sloppod: your wait {} (\"{}\") ended: its check failed {FAILURES} runs in a row, the last with: {error}\nFix the module, or check for yourself, and set a new wait if you still need one.",
         wait.id, wait.reason
     )
 }

@@ -518,7 +518,7 @@ pub async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyhow::Res
     let next = if was == ProposalStatus::ChangesRequested {
         " Your next `request_review` reviews it as it is now."
     } else {
-        " Unless you've withdrawn it since, it waits for the user as before: there's nothing to propose again."
+        " Unless you withdrew it since, it still waits for the user: there's nothing to propose again."
     };
     state
         .hub
@@ -540,10 +540,9 @@ pub async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyhow::Res
 /// still in the works was what made a proposal flip in and out of the user's list.
 fn held_notice(id: Uuid, summary: &str, note: &str) -> String {
     format!(
-        "sloppod: your proposal {id} ({summary}) moved: {note}. It had been reviewed, and the user only sees what was \
-         reviewed, so it's held from them with changes requested. Once its branch holds the version you mean, call \
-         `request_review` with its id (with an `update` if the title or description no longer fit) for a review round \
-         of what changed. Don't withdraw it or propose it again."
+        "sloppod: your proposal {id} ({summary}) moved: {note}. The user sees only what was reviewed, so it's held \
+         from them with changes requested. Once its branch holds the version you mean, call `request_review` with its \
+         id (with an `update` if the title or description no longer fit). Don't withdraw it or propose it again."
     )
 }
 

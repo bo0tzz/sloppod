@@ -852,9 +852,9 @@ fn restart_notice(build: Option<&str>) -> String {
         .map(|b| format!(" (now running {b})"))
         .unwrap_or_default();
     format!(
-        "sloppod: the runtime restarted{build} while you were working, which ended your turn. The tool call that \
-         was running, any background tasks you started and any question you were waiting on are gone; your working \
-         tree and files are intact. Check what had finished, then carry on where you left off."
+        "sloppod: the runtime restarted{build} while you worked, ending your turn: the running tool call, your \
+         background tasks and any question you awaited are gone; your files are intact. Check what finished, then \
+         carry on."
     )
 }
 

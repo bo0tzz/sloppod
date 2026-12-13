@@ -1221,9 +1221,8 @@ async fn restart_session(
 }
 
 /// What an agent its owner restarted in its turn is told, so it can carry on.
-const RESTARTED_BY_USER: &str = "sloppod: the user restarted you in the middle of your turn, which ended it. The tool \
-    call that was running and any background tasks you started are gone; your working tree and files are intact. \
-    Check what had finished, then carry on where you left off.";
+const RESTARTED_BY_USER: &str = "sloppod: the user restarted you mid-turn, ending it: the running tool call and your \
+    background tasks are gone; your files are intact. Check what finished, then carry on.";
 
 async fn wake_session(
     State(state): State<AppState>,

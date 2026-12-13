@@ -164,6 +164,39 @@ fn changes_requested_notice(case: &Value) -> Option<String> {
     ))
 }
 
+/// The notice an agent case ends with, rendered from the live code: a review's request for changes
+/// (`changes_requested`), autopilot's wrap-up (`wrap_up`: the minutes left and the linked items as `[id, title]`), or
+/// the nudge to push work only in the workspace (`unpushed`: the checkouts as the supervisor reports them).
+fn notice(case: &Value) -> Option<String> {
+    let id = &case["id"];
+    if let Some(wrap_up) = case.get("wrap_up") {
+        let minutes = wrap_up["minutes"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("case {id}: wrap_up has no minutes"));
+        let items: Vec<(uuid::Uuid, String)> = wrap_up["items"]
+            .as_array()
+            .unwrap_or_else(|| panic!("case {id}: wrap_up has no items"))
+            .iter()
+            .map(|item| {
+                let id = item[0].as_str().and_then(|i| i.parse().ok());
+                let title = item[1].as_str().map(str::to_owned);
+                id.zip(title)
+                    .unwrap_or_else(|| panic!("case {id:?}: an item is [id, title]"))
+            })
+            .collect();
+        // A little over, so the minutes it says come out as given once the notice is rendered.
+        let ends_at = chrono::Utc::now() + chrono::TimeDelta::seconds(minutes * 60 + 30);
+        return Some(crate::autopilot::wrap_up_notice(ends_at, &items));
+    }
+    if let Some(unpushed) = case.get("unpushed") {
+        let checkouts: Vec<sloppod_protocol::link::Checkout> =
+            serde_json::from_value(unpushed.clone())
+                .unwrap_or_else(|e| panic!("case {id}: unpushed: {e}"));
+        return Some(sloppod_provisions::checkouts::nudge_text(&checkouts));
+    }
+    changes_requested_notice(case)
+}
+
 /// The round's prompt for a review case (ADR 24): the first round's, or, given `previous` (the last round's head and
 /// findings) and the author's `replies`, the second's.
 fn review_prompt(case: &Value) -> String {
@@ -227,7 +260,7 @@ async fn writes_the_texts_for_the_evals() {
     let notices: serde_json::Map<String, Value> = cases()
         .iter()
         .filter_map(|case| {
-            let notice = changes_requested_notice(case)?;
+            let notice = notice(case)?;
             Some((case["id"].as_str().unwrap().to_owned(), notice.into()))
         })
         .collect();
@@ -284,7 +317,7 @@ fn each_case_is_well_formed() {
             );
             review_prompt(case);
         } else {
-            changes_requested_notice(case);
+            notice(case);
             let messages = case["messages"].as_array();
             assert!(
                 messages.is_some_and(|m| !m.is_empty()),

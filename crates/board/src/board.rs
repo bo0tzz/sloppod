@@ -368,9 +368,9 @@ fn merge_notice(pull: &db::PullSeen<'_>, title: &str, overlaps: &[db::BoardOverl
     let branches: Vec<String> = overlaps.iter().map(|o| format!("`{}`", o.branch)).collect();
     format!(
         "sloppod: pull request {} ({}) from session \"{title}\" ({}) merged into `{base}` on {repo}. It changes files \
-         {} too: {}.\nGit may merge the two cleanly and the result still not hold. Merge `{base}` into your work (or \
-         rebase onto it), see that it still builds and its tests pass, and push, so its checks run against the new \
-         `{base}`; an open pull request of yours could otherwise merge with checks that never saw this change.",
+         {} too: {}.\nA clean git merge may still not hold. Merge `{base}` into your work (or rebase), check it builds \
+         and its tests pass, and push, so its checks run against the new `{base}`; otherwise a pull request of yours \
+         could merge with checks that never saw this change.",
         crate::pulls::pull_ref(repo, number),
         crate::pulls::pull_url(repo, number),
         pull.session,

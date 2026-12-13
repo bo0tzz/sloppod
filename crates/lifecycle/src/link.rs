@@ -1189,18 +1189,17 @@ fn container_end_notice(
         (None, _) => format!(" (exit code {})", ended.exit_code),
     };
     let memory = if ended.reason.as_deref() == Some("OOMKilled") {
-        " Running out of memory ends everything in the container, not just the largest process, so run less at once: \
-         fewer parallel jobs, one large build at a time, less debug info."
+        " Running out of memory ends everything in it, not just the largest process: run less at once (fewer \
+         parallel jobs, one large build at a time, less debug info)."
     } else {
         ""
     };
     Some((
         at,
         format!(
-            "sloppod: your session's container ended{why} and was started again. That ended your agent and every \
-             command it had running, background ones too: a command whose output stops partway was killed, not \
-             finished. Your working tree and files are intact. Check what had finished, then run again what you \
-             still need.{memory}"
+            "sloppod: your session's container ended{why} and was restarted, ending your agent and all its \
+             commands, background ones too: output that stops partway was killed, not finished. Your files are \
+             intact. Check what finished, then rerun what you still need.{memory}"
         ),
     ))
 }
@@ -1257,14 +1256,12 @@ async fn keep_tools_problem(state: &AppState, session: Uuid, problem: Option<Str
 fn tools_news(before: Option<&str>, now: Option<&str>) -> Option<String> {
     match (before, now) {
         (_, Some(_)) if before != now => Some(
-            "sloppod: as your session's pod started, some of the repository's tools weren't installed, so commands \
-             that need them may fail. The user sees why in the session; `mise ls` shows which are missing. They're \
-             set up again each time the pod starts."
+            "sloppod: as your pod started, some of the repository's tools weren't installed, so commands needing \
+             them may fail. The user sees why; `mise ls` shows which are missing. Each pod start sets them up again."
                 .to_owned(),
         ),
         (Some(_), None) => Some(
-            "sloppod: this start of your session's pod reported no problem setting up the repository's tools; the \
-             one reported before no longer applies."
+            "sloppod: this pod start set up the repository's tools with no problem; the earlier one no longer applies."
                 .to_owned(),
         ),
         _ => None,
@@ -1313,8 +1310,8 @@ pub async fn keep_context(
 
 /// Tells the agent which of its commands its pod's ending cut off.
 fn shutdown_notice(running: &[sloppod_protocol::link::RunningProcess]) -> String {
-    let mut notice = "sloppod: your session's pod was stopped (to be replaced, parked, or moved) while these of your \
-                      commands were still running. They were ended; start again whichever you still need:"
+    let mut notice = "sloppod: your session's pod was stopped (replaced, parked or moved), ending these commands \
+                      of yours; rerun what you still need:"
         .to_owned();
     for process in running {
         notice.push_str(&format!("\n- `{}`", process.command));

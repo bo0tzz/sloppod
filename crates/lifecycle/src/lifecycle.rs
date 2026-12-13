@@ -762,11 +762,10 @@ fn due_for_nudge(
         && pod_made.is_some_and(|made| now - made >= NUDGE_AFTER)
 }
 
-const NUDGE: &str = "sloppod: a newer session image is out, and this session's pod has run the old one for over a \
-                     day. The pod is replaced with a new one the next time the session is quiet: idle, with nothing \
-                     queued and none of your commands running. When it suits your work, wrap up or stop what you \
-                     have running in the background, so that can happen. Anything still running then is ended, and \
-                     you're told what was.";
+const NUDGE: &str = "sloppod: a newer session image is out, and your pod has run the old one for over a day. It's \
+                     replaced the next time the session is quiet (idle, nothing queued, no commands running). When it \
+                     suits your work, stop what you run in the background so that can happen; whatever still runs \
+                     then is ended, and you're told what.";
 
 /// Whether a session's pod is due to be replaced for the current session image: it runs another, and the session
 /// is quiet enough that the replacement interrupts nothing. `busy` is [`Hub::busy`](crate::session::Hub::busy).
@@ -1055,8 +1054,7 @@ fn due_to_ask_about_commands(session: &db::SessionRow, now: chrono::DateTime<chr
 
 fn commands_notice(lines: &[String]) -> String {
     let mut text = format!(
-        "sloppod: this session has been idle for over {} minutes with commands of yours still running in the \
-         background",
+        "sloppod: this session has been idle for over {} minutes with commands of yours running in the background",
         COMMANDS_ASK_AFTER.num_minutes()
     );
     if lines.is_empty() {
@@ -1068,9 +1066,9 @@ fn commands_notice(lines: &[String]) -> String {
         }
     }
     text.push_str(
-        "\n\nWhile they run, the session isn't parked, so it keeps its pod and any work item it's linked to. Check on \
-         them: if they're meant to run this long, leave them and end your turn; if they've hung or aren't needed any \
-         more, stop them, then carry on with your work or say you're stopping. You're asked once about these.",
+        "\n\nWhile they run, the session isn't parked, so it keeps its pod and its work items. If they're meant to \
+         run this long, leave them and end your turn; if they've hung or aren't needed, stop them, then carry on or say \
+         you're stopping. You're asked once about these.",
     );
     text
 }

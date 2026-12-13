@@ -21,6 +21,7 @@ use sloppod_protocol::api::WaitPull;
 use sqlx::PgPool;
 use tracing::Instrument;
 
+use super::OVER;
 use crate::webhooks::Delivery;
 use crate::{AppState, db};
 
@@ -423,7 +424,7 @@ pub async fn settle(
             "checks": seen.checks.iter().map(|c| json!({"name": c.name, "outcome": c.outcome})).collect::<Vec<_>>(),
         });
         let notice = format!(
-            "sloppod: your wait {} (\"{}\") fired: {}\nThe wait is over; set a new one with `wait_for` if you still need to wait.",
+            "sloppod: your wait {} (\"{}\") fired: {}\n{OVER}",
             applied.id,
             applied.reason,
             outcome(&pull, seen, verdict)

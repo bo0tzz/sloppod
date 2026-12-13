@@ -240,7 +240,7 @@
         "content": [
           {
             "type": "text",
-            "text": "[sloppod: it's 2026-12-09 14:10 CET]sloppod: your proposal (pull request \"Retry webhook deliveries that time out\" on owner/repo) passed review: The retry loop is correct and tested. It's waiting for the user now, with these optional points attached. To address any of them, push to its branch and call `request_review`: until you do, a push holds it from the user, with nothing to propose again. If it's already approved, check how it went before pushing.\n\n- [p2] f1 (maintainability) The backoff base is a bare 500 in src/webhooks.rs:41; a named constant would say what it is."
+            "text": "[sloppod: it's 2026-12-09 14:10 CET]sloppod: your proposal (pull request \"Retry webhook deliveries that time out\" on owner/repo) passed review: The retry loop is correct and tested. It's waiting for the user now, with these optional points attached. To address any, push to its branch and call `request_review`, with nothing to propose again: a push holds it from the user until you do. If it's approved already, check how that went before pushing.\n\n- [p2] f1 (maintainability) The backoff base is a bare 500 in src/webhooks.rs:41; a named constant would say what it is."
           },
           {
             "type": "text",
@@ -338,7 +338,7 @@
         "content": [
           {
             "type": "text",
-            "text": "[sloppod: it's 2026-12-09 14:10 CET]sloppod: your proposal (pull request \"Retry webhook deliveries that time out\" on owner/repo) passed review: The retry loop is correct and tested. It's waiting for the user now, with these optional points attached. To address any of them, push to its branch and call `request_review`: until you do, a push holds it from the user, with nothing to propose again. If it's already approved, check how it went before pushing.\n\n- [p2] f1 (maintainability) The backoff base is a bare 500 in src/webhooks.rs:41; a named constant would say what it is."
+            "text": "[sloppod: it's 2026-12-09 14:10 CET]sloppod: your proposal (pull request \"Retry webhook deliveries that time out\" on owner/repo) passed review: The retry loop is correct and tested. It's waiting for the user now, with these optional points attached. To address any, push to its branch and call `request_review`, with nothing to propose again: a push holds it from the user until you do. If it's approved already, check how that went before pushing.\n\n- [p2] f1 (maintainability) The backoff base is a bare 500 in src/webhooks.rs:41; a named constant would say what it is."
           },
           {
             "type": "text",
