@@ -1086,6 +1086,8 @@ pub struct Hub {
     touched: broadcast::Sender<Uuid>,
     /// Sessions whose lease a replica claimed, this one or another (ADR 38): a UI's subscription follows the owner.
     claims: broadcast::Sender<Uuid>,
+    /// Each time this replica steps down ([`Hub::step_down`]): its UIs' connections close.
+    step_downs: broadcast::Sender<()>,
     /// Where `touched` sessions go for the other replicas' UIs (ADR 38).
     fanout: StdMutex<Outbox>,
     /// Hold a turn just before it starts, and just before it's sent, until released; for tests of a link going
@@ -1198,6 +1200,7 @@ impl Hub {
             traces: StdMutex::default(),
             touched: broadcast::channel(256).0,
             claims: broadcast::channel(256).0,
+            step_downs: broadcast::channel(1).0,
             fanout: StdMutex::default(),
             replica: StdMutex::default(),
             peers: StdMutex::default(),
@@ -1404,6 +1407,11 @@ impl Hub {
             .lock()
             .unwrap()
             .send(Signal::Claimed { session: id });
+    }
+
+    /// Each time this replica steps down from now on, whether or not it has recovered since.
+    pub fn step_downs(&self) -> broadcast::Receiver<()> {
+        self.step_downs.subscribe()
     }
 
     /// Whether this replica has stepped down from owning sessions ([`Hub::step_down`]).
@@ -1814,6 +1822,7 @@ impl Hub {
             ownership.stepped_down = true;
             ownership.generation += 1;
         }
+        let _ = self.step_downs.send(());
         let entries: Vec<Arc<Live>> = self
             .sessions
             .lock()

@@ -210,6 +210,10 @@ impl Outlet {
             }
             tokio::time::sleep(FOLLOW_AGAIN_AFTER).await;
         };
+        // Stepped down while it looked: the connection closes (its loop hears of it too).
+        if hub.stepped_down() {
+            return false;
+        }
         let missed = match hub.last_event(session).await {
             Ok(until) => hub
                 .events_after(session, followed.last, until + 1, HISTORY_PAGE + 1)
@@ -543,11 +547,16 @@ impl Feed {
         // are heard from before the owner is looked up, so a change of owner after it isn't missed.
         let local = hub.subscribe(session);
         let claims = hub.claims();
-        // A session another replica is claiming is followed there once it has loaded what it left in the store.
+        // A session another replica is claiming is followed there once it has loaded what it left in the store; one
+        // whose owner can't be reached is looked for again, as its lease lapses and another replica claims it.
         let deadline = tokio::time::Instant::now() + START_WITHIN;
         let following = loop {
             match hub.follow(session).await {
-                Err(e) if e.is_moved() && tokio::time::Instant::now() < deadline => {
+                // An owner that died moments ago still holds the lease until it lapses, and can't be reached.
+                Err(e)
+                    if (e.is_moved() || e.code == ErrorKind::Unavailable.rpc_code())
+                        && tokio::time::Instant::now() < deadline =>
+                {
                     tokio::time::sleep(START_AGAIN_AFTER).await;
                 }
                 followed => break followed?,
@@ -591,8 +600,9 @@ enum Next {
 
 /// How long a UI following a session waits before looking for its owner again, when it couldn't be reached.
 const FOLLOW_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
-/// How long a load waits for a session's owner that is still claiming it, and how often it looks again meanwhile.
-const START_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a load waits for a session's owner that is still claiming it or can't be reached (past the time a dead
+/// owner's lease lapses in), and how often it looks again meanwhile.
+const START_WITHIN: std::time::Duration = std::time::Duration::from_secs(25);
 const START_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(200);
 /// How long it looks before the UI is dropped to reload: past the time a dead owner's leases lapse in.
 const FOLLOW_FOR: std::time::Duration = std::time::Duration::from_secs(60);
@@ -809,11 +819,19 @@ async fn run(state: AppState, user: String, agent: String, socket: WebSocket) {
     // Something another replica said went unheard (ADR 38): the UI reconnects and reads everything again, as when it
     // falls behind.
     let mut missed = conn.state.fanout.missed();
+    // A replica that steps down closes its UIs' connections (ADR 38), loaded sessions or not, and takes none while
+    // it's stepped down: they reconnect to another.
+    let mut step_downs = conn.state.hub.step_downs();
+    let stepped_down = conn.state.hub.stepped_down();
     loop {
+        if stepped_down {
+            break;
+        }
         let message = tokio::select! {
             message = stream.next() => message,
             _ = conn.drop_connection.notified() => break,
             _ = missed.recv() => break,
+            _ = step_downs.recv() => break,
         };
         let Some(Ok(message)) = message else { break };
         let text = match message {
