@@ -659,6 +659,12 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     if uploads {
         agent.allow_uploads();
     }
+    // The session is owned where its supervisor links (ADR 38): no supervisor follows a redirect to another replica yet.
+    if let Err(e) = state.hub.claim(session_id).await {
+        tracing::warn!(session = %session_id, error = %e, "claiming the session for its supervisor's link; closing it");
+        writer.abort();
+        return;
+    }
     state.hub.attach_agent(session_id, agent.clone()).await;
     let restart_notice = state.hub.take_restart_notice(session_id).await;
 
@@ -741,6 +747,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
         let next = tokio::select! {
             next = tokio::time::timeout(LINK_TIMEOUT, stream.next()) => next,
             _ = start_failures.recv() => break,
+            _ = agent.link_dropped() => break,
         };
         let message = match next {
             Ok(Some(Ok(message))) => message,

@@ -2,8 +2,10 @@
 //! and deleted when it stops.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use sloppod_db::{claims, replicas};
+use sloppod_session::session::Hub;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -17,19 +19,45 @@ pub async fn register(db: &PgPool, id: Uuid, address: Option<IpAddr>) {
 }
 
 /// Writes the replica's heartbeat every few seconds, for as long as the runtime runs. A row that's gone (forgotten
-/// after the replica was long taken for dead) is written again.
-pub async fn heartbeat(db: PgPool, id: Uuid, address: Option<IpAddr>) {
+/// after the replica was long taken for dead) is written again. Once no heartbeat has been written for
+/// [`replicas::STEP_DOWN_AFTER`], the hub stops acting as any session's owner (ADR 38), before the others may take this
+/// replica for dead and claim its sessions; it claims them again as they're needed.
+pub async fn heartbeat(db: PgPool, id: Uuid, address: Option<IpAddr>, hub: Arc<Hub>) {
     let mut every = tokio::time::interval(replicas::HEARTBEAT_EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut written_at = tokio::time::Instant::now();
+    let mut stepped_down = false;
     loop {
         every.tick().await;
-        let written = match replicas::heartbeat(&db, id).await {
-            Ok(true) => Ok(()),
-            Ok(false) => replicas::register(&db, id, address).await,
-            Err(e) => Err(e),
+        let written = match tokio::time::timeout(replicas::HEARTBEAT_EVERY, async {
+            match replicas::heartbeat(&db, id).await {
+                Ok(true) => Ok(()),
+                Ok(false) => replicas::register(&db, id, address).await,
+                Err(e) => Err(e),
+            }
+        })
+        .await
+        {
+            Ok(written) => written,
+            Err(_) => Err(sqlx::Error::PoolTimedOut),
         };
-        if let Err(e) = written {
-            tracing::warn!(replica = %id, error = %e, "writing the runtime replica's heartbeat");
+        match written {
+            Ok(()) => {
+                written_at = tokio::time::Instant::now();
+                stepped_down = false;
+            }
+            Err(e) => {
+                tracing::warn!(replica = %id, error = %e, "writing the runtime replica's heartbeat");
+                if !stepped_down && written_at.elapsed() >= replicas::STEP_DOWN_AFTER {
+                    stepped_down = true;
+                    let dropped = hub.step_down();
+                    tracing::error!(
+                        replica = %id,
+                        dropped,
+                        "no heartbeat written for too long; stopped owning sessions"
+                    );
+                }
+            }
         }
     }
 }

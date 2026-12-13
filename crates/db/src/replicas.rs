@@ -13,6 +13,10 @@ pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
 /// How old a replica's heartbeat may be before it counts as dead, and what it held is free to take.
 pub const DEAD_AFTER: Duration = Duration::from_secs(20);
 
+/// How long a replica goes without writing its heartbeat before it stops acting as any session's owner by itself:
+/// sooner than the others may take it for dead ([`DEAD_AFTER`]).
+pub const STEP_DOWN_AFTER: Duration = Duration::from_secs(15);
+
 /// How long a dead replica's row is kept, for seeing what ran when, before it's deleted. A clean shutdown deletes its
 /// own at once; this is for those that didn't get to.
 pub const FORGET_AFTER: Duration = Duration::from_secs(24 * 3600);
@@ -36,7 +40,8 @@ pub struct ReplicaRow {
 }
 
 /// Registers a replica that has just started; a row it had (written again after it was taken for dead) is replaced.
-/// One registered again comes back holding no job leases (`jobs`): it takes them anew, at a new epoch.
+/// One registered again comes back holding no job or session leases (`jobs`, `owners`): it takes them anew, at a new
+/// epoch.
 pub async fn register(db: &PgPool, id: Uuid, address: Option<IpAddr>) -> sqlx::Result<()> {
     let mut tx = db.begin().await?;
     sqlx::query(
@@ -51,18 +56,27 @@ pub async fn register(db: &PgPool, id: Uuid, address: Option<IpAddr>) -> sqlx::R
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("update session_owners set replica_id = null where replica_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await
 }
 
 /// Writes the replica's heartbeat; says whether its row was there to write it to (it's gone once it was forgotten).
 /// A replica whose heartbeat had lapsed was dead to the others meanwhile, so it comes back holding no job leases: a run
-/// of its that checked its lease while it was dead mustn't find it valid again at the same epoch.
+/// of its that checked its lease while it was dead mustn't find it valid again at the same epoch. Nor does it hold
+/// its session leases: a session another replica could have claimed meanwhile is claimed again, at a new epoch.
 pub async fn heartbeat(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
     let written: i64 = sqlx::query_scalar(
         "with was as (select heartbeat_at from runtime_replicas where id = $1),
          renewed as (update runtime_replicas set heartbeat_at = now() where id = $1 returning id),
          dropped as (
              update job_leases set replica_id = null where replica_id = $1
+                 and exists (select 1 from was where heartbeat_at <= now() - make_interval(secs => $2))
+         ),
+         unowned as (
+             update session_owners set replica_id = null where replica_id = $1
                  and exists (select 1 from was where heartbeat_at <= now() - make_interval(secs => $2))
          )
          select count(*) from renewed",

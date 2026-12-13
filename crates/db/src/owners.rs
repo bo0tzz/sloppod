@@ -1,0 +1,359 @@
+//! Session leases (ADR 38): which replica owns each session, holding its live state and writing it. A lease is held
+//! while its replica is alive, with no renewal of its own: the replica's heartbeat keeps all its leases. Each claim adds
+//! one to the lease's epoch, and the owner's writes of the session's state (its queue, its event log, its phase) carry
+//! the epoch it holds and do nothing once that's no longer current ([`hold`]), so two replicas that both think they own
+//! a session can't both write it.
+
+use sqlx::{AssertSqlSafe, PgPool};
+use uuid::Uuid;
+
+use crate::replicas::{self, DEAD_AFTER};
+
+/// The lease a write of a session's state is made under: the replica that holds it, and the epoch it claimed it at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fence {
+    pub replica: Uuid,
+    pub epoch: i64,
+}
+
+/// What came of a write made under a session's lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fenced<T> {
+    /// The lease was current, and the write was made.
+    Written(T),
+    /// Another replica claimed the session since, or the lease was released: nothing was written.
+    Stale,
+}
+
+impl<T> Fenced<T> {
+    /// What was written; `None` when the lease was stale.
+    pub fn written(self) -> Option<T> {
+        match self {
+            Fenced::Written(t) => Some(t),
+            Fenced::Stale => None,
+        }
+    }
+}
+
+/// SQL that inserts `$1`'s lease for `$2` at epoch 1, or claims it at the next epoch where `condition` holds of the
+/// row there, provided `$2` is alive itself (`$3` is [`DEAD_AFTER`] in seconds); returns the epoch.
+fn claiming(condition: &str) -> String {
+    format!(
+        "insert into session_owners (session_id, replica_id, epoch)
+         select $1, $2, 1 where exists (select 1 from runtime_replicas r
+             where r.id = $2 and r.heartbeat_at > now() - make_interval(secs => $3))
+         on conflict (session_id) do update
+             set replica_id = excluded.replica_id, epoch = session_owners.epoch + 1, claimed_at = now()
+             where {condition}
+         returning epoch"
+    )
+}
+
+/// Claims session `session` for `replica`: takes its lease if nobody holds it, it was released, or its replica is
+/// dead, or claims it again if `replica` holds it already. Either way the epoch goes up, so writes under an earlier
+/// claim of the replica's own (an entry it dropped while a write of it was still on its way) are stale too. Returns the
+/// new epoch, or `None` if another live replica holds it, or `replica` doesn't count as alive itself.
+pub async fn claim(db: &PgPool, session: Uuid, replica: Uuid) -> sqlx::Result<Option<i64>> {
+    let condition = format!(
+        "session_owners.replica_id = excluded.replica_id or {}",
+        replicas::lapsed("session_owners.replica_id", "$3")
+    );
+    sqlx::query_scalar(AssertSqlSafe(claiming(&condition)))
+        .bind(session)
+        .bind(replica)
+        .bind(DEAD_AFTER.as_secs_f64())
+        .fetch_optional(db)
+        .await
+}
+
+/// Takes session `session`'s lease for `replica` whoever holds it, at the next epoch: for a session this replica has
+/// to own though another live replica does, as a supervisor that can't be redirected is owned where it links (ADR 38).
+/// `None` only if `replica` doesn't count as alive itself.
+pub async fn take_over(db: &PgPool, session: Uuid, replica: Uuid) -> sqlx::Result<Option<i64>> {
+    sqlx::query_scalar(AssertSqlSafe(claiming("true")))
+        .bind(session)
+        .bind(replica)
+        .bind(DEAD_AFTER.as_secs_f64())
+        .fetch_optional(db)
+        .await
+}
+
+/// The live replica that owns session `session`, and the epoch it holds; `None` when nobody does.
+pub async fn owner(db: &PgPool, session: Uuid) -> sqlx::Result<Option<(Uuid, i64)>> {
+    sqlx::query_as(
+        "select o.replica_id, o.epoch from session_owners o join runtime_replicas r on r.id = o.replica_id
+         where o.session_id = $1 and r.heartbeat_at > now() - make_interval(secs => $2)",
+    )
+    .bind(session)
+    .bind(DEAD_AFTER.as_secs_f64())
+    .fetch_optional(db)
+    .await
+}
+
+/// Whether `fence` is still session `session`'s lease: nobody claimed it since and it wasn't released.
+pub async fn current(db: &PgPool, session: Uuid, fence: Fence) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "select exists (select 1 from session_owners where session_id = $1 and replica_id = $2 and epoch = $3)",
+    )
+    .bind(session)
+    .bind(fence.replica)
+    .bind(fence.epoch)
+    .fetch_one(db)
+    .await
+}
+
+/// Inside a transaction that writes session `session`'s state: whether `fence` is still its lease, holding the lease
+/// until the transaction ends, so nobody can claim it in between and read the state before the write lands. The write
+/// is to be made only if so.
+pub async fn hold(
+    conn: &mut sqlx::PgConnection,
+    session: Uuid,
+    fence: Fence,
+) -> sqlx::Result<bool> {
+    let held: Option<i32> = sqlx::query_scalar(
+        "select 1 from session_owners where session_id = $1 and replica_id = $2 and epoch = $3 for share",
+    )
+    .bind(session)
+    .bind(fence.replica)
+    .bind(fence.epoch)
+    .fetch_optional(conn)
+    .await?;
+    Ok(held.is_some())
+}
+
+/// Releases session `session`'s lease, if `fence` is still it, as its owner drops a quiet session: the next replica
+/// that needs the session claims it at once. Says whether it was released.
+pub async fn release(db: &PgPool, session: Uuid, fence: Fence) -> sqlx::Result<bool> {
+    let released = sqlx::query(
+        "update session_owners set replica_id = null
+         where session_id = $1 and replica_id = $2 and epoch = $3",
+    )
+    .bind(session)
+    .bind(fence.replica)
+    .bind(fence.epoch)
+    .execute(db)
+    .await?;
+    Ok(released.rows_affected() > 0)
+}
+
+/// Releases every session lease `replica` holds; says how many.
+pub async fn release_all(db: &PgPool, replica: Uuid) -> sqlx::Result<u64> {
+    let released = sqlx::query("update session_owners set replica_id = null where replica_id = $1")
+        .bind(replica)
+        .execute(db)
+        .await?;
+    Ok(released.rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use sloppod_protocol::api::Phase;
+
+    async fn replica(db: &PgPool) -> Uuid {
+        let id = Uuid::now_v7();
+        replicas::register(db, id, None).await.unwrap();
+        id
+    }
+
+    async fn session(db: &PgPool) -> Uuid {
+        crate::test_util::session(db, "dev").await
+    }
+
+    async fn kill(db: &PgPool, replica: Uuid) {
+        sqlx::query("update runtime_replicas set heartbeat_at = now() - interval '21 seconds' where id = $1")
+            .bind(replica)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+
+    fn fence(replica: Uuid, epoch: i64) -> Fence {
+        Fence { replica, epoch }
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_session_is_owned_by_one_live_replica_at_a_time(db: PgPool) {
+        let (a, b) = (replica(&db).await, replica(&db).await);
+        let s = session(&db).await;
+        assert_eq!(owner(&db, s).await.unwrap(), None);
+
+        assert_eq!(claim(&db, s, a).await.unwrap(), Some(1));
+        assert_eq!(owner(&db, s).await.unwrap(), Some((a, 1)));
+        assert_eq!(
+            claim(&db, s, b).await.unwrap(),
+            None,
+            "a live replica holds it"
+        );
+        assert!(current(&db, s, fence(a, 1)).await.unwrap());
+
+        // Claiming its own again moves the epoch on, so what it wrote under the earlier claim is stale.
+        assert_eq!(claim(&db, s, a).await.unwrap(), Some(2));
+        assert!(!current(&db, s, fence(a, 1)).await.unwrap());
+
+        // Once its holder is dead, another claims it.
+        kill(&db, a).await;
+        assert_eq!(owner(&db, s).await.unwrap(), None);
+        assert_eq!(claim(&db, s, b).await.unwrap(), Some(3));
+        assert_eq!(owner(&db, s).await.unwrap(), Some((b, 3)));
+        assert!(!current(&db, s, fence(a, 2)).await.unwrap());
+
+        // A dead replica claims nothing.
+        assert_eq!(claim(&db, session(&db).await, a).await.unwrap(), None);
+        assert_eq!(take_over(&db, s, a).await.unwrap(), None);
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_released_or_deregistered_lease_is_free_at_once(db: PgPool) {
+        let (a, b) = (replica(&db).await, replica(&db).await);
+        let s = session(&db).await;
+        assert_eq!(claim(&db, s, a).await.unwrap(), Some(1));
+
+        assert!(
+            !release(&db, s, fence(a, 7)).await.unwrap(),
+            "not its epoch"
+        );
+        assert!(
+            !release(&db, s, fence(b, 1)).await.unwrap(),
+            "not its lease"
+        );
+        assert!(release(&db, s, fence(a, 1)).await.unwrap());
+        assert_eq!(owner(&db, s).await.unwrap(), None);
+        assert_eq!(claim(&db, s, b).await.unwrap(), Some(2));
+
+        replicas::deregister(&db, b).await.unwrap();
+        assert_eq!(claim(&db, s, a).await.unwrap(), Some(3));
+
+        let t = session(&db).await;
+        assert_eq!(claim(&db, t, a).await.unwrap(), Some(1));
+        assert_eq!(release_all(&db, a).await.unwrap(), 2);
+        assert_eq!(owner(&db, t).await.unwrap(), None);
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_take_over_claims_a_session_a_live_replica_holds(db: PgPool) {
+        let (a, b) = (replica(&db).await, replica(&db).await);
+        let s = session(&db).await;
+        assert_eq!(take_over(&db, s, a).await.unwrap(), Some(1), "a free one");
+        assert_eq!(take_over(&db, s, b).await.unwrap(), Some(2));
+        assert_eq!(owner(&db, s).await.unwrap(), Some((b, 2)));
+        assert!(!current(&db, s, fence(a, 1)).await.unwrap());
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_replica_back_from_the_dead_holds_no_session_leases(db: PgPool) {
+        let a = replica(&db).await;
+        let s = session(&db).await;
+        assert_eq!(claim(&db, s, a).await.unwrap(), Some(1));
+        assert!(replicas::heartbeat(&db, a).await.unwrap());
+        assert!(
+            current(&db, s, fence(a, 1)).await.unwrap(),
+            "a heartbeat in time keeps it"
+        );
+        kill(&db, a).await;
+        assert!(replicas::heartbeat(&db, a).await.unwrap());
+        assert!(!current(&db, s, fence(a, 1)).await.unwrap());
+        assert_eq!(claim(&db, s, a).await.unwrap(), Some(2));
+        replicas::register(&db, a, None).await.unwrap();
+        assert!(
+            !current(&db, s, fence(a, 2)).await.unwrap(),
+            "nor one registered again"
+        );
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn writes_under_a_stale_lease_do_nothing(db: PgPool) {
+        let (a, b) = (replica(&db).await, replica(&db).await);
+        let s = session(&db).await;
+        let old = fence(a, claim(&db, s, a).await.unwrap().unwrap());
+
+        let written =
+            crate::db::append_event_fenced(&db, s, &json!({"sessionUpdate": "x"}), Some(old))
+                .await
+                .unwrap();
+        assert!(matches!(written, Fenced::Written((1, _))));
+        assert!(matches!(
+            crate::db::set_phase_fenced(&db, s, Phase::Working, Some(old))
+                .await
+                .unwrap(),
+            Fenced::Written(Some(_))
+        ));
+        assert_eq!(
+            crate::db::save_queue_fenced(&db, s, &[json!({"blocks": []})], Some(old))
+                .await
+                .unwrap(),
+            Fenced::Written(())
+        );
+
+        let new = fence(b, take_over(&db, s, b).await.unwrap().unwrap());
+        assert_eq!(
+            crate::db::append_event_fenced(&db, s, &json!({"sessionUpdate": "y"}), Some(old))
+                .await
+                .unwrap(),
+            Fenced::Stale
+        );
+        assert!(matches!(
+            crate::db::set_phase_fenced(&db, s, Phase::Idle, Some(old))
+                .await
+                .unwrap(),
+            Fenced::Stale
+        ));
+        assert_eq!(
+            crate::db::save_queue_fenced(&db, s, &[], Some(old))
+                .await
+                .unwrap(),
+            Fenced::Stale
+        );
+        assert_eq!(crate::db::last_event(&db, s).await.unwrap(), 1);
+        let row = crate::db::get_session(&db, s).await.unwrap().unwrap();
+        assert_eq!(row.phase(), Phase::Working);
+        assert_eq!(crate::db::queues(&db).await.unwrap().len(), 1);
+
+        // The new owner's go through, and so do writes with no fence (a hub with no replica, in tests).
+        assert!(matches!(
+            crate::db::append_event_fenced(&db, s, &json!({"sessionUpdate": "y"}), Some(new))
+                .await
+                .unwrap(),
+            Fenced::Written((2, _))
+        ));
+        assert!(matches!(
+            crate::db::set_phase_fenced(&db, s, Phase::Idle, None)
+                .await
+                .unwrap(),
+            Fenced::Written(Some(_))
+        ));
+        assert_eq!(
+            crate::db::save_queue_fenced(&db, s, &[], Some(new))
+                .await
+                .unwrap(),
+            Fenced::Written(())
+        );
+        assert!(crate::db::queues(&db).await.unwrap().is_empty());
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_claim_waits_for_a_write_under_the_lease_it_takes(db: PgPool) {
+        let (a, b) = (replica(&db).await, replica(&db).await);
+        let s = session(&db).await;
+        let old = fence(a, claim(&db, s, a).await.unwrap().unwrap());
+        // `a` is mid-write, holding its lease.
+        let mut tx = db.begin().await.unwrap();
+        assert!(hold(&mut tx, s, old).await.unwrap());
+        let taking = tokio::spawn({
+            let db = db.clone();
+            async move { take_over(&db, s, b).await.unwrap() }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!taking.is_finished(), "the claim waits for the write");
+        crate::db::save_queue(&mut *tx, s, &[json!({"blocks": []})])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(taking.await.unwrap(), Some(2));
+
+        // And a write that comes after the claim finds its lease stale, though it started reading before.
+        let mut tx = db.begin().await.unwrap();
+        assert!(!hold(&mut tx, s, old).await.unwrap());
+    }
+}

@@ -1360,6 +1360,36 @@ pub async fn owned_session(db: &PgPool, id: Uuid, owner: &str) -> sqlx::Result<O
 }
 
 pub async fn set_phase(db: &PgPool, id: Uuid, phase: Phase) -> sqlx::Result<Option<SessionRow>> {
+    set_phase_on(db, id, phase).await
+}
+
+/// [`set_phase`] by the session's owner, under the lease `fence` (ADR 38): it does nothing if that isn't current.
+/// No fence writes it whoever owns the session.
+pub async fn set_phase_fenced(
+    db: &PgPool,
+    id: Uuid,
+    phase: Phase,
+    fence: Option<crate::owners::Fence>,
+) -> sqlx::Result<crate::owners::Fenced<Option<SessionRow>>> {
+    let Some(fence) = fence else {
+        return Ok(crate::owners::Fenced::Written(
+            set_phase(db, id, phase).await?,
+        ));
+    };
+    let mut tx = db.begin().await?;
+    if !crate::owners::hold(&mut tx, id, fence).await? {
+        return Ok(crate::owners::Fenced::Stale);
+    }
+    let row = set_phase_on(&mut *tx, id, phase).await?;
+    tx.commit().await?;
+    Ok(crate::owners::Fenced::Written(row))
+}
+
+async fn set_phase_on<'c>(
+    db: impl sqlx::PgExecutor<'c>,
+    id: Uuid,
+    phase: Phase,
+) -> sqlx::Result<Option<SessionRow>> {
     let stopped = phase == Phase::Stopped;
     sqlx::query_as(AssertSqlSafe(format!(
         "update sessions set phase = $2, updated_at = now(), stopped_at = case when $3 then coalesce(stopped_at, now()) else stopped_at end, \
@@ -1734,6 +1764,28 @@ pub async fn set_agent_session(
         .map(|_| ())
 }
 
+/// [`save_queue`] by the session's owner, under the lease `fence` (ADR 38): it does nothing if that isn't current.
+/// No fence writes it whoever owns the session.
+pub async fn save_queue_fenced(
+    db: &PgPool,
+    id: Uuid,
+    queue: &[Value],
+    fence: Option<crate::owners::Fence>,
+) -> sqlx::Result<crate::owners::Fenced<()>> {
+    let Some(fence) = fence else {
+        return save_queue(db, id, queue)
+            .await
+            .map(crate::owners::Fenced::Written);
+    };
+    let mut tx = db.begin().await?;
+    if !crate::owners::hold(&mut tx, id, fence).await? {
+        return Ok(crate::owners::Fenced::Stale);
+    }
+    save_queue(&mut *tx, id, queue).await?;
+    tx.commit().await?;
+    Ok(crate::owners::Fenced::Written(()))
+}
+
 /// Replaces a session's kept queue (#39); an empty one is removed.
 pub async fn save_queue<'c>(
     db: impl sqlx::PgExecutor<'c>,
@@ -2094,6 +2146,18 @@ pub async fn queues(db: &PgPool) -> sqlx::Result<Vec<(Uuid, Vec<Value>)>> {
         .collect())
 }
 
+/// Session `id`'s kept queue; empty when it has none.
+pub async fn queue_of(db: &PgPool, id: Uuid) -> sqlx::Result<Vec<Value>> {
+    let messages: Option<Value> =
+        sqlx::query_scalar("select messages from session_queues where session_id = $1")
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
+    Ok(messages
+        .and_then(|m| m.as_array().cloned())
+        .unwrap_or_default())
+}
+
 /// Keeps questions the session's agent asked with `ask_user`, until they're answered (#39).
 pub async fn save_question(
     db: &PgPool,
@@ -2123,6 +2187,16 @@ pub async fn questions(db: &PgPool) -> sqlx::Result<Vec<(Uuid, Uuid, Value)>> {
     sqlx::query_as(
         "select session_id, id, questions from session_questions order by created_at, id",
     )
+    .fetch_all(db)
+    .await
+}
+
+/// Session `id`'s kept questions, `(question, questions)`, oldest first.
+pub async fn questions_of(db: &PgPool, id: Uuid) -> sqlx::Result<Vec<(Uuid, Value)>> {
+    sqlx::query_as(
+        "select id, questions from session_questions where session_id = $1 order by created_at, id",
+    )
+    .bind(id)
     .fetch_all(db)
     .await
 }
@@ -2171,8 +2245,27 @@ pub async fn append_event(
     id: Uuid,
     payload: &Value,
 ) -> sqlx::Result<(i64, DateTime<Utc>)> {
+    match append_event_fenced(db, id, payload, None).await? {
+        crate::owners::Fenced::Written(appended) => Ok(appended),
+        crate::owners::Fenced::Stale => unreachable!("an unfenced write is never stale"),
+    }
+}
+
+/// [`append_event`] by the session's owner, under the lease `fence` (ADR 38): it appends nothing if that isn't
+/// current. No fence appends whoever owns the session.
+pub async fn append_event_fenced(
+    db: &PgPool,
+    id: Uuid,
+    payload: &Value,
+    fence: Option<crate::owners::Fence>,
+) -> sqlx::Result<crate::owners::Fenced<(i64, DateTime<Utc>)>> {
     // The event and its search index are stored together, so a stop between them can't leave the event unindexed.
     let mut tx = db.begin().await?;
+    if let Some(fence) = fence
+        && !crate::owners::hold(&mut tx, id, fence).await?
+    {
+        return Ok(crate::owners::Fenced::Stale);
+    }
     crate::history::lock(&mut tx, id).await?;
     let previous = crate::history::previous_event(&mut *tx, id, i64::MAX).await?;
     let previous = previous.as_ref().map(|(seq, payload)| (*seq, payload));
@@ -2187,7 +2280,7 @@ pub async fn append_event(
     // are written once a message, at its start and end (#64).
     if previous.is_some_and(|(_, previous)| crate::history::continues(previous, payload)) {
         tx.commit().await?;
-        return Ok((seq, at));
+        return Ok(crate::owners::Fenced::Written((seq, at)));
     }
     let replied = previous.filter(|(_, p)| p["sessionUpdate"] == "agent_message_chunk");
     touch(
@@ -2216,7 +2309,7 @@ pub async fn append_event(
         }
     }
     tx.commit().await?;
-    Ok((seq, at))
+    Ok(crate::owners::Fenced::Written((seq, at)))
 }
 
 /// Notes on the session's row that its log moved: when, and where the agent's latest reply reaches if it moved.

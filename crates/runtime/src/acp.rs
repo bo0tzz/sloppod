@@ -572,8 +572,11 @@ mod tests {
                 .append_event(
                     session,
                     &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": n.to_string()}}),
+                    None,
                 )
                 .await
+                .unwrap()
+                .written()
                 .unwrap();
             seqs.push(seq);
         }

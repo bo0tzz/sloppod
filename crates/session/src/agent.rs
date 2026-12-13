@@ -98,6 +98,8 @@ pub struct AgentConn {
     runs: Mutex<HashMap<u64, oneshot::Sender<Result<String, String>>>>,
     next_run: std::sync::atomic::AtomicU64,
     closed: std::sync::atomic::AtomicBool,
+    /// The runtime dropped the link ([`AgentConn::drop_link`]): its handler ends it.
+    dropped: tokio::sync::Notify,
     /// The supervisor restarts the agent when asked; older ones don't.
     restarts: std::sync::atomic::AtomicBool,
     /// It also restarts the agent in its turn, looking for the agent's commands first (`RestartInTurn`); older ones don't.
@@ -135,6 +137,7 @@ impl AgentConn {
             runs: Mutex::default(),
             next_run: std::sync::atomic::AtomicU64::new(1),
             closed: std::sync::atomic::AtomicBool::new(false),
+            dropped: tokio::sync::Notify::new(),
             restarts: std::sync::atomic::AtomicBool::new(false),
             restarts_in_turn: std::sync::atomic::AtomicBool::new(false),
             servers: Mutex::default(),
@@ -570,6 +573,18 @@ impl AgentConn {
         self.writes.lock().expect("writes lock").clear();
         let mut runs = self.runs.lock().expect("runs lock");
         runs.clear();
+    }
+
+    /// Closes the connection and has the link's handler end the link, so the supervisor connects again: this replica no
+    /// longer owns the session (ADR 38).
+    pub fn drop_link(&self) {
+        self.close();
+        self.dropped.notify_one();
+    }
+
+    /// Returns once the runtime dropped the link ([`AgentConn::drop_link`]).
+    pub async fn link_dropped(&self) {
+        self.dropped.notified().await
     }
 }
 

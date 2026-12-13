@@ -1731,7 +1731,11 @@ mod tests {
         let save = |claim| {
             let receipt = receipt(claim);
             let (db, queue, session) = (&db, &queue, pull.session_id);
-            async move { save_queue_once(db, session, queue, &receipt).await }
+            async move {
+                save_queue_once(db, session, queue, &receipt, None)
+                    .await
+                    .map(|s| s.written().unwrap())
+            }
         };
         assert_eq!(save(stale).await.unwrap(), Saved::Stale);
         assert_eq!(save(current).await.unwrap(), Saved::Kept);
@@ -1743,8 +1747,10 @@ mod tests {
         let again = change_receipt(&later, current, Some(&before), &merged).unwrap();
         assert_ne!(again.notice_id(), receipt(current).notice_id());
         assert_eq!(
-            save_queue_once(&db, pull.session_id, &queue, &again)
+            save_queue_once(&db, pull.session_id, &queue, &again, None)
                 .await
+                .unwrap()
+                .written()
                 .unwrap(),
             Saved::Kept
         );
