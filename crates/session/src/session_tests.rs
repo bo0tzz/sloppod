@@ -4998,6 +4998,45 @@ async fn a_finish_taken_back_by_waking_is_told_with_the_next_message() {
 }
 
 #[tokio::test]
+async fn a_line_added_to_notes_put_back_from_an_unsent_prompt_keeps_them_all() {
+    let mut h = Harness::ready().await;
+    let mut row = h.store.get_session(h.id).await.unwrap().unwrap();
+    row.finished_at = Some(START.parse().unwrap());
+    row.finish_summary = Some("Answered the question".into());
+    h.store.add_session(row);
+    h.hub
+        .notify_info(h.id, "sloppod: o/r#7 was merged.".into())
+        .await;
+
+    // The prompt takes the note and the finish, and its link goes before it's sent: both go back as one note.
+    h.hub.send_gate.on.store(true, Ordering::SeqCst);
+    let _turn = h.prompt("Carry on");
+    h.hub.send_gate.reached.notified().await;
+    h.hub.send_gate.on.store(false, Ordering::SeqCst);
+    h.drop_link().await;
+    h.hub.send_gate.released.notify_one();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let id = Uuid::new_v4();
+    h.hub
+        .note_highlight_seen(h.id, &seen_highlight(id, h.id, "It's done"))
+        .await;
+    h.relink(Vec::new()).await;
+    let request = h.next().await;
+    assert_eq!(
+        prompt_text(&request),
+        [
+            "sloppod: o/r#7 was merged.".to_owned(),
+            format!(
+                "{}\nsloppod: the user has seen your highlight {id}: It's done",
+                crate::session::FINISH_TAKEN_BACK
+            ),
+            "Carry on".to_owned(),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_restart_wakes_a_parked_session_for_news_to_act_on_as_news() {
     let h = Harness::starting().await;
     h.store.set_phase(h.id, Phase::Parked).await.unwrap();

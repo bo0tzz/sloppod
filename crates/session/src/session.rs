@@ -4050,13 +4050,21 @@ impl Hub {
         let live = self.live(id);
         let mut state = live.state.lock().await;
         match state.queue.iter_mut().find(|q| q.ride_along) {
+            // A note put back from a prompt that wasn't sent holds several blocks: each is kept.
             Some(note) => {
-                let text = note
-                    .blocks
-                    .first()
+                let last = note.blocks.last_mut();
+                match last
+                    .as_ref()
                     .and_then(|b| b["text"].as_str())
-                    .unwrap_or_default();
-                note.blocks = vec![json!({"type": "text", "text": format!("{text}\n{line}")})];
+                    .map(str::to_owned)
+                {
+                    Some(text) => {
+                        if let Some(block) = last {
+                            block["text"] = json!(format!("{text}\n{line}"));
+                        }
+                    }
+                    None => note.blocks.push(json!({"type": "text", "text": line})),
+                }
             }
             None => state.enqueue(Queued {
                 id: None,
