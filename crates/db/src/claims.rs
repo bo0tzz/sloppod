@@ -123,7 +123,7 @@ pub fn working(replica: Uuid) -> Option<Working> {
         }
         started
     });
-    started.then_some(Working(stop))
+    started.then(|| Working(stop))
 }
 
 /// See [`working`].
