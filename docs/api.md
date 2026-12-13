@@ -1877,8 +1877,8 @@ An image in a tool's output (the agent's own Read tool reading a screenshot, say
 
 ### Waits
 
-A session waits for a time, a GitHub event, a check or a deploy of sloppod ([#72](https://github.com/bo0tzz/sloppod/issues/72), [ADR 5](adr/0005-park-and-wake.md)).
-Its agent sets a **wait** with sloppod's `wait_for {reason, until?, events?, check?, deployed?}` tool, offered to work sessions and sub-sessions, not reviewers:
+A session waits for a time, a GitHub event, a pull request's checks, a check or a deploy of sloppod ([#72](https://github.com/bo0tzz/sloppod/issues/72), [ADR 5](adr/0005-park-and-wake.md)).
+Its agent sets a **wait** with sloppod's `wait_for {reason, until?, events?, pull?, check?, deployed?}` tool, offered to work sessions and sub-sessions, not reviewers:
 
 - `reason` is what it waits for, one line up to 300 characters, shown to the user.
 - `until` is when the wait's timer runs out: an RFC 3339 time, or a duration from now (`45s`, `30m`, `2h`, `3d`, `1w`).
@@ -1888,6 +1888,7 @@ Its agent sets a **wait** with sloppod's `wait_for {reason, until?, events?, che
   `filter` is a [CEL](https://cel.dev) expression on the delivery's `payload` (and `event`, its name), e.g. `payload.action == 'completed' && payload.workflow_run.name == 'deploy'`, up to 1000 characters; one that doesn't compile is refused.
   CEL rather than jq because CEL always terminates: these expressions are written by agents and evaluated in the runtime on every matching delivery (each gets 100 ms at most).
   A filter that fails on a delivery, e.g. on a field its payload lacks, doesn't hold.
+- `pull` is `{repo, number, checks?}`: a pull request whose checks end the wait, whoever opened it (Renovate's too), in a repository the session holds a grant for; see "Pull requests' checks" below.
 - `check` is `{module, every, config?}`, for what sends no webhook (an upstream project's release, a package's version on a registry, an endpoint turning healthy): see "Checks" below.
 - `deployed` is `{contains}`, a commit of sloppod's (a sha of 7 to 40 hex digits), for a session that has to wait until its fix to sloppod is live: see "Deploys" below.
 
@@ -1932,6 +1933,25 @@ A check is a WebAssembly module of the session's that the runtime runs on a sche
   Each run is a `sloppod.session.wait` event (`check_ran` or `check_failed_run`).
 - [docs/wait-checks.md](wait-checks.md) is the agent's side: building a module with `extism-js` or `extism-pdk` in the session's pod, and an example.
 
+**Pull requests' checks.**
+`pull: {repo, number, checks?}` fires once every check run and commit status on the pull request's head commit has finished (`checks: "done"`, the default), or already at the first that fails (`checks: "failed"`, which otherwise fires once all have passed).
+A check suite is per workflow, so "all checks finished" is no one webhook event: the runtime reads the pull request's checks itself, through GitHub's GraphQL `statusCheckRollup`, as whoever the session acts as on the repository (ADR 29).
+It reads them as the wait is set, again at each delivery from the owner's GitHub App that may have changed them (a `check_suite`, `check_run` or `workflow_run` that `completed`, a `status` that isn't `pending`, a `pull_request` that was `synchronize`d, `closed` or `reopened`) naming the pull request or on the head commit it follows, and every 5 minutes besides, since webhooks get missed.
+Each read takes the head commit afresh, so a push that moves the head has the wait follow the new one; the old head's checks no longer count.
+GitHub publishes each workflow's checks only as that workflow starts, so every check passing fires the wait only once they still all pass on a read 2 minutes or more after the one that first saw them pass (the next read is due then); a check that appears or runs again in between starts that over.
+With `"done"` a failed check fires it only once the rest have finished too, as failed; with `"failed"` the first failure fires it at once, even while others still run.
+This covers the checks GitHub has published by then: one a workflow adds much later (one triggered by another's `workflow_run`, say) can be missed.
+Reads are ordered by when they started, on the database's clock: one that started before the last applied is dropped, so a slow read of an old head can't fire the wait after a later one followed a push.
+Reads that are due run apart from the timers, 4 at a time, looked for every 30 seconds.
+Without the `check_run` and `workflow_run` subscriptions (`docs/deploy.md`) the wait sees checks finishing at its 5-minute reads, or at a `check_suite` or `status` delivery.
+- A check run counts as finished once its status is `completed`, and as failed when its conclusion is `failure`, `timed_out`, `cancelled`, `startup_failure` or `action_required` (`success`, `neutral`, `skipped` and `stale` don't fail); a status counts while `pending` or `expected`, and fails as `failure` or `error`.
+- A head commit with no checks yet doesn't fire it, since CI may not have started on it; nor does one with more than the 100 checks a read takes, unless one of those fails (`checks: "failed"`): the timer covers both.
+- A pull request merged or closed fires it too, saying so.
+- It ends as `ended: "pull"`, with a notice that asks the agent to act: the pull request and its URL, the head commit, `passed` or `failed` (or `merged`, `closed`), how many failed and still run, whether a push moved the head since the wait was set, and each check's name and outcome (its conclusion, or its status while it runs), up to 50.
+- If the pull request is closed, or it has already failed as its `checks` mode counts it (with `"done"`, every check finished and one failed; with `"failed"`, any check failed), as the wait is set, `wait_for` sets no wait and answers with that outcome; if all have passed, the wait is set, and fires once they still have 2 minutes later.
+- `wait_for` refuses a repository the session holds no grant for, or a pull request it can't read.
+  The wait's `pull` (below) shows the head commit it follows.
+
 **Deploys.**
 A wait with `deployed` fires (`ended`: `deployed`) once the runtime's build (`SLOPPOD_BUILD`, the one the session's `.sloppod/runtime.json` names) has the commit in its history.
 That's GitHub's compare API on the repository the runtime is built from (`SLOPPOD_SOURCE_REPO`, `bo0tzz/sloppod` by default): the build is the commit or the commit `ahead` of it.
@@ -1962,7 +1982,7 @@ type Wait = {
   events: { event: string; repo: string; filter?: string }[];
   created_at: string;
   ended_at?: string;    // for one that has ended
-  ended?: "time" | "event" | "check" | "check_failed" | "deployed" | "stopped" | "ended" | "archived"; // how: its timer, an event, its check saying to wake or failing three runs in a row, a deploy, the agent, the user, or archiving
+  ended?: "time" | "event" | "check" | "check_failed" | "deployed" | "pull" | "stopped" | "ended" | "archived"; // how: its timer, an event, its check saying to wake or failing three runs in a row, a deploy, its pull request's checks coming out, the agent, the user, or archiving
   deployed?: string;   // the sloppod commit a deploy has to bring, for a wait on one
   check?: {
     every_secs: number;
@@ -1970,6 +1990,15 @@ type Wait = {
     next_at?: string;  // when it runs next, for an open wait
     failures: number;  // runs failed in a row
     runs: { at: string; wake: boolean; note?: string; error?: string }[]; // the latest first, up to 10
+  };
+  pull?: {
+    repo: string;
+    number: number;
+    checks: "done" | "failed";
+    head?: string;     // the head commit it follows, as last read
+    set_on?: string;   // the head commit it had when the wait was set
+    passed_at?: string; // when every check on `head` was first seen passed
+    passed_checks?: string; // a digest of those checks, each run or status: other checks passing, or one run again, starts it over
   };
 };
 ```

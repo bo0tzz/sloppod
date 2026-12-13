@@ -360,8 +360,9 @@ pub mod api {
         /// When it ended, for one that has.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub ended_at: Option<String>,
-        /// How it ended: `time`, `event`, `check` (a run said to wake), `check_failed` (three runs failed in a row), `deployed`,
-        /// `stopped` (by the agent), `ended` (by the user) or `archived`.
+        /// How it ended: `time`, `event`, `check` (a run said to wake), `check_failed` (three runs failed in a row),
+        /// `deployed`, `pull` (its pull request's checks came out), `stopped` (by the agent), `ended` (by the user) or
+        /// `archived`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub ended: Option<String>,
         /// The check that also ends it, for one that has one.
@@ -370,6 +371,33 @@ pub mod api {
         /// The commit whose deploy also ends it: once the runtime's build has it in its history.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub deployed: Option<String>,
+        /// The pull request whose checks also end it, for one that has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub pull: Option<WaitPull>,
+    }
+
+    /// A pull request whose checks end a wait: once every check and status on its head commit has finished (`checks`:
+    /// `done`), or already at the first that fails (`failed`). A push that moves its head follows the new head.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct WaitPull {
+        pub repo: String,
+        pub number: u64,
+        /// `done` or `failed`.
+        pub checks: String,
+        /// The head commit it follows, as last read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub head: Option<String>,
+        /// The head commit it had when the wait was set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub set_on: Option<String>,
+        /// When every check on `head` was first seen to have passed: it fires once they still have a little later, in
+        /// case more checks were still to be created.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub passed_at: Option<String>,
+        /// A digest of the checks that had passed then, each run or status: other checks passing, or one run again,
+        /// starts that over.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub passed_checks: Option<String>,
     }
 
     /// A wait's check: a wasm module of the session's that the runtime runs every `every_secs` seconds, given
