@@ -498,7 +498,7 @@
 {#snippet queuedContent(message: QueuedMessage)}
   {@const said = queuedText(message)}
   {@const files = message.prompt.flatMap((block) => linkedFile(block) ?? [])}
-  <span class="flex min-w-0 grow items-center gap-1 overflow-hidden">
+  <span class="flex min-w-0 grow flex-wrap items-center gap-1">
     {#if said || files.length === 0}
       <span class="min-w-0 truncate" title={said}>{said || 'An image'}</span>
     {/if}
