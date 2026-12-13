@@ -5010,12 +5010,12 @@ async fn a_line_added_to_notes_put_back_from_an_unsent_prompt_keeps_them_all() {
 
     // The prompt takes the note and the finish, and its link goes before it's sent: both go back as one note.
     h.hub.send_gate.on.store(true, Ordering::SeqCst);
-    let _turn = h.prompt("Carry on");
+    let turn = h.prompt("Carry on");
     h.hub.send_gate.reached.notified().await;
     h.hub.send_gate.on.store(false, Ordering::SeqCst);
     h.drop_link().await;
     h.hub.send_gate.released.notify_one();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    turn.await.unwrap().unwrap_err();
 
     let id = Uuid::new_v4();
     h.hub
