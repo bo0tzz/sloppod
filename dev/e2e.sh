@@ -2,19 +2,20 @@
 # End-to-end tests on the kind cluster from up.sh + deploy.sh, against a scripted model (#477): no Claude account,
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on
 # it, and has the session go through what the mock scripts: answering, egress with and without a grant, a request the
-# authorizer decides (ext_authz, through the session's Envoy listener), a proposal
-# decided, a sub-session's report, parking and waking, a port it serves opened through its preview host (ADR 34; in
-# Chromium too, by dev/e2e-browser.mjs: no service worker registers there), a file it shows served live and from its
-# copy once parked, waits (#72) for a time, for news, for a signed webhook delivery
-# and for a check (dev/checks), signing in to OAuth-only MCP servers (dev/mock-oauth.js: discovery, CIMD, dynamic
+# authorizer decides (ext_authz, through the session's Envoy listener) and its access log, a proposal
+# decided, a sub-session's report, an uploaded file read at its link, parking and waking, a port it serves opened
+# through its preview host (ADR 34; in Chromium too, by dev/e2e-browser.mjs: no service worker registers there), a file
+# it shows served live and from its copy once parked, waits (#72) for a time, for news, for a signed webhook delivery
+# and for a check (dev/checks), a pull request the user asks for changes on lines of its diff and its session sends
+# back (#52), signing in to OAuth-only MCP servers (dev/mock-oauth.js: discovery, CIMD, dynamic
 # registration and a client given by hand, a refresh and a revoked refresh token), and a runtime restart in the middle
 # of a turn. CI runs it on pull requests. It adds an
 # endpoint credential `e2e-mock` for the user if they have none, and deletes the session and work graph it made. For the
 # waits it sets the runtime's `SLOPPOD_WAIT_MIN`, `SLOPPOD_WAIT_CHECK_EVERY_MIN`, `SLOPPOD_WAIT_CHECK_TIMEOUT`,
 # `SLOPPOD_WAIT_PARK_AFTER` and `SLOPPOD_WAIT_TICK` to seconds and points
 # `SLOPPOD_GITHUB_API` at the mock's fake GitHub, and sets `SLOPPOD_PUBLIC_URL` and `SLOPPOD_OAUTH_INSECURE_HTTP`, putting them
-# back at the end; the webhook step adds a GitHub App
-# `e2e-app`, and is skipped for a user who has an App of their own.
+# back at the end; the webhook and pull request steps add a GitHub App
+# `e2e-app`, and are skipped for a user who has an App of their own.
 set -euo pipefail
 
 name=${SLOPPOD_KIND_NAME:-sloppod}
@@ -38,7 +39,7 @@ script() {
     '"e2e:" + ({tools: $tools, say: $say, hold: $hold} | tojson) + ":e2e"'
 }
 # Asks the mock `held` (how many answers it holds) or `release`s them.
-mock() { k exec deploy/mock-model -- curl -fsS -X "$([[ $1 == release ]] && echo POST || echo GET)" "localhost:8000/e2e/$1"; }
+mock() { k exec deploy/mock-model -- curl -fsS -X "$([[ $1 == release || $1 == push ]] && echo POST || echo GET)" "localhost:8000/e2e/$1"; }
 bash_tool() { jq -nc --arg c "$1" '[["Bash", {command: $c, description: "e2e"}]]'; }
 # Polls `$1` (a command) until it succeeds, for up to `$2` seconds.
 until_ok() {
@@ -115,6 +116,18 @@ until_ok "ctl log $id | grep -q p1ng" 600 || fail "the first message wasn't answ
 ctl log "$id" | tail -3
 ctl wait "$id" --timeout 120
 
+step "the session mounts the tool store read-only"
+# dev/values.yaml turns the store on, on a hostPath volume deploy.sh makes (dev/tool-store.yaml). The e2e sessions have no
+# repository, so nothing asks the installer here: this checks the mount, and that mise is pointed at the session's view
+# of the store.
+store_check='echo "shared=$MISE_SHARED_INSTALL_DIRS"; test -d "$MISE_SHARED_INSTALL_DIRS" && echo view=made; awk "\$5 == \"/opt/sloppod/tool-store\" { print \"mount=\" \$6 }" /proc/self/mountinfo'
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'store {result}' "$(bash_tool "$store_check")")" --allow)
+echo "$out" | tail -3
+grep -q 'shared=/workspace/home/.local/share/sloppod/tool-store' <<<"$out" && grep -q 'view=made' <<<"$out" ||
+  fail "mise isn't pointed at the view of the tool store"
+grep -Eq 'mount=ro(,|$)' <<<"$out" || fail "the tool store isn't mounted read-only"
+ctl wait "$id" --timeout 120
+
 # The URL is put together in the shell: one in the message itself would be a link the user sent, which the session
 # may fetch without a grant (#507).
 curl_npm='host=registry.npmjs.org; curl -sS -o /dev/null -w "status=%{http_code}" --max-time 15 "https://$host/"; echo " exit=$?"'
@@ -152,6 +165,19 @@ grep -q 'POST /e2e/repo on github.com is refused' <<<"$out" && grep -q 'status=4
   fail "the authorizer didn't decide a request to github.com"
 curl -fsS -X DELETE "$api/sessions/$id/grants/$github" >/dev/null
 
+step "the listener's access log reaches the runtime"
+# Envoy sends its entries every second; the runtime logs each one it decodes with the labels the authorizer stamped on
+# it, so the refusal above shows up with what decided it and its status. The logs are captured in a variable before
+# matching, so a match that stops reading early can't fail the pipe, and nothing is left on disk.
+runtime_logs() { runtime_log=$(k logs deploy/sloppod --since=15m); }
+logged='runtime_logs && grep "an egress request" <<<"$runtime_log" | grep "sloppod.egress.decided_by=github" |
+  grep "sloppod.egress.decision=deny" | grep "sloppod.egress.status=4xx" | grep "seconds=" >/dev/null'
+until_ok "$logged" 60 || fail "the refusal's access-log entry didn't reach the runtime with its labels"
+runtime_logs || fail "reading the runtime's logs"
+if grep -q "reading the listeners' access log" <<<"$runtime_log"; then
+  fail "the runtime couldn't read the listeners' access log"
+fi
+
 step "a proposal is made and decided"
 ctl wait "$id" --timeout 120
 tools=$(jq -nc --arg item "$item" '[["propose_work_plan", {changes: [{item: $item, action: "drop"}], reason: "e2e"}]]')
@@ -176,10 +202,24 @@ echo "$child"
 report="get 'proposals?session=$child&status=executed' | jq -e '.[] | select(.kind == \"sloppod.session.report\" and .payload.summary == \"e2e child report\")'"
 until_ok "$report" 600 || fail "the sub-session's report didn't reach its parent"
 
+step "an uploaded file is in the workspace when the agent reads its link"
+ctl wait "$id" --timeout 120
+files=$(mktemp -d)
+note="e2e upload $RANDOM$RANDOM"
+echo "$note" >"$files/e2e note.txt"
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'file: {result}' "$(bash_tool 'cat {file}')")" \
+  --allow --file "$files/e2e note.txt")
+echo "$out" | tail -3
+grep -q "file: $note" <<<"$out" || fail "the agent didn't find the uploaded file at its link"
+
 step "the session parks and wakes"
 ctl wait "$id" --timeout 120
 post "sessions/$id/park" >/dev/null
 until_ok "get sessions/$id | jq -e '.phase == \"parked\"'" 120 || fail "the session didn't park"
+# Its supervisor's report as the pod stopped reached the runtime through the fence parking puts up (ADR 25): what
+# archiving goes by.
+final="k exec deploy/postgres -- psql -U sloppod -tAc \"select checkouts_final from sessions where id = '$id'\" | grep -qx t"
+until_ok "$final" 120 || fail "the parked session has no final checkout report"
 out=$(timeout 600 "$ctlbin" prompt "$id" "$(script 'awake after {prompts}')" --allow)
 echo "$out" | tail -3
 grep -Eq 'awake after ([2-9]|[1-9][0-9])' <<<"$out" || fail "the session didn't wake with its conversation"
@@ -325,6 +365,32 @@ else
   until_ok "ctl log $id | grep -q 'your wait $event_wait (\"e2e: issue 7 to close\") fired: a .issues. event (action .closed.) came on e2e/repo'" 120 ||
     fail "the matching delivery didn't wake the session"
   [[ $(open_waits) == 0 ]] || fail "the wait an event fired is still open"
+
+  step "the user asks for changes on lines of a pull request's diff, and the session sends it back"
+  ctl wait "$id" --timeout 120
+  tools=$(jq -nc '[["propose_pull_request", {title: "e2e change", body: "e2e"}]]')
+  out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'proposed: {result}' "$tools")" --allow)
+  echo "$out" | tail -3
+  pr=$(get "proposals?session=$id&status=pending" | jq -r '[.[] | select(.kind == "github.pr.create")][0].id // empty')
+  [[ -n $pr ]] || fail "no pending pull request"
+  get "proposals/$pr" | jq -e '.diff | contains("+++ b/e2e.txt")' >/dev/null || fail "the pull request's diff isn't there"
+  version=$(get "proposals/$pr" | jq -r .version)
+  asked=$(jq -nc '{note: "e2e: tidy it", comments: [{path: "e2e.txt", side: "new", line: 1, end_line: 2, body: "e2e: say hello", suggestion: "hello"}]}')
+  post "proposals/$pr/request-changes?seen=$version" "$asked" | jq -e '.status == "changes_requested"' >/dev/null ||
+    fail "requesting changes didn't hold the pull request"
+  until_ok "ctl log $id | grep -q 'the user asks for changes to your proposal $pr'" 120 || fail "the session wasn't told"
+  ctl log "$id" | grep -q '\[c1\] e2e.txt:1-2:' || fail "the notice doesn't give the comment at its lines"
+  pushed=$(mock push | jq -r .sha)
+  ctl wait "$id" --timeout 120
+  tools=$(jq -nc --arg pr "$pr" '[["request_review", {id: $pr, replies: "c1: e2e done"}]]')
+  out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'sent back: {result}' "$tools")" --allow)
+  echo "$out" | tail -3
+  grep -q "back with the user, with your replies" <<<"$out" || fail "request_review didn't send it back to the user"
+  get "proposals/$pr" | jq -e --arg sha "$pushed" '.status == "pending" and .payload.head_sha == $sha' >/dev/null ||
+    fail "it isn't pending at the pushed commit"
+  get "proposals/$pr/change-requests" | jq -e 'length == 1 and .[0].replies == "c1: e2e done" and .[0].answered_at != null
+    and .[0].comments[0].id == "c1"' >/dev/null || fail "the request for changes doesn't hold the replies"
+  post "proposals/$pr/reject" '{"reason": "e2e"}' >/dev/null
   curl -fsS -X DELETE "$api/credentials/$app" >/dev/null
 fi
 step "a check's first run says how it went: refused a host no grant reaches, and timed out"

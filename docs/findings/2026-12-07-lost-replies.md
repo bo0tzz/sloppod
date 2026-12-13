@@ -83,3 +83,5 @@ What changed:
   this way ("I've answered your question above"); with it, none in 10.
   Its control, `reply/control-still-finishes`, still
   calls `finish_session` in every run.
+
+The turn-end check (ADR 26) is a backstop: for a turn the user started, it reads their message and every message of the turn they saw, and nudges an agent whose answer is in none of them to write it after its last tool call.

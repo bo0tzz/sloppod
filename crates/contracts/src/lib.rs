@@ -6,6 +6,10 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
+
+/// A GitHub token for the tool store's installer (ADR 12), if it gets one: see
+/// [`PlacementBackend::run_installer`].
+pub type InstallerToken<'a> = std::pin::Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>>;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -119,12 +123,18 @@ pub struct SessionContext {
     pub role: SessionRole,
 }
 
-/// A writable repository grant: the repository and the session branch, the only ref it may push.
+/// A repository grant: the repository and the session branch, the ref it pushes without asking. A repository whose
+/// grant has the session name its own branches ([`NAMED_BRANCHES`]) has no session branch: it pushes only the branches
+/// granted to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoGrant<'a> {
     pub repo: &'a str,
-    pub branch: &'a str,
+    pub branch: Option<&'a str>,
 }
+
+/// A repository grant's `branches` when the session names its own branches there, each one granted by a person (ADR
+/// 2, 2026-12-10), rather than pushing its session branch (`session`, the default).
+pub const NAMED_BRANCHES: &str = "named";
 
 impl SessionContext {
     pub fn grant(&self, capability: &str) -> Option<&Grant> {
@@ -143,17 +153,28 @@ impl SessionContext {
             .filter_map(|g| g.param("repo"))
     }
 
-    /// The session's repository grants with `access`, each with its branch.
+    /// The session's repository grants with `access`, each with its branch: one has none only where the session
+    /// names its branches.
     fn repo_grants(&self, access: &str) -> impl Iterator<Item = RepoGrant<'_>> {
         self.grants
             .iter()
             .filter(move |g| g.capability == capability::REPO && g.param("access") == Some(access))
             .filter_map(|g| {
+                let repo = g.param("repo")?;
+                if g.param("branches") == Some(NAMED_BRANCHES) {
+                    return Some(RepoGrant { repo, branch: None });
+                }
                 Some(RepoGrant {
-                    repo: g.param("repo")?,
-                    branch: g.param("branch")?,
+                    repo,
+                    branch: Some(g.param("branch")?),
                 })
             })
+    }
+
+    /// Whether the session names its own branches on `repo` ([`NAMED_BRANCHES`]), by the grant that lets it push there.
+    pub fn names_branches(&self, repo: &str) -> bool {
+        self.writable_repo_for(repo)
+            .is_some_and(|g| g.branch.is_none())
     }
 
     /// Repositories the session may push to, each with its session branch.
@@ -211,7 +232,7 @@ impl SessionContext {
     /// A read-only grant of `repo` with the branch to check out, e.g. a review session's (ADR 24).
     pub fn readable_repo_for(&self, repo: &str) -> Option<RepoGrant<'_>> {
         self.repo_grants(READ_ONLY)
-            .find(|g| same_repo(g.repo, repo))
+            .find(|g| g.branch.is_some() && same_repo(g.repo, repo))
     }
 }
 
@@ -229,7 +250,7 @@ pub mod capability {
     pub const MEMORY: &str = "memory";
     /// Library documentation through a docs MCP server (Context7).
     pub const DOCS: &str = "docs";
-    /// A repository: `{repo, access, branch?, commit?}`.
+    /// A repository: `{repo, access, branch?, branches?, commit?}`.
     pub const REPO: &str = "repo";
     /// One of the owner's work graphs (ADR 30): `{graph, name, level}`, level `read`, `track` or `plan`.
     pub const WORK: &str = "work";
@@ -246,6 +267,9 @@ pub mod capability {
     /// `{repo, branch, force}`, and `{pull, title, author}` when it was asked for as an open pull request's head.
     /// `force` allows pushes that rewrite the branch's history; without it only fast-forwards go through.
     pub const BRANCH: &str = "branch";
+    /// One host the session reaches directly, as it does the deployment's package hosts (ADR 11, 2026-12-10):
+    /// `{host}`.
+    pub const HOST: &str = "host";
 }
 
 /// Whether two names are the same GitHub repository: GitHub's names are case-insensitive. Every comparison of
@@ -721,6 +745,14 @@ pub trait PlacementBackend: Send + Sync {
             "growing a session's volume isn't supported by this placement backend",
         ))
     }
+    /// Runs the tool store's installer (ADR 12) on `job` (its JSON), in a pod of its own that alone mounts the store
+    /// read-write, and gives the answer it printed (JSON). Its GitHub calls carry the token `github_token` gives, if it
+    /// gives one, which the backend awaits just before it starts the installer, so the token's lifetime goes to the
+    /// installer, and keeps out of the installer's spec. The caller runs one at a time across the runtime's replicas.
+    /// Not supported by default, for a backend without a tool store.
+    async fn run_installer(&self, _job: &str, _github_token: InstallerToken<'_>) -> Result<String> {
+        Err(Error::new("this placement backend has no tool store"))
+    }
 }
 
 /// A volume the placement backend holds for a session, as the cluster has it.
@@ -786,7 +818,8 @@ pub struct EgressSpec {
 pub trait Enforcer: Send + Sync {
     fn manifest(&self) -> Manifest;
     async fn apply(&self, egress: &EgressSpec) -> Result<()>;
-    /// For a session whose pod is stopping: its pod is denied all egress, and what it held for it is freed.
+    /// For a session whose pod is stopping: its pod is denied all egress but its link to the runtime, and what it
+    /// held for it is freed.
     /// `apply` restores it.
     async fn release(&self, session_id: &str, pod_labels: &BTreeMap<String, String>) -> Result<()>;
     async fn remove(&self, session_id: &str) -> Result<()>;
@@ -956,8 +989,9 @@ pub trait AgentAdapter: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetricExport {
     Whole,
-    /// A histogram's sum and count without its buckets, each of which a store keeps as a series of its own; other
-    /// metrics whole.
+    /// A histogram's sum and count without its buckets, each of which a store keeps as a series of its own: an
+    /// explicit histogram keeps one bucket, `+Inf`, holding its count, and an exponential one none. Other metrics
+    /// whole.
     Totals,
     Dropped,
 }

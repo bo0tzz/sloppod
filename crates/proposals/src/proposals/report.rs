@@ -164,26 +164,50 @@ impl ProposalKind for Report {
             .unwrap_or(&row.title);
         let mut payload = json!({"parent": parent, "summary": summary, "title": title});
         let named = arguments["head"].as_str().filter(|h| !h.trim().is_empty());
-        // The branch the child was given in the repository it works in, from the parent's that it started from.
+        // The repository the child works in and the branch it started from: the parent's, or where it names its
+        // branches, the parent's own one if it had one, else the default branch.
         let branch = session.grants.iter().find_map(|g| {
             let repo = g.param("repo")?;
             row.repo
                 .as_deref()
                 .is_some_and(|working| same_repo(working, repo))
                 .then_some(())?;
-            Some((repo, g.param("branch")?, g.param("from")?))
+            if session.names_branches(repo) && session.writable_repo_for(repo).is_some() {
+                return Some((repo, g.param("from")));
+            }
+            g.param("branch")?;
+            Some((repo, Some(g.param("from")?)))
         });
         if named.is_some() && branch.is_none() {
             return Err(Error::new(
                 "this session has no branch of its own to report on; leave `head` out",
             ));
         }
-        if let Some((repo, session_branch, base)) = branch {
-            let head = head_branch(session, repo, session_branch, named)?;
+        // Where it names its branches and holds none of its own yet, there's no branch to report on unless it names one;
+        // with several, it says which.
+        let branch = match branch {
+            Some((repo, from)) => match head_branch(session, repo, named) {
+                Ok(head) => Some((repo, head, from)),
+                Err(_)
+                    if named.is_none()
+                        && session.names_branches(repo)
+                        && crate::github::names::own_branches(session, repo).is_empty() =>
+                {
+                    None
+                }
+                Err(e) => return Err(e),
+            },
+            None => None,
+        };
+        if let Some((repo, head, base)) = branch {
             let app = super::github_for(&self.credentials, session, repo).await?;
+            let base = match base {
+                Some(base) => base.to_owned(),
+                None => app.default_branch(repo).await.map_err(err)?,
+            };
             // A child spawned before its parent pushed started from the default branch, so that's its base then. A
             // branch that was never pushed has nothing to hand over; a failed comparison is retried.
-            let mut base = super::current_base(&app, session, repo, base.to_owned()).await?;
+            let mut base = super::current_base(&app, session, repo, base).await?;
             let mut comparison = app.compare_if_found(repo, &base, head).await.map_err(err)?;
             if comparison.is_none() {
                 base = app.default_branch(repo).await.map_err(err)?;

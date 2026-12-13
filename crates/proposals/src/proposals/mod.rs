@@ -42,7 +42,9 @@ pub use merge::{MERGE, Merge, Reapproving};
 use pull_request::{Landing, stack_layers};
 pub use pull_request::{PullRequest, Stack};
 pub use pull_request_updates::PullRequestUpdates;
-pub use repo_access::{RepoAccess, grant_repo, grant_repo_as, repo_granted, repo_granted_as};
+pub use repo_access::{
+    RepoAccess, effective_branches, grant_repo, grant_repo_as, repo_granted, repo_granted_as,
+};
 pub use report::{REPORT, Report};
 pub use skill::ProposeSkill;
 pub use sloppod_session::proposal_kinds::ProposalKinds;
@@ -53,10 +55,12 @@ fn err(e: impl std::fmt::Display) -> Error {
 }
 
 /// The proposal kinds the runtime has.
+/// `reserved_hosts` are the hosts the request policies handle, which no grant reaches directly.
 pub fn builtin(
     db: &sqlx::PgPool,
     credentials: &Arc<crate::credentials::Credentials>,
     pushes: &Arc<dyn crate::github::PushLog>,
+    reserved_hosts: Vec<String>,
 ) -> ProposalKinds {
     let mut proposals = ProposalKinds::default();
     proposals.register(Arc::new(PullRequest::new(credentials.clone())));
@@ -69,7 +73,11 @@ pub fn builtin(
     proposals.register(Arc::new(Report::new(db.clone(), credentials.clone())));
     proposals.register(Arc::new(RepoAccess::new(db.clone(), credentials.clone())));
     proposals.register(Arc::new(ActAsOwner::new(db.clone(), credentials.clone())));
-    proposals.register(Arc::new(GrantRequest::new(db.clone(), credentials.clone())));
+    proposals.register(Arc::new(GrantRequest::new(
+        db.clone(),
+        credentials.clone(),
+        reserved_hosts,
+    )));
     proposals.register(Arc::new(SessionTag::adding(db.clone())));
     proposals.register(Arc::new(SessionTag::removing(db.clone())));
     proposals.register(Arc::new(NewTag::new(db.clone())));
@@ -78,28 +86,49 @@ pub fn builtin(
     proposals
 }
 
-/// The branch a pull request or report is from: the session branch `session_branch` of `repo` unless another branch the
-/// session may push there is named ([`crate::github::names::may_push`]).
+/// The branch a pull request or report is from: the one named, if the session may push it there
+/// ([`crate::github::names::may_push`]); else its own branch on `repo` ([`crate::github::names::own_branches`]): its
+/// session branch, or where it names its branches, the one granted to it as new, if there's exactly one.
 pub fn head_branch<'a>(
-    session: &SessionContext,
+    session: &'a SessionContext,
     repo: &str,
-    session_branch: &'a str,
     named: Option<&'a str>,
 ) -> Result<&'a str> {
+    let names_branches = session.names_branches(repo);
     let Some(head) = named.map(str::trim).filter(|h| !h.is_empty()) else {
-        return Ok(session_branch);
+        return match crate::github::names::own_branches(session, repo).as_slice() {
+            [only] => Ok(only),
+            [] if names_branches => Err(Error::new(format!(
+                "you name your own branches on {repo}, and none of yours is granted yet: ask for one with \
+                 request_grant (`branch`, with {{\"repo\", \"branch\"}}), push your work to it, and name it as `head`"
+            ))),
+            [] => Err(Error::new(format!("this session has no branch on {repo}"))),
+            several => Err(Error::new(format!(
+                "say which branch with `head`: {}",
+                several
+                    .iter()
+                    .map(|b| format!("`{b}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        };
     };
     // No branch a session may push is named under `refs/` (`names::is_branch_name`), so a name under `refs/heads/` is
     // one named as a full ref, never a branch of that literal name.
     let head = head.strip_prefix("refs/heads/").unwrap_or(head);
     if crate::github::names::may_push(session, repo, head).is_some() {
-        Ok(head)
-    } else {
-        Err(Error::new(format!(
-            "the branch has to be your session branch `{session_branch}`, one named after it, like \
-             `{session_branch}-<name>` where the name has only letters, digits, `.`, `_` and `-`, or a branch granted \
-             to this session"
-        )))
+        return Ok(head);
+    }
+    match session.writable_repo_for(repo).and_then(|g| g.branch) {
+        Some(own) => Err(Error::new(format!(
+            "the branch has to be your session branch `{own}`, one named after it, like `{own}-<name>` where the \
+             name has only letters, digits, `.`, `_` and `-`, or a branch granted to this session"
+        ))),
+        None if names_branches => Err(Error::new(format!(
+            "the branch has to be one granted to this session on {repo}; ask for `{head}` with request_grant \
+             (`branch`) first"
+        ))),
+        None => Err(Error::new(format!("this session can't push to {repo}"))),
     }
 }
 
@@ -176,21 +205,21 @@ pub async fn github_for(
 /// A hidden mark for the `item`th thing a proposal puts on GitHub (an issue, a comment). Carrying the proposal out
 /// again (a restart before its outcome was recorded) looks for this, rather than for something that only says the
 /// same, which could be anyone's (#346).
-pub fn marker(proposal: Uuid, item: usize) -> String {
+pub(crate) fn marker(proposal: Uuid, item: usize) -> String {
     format!("<!-- sloppod:proposal/{proposal}/{item} -->")
 }
 
 /// Whether a proposal is being carried out for the first time, or after an attempt whose outcome isn't known
 /// (ADR 38): then a kind whose creates GitHub would repeat looks for what its marks say it made, and creates nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Attempt {
+pub(crate) enum Attempt {
     First,
     AfterUncertain,
 }
 
 /// Why something GitHub would create twice wasn't created after an uncertain attempt, and nothing carrying its mark
 /// was found: `what` may have been done, e.g. "it may have been filed".
-pub fn may_have_been(what: &str) -> String {
+pub(crate) fn may_have_been(what: &str) -> String {
     format!(
         "{what} already, by an attempt that was cut off before its outcome was recorded, so it isn't tried again; \
          check, and propose it again if it's missing"
@@ -198,7 +227,7 @@ pub fn may_have_been(what: &str) -> String {
 }
 
 /// `text` with `marker` under it, out of sight in rendered Markdown.
-pub fn marked(text: &str, marker: &str) -> String {
+pub(crate) fn marked(text: &str, marker: &str) -> String {
     if text.trim().is_empty() {
         marker.to_owned()
     } else {
@@ -208,7 +237,7 @@ pub fn marked(text: &str, marker: &str) -> String {
 
 /// From when to look for what a proposal put on GitHub: an hour before it was made, for clocks that disagree.
 /// Proposal ids are UUIDv7, so they say when; any other id looks from the start.
-pub fn made_since(proposal: Uuid) -> chrono::DateTime<chrono::Utc> {
+pub(crate) fn made_since(proposal: Uuid) -> chrono::DateTime<chrono::Utc> {
     proposal
         .get_timestamp()
         .and_then(|at| {
@@ -697,13 +726,58 @@ pub async fn propose(
     // The session's policy covers every kind that can be reviewed; asking for a review of one that can't is an
     // error, as is asking when the owner has no login for the reviewer. Under the policy those just skip review.
     let asked = arguments["review"].as_bool() == Some(true) || kind.is_review();
-    let required = session.review == ReviewPolicy::Required;
     // A sub-session's passed report whose review this one carries over (#247).
     let from_sub_session = arguments["from_sub_session"].as_str().map(str::to_owned);
-    let context = session.context();
-    let payload = prepared(kind.as_ref(), &context, arguments)
+    let payload = prepared(kind.as_ref(), &session.context(), arguments)
         .await
         .map_err(|e| e.0)?;
+    file(
+        state,
+        &session,
+        kind,
+        payload,
+        asked,
+        from_sub_session,
+        trace_parent,
+    )
+    .await
+}
+
+/// Creates a proposal of `kind` from a payload the runtime prepared itself rather than from an agent's arguments.
+/// It isn't reviewed, and goes to the user or a standing approval like any other.
+pub async fn propose_prepared(
+    state: &AppState,
+    session_id: Uuid,
+    kind: &str,
+    payload: Value,
+    trace_parent: Option<String>,
+) -> std::result::Result<Proposal, String> {
+    let kind = state
+        .proposals
+        .get(kind)
+        .ok_or_else(|| format!("unknown proposal kind {kind}"))?
+        .clone();
+    let session = db::get_session(&state.db, session_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("unknown session")?;
+    let payload = acting_as(kind.as_ref(), &session.context(), payload);
+    file(state, &session, kind, payload, false, None, trace_parent).await
+}
+
+/// Files a prepared proposal: into review when it's asked for or the session's policy requires one, else to settle.
+async fn file(
+    state: &AppState,
+    session: &db::SessionRow,
+    kind: Arc<dyn ProposalKind>,
+    payload: Value,
+    asked: bool,
+    from_sub_session: Option<String>,
+    trace_parent: Option<String>,
+) -> std::result::Result<Proposal, String> {
+    let session_id = session.id;
+    let required = session.review == ReviewPolicy::Required;
+    let context = session.context();
     may_propose(&context, kind.as_ref(), kind.target(&payload).as_deref()).map_err(|e| e.0)?;
     let mut subject = kind.review_subject(&payload).filter(|_| asked || required);
     if asked && subject.is_none() {
@@ -731,7 +805,7 @@ pub async fn propose(
     }
     let carried = match (&from_sub_session, &subject) {
         (Some(child), Some(subject)) => {
-            reviews::carried_over(state, &session, child, subject).await?
+            reviews::carried_over(state, session, child, subject).await?
         }
         (Some(_), None) => {
             return Err(
@@ -771,7 +845,7 @@ pub async fn propose(
         events::proposal_made(row.id, &row.kind, subject.is_some()),
     );
     let Some(subject) = subject else {
-        return settle(state, &session, kind.as_ref(), proposal, None)
+        return settle(state, session, kind.as_ref(), proposal, None)
             .await
             .map_err(|e| e.to_string());
     };
@@ -791,7 +865,7 @@ pub async fn propose(
         if !kind.outward() {
             settle(
                 state,
-                &session,
+                session,
                 kind.as_ref(),
                 row.to_api(),
                 Some(json!({"verdict": "stalled"})),
@@ -1066,7 +1140,7 @@ pub async fn decide(
             .unwrap_or_default();
         state
             .hub
-            .notify(
+            .notify_own_work(
                 row.session_id,
                 format!("sloppod: the user rejected your proposal ({summary}).{reason}"),
             )
@@ -1355,6 +1429,14 @@ async fn announce(state: &AppState, kind: &dyn ProposalKind, carried: Carried) {
     }
     // A proposal that changed the session's grants, like a granted request: its egress, tools and agent follow them
     // before it hears the outcome.
+    // One that changed the hosts the owner lets all their sessions reach: each acting one's egress follows.
+    if proposal
+        .result
+        .as_ref()
+        .is_some_and(|result| result["owner_hosts_changed"] == true)
+    {
+        lifecycle::owner_hosts_changed(state, &session.owner);
+    }
     if changed_grants(&proposal) {
         lifecycle::follow_grants(state, session_id).await;
     }
@@ -1374,7 +1456,7 @@ async fn announce(state: &AppState, kind: &dyn ProposalKind, carried: Carried) {
     };
     let text = format!("sloppod: your proposal ({summary}) was {outcome}");
     if outcome_wakes(&proposal) {
-        state.hub.notify(session_id, text).await;
+        state.hub.notify_own_work(session_id, text).await;
     } else {
         state.hub.notify_info(session_id, text).await;
     }
@@ -2108,49 +2190,84 @@ mod tests {
         };
         // A branch granted to the session counts as its own; on another repository it doesn't.
         assert_eq!(
-            head_branch(&s, "a/b", branch, Some("renovate/x")).unwrap(),
+            head_branch(&s, "a/b", Some("renovate/x")).unwrap(),
             "renovate/x"
         );
-        assert!(head_branch(&s, "a/c", branch, Some("renovate/x")).is_err());
+        assert!(head_branch(&s, "a/c", Some("renovate/x")).is_err());
         // A grant of a name under `refs/` stands for nothing: the name means the branch it's a full ref of.
         assert_eq!(
-            head_branch(&s, "a/b", branch, Some("refs/heads/example")).unwrap(),
+            head_branch(&s, "a/b", Some("refs/heads/example")).unwrap(),
             "example"
         );
+        assert_eq!(head_branch(&s, "a/b", Some("example")).unwrap(), "example");
+        assert_eq!(head_branch(&s, "a/b", None).unwrap(), branch);
+        assert_eq!(head_branch(&s, "a/b", Some(" ")).unwrap(), branch);
+        assert_eq!(head_branch(&s, "a/b", Some(branch)).unwrap(), branch);
         assert_eq!(
-            head_branch(&s, "a/b", branch, Some("example")).unwrap(),
-            "example"
-        );
-        assert_eq!(head_branch(&s, "a/b", branch, None).unwrap(), branch);
-        assert_eq!(head_branch(&s, "a/b", branch, Some(" ")).unwrap(), branch);
-        assert_eq!(
-            head_branch(&s, "a/b", branch, Some(branch)).unwrap(),
-            branch
-        );
-        assert_eq!(
-            head_branch(&s, "a/b", branch, Some("sloppod/00000000-issues")).unwrap(),
+            head_branch(&s, "a/b", Some("sloppod/00000000-issues")).unwrap(),
             "sloppod/00000000-issues"
         );
         assert_eq!(
-            head_branch(
-                &s,
-                "a/b",
-                branch,
-                Some("refs/heads/sloppod/00000000-issues")
-            )
-            .unwrap(),
+            head_branch(&s, "a/b", Some("refs/heads/sloppod/00000000-issues")).unwrap(),
             "sloppod/00000000-issues"
         );
-        assert!(head_branch(&s, "a/b", branch, Some("sloppod/00000000-")).is_err());
-        assert!(head_branch(&s, "a/b", branch, Some("sloppod/00000000/issues")).is_err());
-        assert!(head_branch(&s, "a/b", branch, Some("sloppod/000000001")).is_err());
-        assert!(head_branch(&s, "a/b", branch, Some("main")).is_err());
-        assert!(head_branch(&s, "a/b", branch, Some("sloppod/00000000-fix+1")).is_err());
-        assert!(head_branch(&s, "a/b", branch, Some("sloppod/00000000-a#b")).is_err());
-        assert!(head_branch(&s, "a/b", branch, Some("sloppod/00000000-a b")).is_err());
+        assert!(head_branch(&s, "a/b", Some("sloppod/00000000-")).is_err());
+        assert!(head_branch(&s, "a/b", Some("sloppod/00000000/issues")).is_err());
+        assert!(head_branch(&s, "a/b", Some("sloppod/000000001")).is_err());
+        assert!(head_branch(&s, "a/b", Some("main")).is_err());
+        assert!(head_branch(&s, "a/b", Some("sloppod/00000000-fix+1")).is_err());
+        assert!(head_branch(&s, "a/b", Some("sloppod/00000000-a#b")).is_err());
+        assert!(head_branch(&s, "a/b", Some("sloppod/00000000-a b")).is_err());
         assert_eq!(
-            head_branch(&s, "a/b", branch, Some("sloppod/00000000-v1.2_x")).unwrap(),
+            head_branch(&s, "a/b", Some("sloppod/00000000-v1.2_x")).unwrap(),
             "sloppod/00000000-v1.2_x"
+        );
+    }
+
+    #[test]
+    fn where_the_session_names_its_branches_the_head_is_one_granted() {
+        use sloppod_contracts::Grant;
+        let repo = Grant::new(
+            "repo",
+            json!({"repo": "a/b", "access": "rw", "branches": "named"}),
+        );
+        let feat = Grant::new(
+            "branch",
+            json!({"repo": "a/b", "branch": "feat/x", "force": false, "exists": false}),
+        );
+        let theirs = Grant::new(
+            "branch",
+            json!({"repo": "a/b", "branch": "fix/y", "force": false, "exists": true}),
+        );
+        let s = |grants: Vec<Grant>| SessionContext {
+            session_id: "00000000-0000-0000-0000-000000000000".into(),
+            owner: "dev".into(),
+            grants,
+            role: Default::default(),
+        };
+        let none = s(vec![repo.clone()]);
+        assert!(
+            head_branch(&none, "a/b", None)
+                .unwrap_err()
+                .0
+                .contains("request_grant")
+        );
+        assert!(head_branch(&none, "a/b", Some("sloppod/00000000")).is_err());
+        // The branch it asked for as new is its own, so it's the head unless another is named.
+        let one = s(vec![repo.clone(), feat.clone(), theirs.clone()]);
+        assert_eq!(head_branch(&one, "a/b", None).unwrap(), "feat/x");
+        assert_eq!(head_branch(&one, "a/b", Some("fix/y")).unwrap(), "fix/y");
+        assert!(head_branch(&one, "a/b", Some("main")).is_err());
+        let other = Grant::new(
+            "branch",
+            json!({"repo": "a/b", "branch": "feat/z", "force": true, "exists": false}),
+        );
+        let two = s(vec![repo, feat, other]);
+        assert!(
+            head_branch(&two, "a/b", None)
+                .unwrap_err()
+                .0
+                .contains("`feat/x`, `feat/z`")
         );
     }
 

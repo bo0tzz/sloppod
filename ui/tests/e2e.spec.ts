@@ -1054,6 +1054,8 @@ test('Esc in the review modal undoes one step, and unsaved edits are asked about
   await expect(confirm).toBeHidden();
   await expect(title).toHaveValue('Back off when reconnecting');
 
+  // Focus is back on ✕, whose tooltip (@immich/ui 0.96) takes the next Esc for itself; go on from the title.
+  await title.focus();
   // Discarding leaves editing; then Esc closes the modal.
   await page.keyboard.press('Escape');
   await confirm.getByRole('button', { name: 'Discard edits' }).click();
@@ -1359,27 +1361,45 @@ test("the sidebar says what's happening: the plan, the running turn and what's q
 });
 
 test('a running turn with no word from its agent for minutes says so, unless its commands run', async ({ page }) => {
+  await page.clock.install();
   await page.setViewportSize({ width: 1920, height: 1000 });
   const id = await createSession(page, 'Add backoff to the reconnect logic in sloppod');
+  await finishTurn(page);
+  // A turn sent from the composer, whose prompt is still waiting on the agent when it's restarted.
+  await page.getByRole('textbox', { name: 'Prompt' }).fill('Add backoff to the reconnect logic in sloppod');
+  await page.getByRole('button', { name: 'Send' }).click();
   await expect(permissionCard(page)).toBeVisible();
   const quiet = page.getByTestId('agent-quiet');
   const activity = page.getByTestId('side-panel').getByTestId('session-activity');
 
-  // A couple of quiet minutes is a model call thinking, or a slow tool: nothing to say yet.
-  await page.request.post(`/_mock/quiet?session=${id}&minutes=2`);
+  // A few quiet minutes is a model call thinking, or a slow tool: nothing to say yet.
+  await page.request.post(`/_mock/quiet?session=${id}&minutes=4.5`);
   await expect(activity.getByTestId('activity-turn')).toBeVisible();
   await expect(quiet).toBeHidden();
 
-  await page.request.post(`/_mock/quiet?session=${id}&minutes=7`);
-  await expect(quiet).toContainText('No word from the agent for 7 minutes');
-  await expect(activity.getByTestId('activity-quiet')).toHaveText('No word from the agent for 7 minutes');
-  await expect(quiet.getByRole('button', { name: 'Stop' })).toBeVisible();
+  // The page's own clock tells it when the quiet has gone on long enough, with no more word from the runtime.
+  await page.clock.fastForward('01:00');
+  await expect(quiet).toContainText('No word from the agent for 5 minutes');
+  await expect(activity.getByTestId('activity-quiet')).toHaveText('No word from the agent for 5 minutes');
+  // The composer's own Stop is the one there is.
+  await expect(page.getByRole('button', { name: 'Stop' })).toHaveCount(1);
 
   // A long command is the agent waiting on it, not gone quiet.
   await page.request.post(`/_mock/quiet?session=${id}&minutes=7&commands=1`);
   await expect(activity.getByTestId('activity-commands')).toBeVisible();
   await expect(quiet).toBeHidden();
   await expect(activity.getByTestId('activity-quiet')).toBeHidden();
+
+  // An agent that has stopped answering may not take a Stop either: restarting it gets the turn going again.
+  await page.request.post(`/_mock/quiet?session=${id}&minutes=12`);
+  // The page's clock is ahead of the mock's by the minute it was moved on, so the count isn't checked here.
+  await expect(quiet).toBeVisible();
+  await quiet.getByRole('button', { name: 'Restart the agent' }).click();
+  await expect(quiet).toBeHidden();
+  await expect(phase(page)).toHaveAttribute('data-phase', 'working');
+  // Its prompt failed as the link dropped, but the message is kept for the agent's return: not a failed send.
+  // Counted once, as a toast that did show would be gone again soon.
+  expect(await page.getByText("Couldn't send the prompt").count()).toBe(0);
 });
 
 test("the sidebar's details: repository and branch, grants, model and account, agent, review, pod and times", async ({ page }) => {
@@ -3403,6 +3423,26 @@ test("adds a repository as one of the user's GitHub tokens", async ({ page }) =>
   await deleteGitHubTokens(page);
 });
 
+test('a GitHub token is read again when picked, so a repository given it since is offered', async ({ page }) => {
+  // Its first read, when it's added, is before bo0tzz/fresh was given it on GitHub.
+  await page.request.post('/api/v1/credentials', {
+    data: { kind: 'github-user', name: 'widened', secret: 'github_pat_widened_picker', config: {} },
+  });
+  try {
+    await createSession(page, 'Just chat for now');
+    const picker = page.getByTestId('add-repo');
+    await (await sessionDetails(page)).getByRole('button', { name: 'Add repository…' }).click();
+    await picker.getByRole('combobox', { name: 'Act as' }).click();
+    await page.getByRole('option', { name: 'bo0tzz (widened)' }).click();
+    await picker.getByRole('combobox', { name: 'Repository' }).click();
+    await page.getByRole('option', { name: 'bo0tzz/fresh' }).click();
+    await page.getByRole('button', { name: 'Add', exact: true }).click();
+    await expect(page.getByTestId('session-subtitle')).toHaveText('bo0tzz/fresh');
+  } finally {
+    await deleteGitHubTokens(page);
+  }
+});
+
 test("a token's writable repositories come first, and the rest are marked", async ({ page }) => {
   await page.request.post('/api/v1/credentials', {
     data: { kind: 'github-user', name: 'mine', secret: 'github_pat_x', config: {} },
@@ -4779,6 +4819,42 @@ test('a folded working group can always be unfolded, even once no other group is
   }
 });
 
+test('sessions at work keep their places as they carry on', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const setPhase = (id: string, phase: string) => page.request.post(`/_mock/phase?session=${id}&phase=${phase}`);
+  const activeAt = async (id: string) => {
+    const sessions: { id: string; active_at: string }[] = await (await page.request.get('/api/v1/sessions')).json();
+    return sessions.find((session) => session.id === id)?.active_at ?? '';
+  };
+  const olderId = await createSession(page, 'Keep at it, the older one at work');
+  await finishTurn(page);
+  const newerId = await createSession(page, 'Keep at it, the newer one at work');
+  await finishTurn(page);
+  try {
+    await setPhase(olderId, 'working');
+    await setPhase(newerId, 'working');
+    const rows = page.getByTestId('sidebar').getByTestId('session-row');
+    const above = async (first: string, second: string) => {
+      const texts = await rows.evaluateAll((nodes) => nodes.map((node) => node.textContent ?? ''));
+      return texts.findIndex((text) => text.includes(first)) < texts.findIndex((text) => text.includes(second));
+    };
+    await expect.poll(() => above('the newer one at work', 'the older one at work')).toBe(true);
+
+    // The older one does something, so its last activity is the latest: it stays where it was.
+    await page.request.post(`/_mock/say?session=${olderId}&text=Still%20going`);
+    const olderActive = await activeAt(olderId);
+    expect(Date.parse(olderActive)).toBeGreaterThan(Date.parse(await activeAt(newerId)));
+    // As the open list hears of it, and after a reload.
+    await expect(rows.filter({ hasText: 'the older one at work' }).locator('time').first()).toHaveAttribute('datetime', olderActive);
+    expect(await above('the newer one at work', 'the older one at work')).toBe(true);
+    await page.reload();
+    await expect.poll(() => above('the newer one at work', 'the older one at work')).toBe(true);
+  } finally {
+    await setPhase(olderId, 'idle');
+    await setPhase(newerId, 'idle');
+  }
+});
+
 test('lists sub-sessions under their parent', async ({ page }) => {
   await page.setViewportSize({ width: 1400, height: 900 });
   await createSession(page, 'Fan out the work in sloppod');
@@ -5212,7 +5288,8 @@ test('parks a session and wakes it by sending a message', async ({ page }) => {
   await box.fill('Carry on');
   await box.press('Enter');
   await expect(phase(page)).not.toHaveAttribute('data-phase', 'parked');
-  await expect(parked).toHaveCount(0);
+  // Other tests' sessions may be parked meanwhile: this one isn't any more.
+  await expect(parked.getByTestId('session-row').filter({ hasText: 'Park me' })).toHaveCount(0);
 });
 
 test('an archived session is read-only, listed apart, and resumed from its menu or the banner', async ({ page }) => {
@@ -6861,6 +6938,24 @@ test('a GitHub account is checked when added, and shows whose it is, what it rea
   }
 });
 
+test("a GitHub account's repositories can be read again from Settings, keeping the account", async ({ page }) => {
+  await page.request.post('/api/v1/credentials', {
+    data: { kind: 'github-user', name: 'Widened', secret: 'github_pat_widened_settings', config: {} },
+  });
+  try {
+    await page.goto('/settings');
+    const row = page.getByTestId('credentials-github-user').getByTestId('credential').filter({ hasText: 'Widened' });
+    const reach = row.getByTestId('token-repositories');
+    await expect(reach).toHaveText('Reaches 2 repositories');
+    await row.getByRole('button', { name: 'Refresh repositories' }).click();
+    await expect(reach).toHaveText('Reaches 3 repositories');
+    await expect(reach).toHaveAttribute('title', 'bo0tzz/sloppod\nbo0tzz/dotfiles\nbo0tzz/fresh');
+    await expect(row).toHaveCount(1);
+  } finally {
+    await deleteGitHubTokens(page);
+  }
+});
+
 test('a session at its usage limit says when it carries on', async ({ page }) => {
   await page.setViewportSize({ width: 1400, height: 900 });
   await createSession(page, 'Hit the limit');
@@ -6874,6 +6969,21 @@ test('a session at its usage limit says when it carries on', async ({ page }) =>
   await page.request.post('/_mock/limit?minutes=0');
   await expect(banner).toBeHidden();
   await expect(page.getByTestId('session-limited')).toBeHidden();
+});
+
+test("why the repository's tools weren't installed stays shown after the agent is up, until a start reports no problem", async ({ page }) => {
+  // The mock's pod reports the problem as it's prepared, before the agent is up.
+  const id = await createSession(page, 'Missing tools');
+  await finishTurn(page);
+  const banner = page.getByTestId('tools-problem');
+  await expect(banner).toContainText("Some of the repository's tools weren't installed");
+  const detail = banner.getByTestId('tools-problem-detail');
+  await expect(detail).toBeHidden();
+  await banner.getByText('Why?').click();
+  await expect(detail).toContainText('node@22: not locked');
+
+  await page.request.post(`/_mock/tools-problem?session=${id}`);
+  await expect(banner).toBeHidden();
 });
 
 /**
@@ -9415,4 +9525,218 @@ test('a server whose authorization server takes no client sloppod can make asks 
   } finally {
     await page.request.delete(`/api/v1/capabilities/${made.id}`);
   }
+});
+
+test('comments on lines of a pull request and requests changes; the agent sends it back with replies (#52)', async ({ page }) => {
+  const id = await createSession(page, 'Propose a PR for sloppod');
+  await finishTurn(page);
+  const card = page.getByTestId('proposal-card');
+  const detail = page.getByTestId('proposal-detail');
+  await card.getByRole('button', { name: 'Review' }).click();
+  const code = detail.getByTestId('diff').filter({ hasText: 'ui/src/lib/acp/connection.ts' });
+  const composer = detail.getByTestId('comment-composer');
+
+  // One line, from the button beside it.
+  await code.getByRole('button', { name: 'Comment on line 1', exact: true }).click();
+  await expect(composer).toContainText('Line 1');
+  await expect(composer.getByRole('textbox', { name: 'Comment' })).toBeFocused();
+  await composer.getByRole('textbox', { name: 'Comment' }).fill('Say what the unit is');
+  await composer.getByRole('button', { name: 'Add comment' }).click();
+  await expect(composer).toBeHidden();
+  await expect(code.getByTestId('line-comment')).toHaveCount(1);
+  await expect(code.getByTestId('line-comment')).toContainText('Say what the unit is');
+
+  // A range by shift-click, with a suggestion that starts from its lines.
+  await code.getByRole('button', { name: 'Comment on line 4', exact: true }).click();
+  await code.getByRole('button', { name: 'Comment on line 5', exact: true }).click({ modifiers: ['Shift'] });
+  await expect(composer).toContainText('Lines 4–5');
+  await composer.getByRole('textbox', { name: 'Comment' }).fill('One field is enough');
+  await composer.getByRole('button', { name: 'Suggest a change' }).click();
+  const suggestion = composer.getByRole('textbox', { name: 'Suggested change' });
+  await expect(suggestion).toHaveValue('  #timer: ReturnType<typeof setTimeout> | undefined;\n  #attempt = 0;');
+  await suggestion.fill('  #attempt = 0;');
+  await composer.getByRole('button', { name: 'Add comment' }).click();
+
+  // A range by dragging across the gutter, in another file; Esc drops a comment being written, not the modal.
+  const test_ = detail.getByTestId('diff').filter({ hasText: 'ui/tests/reconnect.spec.ts' });
+  await test_.getByRole('button', { name: 'Comment on line 1', exact: true }).hover();
+  await page.mouse.down();
+  await test_.getByTestId('diff-row').filter({ hasText: "test('reconnects" }).hover();
+  await page.mouse.up();
+  await expect(composer).toContainText('Lines 1–3');
+  await page.keyboard.press('Escape');
+  await expect(composer).toBeHidden();
+  await expect(detail).toBeVisible();
+  await test_.getByRole('button', { name: 'Comment on line 2', exact: true }).hover();
+  await page.mouse.down();
+  await test_.getByTestId('diff-row').filter({ hasText: "test('reconnects" }).hover();
+  await page.mouse.up();
+  await expect(composer).toContainText('Lines 2–3');
+  await composer.getByRole('textbox', { name: 'Comment' }).fill('Test the cap too');
+  await composer.getByRole('button', { name: 'Add comment' }).click();
+
+  // Drafts can be edited and deleted, and stay when the modal closes.
+  await code.getByTestId('line-comment').first().getByRole('button', { name: 'Edit' }).click();
+  await composer.getByRole('textbox', { name: 'Comment' }).fill('Say the unit in the name');
+  await composer.getByRole('button', { name: 'Save comment' }).click();
+  await expect(code.getByTestId('line-comment').first()).toContainText('Say the unit in the name');
+  await page.keyboard.press('Escape');
+  await expect(detail).toBeHidden();
+  await card.getByRole('button', { name: 'Review' }).click();
+  await expect(detail.getByTestId('line-comment')).toHaveCount(3);
+  await test_.getByTestId('line-comment').getByRole('button', { name: 'Delete' }).click();
+  await expect(detail.getByTestId('line-comment')).toHaveCount(2);
+
+  // Request changes, next to Reject, sends the comments and a note.
+  await page.getByRole('button', { name: 'Request changes (2)…' }).click();
+  const note = page.getByRole('textbox', { name: 'Note' });
+  await expect(note).toBeFocused();
+  await expect(page.getByTestId('request-changes-count')).toHaveText('2 comments on lines go with it.');
+  await note.fill('Tidy it before it goes out.');
+  await page.getByRole('button', { name: 'Request changes', exact: true }).click();
+  await expect(detail).toBeHidden();
+
+  const [proposal] = (await (await page.request.get(`/api/v1/proposals?session=${id}`)).json()) as Proposal[];
+  expect(proposal.status).toBe('changes_requested');
+  const requests = await (await page.request.get(`/api/v1/proposals/${proposal.id}/change-requests`)).json();
+  expect(requests).toHaveLength(1);
+  expect(requests[0].note).toBe('Tidy it before it goes out.');
+  expect(requests[0].comments).toEqual([
+    { id: 'c1', path: 'ui/src/lib/acp/connection.ts', side: 'new', line: 1, body: 'Say the unit in the name' },
+    {
+      id: 'c2',
+      path: 'ui/src/lib/acp/connection.ts',
+      side: 'new',
+      line: 4,
+      end_line: 5,
+      body: 'One field is enough',
+      suggestion: '  #attempt = 0;',
+    },
+  ]);
+  await expect(page.getByText('The user asks for changes to your proposal. Tidy it before it goes out.')).toBeVisible();
+
+  // The agent sends it back: the user sees their request with its replies, and no drafts are left.
+  await expect(agentMessages(page).filter({ hasText: "I'll work on those changes." })).toBeVisible();
+  await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
+  const answered = await page.request.post('/_mock/changes-answered', { data: { proposal: proposal.id, replies: 'c1: renamed\nc2: dropped #timer' } });
+  expect(answered.status()).toBe(200);
+  await card.getByRole('button', { name: 'Review' }).click();
+  const asked = detail.getByTestId('change-requests');
+  await expect(asked).toContainText('Changes you asked for (1)');
+  await asked.getByText('Changes you asked for').click();
+  await expect(asked.getByTestId('change-request-replies')).toHaveText('c1: renamed\nc2: dropped #timer');
+  await expect(asked).toContainText('ui/src/lib/acp/connection.ts:4–5');
+  await expect(detail.getByTestId('line-comment')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Request changes…' })).toBeVisible();
+});
+
+test("a stack's line comments name their layer, and removed lines are on the old side (#52)", async ({ page }) => {
+  const id = await createSession(page, 'Propose a stack for sloppod');
+  await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
+  const detail = page.getByTestId('proposal-detail');
+  const layer = detail.getByTestId('stack-layer').first();
+  await layer.getByText('Back off when reconnecting').click();
+  await layer.getByRole('button', { name: 'Comment on removed line 1' }).click();
+  const composer = detail.getByTestId('comment-composer');
+  await expect(composer).toContainText('Line 1, removed');
+  await composer.getByRole('textbox', { name: 'Comment' }).fill('Keep the old name as an alias');
+  await composer.getByRole('button', { name: 'Add comment' }).click();
+  await page.getByRole('button', { name: 'Request changes (1)…' }).click();
+  await page.getByRole('button', { name: 'Request changes', exact: true }).click();
+  await expect(detail).toBeHidden();
+
+  const [proposal] = (await (await page.request.get(`/api/v1/proposals?session=${id}`)).json()) as Proposal[];
+  const [request] = await (await page.request.get(`/api/v1/proposals/${proposal.id}/change-requests`)).json();
+  const branch = (proposal.payload as { pull_requests: { head: string }[] }).pull_requests[0].head;
+  expect(request.comments).toEqual([
+    { id: 'c1', path: 'ui/src/lib/acp/connection.ts', side: 'old', line: 1, body: 'Keep the old name as an alias', head: branch },
+  ]);
+});
+
+test("the reviewer's findings on the version shown are at their lines in the diff (#52)", async ({ page }) => {
+  const id = await quietSession(page, 'findings at their lines');
+  const diff = 'diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,3 @@\n fn a() {}\n+fn b() { a() }\n fn c() {}\n';
+  const head = 'c'.repeat(40);
+  await mockProposal(page, {
+    session: id,
+    kind: 'github.pr.create',
+    status: 'pending',
+    payload: { repo: 'bo0tzz/sloppod', base: 'main', head: 'sloppod/x', head_sha: head, title: 'Add b', body: '', draft: false },
+    diff,
+    review: {
+      verdict: 'pass',
+      head_sha: head,
+      summary: 'Fine.',
+      findings: [
+        { id: '1.1', severity: 'p2', category: 'naming', title: 'b says nothing', explanation: 'Name it for what it does.', path: 'src/lib.rs', line: 2 },
+        { id: '1.2', severity: 'p2', category: 'tests', title: 'No test', explanation: 'Nothing covers b.' },
+      ],
+    },
+  });
+  await page.goto(`/sessions/${id}`);
+  await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
+  const finding = page.getByTestId('diff').getByTestId('diff-finding');
+  await expect(finding).toHaveCount(1);
+  await expect(finding).toContainText('p2');
+  await expect(finding).toContainText('b says nothing');
+  // Under the line it's about.
+  const rows = page.getByTestId('diff').locator('tr');
+  const at = await rows.evaluateAll((all) => all.findIndex((row) => row.querySelector('[data-testid="diff-finding"]')));
+  await expect(rows.nth(at - 1)).toContainText('fn b() { a() }');
+});
+
+test('approves a request for a host for all the user\'s sessions, which Settings then lists', async ({ page }) => {
+  await createSession(page, 'Please ask for a host');
+  const card = page.getByTestId('proposal-card');
+  await expect(card).toHaveAttribute('data-kind', 'sloppod.grant.request');
+  await expect(card.getByTestId('proposal-card-title')).toHaveText('Grant host to reach git.example.com');
+  await expect(card.getByTestId('proposal-reason')).toContainText("git.example.com fails: it doesn't resolve");
+  await card.getByTestId('proposal-host-scope').getByRole('checkbox').check();
+  await expect(card).toContainText('remove it under Hosts in Settings');
+  const approving = page.waitForRequest((request) => request.url().endsWith('/approve'));
+  await card.getByRole('button', { name: 'Approve' }).click();
+  expect((await approving).postDataJSON()).toMatchObject({ scope: 'owner' });
+  await expect(card).toBeHidden();
+  await expect(page.getByTestId('system-notice')).toContainText('All your sessions now reach git.example.com directly');
+
+  await page.goto('/settings');
+  const hosts = page.getByTestId('hosts-section');
+  const listed = hosts.getByTestId('owner-host').filter({ hasText: 'git.example.com' });
+  await expect(listed).toHaveCount(1);
+  await listed.getByRole('button', { name: 'Remove git.example.com' }).click();
+  await expect(listed).toHaveCount(0);
+});
+
+test('adds and removes a host for all sessions in Settings', async ({ page }) => {
+  await page.goto('/settings');
+  const hosts = page.getByTestId('hosts-section');
+  await hosts.getByRole('textbox', { name: 'Host' }).fill('charts.example.net');
+  await hosts.getByRole('button', { name: 'Add host' }).click();
+  const listed = hosts.getByTestId('owner-host').filter({ hasText: 'charts.example.net' });
+  await expect(listed).toHaveCount(1);
+  // The same host again is refused, and says why.
+  await hosts.getByRole('textbox', { name: 'Host' }).fill('charts.example.net');
+  await hosts.getByRole('button', { name: 'Add host' }).click();
+  await expect(hosts).toContainText('reach charts.example.net already');
+  await hosts.getByRole('button', { name: /Show the \d+ package hosts/ }).click();
+  await expect(hosts.getByTestId('package-hosts')).toContainText('crates.io');
+  await listed.getByRole('button', { name: 'Remove charts.example.net' }).click();
+  await expect(listed).toHaveCount(0);
+});
+
+test('grants a running session one host, and revokes it', async ({ page }) => {
+  await createSession(page, 'Fix the build in bo0tzz/sloppod');
+  const grants = await openGrants(page);
+  const add = grants.getByTestId('add-grant');
+  await add.getByRole('combobox', { name: 'Grant' }).click();
+  await page.getByRole('option', { name: 'host', exact: true }).click();
+  await expect(add.getByRole('button', { name: 'Grant' })).toBeDisabled();
+  await add.getByRole('textbox', { name: 'Host' }).fill('forgejo.example.org');
+  const granting = page.waitForRequest((request) => request.url().endsWith('/grants') && request.method() === 'POST');
+  await add.getByRole('button', { name: 'Grant' }).click();
+  expect((await granting).postDataJSON()).toMatchObject({ capability: 'host', params: { host: 'forgejo.example.org' } });
+  const host = grants.getByTestId('grant-host');
+  await expect(host).toContainText('forgejo.example.org');
+  await host.getByRole('button', { name: 'Revoke' }).click();
+  await expect(host).toHaveCount(0);
 });

@@ -40,7 +40,7 @@ export type Session = {
   /** Whether the user pinned it (ADR 25): it's never archived by itself, and it's listed first. */
   pinned?: boolean;
   /** Its checkouts with work only in its workspace, as its supervisor last said (ADR 25); absent when it hasn't said. */
-  unpushed_work?: { path: string; head?: string; uncommitted: boolean; unpushed: number }[];
+  unpushed_work?: { path: string; head?: string; uncommitted: boolean; unpushed: number; branches?: string[]; stashes?: number }[];
   /** When it was archived (ADR 25): its pod, volume and keys are gone, and it's read-only until it's resumed (woken). */
   archived_at?: string;
   /** The owner asked for it to be archived, which happens once its pod is gone. */
@@ -49,6 +49,8 @@ export type Session = {
   finished?: { at: string; summary: string };
   /** Why the agent last failed to start or exited; it's started again meanwhile. */
   agent_error?: string;
+  /** Why the repository's tools weren't installed as its pod last started; it stays once the agent is ready, until a start reports no problem. */
+  tools_problem?: string;
   /** The session that spawned it, for a sub-session. */
   parent_id?: string;
   /** When the session, waiting for its usage limit to reset, carries on by itself. */
@@ -336,9 +338,10 @@ export type NewSession = {
 /** One grant of a starting set: a built-in offered, `repo` with its repository, or one of the user's own capabilities by name. */
 export type StartingGrant = {
   capability: string;
-  /** For `repo`, which repository; for `work`, which of the user's graphs, by id, and at which level (`track` if not
-   * given); for a server a source offers, its reference, added as the user's under `capability` if it isn't yet. */
-  params?: { repo?: string; graph?: string; level?: 'read' | 'track' | 'plan'; offered?: string };
+  /** For `repo`, which repository, and `branches: 'named'` to have the session name its own branches there (ADR 2,
+   * 2026-12-10); for `work`, which of the user's graphs, by id, and at which level (`track` if not given); for a
+   * server a source offers, its reference, added as the user's under `capability` if it isn't yet. */
+  params?: { repo?: string; branches?: 'named'; graph?: string; level?: 'read' | 'track' | 'plan'; offered?: string };
   /** For `repo` only: one of the user's `github-user` tokens that reaches it, to act as them there; else the GitHub App. */
   credential?: string;
 };
@@ -680,6 +683,8 @@ export type PullRequestPayload = {
   repo: string;
   base: string;
   head: string;
+  /** The commit proposed. */
+  head_sha?: string;
   title: string;
   body: string;
   draft: boolean;
@@ -700,7 +705,8 @@ export type MergePayload = {
   head_sha: string;
   reviewed_sha?: string;
 };
-export type RepoGrantPayload = { repo: string; reason: string; branch: string };
+/** `branches: 'named'`: the session names its own branches there, each granted by a person (ADR 2, 2026-12-10). */
+export type RepoGrantPayload = { repo: string; reason: string; branch: string; branches?: 'session' | 'named' };
 /** `work`, where it goes in a work graph once filed, is the session's and kept as it is through edits. */
 export type IssueDraft = { title: string; body: string; labels: string[]; work?: Record<string, unknown> };
 export type IssuesPayload = { repo: string; issues: IssueDraft[] };
@@ -727,6 +733,8 @@ export type ProposalEdits = {
   credential?: string;
   /** `sloppod.grant.request`: when the grant runs out, or `null` for never. */
   expires_at?: string | null;
+  /** `sloppod.grant.request` for a `host`: this session, or all the user's sessions. */
+  scope?: 'session' | 'owner';
 };
 
 export type Proposal = {
@@ -845,6 +853,18 @@ export type StandingApproval = {
 
 export type NewStandingApproval = Omit<StandingApproval, 'id' | 'created_at'>;
 
+/** One of the hosts the user lets all their sessions reach directly (#95). */
+export type OwnerHost = {
+  host: string;
+  /** The grant request it was approved from, if it was. */
+  proposal_id: string | null;
+  added_at: string;
+};
+
+/** The hosts sessions reach directly besides their own `host` grants: the deployment's package hosts, which sessions
+ * with `packages` reach, and the user's own, which all their sessions reach. */
+export type DirectHosts = { packages: string[]; own: OwnerHost[] };
+
 /** A reviewer's finding; an id carried over from an earlier round marks the same finding. */
 export type ReviewFinding = {
   id: string;
@@ -874,6 +894,31 @@ export type Review = {
   finished_at?: string;
 };
 
+
+/** A user's comment on lines of a proposal's diff (#52): `side` is `old` for removed lines; `head` names a stack's branch. */
+export type LineComment = {
+  path: string;
+  side: 'old' | 'new';
+  line: number;
+  end_line?: number;
+  body: string;
+  /** Code to replace the lines with, for the agent to weigh. */
+  suggestion?: string;
+  head?: string;
+};
+
+/** A user's request for changes to a proposal that waited for them, and how its agent answered. */
+export type ChangeRequest = {
+  id: string;
+  /** The proposal's `version` the comments are on. */
+  version: string;
+  note?: string;
+  comments: (LineComment & { id: string })[];
+  requested_by: string;
+  created_at: string;
+  answered_at?: string;
+  replies?: string;
+};
 /** Pull requests add their diff and commits, issue and pull request updates the current text of what they rewrite. */
 export type ProposalDetail = Proposal & {
   diff?: string;
@@ -912,7 +957,7 @@ export type Credential = {
   created_at: string;
 };
 
-/** What the runtime learned of a GitHub token when it was added. */
+/** What the runtime learned of a GitHub token when it was added, or last read it again. */
 export type GitHubUserConfig = {
   login: string;
   expires_at: string | null;
@@ -1160,6 +1205,8 @@ export const api = {
   listDeletedSessions: () => call<Session[]>('GET', '/sessions/deleted'),
   restoreSession: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/restore`, {}),
   parkSession: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/park`, {}),
+  /** Restarts the agent in its running turn, which has gone quiet; it's told, and carries on. */
+  restartAgent: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/restart`, {}),
   /** Every session volume the cluster holds that the user should see (#455): their sessions', and unknown ones. */
   getStorage: () => call<Storage>('GET', '/storage'),
   /** The user's word that a session's history may be read by their other sessions on the same repositories (#506). */
@@ -1173,7 +1220,12 @@ export const api = {
   addSessionRepo: (id: string, repo: string, credential?: string) =>
     call<Session>('POST', `/sessions/${encodeURIComponent(id)}/repos`, { repo, credential }),
   /** `params` for `work`: the graph and the level (ADR 30); for a server a source offers, its reference. */
-  grantSession: (id: string, capability: string, expires_at?: string, params?: { graph: string; level: WorkLevel } | { offered: string }) =>
+  grantSession: (
+    id: string,
+    capability: string,
+    expires_at?: string,
+    params?: { graph: string; level: WorkLevel } | { offered: string } | { host: string },
+  ) =>
     call<Session>('POST', `/sessions/${encodeURIComponent(id)}/grants`, { capability, expires_at, params }),
   /** The repositories whose boards have posts, with how many sessions each. */
   listBoards: () => call<{ repo: string; sessions: number }[]>('GET', '/boards'),
@@ -1274,9 +1326,14 @@ export const api = {
   createStandingApproval: (approval: NewStandingApproval) =>
     call<StandingApproval>('POST', '/standing-approvals', approval),
   revokeStandingApproval: (id: string) => call<void>('DELETE', `/standing-approvals/${encodeURIComponent(id)}`),
+  listHosts: () => call<DirectHosts>('GET', '/hosts'),
+  addHost: (host: string) => call<OwnerHost[]>('POST', '/hosts', { host }),
+  removeHost: (host: string) => call<void>('DELETE', `/hosts/${encodeURIComponent(host)}`),
   createCredential: (body: NewCredential) => call<Credential>('POST', '/credentials', body),
   makeDefaultCredential: (id: string) => call<Credential>('POST', `/credentials/${encodeURIComponent(id)}/default`, {}),
   deleteCredential: (id: string) => call<void>('DELETE', `/credentials/${encodeURIComponent(id)}`),
+  /** Reads again from GitHub what one of the user's GitHub tokens reaches, keeping the credential. */
+  refreshCredential: (id: string) => call<Credential>('POST', `/credentials/${encodeURIComponent(id)}/refresh`, {}),
   setWebhookSecret: (id: string, secret: string | null) =>
     call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/webhook-secret`, { secret }),
   setRead: (session: string, seq: number) =>
@@ -1317,6 +1374,13 @@ export const api = {
     ),
   rejectProposal: (id: string, reason?: string) =>
     call<Proposal>('POST', `/proposals/${encodeURIComponent(id)}/reject`, reason ? { reason } : {}),
+  requestChanges: (id: string, request: { note?: string; comments: LineComment[] }, seen?: string) =>
+    call<Proposal>(
+      'POST',
+      `/proposals/${encodeURIComponent(id)}/request-changes${seen ? `?seen=${encodeURIComponent(seen)}` : ''}`,
+      request,
+    ),
+  listChangeRequests: (id: string) => call<ChangeRequest[]>('GET', `/proposals/${encodeURIComponent(id)}/change-requests`),
 };
 
 /** Keeps whichever copy of a session is newer, so a slow REST response can't undo a live update. */
@@ -1329,7 +1393,8 @@ export function newerSession(current: Session | null | undefined, incoming: Sess
 
 /**
  * How far along a proposal is; it only ever moves forward, apart from going back and forth between review rounds, and
- * from waiting for a decision back to review when its change moved by itself (#141).
+ * from waiting for a decision back to review when its change moved by itself (#141) or to its agent when the user asks
+ * for changes (#52).
  */
 const proposalStage: Record<ProposalStatus, number> = {
   in_review: 0,

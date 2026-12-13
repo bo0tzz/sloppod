@@ -35,14 +35,25 @@ fn cases() -> Vec<Value> {
 
 /// A work session's prompt as Claude Code gets it: the first sample session (every grant, about its repository),
 /// with subagents and memory, not on autopilot and linked to no item.
-fn session_prompt() -> String {
-    let (_, session) = crate::texts::sample_sessions().swap_remove(0);
+/// With `repository` false, as a session started without one (`"repository": false` in a case) is told it.
+fn session_prompt(repository: bool) -> String {
+    let (_, mut session) = crate::texts::sample_sessions().swap_remove(0);
+    if !repository {
+        session
+            .grants
+            .retain(|g| g.capability != sloppod_contracts::capability::REPO);
+    }
     let work = crate::work::agent::prompt_for(&session, Vec::new(), false);
     let context = AgentContext {
         session,
         workdir: "/workspace".into(),
-        repo: Some(crate::texts::SAMPLE_REPO.to_owned()),
-        repo_dir: "/workspace/repo".into(),
+        repo: repository.then(|| crate::texts::SAMPLE_REPO.to_owned()),
+        repo_dir: if repository {
+            "/workspace/repo"
+        } else {
+            "/workspace/work"
+        }
+        .into(),
         repos_dir: "/workspace/repos".into(),
         tools_url: String::new(),
         endpoints: String::new(),
@@ -65,7 +76,8 @@ async fn tools() -> Vec<Value> {
     tools
 }
 
-/// The judge's prompt for a judge case, from its message, its task (a sub-session's) and what's in flight.
+/// The judge's prompt for a judge case, from its message, its task (a sub-session's) or what the user `asked` with the
+/// agent's `earlier` messages and `highlights` since, and what's in flight.
 fn judge_prompt(case: &Value) -> String {
     let id = &case["id"];
     let in_flight = &case["in_flight"];
@@ -99,9 +111,19 @@ fn judge_prompt(case: &Value) -> String {
     let message = case["message"]
         .as_str()
         .unwrap_or_else(|| panic!("case {id} has no message"));
-    match case["task"].as_str() {
-        Some(task) => crate::inference::sub_session_turn_end_prompt(task, message, &in_flight),
-        None => crate::inference::turn_end_prompt(message, &in_flight),
+    match (case["task"].as_str(), case["asked"].as_str()) {
+        (Some(task), _) => crate::inference::sub_session_turn_end_prompt(task, message, &in_flight),
+        (None, Some(asked)) => {
+            let mut shown = strings(&case["earlier"]);
+            shown.push(message.to_owned());
+            crate::inference::asked_turn_end_prompt(
+                asked,
+                &shown,
+                &strings(&case["highlights"]),
+                &in_flight,
+            )
+        }
+        (None, None) => crate::inference::turn_end_prompt(message, &in_flight),
     }
 }
 
@@ -205,7 +227,8 @@ async fn writes_the_texts_for_the_evals() {
         );
     }
     let texts = json!({
-        "session": session_prompt(),
+        "session": session_prompt(true),
+        "session_without_repository": session_prompt(false),
         "notices": notices,
         "tools": tools().await,
         "judge_model": crate::inference::MODEL,

@@ -182,15 +182,29 @@ async fn post(
                     .or_else(|| context.writable_repo()),
             }
             .ok_or("you can post only to the board of a repository you can push to")?;
-            let branch = arguments["branch"]
-                .as_str()
-                .filter(|b| !b.is_empty())
-                .unwrap_or(grant.branch);
+            let own = sloppod_github::names::own_branches(&context, grant.repo);
+            let branch = match arguments["branch"].as_str().filter(|b| !b.is_empty()) {
+                Some(branch) => branch,
+                None => match own.as_slice() {
+                    [only] => only,
+                    _ => {
+                        return Err(format!(
+                            "name the branch the plan is tied to with `branch`, one granted to you on {}",
+                            grant.repo
+                        ));
+                    }
+                },
+            };
             if sloppod_github::names::may_push(&context, grant.repo, branch).is_none() {
-                return Err(format!(
-                    "a plan is tied to your session branch `{}`, one named after it or a branch granted to you",
-                    grant.branch
-                ));
+                return Err(match grant.branch {
+                    Some(own) => format!(
+                        "a plan is tied to your session branch `{own}`, one named after it or a branch granted to you"
+                    ),
+                    None => format!(
+                        "a plan is tied to a branch granted to you on {}",
+                        grant.repo
+                    ),
+                });
             }
             db::post_plan(
                 db,

@@ -48,3 +48,8 @@ Research: Kubernetes user namespaces are GA since 1.36. Talos ships kernel 6.18,
 2026-12-04: none of this is built yet ([#74](https://github.com/bo0tzz/sloppod/issues/74)). The session image has no podman or buildah, and there's no `namespace` capability; image builds are [#37](https://github.com/bo0tzz/sloppod/issues/37). Sessions run tests against services they start themselves as processes, e.g. sloppod's throwaway Postgres.
 
 2026-12-06: reaching what a session serves (a dev server on a port, a built site, a file it made) is [ADR 34](0034-reaching-what-a-session-serves.md): one origin per port under a preview domain, reached through connections the supervisor dials back to the runtime. A workload in the pod, or published to its `localhost` from a podman stack, is reachable that way. A direct route to the per-session namespace's Services waits until that namespace exists.
+
+2026-12-10: the per-session namespace is built on the `kube` grant ([ADR 2](0002-capabilities.md), same date; [#585](https://github.com/bo0tzz/sloppod/issues/585)).
+The `namespace` capability makes the namespace with the quota, LimitRange, PodSecurity and egress above, then grants the session a level there whose ClusterRole leaves out NetworkPolicy writes.
+`edit` already leaves out quota and LimitRange writes.
+The session reaches the API server for it through its kube listener ([ADR 11](0011-enforcement-at-the-pod-boundary.md)), like any other `kube` grant.

@@ -331,6 +331,29 @@ async fn an_agent_failure_is_news_once_until_the_agent_is_ready(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_tools_problem_outlasts_the_agent_being_ready_until_a_start_installs_them(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let problem = "mise install failed: node@22 wasn't found";
+    assert_eq!(
+        db::set_tools_problem(&db, s, Some(problem)).await.unwrap(),
+        None
+    );
+    db::clear_agent_status(&db, s).await.unwrap();
+    let row = db::get_session(&db, s).await.unwrap().unwrap().to_api();
+    assert_eq!(row.tools_problem.as_deref(), Some(problem));
+
+    assert_eq!(
+        db::set_tools_problem(&db, s, None)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(problem)
+    );
+    let row = db::get_session(&db, s).await.unwrap().unwrap().to_api();
+    assert_eq!(row.tools_problem, None);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
 async fn parked_sessions_are_left_alone_on_startup(db: PgPool) {
     let running = session(&db, "dev").await;
     let parked = session(&db, "dev").await;
@@ -587,27 +610,34 @@ async fn a_landing_recorded_is_not_set_back(db: PgPool) {
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_transcript_reads_a_chunk_at_a_time(db: PgPool) {
     let s = session(&db, "dev").await;
-    db::upsert_transcript(&db, s, "b.jsonl", b"0123456789")
+    crate::transcripts::replace(&db, s, "b.jsonl", b"0123456789")
         .await
         .unwrap();
-    db::upsert_transcript(&db, s, "a.jsonl", b"x")
+    crate::transcripts::replace(&db, s, "a.jsonl", b"x")
         .await
         .unwrap();
     assert_eq!(
-        db::transcript_lens(&db, s).await.unwrap(),
+        crate::transcripts::lens(&db, s).await.unwrap(),
         [("a.jsonl".to_owned(), 1), ("b.jsonl".to_owned(), 10)]
     );
     assert_eq!(
-        db::transcript_len(&db, s, "b.jsonl").await.unwrap(),
-        Some(10)
+        crate::transcripts::head(&db, s, "b.jsonl").await.unwrap(),
+        Some((10, 0))
     );
-    assert_eq!(db::transcript_len(&db, s, "c.jsonl").await.unwrap(), None);
+    assert_eq!(
+        crate::transcripts::head(&db, s, "c.jsonl").await.unwrap(),
+        None
+    );
     let mut read = Vec::new();
     let mut offset = 0;
     loop {
-        let chunk = db::transcript_chunk(&db, s, "b.jsonl", offset, 4)
-            .await
-            .unwrap();
+        let crate::transcripts::At::Tail(chunk) =
+            crate::transcripts::at(&db, s, "b.jsonl", 0, offset, 4)
+                .await
+                .unwrap()
+        else {
+            panic!("all of it is in the tail");
+        };
         if chunk.is_empty() {
             break;
         }
@@ -1131,7 +1161,7 @@ async fn a_repository_grant_switches_to_the_owner_s_token_and_back(db: PgPool) {
          GitHub token)."
     );
     assert_eq!(
-        context.writable_repo_for("dev/app").map(|g| g.branch),
+        context.writable_repo_for("dev/app").and_then(|g| g.branch),
         Some("sloppod/x")
     );
 
@@ -2583,6 +2613,8 @@ async fn an_idle_work_session_with_nothing_at_stake_is_due_for_parking_sooner(db
         head: Some("abc".into()),
         uncommitted,
         unpushed,
+        branches: Vec::new(),
+        stashes: 0,
     };
     let later = Utc::now() + Duration::minutes(1);
     let s = session(&db, "dev").await;
@@ -3013,6 +3045,8 @@ async fn a_sessions_checkouts_are_kept_and_each_state_is_nudged_once(db: PgPool)
         head: Some("abc".to_owned()),
         uncommitted,
         unpushed,
+        branches: Vec::new(),
+        stashes: 0,
     };
     let s = session(&db, "dev").await;
     let unpushed = |db: PgPool| async move {
@@ -3118,6 +3152,8 @@ async fn a_long_parked_session_is_archived_only_when_its_work_is_known_to_be_pus
         head: Some("abc".to_owned()),
         uncommitted,
         unpushed,
+        branches: Vec::new(),
+        stashes: 0,
     };
     let s = session(&db, "dev").await;
     db::set_phase(&db, s, Phase::Parked).await.unwrap();
@@ -3136,6 +3172,25 @@ async fn a_long_parked_session_is_archived_only_when_its_work_is_known_to_be_pus
         due(db.clone(), later).await.is_empty(),
         "a commit on no remote"
     );
+    let branched = Checkout {
+        branches: vec!["side".to_owned()],
+        ..checkout(false, 0)
+    };
+    db::set_checkouts(&db, s, &[branched], true, true, Utc::now())
+        .await
+        .unwrap();
+    assert!(
+        due(db.clone(), later).await.is_empty(),
+        "a branch not checked out with commits on no remote"
+    );
+    let stashed = Checkout {
+        stashes: 1,
+        ..checkout(false, 0)
+    };
+    db::set_checkouts(&db, s, &[stashed], true, true, Utc::now())
+        .await
+        .unwrap();
+    assert!(due(db.clone(), later).await.is_empty(), "a stash entry");
     db::set_checkouts(&db, s, &[checkout(false, 0)], false, true, Utc::now())
         .await
         .unwrap();
@@ -3776,4 +3831,70 @@ async fn an_update_during_a_round_replaces_only_what_it_read(db: PgPool) {
     // Its next round takes the saved update as new.
     assert!(db::reviews(&db, p).await.unwrap()[0].edited);
     assert!(!db::running_round_edited(&db, p).await.unwrap());
+}
+
+/// A user's request for changes (#52) holds a proposal only while it waits for them as they saw it, and is open until
+/// its author answers it while it's held.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_request_for_changes_holds_only_the_version_the_user_saw(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let seen = json!({"head_sha": "a"});
+    let comments = json!([{"id": "c1", "path": "a.rs", "side": "new", "line": 1, "body": "x"}]);
+    let id = db::insert_proposal(&db, s, "github.pr.create", ProposalStatus::Pending, &seen)
+        .await
+        .unwrap()
+        .id;
+    // It moved since the user saw it.
+    let moved = json!({"head_sha": "b"});
+    assert!(
+        db::request_changes(&db, id, &moved, None, &comments, "dev")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(db::change_requests(&db, id).await.unwrap().is_empty());
+
+    let (row, request) = db::request_changes(&db, id, &seen, Some("tidy"), &comments, "dev")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, ProposalStatus::ChangesRequested);
+    assert_eq!(request.version, db::proposal_version(&seen));
+    assert_eq!(
+        (request.note.as_deref(), &request.comments),
+        (Some("tidy"), &comments)
+    );
+    // Not twice: it isn't pending any more.
+    assert!(
+        db::request_changes(&db, id, &seen, None, &comments, "dev")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let open = db::open_change_request(&db, id).await.unwrap().unwrap();
+    assert_eq!(open.id, request.id);
+
+    db::answer_change_request(&db, open.id, Some("c1: done"))
+        .await
+        .unwrap();
+    assert!(db::open_change_request(&db, id).await.unwrap().is_none());
+    let answered = db::change_requests(&db, id).await.unwrap();
+    assert_eq!(answered.len(), 1);
+    assert_eq!(answered[0].replies.as_deref(), Some("c1: done"));
+    assert!(answered[0].answered_at.is_some());
+
+    // One withdrawn while held leaves its request unanswered, but nothing waits on it.
+    let other = db::insert_proposal(&db, s, "github.pr.create", ProposalStatus::Pending, &seen)
+        .await
+        .unwrap()
+        .id;
+    db::request_changes(&db, other, &seen, Some("no"), &json!([]), "dev")
+        .await
+        .unwrap()
+        .unwrap();
+    db::withdraw_proposal(&db, other, s, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(db::open_change_request(&db, other).await.unwrap().is_none());
 }

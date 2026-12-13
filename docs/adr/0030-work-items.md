@@ -151,3 +151,10 @@ Open questions:
 - **Proposals** follow on each change of status, as before.
 - **Issues and pull requests no watcher covers** are looked at when GitHub's webhook ([#204](https://github.com/bo0tzz/sloppod/issues/204)) tells of them (an `issues` delivery, a pull request's, or one about the whole repository), and otherwise polled as the PR watches are: every minute for a repository that sends no deliveries, every five minutes as a backstop once it does.
 - **A reconcile pass** at start and every 15 minutes follows every link to a session or a proposal and links what executed pull request and stack proposals opened where that was missed. It's what keeps stage 3's guarantee that a failure or a restart in between loses nothing, now that nothing else goes over them all.
+
+2026-12-10: a session can add an item marked unattended in one step.
+Until now that took `add_item` and then `propose_work_plan` with `mark_unattended`, and the second is there only at `plan`, so a session at `track` filing a follow-up for autopilot couldn't ask for the mark at all.
+Now `update_work`'s `add_item` takes `unattended: true`: it adds the item unmarked as before and, in the same call, files a `sloppod.work.plan` proposal marking it, carrying the description as written; the answer gives the item's id and the proposal's.
+Who decides doesn't change: no standing approval approves the mark, and it's refused if the description has changed by the time it's carried out.
+Since only the owner decides the mark, asking for it widens nothing, so this works from `track` as well as `plan`, and the proposal is carried out with a `track` grant still held.
+Only the mark on the item just added is proposed this way (the runtime sets `added_unattended` on its payload, which `propose_work_plan` never does); marking an item that already exists stays a `plan` change through `propose_work_plan`.

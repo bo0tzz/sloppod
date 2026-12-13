@@ -11,6 +11,7 @@ pub mod pods;
 pub mod proxy;
 pub mod questions;
 pub mod sealers;
+pub mod tool_store;
 pub mod toolhive;
 pub mod vault;
 pub mod watches;

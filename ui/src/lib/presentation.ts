@@ -274,11 +274,14 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
       const params = (payload.params ?? {}) as Record<string, unknown>;
       const graph = payloadText(params.name);
       const branch = payloadText(params.branch);
+      const host = payloadText(params.host);
       const on = graph
         ? ` on ${graph} at ${payloadText(params.level)}`
-        : branch
-          ? ` to push ${branch} on ${payloadText(params.repo)}${typeof params.pull === 'number' ? ` (#${params.pull})` : ''}${params.force === true ? ', with force-push' : ''}`
-          : '';
+        : host
+          ? ` to reach ${host}${payload.scope === 'owner' ? ' from all your sessions' : ''}`
+          : branch
+            ? ` to push ${branch} on ${payloadText(params.repo)}${typeof params.pull === 'number' ? ` (#${params.pull})` : ''}${params.exists === false ? ', a new branch' : params.exists === true && typeof params.pull !== 'number' ? ', a branch that exists already' : ''}${params.force === true ? ', with force-push' : ''}`
+            : '';
       return {
         label: 'Grant request',
         title: `Grant ${payloadText(payload.capability)}${on}`,

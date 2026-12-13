@@ -160,6 +160,13 @@
       "enabled": false
     },
     {
+      "description": "TypeScript stays below 7 until svelte-check supports it (4.7.9 takes TypeScript up to 6) and SvelteKit runs on it (7.1 or later): under 7.0, svelte-kit sync crashes, since TypeScript 7 has no JS API (#644). Remove this rule once both do",
+      "matchPackageNames": [
+        "typescript"
+      ],
+      "allowedVersions": "<7"
+    },
+    {
       "description": "Rust crates: keep Cargo.toml at the version actually locked, as the repo does today",
       "matchManagers": [
         "cargo"
