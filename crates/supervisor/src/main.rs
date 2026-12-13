@@ -3060,7 +3060,13 @@ mod redirect_tests {
             for answer in answers {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
-                while !matches!(socket.next().await, Some(Ok(Message::Text(_)))) {}
+                loop {
+                    match socket.next().await {
+                        Some(Ok(Message::Text(_))) => break,
+                        Some(Ok(_)) => {}
+                        ended => panic!("the link ended before its hello: {ended:?}"),
+                    }
+                }
                 hellos_tx.send(()).unwrap();
                 let Some(address) = answer else {
                     std::future::pending::<()>().await;

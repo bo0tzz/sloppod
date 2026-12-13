@@ -229,6 +229,12 @@ mod tests {
         replicas::drain(&db, a).await.unwrap();
         assert_eq!(owned_elsewhere(&db, s, b).await.unwrap(), None, "draining");
 
+        sqlx::query("update runtime_replicas set draining = false where id = $1")
+            .bind(a)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(owned_elsewhere(&db, s, b).await.unwrap().is_some());
         kill(&db, a).await;
         assert_eq!(owned_elsewhere(&db, s, b).await.unwrap(), None, "dead");
     }
