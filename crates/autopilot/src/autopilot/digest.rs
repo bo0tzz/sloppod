@@ -1,5 +1,6 @@
 //! The digest of an autopilot run (#137): one session, started in the margin of the run's last window, that reads what
-//! its sessions did and writes what the dashboard's list of it can't say: pull requests that conflict or overlap,
+//! its sessions did and writes a short overview of what the run landed, grouped by what it does for the user, then
+//! what the dashboard's list of it can't say: pull requests that conflict or overlap,
 //! patterns across sessions, an order for the morning, and the graph changes it proposes. The list stays the source of
 //! truth; the digest sits at the top of the run's view and links into it.
 //!
@@ -186,7 +187,11 @@ pub fn prompt(report: &Report) -> String {
          sits above it.\n\n\
          Open it with a short overview of what the run landed, in plain words: the features and fixes merged or \
          ready to merge, and the items done, grouped by what they do for the user rather than by session or pull \
-         request. A few lines with links, not the list again; if the run landed nothing, say so in a line.\n\n\
+         request. A few lines with links, not the list again; if the run landed nothing, say so in a line. The \
+         list below doesn't tell you all of that, so check before you count something: that a pull request merged \
+         during the run, not before it (a session woken from an earlier run lists what it opened then too), or is \
+         ready to merge (not a draft, its checks passing: `gh pr view --json mergedAt,isDraft,statusCheckRollup`), \
+         and that an item is done (`list_work`).\n\n\
          Then say what a list can't:\n\
          - pull requests that conflict or overlap: the same files or code, one undoing or repeating another (`gh pr \
            view`, `gh pr diff`);\n\
