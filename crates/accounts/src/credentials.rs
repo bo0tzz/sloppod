@@ -677,7 +677,8 @@ impl Credentials {
         let account = self.account(session, kind).await?;
         if let Account::Found(row) = &account {
             sqlx::query(
-                // Checked before the insert, so attaching the same account again neither writes nor locks the row.
+                // Checked before the insert, so attaching the same account again neither writes nor locks the row;
+                // checked again on conflict, so a concurrent request making the same switch keeps the previous account.
                 "insert into session_attached_accounts (session_id, kind, credential_id)
                  select $1, $2, $3 where not exists (
                      select 1 from session_attached_accounts
@@ -685,7 +686,8 @@ impl Credentials {
                  )
                  on conflict (session_id, kind) do update
                  set previous_credential_id = session_attached_accounts.credential_id,
-                     credential_id = excluded.credential_id, attached_at = now()",
+                     credential_id = excluded.credential_id, attached_at = now()
+                 where session_attached_accounts.credential_id <> excluded.credential_id",
             )
             .bind(&session.session_id)
             .bind(kind)
@@ -1572,11 +1574,17 @@ mod tests {
         crate::quota::mark_limited(&db, work.id, Utc::now())
             .await
             .unwrap();
-        self::credentials(db.clone())
-            .await
-            .attach(&session, CLAUDE)
-            .await
-            .unwrap();
+        // Several requests make the switch at once, as concurrent model requests do.
+        let other = std::sync::Arc::new(self::credentials(db.clone()).await);
+        let switches: Vec<_> = (0..8)
+            .map(|_| {
+                let (other, session) = (other.clone(), session.clone());
+                tokio::spawn(async move { other.attach(&session, CLAUDE).await.unwrap() })
+            })
+            .collect();
+        for switch in switches {
+            switch.await.unwrap();
+        }
         let arrived = credentials
             .attached_as_of("s", CLAUDE, received)
             .await
