@@ -283,9 +283,10 @@ async fn main() -> anyhow::Result<()> {
     }));
     // What's queued for a parked session's absent agent wakes the session: a message, or news it has to act on.
     // Before any session's egress is applied, or the listener written, on every replica alike.
-    state
-        .cilium
-        .share(&state.policies.hosts(), &sloppod_observe::config::PACKAGE_HOSTS);
+    state.cilium.share(
+        &state.policies.hosts(),
+        &sloppod_observe::config::PACKAGE_HOSTS,
+    );
     let waker = state.clone();
     state.hub.set_proposal_kinds(state.proposals.clone());
     state.hub.set_fanout(outbox.clone());
