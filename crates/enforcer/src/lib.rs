@@ -831,8 +831,12 @@ const KUBE_CERT: &str = "sloppod-kube-cert";
 
 /// The API server's paths that open a stream which runs as long as its client wants: `exec`, `attach`, port-forward and
 /// proxying, to pods, services and nodes, and the legacy `watch/` and `proxy/` paths. Envoy matches the path without
-/// its query.
-const STREAMING_PATHS: &str = "^(/api/v1/(namespaces/[^/]+/)?(pods|services|nodes)/[^/]+/(exec|attach|portforward|proxy)(/.*)?|/(api/[^/]+|apis/[^/]+/[^/]+)/(watch|proxy)/.*)$";
+/// its query. Each is a route of its own: Envoy refuses a regex past RE2's program size of 100, and the whole
+/// listener with it.
+const STREAMING_PATHS: [&str; 2] = [
+    "^/api/v1/(namespaces/[^/]+/)?(pods|services|nodes)/[^/]+/(exec|attach|portforward|proxy)(/.*)?$",
+    "^/(api/[^/]+|apis/[^/]+/[^/]+)/(watch|proxy)/.*$",
+];
 
 /// The name the API server's certificate is checked for, and the SNI it's sent.
 const KUBE_SERVER_NAME: &str = "kubernetes.default.svc";
@@ -886,12 +890,15 @@ fn kube_connection_manager(
     let any = host["routes"][0].clone();
     let mut streaming = any["route"].clone();
     streaming["max_stream_duration"] = json!({"max_stream_duration": format!("{max_stream}s")});
-    host["routes"] = json!([
-        {"match": {"safe_regex": {"regex": STREAMING_PATHS}}, "route": streaming},
-        {"match": {"prefix": "/", "query_parameters": [{"name": "watch", "present_match": true}]}, "route": streaming},
-        {"match": {"prefix": "/", "query_parameters": [{"name": "follow", "present_match": true}]}, "route": streaming},
-        any,
-    ]);
+    let mut routes: Vec<Value> = STREAMING_PATHS
+        .iter()
+        .map(|regex| json!({"match": {"safe_regex": {"regex": regex}}, "route": streaming}))
+        .collect();
+    for param in ["watch", "follow"] {
+        routes.push(json!({"match": {"prefix": "/", "query_parameters": [{"name": param, "present_match": true}]}, "route": streaming}));
+    }
+    routes.push(any);
+    host["routes"] = Value::Array(routes);
     host["typed_per_filter_config"]["envoy.filters.http.ext_authz"]["check_settings"]["context_extensions"]
         ["kube"] = json!("true");
     if let Some(filter) = manager["http_filters"][0]["typed_config"].as_object_mut() {
@@ -1401,19 +1408,21 @@ mod tests {
         // Streams (exec, port-forward, watches, followed logs) end by the cap, so one opened under a grant since revoked doesn't
         // outlive it for long; plain requests don't carry it.
         let routes = host["routes"].as_array().unwrap();
-        assert_eq!(routes.len(), 4);
-        for streaming in &routes[..3] {
+        assert_eq!(routes.len(), 5);
+        for streaming in &routes[..4] {
             assert_eq!(
                 streaming["route"]["max_stream_duration"]["max_stream_duration"],
                 "600s"
             );
-            assert_eq!(streaming["route"]["cluster"], routes[3]["route"]["cluster"]);
+            assert_eq!(streaming["route"]["cluster"], routes[4]["route"]["cluster"]);
         }
-        assert_eq!(routes[1]["match"]["query_parameters"][0]["name"], "watch");
-        assert_eq!(routes[2]["match"]["query_parameters"][0]["name"], "follow");
-        assert!(routes[3]["route"].get("max_stream_duration").is_none());
-        assert_eq!(routes[3]["match"]["prefix"], "/");
-        let paths = regex::Regex::new(STREAMING_PATHS).unwrap();
+        assert_eq!(routes[2]["match"]["query_parameters"][0]["name"], "watch");
+        assert_eq!(routes[3]["match"]["query_parameters"][0]["name"], "follow");
+        assert!(routes[4]["route"].get("max_stream_duration").is_none());
+        assert_eq!(routes[4]["match"]["prefix"], "/");
+        // RE2's program size can't be measured here; the longest that Envoy took in the kind e2e is about this long.
+        assert!(STREAMING_PATHS.iter().all(|regex| regex.len() <= 100));
+        let paths = regex::RegexSet::new(STREAMING_PATHS).unwrap();
         for path in [
             "/api/v1/namespaces/a/pods/p/exec",
             "/api/v1/namespaces/a/pods/p/attach",
