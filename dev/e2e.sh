@@ -769,6 +769,7 @@ old_ip=$(k get pod "$old" -o jsonpath='{.status.podIP}')
 restarts=$(ctl log "$id" | grep -c 'the runtime restarted' || true)
 timeout 600 "$ctlbin" prompt "$id" "$(script 'carried on: {result}' "$(bash_tool 'echo slept')" true)" --allow >/dev/null 2>&1 &
 until_ok "mock held | jq -e '.held > 0'" 120 || fail "the model wasn't asked"
+held_id=$(mock held | jq '.ids[0]')
 k rollout restart deploy/sloppod >/dev/null
 until_ok "k get pod $old -o jsonpath='{.metadata.deletionTimestamp}' | grep -q ." 120 || fail "the runtime wasn't stopped"
 # The lease moves to a live replica while the old one is still there, holding the answer: a handoff, not a takeover
@@ -782,6 +783,9 @@ lease_moved() {
 }
 until_ok lease_moved 40 || fail "the stopping replica didn't hand the session over"
 k get pod "$old" >/dev/null 2>&1 || fail "the old replica exited before the session was handed over"
+# The answer held from before the roll is still the one held: the old replica didn't cut it, and no retry took its place.
+mock held | jq -e --argjson id "$held_id" 'any(.ids[]; . == $id)' >/dev/null ||
+  fail "the answer in flight through the stopping replica was cut before the session was handed over"
 mock release >/dev/null
 k rollout status deploy/sloppod --timeout 5m
 forward

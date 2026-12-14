@@ -11,7 +11,7 @@ metadata:
   labels:
     {{- include "sloppod.labels" . | nindent 4 }}
 spec:
-  replicas: {{ .Values.replicas }}
+  replicas: {{ include "sloppod.replicas" . }}
   # One new replica at a time, up before an old one drains (ADR 38): its sessions go to the others, the new one among
   # them, rather than waiting for a replica to come up.
   strategy:

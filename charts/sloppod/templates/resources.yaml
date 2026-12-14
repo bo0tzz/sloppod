@@ -234,7 +234,7 @@ spec:
     requests:
       storage: {{ .Values.toolStore.cache.size | quote }}
 {{- end }}
-{{- if gt (int .Values.replicas) 1 }}
+{{- if gt (int (include "sloppod.replicas" .)) 1 }}
 ---
 # A node drain takes one replica at a time (ADR 38): it hands its sessions to the others as it stops.
 apiVersion: policy/v1

@@ -192,7 +192,7 @@ A deploy rolls them one at a time (`RollingUpdate`, `maxSurge: 1`, `maxUnavailab
 UIs reconnect to another replica and pick up where they were.
 With more than one replica, the chart adds a PodDisruptionBudget (`maxUnavailable: 1`), so a node drain takes one replica at a time, and prefers to put the replicas on different nodes (pod anti-affinity on `kubernetes.io/hostname`; an `affinity` value of your own replaces it).
 One replica is still supported: it owns every session and nothing is forwarded; a deploy surges a second pod and hands the sessions to it, but a node going down or a crash leaves nothing serving until it is replaced.
-Each replica needs its own Postgres connections (Cluster prerequisites, above).
+Each replica needs its own Postgres connections (Cluster prerequisites, above), and so does the surged pod while a deploy rolls: leave room for one replica more than `replicas`, in Postgres' `max_connections` and in the cluster's capacity for the runtime pods (a quota, or a hard anti-affinity of your own on as many nodes as replicas), or the new pod never gets ready and the roll stalls, with one replica too.
 
 During a roll, the old and the new release run against one schema at once, so migrations are expand, then contract (Rolling back, below).
 **Upgrading from a release before #866** (session leases and the peer link) is done without overlap: those runtimes assume they're alone, and one running beside a newer replica would act on the same sessions.
@@ -237,7 +237,7 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
 
 - **Migrations: the previous release starts on the newer schema, as long as migrations stay additive.**
   The runtime runs sqlx's migrator at startup with `ignore_missing` on, so a migration the binary doesn't know, as the newer release leaves it, is skipped rather than refused.
-  Releases before this one have it off (sqlx 0.9's default): one fails with `VersionMissing` and crashloops, and with `Recreate` (the chart's strategy then) nothing serves then, not even the authorizer; with rolling deploys (ADR 38), the rolled-back pod never gets ready instead, and the roll stalls with the newer replicas still serving.
+  Releases before this one have it off (sqlx 0.9's default): one fails with `VersionMissing` and crashloops, and those releases' chart uses `Recreate`, which Helm applies with the rollback: the newer replicas stop before the older runtime starts, so nothing serves then, not even the authorizer.
   So a rollback works only back to a release that has it.
   An applied migration that was edited since still fails the start with `VersionMismatch`: applied migrations are never edited.
   Migrations are expand, then contract (ADR 38): a release only adds (tables, nullable columns, columns with defaults, indexes), and drops, renames or tightens (`NOT NULL`, a constraint, a changed meaning) only what the release before it already stopped using.
