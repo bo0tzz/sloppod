@@ -35,7 +35,7 @@ Each image records what it was built from, and the runtime reports it: a page's 
   Postgres 13 or later, with the `pg_trgm` extension available (it's one of Postgres' contrib modules, which the usual images, CNPG's included, ship): a migration creates it for session search, which the database's owner can do without being a superuser since it's a trusted extension (CNPG's app user owns its database).
   Where the runtime's user can't create it, an admin runs `create extension pg_trgm;` in the database first.
   Each runtime replica opens up to 24 connections: 16 in its pool, and up to 8 more that it holds for locks across replicas (ADR 38).
-  Postgres' `max_connections` needs room for that per replica, plus whatever else uses the database.
+  Postgres' `max_connections` needs room for that per replica, and for two replicas more while a deploy rolls (Replicas and rolling deploys, below), plus whatever else uses the database.
 - **An S3-compatible bucket** ([ADR 34](adr/0034-reaching-what-a-session-serves.md)), required like Postgres: Garage, MinIO or SeaweedFS in the cluster, or a cloud provider's bucket, set in `blobs.s3` (below).
   Give sloppod a bucket of its own: it takes every object there as its own, and one under a name it didn't write can make a listing fail or show up as another key (a folder marker `a/` lists as `a`).
   The runtime checks at startup that it can write to it (a blob of its own under `health/`, written, read back and deleted) and doesn't start otherwise.
@@ -192,12 +192,31 @@ A deploy rolls them one at a time (`RollingUpdate`, `maxSurge: 1`, `maxUnavailab
 UIs reconnect to another replica and pick up where they were.
 With more than one replica, the chart adds a PodDisruptionBudget (`maxUnavailable: 1`), so a node drain takes one replica at a time, and prefers to put the replicas on different nodes (pod anti-affinity on `kubernetes.io/hostname`; an `affinity` value of your own replaces it).
 One replica is still supported: it owns every session and nothing is forwarded; a deploy surges a second pod and hands the sessions to it, but a node going down or a crash leaves nothing serving until it is replaced.
-Each replica needs its own Postgres connections (Cluster prerequisites, above), and so does the surged pod while a deploy rolls: leave room for one replica more than `replicas`, in Postgres' `max_connections` and in the cluster's capacity for the runtime pods (a quota, or a hard anti-affinity of your own on as many nodes as replicas), or the new pod never gets ready and the roll stalls, with one replica too.
+Each replica needs its own Postgres connections (Cluster prerequisites, above), and so do the pods a deploy adds while it rolls.
+Once a new pod is ready, an old one stops and drains, for up to `terminationGracePeriodSeconds` (75), still holding its connections; the Deployment no longer counts a terminating pod against `maxSurge`, so it starts the next new pod beside it.
+So leave room in Postgres' `max_connections` for two replicas more than `replicas`: with room for only one more, the next new pod can't connect while the old one drains, and fails its start until that one has gone.
+Leave room for at least one more in the cluster's capacity for the runtime pods (a quota, or a hard anti-affinity of your own on as many nodes as replicas), or the new pod never gets ready and the roll stalls, with one replica too.
 
 During a roll, the old and the new release run against one schema at once, so migrations are expand, then contract (Rolling back, below).
 **Upgrading from a release before #866** (session leases and the peer link) is done without overlap: those runtimes assume they're alone, and one running beside a newer replica would act on the same sessions.
 Roll to a release between #866 and this one first (the chart still used `Recreate` then), or scale the runtime to 0, wait for its pods to be gone (`kubectl wait --for=delete pod -l app.kubernetes.io/component=runtime,app.kubernetes.io/instance=<release> --timeout=2m`), and only then upgrade.
 A release before #880 doesn't drain on `SIGTERM`: rolling from it, its sessions are taken over once its heartbeat lapses, and their turns are cut off as in a restart.
+
+**What a roll leaves between releases.**
+While old and new replicas run side by side, a few things work only once the roll is done:
+
+- **Peer calls.**
+  A replica forwards a call on a session to the replica that owns it (ADR 38).
+  A call a newer release added (a new `Call`) reaches an owner on the older release, which answers `Invalid` ("a call this replica doesn't know"), and the request that made it fails, as any refused call does.
+  That lasts until the session's owner is on the newer release: as the older replica drains, it hands its sessions to the newer ones.
+  The peer link's versions (`VERSIONS` in `crates/protocol/src/peer.rs`) are for a change to its frames, which neither side could read, and are still at their first; a new call doesn't need one.
+- **The shared CiliumEnvoyConfig.**
+  It's written by the replica that holds the listener's job, and a replica that takes the job accepts the config that's there at startup.
+  So a release that changes its shape writes the new shape only once an older replica no longer holds the job: when that one drains and the job passes to a newer one.
+  Until then, sessions' egress goes through the older shape, which the newer runtime has to keep answering.
+- **Migrations** run as the first new pod starts, while the older replicas serve.
+  Each statement waits at most 5 seconds for a lock (`lock_timeout`): one queued for a table's lock, as `alter table`'s is, holds every later query on that table behind it, so a migration waiting on a long transaction would stall the serving replicas.
+  It gives up instead, rolls back and tries again a second later, until it gets through.
 
 ### Rolling back
 
@@ -233,7 +252,7 @@ The test runs within the HelmRelease's `timeout` (5 minutes by default).
 It covers only what breaks at upgrade: an outage that starts later, when the runtime dies hours afterwards or Cilium is upgraded, is for the alerts (`SloppodAuthorizerSilent`).
 
 A rollback runs the previous runtime against what the newer one left behind: its database, the Cilium objects it wrote and the session pods it started.
-What happens to each (checked on 2026-12-10, against #755 and the migrations up to `20261209220000`):
+What happens to each (checked on 2026-12-10, against #755 and the migrations up to `20261209220000`; the later migrations named below were read on 2026-12-14, not tried):
 
 - **Migrations: the previous release starts on the newer schema, as long as migrations stay additive.**
   The runtime runs sqlx's migrator at startup with `ignore_missing` on, so a migration the binary doesn't know, as the newer release leaves it, is skipped rather than refused.
@@ -250,6 +269,9 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   `20261209143429_branch_grants` (#771) renamed owners' `branch` capabilities and made `branch` a built-in name.
   The previous release still has the renamed definitions.
   A grant of the new built-in `branch` finds no definition of that name there (not tried).
+  `20261210031857_direct_hosts` (#812) did the same for `host`: an owner's own capability named `host` became `host-<the start of its id>`, with its grants, grant requests, their standing approvals and autopilot's starting grants, and grants of `host` that no definition owned were deleted.
+  Its other parts are additive for the release before it: the table `owner_hosts` (the hosts an owner lets every session reach), which it ignores, so those hosts are out of reach there, and a unique index of one `host` grant per host a session reaches, on `session_grants`, which only matters to grants of the built-in `host` that the release before doesn't make.
+  Grants of the built-in `host` find no definition of that name there, as with `branch` (not tried).
   `20261214100311_kube_builtin` does the same for `kube`: an owner's own capability named `kube` becomes `kube-<the start of its id>`, with its grants, grant requests, their standing approvals and autopilot's starting grants, and leftover standing approvals and grants of `kube` that no definition owns are deleted.
   `20261214130346_kube_approvals_any_case` deletes every standing approval of requests for `kube` in any case, since approvals match without regard to case: those `Kube` or `KUBE` left by the first, and those an owner made for the built-in `kube` on a release that ran #898 without it.
   The owner approves again what they still want approved.
@@ -277,6 +299,9 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   A release before it reads a transcript file's row as the whole file, while from this release on the row holds only the tail not yet moved onto the bucket.
   Rolled back past it, a resumed session would get only that tail, and the older runtime's resync would replace the row without resetting `sealed`, so a roll forward again would read the bucket's segments and the whole file after them.
   Before such a rollback, the files need to be put back together in Postgres; nothing does that yet.
+- **Waits on a deploy or on a pull request's checks** (`20261213141734_wait_deployed`, `20261213143707_wait_pulls`).
+  What they wait for is in columns a release before them doesn't read, so there such a wait is only its timer and its events: it ends when its time is up or one of its events comes, not when the build has the commit or the checks finish.
+  Rolled forward again, the open ones carry on as they were; how a wait ended is free text, read as it is.
 - **The shared CiliumEnvoyConfig is rewritten by the runtime that writes it.**
   A runtime from before #755 writes it at every start (server-side apply as `sloppod`, forced), so its own shape replaces #755's: a `STATIC` cluster on the main Service's `authz` port, with `backendServices` dropped.
   A runtime from #755 on writes it only when it takes the listener's job (ADR 38).
