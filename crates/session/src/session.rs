@@ -6926,20 +6926,50 @@ impl Hub {
     /// landed.
     pub async fn release_egress(&self, id: Uuid, enforcer: &dyn Enforcer) -> anyhow::Result<()> {
         let (_egress, _) = self.store.lock_egress(id).await?;
-        let session = id.to_string();
-        enforcer
-            .release(&session, &crate::pods::pod_labels(&session))
-            .await
-            .map_err(|e| anyhow::anyhow!(e.to_string()))
+        release_egress(id, enforcer).await
     }
 
     /// Removes a stopped session's egress for good, once any apply already under way has landed.
     pub async fn remove_egress(&self, id: Uuid, enforcer: &dyn Enforcer) -> anyhow::Result<()> {
         let (_egress, _) = self.store.lock_egress(id).await?;
-        enforcer
-            .remove(&id.to_string())
+        remove_egress(id, enforcer).await
+    }
+
+    /// Runs `f` on a session while it's parked, under its transition lock and its egress lock, with the egress lock
+    /// for `f` to write its egress under. Like [`Hub::while_parked`], but it holds across replicas too: a wake on any
+    /// replica takes the egress lock to leave parked ([`Hub::wake_if_checked`]), so it waits for `f`, and what it puts
+    /// back can't be undone by a sweep that read the session as parked.
+    pub async fn while_parked_held<T, F, Fut>(&self, id: Uuid, f: F) -> anyhow::Result<Option<T>>
+    where
+        F: FnOnce(SessionRow, HeldEgress) -> Fut,
+        Fut: Future<Output = anyhow::Result<T>>,
+    {
+        self.while_so_held(id, |row| row.phase() == Phase::Parked, f)
             .await
-            .map_err(|e| anyhow::anyhow!(e.to_string()))
+    }
+
+    /// Runs `f` like [`Hub::while_so`], under the session's egress lock too, if `holds` says so of its row read under
+    /// that lock: for sweeps that act on a session that isn't acting (#71, #455), which a wake on any replica waits for
+    /// (see [`Hub::while_parked_held`]). `f` writes the session's egress through the [`HeldEgress`] it's given: taking
+    /// the egress lock again, as [`Hub::remove_egress`] does, would wait for itself.
+    pub async fn while_so_held<P, T, F, Fut>(
+        &self,
+        id: Uuid,
+        holds: P,
+        f: F,
+    ) -> anyhow::Result<Option<T>>
+    where
+        P: FnOnce(&SessionRow) -> bool,
+        F: FnOnce(SessionRow, HeldEgress) -> Fut,
+        Fut: Future<Output = anyhow::Result<T>>,
+    {
+        let live = self.live(id);
+        let _transition = live.transition.lock().await;
+        let (lock, row) = self.store.lock_egress(id).await?;
+        match row {
+            Some(row) if holds(&row) => f(row, HeldEgress { id, _lock: lock }).await.map(Some),
+            _ => Ok(None),
+        }
     }
 
     /// Runs `f` on a session while it's parked, under its transition lock, so it doesn't wake meanwhile; nothing if it
@@ -7025,7 +7055,14 @@ impl Hub {
         if !parked || !check().await? {
             return Ok(());
         }
+        // It leaves parked under its egress lock, read again under it: a sweep on another replica that read it as
+        // parked under that lock ([`Hub::while_so_held`]) is done before it wakes, and one after sees it isn't parked.
+        let (egress, row) = self.store.lock_egress(id).await?;
+        if row.is_none_or(|row| row.phase() != Phase::Parked) {
+            return Ok(());
+        }
         self.save_phase(id, Phase::Starting).await?;
+        drop(egress);
         if let Err(e) = place().await {
             self.set_phase(id, Phase::Parked).await;
             return Err(e);
@@ -7056,6 +7093,40 @@ impl Hub {
         }
         self.save_phase(id, Phase::Stopped).await
     }
+}
+
+/// A session's egress lock, held by a sweep for as long as it acts on the session as it read it under the lock
+/// ([`Hub::while_so_held`]); it writes the session's egress through this.
+pub struct HeldEgress {
+    id: Uuid,
+    _lock: crate::store::EgressLock,
+}
+
+impl HeldEgress {
+    /// Denies the session's pod all egress but its link to the runtime.
+    pub async fn release(&self, enforcer: &dyn Enforcer) -> anyhow::Result<()> {
+        release_egress(self.id, enforcer).await
+    }
+
+    /// Removes the session's egress for good.
+    pub async fn remove(&self, enforcer: &dyn Enforcer) -> anyhow::Result<()> {
+        remove_egress(self.id, enforcer).await
+    }
+}
+
+async fn release_egress(id: Uuid, enforcer: &dyn Enforcer) -> anyhow::Result<()> {
+    let session = id.to_string();
+    enforcer
+        .release(&session, &crate::pods::pod_labels(&session))
+        .await
+        .map_err(|e| anyhow::anyhow!(e.to_string()))
+}
+
+async fn remove_egress(id: Uuid, enforcer: &dyn Enforcer) -> anyhow::Result<()> {
+    enforcer
+        .remove(&id.to_string())
+        .await
+        .map_err(|e| anyhow::anyhow!(e.to_string()))
 }
 
 /// The id the UI gave a message it sent (`_meta.sloppod.messageId`), if it gave one.

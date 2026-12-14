@@ -348,18 +348,19 @@ pub async fn pod_gone(state: &AppState, id: Uuid) -> anyhow::Result<bool> {
         .map_err(|e| anyhow::anyhow!(e.to_string()))
 }
 
-/// Removes a parked session's egress policy once its pod is gone, and records it, all under its transition lock: a
-/// wake waits for it, and so can't have its newly applied policy removed. Says whether it released it.
+/// Removes a parked session's egress policy once its pod is gone, and records it, all under its transition and egress
+/// locks: a wake on any replica waits for it, and so can't have its newly applied policy removed. Says whether it
+/// released it.
 async fn release_parked(state: &AppState, id: Uuid) -> anyhow::Result<bool> {
     let released = state
         .hub
-        .while_parked(id, || async {
+        .while_parked_held(id, |_, egress| async move {
             // Its pod may run on for a while after it's told to stop; the fence holds until it's gone.
             // Asked of the cluster, not a cache that may not have caught up (e.g. just after a restart).
             if !pod_gone(state, id).await? {
                 return Ok(false);
             }
-            state.hub.remove_egress(id, &*state.enforcer).await?;
+            egress.remove(&*state.enforcer).await?;
             db::set_released(&state.db, id, true).await?;
             Ok(true)
         })
