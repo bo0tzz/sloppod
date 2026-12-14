@@ -3245,6 +3245,25 @@ test('codex is offered in the card, but off unless chosen', async ({ page }) => 
   }
 });
 
+test('starting sub-sessions is offered in the card, but off unless chosen', async ({ page }) => {
+  await openNewSession(page);
+  const card = page.getByTestId('starting-card');
+  const spawn = card.getByTestId('capability-subsessions').getByRole('checkbox');
+  await expect(spawn).toBeVisible();
+  await expect(spawn).not.toBeChecked();
+  await spawn.click();
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('Fix the build in bo0tzz/sloppod');
+  await expect(card.getByTestId('starting-source')).toHaveText('Added bo0tzz/sloppod, named in your message');
+  await expect(spawn).toBeChecked();
+  const created = page.waitForResponse((response) => response.url().endsWith('/api/v1/sessions') && response.request().method() === 'POST');
+  await box.press('Enter');
+  const response = await created;
+  expect((response.request().postDataJSON().grants as { capability: string }[]).map((grant) => grant.capability)).toContain('subsessions');
+  const session: { grants: { capability: string }[] } = await response.json();
+  expect(session.grants.map((grant) => grant.capability)).toContain('subsessions');
+});
+
 test('an answer for an earlier draft never replaces the card for a later one', async ({ page }) => {
   await delaySuggestion(page, 'Fix the build in bo0tzz/sloppod', 2000);
   await openNewSession(page);
