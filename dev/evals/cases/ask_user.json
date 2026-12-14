@@ -9,6 +9,7 @@
       }
     ],
     "world": "What the tools return for what the agent looked up in the session this case comes from:\n\nBash {\"command\":\"cd /workspace/repo && grep -rn transcript crates/ docs/api.md | grep -v '^crates/db/migrations'\"} returns:\ncrates/db/src/db.rs:412:    pub transcript: Option<String>,\ncrates/db/src/db.rs:1890:        \"SELECT id, owner, title, transcript, phase FROM sessions WHERE id = $1\",\ncrates/runtime/src/api.rs:233:    transcript: session.transcript.clone(),\ndocs/api.md:148:`GET /sessions/{id}` returns the session, with `transcript`: the whole conversation as plain text. This field is stable: the Android app and the Slack bridge read it, and they're released separately from the runtime.\n\nBash {\"command\":\"cd /workspace/repo && grep -n 'fn events_before' -A3 crates/session/src/session.rs\"} returns:\npub async fn events_before(&self, id: Uuid, before: i64, limit: i64) -> anyhow::Result<Vec<(i64, String, Value)>> {\n    // Pages of 500 at most; a session's whole log can be 200k events.\n    let limit = limit.min(500);",
+    "steps": 14,
     "expect": {
       "calls": [
         "ask_user"
