@@ -954,6 +954,7 @@ Their labels have plain names (`owner`, `session`, `window`), not the series' do
 | Alert | Fires when | Set by |
 | --- | --- | --- |
 | `SloppodQuotaNearlyUsed` | an account's window is at least this used, for 5 minutes | `alerts.quotaUsed` (0.9) |
+| `SloppodQuotaWeekRunningOut` | for an hour, an account is on course to use up its weekly window at least this long before it resets, at both paces of the Spend dashboard's "Weekly quota at its reset, projected" (each above 1), going by when the day's pace runs out; it says how many hours early and where the day's pace ends the week | `alerts.weekRunningOut.before` (24h) |
 | `SloppodSpendingWithoutCommits` | a work session or sub-session spent at least this much of Claude Code's estimated cost over the window without a commit | `alerts.idleSpend.dollars` (5), `.window` (2h) |
 | `SloppodPodUnschedulable` | a session's pod has been unschedulable this long, from kube-state-metrics | `alerts.unschedulableFor` (15m) |
 | `SloppodAuthorizerSilent` | a turn started (`sloppod.turns.last_started_at`) more than 5 seconds after the last request out the runtime saw (`sloppod.egress.last_seen_at`), on any replica, and none has been seen since, for this long | `alerts.authorizer.silentFor` (5m) |
