@@ -29,9 +29,10 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
 use opentelemetry::propagation::TextMapPropagator;
+pub use opentelemetry::trace::SpanContext;
 use opentelemetry::trace::{
-    Link, Span as _, SpanContext, SpanId, SpanKind, Status, TraceContextExt, TraceFlags, TraceId,
-    TraceState, Tracer as _, TracerProvider as _,
+    Link, Span as _, SpanId, SpanKind, Status, TraceContextExt, TraceFlags, TraceId, TraceState,
+    Tracer as _, TracerProvider as _,
 };
 use opentelemetry::{Context, KeyValue};
 use opentelemetry_otlp::WithExportConfig;
@@ -63,8 +64,6 @@ struct Inner {
     started_from: Mutex<HashMap<Uuid, SpanContext>>,
     /// Each session's start under way (`start`).
     starts: Mutex<HashMap<Uuid, start::Pending>>,
-    /// The spans that sent each session prompts its next turn hasn't taken yet: the turn links to them.
-    prompted: Mutex<HashMap<Uuid, Vec<SpanContext>>>,
     /// Where the attributes of the session a span is about are read from.
     sessions: OnceLock<(PgPool, Arc<Texts>)>,
 }
@@ -217,7 +216,6 @@ impl Traces {
             turns: Mutex::default(),
             started_from: Mutex::default(),
             starts: Mutex::default(),
-            prompted: Mutex::default(),
             sessions: OnceLock::new(),
         })))
     }
@@ -284,6 +282,12 @@ impl Traces {
 
     /// Starts a turn of `session`: its trace, until the returned turn is dropped.
     pub fn turn(&self, session: Uuid) -> Turn {
+        self.turn_from(session, Vec::new())
+    }
+
+    /// Starts a turn of `session` that takes the prompts `senders` sent: a user's requests, or their UIs' connections.
+    /// It links to each.
+    pub fn turn_from(&self, session: Uuid, senders: Vec<SpanContext>) -> Turn {
         let Some(inner) = &self.0 else {
             return Turn::default();
         };
@@ -294,11 +298,9 @@ impl Traces {
             .get(&session)
             .map(|from| vec![Link::with_context(from.clone())])
             .unwrap_or_default();
-        let prompted = inner.prompted.lock().unwrap().remove(&session);
         links.extend(
-            prompted
+            senders
                 .into_iter()
-                .flatten()
                 .map(|from| Link::new(from, vec![KeyValue::new("sloppod.link", "prompt")], 0)),
         );
         let span = inner
@@ -316,18 +318,29 @@ impl Traces {
         }
     }
 
-    /// That `from`, e.g. a user's request, sent `session` a prompt: the turn that takes it links to it. A turn takes
-    /// every prompt queued until it starts, so it links to each.
-    pub fn prompted(&self, session: Uuid, from: SpanContext) {
+    /// A span of the runtime's receiving something `parent` sent, e.g. a UI's message under the user's action, that
+    /// links to `links`.
+    pub fn received(
+        &self,
+        name: &'static str,
+        parent: &SpanContext,
+        links: impl IntoIterator<Item = SpanContext>,
+        attributes: Vec<KeyValue>,
+    ) -> Span {
         let Some(inner) = &self.0 else {
-            return;
+            return Span(None);
         };
-        let mut prompted = inner.prompted.lock().unwrap();
-        let waiting = prompted.entry(session).or_default();
-        // A prompt that never runs (taken back, say) waits for the next turn all the same; this bounds a pile of those.
-        if waiting.len() < PROMPTS_LINKED {
-            waiting.push(from);
-        }
+        let span = inner
+            .tracer
+            .span_builder(name)
+            .with_kind(SpanKind::Server)
+            .with_attributes(attributes)
+            .with_links(links.into_iter().map(Link::with_context).collect())
+            .start_with_context(
+                &inner.tracer,
+                &Context::new().with_remote_span_context(parent.clone()),
+            );
+        Span(Some(span))
     }
 
     /// The root of a trace of its own, linking to `links`: for work that outlives what started it.
@@ -538,9 +551,6 @@ impl Traces {
         }
     }
 }
-
-/// How many prompts' spans one turn links to at most.
-const PROMPTS_LINKED: usize = 32;
 
 /// A turn's trace, which ends when this is dropped.
 #[derive(Default)]

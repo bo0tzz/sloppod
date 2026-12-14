@@ -437,7 +437,7 @@ impl Conn {
         // Links to files uploaded to the session become the blocks the agent is sent, before anything keeps them.
         let mut params = params;
         if matches!(method.as_str(), "session/prompt" | "_sloppod/edit_message") {
-            sent_from(&mut params, self.traceparent.as_deref());
+            self.sent_from(&mut params, session);
         }
         if let ("session/prompt" | "_session/steering" | "_sloppod/edit_message", Some(session)) =
             (method.as_str(), session)
@@ -618,27 +618,49 @@ const FOLLOW_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 /// How many recorded updates a UI gets at once: the latest when it loads a session, then each older page.
 const HISTORY_PAGE: i64 = 2000;
 
-/// Says which span sent a prompt, as `_meta.traceparent` where ACP reserves it, for the turn that takes it to link to:
-/// the UI's own (its user's action) when it gave a valid one, else the connection's, `connection`. It goes on to the
-/// session's owner with the prompt.
-fn sent_from(params: &mut Value, connection: Option<&str>) {
-    let Some(connection) = connection else {
-        return;
-    };
-    let given = params["_meta"]["traceparent"]
-        .as_str()
-        .and_then(traces::remote)
-        .is_some();
-    if given {
-        return;
+impl Conn {
+    /// Says which span sent a prompt, as `_meta.traceparent` where ACP reserves it, for the turn that takes it to link
+    /// to; it goes on to the session's owner with the prompt. When the UI gave one (its user's action), a
+    /// `sloppod.acp.prompt` span under it, linking to the connection's, so the turn links to a span that's exported;
+    /// otherwise the connection's.
+    fn sent_from(&self, params: &mut Value, session: Option<Uuid>) {
+        let Some(connection) = &self.traceparent else {
+            return;
+        };
+        let action = params["_meta"]["traceparent"]
+            .as_str()
+            .and_then(traces::remote);
+        let received = action.and_then(|action| {
+            let mut attributes = vec![
+                opentelemetry::KeyValue::new("enduser.id", self.user.clone()),
+                opentelemetry::KeyValue::new("sloppod.acp.connection.id", self.id.to_string()),
+            ];
+            attributes.extend(
+                session.map(|s| opentelemetry::KeyValue::new("sloppod.session.id", s.to_string())),
+            );
+            self.state
+                .traces
+                .received(
+                    "sloppod.acp.prompt",
+                    &action,
+                    traces::remote(connection),
+                    attributes,
+                )
+                .traceparent()
+        });
+        set_traceparent(params, received.as_deref().unwrap_or(connection));
     }
+}
+
+/// Sets a message's `_meta.traceparent`, in place of any it had.
+fn set_traceparent(params: &mut Value, traceparent: &str) {
     if let Some(meta) = params.as_object_mut().and_then(|object| {
         object
             .entry("_meta")
             .or_insert_with(|| json!({}))
             .as_object_mut()
     }) {
-        meta.insert("traceparent".to_owned(), json!(connection));
+        meta.insert("traceparent".to_owned(), json!(traceparent));
     }
 }
 
@@ -964,25 +986,15 @@ mod tests {
     use crate::store::memory::MemoryStore;
 
     #[test]
-    fn a_prompt_says_the_users_span_or_else_the_connections() {
-        let connection = "00-11111111111111111111111111111111-1111111111111111-01";
-        let user = "00-22222222222222222222222222222222-2222222222222222-01";
-        let mut given =
-            json!({"prompt": [], "_meta": {"traceparent": user, "sloppod": {"messageId": "m"}}});
-        sent_from(&mut given, Some(connection));
-        assert_eq!(given["_meta"]["traceparent"], user);
-        for mut params in [
-            json!({"prompt": []}),
-            json!({"prompt": [], "_meta": {"traceparent": "not one", "sloppod": {"messageId": "m"}}}),
-        ] {
-            sent_from(&mut params, Some(connection));
-            assert_eq!(params["_meta"]["traceparent"], connection);
-        }
+    fn a_prompts_sender_replaces_what_the_ui_said_and_keeps_the_rest() {
+        let ours = "00-11111111111111111111111111111111-1111111111111111-01";
+        let mut given = json!({"prompt": [], "_meta": {"traceparent": "not one", "sloppod": {"messageId": "m"}}});
+        set_traceparent(&mut given, ours);
+        assert_eq!(given["_meta"]["traceparent"], ours);
         assert_eq!(given["_meta"]["sloppod"]["messageId"], "m");
-        // Without traces, the prompt goes on as the UI sent it.
-        let mut untraced = json!({"prompt": []});
-        sent_from(&mut untraced, None);
-        assert_eq!(untraced, json!({"prompt": []}));
+        let mut bare = json!({"prompt": []});
+        set_traceparent(&mut bare, ours);
+        assert_eq!(bare["_meta"]["traceparent"], ours);
     }
 
     /// Records `count` updates in a session's log and gives back their sequence numbers.

@@ -309,15 +309,19 @@ async fn a_turn_links_to_the_requests_that_sent_its_prompts() {
     let request = h.next().await;
     // The agent gets the runtime's prompt span, not the user's.
     assert_ne!(request["params"]["_meta"]["traceparent"], first);
-    // Two more, queued behind it, run together as the next turn.
-    let queued: Vec<_> = ["22", "33"]
-        .into_iter()
-        .map(|n| {
-            let traceparent = format!("00-{}-{}-01", n.repeat(16), n.repeat(8));
-            let hub = hub.clone();
-            tokio::spawn(async move { hub.prompt(id, prompt_from(id, n, &traceparent)).await })
-        })
-        .collect();
+    // More, queued behind it, run together as the next turn; one taken back first runs in none.
+    let send = |n: &str| {
+        let traceparent = format!("00-{}-{}-01", n.repeat(16), n.repeat(8));
+        let (hub, n) = (hub.clone(), n.to_owned());
+        tokio::spawn(async move { hub.prompt(id, prompt_from(id, &n, &traceparent)).await })
+    };
+    let mut queued = vec![send("22")];
+    wait_for_queue(&h, 1).await;
+    let taken_back = send("44");
+    let ids = wait_for_queue(&h, 2).await;
+    hub.remove_queued(id, json!({"id": ids[1]})).await.unwrap();
+    taken_back.await.unwrap().unwrap();
+    queued.push(send("33"));
     wait_for_queue(&h, 2).await;
     h.respond(&request, json!({"stopReason": "end_turn"})).await;
     turn.await.unwrap().unwrap();
@@ -2310,6 +2314,7 @@ fn batch(
         own_work: false,
         reply: Some(reply),
         edits: None,
+        trace: None,
         seq: 0,
     };
     (vec![queued], receiver)

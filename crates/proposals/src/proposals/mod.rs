@@ -1180,10 +1180,21 @@ pub async fn decide(
         ],
     );
     tokio::spawn(async move {
-        if let Err(e) = carry_out(&state, id, kind.as_ref()).await {
-            tracing::error!(proposal = %id, error = %e, "carrying out a proposal");
-            span.fail(format!("{e:#}"));
-        }
+        let outcome = match carry_out(&state, id, kind.as_ref()).await {
+            Ok(Some(status)) => {
+                if status == ProposalStatus::Failed {
+                    span.fail("the proposal failed");
+                }
+                status.as_str()
+            }
+            Ok(None) => "not_claimed",
+            Err(e) => {
+                tracing::error!(proposal = %id, error = %e, "carrying out a proposal");
+                span.fail(format!("{e:#}"));
+                "error"
+            }
+        };
+        span.set_attribute(KeyValue::new("sloppod.proposal.outcome", outcome));
     });
     Ok(Some(row.to_api()))
 }
@@ -1347,13 +1358,19 @@ pub async fn report_progress(note: String, until: Option<chrono::DateTime<chrono
 }
 
 /// Carries out approved proposal `id`, then tells whoever needs to hear.
-async fn carry_out(state: &AppState, id: Uuid, kind: &dyn ProposalKind) -> anyhow::Result<()> {
-    if let Some(carried) =
-        execute_claimed(&state.db, state.replica, id, kind, telling(state)).await?
-    {
-        announce(state, kind, carried).await;
-    }
-    Ok(())
+/// Carries out approved proposal `id`; says what it came to, or `None` when it wasn't this replica's to carry out.
+async fn carry_out(
+    state: &AppState,
+    id: Uuid,
+    kind: &dyn ProposalKind,
+) -> anyhow::Result<Option<ProposalStatus>> {
+    let Some(carried) = execute_claimed(&state.db, state.replica, id, kind, telling(state)).await?
+    else {
+        return Ok(None);
+    };
+    let status = carried.finished.status;
+    announce(state, kind, carried).await;
+    Ok(Some(status))
 }
 
 /// How many proposals a replica carries out at once. Each holds a pooled connection for its lock while it runs (of the
