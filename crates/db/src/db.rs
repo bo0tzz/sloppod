@@ -1190,7 +1190,8 @@ pub async fn claim_purges(
 /// Records that a purge removed everything of the session, its volume's disk use with it, in one update (#455).
 pub async fn finish_purge(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
     sqlx::query(
-        "update sessions set purged_at = now(), disk_used = null, disk_size = null, disk_seen_at = null where id = $1",
+        "with attached as (delete from session_attached_accounts where session_id = $1::text) \
+         update sessions set purged_at = now(), disk_used = null, disk_size = null, disk_seen_at = null where id = $1",
     )
         .bind(id)
         .execute(db)
