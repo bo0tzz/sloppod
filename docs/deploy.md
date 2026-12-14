@@ -35,7 +35,7 @@ Each image records what it was built from, and the runtime reports it: a page's 
   Postgres 13 or later, with the `pg_trgm` extension available (it's one of Postgres' contrib modules, which the usual images, CNPG's included, ship): a migration creates it for session search, which the database's owner can do without being a superuser since it's a trusted extension (CNPG's app user owns its database).
   Where the runtime's user can't create it, an admin runs `create extension pg_trgm;` in the database first.
   Each runtime replica opens up to 24 connections: 16 in its pool, and up to 8 more that it holds for locks across replicas (ADR 38).
-  Postgres' `max_connections` needs room for that per replica, and for two replicas more while a deploy rolls (Replicas and rolling deploys, below), plus whatever else uses the database.
+  Postgres' `max_connections` needs room for that per replica, and for the pods a deploy adds while it rolls (Replicas and rolling deploys, below), plus whatever else uses the database.
 - **An S3-compatible bucket** ([ADR 34](adr/0034-reaching-what-a-session-serves.md)), required like Postgres: Garage, MinIO or SeaweedFS in the cluster, or a cloud provider's bucket, set in `blobs.s3` (below).
   Give sloppod a bucket of its own: it takes every object there as its own, and one under a name it didn't write can make a listing fail or show up as another key (a folder marker `a/` lists as `a`).
   The runtime checks at startup that it can write to it (a blob of its own under `health/`, written, read back and deleted) and doesn't start otherwise.
@@ -194,7 +194,8 @@ With more than one replica, the chart adds a PodDisruptionBudget (`maxUnavailabl
 One replica is still supported: it owns every session and nothing is forwarded; a deploy surges a second pod and hands the sessions to it, but a node going down or a crash leaves nothing serving until it is replaced.
 Each replica needs its own Postgres connections (Cluster prerequisites, above), and so do the pods a deploy adds while it rolls.
 Once a new pod is ready, an old one stops and drains, for up to `terminationGracePeriodSeconds` (75), still holding its connections; the Deployment no longer counts a terminating pod against `maxSurge`, so it starts the next new pod beside it.
-So leave room in Postgres' `max_connections` for two replicas more than `replicas`: with room for only one more, the next new pod can't connect while the old one drains, and fails its start until that one has gone.
+With new pods that get ready sooner than old ones finish draining, several old ones can be draining at once, up to `replicas` of them: so a roll can have up to twice `replicas` runtime pods holding connections, and with the default two replicas, `replicas + 2`.
+Leave room for that in Postgres' `max_connections`: with less, the next new pod can't connect while old ones drain, and fails its start until they have gone.
 Leave room for at least one more in the cluster's capacity for the runtime pods (a quota, or a hard anti-affinity of your own on as many nodes as replicas), or the new pod never gets ready and the roll stalls, with one replica too.
 
 During a roll, the old and the new release run against one schema at once, so migrations are expand, then contract (Rolling back, below).
@@ -216,7 +217,8 @@ While old and new replicas run side by side, a few things work only once the rol
   Until then, sessions' egress goes through the older shape, which the newer runtime has to keep answering.
 - **Migrations** run as the first new pod starts, while the older replicas serve.
   Each statement waits at most 5 seconds for a lock (`lock_timeout`): one queued for a table's lock, as `alter table`'s is, holds every later query on that table behind it, so a migration waiting on a long transaction would stall the serving replicas.
-  It gives up instead, rolls back and tries again a second later, until it gets through.
+  It gives up instead, rolls back and tries again a second later.
+  The runtime doesn't serve its probes until its migrations are done, so contention that outlasts the chart's startup probe (36 failures, 5 seconds apart: about three minutes) gets the container restarted, and it starts trying again from the beginning.
 
 ### Rolling back
 
