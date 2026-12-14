@@ -149,14 +149,9 @@ pub async fn decide(
         tracing::info!(session = %session.id, method, path, status = refusal.status, "kube request refused");
         return deny(refusal, Verdict::Deny);
     }
-    // Which of the session's ServiceAccounts is live now, so a token cached for one deleted since isn't used.
-    let identity = sloppod_db::kube::identity(&state.db, session.id)
-        .await
-        .ok()
-        .flatten();
     let token = match state
         .kube_access
-        .token(&session.id.to_string(), identity)
+        .token(&session.id.to_string(), recorded.identity)
         .await
     {
         Ok(token) => token,
@@ -264,6 +259,7 @@ mod tests {
             bindings: vec![bound(&read)],
             grants: vec![read],
             teardown: false,
+            identity: None,
         };
         assert_eq!(
             check(&state, &access, "GET", "/api/v1/namespaces/app/pods"),
@@ -316,6 +312,7 @@ mod tests {
             bindings: vec![bound(&read), bound(&narrow)],
             grants: vec![read, narrow],
             teardown: false,
+            identity: None,
         };
         assert_eq!(
             check(&state, &access, "DELETE", "/api/v1/namespaces/app/pods/web"),
@@ -344,6 +341,7 @@ mod tests {
             bindings: vec![bound(&read), bound(&expired)],
             grants: vec![read.clone(), expired],
             teardown: false,
+            identity: None,
         };
         assert_eq!(
             check(&state, &access, "GET", "/api/v1/namespaces/app/pods")
@@ -357,6 +355,7 @@ mod tests {
             bindings: vec![bound(&read), bound(&revoked)],
             grants: vec![read.clone()],
             teardown: false,
+            identity: None,
         };
         assert_eq!(
             check(&state, &access, "GET", "/api/v1/namespaces/app/pods")
@@ -369,6 +368,7 @@ mod tests {
             bindings: vec![bound(&read)],
             grants: vec![read.clone()],
             teardown: true,
+            identity: None,
         };
         assert_eq!(
             check(&state, &access, "GET", "/api/v1/namespaces/app/pods")
@@ -381,6 +381,7 @@ mod tests {
             bindings: vec![bound(&read)],
             grants: vec![read],
             teardown: false,
+            identity: None,
         };
         access.set_level("read", Some(&json!({"rules": [{"apiGroups": [""], "resources": ["pods", "secrets"], "verbs": ["get"]}]})));
         assert_eq!(
@@ -398,6 +399,7 @@ mod tests {
             bindings: vec![bound(&read)],
             grants: vec![read],
             teardown: false,
+            identity: None,
         };
         let withdrawn = access_in(&["other"]);
         assert_eq!(
@@ -416,6 +418,7 @@ mod tests {
             bindings: vec![bound(&read)],
             grants: vec![read],
             teardown: false,
+            identity: None,
         };
         let headers = BTreeMap::from([("impersonate-user".to_owned(), "system:admin".to_owned())]);
         assert_eq!(
@@ -435,6 +438,7 @@ mod tests {
             bindings: vec![],
             grants: vec![],
             teardown: false,
+            identity: None,
         };
         assert!(
             check(&none, &access, "GET", "/api")

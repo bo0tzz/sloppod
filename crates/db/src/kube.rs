@@ -32,6 +32,10 @@ pub struct KubeState {
     pub grants: Vec<KubeGrant>,
     pub bindings: Vec<KubeBinding>,
     pub teardown: bool,
+    /// Which of the session's ServiceAccounts it has now, as the time its oldest binding was recorded: a new one is
+    /// made only once every binding has gone, so each replica's cached tokens can tell an account deleted and made
+    /// again.
+    pub identity: Option<DateTime<Utc>>,
 }
 
 /// The session's `kube` grants that haven't run out, by `now` (the time of the request, so an expiry needs no event).
@@ -53,18 +57,6 @@ pub async fn bindings(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<KubeBindin
     .bind(session)
     .fetch_all(db)
     .await
-}
-
-/// Which of the session's ServiceAccounts it has now, as the time its oldest binding was recorded: a new one is made only
-/// once every binding has gone, so each replica's cached tokens can tell an account deleted and made again.
-pub async fn identity(
-    db: &PgPool,
-    session: Uuid,
-) -> sqlx::Result<Option<chrono::DateTime<chrono::Utc>>> {
-    sqlx::query_scalar("select min(created_at) from kube_bindings where session_id = $1")
-        .bind(session)
-        .fetch_one(db)
-        .await
 }
 
 pub async fn state(db: &PgPool, session: Uuid) -> sqlx::Result<KubeState> {
@@ -90,11 +82,17 @@ pub async fn state(db: &PgPool, session: Uuid) -> sqlx::Result<KubeState> {
             .bind(session)
             .fetch_one(&mut *tx)
             .await?;
+    let identity =
+        sqlx::query_scalar("select min(created_at) from kube_bindings where session_id = $1")
+            .bind(session)
+            .fetch_one(&mut *tx)
+            .await?;
     tx.commit().await?;
     Ok(KubeState {
         grants,
         bindings,
         teardown,
+        identity,
     })
 }
 

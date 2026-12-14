@@ -227,7 +227,7 @@ session_until() {
 }
 kn delete pod e2e-target --ignore-not-found --wait >/dev/null
 kn run e2e-target --image=ghcr.io/bo0tzz/sloppod-session:dev --image-pull-policy=Never --restart=Never \
-  --command -- sleep infinity >/dev/null
+  --port=8080 --command -- node -e "require('http').createServer((q, s) => s.end('e2e-pong')).listen(8080)" >/dev/null
 kn wait pod/e2e-target --for=condition=Ready --timeout=120s >/dev/null
 pod=$(k get pod -l "sloppod.dev/session=$id" -o jsonpath='{.items[0].metadata.name}')
 k exec -i "$pod" -- sh -c 'cat > "$HOME/kubectl" && chmod +x "$HOME/kubectl"' <"$(command -v kubectl)"
@@ -252,11 +252,12 @@ kube_read=$(post "sessions/$id/grants" '{"capability": "kube", "params": {"level
   jq -r '.grants[] | select(.capability == "kube" and .params.level == "read") | .id')
 [[ -n $kube_read ]] || fail "the read grant wasn't made"
 # A watch, an exec and a port-forward, each its own stream through the kube listener, left open in the background.
-kube_streams='for s in "get pods -w" "exec e2e-target -- sleep 3600" "port-forward pod/e2e-target 18999:80"; do n=${s%% *}; setsid nohup ~/kubectl -n e2e-kube $s >~/kube-$n.log 2>&1 & echo $! >~/kube-$n.pid; done; sleep 5; for n in get exec port-forward; do kill -0 "$(cat ~/kube-$n.pid)" && echo "$n"-"open"; done'
-session_until "$kube_streams" 'port-forward-open' 1 && grep -q 'get-open' <<<"$out" && grep -q 'exec-open' <<<"$out" ||
-  fail "the watch, exec and port-forward didn't stay open"
+kube_streams='for s in "get pods -w" "exec e2e-target -- sleep 3600" "port-forward pod/e2e-target 18999:8080"; do n=${s%% *}; setsid nohup ~/kubectl -n e2e-kube $s >~/kube-$n.log 2>&1 & echo $! >~/kube-$n.pid; done; sleep 5; for n in get exec port-forward; do kill -0 "$(cat ~/kube-$n.pid)" && echo "$n"-"open"; done; curl -sS --max-time 5 localhost:18999; echo'
+session_until "$kube_streams" 'port-forward-open' 1 && grep -q 'get-open' <<<"$out" && grep -q 'exec-open' <<<"$out" &&
+  grep -q 'e2e-pong' <<<"$out" ||
+  fail "the watch, exec and port-forward didn't stay open, or nothing came through the port-forward"
 curl -fsS -X DELETE "$api/sessions/$id/grants/$kube" >/dev/null
-kube_streams_left='left=0; for n in get exec port-forward; do kill -0 "$(cat ~/kube-$n.pid)" 2>/dev/null && { echo "$n"-"open"; left=1; }; done; [ $left = 0 ] && echo all-"ended"'
+kube_streams_left='left=0; for n in get exec port-forward; do kill -0 "$(cat ~/kube-$n.pid)" 2>/dev/null && { echo "$n"-"open"; left=1; }; done; curl -sS --max-time 3 localhost:18999 >/dev/null 2>&1 && left=1; [ $left = 0 ] && echo all-"ended"'
 session_until "$kube_streams_left" 'all-ended' 10 || fail "a stream outlived the grant revoked"
 session_until "$kube_get" 'pod/e2e-target' 10 || fail "the read grant left didn't reach its namespace"
 kube_exec_after='~/kubectl -n e2e-kube exec e2e-target --request-timeout=10s -- true >/dev/null 2>&1; echo " exec=$?"'
