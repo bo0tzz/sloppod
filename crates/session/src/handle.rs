@@ -90,6 +90,10 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         login: Option<sloppod_db::previews::Login>,
     },
+    /// [`Hub::stop`]: stops the session for good.
+    Stop,
+    /// Adds a line to the note riding along with the agent's next prompt or steer, as [`Hub::note_highlight_seen`] does.
+    Ride { line: String },
     /// Runs a command in the session's pod apart from its agent ([`crate::agent::AgentConn::run`]), as a judgement does
     /// (ADR 26): `Ok` with its output or `Err` with why it failed. Answered [`no_agent`] while the session's agent isn't
     /// linked to its owner.
@@ -532,6 +536,14 @@ impl Hub {
                     self.withdraw_question(id, key, &reason)
                         .await
                         .map_err(question_failed)?;
+                    Value::Null
+                }
+                Call::Stop => {
+                    self.stop_here(id).await.map_err(RpcError::internal)?;
+                    Value::Null
+                }
+                Call::Ride { line } => {
+                    self.ride_here(id, &line).await;
                     Value::Null
                 }
                 Call::Run {
