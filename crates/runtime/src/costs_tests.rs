@@ -63,7 +63,7 @@ fn cost(session: Uuid, readings: &[(i64, f64)]) -> serde_json::Value {
 }
 
 async fn spend(db: &PgPool, session: Uuid) -> Option<(f64, bool)> {
-    sqlx::query_as("select dollars, whole from session_spend where session_id = $1")
+    sqlx::query_as("select dollars, whole from session_costs where session_id = $1")
         .bind(session)
         .fetch_optional(db)
         .await
@@ -481,7 +481,7 @@ async fn what_claude_code_counted_on_an_endpoint_model_is_left_out(db: PgPool) {
         .unwrap()
         .id;
     let session = linked_session(&db, item(&db, graph, "moved").await, 60, 100).await;
-    // One read before endpoint models were left out, at Anthropic's rates: it's read again from the start.
+    // One the release before read, at Anthropic's rates, into the table it keeps: read here from the start.
     let before = linked_session(&db, item(&db, graph, "before").await, 60, 100).await;
     sqlx::query("insert into session_spend (session_id, dollars, read_to, whole) values ($1, 165.0, $2, true)")
         .bind(before)
@@ -523,7 +523,7 @@ async fn what_claude_code_counted_on_an_endpoint_model_is_left_out(db: PgPool) {
     .await;
     read_all(&db, &base, 200).await;
     let locations = async |session: Uuid| -> Option<Vec<String>> {
-        sqlx::query_scalar("select endpoint_locations from session_spend where session_id = $1")
+        sqlx::query_scalar("select endpoint_locations from session_costs where session_id = $1")
             .bind(session)
             .fetch_one(&db)
             .await
