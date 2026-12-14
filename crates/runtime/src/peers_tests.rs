@@ -654,12 +654,12 @@ async fn a_proposal_changed_on_another_replica_reaches_the_ui_on_the_owner(db: P
     let (a, b, s) = two(&db).await;
     let (outbox, outgoing) = sloppod_db::fanout::Outbox::new();
     b.hub.set_fanout(outbox);
-    tokio::spawn(sloppod_db::fanout::send_out(db.clone(), b.id, outgoing));
+    let sending = tokio::spawn(sloppod_db::fanout::send_out(db.clone(), b.id, outgoing));
     let mut listener = sloppod_db::fanout::Listener::connect(&db, a.id)
         .await
         .unwrap();
     let (hub, heard_by) = (a.hub.clone(), db.clone());
-    tokio::spawn(async move {
+    let hearing = tokio::spawn(async move {
         loop {
             if let sloppod_db::fanout::Heard::Signal(sloppod_db::fanout::Signal::Proposal { id }) =
                 listener.next().await
@@ -668,6 +668,8 @@ async fn a_proposal_changed_on_another_replica_reaches_the_ui_on_the_owner(db: P
             }
         }
     });
+    // Stopped as the test ends, so they hold none of the pool's connections past it.
+    let _tasks = Announcing([sending, hearing]);
     let (mut ui, _outlet) = ui(&a, s).await;
     let row = crate::db::insert_proposal(
         &db,
