@@ -78,15 +78,28 @@ pub fn grants(
 /// what's on by default and only ever adds to it: a repository the message names, or failing that the work item it's
 /// for (`item`, as [`with_item`] describes it), which the user's GitHub App reaches; `repo_from` says which. No model judges it, so it never leaves out what the user wants on almost every session: a
 /// missing grant stalls a session partway, while an extra one costs little in a pod whose outward actions are
-/// proposals. `offered` is everything the user can choose from.
+/// proposals. `offered` is everything the user can choose from. When listing the App's repositories fails, it has no
+/// repository and `repos_error` says why.
 pub async fn suggest(
     state: &AppState,
     owner: &str,
     prompt: &str,
     item: Option<&str>,
 ) -> anyhow::Result<Value> {
-    let repos = accessible_repos(state, owner).await?;
-    Ok(matched(prompt, item, &repos, &offered(state, owner).await?))
+    let offered = offered(state, owner).await?;
+    // A failed listing still suggests the rest, and says why there's no repository, so the user can choose one a
+    // token reaches, or none, rather than have the App's absence taken for an App that reaches nothing.
+    Ok(match accessible_repos(state, owner).await {
+        Ok(repos) => matched(prompt, item, &repos, &offered),
+        Err(e) => {
+            let mut set = matched(prompt, None, &[], &offered);
+            set["repos_error"] = json!(
+                e.downcast_ref::<ApiError>()
+                    .map_or_else(|| format!("{e:#}"), |e| e.message.clone())
+            );
+            set
+        }
+    })
 }
 
 fn matched(prompt: &str, item: Option<&str>, repos: &[String], offered: &[&'static str]) -> Value {

@@ -3223,6 +3223,33 @@ test('the card shows while the suggestion for a draft typed before the empty one
   await expect(card.getByTestId('capability-github').getByRole('checkbox')).toBeChecked();
 });
 
+test('without the App’s repositories, sending says so once and then starts without a repository', async ({ page }) => {
+  await page.route('**/api/v1/sessions/suggest', async (route) => {
+    const response = await route.fetch();
+    const set = await response.json();
+    await route.fulfill({ response, json: { ...set, repo: null, repo_from: null, repos_error: 'listing the repositories your GitHub App reaches failed; try again' } });
+  });
+  await openNewSession(page);
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('Fix the build in bo0tzz/sloppod');
+  const card = page.getByTestId('starting-card');
+  await expect(card.getByTestId('capability-github').getByRole('checkbox')).toBeChecked();
+  await expect(page.getByTestId('composer-error')).toContainText('listing the repositories your GitHub App reaches failed');
+  let created = 0;
+  page.on('request', (request) => {
+    if (request.url().endsWith('/api/v1/sessions') && request.method() === 'POST') created++;
+  });
+  await box.press('Enter');
+  await expect(page.getByTestId('composer-error')).toContainText('Send again to start without a repository');
+  await expect(box).toHaveValue('Fix the build in bo0tzz/sloppod');
+  expect(created).toBe(0);
+  const sent = page.waitForRequest((request) => request.url().endsWith('/api/v1/sessions') && request.method() === 'POST');
+  await box.press('Enter');
+  const grants: { capability: string }[] = (await sent).postDataJSON().grants;
+  expect(grants.map((grant) => grant.capability)).not.toContain('repo');
+  expect(grants.map((grant) => grant.capability)).toContain('github');
+});
+
 test('codex is offered in the card, but off unless chosen', async ({ page }) => {
   const login = await addCredential(page, 'chatgpt', 'Starting');
   try {

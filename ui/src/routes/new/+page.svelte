@@ -34,13 +34,12 @@
     !sending && attachments.attaching === 0 && (text.trim().length > 0 || attachments.images.length > 0),
   );
   let error = $state<{ message: string; noAccount: boolean } | null>(null);
-  /** The message a failed suggestion stopped once: sent again, it starts without a repository. */
+  /** The message sending stopped once for want of the App's repositories: sent again, it starts without a repository. */
   let warnedFor: string | null = null;
   /** The GitHub App's repositories couldn't be listed: said, so the card offering none isn't taken for an App that reaches none. */
   let listFailed = $state(false);
-  /** Why the suggestion for the draft as it is now failed for want of the App's repositories (a 502): sending then
-   * stops rather than start the session without the repository it would have suggested. */
-  let suggestFailed = $state<string | null>(null);
+  /** Why the suggestion for the draft as it is now has no repository: the App's repositories couldn't be listed. */
+  let reposError = $state<string | null>(null);
   let repos = $state<string[]>([]);
   let textarea = $state<HTMLTextAreaElement | null>(null);
 
@@ -125,9 +124,8 @@
   let shown: StartingSet | null = null;
 
   /** Asks for the suggestion for `prompt`, and shows it if the draft hasn't changed since. Resolves with it either
-   * way, or null if it didn't come, or why, if it failed for want of the App's repositories (a 502), so a caller keeps
-   * what it asked for whatever the card shows by then. */
-  function suggest(prompt: string): Promise<StartingSet | { failed: string } | null> {
+   * way, or null if it didn't come, so a caller keeps what it asked for whatever the card shows by then. */
+  function suggest(prompt: string): Promise<StartingSet | null> {
     const mine = generation;
     pending = true;
     return api.suggestSession(prompt, item?.id).then(
@@ -143,7 +141,7 @@
         if (mine === generation) {
           pending = false;
           fresh = true;
-          suggestFailed = null;
+          reposError = set.repos_error ?? null;
           suggested = true;
           shown = set;
           suggestRepo(set);
@@ -151,13 +149,9 @@
         }
         return set;
       },
-      (e) => {
-        const failed = e instanceof ApiError && e.status === 502 ? e.message : null;
-        if (mine === generation) {
-          pending = false;
-          suggestFailed = failed;
-        }
-        return failed ? { failed } : null;
+      () => {
+        if (mine === generation) pending = false;
+        return null;
       },
     );
   }
@@ -320,32 +314,26 @@
       // into meanwhile and which then shows the suggestion for a later one.
       // Making it takes no longer than creating the session, which looks up the same repositories.
       let set = fresh ? shown : null;
-      let withoutRepo = false;
       if (!fresh) {
         clearTimeout(timer);
-        const got = await suggest(prompt);
-        if (got && 'failed' in got) {
-          // Without the App's repositories nothing says which one this is about. The user is told once for this message;
-          // sending it again starts it without one.
-          if (!touched.repos && warnedFor !== prompt) {
-            warnedFor = prompt;
-            throw new Error(`${got.failed}. Send again to start without a repository.`);
-          }
-          withoutRepo = !touched.repos;
-        } else set = got;
+        set = await suggest(prompt);
+      }
+      // Without the App's repositories nothing says which one this is about. The user is told once for this message;
+      // sending it again starts it without one, or with those they chose.
+      if (set?.repos_error && !touched.repos && warnedFor !== prompt) {
+        warnedFor = prompt;
+        throw new Error(`${set.repos_error}. Send again to start without a repository.`);
       }
       // What the user set is sent as they set it, the rest from the suggestion for this prompt. With nothing set and no
       // suggestion, no grants are sent and the runtime derives the starting set itself, the same way.
       const anything = set || touched.repos || touched.capabilities || ownChosen.length > 0 || graphsChosen.length > 0;
-      const repoRows = withoutRepo ? [] : touched.repos || !set ? rows : suggestedRows(set.repo);
+      const repoRows = touched.repos || !set ? rows : suggestedRows(set.repo);
       const builtIns = touched.capabilities || !set ? capabilities : set.capabilities;
       const session = await api.createSession({
         // A link sent as its image is sent as only that; the suggestion above was still for it.
         prompt: embedded.length ? '' : prompt,
         title: title.trim() || undefined,
         grants: anything ? startingGrants(repoRows, builtIns) : undefined,
-        // Sent again after the warning with nothing else chosen: none, said, so the runtime doesn't derive one.
-        ...(withoutRepo && !anything ? { repo: null } : {}),
         work_item: item?.id,
         ...(images.length ? { images } : {}),
       });
@@ -355,6 +343,8 @@
       saveDraft(DRAFT, '');
       await goto(`/sessions/${session.id}`);
     } catch (e) {
+      // The App's repositories failed to list after the suggestion was made: the next send asks again.
+      if (e instanceof ApiError && e.status === 502) fresh = false;
       error = {
         message: e instanceof Error ? e.message : String(e),
         noAccount: e instanceof ApiError && e.status === 409,
@@ -472,7 +462,7 @@
     onSend={send}
     onFiles={app.imagesSupported ? (files) => attachments.add(files) : undefined}
     attachments={attachments.images.length > 0 || attachments.attaching > 0 ? attachmentList : undefined}
-    notice={error || listFailed || suggestFailed ? notice : undefined}
+    notice={error || listFailed || reposError ? notice : undefined}
   >
     {#snippet leading()}
       {#if app.imagesSupported}
@@ -495,7 +485,7 @@
     <span class="text-danger" data-testid="composer-error">Couldn't start the session: {error.message}</span>
   {:else if listFailed}
     <span class="text-danger" data-testid="composer-error">Couldn't list your GitHub App's repositories, so none are offered. Reload to try again.</span>
-  {:else if suggestFailed}
-    <span class="text-danger" data-testid="composer-error">Couldn't suggest a repository: {suggestFailed}</span>
+  {:else if reposError}
+    <span class="text-danger" data-testid="composer-error">{reposError}</span>
   {/if}
 {/snippet}

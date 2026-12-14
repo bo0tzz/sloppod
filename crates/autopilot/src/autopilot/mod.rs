@@ -1151,8 +1151,8 @@ async fn launch(
     let extra = settings.starting_grants();
     let by_token: Vec<String> = extra
         .iter()
-        .filter(|g| g.capability == capability::REPO && g.credential.is_some())
-        .filter_map(|g| g.params["repo"].as_str().map(str::to_owned))
+        .filter(|g| g.capability.trim() == capability::REPO && g.credential.is_some())
+        .filter_map(|g| g.params["repo"].as_str().map(|r| r.trim().to_owned()))
         .collect();
     // Only what the App has to reach needs listing, so a failed listing doesn't hold up the rest.
     let listing = if wanted.iter().all(|w| find_repo(&by_token, w).is_some()) {
@@ -1271,10 +1271,10 @@ fn starting_set(
     for repo in repos {
         // The settings' grant for the same repository, with its credential and branches, as GitHub spells it.
         let configured = extra.iter().find(|g| {
-            g.capability == capability::REPO
+            g.capability.trim() == capability::REPO
                 && g.params["repo"]
                     .as_str()
-                    .is_some_and(|b| sloppod_contracts::same_repo(repo, b))
+                    .is_some_and(|b| sloppod_contracts::same_repo(repo, b.trim()))
         });
         let mut params = configured.map_or_else(|| json!({}), |g| g.params.clone());
         params["repo"] = json!(repo);
@@ -1294,10 +1294,12 @@ fn starting_set(
         extra
             .iter()
             .filter(|g| {
-                let same_repo = g.capability == capability::REPO
-                    && g.params["repo"]
-                        .as_str()
-                        .is_some_and(|b| repos.iter().any(|a| sloppod_contracts::same_repo(a, b)));
+                let same_repo = g.capability.trim() == capability::REPO
+                    && g.params["repo"].as_str().is_some_and(|b| {
+                        repos
+                            .iter()
+                            .any(|a| sloppod_contracts::same_repo(a, b.trim()))
+                    });
                 let same_graph =
                     g.capability == capability::WORK && g.params["graph"].as_str() == Some(&graph);
                 !same_repo && !same_graph

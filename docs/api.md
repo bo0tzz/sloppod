@@ -41,7 +41,7 @@ An answer that doesn't come from the runtime (a proxy in front of it, say) may n
 ```
 GET    /api/v1/sessions             -> Session[]   (most recently active first)
 POST   /api/v1/sessions             -> Session     body: NewSession; 502 when it needs the GitHub App's repositories (a `repo` grant without `credential`, `repo` named, or neither `grants` nor `repo` given, so one is derived from the prompt) and listing them fails
-POST   /api/v1/sessions/suggest     -> StartingSet body: {prompt, work_item?}; the starting set suggested for a first message as it's written (#232): what's on by default, plus a repository the message names; with `work_item`, one of the user's items (ADR 30), it follows that item's title, description and the repositories of the issues and pull requests it links too (for an item that links none, its nearest ancestor's that does, or else the one most of the graph's items link, none on a tie); 502 when listing the GitHub App's repositories fails
+POST   /api/v1/sessions/suggest     -> StartingSet body: {prompt, work_item?}; the starting set suggested for a first message as it's written (#232): what's on by default, plus a repository the message names; with `work_item`, one of the user's items (ADR 30), it follows that item's title, description and the repositories of the issues and pull requests it links too (for an item that links none, its nearest ancestor's that does, or else the one most of the graph's items link, none on a tie); when listing the GitHub App's repositories fails, it suggests no repository and says why in `repos_error`
 GET    /api/v1/sessions/{id}        -> Session
 PATCH  /api/v1/sessions/{id}        -> Session     body: {title?: string, pinned?: boolean}; renames it (one line, 1 to 80 characters; the agent and its adapter don't rename it after this) or pins or unpins it (ADR 25); 400 for a title that isn't one
 DELETE /api/v1/sessions/{id}        -> 204         parks the session (cancelling its turn) and marks it deleted, and its sub-sessions at any depth with it, including any restored below one already deleted; restorable for 7 days, then purged with its pod, volume and keys
@@ -182,6 +182,7 @@ type StartingSet = {
   repo_from: "message" | "work_item" | null; // which of them named it
   capabilities: string[]; // all those on by default (not "codex")
   offered: string[];     // the built-ins the user can choose from
+  repos_error?: string;  // why there's no repository: listing the GitHub App's repositories failed (it's left out otherwise); the UI says so, and a first send stops once
 };
 
 type Session = {

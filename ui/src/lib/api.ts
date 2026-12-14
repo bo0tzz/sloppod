@@ -362,6 +362,8 @@ export type StartingSet = {
   capabilities: string[];
   /** The built-ins the user can choose from, those suggested among them. */
   offered: string[];
+  /** Why there's no repository: listing the GitHub App's repositories failed. */
+  repos_error?: string;
 };
 
 export type Grant = {

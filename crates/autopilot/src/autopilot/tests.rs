@@ -1764,8 +1764,8 @@ async fn passes_in_the_same_minute_count_it_once(db: PgPool) {
     assert_eq!(seconds, 120);
 }
 
-/// Two passes that both find a run's digest due start one digest session, and one that failed isn't tried again
-/// (ADR 38).
+/// Two passes that both find a run's digest due start one digest session, one held up by GitHub is tried again, and one
+/// that failed isn't (ADR 38).
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
 async fn two_passes_start_one_digest(db: PgPool) {
     let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
@@ -1777,6 +1777,17 @@ async fn two_passes_start_one_digest(db: PgPool) {
     let (taken, lost) = if took_a { (a, b) } else { (b, a) };
     assert_eq!(reread(&db, &run).await.digest_session, Some(taken));
     assert!(!digest::take(&db, run.id, Uuid::now_v7()).await.unwrap());
+
+    // One that GitHub's listing held up is let go without an error, so it's taken again; another's isn't let go.
+    digest::release(&db, run.id, lost).await.unwrap();
+    assert_eq!(reread(&db, &run).await.digest_session, Some(taken));
+    digest::release(&db, run.id, taken).await.unwrap();
+    let after = reread(&db, &run).await;
+    assert_eq!(after.digest_session, None);
+    assert_eq!(after.digest_error, None);
+    let again = Uuid::now_v7();
+    assert!(digest::take(&db, run.id, again).await.unwrap());
+    let taken = again;
 
     // The loser's failure, if it had one, doesn't touch the winner's.
     digest::failed(&db, run.id, lost, "no").await.unwrap();
