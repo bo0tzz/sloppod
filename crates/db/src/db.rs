@@ -3445,6 +3445,47 @@ pub async fn request_changes(
     Ok(Some((row, request)))
 }
 
+/// Rejects a proposal waiting for the user with `reason` and their line `comments`, only while it's `pending` with
+/// `payload` (what they commented on), and keeps the comments with it as a request already answered, so they're there to
+/// read whatever becomes of the notice. `None` when it isn't any more.
+pub async fn reject_with_comments(
+    db: &PgPool,
+    id: Uuid,
+    payload: &Value,
+    reason: Option<&str>,
+    comments: &Value,
+    decided_by: &str,
+) -> sqlx::Result<Option<ProposalRow>> {
+    let mut tx = db.begin().await?;
+    let row: Option<ProposalRow> = sqlx::query_as(AssertSqlSafe(format!(
+        "update proposals set status = 'rejected', reason = $3, decided_by = $4, decided_at = now() \
+         where id = $1 and status = 'pending' and payload = $2 returning {PROPOSAL_COLUMNS}"
+    )))
+    .bind(id)
+    .bind(payload)
+    .bind(reason)
+    .bind(decided_by)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    sqlx::query(
+        "insert into change_requests (id, proposal_id, version, note, comments, requested_by, answered_at) \
+         values ($1, $2, $3, $4, $5, $6, now())",
+    )
+    .bind(Uuid::now_v7())
+    .bind(id)
+    .bind(proposal_version(payload))
+    .bind(reason)
+    .bind(comments)
+    .bind(decided_by)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(row))
+}
+
 /// A proposal's requests for changes by its user, first to last.
 pub async fn change_requests(db: &PgPool, proposal: Uuid) -> sqlx::Result<Vec<ChangeRequestRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
