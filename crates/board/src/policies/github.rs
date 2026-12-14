@@ -11,7 +11,7 @@ use sloppod_contracts::{
 };
 use sloppod_contracts::{operation, same_repo};
 
-use sloppod_accounts::credentials::Credentials;
+use sloppod_accounts::credentials::{self, Credentials};
 use sloppod_base::capabilities::{Part, holds};
 use tracing::Instrument;
 
@@ -158,7 +158,9 @@ impl GitHubPolicy {
 
     /// Whether the owner's token the session acts with on `repo` reaches nothing the session isn't granted with it:
     /// every repository it listed when it was added is granted with that token, in full (not a sub-session's grant
-    /// limited to reading and pushing), and it listed them all.
+    /// limited to reading and pushing), and it listed them all, read within [`credentials::REACH_TRUSTED_FOR`]: the
+    /// hourly read keeps it so, and one whose reads keep failing stops counting as narrow, as it may have been widened
+    /// on GitHub since.
     async fn reaches_only_grants(&self, session: &SessionContext, repo: &str) -> bool {
         let Some(credential) = session.repo_credential(repo) else {
             return false;
@@ -174,6 +176,8 @@ impl GitHubPolicy {
             return false;
         };
         row.config["more_repositories"].as_bool() == Some(false)
+            && credentials::reach_read_at(&row)
+                > chrono::Utc::now() - credentials::REACH_TRUSTED_FOR
             && reach.iter().all(|reached| {
                 reached.as_str().is_some_and(|r| {
                     session.repo_credential(r) == Some(credential) && !session.repo_limited(r)
@@ -1102,7 +1106,7 @@ mod tests {
         use serde_json::json;
 
         let (policy, fake, users) = reads_policy(
-            db,
+            db.clone(),
             Default::default(),
             &[
                 (&["u/mine", "U/Two"], false),
@@ -1210,6 +1214,30 @@ mod tests {
             policy.decide(&session, &mutation).await.unwrap(),
             Decision::Deny { .. }
         ));
+
+        // A reach last read longer ago than the hourly read keeps it (its reads failing since) may have widened on
+        // GitHub, so GraphQL reads as the App until it's read again; REST still uses the token.
+        let read_ago = async |ago: chrono::TimeDelta| {
+            sqlx::query(
+                "update credentials set config = config || jsonb_build_object('checked_at', $2::text) \
+                 where id = $1::uuid",
+            )
+            .bind(&users[1])
+            .bind((chrono::Utc::now() - ago).to_rfc3339())
+            .execute(&db)
+            .await
+            .unwrap();
+        };
+        read_ago(chrono::TimeDelta::hours(2)).await;
+        assert_eq!(decide(pr_view("u/three")).await.as_deref(), Some("token-1"));
+        assert_eq!(last_minted(&fake), app_read);
+        let rest = api_request("GET", "/repos/u/three/pulls", serde_json::Value::Null);
+        assert_eq!(decide(rest).await.as_deref(), Some("github_pat_1"));
+        read_ago(chrono::TimeDelta::minutes(30)).await;
+        assert_eq!(
+            decide(pr_view("u/three")).await.as_deref(),
+            Some("github_pat_1")
+        );
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
