@@ -41,12 +41,15 @@ async fn costed(db: &PgPool, item: Uuid, dollars: f64) {
     .execute(db)
     .await
     .unwrap();
-    sqlx::query("insert into session_spend (session_id, dollars, read_to, whole) values ($1, $2, now(), true)")
-        .bind(session)
-        .bind(dollars)
-        .execute(db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "insert into session_costs (session_id, dollars, read_to, whole, endpoint_locations) \
+         values ($1, $2, now(), true, '{}')",
+    )
+    .bind(session)
+    .bind(dollars)
+    .execute(db)
+    .await
+    .unwrap();
     sqlx::query("update work_items set state = 'done' where id = $1")
         .bind(item)
         .execute(db)
@@ -547,7 +550,7 @@ async fn a_woken_session_of_a_done_item_leaves_other_items_prompts_alone(db: PgP
         .await
         .unwrap();
     sqlx::query(
-        "update session_spend set dollars = dollars + 0.02, read_to = now() + interval '2 minutes' \
+        "update session_costs set dollars = dollars + 0.02, read_to = now() + interval '2 minutes' \
          where session_id = $1",
     )
     .bind(session)
@@ -558,7 +561,7 @@ async fn a_woken_session_of_a_done_item_leaves_other_items_prompts_alone(db: PgP
     assert_eq!(hashes().await, before);
 
     // Once its cost has changed by more than that, they're asked about it again.
-    sqlx::query("update session_spend set dollars = 9.0 where session_id = $1")
+    sqlx::query("update session_costs set dollars = 9.0 where session_id = $1")
         .bind(session)
         .execute(&db)
         .await

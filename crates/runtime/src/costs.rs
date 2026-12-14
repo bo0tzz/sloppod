@@ -1,6 +1,6 @@
 //! What work items cost and are likely to cost (ADR 37). The runtime reads what each session linked to an item (and
 //! each sub-session under one) spent from the metrics store once it has gone quiet, through the query client pacing
-//! uses, and keeps it per session (`session_spend`); the costs and estimates are worked out from those rows as they're
+//! uses, and keeps it per session (`session_costs`); the costs and estimates are worked out from those rows as they're
 //! read (`sloppod_work::costs`), with no query. Without a query API there are none.
 
 use std::collections::{HashMap, HashSet};
@@ -224,7 +224,7 @@ pub(crate) async fn pass(
              select c.id from tree t join sessions c on c.parent_id = t.id \
          ) \
          select s.id, s.created_at, s.agent, sp.read_to, sp.whole from tree t join sessions s on s.id = t.id \
-         left join session_spend sp on sp.session_id = s.id \
+         left join session_costs sp on sp.session_id = s.id \
          where s.phase in ('parked', 'stopped') and s.active_at < $1 \
            and (sp.read_to is null or sp.read_to < s.active_at) \
          order by s.active_at limit $2",
@@ -244,8 +244,8 @@ pub(crate) async fn pass(
         if to <= from {
             continue;
         }
-        let (dollars, whole) = if agent != CLAUDE_CODE {
-            (0.0, false)
+        let (dollars, whole, locations) = if agent != CLAUDE_CODE {
+            (0.0, false, Vec::new())
         } else {
             let store = since.get(query, now).await?;
             let whole = whole.unwrap_or(true)
@@ -259,24 +259,37 @@ pub(crate) async fn pass(
                             chrono::Duration::zero()
                         }
                 });
-            let dollars: f64 = query
-                .spent(Some(session), from, end)
-                .await?
+            let spent = query.spent(Some(session), from, end).await?;
+            // What it spent on an endpoint model is what the endpoint recorded (`endpoint_spend`), which
+            // `sloppod_work::costs` adds in, if it recorded it for every endpoint kept here.
+            let dollars: f64 = spent
                 .iter()
+                .filter(|series| series.endpoint.is_none())
                 .map(|series| series.total())
                 .sum();
-            (dollars, whole)
+            let mut locations: Vec<String> = spent
+                .into_iter()
+                .filter_map(|series| series.endpoint)
+                .collect();
+            locations.sort();
+            locations.dedup();
+            (dollars, whole, locations)
         };
         sqlx::query(
-            "insert into session_spend (session_id, dollars, read_to, whole) values ($1, $2, $3, $4) \
-             on conflict (session_id) do update set dollars = session_spend.dollars + excluded.dollars, \
-               read_to = excluded.read_to, whole = excluded.whole \
-             where session_spend.read_to = $5",
+            "insert into session_costs (session_id, dollars, read_to, whole, endpoint_locations) \
+             values ($1, $2, $3, $4, $5) \
+             on conflict (session_id) do update set \
+               dollars = session_costs.dollars + excluded.dollars, \
+               read_to = excluded.read_to, whole = excluded.whole, \
+               endpoint_locations = array(select distinct l \
+                 from unnest(session_costs.endpoint_locations || excluded.endpoint_locations) l order by l) \
+             where session_costs.read_to = $6",
         )
         .bind(session)
         .bind(dollars)
         .bind(to)
         .bind(whole)
+        .bind(locations)
         // Only on top of the read this one follows, so two passes reading a session at once count it once.
         .bind(read_to)
         .execute(db)
