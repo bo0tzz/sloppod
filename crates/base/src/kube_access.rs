@@ -998,6 +998,50 @@ impl KubeAccess {
             warnings,
         })
     }
+
+    /// What the deployment offers of `kube` for its owner to grant from the grants list: each level, whether it writes
+    /// as last read or why it can't be granted now, the namespaces that may be granted, whether `cluster` is offered
+    /// and the most hours a grant that writes runs at a time. `None` where Kubernetes access isn't offered.
+    pub async fn offer(&self) -> anyhow::Result<Option<Value>> {
+        if !self.settings.enabled() {
+            return Ok(None);
+        }
+        let levels: Vec<Value> = self
+            .settings
+            .levels
+            .iter()
+            .map(|(name, role)| match self.level(name) {
+                Some(Ok(rules)) => {
+                    json!({"name": name, "cluster_role": role, "writes": rules.writes})
+                }
+                Some(Err(why)) => json!({"name": name, "cluster_role": role, "unavailable": why}),
+                None => {
+                    json!({"name": name, "cluster_role": role, "unavailable": "it hasn't been read"})
+                }
+            })
+            .collect();
+        Ok(Some(json!({
+            "levels": levels,
+            "namespaces": self.grantable_namespaces().await?,
+            "cluster": self.settings.cluster,
+            "max_write_hours": self.settings.max_write_hours,
+        })))
+    }
+
+    /// The `kube` grant `params` ask for, checked as [`Self::check`] does but not made: what it reaches in words
+    /// (without its warnings, which come apart), whether it writes, and so has to run out within `max_write_hours`,
+    /// whether it crosses a sensitive namespace, and its warnings.
+    pub async fn preview(&self, params: &Value) -> Result<Value, String> {
+        let checked = self.check(params).await?;
+        let mut unwarned = checked.grant.params.clone();
+        unwarned["warnings"] = json!([]);
+        Ok(json!({
+            "description": describe(&unwarned),
+            "writes": checked.writes,
+            "sensitive": checked.sensitive,
+            "warnings": checked.warnings,
+        }))
+    }
 }
 
 /// Watches each level's ClusterRole by name (the runtime may `get` and `watch` only those), keeping `access`'s copy of
@@ -1621,6 +1665,40 @@ mod tests {
             ]})),
         );
         access
+    }
+
+    #[tokio::test]
+    async fn offers_its_levels_and_scope_and_previews_a_grant() {
+        let off = KubeAccess::new(Settings::default(), None);
+        assert!(off.offer().await.unwrap().is_none());
+        let access = access(true);
+        let offer = access.offer().await.unwrap().unwrap();
+        assert_eq!(
+            offer["levels"][0],
+            json!({"name": "read", "cluster_role": "sloppod-kube-read", "writes": false})
+        );
+        assert_eq!(offer["levels"][1]["writes"], true);
+        assert_eq!(offer["namespaces"], json!(["app", "sloppod"]));
+        assert_eq!(offer["cluster"], true);
+        assert_eq!(offer["max_write_hours"], 8);
+
+        let read = access
+            .preview(&json!({"level": "read", "namespaces": ["app"]}))
+            .await
+            .unwrap();
+        assert_eq!(read["writes"], false);
+        assert_eq!(read["sensitive"], false);
+        assert_eq!(read["warnings"], json!([]));
+        assert!(read["description"].as_str().unwrap().contains("in app"));
+        let crossing = access
+            .preview(&json!({"level": "write", "namespaces": ["sloppod"]}))
+            .await
+            .unwrap();
+        assert_eq!(crossing["writes"], true);
+        assert_eq!(crossing["sensitive"], true);
+        assert!(!crossing["warnings"].as_array().unwrap().is_empty());
+        assert!(!crossing["description"].as_str().unwrap().contains("Beware"));
+        assert!(access.preview(&json!({"level": "read"})).await.is_err());
     }
 
     #[tokio::test]

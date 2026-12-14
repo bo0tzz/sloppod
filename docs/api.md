@@ -55,9 +55,11 @@ DELETE /api/v1/previews/logins -> 204  ends all of the user's preview logins, an
 POST   /api/v1/sessions/{id}/archive -> Session    parks it if it isn't (409 during a turn) and archives it once its pod is gone (ADR 25): its Sandbox and volume, keys and egress policy go, and its transcript, grants and proposals stay; `archiving` is true until then. Pinned or with work unpushed, it's archived all the same: the web UI warns first; no-op for one archived already
 POST   /api/v1/sessions/{id}/repos  -> Session     body: {repo: string, credential?: string, branches?: "session" | "named"}; grants write access to another repository and tells the agent (no-op if it has it); with `branches: "named"` the session names its own branches there, each granted by the user, and pushes no `sloppod/*` branch (ADR 2's 2026-12-10 note); with `credential`, one of the user's `github-user` tokens, the session acts on it with that token (see below); 502 when listing the GitHub App's repositories fails, for a `repo` without `credential`
 POST   /api/v1/sessions/{id}/history/verify -> Session; the owner's word that a session from before migration 0048 (#506) held no repositories but the ones it names, which opens its history to the `history` tools of their other sessions; 409 if it wasn't waiting for it
-POST   /api/v1/sessions/{id}/grants -> Session (201) body: {capability, expires_at?, params?}; grants model, github, packages, web:read, docs, history, subsessions or codex, `work` with `params: {graph, level?}` (one of the user's work graphs, at `read`, `track` (the default) or `plan`; one grant per graph), `branch` with `params: {repo, branch, force?}` (a branch other than the session's own on a repository it can push to, which it may push from then on; with `force: true` it may also rewrite its history; one grant per branch, see the `sloppod.grant.request` kind), `host` with `params: {host}` (one host the session reaches directly, see Hosts below; one grant per host), or one of the user's own capabilities by name (below), or an offered server with `params: {offered}` (below); 409 if the session has it
+POST   /api/v1/sessions/{id}/grants -> Session (201) body: {capability, expires_at?, params?}; grants model, github, packages, web:read, docs, history, subsessions or codex, `work` with `params: {graph, level?}` (one of the user's work graphs, at `read`, `track` (the default) or `plan`; one grant per graph), `branch` with `params: {repo, branch, force?}` (a branch other than the session's own on a repository it can push to, which it may push from then on; with `force: true` it may also rewrite its history; one grant per branch, see the `sloppod.grant.request` kind), `host` with `params: {host}` (one host the session reaches directly, see Hosts below; one grant per host), `kube` with `params: {level, namespaces: [...]}` or `{level, cluster: true}` where the deployment offers it (below; 400 for what `POST /kube/check` refuses, and for an `expires_at` past `max_write_hours` on one that writes), or one of the user's own capabilities by name (below), or an offered server with `params: {offered}` (below); 409 if the session has it
 PATCH  /api/v1/sessions/{id}/grants/{grant} -> Session  body: {expires_at?: string | null, narrow?: true, credentials?: string[]}; changes when it runs out (null: never), narrows it (a repository it can push to becomes read only), or, for a `model` or `codex` grant, sets the accounts it acts with, in order (below)
 DELETE /api/v1/sessions/{id}/grants/{grant} -> Session  revokes it
+GET    /api/v1/kube             -> KubeOffer | null  what the deployment offers of `kube` to grant (below); `null` where it offers none
+POST   /api/v1/kube/check       -> KubeCheck   body: a `kube` grant's params; checks it as granting it would, without granting it; 400 with why it would be refused
 PUT    /api/v1/sessions/{id}/review -> Session     body: {review: "off" | "required"}
 PUT    /api/v1/sessions/{id}/volume -> Session     body: {kept: boolean}; keeps a stopped session's volume, or lets it be removed a week after the session stopped (#455)
 GET    /api/v1/storage          -> {volumes: {name: string, capacity: number | null, session?: Session}[]}  every session volume the cluster holds (through the placement backend) that the user should see: their sessions', of any kind and deleted ones included, with the session (its `disk`, absent when never measured), and those of sessions the database doesn't know, without one; not other users'. `capacity` is the volume's size now in bytes: what it's been asked to grow to while an expansion is under way, which the cluster catches up with (#479)
@@ -302,6 +304,27 @@ A minute's sweep removes grants that have run out and tells their agents.
 It's offered in the starting set but off unless chosen, granted from the grants list, or asked for with `request_grant`.
 Given without an expiry, it runs out a day after it was last used: it starts with `expires_at` a day on and `idle_for` 86400, and a request it lets through moves `expires_at` a day on again, at most every five minutes.
 An expiry set or cleared by hand (`PATCH`) is fixed, and doesn't move.
+
+**Kubernetes access** (`kube`, ADR 2's 2026-12-10 note; `docs/deploy.md` says how a deployment offers it) is off in the starting set, granted from the grants list or approved from a session's `request_grant`.
+The grants list offers it where `GET /api/v1/kube` gives a `KubeOffer`, and previews a grant with `POST /api/v1/kube/check` before the owner makes it:
+
+```ts
+type KubeOffer = {
+  levels: { name: string; cluster_role: string; writes?: boolean; unavailable?: string }[]; // in order; `unavailable` says why one can't be granted now (its ClusterRole isn't there or hasn't been read), `writes` whether one that can writes
+  namespaces: string[];   // those a grant may name now: listed in `kube.namespaces`, or matched by `kube.namespaceSelector`
+  cluster: boolean;       // whether `cluster: true` is offered
+  max_write_hours: number; // the latest a grant that writes may run out, in hours from now (`kube.maxWriteHours`)
+};
+type KubeCheck = {
+  description: string;    // what it would reach, in the grants list's words, without its warnings
+  writes: boolean;        // so it must run out within max_write_hours; without an expires_at it runs out at that
+  sensitive: boolean;     // its scope crosses a namespace sloppod, its MCP servers or LiteLLM run in
+  warnings: string[];     // what it would get around sloppod there, each naming its namespace
+};
+```
+
+The grants list shows the warnings, or for a sensitive grant without any that it reaches into such a namespace, before the owner grants it, and for one that writes offers only expiries within `max_write_hours`, there and in the grant's menu.
+
 Memory can't be granted mid-session, since its key is minted when the pod is placed.
 An agent gets its MCP servers when its session starts, so when a grant change gives the session other ones (`docs`, or a capability the user defined, granted, revoked or run out), the runtime restarts the agent in its pod once the session is quiet: no turn, nothing queued, no open request, no task of the agent's in the background (a Workflow, a background Agent) running until its end is heard or it is an hour old, and none of its commands running by a report from after its last turn ended, so a busy one shortly after its turn ends.
 It loads the session again and carries on with the conversation; what arrives meanwhile, the change's notice included, waits for it (#323).

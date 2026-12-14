@@ -95,6 +95,8 @@ pub fn routes() -> Router<AppState> {
             get(list_definitions).post(create_definition),
         )
         .route("/capabilities/offered", get(list_offered).post(add_offered))
+        .route("/kube", get(kube_offer))
+        .route("/kube/check", post(kube_check))
         .route(
             "/capabilities/{id}",
             delete(delete_definition).patch(update_definition),
@@ -1511,6 +1513,27 @@ async fn list_offered(
         .map(crate::sources::shown)
         .collect();
     Ok(Json(offered))
+}
+
+/// What the deployment offers of `kube` for the grants list to offer (ADR 2); `null` where it's off.
+async fn kube_offer(State(state): State<AppState>, User(_): User) -> ApiResult<impl IntoResponse> {
+    Ok(Json(state.kube_access.offer().await?))
+}
+
+/// A `kube` grant checked as granting it would, without making it: what it reaches, whether it writes, and its
+/// warnings, for the grants list to show before the owner grants it.
+async fn kube_check(
+    State(state): State<AppState>,
+    User(_): User,
+    Json(params): Json<serde_json::Value>,
+) -> ApiResult<impl IntoResponse> {
+    Ok(Json(
+        state
+            .kube_access
+            .preview(&params)
+            .await
+            .map_err(bad_request)?,
+    ))
 }
 
 /// Adds an offered server as the caller's own definition, following its source.

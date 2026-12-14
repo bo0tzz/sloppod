@@ -492,6 +492,39 @@ const ownerHosts = [];
 /** The deployment's package hosts, a few of them. */
 const PACKAGE_HOSTS = ['crates.io', 'registry.npmjs.org', 'pypi.org'];
 
+
+/** What the deployment offers of `kube` (`KubeAccess::offer`). */
+const KUBE = {
+  levels: [
+    { name: 'read', cluster_role: 'sloppod-kube-read', writes: false },
+    { name: 'write', cluster_role: 'sloppod-kube-write', writes: true },
+    { name: 'admin', cluster_role: 'sloppod-kube-admin', unavailable: "its ClusterRole sloppod-kube-admin isn't there" },
+  ],
+  namespaces: ['app', 'sloppod'],
+  cluster: true,
+  max_write_hours: 8,
+};
+/** A `kube` grant checked as the runtime would (`KubeAccess::check`), or why it's refused. */
+function checkKube(params) {
+  const level = KUBE.levels.find((l) => l.name === params?.level && !l.unavailable);
+  if (!level) return { error: '`level` is one of read, write' };
+  const cluster = params.cluster === true;
+  if (cluster && params.namespaces) return { error: 'give `namespaces` or `cluster: true`, not both' };
+  const namespaces = cluster ? (level.writes ? KUBE.namespaces : []) : (params.namespaces ?? []);
+  if (!cluster && namespaces.length === 0) return { error: 'name the `namespaces`, from app, sloppod, or ask for `cluster: true`' };
+  const refused = namespaces.find((ns) => !KUBE.namespaces.includes(ns));
+  if (refused) return { error: `the namespace ${refused} can't be granted; these can: ${KUBE.namespaces.join(', ')}` };
+  const sensitive = cluster || namespaces.includes('sloppod');
+  const warnings = level.writes && sensitive ? ["in sloppod: can read sloppod's database password and master key"] : [];
+  const scope = cluster && !level.writes ? 'across the cluster' : `in ${namespaces.join(', ')}`;
+  return {
+    params: { level: level.name, cluster_role: level.cluster_role, writes: level.writes, warnings, sensitive, ...(cluster ? { cluster: true } : {}), ...(namespaces.length ? { namespaces } : {}) },
+    description: `The Kubernetes API with the level ${level.name} (${level.cluster_role}) ${scope}, through kubectl.`,
+    writes: level.writes,
+    sensitive,
+    warnings,
+  };
+}
 /** What the runtime says of a `work` grant (`grants::describe`). */
 const workDescription = (graph, level) =>
   `The work graph ${graph.name} (${graph.id}): ${
@@ -2738,6 +2771,11 @@ async function handleApi(req, res, url) {
   }
   if (parts[0] === 'spend' && parts.length === 1 && method === 'GET') return json(res, 200, spend);
   if (parts[0] === 'standing-approvals') return handleStandingApprovals(req, res, parts);
+  if (parts[0] === 'kube' && parts.length === 1 && method === 'GET') return json(res, 200, KUBE);
+  if (parts[0] === 'kube' && parts[1] === 'check' && method === 'POST') {
+    const { params: _, ...checked } = checkKube(await readBody(req));
+    return checked.error ? json(res, 400, { error: checked.error }) : json(res, 200, checked);
+  }
   if (parts[0] === 'hosts') {
     if (parts.length === 1 && method === 'GET') return json(res, 200, { packages: PACKAGE_HOSTS, own: ownerHosts });
     if (parts.length === 1 && method === 'POST') {
@@ -3143,6 +3181,20 @@ async function handleApi(req, res, url) {
         session.data.grants.push(newGrant('work', { graph: graph.id, name: graph.name, level }, workDescription(graph, level), body.expires_at));
         session.broadcast();
         void notifyAgent(session, 'sloppod: the user granted this session work.', 'Thanks, I can see the work graph now.');
+        return json(res, 201, session.data);
+      }
+      if (body.capability === 'kube') {
+        const checked = checkKube(body.params);
+        if (checked.error) return json(res, 400, { error: checked.error });
+        const latest = Date.now() + KUBE.max_write_hours * 3600_000;
+        if (checked.writes && body.expires_at && Date.parse(body.expires_at) > latest + 60_000) {
+          return json(res, 400, { error: `Kubernetes access that writes runs for at most ${KUBE.max_write_hours} hours at a time` });
+        }
+        const expires = checked.writes && !body.expires_at ? new Date(latest).toISOString() : body.expires_at;
+        const beware = checked.warnings.length ? ` Beware: it ${checked.warnings.join('; ')}.` : '';
+        session.data.grants.push(newGrant('kube', checked.params, checked.description + beware, expires));
+        session.broadcast();
+        void notifyAgent(session, 'sloppod: the user granted this session kube.', 'Thanks, I can reach the Kubernetes API now.');
         return json(res, 201, session.data);
       }
       if (body.capability === 'host') {

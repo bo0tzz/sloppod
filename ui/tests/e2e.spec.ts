@@ -10068,3 +10068,64 @@ test('grants a running session one host, and revokes it', async ({ page }) => {
   await host.getByRole('button', { name: 'Revoke' }).click();
   await expect(host).toHaveCount(0);
 });
+
+test('grants a running session Kubernetes access, showing its warnings and bounding its expiry first', async ({ page }) => {
+  await createSession(page, 'Fix the build in bo0tzz/sloppod');
+  const grants = await openGrants(page);
+  const add = grants.getByTestId('add-grant');
+  await add.getByRole('combobox', { name: 'Grant' }).click();
+  await page.getByRole('option', { name: 'kube', exact: true }).click();
+  await expect(add.getByRole('button', { name: 'Grant' })).toBeDisabled();
+  // A level that can't be granted now isn't offered.
+  await add.getByRole('combobox', { name: 'Level' }).click();
+  await expect(page.getByRole('option', { name: 'admin' })).toHaveCount(0);
+  await page.getByRole('option', { name: 'write' }).click();
+  await expect(add.getByRole('button', { name: 'Grant' })).toBeDisabled();
+
+  // Into sloppod's own namespace it warns before it's granted.
+  const scope = add.getByTestId('kube-scope');
+  await scope.getByRole('checkbox', { name: 'sloppod' }).click();
+  const check = add.getByTestId('kube-check');
+  await expect(check).toContainText("can read sloppod's database password");
+  await expect(check).toContainText('runs out within 8 hours');
+  await scope.getByRole('checkbox', { name: 'sloppod' }).click();
+  await scope.getByRole('checkbox', { name: 'app' }).click();
+  await expect(check).toContainText('write (sloppod-kube-write) in app');
+  await expect(check).not.toContainText('Beware');
+
+  // A grant that writes runs out within the deployment's longest, by default at it.
+  await add.getByRole('combobox', { name: 'Runs out' }).click();
+  await expect(page.getByRole('option', { name: 'Never' })).toHaveCount(0);
+  await expect(page.getByRole('option', { name: 'In a day' })).toHaveCount(0);
+  await page.getByRole('option', { name: 'In 8 hours' }).click();
+  const granting = page.waitForRequest((request) => request.url().endsWith('/grants') && request.method() === 'POST');
+  await add.getByRole('button', { name: 'Grant' }).click();
+  const sent = (await granting).postDataJSON();
+  expect(sent).toMatchObject({ capability: 'kube', params: { level: 'write', namespaces: ['app'] } });
+  const hours = (Date.parse(sent.expires_at) - Date.now()) / 3600_000;
+  expect(hours).toBeGreaterThan(7.9);
+  expect(hours).toBeLessThanOrEqual(8);
+  const kube = grants.getByTestId('grant-kube');
+  await expect(kube).toContainText('app');
+  await expect(kube).toContainText('Runs out');
+
+  // Its menu extends it only within the longest, and never makes it standing.
+  await kube.getByRole('button', { name: 'Change kube' }).click();
+  await expect(page.getByRole('menuitem', { name: 'Runs out in 8 hours' })).toBeVisible();
+  await expect(page.getByRole('menuitem', { name: 'Runs out in a day' })).toHaveCount(0);
+  await expect(page.getByRole('menuitem', { name: 'Never runs out' })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  // Reading across the cluster needs no expiry.
+  await add.getByRole('combobox', { name: 'Grant' }).click();
+  await page.getByRole('option', { name: 'kube', exact: true }).click();
+  await add.getByRole('combobox', { name: 'Level' }).click();
+  await page.getByRole('option', { name: 'read' }).click();
+  await add.getByTestId('kube-scope').getByRole('checkbox', { name: 'The whole cluster' }).click();
+  await expect(check).toContainText('across the cluster');
+  await add.getByRole('combobox', { name: 'Runs out' }).click();
+  await page.getByRole('option', { name: 'Never' }).click();
+  await add.getByRole('button', { name: 'Grant' }).click();
+  await expect(grants.getByTestId('grant-kube')).toHaveCount(2);
+  await expect(grants.getByTestId('grant-kube').nth(1)).toContainText('the cluster');
+});
