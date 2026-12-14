@@ -820,3 +820,36 @@ async fn a_session_stopped_from_the_other_replica_is_stopped_at_its_owner(db: Pg
     assert_eq!(owner(&db, s).await, Some(a.id), "the owner stays the owner");
     assert!(!b.hub.turn_running(s).await);
 }
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_turn_waiting_on_a_permission_request_runs_as_the_other_replica_sees_it(db: PgPool) {
+    use sloppod_session::agent::from_agent;
+
+    let (a, b, s) = two(&db).await;
+    let (agent, mut to_a) = link();
+    a.hub.attach_agent(s, agent.clone()).await;
+    a.hub
+        .agent_ready(s, &agent, "agent-session".into(), json!({}), None)
+        .await;
+    assert!(!b.hub.turn_running(s).await);
+    let _turn = {
+        let hub = a.hub.clone();
+        let params = json!({"sessionId": s, "prompt": [{"type": "text", "text": "Go"}]});
+        tokio::spawn(async move { hub.prompt(s, params).await })
+    };
+    sent(&mut to_a, |m| {
+        acp(m).filter(|m| m["method"] == "session/prompt")
+    })
+    .await;
+    assert!(b.hub.turn_running(s).await);
+    // The agent asks for permission mid-turn: the turn still runs.
+    let request = json!({"jsonrpc": "2.0", "id": "p-1", "method": "session/request_permission", "params": {
+        "sessionId": "agent-session", "toolCall": {"toolCallId": "t1"},
+        "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
+    }});
+    from_agent(&a.hub, s, &agent, request).await;
+    let row = sloppod_db::db::get_session(&db, s).await.unwrap().unwrap();
+    assert_eq!(row.phase, sloppod_protocol::api::Phase::Waiting);
+    assert!(a.hub.turn_running(s).await);
+    assert!(b.hub.turn_running(s).await);
+}

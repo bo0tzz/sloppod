@@ -6199,7 +6199,8 @@ impl Hub {
     }
 
     /// Whether a turn of session `id`'s is running: as this replica knows if it owns the session, or as the phase its
-    /// owner stored says if that's another replica (ADR 38).
+    /// owner stored says if that's another replica (ADR 38): working, or waiting on a permission request its agent made
+    /// mid-turn.
     pub async fn turn_running(&self, id: Uuid) -> bool {
         if !self.owns(id).await {
             let elsewhere = match self.store.session_owner(id).await {
@@ -6212,7 +6213,7 @@ impl Hub {
             if elsewhere {
                 return matches!(
                     self.store.get_session(id).await,
-                    Ok(Some(row)) if row.phase == Phase::Working
+                    Ok(Some(row)) if matches!(row.phase, Phase::Working | Phase::Waiting)
                 );
             }
         }
