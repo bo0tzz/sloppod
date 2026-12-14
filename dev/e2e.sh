@@ -245,21 +245,35 @@ kube_denied='~/kubectl -n kube-system get pods --request-timeout=5s 2>&1; echo "
 session_until "$kube_denied" "Forbidden|none of this session's Kubernetes grants" 1 || fail "the other namespace wasn't refused"
 ! grep -q 'coredns' <<<"$out" || fail "the grant reached a namespace it doesn't name"
 
-step "revoking one kube grant ends its open streams and leaves the other's access"
-# ADR 11: deleting the kube listener is what stops a watch already open, and it's written again for the grant left.
+step "revoking one kube grant stops its open streams and leaves the other's access"
 ctl wait "$id" --timeout 120
 kube_read=$(post "sessions/$id/grants" '{"capability": "kube", "params": {"level": "read", "namespaces": ["e2e-kube"]}}' |
   jq -r '.grants[] | select(.capability == "kube" and .params.level == "read") | .id')
 [[ -n $kube_read ]] || fail "the read grant wasn't made"
-# A watch, an exec and a port-forward, each its own stream through the kube listener, left open in the background.
-kube_streams='for s in "get pods -w" "exec e2e-target -- sleep 3600" "port-forward pod/e2e-target 18999:8080"; do n=${s%% *}; setsid nohup ~/kubectl -n e2e-kube $s >~/kube-$n.log 2>&1 & echo $! >~/kube-$n.pid; done; sleep 5; for n in get exec port-forward; do kill -0 "$(cat ~/kube-$n.pid)" && echo "$n"-"open"; done; curl -sS --max-time 5 localhost:18999; echo'
-session_until "$kube_streams" 'port-forward-open' 1 && grep -q 'get-open' <<<"$out" && grep -q 'exec-open' <<<"$out" &&
-  grep -q 'e2e-pong' <<<"$out" ||
-  fail "the watch, exec and port-forward didn't stay open, or nothing came through the port-forward"
+# A watch, an exec that prints every second and a port-forward, each its own stream through the kube listener, left
+# open in the background. Losing access stops them (ADR 11): they stall rather than fail, and the listener written
+# for the grant left has a new name, so none of them goes on through it.
+kube_streams='cd ~; setsid nohup ./kubectl -n e2e-kube get pods -w >kube-get.log 2>&1 &
+setsid nohup ./kubectl -n e2e-kube exec e2e-target -- sh -c "while :; do date +%s; sleep 1; done" >kube-exec.log 2>&1 &
+setsid nohup ./kubectl -n e2e-kube port-forward pod/e2e-target 18999:8080 >kube-forward.log 2>&1 &
+sleep 5; [ -s kube-exec.log ] && echo exec-"ticking"; curl -sS --max-time 5 localhost:18999; echo'
+session_until "$kube_streams" 'e2e-pong' 1 && grep -q 'exec-ticking' <<<"$out" ||
+  fail "the exec didn't print, or nothing came through the port-forward"
 curl -fsS -X DELETE "$api/sessions/$id/grants/$kube" >/dev/null
-kube_streams_left='left=0; for n in get exec port-forward; do kill -0 "$(cat ~/kube-$n.pid)" 2>/dev/null && { echo "$n"-"open"; left=1; }; done; curl -sS --max-time 3 localhost:18999 >/dev/null 2>&1 && left=1; [ $left = 0 ] && echo all-"ended"'
-session_until "$kube_streams_left" 'all-ended' 10 || fail "a stream outlived the grant revoked"
+kube_stalled='cd ~; a=$(wc -l <kube-exec.log); sleep 3; b=$(wc -l <kube-exec.log); [ "$a" = "$b" ] && echo exec-"stalled"
+curl -sS --max-time 3 localhost:18999 >/dev/null 2>&1 || echo forward-"stopped"; echo "watch-lines=$(wc -l <kube-get.log)"'
+session_until "$kube_stalled" 'exec-stalled' 10 && grep -q 'forward-stopped' <<<"$out" ||
+  fail "the exec or the port-forward went on after the grant was revoked"
+watched=$(grep -o 'watch-lines=[0-9]*' <<<"$out")
+[[ -n $watched ]] || fail "the watch's output couldn't be read"
 session_until "$kube_get" 'pod/e2e-target' 10 || fail "the read grant left didn't reach its namespace"
+# Once the listener is written again for the read grant, nothing opened before comes back: a change to the pod
+# doesn't reach the watch, the exec stays quiet, and the forwarded port stays dead.
+kn label pod e2e-target e2e-revoked=1 --overwrite >/dev/null
+sleep 3
+session_until "$kube_stalled" 'exec-stalled' 1 && grep -q 'forward-stopped' <<<"$out" &&
+  grep -Eq "${watched}([^0-9]|\$)" <<<"$out" ||
+  fail "a stream opened under the revoked grant came back with the read grant's listener"
 kube_exec_after='~/kubectl -n e2e-kube exec e2e-target --request-timeout=10s -- true >/dev/null 2>&1; echo " exec=$?"'
 session_until "$kube_exec_after" 'exec=[0-9]' 1
 ! grep -q 'exec=0' <<<"$out" || fail "exec outlived the write grant revoked"

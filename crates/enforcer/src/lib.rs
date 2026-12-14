@@ -608,7 +608,7 @@ impl Enforcer for Cilium {
         // The listener first, so the policy that redirects to it never points at nothing.
         self.patch_listener(id, &listener(owner.as_deref())).await?;
         let kube = |owner: Option<&str>| {
-            let mut config = kube_config(&self.namespace, id);
+            let mut config = kube_config(&self.namespace, id, &egress.kube_epoch);
             if let Some(uid) = owner {
                 config["metadata"]["ownerReferences"] = json!([{
                     "apiVersion": "cilium.io/v2",
@@ -622,7 +622,7 @@ impl Enforcer for Cilium {
         if egress.kube {
             self.envoy_configs
                 .patch(
-                    &kube_listener_name(id),
+                    &kube_listener_name(id, &egress.kube_epoch),
                     &PatchParams::apply("sloppod").force(),
                     &Patch::Apply(&kube(owner.as_deref())),
                 )
@@ -645,7 +645,7 @@ impl Enforcer for Cilium {
             }),
         ];
         if egress.kube {
-            rules.push(kube_rule(id));
+            rules.push(kube_rule(id, &egress.kube_epoch));
         }
         if !egress.direct_hosts.is_empty() {
             rules.push(json!({
@@ -663,7 +663,7 @@ impl Enforcer for Cilium {
             if egress.kube {
                 self.envoy_configs
                     .patch(
-                        &kube_listener_name(id),
+                        &kube_listener_name(id, &egress.kube_epoch),
                         &PatchParams::apply("sloppod").force(),
                         &Patch::Apply(&kube(applied.as_deref())),
                     )
@@ -671,10 +671,11 @@ impl Enforcer for Cilium {
                     .map_err(err)?;
             }
         }
-        // After the policy stopped redirecting to it.
-        if !egress.kube {
-            self.delete_kube(id).await?;
-        }
+        // After the policy stopped redirecting to them: the session's kube listeners but the one for what it holds now.
+        let keep = egress
+            .kube
+            .then(|| kube_listener_name(id, &egress.kube_epoch));
+        self.delete_kube_but(id, keep.as_deref()).await?;
         Ok(())
     }
 
@@ -794,9 +795,13 @@ const KUBE_SERVER_NAME: &str = "kubernetes.default.svc";
 /// endpoints' on most clusters. A connection to a node's own address lands on the listener too.
 const KUBE_PORTS: [&str; 2] = ["443", "6443"];
 
-/// A session's kube listener, and the CiliumEnvoyConfig it's alone in.
-pub fn kube_listener_name(session_id: &str) -> String {
-    format!("sloppod-kube-{session_id}")
+/// A session's kube listener, and the CiliumEnvoyConfig it's alone in, for its access as of `epoch`.
+pub fn kube_listener_name(session_id: &str, epoch: &str) -> String {
+    if epoch.is_empty() {
+        format!("sloppod-kube-{session_id}")
+    } else {
+        format!("sloppod-kube-{session_id}-{epoch}")
+    }
 }
 
 /// The names (and address) the kube listener's certificate covers: how a client in the pod reaches the API server.
@@ -815,13 +820,13 @@ pub fn kube_hosts(cluster_ip: &str, cluster_domain: &str) -> Vec<String> {
 /// The kube listener's connection manager: a session's, but carrying `exec`'s and `port-forward`'s upgrades, idle for
 /// up to an hour (past the API server's own watch timeout, so it's what ends a watch), with no request body for the
 /// authorizer, to the API server's upstream, and naming the session's kube listener to the authorizer.
-fn kube_connection_manager(namespace: &str, session_id: &str) -> Value {
+fn kube_connection_manager(namespace: &str, session_id: &str, name: &str) -> Value {
     let mut manager = connection_manager(namespace, session_id);
-    manager["stat_prefix"] = json!(kube_listener_name(session_id));
+    manager["stat_prefix"] = json!(name);
     manager["stream_idle_timeout"] = json!("3600s");
     manager["upgrade_configs"] =
         json!([{"upgrade_type": "websocket"}, {"upgrade_type": "spdy/3.1"}]);
-    manager["route_config"]["name"] = json!(kube_listener_name(session_id));
+    manager["route_config"]["name"] = json!(name);
     let host = &mut manager["route_config"]["virtual_hosts"][0];
     host["routes"][0]["route"]["cluster"] =
         json!(format!("{namespace}/{KUBE_SHARED}/{KUBE_UPSTREAM}"));
@@ -835,22 +840,23 @@ fn kube_connection_manager(namespace: &str, session_id: &str) -> Value {
 
 /// A session's kube listener, in a CiliumEnvoyConfig of its own: deleting it stops the session's open streams to the
 /// API server without touching its web listener (ADR 11).
-fn kube_config(namespace: &str, session_id: &str) -> Value {
+fn kube_config(namespace: &str, session_id: &str, epoch: &str) -> Value {
+    let name = kube_listener_name(session_id, epoch);
     json!({
         "apiVersion": "cilium.io/v2",
         "kind": "CiliumEnvoyConfig",
         "metadata": {
-            "name": kube_listener_name(session_id),
+            "name": name,
             "labels": {"sloppod.dev/session": session_id, "sloppod.dev/kube": "true"},
             "annotations": {"cec.cilium.io/use-original-source-address": "false"},
         },
         "spec": {"resources": [{
             "@type": "type.googleapis.com/envoy.config.listener.v3.Listener",
-            "name": kube_listener_name(session_id),
+            "name": name,
             "filter_chains": [{
                 "filters": [{
                     "name": "envoy.filters.network.http_connection_manager",
-                    "typed_config": kube_connection_manager(namespace, session_id),
+                    "typed_config": kube_connection_manager(namespace, session_id, &name),
                 }],
                 "transport_socket": {
                     "name": "envoy.transport_sockets.tls",
@@ -912,7 +918,8 @@ fn kube_shared_config(cert: &str, key: &str, cluster_ca: &str) -> Value {
 }
 
 /// A session's policy rule sending the API server to its kube listener.
-fn kube_rule(session_id: &str) -> Value {
+fn kube_rule(session_id: &str, epoch: &str) -> Value {
+    let name = kube_listener_name(session_id, epoch);
     let ports: Vec<Value> = KUBE_PORTS
         .iter()
         .map(|port| json!({"port": port, "protocol": "TCP"}))
@@ -922,8 +929,8 @@ fn kube_rule(session_id: &str) -> Value {
         "toPorts": [{
             "ports": ports,
             "listener": {
-                "envoyConfig": {"kind": "CiliumEnvoyConfig", "name": kube_listener_name(session_id)},
-                "name": kube_listener_name(session_id),
+                "envoyConfig": {"kind": "CiliumEnvoyConfig", "name": name},
+                "name": name,
             },
         }],
     })
@@ -945,11 +952,27 @@ impl Cilium {
     }
 
     async fn delete_kube(&self, session_id: &str) -> Result<()> {
-        gone_or_deleted(
-            self.envoy_configs
-                .delete(&kube_listener_name(session_id), &DeleteParams::default())
-                .await,
-        )
+        self.delete_kube_but(session_id, None).await
+    }
+
+    /// Deletes the session's kube listeners, but `keep`, found by their labels.
+    async fn delete_kube_but(&self, session_id: &str, keep: Option<&str>) -> Result<()> {
+        let labelled = kube::api::ListParams::default().labels(&format!(
+            "sloppod.dev/session={session_id},sloppod.dev/kube=true"
+        ));
+        for config in self.envoy_configs.list(&labelled).await.map_err(err)?.items {
+            let Some(name) = config.metadata.name else {
+                continue;
+            };
+            if Some(name.as_str()) != keep {
+                gone_or_deleted(
+                    self.envoy_configs
+                        .delete(&name, &DeleteParams::default())
+                        .await,
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -997,6 +1020,7 @@ mod tests {
             direct_hosts: vec!["crates.io".into()],
             linked_hosts: vec!["example.com".into()],
             kube: false,
+            kube_epoch: String::new(),
         };
         assert_eq!(
             dns_rules(&egress, "cluster.local"),
@@ -1261,8 +1285,9 @@ mod tests {
 
     #[test]
     fn a_kube_listener_carries_upgrades_to_the_api_server_and_names_itself() {
-        let config = kube_config("slop", "s1");
-        assert_eq!(config["metadata"]["name"], "sloppod-kube-s1");
+        let config = kube_config("slop", "s1", "e1");
+        assert_eq!(config["metadata"]["name"], "sloppod-kube-s1-e1");
+        assert_eq!(config["spec"]["resources"][0]["name"], "sloppod-kube-s1-e1");
         let chain = &config["spec"]["resources"][0]["filter_chains"][0];
         assert_eq!(
             chain["transport_socket"]["typed_config"]["common_tls_context"]["tls_certificate_sds_secret_configs"]
@@ -1304,13 +1329,13 @@ mod tests {
             tls["common_tls_context"]["validation_context"]["trusted_ca"]["inline_string"],
             "CA"
         );
-        let rule = kube_rule("s1");
+        let rule = kube_rule("s1", "e1");
         assert_eq!(rule["toEntities"], json!(["kube-apiserver"]));
         assert_eq!(
             rule["toPorts"][0]["ports"],
             json!([{"port": "443", "protocol": "TCP"}, {"port": "6443", "protocol": "TCP"}])
         );
-        assert_eq!(rule["toPorts"][0]["listener"]["name"], "sloppod-kube-s1");
+        assert_eq!(rule["toPorts"][0]["listener"]["name"], "sloppod-kube-s1-e1");
         assert_eq!(
             kube_hosts("10.96.0.1", "cluster.local"),
             vec![

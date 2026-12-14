@@ -283,6 +283,7 @@ pub fn egress_spec(
         direct_hosts,
         linked_hosts,
         kube: false,
+        kube_epoch: String::new(),
     }
 }
 
@@ -354,6 +355,7 @@ pub async fn apply_egress(state: &AppState, id: Uuid) -> anyhow::Result<bool> {
                     let mut spec =
                         egress_spec(&session, state.policies.hosts_for(&context), direct, linked);
                     spec.kube = kube.live;
+                    spec.kube_epoch = kube.epoch;
                     state
                         .enforcer
                         .apply(&spec)

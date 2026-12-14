@@ -819,6 +819,10 @@ pub struct EgressSpec {
     /// listener of its own (ADR 11, 2026-12-10).
     #[serde(default)]
     pub kube: bool,
+    /// Which kube listener: its name changes with the session's Kubernetes access, so a stream opened under what it had
+    /// before can't carry on through the listener written for what it has now.
+    #[serde(default)]
+    pub kube_epoch: String,
 }
 
 /// Applies egress to the data plane, e.g. Cilium (ADR 11).

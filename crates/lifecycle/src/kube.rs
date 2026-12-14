@@ -56,6 +56,9 @@ pub struct Reconciled {
     pub live: bool,
     /// Its access was cut, so its listener was deleted and has to be written again.
     pub cut: bool,
+    /// Names its kube listener: a digest of the bindings it holds, so a listener for what it holds now is a new one, and
+    /// nothing opened under its access before goes on through it (ADR 11).
+    pub epoch: String,
 }
 
 /// Brings a session's ServiceAccount and bindings in line with its live grants: those of `session` as read under its
@@ -74,6 +77,7 @@ pub async fn reconcile(
         return Ok(Reconciled {
             live: false,
             cut: false,
+            epoch: String::new(),
         });
     }
     let id_text = id.to_string();
@@ -90,6 +94,7 @@ pub async fn reconcile(
         return Ok(Reconciled {
             live: false,
             cut: false,
+            epoch: String::new(),
         });
     }
     let stale: Vec<&KubeBinding> = recorded
@@ -136,7 +141,28 @@ pub async fn reconcile(
     Ok(Reconciled {
         live: !wanted.is_empty(),
         cut,
+        epoch: epoch(&wanted),
     })
+}
+
+/// A short digest of the bindings a session holds, which names its kube listener.
+fn epoch(wanted: &[(KubeBinding, String)]) -> String {
+    let mut held: Vec<String> = wanted
+        .iter()
+        .map(|(b, _)| {
+            format!(
+                "{}/{}/{}/{}",
+                b.grant_id, b.kind, b.namespace, b.params_hash
+            )
+        })
+        .collect();
+    held.sort();
+    use sha2::Digest;
+    sha2::Sha256::digest(held.join("\n").as_bytes())
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Clears a session's teardown once its listener is written again for the grants left, or isn't needed.
