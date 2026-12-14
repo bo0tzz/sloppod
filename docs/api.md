@@ -825,6 +825,7 @@ A work session whose work was no pull request settles the same way once its agen
 
 **Falling back to another account** ([#252](https://github.com/bo0tzz/sloppod/issues/252)): a session's model grant names the user's accounts in order (above), and the one in use is the first that isn't at its usage limit, as its quota says.
 When a turn fails on the usage limit, the account it used (the one last attached to its requests, even if a quota report has since moved the choice on) is kept as limited (until the reset its quota knows of, or for 30 minutes when none is known, after which it's tried again).
+Which account was last attached to a session's requests is kept in the database, so every replica reads the same one whichever replica's authorizer attached it ([ADR 38](adr/0038-several-runtime-replicas.md)), and a restart doesn't lose it.
 If another account on the grant isn't limited, the session doesn't wait: the authorizer attaches that one from the next request ([ADR 20](adr/0020-switchable-inference-accounts.md)), and the session carries on at once, as below, told "this session's Claude account X hit its usage limit; carrying on with Y".
 Only when every account on the grant is limited does it wait, until just after the earliest reset among them; when any of them stops being limited (its quota changes, or the user changes the grant's accounts), it carries on then.
 A session whose grant names one account waits as before.

@@ -457,6 +457,15 @@ async fn a_purge_claim_wins_over_restoring_and_is_retried_until_done(db: PgPool)
     assert!(!db::restore(&db, s).await.unwrap());
     assert!(db::deleted_sessions(&db, "dev").await.unwrap().is_empty());
 
+    sqlx::query("insert into credentials (id, owner, kind, name, secret) values (gen_random_uuid(), 'dev', 'claude', 'Work', '')")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("insert into session_attached_accounts (session_id, kind, credential_id) select $1, 'claude', id from credentials")
+        .bind(s.to_string())
+        .execute(&db)
+        .await
+        .unwrap();
     // Cleanup failed, so the next sweep claims it again; once done, never again.
     assert_eq!(
         claimed(
@@ -467,6 +476,11 @@ async fn a_purge_claim_wins_over_restoring_and_is_retried_until_done(db: PgPool)
         [s]
     );
     db::finish_purge(&db, s).await.unwrap();
+    let attached: i64 = sqlx::query_scalar("select count(*) from session_attached_accounts")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(attached, 0, "a purged session keeps no attached account");
     assert!(
         db::claim_purges(&db, chrono::Duration::zero(), None)
             .await
