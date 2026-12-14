@@ -1348,6 +1348,10 @@ impl Hub {
     /// Stores the session's live fields for every replica's reads (ADR 38), or, when they were stored too recently,
     /// has them stored and pushed in a moment.
     async fn store_live(&self, id: Uuid) -> Stored {
+        // Only the owner knows them: another replica's entry, made by a read, would store empty fields over the owner's.
+        if !self.owns(id).await {
+            return Stored::Unchanged;
+        }
         let live = self.live(id);
         let stored = live.store(&*self.store, self.replica()).await;
         if let Stored::Due(_) = stored {
@@ -1393,7 +1397,7 @@ impl Hub {
 
     /// Tells the agent, with whatever reaches it next, that its `finish_session` was taken back by something other
     /// than a prompt or steer: the owner waking the session, which took it back itself.
-    pub async fn note_finish_taken_back(&self, id: Uuid) {
+    pub async fn note_finish_taken_back(self: &Arc<Self>, id: Uuid) {
         self.add_riding_line(id, FINISH_TAKEN_BACK).await;
     }
 
@@ -1704,9 +1708,12 @@ impl Hub {
 
     /// The lease a write of session `id`'s state goes under (ADR 38), claiming it first if the entry whose `lease` it is
     /// hasn't yet; `None` for a hub that isn't one of the runtime's replicas (tests), whose writes aren't fenced. A
-    /// session whose stored state its entry has yet to load ([`Hub::claim`]) is written only by the load.
+    /// session whose stored state its entry has yet to load ([`Hub::claim`]) is written only by the load. An entry that
+    /// hasn't claimed the session doesn't take it over from another live replica that holds it, or it would write over
+    /// what that one keeps: the write fails with [`OWNED_ELSEWHERE`](crate::handle::OWNED_ELSEWHERE). A call that means
+    /// to change the session goes to its owner ([`Hub::handle`]); only a supervisor's link takes it over ([`Hub::claim`]).
     async fn fence(&self, id: Uuid, lease: &Mutex<Lease>) -> Result<Option<Fence>, Unfenced> {
-        self.fence_taking(id, lease, Taking::Any).await
+        self.fence_taking(id, lease, Taking::No).await
     }
 
     /// [`Hub::fence`], taking the session over from another live replica that holds it as `take_over` allows, else
@@ -1808,8 +1815,7 @@ impl Hub {
     /// Claims session `id`'s lease for `replica`. If another live replica holds it, a call that found no owner
     /// ([`Hub::handle`]) fails with [`OWNED_ELSEWHERE`](crate::handle::OWNED_ELSEWHERE), to be forwarded to it instead;
     /// otherwise (`take_over`) the session is taken over, as a supervisor that can't be redirected is owned where it
-    /// links, and writes that reach a session outside [`Hub::handle`] are made where they're made. The one it took the
-    /// session from finds its lease stale at its next write, and drops the session.
+    /// links. The one it took the session from finds its lease stale at its next write, and drops the session.
     async fn claim_lease(&self, id: Uuid, replica: Uuid, take_over: Taking) -> sqlx::Result<i64> {
         if let Some(epoch) = self.store.claim_session(id, replica).await? {
             return Ok(epoch);
@@ -5406,8 +5412,25 @@ impl Hub {
         self.add_riding_line(id, &line).await;
     }
 
-    /// Adds a line to the note riding along with the agent's next prompt or steer (#462), starting one if there's none.
-    async fn add_riding_line(&self, id: Uuid, line: &str) {
+    /// Adds a line to the note riding along with the agent's next prompt or steer (#462), starting one if there's none:
+    /// at the session's owner (ADR 38), whose queue it joins.
+    async fn add_riding_line(self: &Arc<Self>, id: Uuid, line: &str) {
+        let forwarded = self
+            .forward(id, || crate::handle::Call::Ride {
+                line: line.to_owned(),
+            })
+            .await;
+        match forwarded {
+            Ok(Some(_)) => {}
+            Ok(None) => self.ride_here(id, line).await,
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "adding a note to ride along at the session's owner");
+            }
+        }
+    }
+
+    /// [`Hub::add_riding_line`] on this replica, which owns the session.
+    pub(crate) async fn ride_here(&self, id: Uuid, line: &str) {
         let live = self.live(id);
         let mut state = live.state.lock().await;
         match state.queue.iter_mut().find(|q| q.ride_along) {
@@ -6207,8 +6230,29 @@ impl Hub {
         );
     }
 
+    /// Whether a turn of session `id`'s is running: as this replica knows if it owns the session, or as the phase its
+    /// owner stored says if that's another replica (ADR 38): working, or waiting on a permission request its agent made
+    /// mid-turn.
     pub async fn turn_running(&self, id: Uuid) -> bool {
-        self.live(id).state.lock().await.turn_running
+        if !self.owns(id).await {
+            let elsewhere = match self.store.session_owner(id).await {
+                Ok(owner) => owner.is_some_and(|(replica, _)| Some(replica) != self.replica()),
+                Err(e) => {
+                    tracing::warn!(session = %id, error = %e, "finding the session's owner");
+                    false
+                }
+            };
+            if elsewhere {
+                return matches!(
+                    self.store.get_session(id).await,
+                    Ok(Some(row)) if matches!(row.phase, Phase::Working | Phase::Waiting)
+                );
+            }
+        }
+        match self.existing(id) {
+            Some(live) => live.state.lock().await.turn_running,
+            None => false,
+        }
     }
 
     /// Counts a turn the hub sent to `agent` as ended, if that is still the current agent. One that hit the usage
@@ -7117,7 +7161,23 @@ impl Hub {
     }
 
     /// Stops a session for good; errs if that couldn't be saved, when it would still look active to the next startup.
-    pub async fn stop(&self, id: Uuid) -> sqlx::Result<()> {
+    pub async fn stop(self: &Arc<Self>, id: Uuid) -> sqlx::Result<()> {
+        // Stopped where the session lives (ADR 38), so its owner's queue and lease aren't written over from here.
+        match self.forward(id, || crate::handle::Call::Stop).await {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(e) => {
+                return Err(sqlx::Error::Protocol(format!(
+                    "stopping the session at its owner: {}",
+                    e.message
+                )));
+            }
+        }
+        self.stop_here(id).await
+    }
+
+    /// [`Hub::stop`] on this replica, which owns the session.
+    pub(crate) async fn stop_here(&self, id: Uuid) -> sqlx::Result<()> {
         let (agent, queued) = {
             let live = self.live(id);
             let mut state = live.state.lock().await;
