@@ -740,13 +740,7 @@
             disabled={!detail || busy === 'reject' || busy === 'changes' || (issues !== null && filing === 0) || (issueUpdates !== null && making === 0)}
             onclick={approve}
           >
-            {#if issues}
-              File {filing} {filing === 1 ? 'issue' : 'issues'}
-            {:else if issueUpdates}
-              Make {making} {making === 1 ? 'update' : 'updates'}
-            {:else}
-              {editing ? 'Approve with edits' : 'Approve'}
-            {/if}
+            {proposalSummary(shown, issues ? filing : issueUpdates ? making : undefined).approve}
           </Button>
         </div>
       {/if}
