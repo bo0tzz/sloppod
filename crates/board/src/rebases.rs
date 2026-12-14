@@ -228,16 +228,6 @@ async fn resume(state: AppState) {
     }
 }
 
-/// Clears the pull requests waiting on a recheck's branch if no later push was admitted: they're left to be merged by
-/// hand.
-async fn give_up(rechecks: &Rechecks, recheck: &Recheck) -> anyhow::Result<()> {
-    let branch = rechecks.hold(&recheck.repo, &recheck.branch).await?;
-    if branch.latest == recheck.admission {
-        branch.clear().await?;
-    }
-    Ok(())
-}
-
 pub async fn run(
     state: AppState,
     mut rechecks: mpsc::UnboundedReceiver<Recheck>,
@@ -261,9 +251,15 @@ pub async fn run(
                 Ok(app) => app,
                 Err(e) => {
                     tracing::warn!(error = %e, "nothing to recheck a push with");
-                    // Told now, so not resumed elsewhere to be told again; a later push takes over as before.
-                    if let Err(e) = give_up(&state.rechecks, &recheck).await {
-                        tracing::warn!(repo = %recheck.repo, branch = %recheck.branch, error = %e, "clearing a branch's rechecked pull requests");
+                    // Told once: not by a recheck of the same push that another replica finished, or took over and gave
+                    // up on, first, nor once a later push took over. The pull requests stay waiting, for the next push
+                    // to recheck.
+                    match state.rechecks.give_up(&recheck).await {
+                        Ok(true) => {}
+                        Ok(false) => return,
+                        Err(e) => {
+                            tracing::warn!(repo = %recheck.repo, branch = %recheck.branch, error = %e, "giving up a push's recheck")
+                        }
                     }
                     state
                         .hub
@@ -839,6 +835,32 @@ index 3333333..4444444 100644
             [(7, Outcome::Superseded)]
         );
         assert_eq!(github.calls(), ["diff b", "enable PR7 b", "diff b"]);
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_recheck_given_up_is_told_once_and_left_for_the_next_push(db: PgPool) {
+        let (gone, one) = live(&db).await;
+        let (_, other) = live(&db).await;
+        let recheck = push(&one, "b").await;
+        // Its credential couldn't be read: given up once, by whichever replica gets there first.
+        assert!(one.give_up(&recheck).await.unwrap());
+        assert!(!other.give_up(&recheck).await.unwrap(), "told once");
+        sloppod_db::replicas::deregister(&db, gone).await.unwrap();
+        assert!(other.resume().await.unwrap().is_empty(), "not resumed");
+        // The next push still rechecks #7, against the change that was reviewed.
+        let next = other.admit("o/r", "s-1").await.unwrap();
+        assert_eq!(next.waiting(), [7]);
+        let next = next.recheck(Vec::new(), pusher("c")).await.unwrap();
+        assert!(
+            !other.give_up(&recheck).await.unwrap(),
+            "nor once a later push took over"
+        );
+        let github = Fake::new(&["c"], REBASED);
+        assert_eq!(
+            recheck_push(&other, &github, &next, QUICK * 100, QUICK).await,
+            [(7, Outcome::Kept)]
+        );
+        assert!(!other.give_up(&next).await.unwrap(), "nor once it finished");
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]

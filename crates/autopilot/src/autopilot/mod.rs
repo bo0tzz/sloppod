@@ -1685,7 +1685,7 @@ pub async fn lock_run(locks: &Locks, db: &PgPool, run: Uuid) -> sqlx::Result<Hel
 /// One pass of the controller: ends the runs whose time has come, counts their sessions' slot time, parks idle
 /// sessions, tells those of a draining run to wrap up, fills free slots, settles and parks what earlier runs left, and
 /// starts the runs' digests that are due. Each run is passed over under its lock, as it is once any pass over it on
-/// another replica is done, and by one replica a minute ([`take_pass`]).
+/// another replica is done; its measuring and filling at most every [`PASSED_WITHIN`] across replicas ([`take_pass`]).
 pub async fn pass(state: &AppState) {
     pass_runs(state, false).await
 }
@@ -1729,25 +1729,21 @@ async fn pass_runs(state: &AppState, now: bool) {
         if let Err(e) = pace::count_slots(&state.db, run.id, EVERY).await {
             tracing::warn!(run = %run.id, error = %e, "counting autopilot sessions' slot time");
         }
-        match take_pass(&state.db, run.id, now).await {
-            Ok(true) => pass_over(state, &run).await,
-            // Another replica passed it lately; this one only parks the idle sessions it owns.
-            Ok(false) if run.ends_at > Utc::now() => park_idle(state, &run).await,
-            Ok(false) => {}
-            Err(e) => tracing::warn!(run = %run.id, error = %e, "taking an autopilot run's pass"),
-        }
+        pass_over(state, &run, now).await;
     }
     digest::hold_due(state).await;
     park_held(state).await;
     digest::start_due(state).await;
 }
 
-/// How lately another replica's pass over a run leaves this one's out: a little less than [`EVERY`], so the replica
-/// that passed it last passes it again on its next tick.
+/// How lately another replica's measuring and filling a run leaves this one's out: a little less than [`EVERY`], so the
+/// replica that did it last usually does it again on its next tick. A minimum interval, not a schedule: a forced pass
+/// ([`pass_now`]) can push the next one up to a tick later.
 const PASSED_WITHIN: std::time::Duration = std::time::Duration::from_secs(50);
 
-/// Takes run `run`'s pass, under its lock (ADR 38): unless another replica passed it within [`PASSED_WITHIN`] (or `now`),
-/// this replica passes it, so it's measured, paced and recorded once a minute rather than once by each replica.
+/// Takes run `run`'s measuring and filling, under its lock (ADR 38): unless another replica took it within
+/// [`PASSED_WITHIN`] (or `now`), this replica does it, so the run is measured, paced and recorded about once a minute
+/// rather than once by each replica.
 async fn take_pass(db: &PgPool, run: Uuid, now: bool) -> sqlx::Result<bool> {
     Ok(sqlx::query(
         "update autopilot_runs set passed_at = now() where id = $1 \
@@ -1773,7 +1769,7 @@ async fn going_run(db: &PgPool, run: Uuid) -> sqlx::Result<Option<Run>> {
 }
 
 /// [`pass`] over one run going, under its lock.
-async fn pass_over(state: &AppState, run: &Run) {
+async fn pass_over(state: &AppState, run: &Run, now: bool) {
     if let Some(target) = run.target
         && run.stop_requested_at.is_none()
     {
@@ -1795,8 +1791,16 @@ async fn pass_over(state: &AppState, run: &Run) {
     if run.drains_at() <= Utc::now() {
         tell_to_wrap_up(state, run).await;
     }
-    if let Err(e) = fill(state, run).await {
-        tracing::warn!(run = %run.id, error = %format!("{e:#}"), "starting sessions for an autopilot run");
+    // Ending, wrapping up and parking go on every replica's tick, so none waits on the throttle; measuring and starting
+    // sessions, and recording the pace, are done by one replica at a time at most every [`PASSED_WITHIN`].
+    match take_pass(&state.db, run.id, now).await {
+        Ok(true) => {
+            if let Err(e) = fill(state, run).await {
+                tracing::warn!(run = %run.id, error = %format!("{e:#}"), "starting sessions for an autopilot run");
+            }
+        }
+        Ok(false) => {}
+        Err(e) => tracing::warn!(run = %run.id, error = %e, "taking an autopilot run's pass"),
     }
 }
 

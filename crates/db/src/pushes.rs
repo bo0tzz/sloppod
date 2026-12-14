@@ -302,3 +302,25 @@ pub async fn resume_rechecks(db: &PgPool, by: uuid::Uuid) -> sqlx::Result<Vec<Re
         })
         .collect())
 }
+
+/// Gives up the recheck of admission `admission` to `branch`, which couldn't run: no replica resumes it, and its pull
+/// requests stay waiting for the branch's next push. Says whether this call gave it up: not if it was given up, or
+/// finished, already, or a later push was admitted.
+pub async fn give_up_recheck(
+    db: &PgPool,
+    repo: &str,
+    branch: &str,
+    admission: i64,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "update push_rechecks set recheck_admission = null where repo = $1 and branch = $2 and latest = $3 \
+         and recheck_admission = $3 and pulls <> '{}'",
+    )
+    .bind(repo.to_lowercase())
+    .bind(branch)
+    .bind(admission)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
+}

@@ -207,6 +207,15 @@ impl Rechecks {
             .collect())
     }
 
+    /// Gives up `recheck`, which couldn't run, leaving its pull requests waiting for the branch's next push; says
+    /// whether this call gave it up, so its session is told once ([`pushes::give_up_recheck`]).
+    pub async fn give_up(&self, recheck: &Recheck) -> anyhow::Result<bool> {
+        Ok(
+            pushes::give_up_recheck(&self.db, &recheck.repo, &recheck.branch, recheck.admission)
+                .await?,
+        )
+    }
+
     /// Has this replica recheck a push once it lands.
     pub fn send(&self, recheck: Recheck) {
         let _ = self.tx.send(recheck);
