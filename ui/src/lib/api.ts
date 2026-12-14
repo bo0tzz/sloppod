@@ -372,6 +372,8 @@ export type Grant = {
   created_at?: string;
   /** When it runs out; it stops counting then. */
   expires_at?: string;
+  /** For a grant that runs out once idle (`web:read`): each use moves `expires_at` this many seconds on. */
+  idle_for?: number;
 };
 
 /** A change to one of a session's grants: when it runs out (`null`: never), narrowing it, or the accounts a model grant

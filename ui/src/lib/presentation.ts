@@ -348,6 +348,8 @@ export const capabilityDescriptions: Record<string, string> = {
   github:
     "GitHub's API and git: reads of public repositories and the ones granted, pushes to the session's own branches and the ones granted it. Other writes go through proposals.",
   packages: 'Package registries and tool downloads (crates.io, npm, PyPI, Go, GitHub releases, mise, public container and chart registries and others).',
+  'web:read':
+    'Any public website or API, read only: GET and HEAD without a body, with no credential of sloppod\'s. Runs out a day after it was last used.',
   codex: "Codex's API on chatgpt.com, with your ChatGPT login.",
   subsessions: 'Start sub-sessions of its own, each with its own pod and at most this session\'s grants.',
   history: 'Search and read your other sessions\' histories, on the repositories this session holds. It can always read its own.',
@@ -500,6 +502,8 @@ export function grantLabel(grant: Grant): string {
       return 'read GitHub';
     case 'packages':
       return 'package registries';
+    case 'web:read':
+      return 'read the web';
     case 'subsessions':
       return 'start sub-sessions';
     case 'history':

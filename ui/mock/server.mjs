@@ -476,6 +476,7 @@ const grantable = {
   model: "Claude's API, with the first of the owner's Claude accounts this grant names.",
   github: "GitHub's API and git.",
   packages: 'Package registries and tool downloads.',
+  'web:read': 'Any public website or API, read only: `GET` and `HEAD` without a body. Runs out a day after it was last used.',
   docs: 'Library documentation, through Context7.',
   codex: "Codex's API on chatgpt.com, with the first of the owner's ChatGPT logins this grant names.",
   subsessions: "Start sub-sessions of its own (`spawn_session`), each with its own pod and at most this session's grants.",
@@ -484,7 +485,7 @@ const grantable = {
 
 
 /** What the runtime says of a `host` grant (`capabilities::describe`). */
-const hostDescription = (host) => `${host}, reached directly on ports 443 and 80: uninspected, and without credentials.`;
+const hostDescription = (host) => `${host}, on ports 443 and 80, with any method and without credentials.`;
 
 /** The hosts the user lets all their sessions reach directly (`owner_hosts`). */
 const ownerHosts = [];
@@ -508,6 +509,8 @@ function withAccount(capability, params) {
 }
 
 // A model grant names all the owner's accounts of its kind when it's made, the default first, and keeps them (ADR 29).
+// `web:read` given without an expiry runs out a day after its last use (ADR 11), as `capabilities::idle_expiry` says.
+const IDLE_FOR = { 'web:read': 86400 };
 const newGrant = (capability, params, description, expires_at) => ({
   id: randomUUID(),
   capability,
@@ -515,6 +518,9 @@ const newGrant = (capability, params, description, expires_at) => ({
   description,
   created_at: now(),
   ...(expires_at ? { expires_at } : {}),
+  ...(!expires_at && IDLE_FOR[capability]
+    ? { expires_at: new Date(Date.now() + IDLE_FOR[capability] * 1000).toISOString(), idle_for: IDLE_FOR[capability] }
+    : {}),
 });
 
 /** The repository as a token reaches it: as it lists it, or, for a token that reaches more than it lists, any well-formed
@@ -2058,9 +2064,9 @@ const availableRepos = () => (credentials.some((c) => c.kind === 'github-app') ?
 /** An `owner/name` the user can access, or a bare name that matches exactly one of them. */
 /** What a new session can start with besides model access, memory and the repository: the runtime's `starting::offered`. */
 // Model access and docs come with every session, so they aren't chosen.
-const startingCapabilities = () => ['github', 'packages', 'history', ...(credentials.some((c) => c.kind === 'chatgpt') ? ['codex'] : [])];
+const startingCapabilities = () => ['github', 'packages', 'history', 'web:read', ...(credentials.some((c) => c.kind === 'chatgpt') ? ['codex'] : [])];
 /** Those a session has unless the user leaves them out: codex only when chosen. */
-const onByDefault = () => startingCapabilities().filter((capability) => capability !== 'codex');
+const onByDefault = () => startingCapabilities().filter((capability) => capability !== 'codex' && capability !== 'web:read');
 /** A suggestion, as `starting::suggestion` makes it. */
 const suggestion = (repo, from = repo ? 'message' : null) => ({ repo, repo_from: from, capabilities: onByDefault(), offered: startingCapabilities() });
 
@@ -2107,7 +2113,7 @@ function createSession({ prompt, repo, title, capabilities, parent, starting, im
             newGrant('model', {}, grantable.model),
             newGrant('docs', {}, grantable.docs),
             newGrant('subsessions', {}, grantable.subsessions),
-            ...['github', 'packages', 'history', 'codex'].filter(chosen).map((capability) => newGrant(capability, {}, grantable[capability])),
+            ...['github', 'packages', 'history', 'web:read', 'codex'].filter(chosen).map((capability) => newGrant(capability, {}, grantable[capability])),
           ]),
       ...(sessionRepo && !starting
         ? [
@@ -3113,6 +3119,7 @@ async function handleApi(req, res, url) {
       if (body.credentials) grant.params = { ...grant.params, credentials: body.credentials };
       if (body.expires_at === null) delete grant.expires_at;
       else if (body.expires_at) grant.expires_at = body.expires_at;
+      if (body.expires_at !== undefined) delete grant.idle_for;
       session.broadcast();
       void notifyAgent(session, `sloppod: the user changed this session's grant ${grant.capability}.`, 'Noted.');
       return json(res, 200, session.data);

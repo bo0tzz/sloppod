@@ -59,7 +59,8 @@ session:
   # it has to exist already. All sessions share the one class, so none preempts another, which room-making relies on.
   # Running session pods keep the class they were placed with: park live sessions before changing it (docs/deploy.md).
   priorityClassName: ""
-  # Hosts sessions may reach without the authorizer, e.g. package registries. Empty keeps the built-in list
+  # Hosts sessions with `packages` reach with any method and no credential, e.g. package registries: on 443 through
+  # their listener, which the authorizer lets them through, and on 80 directly. Empty keeps the built-in list
   # (`DEFAULT_DIRECT_HOSTS` in crates/observe/src/config.rs): language package registries and toolchain downloads,
   # GitHub's release and raw hosts, and the public container and chart registries (ghcr.io, registry.k8s.io, gcr.io,
   # quay.io, Docker Hub, public ECR, factory.talos.dev, artifacthub.io) with the hosts their downloads redirect to.

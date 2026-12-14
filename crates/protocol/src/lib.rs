@@ -750,6 +750,10 @@ pub mod api {
         /// When it runs out (RFC 3339), if it does.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub expires_at: Option<String>,
+        /// For a grant that runs out once idle (`web:read`): each use moves `expires_at` to this many seconds after
+        /// it. Set by the runtime; setting an expiry by hand clears it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub idle_for: Option<i64>,
     }
 
     #[derive(Clone, Serialize, Deserialize)]

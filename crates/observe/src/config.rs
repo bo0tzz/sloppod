@@ -304,7 +304,8 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_VERSION")]
     pub version: Option<String>,
 
-    /// Hosts sessions may reach directly, without the authorizer (package registries).
+    /// Hosts sessions with `packages` reach with any method and no credential (package registries): on 443 through their
+    /// listener, on 80 directly.
     #[arg(long, env = "SLOPPOD_DIRECT_HOSTS", value_delimiter = ',', default_value = DEFAULT_DIRECT_HOSTS)]
     pub direct_hosts: Vec<String>,
 

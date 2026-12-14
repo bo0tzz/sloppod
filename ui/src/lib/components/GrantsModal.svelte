@@ -18,7 +18,7 @@
   }: { session: Session; onChange: (session: Session) => void; onAddRepo?: () => void; onClose: () => void } = $props();
 
   /** What can be granted while a session runs; repositories are added on their own. */
-  const builtIn = ['model', 'github', 'packages', 'host', 'docs', 'codex', 'work', 'subsessions', 'history'];
+  const builtIn = ['model', 'github', 'packages', 'web:read', 'host', 'docs', 'codex', 'work', 'subsessions', 'history'];
   /** The user's own capabilities, offered by name after the built-ins; without them, only the built-ins. */
   let own = $state<string[]>([]);
   /** Servers the cluster offers that need no credential and aren't the user's yet: granting one adds it as theirs. */
@@ -173,7 +173,9 @@
 </script>
 
 {#snippet expiryLine(grant: Grant)}
-  {#if grant.expires_at}
+  {#if grant.expires_at && grant.idle_for}
+    <span title={absoluteTime(grant.expires_at)}>Runs out {clockTime(grant.expires_at)} unless used</span>
+  {:else if grant.expires_at}
     <span title={absoluteTime(grant.expires_at)}>Runs out {clockTime(grant.expires_at)}</span>
   {:else}
     <span>Doesn't run out</span>

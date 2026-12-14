@@ -164,7 +164,8 @@ step "egress is refused without a grant"
 get "sessions/$id" | jq -c "[.grants[].capability]"
 out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'egress {result}' "$(bash_tool "$curl_npm")")" --allow)
 echo "$out" | tail -3
-grep -q 'status=000 exit=6' <<<"$out" || fail "the name wasn't refused (6 is curl's for a name it couldn't resolve)"
+# 6 is curl's for a name it couldn't resolve, 56 for the pod's proxy refusing one it couldn't.
+grep -Eq 'status=000 exit=(6|56)' <<<"$out" || fail "the name wasn't refused"
 
 step "and allowed once the session's request for it is approved"
 ctl wait "$id" --timeout 120
@@ -183,8 +184,8 @@ echo "$out" | tail -3
 grep -q 'status=200' <<<"$out" || fail "egress was refused with the grant"
 
 step "a policy's host is decided by the authorizer"
-# npm is a direct host, which never reaches Envoy's ext_authz. github.com, with the grant, goes through the listener,
-# so its refusal has to come from the authorizer; Envoy answers 503 when it can't reach one (no endpoints for it).
+# github.com, with the grant, goes through the listener (as npm, a direct host, did: below), so its refusal has to
+# come from the authorizer; Envoy answers 503 when it can't reach one (no endpoints for it).
 ctl wait "$id" --timeout 120
 github=$(post "sessions/$id/grants" '{"capability": "github"}' | jq -r '.grants[] | select(.capability == "github") | .id')
 curl_github='host=github.com; curl -sS -X POST -w " status=%{http_code}" --retry 10 --retry-delay 3 --retry-all-errors --max-time 15 "https://$host/e2e/repo"; echo " exit=$?"'
@@ -206,6 +207,90 @@ runtime_logs || fail "reading the runtime's logs"
 if grep -q "reading the listeners' access log" <<<"$runtime_log"; then
   fail "the runtime couldn't read the listeners' access log"
 fi
+
+step "a direct host goes through the listener (ADR 11, 2026-12-05)"
+# Every port-443 connection goes through the pod's proxy (the supervisor's), which terminates its TLS, and the listener's
+# plain chain: npm's fetch above was decided by the authorizer as a direct host's.
+logged='runtime_logs && grep "an egress request" <<<"$runtime_log" | grep "sloppod.egress.decided_by=direct" >/dev/null'
+until_ok "$logged" 60 || fail "npm's fetch wasn't decided as a direct host's through the listener"
+
+# The hosts are put together in the shell, as above, so none is a link the user sent.
+web='h=example; host=$h.com'
+step "web:read: a host on no list is refused without it"
+ctl wait "$id" --timeout 120
+fetch="$web; curl -sS -o /dev/null -w \"status=%{http_code}\" --max-time 15 \"https://\$host/\"; echo \" exit=\$?\""
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'web {result}' "$(bash_tool "$fetch")")" --allow)
+echo "$out" | tail -3
+grep -Eq 'status=000 exit=(6|56)' <<<"$out" || fail "a host on no list was reached without web:read"
+
+step "web:read: and read with it, over HTTPS through the pod's proxy and over plain HTTP"
+ctl wait "$id" --timeout 120
+post "sessions/$id/grants" '{"capability": "web:read"}' | jq -e '.grants[] | select(.capability == "web:read") | .idle_for == 86400' >/dev/null ||
+  fail "web:read wasn't granted with its idle expiry"
+reads="$web"'
+for url in "https://$host/" "http://$host/"; do
+  curl -sS -o /dev/null -w "$url status=%{http_code}" --retry 10 --retry-delay 3 --retry-all-errors --max-time 15 "$url"; echo " exit=$?"
+done
+curl -sS -X POST -d x -w " post=%{http_code}" --max-time 15 "https://$host/"; echo
+curl -sS -X POST -d x -w " plainpost=%{http_code}" --max-time 15 "http://$host/"; echo'
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'web {result}' "$(bash_tool "$reads")")" --allow)
+echo "$out" | tail -8
+grep -q 'https://example.com/ status=200' <<<"$out" || fail "web:read didn't read a host over HTTPS"
+grep -q 'http://example.com/ status=200' <<<"$out" || fail "web:read didn't read a host over plain HTTP"
+grep -q 'post=403' <<<"$out" && grep -q 'plainpost=403' <<<"$out" && grep -q 'web:read is read only' <<<"$out" ||
+  fail "web:read let a POST through"
+
+step "web:read: a private address is refused"
+ctl wait "$id" --timeout 120
+private='for url in https://10.255.255.1/ http://10.255.255.1/; do
+  curl -sS -w " $url status=%{http_code}" --max-time 15 "$url"; echo
+done'
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'private {result}' "$(bash_tool "$private")")" --allow)
+echo "$out" | tail -4
+grep -q 'https://10.255.255.1/ status=403' <<<"$out" && grep -q 'http://10.255.255.1/ status=403' <<<"$out" &&
+  grep -q "isn't a public address" <<<"$out" || fail "web:read reached a private address"
+
+step "web:read: a connection to an address that isn't its host's fails before the request leaves"
+# Straight to example.com's address on 443 naming npm (a direct host) or GitHub (a policy's host): over TLS, past the
+# proxy, and as plain HTTP, as the pod's proxy would send it. The upstream's handshake has to prove it's the host, which
+# example.com can't, so Envoy answers itself (503) and nothing reaches it.
+ctl wait "$id" --timeout 120
+post "sessions/$id/grants" '{"capability": "github"}' >/dev/null
+forged="$web"'; ip=$(getent ahostsv4 "$host" | awk "NR==1 {print \$1}"); echo "ip=$ip"
+for name in registry.npmjs.org api.github.com; do
+  curl -sS -o /dev/null --noproxy "*" --resolve "$name:443:$ip" -w " tls-$name=%{http_code}" --max-time 15 "https://$name/"; echo
+  curl -sS -o /dev/null --noproxy "*" -H "Host: $name" -w " plain-$name=%{http_code}" --max-time 15 "http://$ip:443/"; echo
+done'
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'forged {result}' "$(bash_tool "$forged")")" --allow)
+echo "$out" | tail -6
+for name in registry.npmjs.org api.github.com; do
+  grep -q "tls-$name=503" <<<"$out" && grep -q "plain-$name=503" <<<"$out" ||
+    fail "a connection to an address that isn't $name's wasn't stopped at the upstream's handshake"
+done
+
+step "web:read: plain HTTP naming another host gets only web:read's rule"
+# On port 80 nothing ties `Host` to where the connection goes, so naming a policy's host or a direct host there gets
+# neither's rule: a POST is refused, and a GET goes with no credential.
+ctl wait "$id" --timeout 120
+plain="$web"'; ip=$(getent ahostsv4 "$host" | awk "NR==1 {print \$1}")
+curl -sS -X POST -d "{}" -H "Host: api.anthropic.com" -w " anthropic=%{http_code}" --max-time 15 "http://$ip/v1/messages"; echo
+curl -sS -X POST -d x -H "Host: registry.npmjs.org" -w " npm=%{http_code}" --max-time 15 "http://$ip/"; echo
+curl -sS -o /dev/null -D - -H "Host: api.github.com" -w " github=%{http_code}" --max-time 15 "http://$ip/" | grep -i -e x-sloppod-authz -e github='
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'plain {result}' "$(bash_tool "$plain")")" --allow)
+echo "$out" | tail -6
+grep -q 'anthropic=403' <<<"$out" && grep -q 'npm=403' <<<"$out" || fail "a plain POST naming another host wasn't refused"
+grep -qi 'x-sloppod-authz: allow' <<<"$out" || fail "a plain GET naming GitHub wasn't let through by web:read's rule"
+logged='runtime_logs && grep "an egress request" <<<"$runtime_log" | grep "sloppod.egress.decided_by=web_read" |
+  grep "sloppod.egress.decision=allow" >/dev/null'
+until_ok "$logged" 60 || fail "web:read's decisions didn't reach the access log"
+runtime_logs || fail "reading the runtime's logs"
+if grep "an egress request" <<<"$runtime_log" | grep -q "sloppod.egress.decided_by=github.*sloppod.egress.decision=allow"; then
+  fail "a plain request was decided by GitHub's policy"
+fi
+for capability in web:read github; do
+  grant=$(get "sessions/$id" | jq -r --arg c "$capability" '.grants[] | select(.capability == $c) | .id')
+  curl -fsS -X DELETE "$api/sessions/$id/grants/$grant" >/dev/null
+done
 
 step "a proposal is made and decided"
 ctl wait "$id" --timeout 120

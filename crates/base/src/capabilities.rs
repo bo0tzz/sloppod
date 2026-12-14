@@ -49,10 +49,12 @@ pub enum Part {
     Github,
     /// A memini key minted at placement, the runtime's proxy, and the agent's plugin.
     Memory,
-    /// The deployment's package hosts, reached directly, uninspected.
+    /// The deployment's package hosts, with any method and no credential.
     Egress,
-    /// The one host its grant names (`host`), reached directly and uninspected like the package hosts.
+    /// The one host its grant names (`host`), reached like the package hosts.
     Host,
+    /// Any public host, through the session's listener, for `GET` and `HEAD` only and with no credential (ADR 11).
+    Web,
     /// One of the owner's work graphs, through sloppod's MCP tools (ADR 30).
     Work,
     /// Starting sub-sessions of its own (ADR 27, #495).
@@ -134,6 +136,16 @@ pub const BUILTINS: &[Builtin] = &[
         always_inherited: false,
         needs: None,
         parts: &[Part::History],
+    },
+    Builtin {
+        name: capability::WEB_READ,
+        grantable: true,
+        // It reaches any host, so a session has it only when its owner chooses it.
+        start: Start::Optional,
+        // Passed on like `packages`, unless the parent leaves it out.
+        always_inherited: false,
+        needs: None,
+        parts: &[Part::Web],
     },
     Builtin {
         name: capability::CODEX,
@@ -254,6 +266,12 @@ pub fn account_kind(name: &str) -> Option<&'static str> {
     })
 }
 
+/// How long after its last use a grant of `name` given without an expiry runs out, if it does (ADR 11): `web:read`'s
+/// a day, so a grant in use doesn't run out, and one forgotten does.
+pub fn idle_expiry(name: &str) -> Option<chrono::TimeDelta> {
+    (name == capability::WEB_READ).then(|| chrono::TimeDelta::days(1))
+}
+
 /// The built-ins every new session has.
 pub fn always() -> impl Iterator<Item = &'static str> {
     BUILTINS
@@ -285,6 +303,10 @@ pub fn describe(grant: &Grant) -> String {
             .into(),
         capability::PACKAGES => "Package registries and tool downloads (crates.io, npm, PyPI, Go, GitHub releases, mise, \
                        public container and chart registries and others)."
+            .into(),
+        capability::WEB_READ => "Any public website or API, read only: `GET` and `HEAD` without a body, on ports 443 \
+                   and 80, with no credential of sloppod's (your own headers pass). HTTPS goes through the pod's proxy \
+                   (`HTTPS_PROXY`). Runs out a day after it was last used."
             .into(),
         capability::CODEX => "Codex's API on chatgpt.com, with the first of the owner's ChatGPT logins this grant names.".into(),
         capability::ENDPOINT => "The inference API of the owner's model endpoint this grant names, which the session's model is on, through the runtime with its key; it follows the model.".into(),
@@ -354,7 +376,7 @@ pub fn describe(grant: &Grant) -> String {
             format!("{repo}: push the branch `{branch}`{pull}{exists}, {force}.")
         }
         capability::HOST => format!(
-            "{}, reached directly on ports 443 and 80: uninspected, and without credentials.",
+            "{}, on ports 443 and 80, with any method and without credentials.",
             grant.param("host").unwrap_or("?")
         ),
         capability::WORK => format!(
@@ -416,10 +438,15 @@ mod tests {
         // Every top-level session can start sub-sessions; a sub-session only when its parent allows it (#495).
         assert!(has_part("subsessions", &Part::Spawn));
         assert!(!always_inherited("subsessions"));
-        assert_eq!(offered(|_| false), ["github", "packages", "history"]);
+        assert_eq!(
+            offered(|_| false),
+            ["github", "packages", "history", "web:read"]
+        );
+        assert!(!on_by_default("web:read") && builtin("web:read").unwrap().grantable);
+        assert!(has_part("web:read", &Part::Web) && !has_part("packages", &Part::Web));
         assert_eq!(
             offered(|kind| kind == CHATGPT),
-            ["github", "packages", "history", "codex"]
+            ["github", "packages", "history", "web:read", "codex"]
         );
         assert!(builtin("packages").unwrap().grantable);
         assert!(!builtin("repo").unwrap().grantable && !builtin("memory").unwrap().grantable);
