@@ -111,6 +111,8 @@ pub struct Written {
     pub attributes: Vec<KeyValue>,
     /// What happened meanwhile: name, when, attributes.
     pub events: Vec<(&'static str, DateTime<Utc>, Vec<KeyValue>)>,
+    /// What went wrong, as its status, for one that failed.
+    pub error: Option<String>,
 }
 
 impl Written {
@@ -125,6 +127,7 @@ impl Written {
             end,
             attributes: Vec::new(),
             events: Vec::new(),
+            error: None,
         }
     }
 
@@ -310,11 +313,15 @@ impl Traces {
             .with_attributes([KeyValue::new("sloppod.session.id", session.to_string())])
             .with_links(links)
             .start_with_context(&inner.tracer, &Context::new());
+        let turn = Context::new().with_span(span);
+        let stamp = Arc::new(Mutex::new(Stamp::default()));
+        self.stamp_session(session, &turn, &stamp);
         Turn {
             traces: self.clone(),
             session,
-            turn: Some(Context::new().with_span(span)),
+            turn: Some(turn),
             prompt: None,
+            stamp,
         }
     }
 
@@ -484,6 +491,9 @@ impl Traces {
         for (name, at, attributes) in span.events {
             written.add_event_with_timestamp(name, SystemTime::from(at), attributes);
         }
+        if let Some(error) = span.error {
+            written.set_status(Status::error(error));
+        }
         written.end_with_timestamp(SystemTime::from(span.end));
     }
 
@@ -525,6 +535,35 @@ impl Traces {
         });
     }
 
+    /// Stamps a turn's spans with its session's attributes (kind, agent, model, work items, …), as the spans about the
+    /// session have them: read in the background, as that takes a query, and set on the turn and, once it starts or if
+    /// it has, its prompt.
+    fn stamp_session(&self, session: Uuid, turn: &Context, stamp: &Arc<Mutex<Stamp>>) {
+        let Some(inner) = &self.0 else {
+            return;
+        };
+        let (Some((db, texts)), Ok(runtime)) =
+            (inner.sessions.get(), tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        let (db, texts, turn, stamp) = (db.clone(), texts.clone(), turn.clone(), stamp.clone());
+        runtime.spawn(async move {
+            let attributes: Vec<KeyValue> =
+                crate::telemetry::session_attributes(&db, session, &texts)
+                    .await
+                    .into_iter()
+                    .filter(|(key, _)| key != "sloppod.session.id")
+                    .map(|(key, value)| KeyValue::new(key, value))
+                    .collect();
+            let mut stamp = stamp.lock().unwrap();
+            for context in [Some(&turn), stamp.prompt.as_ref()].into_iter().flatten() {
+                context.span().set_attributes(attributes.clone());
+            }
+            stamp.attributes = Some(attributes);
+        });
+    }
+
     fn running(&self, session: Uuid, turn: &Context, prompt: &Context) {
         if let Some(inner) = &self.0 {
             inner.turns.lock().unwrap().insert(
@@ -559,6 +598,15 @@ pub struct Turn {
     session: Uuid,
     turn: Option<Context>,
     prompt: Option<Context>,
+    stamp: Arc<Mutex<Stamp>>,
+}
+
+/// The session's attributes for a turn's spans, once read, and its prompt span, once started: kept together, so the
+/// prompt gets them whichever comes first.
+#[derive(Default)]
+struct Stamp {
+    attributes: Option<Vec<KeyValue>>,
+    prompt: Option<Context>,
 }
 
 impl Turn {
@@ -569,16 +617,21 @@ impl Turn {
         let (Some(inner), Some(turn)) = (&self.traces.0, &self.turn) else {
             return None;
         };
+        let mut stamp = self.stamp.lock().unwrap();
+        let mut attributes = vec![KeyValue::new(
+            "sloppod.session.id",
+            self.session.to_string(),
+        )];
+        attributes.extend(stamp.attributes.iter().flatten().cloned());
         let span = inner
             .tracer
             .span_builder("sloppod.prompt")
             .with_kind(SpanKind::Client)
-            .with_attributes([KeyValue::new(
-                "sloppod.session.id",
-                self.session.to_string(),
-            )])
+            .with_attributes(attributes)
             .start_with_context(&inner.tracer, turn);
         let prompt = turn.with_span(span);
+        stamp.prompt = Some(prompt.clone());
+        drop(stamp);
         self.traces.running(self.session, turn, &prompt);
         let traceparent = traceparent(&prompt);
         self.prompt = Some(prompt);
@@ -669,6 +722,63 @@ mod tests {
             .iter()
             .find(|span| span.name == name)
             .unwrap_or_else(|| panic!("no {name} span"))
+    }
+
+    fn value_of(span: &SpanData, key: &str) -> Option<String> {
+        span.attributes
+            .iter()
+            .find(|kv| kv.key.as_str() == key)
+            .map(|kv| kv.value.to_string())
+    }
+
+    /// A turn's spans say which session they're of, as the spans about it do: its kind, agent, model and work items,
+    /// read in the background, whether that's done before the prompt starts or after.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_turn_says_which_kind_of_session_agent_and_model_it_is(db: PgPool) {
+        let (session, item) = crate::events::test_util::session_on_an_item(&db).await;
+        let (traces, exporter) = Traces::in_memory();
+        traces.read_sessions_from(db, Arc::new(Texts::default()));
+        for wait in [true, false] {
+            let mut turn = traces.turn(session);
+            if wait {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            turn.send();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(turn);
+        }
+        let spans = exporter.get_finished_spans().unwrap();
+        let stamped: Vec<_> = spans
+            .iter()
+            .filter(|s| s.name == "sloppod.turn" || s.name == "sloppod.prompt")
+            .collect();
+        assert_eq!(stamped.len(), 4);
+        for span in stamped {
+            let attributes: Vec<_> = span
+                .attributes
+                .iter()
+                .filter(|kv| kv.key.as_str() == "sloppod.session.id")
+                .collect();
+            assert_eq!(attributes.len(), 1, "{}: the id once", span.name);
+            assert_eq!(
+                value_of(span, "sloppod.session.kind").as_deref(),
+                Some("work")
+            );
+            assert_eq!(
+                value_of(span, "sloppod.agent").as_deref(),
+                Some("claude-code")
+            );
+            assert_eq!(
+                value_of(span, "sloppod.model").as_deref(),
+                Some("claude-opus")
+            );
+            assert_eq!(
+                value_of(span, "sloppod.work_items"),
+                Some(item.to_string()),
+                "{}",
+                span.name
+            );
+        }
     }
 
     #[test]
