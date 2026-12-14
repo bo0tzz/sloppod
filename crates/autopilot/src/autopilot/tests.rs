@@ -248,6 +248,7 @@ async fn the_controller_leaves_a_held_session_woken_for_its_own_work_up(db: PgPo
         sloppod_db::autopilot::note_held_wake(&db, woken)
             .await
             .unwrap()
+            .is_some()
     );
     for phase in ["starting", "idle"] {
         sqlx::query("update sessions set phase = $2 where id = $1")
@@ -346,6 +347,56 @@ async fn settings_default_until_set_and_only_for_the_owners_graphs(db: PgPool) {
 }
 
 #[test]
+fn a_failed_listing_of_the_apps_repositories_starts_no_session() {
+    let wanted = ["o/a".to_owned(), "o/b".to_owned()];
+    let listing = || Ok(vec!["O/B".to_owned(), "o/a".to_owned()]);
+    // A listing that fails is an error, which `launch` returns before it starts anything; the next pass tries again.
+    let failed = starting_repos(Err(anyhow::anyhow!("403")), &[], &wanted, true, "item x");
+    assert!(failed.is_err());
+    // An item's first that's reachable, as GitHub spells it; a digest's every one.
+    assert_eq!(
+        starting_repos(listing(), &[], &wanted, true, "item x").unwrap(),
+        ["o/a"]
+    );
+    assert_eq!(
+        starting_repos(listing(), &[], &wanted[1..], true, "item x").unwrap(),
+        ["O/B"]
+    );
+    assert_eq!(
+        starting_repos(listing(), &[], &wanted, false, "run x").unwrap(),
+        ["o/a", "O/B"]
+    );
+    // Reaching none of them, or wanting none, starts without one (ADR 1).
+    assert!(
+        starting_repos(Ok(vec!["o/c".into()]), &[], &wanted, true, "item x")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        starting_repos(listing(), &[], &[], true, "item x")
+            .unwrap()
+            .is_empty()
+    );
+    // A repository the settings grant with a token is had without the App: a failed listing starts with it.
+    let by_token = ["O/B".to_owned()];
+    assert_eq!(
+        starting_repos(
+            Err(anyhow::anyhow!("403")),
+            &by_token,
+            &wanted,
+            true,
+            "item x"
+        )
+        .unwrap(),
+        ["O/B"]
+    );
+    assert_eq!(
+        starting_repos(Ok(vec![]), &by_token, &wanted, true, "item x").unwrap(),
+        ["O/B"]
+    );
+}
+
+#[test]
 fn a_runs_session_starts_with_its_items_repository_the_settings_grants_and_track_on_the_graph() {
     let graph = Uuid::now_v7();
     let other = Uuid::now_v7();
@@ -383,6 +434,28 @@ fn a_runs_session_starts_with_its_items_repository_the_settings_grants_and_track
             format!(r#"work {{"graph":"{graph}","level":"track"}}"#),
         ]
     );
+
+    // A repository the settings grant with a token or named branches starts with that grant, first, as GitHub spells it.
+    let token = Uuid::now_v7().to_string();
+    let configured = vec![StartingGrant {
+        capability: "repo".into(),
+        params: json!({"repo": "Bo0tzz/Sloppod", "branches": "named"}),
+        credential: Some(token.clone()),
+    }];
+    let wanted = starting_set(
+        &["bo0tzz/sloppod".to_owned()],
+        &["github"],
+        &configured,
+        graph,
+        "track",
+    );
+    assert_eq!(wanted.len(), 3);
+    assert_eq!(wanted[0].capability, "repo");
+    assert_eq!(
+        wanted[0].params,
+        json!({"repo": "bo0tzz/sloppod", "branches": "named"})
+    );
+    assert_eq!(wanted[0].credential.as_deref(), Some(token.as_str()));
 }
 
 #[test]
@@ -1043,7 +1116,7 @@ async fn a_run_is_suggested_when_the_weekly_reset_is_near_and_enough_is_left(db:
 
     // With one: over the week, the five-hour window rose 100% and the week 10% in 10 hours of a session holding a
     // slot, with no spend to fit, so a five-hour window is a tenth of the week, and three sessions fill one.
-    use pace::tests::{query_api, series};
+    use pace::test_util::{query_api, series};
     let id = account.to_string();
     let window = |name: &str| json!({"__name__": "sloppod_quota_utilization_ratio", "sloppod_credential_id": id, "sloppod_quota_window": name});
     let base = query_api(vec![
@@ -1691,8 +1764,8 @@ async fn passes_in_the_same_minute_count_it_once(db: PgPool) {
     assert_eq!(seconds, 120);
 }
 
-/// Two passes that both find a run's digest due start one digest session, and one that failed isn't tried again
-/// (ADR 38).
+/// Two passes that both find a run's digest due start one digest session, one held up by GitHub is tried again, and one
+/// that failed isn't (ADR 38).
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
 async fn two_passes_start_one_digest(db: PgPool) {
     let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
@@ -1704,6 +1777,17 @@ async fn two_passes_start_one_digest(db: PgPool) {
     let (taken, lost) = if took_a { (a, b) } else { (b, a) };
     assert_eq!(reread(&db, &run).await.digest_session, Some(taken));
     assert!(!digest::take(&db, run.id, Uuid::now_v7()).await.unwrap());
+
+    // One that GitHub's listing held up is let go without an error, so it's taken again; another's isn't let go.
+    digest::release(&db, run.id, lost).await.unwrap();
+    assert_eq!(reread(&db, &run).await.digest_session, Some(taken));
+    digest::release(&db, run.id, taken).await.unwrap();
+    let after = reread(&db, &run).await;
+    assert_eq!(after.digest_session, None);
+    assert_eq!(after.digest_error, None);
+    let again = Uuid::now_v7();
+    assert!(digest::take(&db, run.id, again).await.unwrap());
+    let taken = again;
 
     // The loser's failure, if it had one, doesn't touch the winner's.
     digest::failed(&db, run.id, lost, "no").await.unwrap();

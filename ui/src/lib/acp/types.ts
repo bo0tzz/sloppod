@@ -6,7 +6,7 @@ export type ContentBlock =
   | ({ type: 'text'; text: string } & Meta)
   | ({ type: 'image'; data: string; mimeType: string; uri?: string | null } & Meta)
   | ({ type: 'audio'; data: string; mimeType: string } & Meta)
-  | ({ type: 'resource_link'; uri: string; name: string; title?: string | null } & Meta)
+  | ({ type: 'resource_link'; uri: string; name: string; title?: string | null; mimeType?: string | null; size?: number | null } & Meta)
   | ({ type: 'resource'; resource: { uri: string; text?: string; blob?: string; mimeType?: string | null } } & Meta);
 
 export type ContentChunk = { content: ContentBlock; messageId?: string | null } & Meta;

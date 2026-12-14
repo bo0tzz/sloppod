@@ -5,8 +5,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use sloppod_contracts::{
-    Error, Followed, Manifest, ProposalKind, RepoGrant, Result, ReviewSubject, SessionContext,
-    ToolSpec,
+    Error, Followed, Manifest, ProposalKind, Repinned, RepoGrant, Result, ReviewSubject,
+    SessionContext, ToolSpec,
 };
 
 use super::{branch_detail, err, head_branch, target_repo};
@@ -42,6 +42,48 @@ impl PullRequest {
     /// What reads the comparison and opens the PR: the identity the session acts with on `repo` (ADR 29).
     async fn app(&self, session: &SessionContext, repo: &str) -> Result<Arc<GitHubApp>> {
         super::github_for(&self.credentials, session, repo).await
+    }
+
+    /// The payload a human reviews, pinned where its branch is now, or why it can't be.
+    async fn pin(
+        &self,
+        session: &SessionContext,
+        arguments: Value,
+    ) -> Result<std::result::Result<Value, Unpinned>> {
+        let RepoGrant { repo, .. } = target_repo(session, arguments["repo"].as_str())?;
+        let head = head_branch(session, repo, arguments["head"].as_str())?;
+        if arguments["auto_merge"].as_bool() == Some(true)
+            && let Some(why) = granted_head(session, repo, head)
+        {
+            return Err(Error::new(why));
+        }
+        let app = self.app(session, repo).await?;
+        let title = arguments["title"].as_str().filter(|t| !t.trim().is_empty());
+        let Some(title) = title else {
+            return Err(Error::new("a title is required"));
+        };
+        let default = app.default_branch(repo).await.map_err(err)?;
+        let base = arguments["base"].as_str().unwrap_or(&default).to_owned();
+        let base = super::current_base(&app, session, repo, base).await?;
+        let head_sha = match pin_layers(&app, repo, &base, &[head.to_owned()]).await? {
+            Ok(pins) => pins.into_iter().next().unwrap_or_default(),
+            Err(unpinned) => return Ok(Err(unpinned)),
+        };
+        let payload = json!({
+            "repo": repo,
+            "base": base,
+            "default_branch": default,
+            "head": head,
+            "head_sha": head_sha,
+            "title": title,
+            "body": arguments["body"].as_str().unwrap_or_default(),
+            "draft": arguments["draft"].as_bool().unwrap_or(false),
+        });
+        edit_pull_request(
+            &payload,
+            &json!({"auto_merge": arguments["auto_merge"].as_bool().unwrap_or(false)}),
+        )
+        .map(Ok)
     }
 }
 
@@ -113,41 +155,21 @@ impl ProposalKind for PullRequest {
     }
 
     async fn prepare(&self, session: &SessionContext, arguments: Value) -> Result<Value> {
-        let RepoGrant { repo, .. } = target_repo(session, arguments["repo"].as_str())?;
-        let head = head_branch(session, repo, arguments["head"].as_str())?;
-        if arguments["auto_merge"].as_bool() == Some(true)
-            && let Some(why) = granted_head(session, repo, head)
-        {
-            return Err(Error::new(why));
-        }
-        let app = self.app(session, repo).await?;
-        let title = arguments["title"].as_str().filter(|t| !t.trim().is_empty());
-        let Some(title) = title else {
-            return Err(Error::new("a title is required"));
-        };
-        let default = app.default_branch(repo).await.map_err(err)?;
-        let base = arguments["base"].as_str().unwrap_or(&default).to_owned();
-        let base = super::current_base(&app, session, repo, base).await?;
-        let comparison = app.compare(repo, &base, head).await.map_err(err)?;
-        if comparison.ahead_by == 0 {
-            return Err(Error::new(format!(
-                "`{head}` has no commits that aren't on `{base}`; commit and `git push origin HEAD:{head}` first"
-            )));
-        }
-        let payload = json!({
-            "repo": repo,
-            "base": base,
-            "default_branch": default,
-            "head": head,
-            "head_sha": comparison.head_sha,
-            "title": title,
-            "body": arguments["body"].as_str().unwrap_or_default(),
-            "draft": arguments["draft"].as_bool().unwrap_or(false),
-        });
-        edit_pull_request(
-            &payload,
-            &json!({"auto_merge": arguments["auto_merge"].as_bool().unwrap_or(false)}),
-        )
+        self.pin(session, arguments).await?.map_err(|unpinned| {
+            Error::new(match unpinned {
+                Unpinned::Empty { head, onto } => format!(
+                    "`{head}` has no commits that aren't on `{onto}`; commit and `git push origin HEAD:{head}` first"
+                ),
+                Unpinned::Unstacked(why) => why,
+            })
+        })
+    }
+
+    async fn prepare_again(&self, session: &SessionContext, payload: Value) -> Result<Repinned> {
+        Ok(match self.pin(session, payload).await? {
+            Ok(payload) => Repinned::Pinned(payload),
+            Err(unpinned) => Repinned::Held(unpinned.held(true)),
+        })
     }
 
     fn proposed_note(&self, payload: &Value) -> Option<String> {
@@ -167,6 +189,7 @@ impl ProposalKind for PullRequest {
         branch_detail(&*self.app(session, repo).await?, payload).await
     }
 
+    /// Its base merging is followed here; a push to it, or its branch emptied, by `prepare_again`.
     async fn follow(&self, session: &SessionContext, payload: &Value) -> Result<Option<Followed>> {
         let repo = payload["repo"].as_str().unwrap_or_default();
         let (Some(base), Some(head), Some(head_sha)) = (
@@ -178,7 +201,7 @@ impl ProposalKind for PullRequest {
         };
         let app = self.app(session, repo).await?;
         let Some(followed) = follow_base(&app, repo, base, head, head_sha).await? else {
-            return emptied(&app, repo, payload, base, &[head]).await;
+            return Ok(None);
         };
         if let Some(conflict) = followed.conflict {
             return Ok(Some(conflicting(
@@ -188,17 +211,23 @@ impl ProposalKind for PullRequest {
                 conflict,
             )));
         }
-        if let Some(mut held) = emptied(&app, repo, payload, &followed.base, &[head]).await? {
-            held.note = format!("{}; {}", followed.note, held.note);
-            return Ok(Some(held));
-        }
         let mut arguments = payload.clone();
         arguments["base"] = json!(followed.base);
-        let payload = self.prepare(session, arguments).await?;
+        let payload_now = match self.pin(session, arguments).await? {
+            Ok(pinned) => pinned,
+            Err(unpinned) => {
+                return Ok(Some(held_after(
+                    payload,
+                    &followed.note,
+                    unpinned.held(true),
+                )));
+            }
+        };
         // A push since the comparison is a change nobody has looked at.
-        let same_change = followed.same_change && payload["head_sha"] == followed.head_sha.as_str();
+        let same_change =
+            followed.same_change && payload_now["head_sha"] == followed.head_sha.as_str();
         Ok(Some(Followed {
-            payload,
+            payload: payload_now,
             note: followed.note,
             same_change,
             conflict: None,
@@ -357,6 +386,68 @@ impl Stack {
     async fn app(&self, session: &SessionContext, repo: &str) -> Result<Arc<GitHubApp>> {
         super::github_for(&self.credentials, session, repo).await
     }
+
+    /// The payload a human reviews, every layer pinned where its branch is now, or why they can't be.
+    async fn pin(
+        &self,
+        session: &SessionContext,
+        arguments: Value,
+    ) -> Result<std::result::Result<Value, Unpinned>> {
+        let RepoGrant { repo, .. } = target_repo(session, arguments["repo"].as_str())?;
+        let requested = stack_layers(&arguments);
+        if requested.len() < 2 {
+            return Err(Error::new(
+                "a stack has at least two pull requests; propose a single one with propose_pull_request",
+            ));
+        }
+        let app = self.app(session, repo).await?;
+        let base = match arguments["base"].as_str() {
+            Some(base) => base.to_owned(),
+            None => app.default_branch(repo).await.map_err(err)?,
+        };
+        let base = super::current_base(&app, session, repo, base).await?;
+        let mut heads: Vec<String> = Vec::new();
+        for requested in requested {
+            let head = head_branch(session, repo, requested["head"].as_str())?.to_owned();
+            if arguments["auto_merge"].as_bool() == Some(true)
+                && let Some(why) = granted_head(session, repo, &head)
+            {
+                return Err(Error::new(why));
+            }
+            if head == base || heads.contains(&head) {
+                return Err(Error::new(format!("`{head}` is in the stack twice")));
+            }
+            heads.push(head);
+        }
+        let pins = match pin_layers(&app, repo, &base, &heads).await? {
+            Ok(pins) => pins,
+            Err(unpinned) => return Ok(Err(unpinned)),
+        };
+        let mut onto = base.as_str();
+        let mut layers = Vec::new();
+        for ((requested, head), head_sha) in requested.iter().zip(&heads).zip(pins) {
+            layers.push(edit_pull_request(
+                &json!({
+                    "head": head,
+                    "base": onto,
+                    "head_sha": head_sha,
+                    "draft": requested["draft"].as_bool().unwrap_or(false),
+                }),
+                &json!({"title": requested["title"], "body": requested["body"].as_str().unwrap_or_default()}),
+            )?);
+            onto = head;
+        }
+        let payload = json!({
+            "repo": repo,
+            "base": base,
+            "pull_requests": layers,
+        });
+        edit_stack(
+            &payload,
+            &json!({"auto_merge": arguments["auto_merge"].as_bool().unwrap_or(false)}),
+        )
+        .map(Ok)
+    }
 }
 
 /// The files a change from `base` to the commit `head_sha` touches, from the same diff its fingerprint is taken from.
@@ -411,67 +502,72 @@ fn conflicting(payload: &Value, base: String, note: String, conflict: String) ->
     }
 }
 
-/// A proposal of `heads` (a stack's, bottom first, each onto the one below and the first onto `base`) where one has
-/// nothing left that isn't on what it's onto: preparing it again would fail at every look, so it's held for its author,
-/// told which branch it is.
-async fn emptied(
-    app: &GitHubApp,
-    repo: &str,
-    payload: &Value,
-    base: &str,
-    heads: &[&str],
-) -> Result<Option<Followed>> {
-    let mut onto = base;
-    for &head in heads {
-        if app.compare(repo, onto, head).await.map_err(err)?.ahead_by == 0 {
-            let what = if heads.len() == 1 {
-                "there's nothing left to propose; withdraw it"
-            } else {
-                "it has nothing to add to the stack; take it out (withdraw and propose the stack again) or commit to it"
-            };
-            let why =
-                format!("`{head}` has no commits that aren't on `{onto}` any more, so {what}");
-            return Ok(Some(Followed {
-                payload: payload.clone(),
-                note: why.clone(),
-                same_change: false,
-                conflict: None,
-                held: Some(why),
-            }));
-        }
-        onto = head;
-    }
-    Ok(None)
+/// Why branches proposed together couldn't be pinned where they are now.
+#[derive(Debug, PartialEq)]
+enum Unpinned {
+    /// `head` has no commits that aren't on `onto`, what it's proposed onto.
+    Empty { head: String, onto: String },
+    /// They're out of step, as `unstacked` says.
+    Unstacked(String),
 }
 
-/// A stack whose branches moved out of step, a lower one before the ones above it were restacked on it: preparing it
-/// again would fail, and approving it as it was would too, so it's held for its author. `None` while its branches are
-/// where it pins them, or in step, for following them to prepare it again.
-async fn held_mid_restack(
+impl Unpinned {
+    /// Why it's held for its author when it's followed: following it again would only find the same.
+    fn held(self, single: bool) -> String {
+        match self {
+            Unpinned::Empty { head, onto } => {
+                let what = if single {
+                    "there's nothing left to propose; withdraw it"
+                } else {
+                    "it has nothing to add to the stack; take it out (withdraw and propose the stack again) or commit to it"
+                };
+                format!("`{head}` has no commits that aren't on `{onto}` any more, so {what}")
+            }
+            Unpinned::Unstacked(why) => why,
+        }
+    }
+}
+
+/// Pins `heads`, bottom first, each onto the one below and the first onto `base`: the commit each is at, from one
+/// comparison per branch, or why they can't be pinned. Proposing, following a push and following a merged base all
+/// look through this, once per look.
+async fn pin_layers(
     app: &GitHubApp,
     repo: &str,
-    payload: &Value,
-) -> Result<Option<Followed>> {
-    let mut now = Vec::new();
-    for layer in stack_layers(payload) {
-        let head = layer["head"].as_str().unwrap_or_default();
-        let sha = app.branch_sha(repo, head).await.map_err(err)?;
-        now.push(json!({"head": head, "head_sha": sha}));
+    base: &str,
+    heads: &[String],
+) -> Result<std::result::Result<Vec<String>, Unpinned>> {
+    let mut onto = base;
+    let mut layers = Vec::new();
+    for head in heads {
+        let comparison = app.compare(repo, onto, head).await.map_err(err)?;
+        if comparison.ahead_by == 0 {
+            return Ok(Err(Unpinned::Empty {
+                head: head.clone(),
+                onto: onto.to_owned(),
+            }));
+        }
+        layers.push(json!({"head": head, "head_sha": comparison.head_sha}));
+        onto = head;
     }
-    let moved = stack_layers(payload)
+    if let Some(why) = unstacked(app, repo, &layers).await? {
+        return Ok(Err(Unpinned::Unstacked(why)));
+    }
+    Ok(Ok(layers
         .iter()
-        .zip(&now)
-        .any(|(was, now)| was["head_sha"] != now["head_sha"]);
-    if !moved {
-        return Ok(None);
-    }
-    Ok(unstacked(app, repo, &now).await?.map(|why| Followed {
+        .map(|l| l["head_sha"].as_str().unwrap_or_default().to_owned())
+        .collect()))
+}
+
+/// A proposal followed onto a new base that couldn't be pinned there: held for its author on what it was, told both.
+fn held_after(payload: &Value, followed: &str, why: String) -> Followed {
+    Followed {
         payload: payload.clone(),
-        note: format!("its branches moved out of step: {why}"),
+        note: format!("{followed}; {why}"),
         same_change: false,
         conflict: None,
         held: Some(why),
-    }))
+    }
 }
 
 pub(super) fn stack_layers(payload: &Value) -> &[Value] {
@@ -479,14 +575,6 @@ pub(super) fn stack_layers(payload: &Value) -> &[Value] {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default()
-}
-
-/// A stack's branches, bottom first.
-fn stack_heads(payload: &Value) -> Vec<&str> {
-    stack_layers(payload)
-        .iter()
-        .map(|layer| layer["head"].as_str().unwrap_or_default())
-        .collect()
 }
 
 /// The whole stack at once: from its base to the top branch, with every layer's title and description.
@@ -625,61 +713,24 @@ impl ProposalKind for Stack {
     }
 
     async fn prepare(&self, session: &SessionContext, arguments: Value) -> Result<Value> {
-        let RepoGrant { repo, .. } = target_repo(session, arguments["repo"].as_str())?;
-        let requested = stack_layers(&arguments);
-        if requested.len() < 2 {
-            return Err(Error::new(
-                "a stack has at least two pull requests; propose a single one with propose_pull_request",
-            ));
-        }
-        let app = self.app(session, repo).await?;
-        let mut base = match arguments["base"].as_str() {
-            Some(base) => base.to_owned(),
-            None => app.default_branch(repo).await.map_err(err)?,
-        };
-        base = super::current_base(&app, session, repo, base).await?;
-        let bottom = base.clone();
-        let mut layers = Vec::new();
-        for requested in requested {
-            let head = head_branch(session, repo, requested["head"].as_str())?.to_owned();
-            if arguments["auto_merge"].as_bool() == Some(true)
-                && let Some(why) = granted_head(session, repo, &head)
-            {
-                return Err(Error::new(why));
-            }
-            if head == base || layers.iter().any(|l: &Value| l["head"] == head.as_str()) {
-                return Err(Error::new(format!("`{head}` is in the stack twice")));
-            }
-            let comparison = app.compare(repo, &base, &head).await.map_err(err)?;
-            if comparison.ahead_by == 0 {
-                return Err(Error::new(format!(
-                    "`{head}` has no commits that aren't on `{base}`; commit and push it first"
-                )));
-            }
-            let layer = edit_pull_request(
-                &json!({
-                    "head": head,
-                    "base": base,
-                    "head_sha": comparison.head_sha,
-                    "draft": requested["draft"].as_bool().unwrap_or(false),
-                }),
-                &json!({"title": requested["title"], "body": requested["body"].as_str().unwrap_or_default()}),
-            )?;
-            base = head;
-            layers.push(layer);
-        }
-        if let Some(why) = unstacked(&app, repo, &layers).await? {
-            return Err(Error::new(why));
-        }
-        let payload = json!({
-            "repo": repo,
-            "base": bottom,
-            "pull_requests": layers,
-        });
-        edit_stack(
-            &payload,
-            &json!({"auto_merge": arguments["auto_merge"].as_bool().unwrap_or(false)}),
-        )
+        self.pin(session, arguments).await?.map_err(|unpinned| {
+            Error::new(match unpinned {
+                Unpinned::Empty { head, onto } => format!(
+                    "`{head}` has no commits that aren't on `{onto}`; commit and push it first"
+                ),
+                Unpinned::Unstacked(why) => why,
+            })
+        })
+    }
+
+    /// A stack whose branch emptied, or whose branches moved out of step (a lower one before the ones above it were
+    /// restacked on it), is held for its author: preparing it again would fail at every look, and approving it as it
+    /// was would too.
+    async fn prepare_again(&self, session: &SessionContext, payload: Value) -> Result<Repinned> {
+        Ok(match self.pin(session, payload).await? {
+            Ok(payload) => Repinned::Pinned(payload),
+            Err(unpinned) => Repinned::Held(unpinned.held(false)),
+        })
     }
 
     async fn detail(&self, session: &SessionContext, payload: &Value) -> Result<Value> {
@@ -703,7 +754,8 @@ impl ProposalKind for Stack {
         Ok(json!({"layers": layers}))
     }
 
-    /// Only the bottom pull request's base can merge before the stack is opened; the layers above stay on theirs.
+    /// Only the bottom pull request's base can merge before the stack is opened; the layers above stay on theirs. That
+    /// is followed here; a push to any layer, a layer emptied or layers out of step, by `prepare_again`.
     async fn follow(&self, session: &SessionContext, payload: &Value) -> Result<Option<Followed>> {
         let repo = payload["repo"].as_str().unwrap_or_default();
         let layers = stack_layers(payload);
@@ -720,10 +772,7 @@ impl ProposalKind for Stack {
         )
         .await?
         else {
-            if let Some(held) = held_mid_restack(&app, repo, payload).await? {
-                return Ok(Some(held));
-            }
-            return emptied(&app, repo, payload, base, &stack_heads(payload)).await;
+            return Ok(None);
         };
         if let Some(conflict) = followed.conflict {
             return Ok(Some(conflicting(
@@ -733,20 +782,19 @@ impl ProposalKind for Stack {
                 conflict,
             )));
         }
-        // After a squash the new base is merged into the bottom branch, which the ones above it don't have yet.
-        if let Some(mut held) = held_mid_restack(&app, repo, payload).await? {
-            held.note = format!("{}; {}", followed.note, held.note);
-            return Ok(Some(held));
-        }
-        if let Some(mut held) =
-            emptied(&app, repo, payload, &followed.base, &stack_heads(payload)).await?
-        {
-            held.note = format!("{}; {}", followed.note, held.note);
-            return Ok(Some(held));
-        }
         let mut arguments = payload.clone();
         arguments["base"] = json!(followed.base);
-        let prepared = self.prepare(session, arguments).await?;
+        // After a squash the new base is merged into the bottom branch, which the ones above it don't have yet.
+        let prepared = match self.pin(session, arguments).await? {
+            Ok(prepared) => prepared,
+            Err(unpinned) => {
+                return Ok(Some(held_after(
+                    payload,
+                    &followed.note,
+                    unpinned.held(false),
+                )));
+            }
+        };
         let same_change = followed.same_change && pins_held(payload, &prepared, &followed.head_sha);
         Ok(Some(Followed {
             payload: prepared,
@@ -1079,8 +1127,10 @@ async fn conflict_with_base(
 pub enum Landing {
     /// Still onto another branch.
     Waiting,
-    /// Merged, closed, or set to merge by someone else: nothing left to do.
+    /// Merged or closed: nothing left to do.
     Gone,
+    /// Open and set to merge already: by someone else, or by a worker of the watch that didn't get to tell it.
+    AutoMerging,
     /// On the default branch with the change that was reviewed, and now set to merge. `note` says what moved, and
     /// `merged_in` whether that took a merge into the session's branch, which it has to pull.
     Merging { note: String, merged_in: bool },
@@ -1088,10 +1138,62 @@ pub enum Landing {
     Off { note: String, why: String },
 }
 
+/// What [`look`] found of a pull request waiting to be on the default branch to merge: settled, or ready to be set to
+/// merge, which [`Ready::enable`] does.
+#[derive(Debug, PartialEq)]
+pub enum Look {
+    Settled(Landing),
+    Ready(Ready),
+}
+
+/// A pull request on the default branch with the change that was reviewed, not yet set to merge. `note` says what
+/// moved, and `merged_in` whether that took a merge into the session's branch, as [`Landing::Merging`] says.
+#[derive(Debug, PartialEq)]
+pub struct Ready {
+    pub note: String,
+    pub merged_in: bool,
+    node_id: String,
+    head: String,
+    tip: String,
+    since: chrono::DateTime<chrono::Utc>,
+}
+
+impl Ready {
+    /// Sets it to merge, held back by a push to its head that may still be landing
+    /// (`GitHubApp::enable_auto_merge_held`).
+    pub async fn enable(self, app: &GitHubApp, repo: &str, pushes: &dyn PushLog) -> Landing {
+        let held = app
+            .enable_auto_merge_held(
+                repo,
+                &self.node_id,
+                &[(&self.head, &self.tip)],
+                &self.tip,
+                pushes,
+                self.since,
+                false,
+            )
+            .await;
+        match held {
+            Ok(Held::Enabled) => Landing::Merging {
+                note: self.note,
+                merged_in: self.merged_in,
+            },
+            // A push to its head may still land, or did meanwhile: it's checked again later, as it then is.
+            Ok(Held::Unsettled(_)) => Landing::Waiting,
+            // Not asked for (`merge_if_clean` is false), and merged either way: nothing left to do.
+            Ok(Held::Merged) => Landing::Gone,
+            Err(e) => Landing::Off {
+                note: self.note,
+                why: format!("it couldn't be set to merge ({e:#})"),
+            },
+        }
+    }
+}
+
 /// Sets pull request `number`, opened from `payload` onto another branch, to merge once GitHub has moved it onto the
-/// default branch, if its change is still the one reviewed: `reviewed`, the fingerprint of its diff as opened. Its
-/// old base is followed as an undecided proposal's is, so after a squash the default branch is merged into its head.
-/// A push to its head that may still be landing holds it back until a later check (`GitHubApp::enable_auto_merge_held`).
+/// default branch, if its change is still the one reviewed: [`look`], then [`Ready::enable`], as the watch does with
+/// what it tells kept in between.
+#[cfg(test)]
 pub async fn land(
     app: &GitHubApp,
     repo: &str,
@@ -1100,14 +1202,37 @@ pub async fn land(
     reviewed: Option<&str>,
     pushes: &dyn PushLog,
 ) -> Result<Landing> {
+    Ok(
+        match look(app, repo, number, payload, reviewed, pushes).await? {
+            Look::Settled(landing) => landing,
+            Look::Ready(ready) => ready.enable(app, repo, pushes).await,
+        },
+    )
+}
+
+/// Looks at pull request `number`, opened from `payload` onto another branch, without setting it to merge: whether
+/// GitHub has moved it onto the default branch, and if so whether its change is still the one reviewed, `reviewed` being
+/// the fingerprint of its diff as opened. Its old base is followed as an undecided proposal's is, so after a squash the
+/// default branch is merged into its head: the one thing it writes.
+pub async fn look(
+    app: &GitHubApp,
+    repo: &str,
+    number: u64,
+    payload: &Value,
+    reviewed: Option<&str>,
+    pushes: &dyn PushLog,
+) -> Result<Look> {
     let since = pushes.mark().await.map_err(err)?;
     let pull = app.pull(repo, number).await.map_err(err)?;
-    if pull["state"] != "open" || !pull["auto_merge"].is_null() {
-        return Ok(Landing::Gone);
+    if pull["state"] != "open" {
+        return Ok(Look::Settled(Landing::Gone));
+    }
+    if !pull["auto_merge"].is_null() {
+        return Ok(Look::Settled(Landing::AutoMerging));
     }
     let default = app.default_branch(repo).await.map_err(err)?;
     if pull["base"]["ref"] != default.as_str() {
-        return Ok(Landing::Waiting);
+        return Ok(Look::Settled(Landing::Waiting));
     }
     let field = |key: &str| payload[key].as_str().unwrap_or_default();
     let current = pull["head"]["sha"].as_str().unwrap_or_default();
@@ -1129,36 +1254,21 @@ pub async fn land(
         }
     };
     if !same_change {
-        return Ok(Landing::Off {
+        return Ok(Look::Settled(Landing::Off {
             note,
             why: "the change it makes isn't the one that was reviewed".into(),
-        });
+        }));
     }
-    let held = app
-        .enable_auto_merge_held(
-            repo,
-            pull["node_id"].as_str().unwrap_or_default(),
-            &[(field("head"), &tip)],
-            &tip,
-            pushes,
-            since,
-            false,
-        )
-        .await;
-    match held {
-        Ok(Held::Enabled) => Ok(Landing::Merging {
-            note,
-            merged_in: tip != current,
-        }),
-        // A push to its head may still land, or did meanwhile: it's checked again later, as it then is.
-        Ok(Held::Unsettled(_)) => Ok(Landing::Waiting),
-        // Not asked for (`merge_if_clean` is false), and merged either way: nothing left to do.
-        Ok(Held::Merged) => Ok(Landing::Gone),
-        Err(e) => Ok(Landing::Off {
-            note,
-            why: format!("it couldn't be set to merge ({e:#})"),
-        }),
-    }
+    Ok(Look::Ready(Ready {
+        note,
+        // Against the head it was opened at, not the one read now: a worker that merged into it and stopped before
+        // telling leaves the merge there for the next to read, and the session has to pull it all the same.
+        merged_in: tip != field("head_sha"),
+        node_id: pull["node_id"].as_str().unwrap_or_default().to_owned(),
+        head: field("head").to_owned(),
+        tip,
+        since,
+    }))
 }
 
 fn edit_pull_request(payload: &Value, edits: &Value) -> Result<Value> {
@@ -1274,6 +1384,123 @@ mod tests {
             edit_stack(&drafted, &json!({"auto_merge": true})).unwrap()["auto_merge"],
             false
         );
+    }
+
+    /// Pinning a stack's layers where they are, from a fake GitHub where `main` is at `c0`, `a` at `a1` and `b`, the
+    /// layer above it, at `b1`.
+    mod pinning {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        use axum::extract::{Path, State};
+        use axum::http::HeaderMap;
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::get;
+        use axum::{Json, Router};
+
+        use super::*;
+
+        struct Fake {
+            branches: HashMap<&'static str, &'static str>,
+            /// What GitHub answers for a comparison, by its range: `ahead_by` for `onto...head`, `status` for
+            /// `sha...sha`, which asks whether the second has the first.
+            compared: HashMap<&'static str, Value>,
+            /// The ranges compared as JSON, in order.
+            asked: Mutex<Vec<String>>,
+        }
+
+        type Shared = State<Arc<Fake>>;
+
+        async fn commit(
+            State(fake): Shared,
+            Path((_, _, name)): Path<(String, String, String)>,
+        ) -> Json<Value> {
+            Json(json!({"sha": fake.branches[name.as_str()]}))
+        }
+
+        async fn compare(
+            State(fake): Shared,
+            Path((_, _, range)): Path<(String, String, String)>,
+            headers: HeaderMap,
+        ) -> Response {
+            if headers["accept"] == "application/vnd.github.diff" {
+                return "diff --git a/f b/f\n+f\n".into_response();
+            }
+            fake.asked.lock().unwrap().push(range.clone());
+            Json(fake.compared[range.as_str()].clone()).into_response()
+        }
+
+        /// GitHub where `b` has one commit on `a`, `b_on_a` says whether it has `a`'s latest commit, and `a` has
+        /// one on `main`.
+        async fn pin(
+            b_ahead: u64,
+            b_on_a: &str,
+        ) -> (Arc<Fake>, std::result::Result<Vec<String>, Unpinned>) {
+            let fake = Arc::new(Fake {
+                branches: HashMap::from([("main", "c0"), ("a", "a1"), ("b", "b1")]),
+                compared: HashMap::from([
+                    ("main...a", json!({"ahead_by": 1})),
+                    ("a...b", json!({"ahead_by": b_ahead})),
+                    ("a1...b1", json!({"status": b_on_a})),
+                ]),
+                asked: Mutex::default(),
+            });
+            let router = Router::new()
+                .route("/repos/{owner}/{name}/commits/{*reference}", get(commit))
+                .route("/repos/{owner}/{name}/compare/{*range}", get(compare))
+                .with_state(fake.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, router).await });
+            let app = GitHubApp::for_user_with_api(&api, "token".into(), "octo".into()).unwrap();
+            let pinned = pin_layers(&app, "o/r", "main", &["a".into(), "b".into()])
+                .await
+                .unwrap();
+            (fake, pinned)
+        }
+
+        #[tokio::test]
+        async fn each_layer_is_compared_once() {
+            let (fake, pinned) = pin(1, "ahead").await;
+            assert_eq!(pinned, Ok(vec!["a1".to_owned(), "b1".to_owned()]));
+            assert_eq!(
+                *fake.asked.lock().unwrap(),
+                ["main...a", "a...b", "a1...b1"]
+            );
+        }
+
+        #[tokio::test]
+        async fn an_empty_layer_is_held_for_its_author() {
+            let (fake, pinned) = pin(0, "ahead").await;
+            let unpinned = pinned.unwrap_err();
+            assert_eq!(
+                unpinned,
+                Unpinned::Empty {
+                    head: "b".into(),
+                    onto: "a".into()
+                }
+            );
+            assert_eq!(*fake.asked.lock().unwrap(), ["main...a", "a...b"]);
+            assert!(unpinned.held(false).starts_with(
+                "`b` has no commits that aren't on `a` any more, so it has nothing to add"
+            ));
+        }
+
+        #[tokio::test]
+        async fn a_layer_out_of_step_is_held_for_its_author() {
+            let (fake, pinned) = pin(1, "diverged").await;
+            let Err(Unpinned::Unstacked(why)) = pinned else {
+                panic!("pinned out of step: {pinned:?}");
+            };
+            assert!(
+                why.starts_with("`b` doesn't have the latest commit of `a`"),
+                "{why}"
+            );
+            assert_eq!(
+                *fake.asked.lock().unwrap(),
+                ["main...a", "a...b", "a1...b1"]
+            );
+        }
     }
 
     /// A fake GitHub where `sloppod/a-one` merged into `main` as #7, at `a1`, and is gone, and `sloppod/a-two`, at

@@ -82,6 +82,7 @@ pub enum Refusal {
 /// `work` grant of one of their graphs at a level, or one of their own definitions (`defined`, when it's been found
 /// already). Held already is refused: for `work`, at that level or higher. A `host` is checked by [`direct_host`]
 /// against `reserved`, the hosts a request policy handles.
+#[allow(clippy::too_many_arguments)]
 pub async fn to_give(
     db: &sqlx::PgPool,
     owner: &str,
@@ -90,6 +91,7 @@ pub async fn to_give(
     params: &Value,
     defined: Option<crate::definitions::Definition>,
     reserved: &[String],
+    kube: &sloppod_base::kube_access::KubeAccess,
 ) -> anyhow::Result<Result<Giving, Refusal>> {
     let defined = match defined {
         Some(definition) => Some(definition),
@@ -111,6 +113,10 @@ pub async fn to_give(
         },
         (None, capability::BRANCH) => match branch_grant(session, params) {
             Ok(grant) => grant,
+            Err(why) => return Ok(Err(Refusal::Invalid(why))),
+        },
+        (None, capability::KUBE) => match kube.check(params).await {
+            Ok(checked) => checked.grant,
             Err(why) => return Ok(Err(Refusal::Invalid(why))),
         },
         (None, capability::HOST) => {
@@ -174,6 +180,23 @@ pub async fn to_give(
             return Ok(Err(Refusal::Held(format!(
                 "the session already reaches {host} directly"
             ))));
+        }
+    } else if capability == capability::KUBE {
+        // A session holds as many as it needs, at different levels or in different places, but not the same one twice;
+        // one suspended since its level changed is asked for again.
+        let same = |g: &Grant| {
+            ["level", "namespaces", "cluster", "rules"]
+                .iter()
+                .all(|key| g.params.get(*key) == grant.params.get(*key))
+        };
+        if session
+            .grants
+            .iter()
+            .any(|g| g.capability == capability::KUBE && same(g) && kube.as_approved(&g.params))
+        {
+            return Ok(Err(Refusal::Held(
+                "the session already has that Kubernetes access".into(),
+            )));
         }
     } else if session.has(capability) {
         return Ok(Err(Refusal::Held(format!(
@@ -266,6 +289,7 @@ pub async fn requestable_lines(
     db: &sqlx::PgPool,
     credentials: &crate::credentials::Credentials,
     direct_hosts: &[String],
+    kube: &sloppod_base::kube_access::KubeAccess,
     session: &sloppod_contracts::SessionContext,
 ) -> anyhow::Result<Vec<String>> {
     use crate::work::agent::Level;
@@ -282,6 +306,7 @@ pub async fn requestable_lines(
             || name == capability::WORK
             || name == capability::BRANCH
             || name == capability::HOST
+            || name == capability::KUBE
             || session.has(name)
             || builtin
                 .needs
@@ -308,6 +333,9 @@ pub async fn requestable_lines(
         "- {}: one host nothing above reaches (a private registry or forge, a chart repository), reached directly, with params {{\"host\": \"git.example.com\"}}; the user chooses whether it's for this session or all of theirs.",
         capability::HOST
     ));
+    if let Some(line) = kube_line(kube).await {
+        lines.push(line);
+    }
     let held = crate::work::agent::granted(session);
     for graph in crate::work::list_graphs(db, &session.owner).await? {
         let level = held.iter().find(|(id, _)| *id == graph.id).map(|(_, l)| *l);
@@ -328,6 +356,46 @@ pub async fn requestable_lines(
         }
     }
     Ok(lines)
+}
+
+/// The `kube` line of what a session can ask for: the levels it can be granted now, and where. None where the
+/// deployment doesn't offer Kubernetes access.
+async fn kube_line(kube: &sloppod_base::kube_access::KubeAccess) -> Option<String> {
+    let settings = &kube.settings;
+    if !settings.enabled() {
+        return None;
+    }
+    let levels: Vec<String> = settings
+        .levels
+        .iter()
+        .filter_map(|(name, role)| match kube.level(name)? {
+            Ok(rules) if rules.writes => Some(format!("`{name}` ({role}, writes)")),
+            Ok(_) => Some(format!("`{name}` ({role}, reads)")),
+            Err(_) => None,
+        })
+        .collect();
+    if levels.is_empty() {
+        return None;
+    }
+    let namespaces = match kube.grantable_namespaces().await {
+        Ok(namespaces) if !namespaces.is_empty() => namespaces.join(", "),
+        Ok(_) => "none".to_owned(),
+        Err(e) => {
+            tracing::warn!(error = %e, "listing the namespaces a kube grant may name");
+            "(couldn't be listed just now)".to_owned()
+        }
+    };
+    let cluster = if settings.cluster {
+        ", or {\"level\", \"cluster\": true} for the whole cluster"
+    } else {
+        ""
+    };
+    Some(format!(
+        "- {}: the Kubernetes API through kubectl, with no token in the pod, at a level ({}) in namespaces from {namespaces}, with params {{\"level\", \"namespaces\": [...]}}{cluster}. Add \"rules\": [{{\"verbs\", \"apiGroups\", \"resources\", \"names\"?, \"namespaces\"?}}] to ask only for those requests under the level (e.g. `patch` `deployments` in `apps` named `web`; a subresource as `pods/exec`). Access that writes (exec, port-forward and proxy count) runs out within {} hours and a person approves each grant of it.",
+        capability::KUBE,
+        levels.join(", "),
+        settings.max_write_hours,
+    ))
 }
 
 /// Why a repository grant's identity can't reach its repository, if it can't (ADR 29): the GitHub App isn't installed
@@ -458,7 +526,7 @@ fn is_reserved(reserved: &[String], host: &str) -> bool {
     })
 }
 
-/// The hosts a session reaches directly (ADR 11): the deployment's package hosts (`deployment`) when it holds a
+/// The hosts a session reaches directly (ADR 11): the built-in package hosts (`deployment`) when it holds a
 /// grant with an egress part (`packages`), its owner's hosts for all their sessions (`owner`), and the host of each
 /// of its `host` grants. None a request policy handles (`reserved`) is among them, whatever was stored: those go
 /// through the authorizer.

@@ -11,6 +11,8 @@ It changes through pull requests like anything else, and the durable parts are m
   Read the frontier (`list_work`, `view: "frontier"`) before picking up work and after every compaction, and say so when switching away from it.
   New work gets an item linked to its issue; reordering is a plan proposal.
   (#255, the old Priorities issue, is closed.)
+  Every open issue is linked from some item, so none is forgotten: an issue a session files gets its place as it's filed (`propose_issues`' `work`, [#611](https://github.com/bo0tzz/sloppod/issues/611)), on the item it belongs to or as a new part of one.
+  Any other open issue is swept into the graph's Inbox; the parent session triages it like new work, moving each where it belongs (a plan proposal) or dropping it.
 - **Standing rule:** work that speeds up development, in and on sloppod, comes first.
 - **A new idea becomes a labelled issue, not work.**
   Start on something at once only when it's called urgent ("first priority", "fix this now").
@@ -74,6 +76,8 @@ The parent writes briefs, integrates, keeps the backlog and talks to the user.
 It codes only what can't be briefed faster than done, and even small changes go to an idle sub-session.
 Research and design (studying another project, reading a paper, working out an issue's design) are the parent's own work, not a sub-session's: their result is a judgement the parent has to stand behind.
 
+- **Turn sub-sessions on for the parent.**
+  A new session starts without the `subsessions` grant, so it has no `spawn_session`: tick it in the starting set when creating a coordinating session, or add it from the session's grants before delegating.
 - **Name the model.**
   `spawn_session` takes one; don't rely on the default.
   Well-specified building goes to a cheaper model (DeepSeek through the LiteLLM endpoint, or Sonnet); harder or security-critical work to a bigger one.

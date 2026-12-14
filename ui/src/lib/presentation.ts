@@ -201,8 +201,17 @@ export function updateSummary(update: IssueUpdate, kind: 'issue' | 'pull_request
 export const updateHref = (repo: string, number: number, kind: 'issue' | 'pull_request'): string =>
   `https://github.com/${repo}/${kind === 'issue' ? 'issues' : 'pull'}/${number}`;
 
-/** How a proposal reads in cards and the modal, by kind. Unknown kinds fall back to their kind name. */
-export function proposalSummary(proposal: Proposal): { label: string; title: string; detail?: string; icon: string } {
+const counted = (count: number, one: string, many: string): string => `${count} ${count === 1 ? one : many}`;
+
+/**
+ * How a proposal reads in cards and the modal, by kind. Unknown kinds fall back to their kind name.
+ * `approve` is its approve button's label, saying what approving does; `selected` is how many of its issues or updates
+ * the modal has left ticked, when that differs from the proposal's own count.
+ */
+export function proposalSummary(
+  proposal: Proposal,
+  selected?: number,
+): { label: string; title: string; detail?: string; icon: string; approve: string } {
   const payload = proposal.payload;
   switch (proposal.kind) {
     case 'github.pr.create':
@@ -211,6 +220,7 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
         title: payloadText(payload.title),
         detail: `${payloadText(payload.repo)}: ${payloadText(payload.head)} → ${payloadText(payload.base)}`,
         icon: mdiSourcePull,
+        approve: 'Open PR',
       };
     case 'github.pr.merge':
       return {
@@ -218,6 +228,7 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
         title: `#${String(payload.number)} ${payloadText(payload.title)}`,
         detail: `${payloadText(payload.repo)}: ${payloadText(payload.head)} at ${payloadText(payload.head_sha).slice(0, 7)} → ${payloadText(payload.base)}`,
         icon: mdiSourcePull,
+        approve: 'Merge',
       };
     case 'github.stack.create': {
       const layers = Array.isArray(payload.pull_requests) ? (payload.pull_requests as { title?: unknown }[]) : [];
@@ -226,6 +237,7 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
         title: `${layers.length} pull requests, from “${payloadText(layers[0]?.title)}”`,
         detail: `${payloadText(payload.repo)} → ${payloadText(payload.base)}`,
         icon: mdiSourcePull,
+        approve: `Open ${layers.length} PRs`,
       };
     }
     case 'github.issue.create': {
@@ -235,6 +247,7 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
         title: issues.length === 1 ? payloadText(issues[0].title) : `${issues.length} issues`,
         detail: payloadText(payload.repo),
         icon: mdiAlertCircleOutline,
+        approve: `File ${counted(selected ?? issues.length, 'issue', 'issues')}`,
       };
     }
     case 'github.issue.update': {
@@ -244,6 +257,7 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
         title: updates.length === 1 ? updateSummary(updates[0]) : `${updates.length} issues`,
         detail: payloadText(payload.repo),
         icon: mdiAlertCircleOutline,
+        approve: `Update ${counted(selected ?? updates.length, 'issue', 'issues')}`,
       };
     }
     case 'github.pr.update': {
@@ -253,6 +267,7 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
         title: updates.length === 1 ? updateSummary(updates[0], 'pull_request') : `${updates.length} pull requests`,
         detail: payloadText(payload.repo),
         icon: mdiSourcePull,
+        approve: `Update ${counted(selected ?? updates.length, 'PR', 'PRs')}`,
       };
     }
     case 'sloppod.repo.act_as_owner':
@@ -262,6 +277,7 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
         title: `Act as ${payloadText(proposal.result?.login ?? payload.login) || 'you'} on ${payloadText(payload.repo)}`,
         detail: payloadText(payload.reason) || undefined,
         icon: mdiSourceRepository,
+        approve: 'Act as you',
       };
     case 'sloppod.repo.grant':
       return {
@@ -269,6 +285,7 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
         title: `Write access to ${payloadText(payload.repo)}`,
         detail: payloadText(payload.reason) || undefined,
         icon: mdiSourceRepository,
+        approve: 'Grant write',
       };
     case 'sloppod.grant.request': {
       const params = (payload.params ?? {}) as Record<string, unknown>;
@@ -287,6 +304,7 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
         title: `Grant ${payloadText(payload.capability)}${on}`,
         detail: payloadText(payload.reason) || undefined,
         icon: mdiKeyOutline,
+        approve: host ? 'Allow host' : branch ? 'Allow push' : 'Grant',
       };
     }
     case 'sloppod.work.plan':
@@ -295,6 +313,7 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
         title: `Plan for ${payloadText(payload.graph_name)}: ${planCounts(planChanges(proposal))}`,
         detail: payloadText(payload.reason) || undefined,
         icon: mdiFileTreeOutline,
+        approve: 'Apply plan',
       };
     case 'sloppod.skill.save':
       return {
@@ -302,6 +321,7 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
         title: `${payload.replaces ? 'Update the skill' : 'Add the skill'} ${payloadText(payload.name)}`,
         detail: payloadText(payload.description) || undefined,
         icon: mdiToolboxOutline,
+        approve: payload.replaces ? 'Update skill' : 'Add skill',
       };
     case 'sloppod.session.tag':
       return {
@@ -310,6 +330,7 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
         // What the agent is told from then on.
         detail: payloadText(payload.instructions) || undefined,
         icon: mdiTagOutline,
+        approve: 'Add tag',
       };
     case 'sloppod.tag.create':
       return {
@@ -317,6 +338,7 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
         title: `Create the tag ${payloadText(payload.name)} and tag the session with it`,
         detail: payloadText(payload.reason) || undefined,
         icon: mdiTagOutline,
+        approve: 'Create tag',
       };
     case 'sloppod.session.untag':
       return {
@@ -324,10 +346,11 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
         title: `Take the tag ${payloadText(payload.name)} off the session`,
         detail: payloadText(payload.instructions) || undefined,
         icon: mdiTagOutline,
+        approve: 'Remove tag',
       };
     default:
       // A kind this UI doesn't know yet reads by the runtime's own summary of it.
-      return { label: 'Proposal', title: proposal.summary || proposal.kind, icon: mdiHelpCircleOutline };
+      return { label: 'Proposal', title: proposal.summary || proposal.kind, icon: mdiHelpCircleOutline, approve: 'Approve' };
   }
 }
 
@@ -348,6 +371,8 @@ export const capabilityDescriptions: Record<string, string> = {
   github:
     "GitHub's API and git: reads of public repositories and the ones granted, pushes to the session's own branches and the ones granted it. Other writes go through proposals.",
   packages: 'Package registries and tool downloads (crates.io, npm, PyPI, Go, GitHub releases, mise, public container and chart registries and others).',
+  'web:read':
+    'Any public website or API, read only: GET and HEAD without a body, with no credential of sloppod\'s. Runs out a day after it was last used.',
   codex: "Codex's API on chatgpt.com, with your ChatGPT login.",
   subsessions: 'Start sub-sessions of its own, each with its own pod and at most this session\'s grants.',
   history: 'Search and read your other sessions\' histories, on the repositories this session holds. It can always read its own.',
@@ -500,6 +525,8 @@ export function grantLabel(grant: Grant): string {
       return 'read GitHub';
     case 'packages':
       return 'package registries';
+    case 'web:read':
+      return 'read the web';
     case 'subsessions':
       return 'start sub-sessions';
     case 'history':

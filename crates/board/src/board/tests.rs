@@ -17,6 +17,10 @@ struct Fake {
     default_failing: Mutex<u32>,
     /// Branches GitHub says are gone.
     gone: Mutex<BTreeSet<String>>,
+    /// The base of each branch's open pull request on GitHub.
+    pulls: Mutex<HashMap<String, String>>,
+    /// Each lookup of an open pull request's base: the branch and the pull request the grant named.
+    looked_up: Mutex<Vec<(String, Option<u64>)>>,
 }
 
 impl Fake {
@@ -63,6 +67,19 @@ impl Source for Fake {
 
     async fn branch_exists(&self, _: &str, branch: &str) -> anyhow::Result<bool> {
         Ok(!self.gone.lock().unwrap().contains(branch))
+    }
+
+    async fn open_pull_base(
+        &self,
+        _: &str,
+        branch: &str,
+        pull: Option<u64>,
+    ) -> anyhow::Result<Option<String>> {
+        self.looked_up
+            .lock()
+            .unwrap()
+            .push((branch.to_owned(), pull));
+        Ok(self.pulls.lock().unwrap().get(branch).cloned())
     }
 }
 
@@ -572,6 +589,7 @@ async fn a_deleted_branch_goes_only_once_github_says_it_is_gone(db: PgPool) {
         repo: "o/r".into(),
         branch: "sloppod/ours".into(),
         sha: "0".repeat(40),
+        granted: None,
     };
     // GitHub refused the deletion: the branch is still there.
     push_landing(&db, &hub, &fake, &deletion, Duration::ZERO)
@@ -607,6 +625,88 @@ async fn a_deleted_branch_goes_only_once_github_says_it_is_gone(db: PgPool) {
     .await
     .unwrap();
     assert_eq!(db::board_posts(&db, "dev", "o/r").await.unwrap().len(), 1);
+}
+
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn a_granted_branch_is_read_against_its_pull_requests_base(db: PgPool) {
+    let (hub, fake) = (hub(&db), Fake::default());
+    let ours = session(&db, "ours", &[]).await;
+    fake.changes("renovate/x", &["Cargo.lock"]);
+    fake.pulls
+        .lock()
+        .unwrap()
+        .insert("renovate/x".into(), "release".into());
+    let push = Pushed {
+        owner: "dev".into(),
+        credential: None,
+        session: ours.id,
+        repo: "o/r".into(),
+        branch: "renovate/x".into(),
+        sha: "abc".into(),
+        granted: Some(Granted { pull: Some(640) }),
+    };
+    push_landing(&db, &hub, &fake, &push, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        *fake.looked_up.lock().unwrap(),
+        vec![("renovate/x".to_owned(), Some(640))]
+    );
+    assert_eq!(
+        fake.compared.lock().unwrap().pop(),
+        Some(("release".into(), "renovate/x".into()))
+    );
+
+    // With no open pull request, the default branch.
+    fake.pulls.lock().unwrap().clear();
+    push_landing(&db, &hub, &fake, &push, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.compared.lock().unwrap().pop(),
+        Some(("main".into(), "renovate/x".into()))
+    );
+
+    // The board's own post of its pull request needs no lookup.
+    db::post_pull(
+        &db,
+        &db::PullSeen {
+            owner: "dev",
+            repo: "o/r",
+            session: ours.id,
+            number: 640,
+            branch: "renovate/x",
+            base: "next",
+            state: "OPEN",
+        },
+    )
+    .await
+    .unwrap();
+    push_landing(&db, &hub, &fake, &push, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(fake.looked_up.lock().unwrap().len(), 2);
+    assert_eq!(
+        fake.compared.lock().unwrap().pop(),
+        Some(("next".into(), "renovate/x".into()))
+    );
+
+    // A branch that's only the session's own work isn't looked up.
+    fake.changes("sloppod/ours", &["f"]);
+    push_landing(
+        &db,
+        &hub,
+        &fake,
+        &Pushed {
+            branch: "sloppod/ours".into(),
+            granted: None,
+            ..push
+        },
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fake.looked_up.lock().unwrap().len(), 2);
 }
 
 #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]

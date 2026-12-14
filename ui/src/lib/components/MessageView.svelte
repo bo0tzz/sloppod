@@ -6,6 +6,7 @@
   import { timeWithDay } from '#lib/format.ts';
   import { userTimezone } from '#lib/user-timezone.svelte.ts';
   import Markdown from './Markdown.svelte';
+  import FileChip from './FileChip.svelte';
 
   /** `bundleUrl`: where the debug bundle of the message's turn downloads from (#378). `streaming`: the message is still
    * coming in. */
@@ -80,6 +81,8 @@
     {#each message.parts as part, index (index)}
       {#if part.type === 'text'}
         <Markdown text={part.text} breaks={user} diagrams={!streaming} />
+      {:else if part.type === 'file'}
+        <div class="my-1"><FileChip name={part.name} mimeType={part.mimeType} size={part.size} title={part.path} /></div>
       {:else if part.type === 'image'}
         <img src={part.src} alt="" class="my-2 max-h-80 rounded-lg" />
       {:else}

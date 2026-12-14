@@ -29,6 +29,7 @@ use sloppod_protocol::api::{Phase, WaitCheckRun};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+use super::OVER;
 use crate::fetch::is_public;
 use crate::{AppState, db};
 
@@ -648,36 +649,11 @@ impl Egress for SessionEgress {
                     status: 503,
                     message: "sloppod: couldn't load the session.\n".into(),
                     content_type: None,
+                    expected: false,
                 };
             }
         };
-        let context = session.context();
-        // The hosts the pod reaches directly, without the authorizer and without credentials, unless a policy
-        // intercepts the host.
-        let intercepted = self
-            .state
-            .policies
-            .hosts_for(&context)
-            .contains(&request.host);
-        let direct = match crate::lifecycle::direct_hosts(&self.state, &context).await {
-            Ok(direct) => direct,
-            Err(e) => {
-                tracing::error!(session = %self.session, error = %e, "reading the hosts a check reaches directly");
-                return Decision::Deny {
-                    status: 503,
-                    message: "sloppod: couldn't read the session's hosts.\n".into(),
-                    content_type: None,
-                };
-            }
-        };
-        if !intercepted
-            && direct
-                .iter()
-                .any(|pattern| crate::sent_links::host_matches(pattern, &request.host))
-        {
-            tracing::info!(session = %self.session, method = %request.method, host = %request.host, path = %request.path_only(), "allow a check's request to a direct host");
-            return Decision::allow();
-        }
+        // Direct hosts, links, policies and `web:read` are decided as for the pod's requests.
         crate::authz::decide(&self.state, &session, request, destination).await
     }
 }
@@ -829,13 +805,10 @@ base64 -w0 < "$f""#;
     if path.is_empty() {
         return Err("give the path of the check's `module`, a .wasm file in your workspace".into());
     }
-    let agent = state
+    let read = state
         .hub
-        .agent(session)
-        .await
-        .ok_or("the session's pod isn't connected, so its module can't be read; try again")?;
-    let read = agent
-        .run(
+        .run_in_pod(
+            session,
             ["sh", "-c", READ, "sh", path, &MODULE_LIMIT.to_string()]
                 .map(str::to_owned)
                 .to_vec(),
@@ -844,6 +817,7 @@ base64 -w0 < "$f""#;
             READ_TIME,
         )
         .await
+        .ok_or("the session's pod isn't connected, so its module can't be read; try again")?
         .map_err(|e| format!("reading {path}: {e}"))?;
     base64::engine::general_purpose::STANDARD
         .decode(read.trim())
@@ -920,6 +894,10 @@ async fn run_one(state: &AppState, wait: WaitRow) {
             return;
         }
     };
+    // A draining replica leaves the wait to another's check (ADR 38).
+    let Some(_ending) = super::ending(&state.hub, state.replica) else {
+        return;
+    };
     match waits::end(
         &state.db,
         wait.session_id,
@@ -938,7 +916,7 @@ async fn run_one(state: &AppState, wait: WaitRow) {
 
 fn woke_notice(wait: &WaitRow, note: Option<&str>) -> String {
     format!(
-        "sloppod: your wait {} (\"{}\") fired: its check said to wake{}. The wait is over; set a new one with `wait_for` if you still need to wait.",
+        "sloppod: your wait {} (\"{}\") fired: its check said to wake{}. {OVER}",
         wait.id,
         wait.reason,
         note.map(|n| format!(": {n}")).unwrap_or_default()
@@ -947,7 +925,7 @@ fn woke_notice(wait: &WaitRow, note: Option<&str>) -> String {
 
 fn failed_notice(wait: &WaitRow, error: &str) -> String {
     format!(
-        "sloppod: your wait {} (\"{}\") ended: its check failed {FAILURES} runs in a row, the last with: {error}\nFix the module, or check for yourself, and set a new wait with `wait_for` if you still need to wait.",
+        "sloppod: your wait {} (\"{}\") ended: its check failed {FAILURES} runs in a row, the last with: {error}\nFix the module, or check for yourself, and set a new wait if you still need one.",
         wait.id, wait.reason
     )
 }

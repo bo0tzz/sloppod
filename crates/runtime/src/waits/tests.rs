@@ -194,7 +194,7 @@ async fn a_delivery_ends_the_waits_it_matches(db: PgPool) {
             "o/r",
             Some("payload.action == 'closed' && payload.pull_request.number == 42 && payload.pull_request.merged"),
         )],
-        None
+        None, None
     )
     .await
     .unwrap();
@@ -209,6 +209,7 @@ async fn a_delivery_ends_the_waits_it_matches(db: PgPool) {
             Some("payload.pull_request.number == 43"),
         )],
         None,
+        None,
     )
     .await
     .unwrap();
@@ -219,6 +220,7 @@ async fn a_delivery_ends_the_waits_it_matches(db: PgPool) {
         "theirs",
         week,
         &[event("pull_request", "o/r", None)],
+        None,
         None,
     )
     .await
@@ -333,10 +335,11 @@ async fn a_timer_fires_once_and_a_stopped_wait_not_at_all(db: PgPool) {
         soon,
         &[event("release", "o/r", None)],
         None,
+        None,
     )
     .await
     .unwrap();
-    let stopped = waits::insert(&db, s, "something else", soon, &[], None)
+    let stopped = waits::insert(&db, s, "something else", soon, &[], None, None)
         .await
         .unwrap();
     assert!(end_due(&db, Utc::now()).await.is_empty(), "not yet");
@@ -447,9 +450,17 @@ async fn a_waiting_session_parks_once_quiet_and_neither_settles_nor_archives(db:
     };
     assert!(settles(db.clone()).await);
 
-    let wait = waits::insert(&db, s, "a release", Utc::now() + Span::days(1), &[], None)
-        .await
-        .unwrap();
+    let wait = waits::insert(
+        &db,
+        s,
+        "a release",
+        Utc::now() + Span::days(1),
+        &[],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     assert!(to_park(db.clone()).await.is_empty(), "not set to park");
     waits::set_parks(&db, s, true).await.unwrap();
     assert_eq!(to_park(db.clone()).await, [s]);
@@ -522,6 +533,7 @@ async fn a_checks_runs_are_taken_when_due_and_kept(db: PgPool) {
             next_at: Utc::now() - Span::minutes(1),
             first_run: &run(0, Some("it took longer than 10s")),
         }),
+        None,
     )
     .await
     .unwrap();
@@ -603,6 +615,7 @@ async fn fired_wait(db: &PgPool, s: Uuid) -> WaitRow {
         "the deploy",
         Utc::now() + Span::minutes(10),
         &[],
+        None,
         None,
     )
     .await
@@ -798,8 +811,10 @@ async fn a_notice_kept_by_a_sender_that_stopped_before_logging_it_is_logged_once
     // a's sender keeps the queue with the notice and its receipt, and stops before recording it in the log.
     let queue = [json!({"blocks": [{"type": "text", "text": notice}], "notice": true})];
     assert_eq!(
-        notices::save_queue_once(&db, s, &queue, &Receipt::wait(wait.id, first.claim))
+        notices::save_queue_once(&db, s, &queue, &Receipt::wait(wait.id, first.claim), None)
             .await
+            .unwrap()
+            .written()
             .unwrap(),
         Saved::Kept
     );
@@ -815,4 +830,316 @@ async fn a_notice_kept_by_a_sender_that_stopped_before_logging_it_is_logged_once
     assert!(hub_b.notify_once(s, notice.clone(), &receipt).await);
     assert_eq!(copies(&db, s, &notice).await, (1, 1), "logged once");
     assert!(waits::told(&db, wait.id, second.claim).await.unwrap());
+}
+
+#[test]
+fn deployed_is_a_commit() {
+    assert_eq!(parse_deployed(&Value::Null).unwrap(), None);
+    assert_eq!(
+        parse_deployed(&json!({"contains": " E7FED13 "})).unwrap(),
+        Some("e7fed13".into())
+    );
+    let full = "e7fed13dbb226bce8821dce04ff68cbc0f4492ce";
+    assert_eq!(
+        parse_deployed(&json!({"contains": full}))
+            .unwrap()
+            .as_deref(),
+        Some(full)
+    );
+    for wrong in [
+        json!({"contains": "e7fed1"}),
+        json!({"contains": "main"}),
+        json!({"contains": format!("{full}0")}),
+        json!({"commit": "e7fed13"}),
+        json!("e7fed13"),
+    ] {
+        assert!(parse_deployed(&wrong).is_err(), "{wrong}");
+    }
+}
+
+/// sloppod's history on the fake GitHub: `aaaaaaa` ← `bbbbbbb` ← `ccccccc`, the fix being `bbbbbbb`.
+async fn history() -> GitHubApp {
+    let (fake, app) = crate::github::tests::fake_github().await;
+    fake.add_commits(&[
+        ("aaaaaaa", &[]),
+        ("bbbbbbb", &["aaaaaaa"]),
+        ("ccccccc", &["bbbbbbb"]),
+    ]);
+    app
+}
+
+#[tokio::test]
+async fn a_build_has_a_commit_once_it_descends_from_it() {
+    let app = history().await;
+    // Already deployed: `wait_for` sets no wait.
+    assert!(
+        has_commit(&app, "o/sloppod", "ccccccc", "bbbbbbb")
+            .await
+            .unwrap()
+    );
+    assert!(
+        has_commit(&app, "o/sloppod", "bbbbbbb", "bbbbbbb")
+            .await
+            .unwrap()
+    );
+    // Not yet: it sets one.
+    assert!(
+        !has_commit(&app, "o/sloppod", "aaaaaaa", "bbbbbbb")
+            .await
+            .unwrap()
+    );
+    let unknown = has_commit(&app, "o/sloppod", "ccccccc", "ddddddd")
+        .await
+        .unwrap_err();
+    assert!(unknown.contains("knows no commit ddddddd"), "{unknown}");
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_wait_for_a_deploy_fires_once_a_build_with_the_commit_runs(db: PgPool) {
+    let app = history().await;
+    let s = sloppod_db::test_util::session(&db, "dev").await;
+    let fix = waits::insert(
+        &db,
+        s,
+        "the fix to be live",
+        Utc::now() + Span::days(1),
+        &[],
+        None,
+        Some("bbbbbbb"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fix.to_api().deployed.as_deref(), Some("bbbbbbb"));
+    let other = waits::insert(
+        &db,
+        s,
+        "something else",
+        Utc::now() + Span::days(1),
+        &[],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let has = |build: &'static str| {
+        let (app, asked) = (&app, &asked);
+        move |_owner: String, commit: String| async move {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            app.descends_from_public("o/sloppod", &commit, build).await
+        }
+    };
+
+    // Not yet: the runtime runs a build from before the fix, and asks about the wait once.
+    let mut checked = HashSet::new();
+    assert!(
+        end_deployed(
+            &db,
+            &hub(&db),
+            Uuid::now_v7(),
+            "aaaaaaa",
+            &mut checked,
+            has("aaaaaaa"),
+            |_| async {}
+        )
+        .await
+        .is_empty()
+    );
+    assert!(
+        end_deployed(
+            &db,
+            &hub(&db),
+            Uuid::now_v7(),
+            "aaaaaaa",
+            &mut checked,
+            has("aaaaaaa"),
+            |_| async {}
+        )
+        .await
+        .is_empty()
+    );
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(waits::open(&db, s).await.unwrap().len(), 2);
+
+    // A deploy restarts the runtime on a build with the fix: the wait fires, and only it.
+    // Asking fails at first (GitHub or the owner's App unreachable): it's asked again next time.
+    let mut checked = HashSet::new();
+    let failing = |_owner: String, _commit: String| async { anyhow::bail!("unreachable") };
+    assert!(
+        end_deployed(
+            &db,
+            &hub(&db),
+            Uuid::now_v7(),
+            "ccccccc",
+            &mut checked,
+            failing,
+            |_| async {}
+        )
+        .await
+        .is_empty()
+    );
+    // A draining replica ends none, leaving them to another (ADR 38).
+    let draining = Uuid::now_v7();
+    assert!(sloppod_db::claims::stop(draining, std::time::Duration::from_secs(1)).await);
+    assert!(
+        end_deployed(
+            &db,
+            &hub(&db),
+            draining,
+            "ccccccc",
+            &mut HashSet::new(),
+            has("ccccccc"),
+            |_| async {}
+        )
+        .await
+        .is_empty()
+    );
+    let told = std::sync::Mutex::new(Vec::new());
+    let ended = end_deployed(
+        &db,
+        &hub(&db),
+        Uuid::now_v7(),
+        "ccccccc",
+        &mut checked,
+        has("ccccccc"),
+        |wait: WaitRow| {
+            told.lock().unwrap().push(wait.id);
+            async {}
+        },
+    )
+    .await;
+    assert_eq!(ended.len(), 1);
+    let wait = &ended[0];
+    assert_eq!(*told.lock().unwrap(), [fix.id], "told as it ended");
+    assert_eq!(
+        (wait.id, wait.ended_how.as_deref()),
+        (fix.id, Some("deployed"))
+    );
+    let notice = wait.notice.as_deref().unwrap();
+    assert!(
+        notice.contains("the fix to be live")
+            && notice.contains("on build ccccccc, which has bbbbbbb in its history")
+            && notice.contains("`.sloppod/runtime.json` names ccccccc"),
+        "{notice}"
+    );
+    assert!(
+        end_deployed(
+            &db,
+            &hub(&db),
+            Uuid::now_v7(),
+            "ccccccc",
+            &mut HashSet::new(),
+            has("ccccccc"),
+            |_| async {}
+        )
+        .await
+        .is_empty(),
+        "once only"
+    );
+    let open: Vec<Uuid> = waits::open(&db, s)
+        .await
+        .unwrap()
+        .iter()
+        .map(|w| w.id)
+        .collect();
+    assert_eq!(open, [other.id]);
+}
+
+/// A wait ended by a tick under way as the replica starts to stop (ADR 38), for a session no replica owns, is told
+/// before the hub drains: a draining hub claims no session, so it couldn't queue the notice.
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_wait_ended_as_the_replica_starts_to_stop_is_told_before_the_hub_drains(db: PgPool) {
+    let s = sloppod_db::test_util::session(&db, "dev").await;
+    sqlx::query("update sessions set phase = 'parked' where id = $1")
+        .bind(s)
+        .execute(&db)
+        .await
+        .unwrap();
+    waits::insert(
+        &db,
+        s,
+        "the deploy",
+        Utc::now() + Span::minutes(10),
+        &[],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let ip = |n: u8| Some(std::net::IpAddr::from([10, 0, 0, n]));
+    let (replica, other) = (Uuid::now_v7(), Uuid::now_v7());
+    for (id, n) in [(replica, 1), (other, 2)] {
+        sloppod_db::replicas::register(&db, id, ip(n))
+            .await
+            .unwrap();
+        sloppod_db::replicas::accept_links(&db, id).await.unwrap();
+    }
+    let hub = hub(&db);
+    hub.set_replica(replica);
+    // Another replica, draining, is handing off a session of its own.
+    let theirs = sloppod_db::test_util::session(&db, "dev").await;
+    let epoch = sloppod_db::owners::claim(&db, theirs, other)
+        .await
+        .unwrap()
+        .unwrap();
+    let fence = sloppod_db::owners::Fence {
+        replica: other,
+        epoch,
+    };
+
+    // A tick is under way as the replica is told to stop.
+    let tick = ending(&hub, replica).expect("not stopping yet");
+    let draining = tokio::spawn({
+        let hub = hub.clone();
+        let db = db.clone();
+        async move { crate::replicas::start_draining(&hub, &db, replica).await }
+    });
+    while !hub.stopping() {
+        tokio::task::yield_now().await;
+    }
+    // The others hand it nothing from now on, though it isn't draining yet.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while sloppod_db::owners::fewest_owned(&db, other)
+            .await
+            .unwrap()
+            .is_some()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("still a target");
+    assert_eq!(
+        sloppod_db::owners::hand_off(&db, theirs, fence, replica)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(ending(&hub, replica).is_none(), "no new work starts");
+    assert!(!hub.draining(), "the drain waits for the tick");
+
+    let ended = end_due(&db, Utc::now() + Span::minutes(11)).await;
+    assert_eq!(ended.len(), 1);
+    claim_and_tell(&db, &hub, replica, &ended[0]).await;
+    let notice = ended[0].notice.clone().unwrap();
+    assert_eq!(
+        copies(&db, s, &notice).await,
+        (1, 1),
+        "queued for the session no replica owned"
+    );
+    assert!(
+        waits::claim_untold(&db, Utc::now(), replica)
+            .await
+            .unwrap()
+            .is_empty(),
+        "and marked told"
+    );
+    assert!(!draining.is_finished());
+
+    drop(tick);
+    draining.await.unwrap();
+    assert!(hub.draining());
+    // What the tick finishing first avoided: once the hub drains, a session no replica owns can't be claimed to tell it.
+    let other = sloppod_db::test_util::session(&db, "dev").await;
+    assert!(!hub.notify(other, "sloppod: news".into()).await);
 }

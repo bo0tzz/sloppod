@@ -10,7 +10,7 @@
   import ChatHeader from '#lib/components/ChatHeader.svelte';
   import AttachmentList from '#lib/components/AttachmentList.svelte';
   import Composer from '#lib/components/Composer.svelte';
-  import ImagePicker from '#lib/components/ImagePicker.svelte';
+  import FilePicker from '#lib/components/FilePicker.svelte';
   import { app } from '#lib/app-connection.svelte.ts';
   import { Attachments } from '#lib/attachments.svelte.ts';
   import StartingCard, { type OwnCapability, type RepoRow, type TokenChoice } from '#lib/components/StartingCard.svelte';
@@ -29,11 +29,20 @@
   $effect(() => saveDraft(DRAFT, text === filled ? '' : text));
   let sending = $state(false);
   // Not kept as part of the draft: they're only in the box until sent.
-  const attachments = new Attachments();
+  const attachments = new Attachments(
+    (file, onProgress, signal) => api.uploadFile(null, file, onProgress, signal),
+    () => app.imagesSupported,
+  );
   const canSend = $derived(
-    !sending && attachments.attaching === 0 && (text.trim().length > 0 || attachments.images.length > 0),
+    !sending && attachments.ready && (text.trim().length > 0 || !attachments.empty),
   );
   let error = $state<{ message: string; noAccount: boolean } | null>(null);
+  /** The item and message sending stopped once for want of the App's repositories: sent again, it starts without a repository. */
+  let warnedFor: string | null = null;
+  /** The GitHub App's repositories couldn't be listed: said, so the card offering none isn't taken for an App that reaches none. */
+  let listFailed = $state(false);
+  /** Why the suggestion for the draft as it is now has no repository: the App's repositories couldn't be listed. */
+  let reposError = $state<string | null>(null);
   let repos = $state<string[]>([]);
   let textarea = $state<HTMLTextAreaElement | null>(null);
 
@@ -135,6 +144,7 @@
         if (mine === generation) {
           pending = false;
           fresh = true;
+          reposError = set.repos_error ?? null;
           suggested = true;
           shown = set;
           suggestRepo(set);
@@ -152,8 +162,13 @@
   onMount(() => {
     if (!matchMedia('(pointer: coarse)').matches) textarea?.focus();
     const listed = api.listRepos().then(
-      (list) => (repos = list),
-      () => {},
+      (list) => {
+        repos = list;
+        listFailed = false;
+      },
+      () => {
+        listFailed = true;
+      },
     );
     // Opened for an item from its graph: it's picked as a ready one would be, once the repositories it may link are known.
     const wanted = page.url.searchParams.get('item');
@@ -289,12 +304,13 @@
     const prompt = text.trim();
     if (!canSend) return;
     sending = true;
-    // What's sent is what's in the box now: no image comes or goes until it's through, or has failed.
+    // What's sent is what's in the box now: nothing attached comes or goes until it's through, or has failed.
     attachments.locked = true;
     error = null;
     try {
       const attached = attachments.images;
-      const embedded = attached.length || !app.imagesSupported ? [] : await attachments.embedLink(prompt);
+      const uploads = attachments.uploads.map((upload) => upload.id);
+      const embedded = attached.length || uploads.length || !app.imagesSupported ? [] : await attachments.embedLink(prompt);
       const images = embedded.length ? embedded : attached;
       // A suggestion for an earlier draft isn't sent for this one: the suggestion for it is waited for, so what the
       // user didn't change follows their message.
@@ -305,6 +321,13 @@
       if (!fresh) {
         clearTimeout(timer);
         set = await suggest(prompt);
+      }
+      // Without the App's repositories nothing says which one this is about. The user is told once for this message;
+      // sending it again starts it without one, or with those they chose.
+      const warning = `${item?.id ?? ''}\n${prompt}`;
+      if (set?.repos_error && !touched.repos && warnedFor !== warning) {
+        warnedFor = warning;
+        throw new Error(`${set.repos_error}. Send again to start without a repository.`);
       }
       // What the user set is sent as they set it, the rest from the suggestion for this prompt. With nothing set and no
       // suggestion, no grants are sent and the runtime derives the starting set itself, the same way.
@@ -318,13 +341,17 @@
         grants: anything ? startingGrants(repoRows, builtIns) : undefined,
         work_item: item?.id,
         ...(images.length ? { images } : {}),
+        ...(uploads.length ? { uploads } : {}),
       });
       sessions.upsert(session);
       attachments.images = [];
+      attachments.files = [];
       attachments.locked = false;
       saveDraft(DRAFT, '');
       await goto(`/sessions/${session.id}`);
     } catch (e) {
+      // The App's repositories failed to list after the suggestion was made: the next send asks again.
+      if (e instanceof ApiError && e.status === 502) fresh = false;
       error = {
         message: e instanceof Error ? e.message : String(e),
         noAccount: e instanceof ApiError && e.status === 409,
@@ -440,14 +467,12 @@
     {canSend}
     {sending}
     onSend={send}
-    onFiles={app.imagesSupported ? (files) => attachments.add(files) : undefined}
-    attachments={attachments.images.length > 0 || attachments.attaching > 0 ? attachmentList : undefined}
-    notice={error ? notice : undefined}
+    onFiles={(files) => attachments.add(files)}
+    attachments={attachments.empty ? undefined : attachmentList}
+    notice={error || listFailed || reposError ? notice : undefined}
   >
     {#snippet leading()}
-      {#if app.imagesSupported}
-        <ImagePicker {attachments} onPicked={() => textarea?.focus()} />
-      {/if}
+      <FilePicker {attachments} onPicked={() => textarea?.focus()} />
     {/snippet}
   </Composer>
 </div>
@@ -463,5 +488,9 @@
     </span>
   {:else if error}
     <span class="text-danger" data-testid="composer-error">Couldn't start the session: {error.message}</span>
+  {:else if listFailed}
+    <span class="text-danger" data-testid="composer-error">Couldn't list your GitHub App's repositories, so none are offered. Reload to try again.</span>
+  {:else if reposError}
+    <span class="text-danger" data-testid="composer-error">{reposError}</span>
   {/if}
 {/snippet}

@@ -104,6 +104,8 @@ pub struct Inner {
     pub blobs: Arc<dyn BlobStore>,
     /// Streams asked of session pods (ADR 34), awaiting their dial-backs.
     pub dialbacks: streams::Dialbacks<axum::extract::ws::WebSocket>,
+    /// The `kube` capability: its levels as their ClusterRoles are now, and where it may be granted (ADR 2).
+    pub kube_access: Arc<sloppod_base::kube_access::KubeAccess>,
 }
 
 #[derive(Clone)]
@@ -128,15 +130,11 @@ impl Inner {
         }
     }
 
-    /// (Re)writes the egress listener; its certificate has to cover every intercepted host. Says `false` when another
-    /// write came in between (see `Cilium::install_listener`).
+    /// (Re)writes the egress listener; its certificate covers every intercepted host and the deployment's direct hosts
+    /// (`Cilium::share`). Says `false` when another write came in between (see `Cilium::install_listener`).
     pub async fn install_listener(&self) -> anyhow::Result<bool> {
         self.cilium
-            .install_listener(
-                &self.policies.hosts(),
-                &self.authz,
-                &self.config.envoy_trusted_ca,
-            )
+            .install_listener(&self.authz, &self.config.envoy_trusted_ca)
             .await
     }
 }

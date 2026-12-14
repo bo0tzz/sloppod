@@ -11,6 +11,7 @@ repository = "https://github.com/bo0tzz/sloppod"
 
 [workspace.dependencies]
 sloppod-accounts = { path = "crates/accounts" }
+sloppod-autopilot = { path = "crates/autopilot" }
 sloppod-base = { path = "crates/base" }
 sloppod-board = { path = "crates/board" }
 sloppod-contracts = { path = "crates/contracts" }
@@ -69,6 +70,7 @@ url = "2.5.8"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
 sqlx = { version = "0.9.0", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "uuid", "chrono", "json", "migrate", "macros"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+tokio-rustls = { version = "0.26.6", default-features = false }
 tonic = "0.14.6"
 tonic-prost = "0.14.6"
 prost = "0.14.4"

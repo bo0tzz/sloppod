@@ -638,7 +638,15 @@ impl<'a> Anchors<'a> {
     /// The item's anchors, with their costs: those chosen for their text, then those for scale.
     pub fn anchors(&self, item: Uuid) -> (Vec<Anchor>, Vec<Anchor>) {
         let ancestor = self.costs.by_neighbours(item).and_then(|e| e.ancestor);
-        let mut similar = self.costs.costed_under(ancestor, item);
+        // By their costs as shown, so a few cents more that doesn't change what's shown changes neither their bins nor
+        // their order.
+        let shown = |anchors: Vec<Anchor>| -> Vec<Anchor> {
+            anchors
+                .into_iter()
+                .map(|(id, cost)| (id, significant(cost)))
+                .collect()
+        };
+        let mut similar = shown(self.costs.costed_under(ancestor, item));
         // By meaning where every candidate is embedded, so they're all ranked the same way; else by their words.
         let closeness: Option<Vec<f64>> = similar
             .iter()
@@ -663,7 +671,7 @@ impl<'a> Anchors<'a> {
             .collect();
         let chosen: HashSet<Uuid> = similar.iter().map(|(id, _)| *id).collect();
         let mut bins: Vec<Vec<(Uuid, f64)>> = vec![Vec::new(); BINS as usize];
-        for (id, cost) in self.costs.costed_under(None, item) {
+        for (id, cost) in shown(self.costs.costed_under(None, item)) {
             if !chosen.contains(&id) {
                 bins[bin(cost)].push((id, cost));
             }
@@ -717,10 +725,11 @@ impl<'a> Anchors<'a> {
             return String::new();
         };
         format!(
-            "- \"{}\" (in: {}): {} — cost ${cost:.2}\n",
+            "- \"{}\" (in: {}): {} — cost ${}\n",
             one_line(&item.title, 200),
             self.place(id),
             one_line(&item.description, ANCHOR_DESCRIPTION),
+            dollars(cost),
         )
     }
 
@@ -758,6 +767,40 @@ impl<'a> Anchors<'a> {
             truncate(item.description.trim(), ITEM_DESCRIPTION),
         ));
         prompt
+    }
+}
+
+/// A cost as an anchor shows it: to two significant figures, so the few cents a woken session spends doesn't change
+/// what an item would be asked, and so its hash. $247.55 shows as 250, $4.79 as 4.8, $0.374 as 0.37.
+fn dollars(cost: f64) -> String {
+    if !cost.is_finite() || cost <= 0.0 {
+        return "0".into();
+    }
+    let decimals = 1 - cost.log10().floor() as i32;
+    if decimals > 0 {
+        let rounded = format!("{cost:.*}", decimals as usize);
+        // Rounding up into the next power of ten, 9.96 to 10.0, keeps two figures: 10.
+        match rounded.parse::<f64>() {
+            Ok(r) if r >= 10f64.powi(2 - decimals) => format!("{r:.*}", decimals as usize - 1),
+            _ => rounded,
+        }
+    } else {
+        let unit = 10f64.powi(-decimals);
+        format!("{}", (cost / unit).round() * unit)
+    }
+}
+
+/// A cost rounded to two significant figures, as [`dollars`] shows it.
+fn significant(cost: f64) -> f64 {
+    if !cost.is_finite() || cost <= 0.0 {
+        return 0.0;
+    }
+    let decimals = 1 - cost.log10().floor() as i32;
+    let scale = 10f64.powi(decimals.abs());
+    if decimals > 0 {
+        (cost * scale).round() / scale
+    } else {
+        (cost / scale).round() * scale
     }
 }
 

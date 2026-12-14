@@ -8,7 +8,7 @@ pub mod estimates;
 pub mod rules;
 mod text;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -54,6 +54,14 @@ pub struct WorkGraph {
     pub id: Uuid,
     pub name: String,
     pub created_at: DateTime<Utc>,
+    /// Its Inbox (#611), where the sweep files open issues no item linked, as the list of graphs gives it.
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inbox_id: Option<Uuid>,
+    /// How many of the Inbox's parts are open or active.
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inbox_waiting: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -281,7 +289,13 @@ async fn check_target(
 }
 
 pub async fn list_graphs(db: &PgPool, owner: &str) -> sqlx::Result<Vec<WorkGraph>> {
-    sqlx::query_as("select id, name, created_at from work_graphs where owner = $1 order by name")
+    sqlx::query_as(
+        "select g.id, g.name, g.created_at, i.id as inbox_id, \
+           case when i.id is not null then (select count(*) from work_items p where p.parent_id = i.id \
+             and p.state in ('open', 'active')) end as inbox_waiting \
+         from work_graphs g left join work_items i on i.id = g.inbox_id and i.state <> 'dropped' \
+         where g.owner = $1 order by g.name",
+    )
         .bind(owner)
         .fetch_all(db)
         .await
@@ -441,36 +455,47 @@ async fn snapshot_assuming(
     .bind(settled)
     .fetch_all(&mut *tx)
     .await?;
+    let mut unknown: HashSet<Uuid> = HashSet::new();
+    let links: Vec<rules::Link> =
+        links
+            .into_iter()
+            .filter_map(|(item, kind, role, status)| {
+                let link = parse(&kind).zip(parse(&role)).zip(parse(&status)).map(
+                    |((kind, role), status)| rules::Link {
+                        item,
+                        kind,
+                        role,
+                        status,
+                    },
+                );
+                if link.is_none() {
+                    unknown.insert(item);
+                }
+                link
+            })
+            .collect();
     let mut rules = rules::Graph::new(
         items
             .into_iter()
-            .map(
-                |(id, parent, state, rank, automatic, settled_at, until)| rules::Item {
+            .map(|(id, parent, state, rank, automatic, settled_at, until)| {
+                let known = State::parse(&state);
+                rules::Item {
                     id,
                     parent,
-                    state: State::parse(&state).unwrap_or(State::Open),
+                    state: known.unwrap_or(State::Open),
                     rank,
                     automatic,
                     settled_at,
                     until,
-                },
-            )
+                    unknown: known.is_none() || unknown.contains(&id),
+                }
+            })
             .collect(),
         edges
             .iter()
             .map(|&(blocker, blocked, _)| (blocker, blocked))
             .collect(),
-        links
-            .into_iter()
-            .filter_map(|(item, kind, role, status)| {
-                Some(rules::Link {
-                    item,
-                    kind: parse(&kind)?,
-                    role: parse(&role)?,
-                    status: parse(&status)?,
-                })
-            })
-            .collect(),
+        links,
     );
     rules.delays = delays(edges.into_iter());
     Ok(rules)
@@ -760,6 +785,7 @@ fn rules_item(item: &Item) -> rules::Item {
         automatic: false,
         settled_at: item.settled_at,
         until: item.blocked_until,
+        unknown: State::parse(&item.state).is_none(),
     }
 }
 
@@ -842,13 +868,26 @@ pub async fn create_item(
     check_description(&new.description)?;
     let mut tx = db.begin().await?;
     lock_graph(&mut tx, actor.user, graph).await?;
-    let rules = snapshot(&mut tx, graph).await?;
+    let id = insert_item(&mut tx, actor, graph, new).await?;
+    settle(&mut tx, actor, graph, &[id]).await?;
+    tx.commit().await?;
+    item_after(db, actor.user, id).await
+}
+
+/// Adds an item to a graph locked for the change, and records it; settling it is the caller's.
+async fn insert_item(
+    tx: &mut PgConnection,
+    actor: Actor<'_>,
+    graph: Uuid,
+    new: &NewItem,
+) -> WorkResult<Uuid> {
+    let rules = snapshot(tx, graph).await?;
     if let Some(parent) = new.parent_id
         && !rules.items.contains_key(&parent)
     {
         return invalid("parent_id isn't an item in this graph");
     }
-    let rank = place(&mut tx, &rules, new.parent_id, None, new.after).await?;
+    let rank = place(tx, &rules, new.parent_id, None, new.after).await?;
     let id = Uuid::now_v7();
     sqlx::query(
         "insert into work_items (id, graph_id, parent_id, title, description, rank) \
@@ -863,7 +902,7 @@ pub async fn create_item(
     .execute(&mut *tx)
     .await?;
     record(
-        &mut tx,
+        tx,
         actor,
         graph,
         Some(id),
@@ -878,9 +917,7 @@ pub async fn create_item(
         None,
     )
     .await?;
-    settle(&mut tx, actor, graph, &[id]).await?;
-    tx.commit().await?;
-    item_after(db, actor.user, id).await
+    Ok(id)
 }
 
 pub async fn edit_item(
@@ -1338,34 +1375,13 @@ async fn link_item_to(
         }
     }
     let target = check_target(&mut tx, actor.user, new.kind, target).await?;
-    let link: Option<Link> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "insert into work_links (id, item_id, kind, target, role) values ($1, $2, $3, $4, $5) \
-         on conflict (item_id, kind, target) do nothing returning {LINK_COLUMNS}"
-    )))
-    .bind(Uuid::now_v7())
-    .bind(item)
-    .bind(kind_str(new.kind))
-    .bind(&target)
-    .bind(role_str(new.role))
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(link) = link else {
+    let Some(link) = insert_link(&mut tx, actor, graph, item, new.kind, &target, new.role).await?
+    else {
         return conflict(format!(
             "the item already links {} {target}",
             kind_str(new.kind)
         ));
     };
-    record(
-        &mut tx,
-        actor,
-        graph,
-        Some(item),
-        "link",
-        None,
-        Some(json!(link)),
-        None,
-    )
-    .await?;
     if new.kind == LinkKind::Session {
         clear_wrap_ups(&mut tx, actor, graph, Some(item)).await?;
     }
@@ -1389,6 +1405,44 @@ async fn link_item_to(
     .fetch_optional(db)
     .await?
     .unwrap_or(link))
+}
+
+/// Links an item in a graph locked for the change to a checked target, and records it; `None` if it links it already.
+/// Settling the item is the caller's.
+async fn insert_link(
+    tx: &mut PgConnection,
+    actor: Actor<'_>,
+    graph: Uuid,
+    item: Uuid,
+    kind: LinkKind,
+    target: &str,
+    role: Role,
+) -> sqlx::Result<Option<Link>> {
+    let link: Option<Link> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "insert into work_links (id, item_id, kind, target, role) values ($1, $2, $3, $4, $5) \
+         on conflict (item_id, kind, target) do nothing returning {LINK_COLUMNS}"
+    )))
+    .bind(Uuid::now_v7())
+    .bind(item)
+    .bind(kind_str(kind))
+    .bind(target)
+    .bind(role_str(role))
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(link) = &link {
+        record(
+            tx,
+            actor,
+            graph,
+            Some(item),
+            "link",
+            None,
+            Some(json!(link)),
+            None,
+        )
+        .await?;
+    }
+    Ok(link)
 }
 
 /// Hands an item back unfinished (ADR 32): records `wrap_up` on it, taking the place of an earlier one, and removes
@@ -1936,6 +1990,7 @@ pub async fn undo(db: &PgPool, actor: Actor<'_>, id: Uuid) -> WorkResult<Event> 
 }
 
 pub mod follow;
+pub mod issues;
 
 #[cfg(test)]
 mod tests;

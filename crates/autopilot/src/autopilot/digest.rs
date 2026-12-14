@@ -1,5 +1,6 @@
 //! The digest of an autopilot run (#137): one session, started in the margin of the run's last window, that reads what
-//! its sessions did and writes what the dashboard's list of it can't say: pull requests that conflict or overlap,
+//! its sessions did and writes a short overview of what the run landed, grouped by what it does for the user, then
+//! what the dashboard's list of it can't say: pull requests that conflict or overlap,
 //! patterns across sessions, an order for the morning, and the graph changes it proposes. The list stays the source of
 //! truth; the digest sits at the top of the run's view and links into it.
 //!
@@ -14,7 +15,7 @@ use uuid::Uuid;
 
 use super::{DRAIN, Launch, RUN_COLUMNS, Repos, Run, launch, run_sessions, settings};
 use crate::AppState;
-use sloppod_base::api_error::failure_message;
+use sloppod_base::api_error::{ApiError, ErrorKind, failure_message};
 use sloppod_base::locks::LOCKS;
 
 /// How long before its end a draining run starts its digest session at the latest, when its sessions haven't all given
@@ -91,7 +92,8 @@ pub async fn due(db: &PgPool, only: Option<Uuid>) -> sqlx::Result<Vec<Run>> {
 }
 
 /// Starts the digest sessions that are due, each under its run's lock, so the owner's stop and other passes wait for it
-/// and it sees what they did. One that fails to start is recorded on its run and not tried again.
+/// and it sees what they did. One that fails to start is recorded on its run and not tried again, unless GitHub failed to
+/// list the App's repositories: that one is let go, and a later pass tries again while it's due.
 pub async fn start_due(state: &AppState) {
     let runs = match due(&state.db, None).await {
         Ok(runs) => runs,
@@ -124,12 +126,31 @@ pub async fn start_due(state: &AppState) {
             Ok(false) => {}
             Err(e) => {
                 tracing::warn!(run = %run.id, error = %format!("{e:#}"), "starting an autopilot run's digest");
-                if let Err(e) = failed(&state.db, run.id, id, &format!("{e:#}")).await {
+                // GitHub failing to list the App's repositories passes: the next pass tries again while it's due.
+                if e.downcast_ref::<ApiError>()
+                    .is_some_and(|e| e.kind == ErrorKind::Upstream)
+                {
+                    if let Err(e) = release(&state.db, run.id, id).await {
+                        tracing::warn!(run = %run.id, error = %e, "letting go of a run's digest to try again");
+                    }
+                } else if let Err(e) = failed(&state.db, run.id, id, &format!("{e:#}")).await {
                     tracing::warn!(run = %run.id, error = %e, "recording that a run's digest didn't start");
                 }
             }
         }
     }
+}
+
+/// Lets go of `session` as the digest session of `run`, which didn't start, so a later pass starts the digest again.
+pub async fn release(db: &PgPool, run: Uuid, session: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "update autopilot_runs set digest_session = null where id = $1 and digest_session = $2",
+    )
+    .bind(run)
+    .bind(session)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 /// Records that the digest of `run` didn't start, and lets go of `session` if it was recorded as its digest session,
@@ -182,8 +203,17 @@ pub fn prompt(report: &Report) -> String {
          The user handed their account over to autopilot from {start} UTC until {end} UTC, and it ran sessions for \
          the graph's items while they were away{how}. They'll read what it did on their dashboard's view of the run \
          (/?run={run}), which lists every proposal, pull request, failure and item of its sessions, each with the \
-         session's own summary. That list stays the source of truth. Your digest sits above it and says what a list \
-         can't:\n\
+         session's own summary. That list stays the source of truth, one entry at a time, by session. Your digest \
+         sits above it.\n\n\
+         Open it with a short overview of what the run landed, in plain words: the features and fixes merged or \
+         ready to merge, and the items done, grouped by what they do for the user rather than by session or pull \
+         request. A few lines with links, not the list again; if the run landed nothing, say so in a line. The \
+         list below doesn't tell you all of that, so check before you count something: that a pull request merged \
+         during the run, not before it (a session woken from an earlier run lists what it opened then too), or is \
+         ready to merge (not a draft, not conflicting with its base, its checks passing: `gh pr view --json \
+         mergedAt,isDraft,mergeable,statusCheckRollup`), \
+         and that an item is done (`list_work`).\n\n\
+         Then say what a list can't:\n\
          - pull requests that conflict or overlap: the same files or code, one undoing or repeating another (`gh pr \
            view`, `gh pr diff`);\n\
          - patterns across sessions: the same flaky test or failing check in several, the same obstacle, the same \
@@ -194,11 +224,11 @@ pub fn prompt(report: &Report) -> String {
            `update_work`, and don't link this session to any.\n\n\
          Read the sessions' histories (`sessions_read`, `sessions_search`) and their pull requests where the digest \
          needs them, not everything. Don't redo or fix their work, open pull requests, or message the sessions.\n\n\
-         Write it with `{WRITE}`: Markdown, short (at most a screen), leading with what matters most, and leaving \
-         out what the list already says plainly, such as that a pull request merged or what a session's summary \
-         says. Link what you mention: a session as [its title](/sessions/<id>), an item as [its \
+         Write it with `{WRITE}`: Markdown, short (at most a screen), the overview first and then what matters \
+         most. Beyond the overview, don't repeat what the list already says plainly, such as each pull request's \
+         state or a session's summary. Link what you mention: a session as [its title](/sessions/<id>), an item as [its \
          title](/work/{graph_id}?item=<id>), a pull request by its URL. If nothing is worth saying beyond the \
-         list, say that in a line. Then call `finish_session`. The account is the user's again at {end} UTC: be \
+         overview, say that in a line. Then call `finish_session`. The account is the user's again at {end} UTC: be \
          done before then. If the account's usage limit stops you and its reset carries you on \
          after then, still write the digest and finish, reading no more than it needs.\n\nThe run's sessions:",
         graph = report.graph,
@@ -410,7 +440,8 @@ pub async fn write(db: &PgPool, session: Uuid, arguments: &Value) -> Result<Stri
 
 /// Records that the digest session `session` stopped at its account's usage limit and waits until `until`, if it's
 /// one: one that waits until its run's end or later isn't held at the end ([`hold_past_end`]), and the limit's reset
-/// carries it on. Recorded as the limit is hit, before the session waits, so no reset can come before it.
+/// carries it on. Recorded as the limit is hit, before the session waits, so no reset can come before it. A wait moved
+/// since (a quota update, the owner steering) is recorded as it's saved (`db::set_limited_until`).
 pub async fn limited(db: &PgPool, session: Uuid, until: DateTime<Utc>) -> sqlx::Result<()> {
     sqlx::query("update autopilot_runs set digest_limited_until = $2 where digest_session = $1")
         .bind(session)

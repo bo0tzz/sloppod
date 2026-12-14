@@ -12,6 +12,8 @@ use sloppod_protocol::tool_store;
 
 pub const WORKDIR: &str = "/workspace";
 pub const TOKEN_DIR: &str = "/var/run/secrets/sloppod";
+/// Where in-cluster Kubernetes clients look for their CA, token and namespace.
+pub const KUBE_IN_CLUSTER: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 
 /// The home directory in a session pod with its workspace at `workdir`: `HOME` for everything it runs.
 pub fn home_dir(workdir: &str) -> String {
@@ -95,6 +97,9 @@ pub struct AgentSandbox {
     claims: Api<k8s_openapi::api::core::v1::PersistentVolumeClaim>,
     service_account: String,
     pull_policy: String,
+    /// The PriorityClass every session pod runs at: one for all of them, which room-making relies on (`room` in
+    /// sloppod-lifecycle).
+    priority_class: Option<String>,
     /// The tool store's installer (ADR 12), where the chart provisions a store.
     tool_store: Option<crate::tool_store::Installer>,
     /// What's known of session pods, e.g. whether one can't be scheduled.
@@ -117,9 +122,16 @@ impl AgentSandbox {
             claims: Api::namespaced(client, namespace),
             service_account,
             pull_policy,
+            priority_class: None,
             index,
             tool_store: None,
         }
+    }
+
+    /// With the PriorityClass session pods run at. It has to exist already: the chart doesn't create it.
+    pub fn with_priority_class(mut self, class: String) -> Self {
+        self.priority_class = Some(class);
+        self
     }
 
     /// With the tool store's installer (ADR 12).
@@ -143,6 +155,7 @@ fn sandbox(
     spec: &PlacementSpec,
     service_account: &str,
     pull_policy: &str,
+    priority_class: Option<&str>,
     store_claim: Option<&str>,
 ) -> serde_json::Value {
     let mut env: Vec<_> = spec
@@ -153,15 +166,21 @@ fn sandbox(
     let mut mounts = vec![
         json!({"name": "workdir", "mountPath": WORKDIR}),
         json!({"name": "sloppod-token", "mountPath": TOKEN_DIR, "readOnly": true}),
+        // The in-cluster path, which the supervisor fills with the runtime's CA and a placeholder token for tools that
+        // only read it (ADR 11, 2026-12-10): neither is a credential, so every pod has it.
+        json!({"name": "kube-in-cluster", "mountPath": KUBE_IN_CLUSTER}),
     ];
-    let mut volumes = vec![json!({
-        "name": "sloppod-token",
-        "projected": {"sources": [{"serviceAccountToken": {
-            "audience": "sloppod",
-            "expirationSeconds": 3600,
-            "path": "token",
-        }}]},
-    })];
+    let mut volumes = vec![
+        json!({
+            "name": "sloppod-token",
+            "projected": {"sources": [{"serviceAccountToken": {
+                "audience": "sloppod",
+                "expirationSeconds": 3600,
+                "path": "token",
+            }}]},
+        }),
+        json!({"name": "kube-in-cluster", "emptyDir": {"sizeLimit": "1Mi"}}),
+    ];
     if let Some(claim) = store_claim {
         env.push(json!({"name": tool_store::SESSION_ENV, "value": tool_store::SESSION_MOUNT}));
         mounts.push(
@@ -191,7 +210,7 @@ fn sandbox(
     if let Some(from) = &spec.clone_from {
         claim["dataSource"] = json!({"kind": "PersistentVolumeClaim", "name": claim_name(from)});
     }
-    json!({
+    let mut sandbox = json!({
         "apiVersion": "agents.x-k8s.io/v1beta1",
         "kind": "Sandbox",
         "metadata": {"name": sandbox_name(&spec.session_id), "labels": spec.labels},
@@ -239,7 +258,22 @@ fn sandbox(
             },
             "volumeClaimTemplates": [{"metadata": {"name": "workdir"}, "spec": claim}],
         },
-    })
+    });
+    if let Some(class) = priority_class {
+        sandbox["spec"]["podTemplate"]["spec"]["priorityClassName"] = json!(class);
+    }
+    sandbox
+}
+
+/// Applies `sandbox` over a Sandbox that exists already as `existing` keeping the volume claim templates it has: the
+/// API server refuses to change them, and what [`sandbox`] builds from the session's state now can differ from what
+/// the Sandbox was created with. A copied workspace's `dataSource` goes once the copy is taken over (or given up on),
+/// its size follows the parent's volume, which can grow, and the configured size can change. The claim is made once,
+/// so the template has nothing more to say once the Sandbox exists.
+fn keep_claim_templates(sandbox: &mut serde_json::Value, existing: &serde_json::Value) {
+    if let Some(templates) = existing["spec"].get("volumeClaimTemplates") {
+        sandbox["spec"]["volumeClaimTemplates"] = templates.clone();
+    }
 }
 
 /// Whether a Sandbox is set to run its pod: not suspended (`Running` is the default), and not being deleted.
@@ -256,12 +290,16 @@ impl PlacementBackend for AgentSandbox {
 
     async fn ensure(&self, spec: &PlacementSpec) -> Result<()> {
         let name = sandbox_name(&spec.session_id);
-        let sandbox = sandbox(
+        let mut sandbox = sandbox(
             spec,
             &self.service_account,
             &self.pull_policy,
+            self.priority_class.as_deref(),
             self.tool_store.as_ref().map(|installer| installer.claim()),
         );
+        if let Some(existing) = self.api.get_opt(&name).await.map_err(err)? {
+            keep_claim_templates(&mut sandbox, &existing.data);
+        }
         self.api
             .patch(
                 &name,
@@ -571,7 +609,8 @@ mod tests {
             clone_from: clone_from.map(str::to_owned),
         };
         let claim = |spec: &PlacementSpec| {
-            sandbox(spec, "session", "IfNotPresent", None)["spec"]["volumeClaimTemplates"][0]["spec"]
+            sandbox(spec, "session", "IfNotPresent", None, None)["spec"]["volumeClaimTemplates"][0]
+                ["spec"]
                 .clone()
         };
         let copied = claim(&spec(Some("0194f0a2-0000-7000-8000-0000000000aa")));
@@ -598,6 +637,64 @@ mod tests {
         );
     }
 
+    /// A copied session placed again after its parent's volume grew, or after the copy was taken over or its parent's
+    /// volume went (so it's no longer placed as a clone), keeps the claim template its Sandbox was created with:
+    /// the API server refuses to change `volumeClaimTemplates`, and the session would never place again. The rest of
+    /// the Sandbox still follows the new placement.
+    #[test]
+    fn an_existing_sandbox_keeps_its_claim_template() {
+        let spec = |storage_size: &str, clone_from: Option<&str>| PlacementSpec {
+            session_id: "0194f0a2-0000-7000-8000-000000000000".into(),
+            image: "session:1".into(),
+            labels: Default::default(),
+            env: Vec::new(),
+            cpu: None,
+            memory: None,
+            storage_size: storage_size.into(),
+            storage_class: Some("standard".into()),
+            clone_from: clone_from.map(str::to_owned),
+        };
+        let parent = Some("0194f0a2-0000-7000-8000-0000000000aa");
+        let created = sandbox(&spec("30Gi", parent), "session", "IfNotPresent", None, None);
+        for later in [
+            // The parent's volume grew past the configured size.
+            spec("53687091200", parent),
+            // The copy was taken over, or the parent's volume is gone.
+            spec("30Gi", None),
+            spec("53687091200", None),
+        ] {
+            let mut applied = sandbox(
+                &PlacementSpec {
+                    image: "session:2".into(),
+                    ..later
+                },
+                "session",
+                "IfNotPresent",
+                None,
+                None,
+            );
+            assert_ne!(
+                applied["spec"]["volumeClaimTemplates"],
+                created["spec"]["volumeClaimTemplates"]
+            );
+            keep_claim_templates(&mut applied, &created);
+            assert_eq!(
+                applied["spec"]["volumeClaimTemplates"],
+                created["spec"]["volumeClaimTemplates"]
+            );
+            assert_eq!(
+                applied["spec"]["podTemplate"]["spec"]["containers"][0]["image"],
+                json!("session:2")
+            );
+        }
+
+        // A Sandbox with no template to keep (none applied by sloppod) is left to the new one.
+        let mut applied = sandbox(&spec("30Gi", None), "session", "IfNotPresent", None, None);
+        let fresh = applied["spec"]["volumeClaimTemplates"].clone();
+        keep_claim_templates(&mut applied, &json!({"spec": {}}));
+        assert_eq!(applied["spec"]["volumeClaimTemplates"], fresh);
+    }
+
     /// With a tool store (ADR 12), a session pod mounts it read-only and its supervisor is told where; without one,
     /// neither.
     #[test]
@@ -614,7 +711,8 @@ mod tests {
             clone_from: None,
         };
         let pod = |store| {
-            sandbox(&spec, "session", "IfNotPresent", store)["spec"]["podTemplate"]["spec"].clone()
+            sandbox(&spec, "session", "IfNotPresent", None, store)["spec"]["podTemplate"]["spec"]
+                .clone()
         };
 
         let with = pod(Some("sloppod-tool-store"));
@@ -656,7 +754,33 @@ mod tests {
             json!([
                 {"name": "workdir", "mountPath": WORKDIR},
                 {"name": "sloppod-token", "mountPath": TOKEN_DIR, "readOnly": true},
+                {"name": "kube-in-cluster", "mountPath": KUBE_IN_CLUSTER},
             ])
         );
+    }
+
+    /// Session pods run at the configured PriorityClass, and at none (the cluster's default) without one.
+    #[test]
+    fn a_session_pod_runs_at_the_configured_priority_class() {
+        let spec = PlacementSpec {
+            session_id: "0194f0a2-0000-7000-8000-000000000000".into(),
+            image: "session:1".into(),
+            labels: Default::default(),
+            env: Vec::new(),
+            cpu: None,
+            memory: None,
+            storage_size: "30Gi".into(),
+            storage_class: None,
+            clone_from: None,
+        };
+        let pod = |class| {
+            sandbox(&spec, "session", "IfNotPresent", class, None)["spec"]["podTemplate"]["spec"]
+                .clone()
+        };
+        assert_eq!(
+            pod(Some("sloppod-sessions"))["priorityClassName"],
+            json!("sloppod-sessions")
+        );
+        assert_eq!(pod(None).get("priorityClassName"), None);
     }
 }

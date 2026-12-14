@@ -246,6 +246,9 @@ pub mod capability {
     pub const GITHUB: &str = "github";
     /// Package registries and tool downloads, reached directly.
     pub const PACKAGES: &str = "packages";
+    /// Reading the web (ADR 11): `GET` and `HEAD` to any public host through the session's listener, with no
+    /// credential of sloppod's.
+    pub const WEB_READ: &str = "web:read";
     /// Long-term memory (memini).
     pub const MEMORY: &str = "memory";
     /// Library documentation through a docs MCP server (Context7).
@@ -256,8 +259,8 @@ pub mod capability {
     pub const WORK: &str = "work";
     /// An Anthropic-compatible endpoint a session's model is on (#461): `{credentials}`, the endpoint credential.
     pub const ENDPOINT: &str = "endpoint";
-    /// Starting sub-sessions of its own (ADR 27, #495). Every top-level session has it; a sub-session only when its
-    /// parent allowed it.
+    /// Starting sub-sessions of its own (ADR 27, #495). A top-level session has it when its owner turned it on; a
+    /// sub-session only when its parent allowed it.
     pub const SUBSESSIONS: &str = "subsessions";
     /// Searching and reading the histories of the owner's other sessions (ADR 2, #506), on the repositories the
     /// reading session itself holds. A session's own history needs no grant. Work sessions have it by default; a
@@ -270,6 +273,10 @@ pub mod capability {
     /// One host the session reaches directly, as it does the deployment's package hosts (ADR 11, 2026-12-10):
     /// `{host}`.
     pub const HOST: &str = "host";
+    /// The Kubernetes API through the session's kube listener (ADR 2 and 11, 2026-12-10): `{level, namespaces}` or
+    /// `{level, cluster: true}`, optionally `rules`, with what the runtime recorded when it checked the grant
+    /// (`cluster_role`, `rules_hash`, `writes`, `warnings`).
+    pub const KUBE: &str = "kube";
 }
 
 /// Whether two names are the same GitHub repository: GitHub's names are case-insensitive. Every comparison of
@@ -478,6 +485,10 @@ pub enum Decision {
         /// Defaults to plain text; protocols like git need their own framing to show a message.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         content_type: Option<String>,
+        /// A refusal the agent is known to meet and get past, such as the Claude Code calls ADR 11 lists as
+        /// tolerated: it isn't reported as `sloppod.egress.denied`, so that event keeps to the refusals worth a look.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        expected: bool,
     },
 }
 
@@ -541,6 +552,17 @@ impl Decision {
             status: 403,
             message: message.into(),
             content_type: None,
+            expected: false,
+        }
+    }
+
+    /// [`Decision::deny`], for a refusal the agent is known to meet and get past.
+    pub fn deny_expected(message: impl Into<String>) -> Self {
+        Self::Deny {
+            status: 403,
+            message: message.into(),
+            content_type: None,
+            expected: true,
         }
     }
 }
@@ -818,6 +840,18 @@ pub struct EgressSpec {
     /// the listener's certificate has to cover them as well.
     #[serde(default)]
     pub linked_hosts: Vec<String>,
+    /// The session holds live Kubernetes access with its bindings made: its policy redirects the API server to a kube
+    /// listener of its own (ADR 11, 2026-12-10).
+    #[serde(default)]
+    pub kube: bool,
+    /// Which kube listener: its name changes with the session's Kubernetes access, so a stream opened under what it had
+    /// before can't carry on through the listener written for what it has now.
+    #[serde(default)]
+    pub kube_epoch: String,
+    /// The session holds `web:read` (ADR 11): it may look up any name, and every address outside the cluster on
+    /// ports 443 and 80 goes through its listener.
+    #[serde(default)]
+    pub web_read: bool,
 }
 
 /// Applies egress to the data plane, e.g. Cilium (ADR 11).
@@ -830,6 +864,11 @@ pub trait Enforcer: Send + Sync {
     /// `apply` restores it.
     async fn release(&self, session_id: &str, pod_labels: &BTreeMap<String, String>) -> Result<()>;
     async fn remove(&self, session_id: &str) -> Result<()>;
+    /// Deletes the session's kube listener, which stops every stream of its to the API server that's open (ADR 11,
+    /// 2026-12-10). The next [`apply`](Self::apply) writes it again if the session still holds Kubernetes access.
+    async fn cut_kube(&self, _session_id: &str) -> Result<()> {
+        Ok(())
+    }
     /// The sessions whose egress is in force as [`apply`](Self::apply) left it (not released, nothing of it
     /// missing), as the cluster says now: what reconciling compares with the sessions that should have it (#71).
     /// `None` by default, for an enforcer that can't tell, so nothing is applied again on its word.
@@ -997,8 +1036,8 @@ pub trait AgentAdapter: Send + Sync {
 pub enum MetricExport {
     Whole,
     /// A histogram's sum and count without its buckets, each of which a store keeps as a series of its own: an
-    /// explicit histogram keeps one bucket, `+Inf`, holding its count, and an exponential one none. Other metrics
-    /// whole.
+    /// explicit histogram keeps one bucket, `+Inf`, holding its count, and an exponential one becomes an explicit one
+    /// cut the same way. Other metrics whole.
     Totals,
     Dropped,
 }
@@ -1071,6 +1110,14 @@ pub struct Followed {
     pub held: Option<String>,
 }
 
+/// An undecided proposal prepared again on where what it pins is now (`ProposalKind::prepare_again`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Repinned {
+    Pinned(Value),
+    /// Why it can't be pinned as things are now, when that's for its author to fix, as `Followed::held`.
+    Held(String),
+}
+
 /// An outward action the agent can propose and a human approves (ADR 3).
 #[async_trait]
 pub trait ProposalKind: Send + Sync {
@@ -1081,6 +1128,11 @@ pub trait ProposalKind: Send + Sync {
     fn tool(&self) -> ToolSpec;
     /// Validates the agent's arguments and returns the payload a human reviews.
     async fn prepare(&self, session: &SessionContext, arguments: Value) -> Result<Value>;
+    /// Prepares an undecided proposal again from its payload, once what it pins moved (say, its author pushed). By
+    /// default `prepare`; a kind that can tell what its author has to fix from the same look says so with `Held`.
+    async fn prepare_again(&self, session: &SessionContext, payload: Value) -> Result<Repinned> {
+        Ok(Repinned::Pinned(self.prepare(session, payload).await?))
+    }
     /// What the agent should know about a proposal it just made, added to the tool's reply.
     fn proposed_note(&self, _payload: &Value) -> Option<String> {
         None
@@ -1328,6 +1380,25 @@ mod role_tests {
         assert_eq!(SessionRole::Review.repo_next_step(), "");
         assert!(!SessionRole::Review.acts() && !SessionRole::Utility.acts());
         assert!(SessionRole::Work.acts() && SessionRole::SubSession { parent: "p".into() }.acts());
+    }
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::*;
+
+    #[test]
+    fn a_plugins_refusal_without_expected_is_one_worth_reporting() {
+        let plain: Decision =
+            serde_json::from_str(r#"{"decision": "deny", "status": 403, "message": "no"}"#)
+                .unwrap();
+        assert_eq!(plain, Decision::deny("no"));
+        assert!(!serde_json::to_string(&plain).unwrap().contains("expected"));
+        let expected = serde_json::to_string(&Decision::deny_expected("no")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Decision>(&expected).unwrap(),
+            Decision::deny_expected("no")
+        );
     }
 }
 

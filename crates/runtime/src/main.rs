@@ -1,7 +1,6 @@
 mod acp;
 mod api;
 mod authz;
-mod autopilot;
 mod blobs;
 mod costs;
 #[cfg(test)]
@@ -24,6 +23,9 @@ mod metrics;
 mod monitoring_tests;
 mod oauth;
 mod origin;
+mod peers;
+#[cfg(test)]
+mod peers_tests;
 mod previews;
 mod reconcile;
 mod replicas;
@@ -48,6 +50,7 @@ use clap::Parser;
 use k8s_openapi::api::core::v1::Service;
 use kube::api::Api;
 use sloppod_accounts::credentials;
+use sloppod_autopilot::autopilot;
 use sloppod_base::{capabilities, placement, pods, proxy, toolhive, vault};
 use sloppod_board::{board, policies, pulls, rebases, work_done};
 use sloppod_db::{db, history, semantic, store};
@@ -59,7 +62,6 @@ use sloppod_lifecycle::{
 };
 use sloppod_observe::{config, events, traces};
 use sloppod_proposals::{proposals, reviews};
-use sloppod_protocol::api::Phase;
 use sloppod_provisions::{
     adapter, checkouts, definitions, fetch, grants, limits, memory, quota, skills, sources, spend,
 };
@@ -154,11 +156,32 @@ async fn main() -> anyhow::Result<()> {
         )),
     );
 
+    let kube_access = sloppod_base::kube_access::KubeAccess::new(
+        sloppod_base::kube_access::Settings {
+            levels: config.kube_levels(),
+            namespaces: config.kube_namespaces(),
+            namespace_selector: config
+                .kube_namespace_selector
+                .clone()
+                .filter(|s| !s.trim().is_empty()),
+            cluster: config.kube_cluster,
+            max_write_hours: config.kube_max_write_hours,
+            sensitive: sloppod_base::kube_access::Sensitive {
+                sloppod: config.namespace.clone(),
+                mcp: toolhive_namespaces.clone(),
+                litellm: litellm_namespaces.clone(),
+            },
+        },
+        Some(kube.clone()),
+    );
+    sloppod_base::kube_access::watch_levels(&kube_access, &kube);
+    sloppod_base::kube_access::watch_namespaces(&kube_access, &kube);
     let proposals = proposals::builtin(
         &db,
         &credentials,
         &pushes,
         crate::grants::reserved_hosts(policies.hosts(), &config.cluster_domain),
+        kube_access.clone(),
     );
 
     let mut agents = adapter::Agents::default();
@@ -194,6 +217,15 @@ async fn main() -> anyhow::Result<()> {
         &config.cluster_domain,
         ca.clone(),
     ));
+    cilium.set_kube_max_stream(config.kube_max_stream_seconds);
+    if kube_access.settings.enabled() {
+        // Every replica writes kube listeners, each with an upstream checked against the cluster's CA.
+        cilium.set_kube_ca(
+            &tokio::fs::read_to_string(CLUSTER_CA)
+                .await
+                .with_context(|| format!("reading the cluster's CA from {CLUSTER_CA}"))?,
+        );
+    }
     let authz = sloppod_enforcer::Authz {
         service: config.authz_service.clone(),
         port: config.authz_listen.port(),
@@ -206,6 +238,9 @@ async fn main() -> anyhow::Result<()> {
         config.session_image_pull_policy.clone(),
         pods.clone(),
     );
+    if let Some(class) = &config.session_priority_class {
+        placement = placement.with_priority_class(class.clone());
+    }
     if let (Some(claim), Some(cache_claim)) =
         (&config.tool_store_claim, &config.tool_store_cache_claim)
     {
@@ -234,11 +269,18 @@ async fn main() -> anyhow::Result<()> {
     events.emit_unattached(events::runtime_started(replica, &texts));
     let semantic = semantic::Semantic::start(&db, config.embeddings.settings()).await;
     replicas::register(&db, replica, config.pod_ip).await;
-    let heartbeat = tokio::spawn(replicas::heartbeat(db.clone(), replica, config.pod_ip));
+    let hub = Arc::new(Hub::new(Arc::new(store::PgStore(db.clone()))));
+    hub.set_replica(replica);
+    let heartbeat = tokio::spawn(replicas::heartbeat(
+        db.clone(),
+        replica,
+        config.pod_ip,
+        hub.clone(),
+    ));
     let (outbox, outgoing) = sloppod_db::fanout::Outbox::new();
     tokio::spawn(sloppod_db::fanout::send_out(db.clone(), replica, outgoing));
     let state = AppState(Arc::new(Inner {
-        hub: Arc::new(Hub::new(Arc::new(store::PgStore(db.clone())))),
+        hub,
         config: config.clone(),
         auth,
         db,
@@ -277,8 +319,14 @@ async fn main() -> anyhow::Result<()> {
         connections: Default::default(),
         blobs,
         dialbacks: Default::default(),
+        kube_access,
     }));
     // What's queued for a parked session's absent agent wakes the session: a message, or news it has to act on.
+    // Before any session's egress is applied, or the listener written, on every replica alike.
+    state.cilium.share(
+        &state.policies.hosts(),
+        &sloppod_observe::config::PACKAGE_HOSTS,
+    );
     let waker = state.clone();
     state.hub.set_proposal_kinds(state.proposals.clone());
     state.hub.set_fanout(outbox.clone());
@@ -292,7 +340,6 @@ async fn main() -> anyhow::Result<()> {
         .read_sessions_from(state.db.clone(), state.texts.clone());
     state.hub.set_traces(state.traces.clone());
     state.traces.restore(&state.db).await;
-    state.hub.set_replica(state.replica);
     state.tool_streams.set_tools_changed(Arc::new(|state, id| {
         Box::pin(async move { mcp::tools_changed(&state, id).await })
     }));
@@ -302,14 +349,16 @@ async fn main() -> anyhow::Result<()> {
     }));
     let usage = state.clone();
     state.hub.set_usage_seen(Arc::new(move |id, update| {
-        // Which account the report is about, and when it came, are taken as it arrives.
+        // When the report came is taken as it arrives: which account it's about is the one attached then.
         let (state, at) = (usage.clone(), chrono::Utc::now());
-        let attached = state
-            .credentials
-            .attached(&id.to_string(), credentials::CLAUDE);
         Box::pin(async move {
+            let attached = state.credentials.attached_as_of(&id.to_string(), credentials::CLAUDE, at).await;
             link::keep_context(&state.db, &state.hub, id, &update, at).await;
-            quota::seen(&state, id, update, at, attached).await
+            match attached {
+                Ok(attached) => quota::seen(&state, id, update, at, attached).await,
+                // Without it the report could be kept against whichever account would be chosen now.
+                Err(e) => tracing::warn!(session = %id, error = %e, "reading the account a usage report is about"),
+            }
         })
     }));
     let limited = state.clone();
@@ -410,6 +459,21 @@ async fn main() -> anyhow::Result<()> {
     }
 
     reconcile(&state).await;
+    // Each session's RBAC bindings follow its live grants, and every grant of a level whose rules changed is suspended
+    // (ADR 2, 11).
+    if state.kube_access.settings.enabled() {
+        sloppod_lifecycle::kube::follow_levels(&state);
+        let state = state.clone();
+        tokio::spawn(async move { sloppod_lifecycle::kube::reconcile_all(&state).await });
+    } else if let Ok(left) = sloppod_db::kube::sessions(&state.db).await
+        && !left.is_empty()
+    {
+        // Turned off with access left: the chart took back what the runtime would remove it with (docs/deploy.md).
+        tracing::warn!(
+            sessions = left.len(),
+            "Kubernetes access is off, but sessions still have kube grants or bindings: revoke them with it on first"
+        );
+    }
     {
         let state = state.clone();
         tokio::spawn(async move {
@@ -468,6 +532,8 @@ async fn main() -> anyhow::Result<()> {
             let mut every = tokio::time::interval(std::time::Duration::from_secs(60));
             loop {
                 every.tick().await;
+                // Sessions nobody owns, e.g. those a replica that died held, before the jobs over the ones this owns.
+                reconcile::claim_unowned(&state).await;
                 // First, so a review session that ought to be parked isn't given a new pod instead.
                 reviews::settle_reviewers(&state).await;
                 lifecycle::roll_images(&state).await;
@@ -476,14 +542,30 @@ async fn main() -> anyhow::Result<()> {
                 proposals::resume_approved(&state).await;
                 // Merge watches no live replica holds: a dead replica's, or ones it couldn't claim before.
                 proposals::resume_merge_watches(&state).await;
+                // Review rounds another replica started, which this one follows if it owns the reviewer.
+                reviews::resume_round_watches(&state).await;
             }
         });
     }
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                every.tick().await;
+                room::say_why(&state).await;
+            }
+        });
+    }
+    let told = room::Told::default();
     jobs::every(
         &state,
         jobs::Job::Room,
         Duration::from_secs(30),
-        |state, lease| async move { room::check(&state, &lease).await },
+        move |state, lease| {
+            let told = told.clone();
+            async move { room::check(&state, &lease, &told).await }
+        },
     );
     jobs::every(
         &state,
@@ -508,6 +590,12 @@ async fn main() -> anyhow::Result<()> {
         jobs::Job::Leftovers,
         Duration::from_secs(3600),
         |state, lease| async move { storage::sweep_leftovers(&state, &lease).await },
+    );
+    jobs::every(
+        &state,
+        jobs::Job::GithubTokens,
+        credentials::REACH_READ_EVERY,
+        |state, lease| async move { state.credentials.refresh_github_users(&lease).await },
     );
     jobs::every(
         &state,
@@ -539,15 +627,17 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(highlights::run(state.clone()));
     tokio::spawn(waits::run(state.clone()));
     tokio::spawn(waits::check::run_due(state.clone()));
+    tokio::spawn(waits::pull::run(state.clone()));
     tokio::spawn(proposals::follow_undecided(state.clone()));
     tokio::spawn(work::poll::run(state.clone()));
     tokio::spawn(costs::run(state.clone()));
     tokio::spawn(autopilot::run_controller(state.clone()));
     tokio::spawn(history::backfill(state.db.clone()));
-    let embedding = state
-        .semantic
-        .clone()
-        .map(|semantic| tokio::spawn(semantic.run(state.db.clone(), state.replica)));
+    // Shared with the drain, which stops it before it frees the replica's claims.
+    let embedding =
+        Arc::new(tokio::sync::Mutex::new(state.semantic.clone().map(
+            |semantic| tokio::spawn(semantic.run(state.db.clone(), state.replica)),
+        )));
     metrics::start(&state, meters.clone());
     {
         let state = state.clone();
@@ -588,14 +678,33 @@ async fn main() -> anyhow::Result<()> {
         });
     }
     let authz = tokio::spawn(authz::serve(config.authz_listen, state.clone(), meters));
+    // Calls on sessions another replica owns go there, and theirs on this one's come here (ADR 38).
+    let peer_tls = peers::Tls::new(&state.ca)?;
+    let peer_listener = tokio::net::TcpListener::bind(config.peer_listen).await?;
+    let links = peers::Links::new(replica, config.peer_listen.port(), &peer_tls);
+    state.hub.set_peers(links.peers());
+    let peer_link = peers::serve(
+        peer_listener,
+        peer_tls,
+        replica,
+        peers::serve_state(state.clone()),
+        state.hub.clone(),
+    );
     let ui = csp::ui(&config.ui_dir, config.preview_domain.as_deref());
     let app = Router::new()
         .nest("/api/v1", api::routes())
         .route("/acp", get(acp::handler))
+        .route(oauth::CALLBACK_PATH, get(oauth::callback))
+        // Users' requests are traced, from here up; GitHub's deliveries, the client document authorization servers
+        // read, probes and the UI's files (the fallback) aren't.
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.traces.clone(),
+            traces::requests::layer,
+        ))
         .route(webhooks::PATH, post(webhooks::receive))
         .route(oauth::CLIENT_PATH, get(oauth::client_document))
-        .route(oauth::CALLBACK_PATH, get(oauth::callback))
         .route("/healthz", get(|| async { "ok" }))
+        .route("/readyz", get(ready))
         .fallback_service(ui)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -635,6 +744,8 @@ async fn main() -> anyhow::Result<()> {
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     let sessions_listener = tokio::net::TcpListener::bind(config.sessions_listen).await?;
+    // Only now may draining replicas hand it sessions (ADR 38, "Deploys"): their supervisors can link here.
+    replicas::listening(&state.db, state.replica, &state.hub).await;
     // Preview hosts on a port of their own (ADR 34), only when there's a domain for them.
     let previews = match &config.preview_domain {
         Some(domain) => {
@@ -655,6 +766,7 @@ async fn main() -> anyhow::Result<()> {
         listen = %config.listen,
         sessions = %config.sessions_listen,
         authz = %config.authz_listen,
+        peers = %config.peer_listen,
         "sloppod runtime up"
     );
     let http = axum::serve(
@@ -671,15 +783,11 @@ async fn main() -> anyhow::Result<()> {
         result = sessions => result?,
         result = previews => result?,
         result = authz => result??,
-        stopped = stopping(&state) => runs_stopped = stopped,
+        () = peer_link => {}
+        stopped = stopping(&state, embedding.clone()) => runs_stopped = stopped,
     }
     // The heartbeat stops first, or it would write the row again after it was deleted.
-    // Embedding claims its rows without their locks, so it stops before its claims are freed, or another replica would
-    // embed them again beside it.
-    if let Some(embedding) = embedding {
-        embedding.abort();
-        let _ = embedding.await;
-    }
+    stop_embedding(&embedding).await;
     heartbeat.abort();
     let _ = heartbeat.await;
     if runs_stopped {
@@ -693,6 +801,15 @@ async fn main() -> anyhow::Result<()> {
     // After the model answers in flight have finished, so their spans go too.
     state.traces.shutdown().await;
     Ok(())
+}
+
+/// The readiness probe: failed once the replica starts to stop (ADR 38, "Deploys"), so the Service sends it nothing new.
+async fn ready(state: axum::extract::State<AppState>) -> axum::http::StatusCode {
+    if state.hub.stopping() {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        axum::http::StatusCode::OK
+    }
 }
 
 /// A session's request to its endpoint model, which comes to the runtime rather than through the egress authorizer, so
@@ -728,16 +845,56 @@ async fn install_listener(state: &AppState, lease: &jobs::Lease) -> anyhow::Resu
         return Ok(false);
     }
     tracing::info!(epoch = lease.epoch, "wrote the egress listener");
+    // Only the Helm test needs it, so a failure is no reason to fail the start; the test fails instead.
+    match tokio::time::timeout(CANARY_WRITE, state.cilium.install_canary()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!(error = %format!("{e:#}"), "writing the egress canary"),
+        Err(_) => tracing::warn!("writing the egress canary timed out"),
+    }
+    if state.kube_access.settings.enabled() {
+        install_kube(state)
+            .await
+            .context("writing the kube listeners' shared config")?;
+    }
     Ok(true)
+}
+
+/// The cluster's CA, as the runtime's own pod has it.
+const CLUSTER_CA: &str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
+
+/// Writes the kube listeners' shared config (ADR 11, 2026-12-10): a certificate for the `kubernetes` Service's names
+/// and ClusterIP.
+async fn install_kube(state: &AppState) -> anyhow::Result<()> {
+    let cluster_ip = std::env::var("KUBERNETES_SERVICE_HOST").unwrap_or_default();
+    let hosts = sloppod_enforcer::kube_hosts(&cluster_ip, &state.config.cluster_domain);
+    tokio::time::timeout(LISTENER_WRITE, state.cilium.install_kube(&hosts))
+        .await
+        .context("writing it timed out")??;
+    Ok(())
 }
 
 /// How long writing the shared listener may hold its job's lease against a takeover.
 const LISTENER_WRITE: Duration = Duration::from_secs(30);
 
+/// How long writing the egress canary may hold up the start.
+const CANARY_WRITE: Duration = Duration::from_secs(10);
+
+/// The semantic embedding loop, while it runs.
+type Embedding = Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>;
+
+/// Stops the embedding loop and waits for it: it claims its rows without their locks, so it stops before its claims are
+/// freed, or another replica would embed them again beside it.
+async fn stop_embedding(embedding: &Embedding) {
+    if let Some(embedding) = embedding.lock().await.take() {
+        embedding.abort();
+        let _ = embedding.await;
+    }
+}
+
 /// Waits for the runtime to be told to stop, then lets model answers in flight finish (#461): a deploy would otherwise
 /// cut every one of them. The agents try a cut answer again, but that costs the tokens already spent on it. New ones
 /// are refused meanwhile, and the agents try those again against the next runtime.
-async fn stopping(state: &AppState) -> bool {
+async fn stopping(state: &AppState, embedding: Embedding) -> bool {
     let mut terminate = match tokio::signal::unix::signal(
         tokio::signal::unix::SignalKind::terminate(),
     ) {
@@ -751,20 +908,79 @@ async fn stopping(state: &AppState) -> bool {
         _ = terminate.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
-    // Alongside, so a slow database doesn't eat into the time model answers have to finish. Draining first, so the
-    // replica takes no job back; its job runs stop before their leases go, so the next holder's don't overlap them.
-    let (db, replica) = (state.db.clone(), state.replica);
+    // The drain (ADR 38, "Deploys"), alongside, so a slow database doesn't eat into the time model answers have to
+    // finish. Draining first, so the replica takes no job, row or session back, and fails its readiness; its job runs
+    // and claimed work stop before their leases and claims go, so the next holder's don't overlap them.
+    let held = state.clone();
     let handoff = tokio::spawn(async move {
-        replicas::drain(db.clone(), replica).await;
+        let (state, db, replica) = (&held, &held.db, held.replica);
+        replicas::start_draining(&state.hub, db, replica).await;
+        let marked = replicas::drain(db.clone(), replica).await;
         // Before any lease goes: the replica that takes the gauges over reports them from then on.
         let gauges = metrics::stop_reporting(Duration::from_secs(5)).await;
-        // A run still going keeps its lease until the process is gone, as does a claim of the gauges' that didn't end.
-        let stopped = jobs::RUNS.stop(Duration::from_secs(20)).await && gauges;
+        // Embedding claims its rows without a worker's count, so it stops before its claims can go.
+        stop_embedding(&embedding).await;
+        let (runs, claimed) = tokio::join!(
+            jobs::RUNS.stop(Duration::from_secs(20)),
+            sloppod_db::claims::stop(replica, Duration::from_secs(20)),
+        );
+        // A run or a worker still going keeps its lease and claims until the process is gone, as does a claim of the
+        // gauges' that didn't end, so nothing taken over overlaps it.
+        let stopped = runs && claimed && gauges;
         if stopped {
-            jobs::release(&db, replica).await;
+            jobs::release(db, replica).await;
+            sloppod_db::claims::release_replica(db, replica).await;
         } else {
             tracing::warn!(
-                "job runs didn't finish in time; their leases lapse once the process is gone"
+                "job runs or claimed work didn't finish in time; their leases and claims lapse once the process is gone"
+            );
+        }
+        // Bounded, so the rest of the drain fits in the pod's grace period: sessions not handed off by then are kept,
+        // and their leases go as the replica deregisters.
+        // A replica whose row isn't marked draining hands nothing off: the replica a supervisor is sent to wouldn't know
+        // to wait for the lease, and would send it straight back. Its sessions stay until it exits, as with one replica.
+        let handed = if marked {
+            state
+                .hub
+                .hand_off_all(
+                    |at| {
+                        at.parse()
+                            .ok()
+                            .map(|ip: std::net::IpAddr| state.config.replica_url(ip))
+                    },
+                    tokio::time::Instant::now() + Duration::from_secs(20),
+                )
+                .await
+        } else {
+            tracing::warn!(
+                "this replica couldn't mark itself draining; its sessions stay until it exits"
+            );
+            session::HandOffs {
+                kept: state.hub.entries(),
+                ..Default::default()
+            }
+        };
+        tracing::info!(
+            handed = handed.handed,
+            released = handed.released,
+            kept = handed.kept,
+            "handed the replica's sessions off"
+        );
+        // Its UIs reconnect to another replica, and resume there.
+        state.hub.go_away();
+        // The redirects and closes are sent by each connection's own writer: the process waits for them, or a stop
+        // with nothing else to wait for would cut them off. Links the replica kept stay open until it exits.
+        let sent = tokio::time::timeout(Duration::from_secs(5), async {
+            while state.connections.acp.get() > 0 || state.connections.links.get() > handed.kept {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        if sent.is_err() {
+            tracing::warn!(
+                acp = state.connections.acp.get(),
+                links = state.connections.links.get(),
+                "connections still open after the drain; they're cut as the replica exits"
             );
         }
         stopped
@@ -785,46 +1001,25 @@ async fn stopping(state: &AppState) -> bool {
 /// How long nothing needs a session before the hub drops its live state (ADR 38).
 const QUIET: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// Brings session pods and policies back in line with the database after a restart.
+/// Brings session pods and policies back in line with the database after a restart. The sessions themselves are taken
+/// on one by one as this replica claims them (ADR 38): the ones nobody owns by the sweep here and every minute after
+/// ([`reconcile::claim_unowned`]), and running ones as their supervisors connect again.
 async fn reconcile(state: &AppState) {
-    let sessions = match db::active_sessions(&state.db).await {
-        Ok(sessions) => sessions,
-        Err(e) => {
-            tracing::error!(error = %e, "listing sessions to reconcile");
-            return;
-        }
-    };
-    for session in sessions {
-        // A session whose copied workspace is still being removed is left to the sweep (#478): placing it now would
-        // apply to a Sandbox that's on its way out, which goes with it, and the session would go with it.
-        if session.workspace_copy_stage.as_deref() == Some(lifecycle::COPY_DROPPING) {
-            continue;
-        }
-        let interrupted = matches!(session.phase(), Phase::Working | Phase::Waiting);
-        state.hub.set_phase(session.id, Phase::Disconnected).await;
-        if let Err(e) = lifecycle::place(state, &session, "runtime_restarted").await {
-            tracing::error!(session = %session.id, error = %e, "reconciling session");
-        }
-        if interrupted {
-            // Delivered if the agent has to be launched again; one that kept running carries on.
-            state
-                .hub
-                .set_restart_notice(session.id, restart_notice(state.config.build.as_deref()))
-                .await;
-        }
-    }
     // Parking releases a session's egress, but one that failed to, or was parked before it did, still holds it.
     match db::parked_sessions(&state.db).await {
         Ok(parked) => {
             for session in parked {
                 // The fence it puts back is the parked session's policy again, which the storage sweep removes once its
-                // pod is confirmed gone (#455), so it's no longer released.
-                let fenced = match state.hub.release_egress(session.id, &*state.enforcer).await {
-                    Ok(()) => db::set_released(&state.db, session.id, false)
-                        .await
-                        .map_err(Into::into),
-                    Err(e) => Err(e),
-                };
+                // pod is confirmed gone (#455), so it's no longer released. Only while it's still parked: in a rolling
+                // deploy the other replica may be waking it.
+                let fenced = state
+                    .hub
+                    .while_parked_held(session.id, |_, egress| async move {
+                        egress.release(&*state.enforcer).await?;
+                        db::set_released(&state.db, session.id, false).await?;
+                        Ok(())
+                    })
+                    .await;
                 if let Err(e) = fenced {
                     tracing::warn!(session = %session.id, error = %e, "releasing a parked session's egress");
                 }
@@ -832,53 +1027,8 @@ async fn reconcile(state: &AppState) {
         }
         Err(e) => tracing::error!(error = %e, "listing parked sessions"),
     }
-    // Before the queues, so a session waiting for its usage limit keeps what was queued for it until then.
-    let limited = state.hub.restore_limits().await;
-    // After the pods are placed, so a queue for a running session waits for its agent and a parked one wakes for it;
-    // before anything that can queue a notice, which would otherwise replace the kept queue before it's read.
-    // Nothing is listening yet, so nothing can queue a message or answer a question until this is done.
-    until_done("restoring queued messages", || state.hub.restore_queues()).await;
-    until_done("restoring unanswered questions", || {
-        state.hub.restore_questions()
-    })
-    .await;
-    state.hub.resume_limits(limited);
+    reconcile::claim_unowned(state).await;
     proposals::resume_approved(state).await;
     reviews::resume_round_watches(state).await;
     proposals::resume_merge_watches(state).await;
-}
-
-/// Tells an agent whose turn a runtime restart cut off what it lost, so it can carry on without the user.
-fn restart_notice(build: Option<&str>) -> String {
-    let build = build
-        .map(|b| format!(" (now running {b})"))
-        .unwrap_or_default();
-    format!(
-        "sloppod: the runtime restarted{build} while you were working, which ended your turn. The tool call that \
-         was running, any background tasks you started and any question you were waiting on are gone; your working \
-         tree and files are intact. Check what had finished, then carry on where you left off."
-    )
-}
-
-/// Retries a startup step that reads the database until it succeeds, e.g. through a brief database outage.
-async fn until_done<F, Fut>(what: &str, step: F)
-where
-    F: Fn() -> Fut,
-    Fut: std::future::Future<Output = sqlx::Result<()>>,
-{
-    while let Err(e) = step().await {
-        tracing::error!(error = %e, "{what}; trying again");
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn restart_notice_names_the_build() {
-        assert!(restart_notice(Some("4f1a32e")).contains("restarted (now running 4f1a32e) while"));
-        assert!(restart_notice(None).contains("restarted while"));
-    }
 }

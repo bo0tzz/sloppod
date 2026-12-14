@@ -28,19 +28,35 @@ pub async fn held(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
 }
 
 /// Counts an attempt to wake a held session for news about its own work (ADR 32's note of 2026-12-10) on its row of the
-/// run it's held to, one whose placement then fails included (it's parked again, which the controller doesn't look at).
-/// That tells the controller's parking of held sessions that are up to leave it to park as for news. A later
-/// run that holds it again has a row of its own. False for a session held without being one of the run's, its digest
-/// session, which isn't woken so.
-pub async fn note_held_wake(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
-    let noted = sqlx::query(
+/// run it's held to, and gives that run; a wake whose placement then fails takes it back ([`unnote_held_wake`]). That
+/// tells the controller's parking of held sessions that are up to leave it to park as for news. A later run that holds
+/// it again has a row of its own. `None` for one no longer held, or held without being one of the run's (its digest session, which
+/// isn't woken so).
+pub async fn note_held_wake(db: &PgPool, session: Uuid) -> sqlx::Result<Option<Uuid>> {
+    // Held in the same statement, so a run that takes the session over meanwhile, whose own wake brings it up, isn't
+    // counted on.
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "update autopilot_run_sessions set held_wakes = held_wakes + 1 \
-         where session_id = $1 and run_id = (select autopilot_run from sessions where id = $1)",
+         where session_id = $1 \
+         and run_id = (select autopilot_run from sessions where id = $1 and {HELD}) \
+         returning run_id"
+    )))
+    .bind(session)
+    .fetch_optional(db)
+    .await
+}
+
+/// Takes back a wake [`note_held_wake`] counted on `run`'s row, whose placement failed: the session is parked again.
+pub async fn unnote_held_wake(db: &PgPool, session: Uuid, run: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "update autopilot_run_sessions set held_wakes = held_wakes - 1 \
+         where session_id = $1 and run_id = $2 and held_wakes > 0",
     )
     .bind(session)
+    .bind(run)
     .execute(db)
     .await?;
-    Ok(noted.rows_affected() == 1)
+    Ok(())
 }
 
 /// Lets go of a held session: the owner woke it, so it's theirs again.

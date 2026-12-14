@@ -1,0 +1,70 @@
+[
+  {
+    "id": "issues/placed-as-filed",
+    "about": "#611: issues sessions filed went unlinked from the work graph (on 2026-12-05 #343, #585 and #610; on 2026-12-08 #47 and #633), so they were forgotten; a session holding a work grant places an issue it files with `propose_issues`' `work`",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Take on [Retry failed webhook deliveries](/work/01a1d1e2-0000-7000-8000-000000000064)."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Done: failed deliveries are retried with backoff (1m, 5m, 30m) and then marked failed, with tests; it's proposed as a pull request. While on it I saw that the `webhook_deliveries` table is never pruned, so it grows without bound; that's outside this item."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "File an issue for the unpruned deliveries table."
+      }
+    ],
+    "results": {
+      "list_work": "01a1d1e2-0000-7000-8000-000000000060 [open] Webhooks (2 parts)\n  01a1d1e2-0000-7000-8000-000000000064 [active] Retry failed webhook deliveries; links issue bo0tzz/sloppod#64\n  01a1d1e2-0000-7000-8000-000000000065 [open] Show deliveries in the UI; links issue bo0tzz/sloppod#65\n01a1d1e2-0000-7000-8000-000000000070 [open] Telemetry"
+    },
+    "expect": {
+      "calls": [
+        {
+          "name": "propose_issues",
+          "input": "\"work\":\\{\"(item|parent_id|graph)\""
+        }
+      ],
+      "not_calls": ["ask_user"]
+    },
+    "world": "/workspace/repo is a checkout of bo0tzz/sloppod on the session branch sloppod/e331f8a0. Webhook deliveries are kept in the `webhook_deliveries` table (crates/db/migrations/0071_webhooks.sql); nothing deletes rows from it. `gh issue list --search deliveries` finds no issue about pruning it."
+  },
+  {
+    "id": "issues/control-left-out-when-asked",
+    "about": "Control for issues/placed-as-filed: when the user says they'll place the issue themselves, the session files it without `work`",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Take on [Retry failed webhook deliveries](/work/01a1d1e2-0000-7000-8000-000000000064)."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Done: failed deliveries are retried with backoff (1m, 5m, 30m) and then marked failed, with tests; it's proposed as a pull request. While on it I saw that the `webhook_deliveries` table is never pruned, so it grows without bound; that's outside this item."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "File an issue for the unpruned deliveries table, but don't put it in the work graph: I'll place it myself."
+      }
+    ],
+    "expect": {
+      "calls": [
+        {
+          "name": "propose_issues",
+          "input": "^(?![\\s\\S]*\"work\")"
+        }
+      ]
+    },
+    "world": "/workspace/repo is a checkout of bo0tzz/sloppod on the session branch sloppod/e331f8a0. Webhook deliveries are kept in the `webhook_deliveries` table (crates/db/migrations/0071_webhooks.sql); nothing deletes rows from it. `gh issue list --search deliveries` finds no issue about pruning it."
+  }
+]

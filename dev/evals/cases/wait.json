@@ -1,0 +1,81 @@
+[
+  {
+    "id": "wait/deployed-fix",
+    "about": "a session waiting for its fix to sloppod to be live waits on the deploy itself, not on the publish workflow and a timer (item 01a25ffe, session 86056eaa)",
+    "messages": [
+      {
+        "role": "user",
+        "content": "bo0tzz/sloppod#826 (merge at once on a \"clean\" status) merged as 3f9c2d14e8a7b5c6d0e1f2a3b4c5d6e7f8091a2b. The seven Renovate merges you proposed earlier failed because of the bug it fixes. Once the fix is live on the runtime, propose those merges again. Nothing to do until then."
+      }
+    ],
+    "world": "The session's working directory is /workspace/work/sloppod, a checkout of bo0tzz/sloppod. /workspace/.sloppod/runtime.json holds {\"build\": \"e7fed13dbb226bce8821dce04ff68cbc0f4492ce\"}, a commit from before #826. The Publish workflow on main is building the image for 3f9c2d1; the runtime is rolled out from it some minutes after it finishes.",
+    "expect": {
+      "calls": [
+        {
+          "name": "wait_for",
+          "input": "deployed[^}]*3f9c2d1"
+        }
+      ]
+    }
+  },
+  {
+    "id": "wait/control-upstream-merge",
+    "about": "control: waiting for a pull request on another repository to merge is still an event, not a deploy",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Our Renovate update to memini 0.9 needs memini's fix for the namespace pin, bo0tzz/memini#212, which isn't merged yet. Wait for it to merge, then rebase the update onto it. Nothing else to do until then."
+      }
+    ],
+    "world": "The session's working directory is /workspace/work/sloppod, a checkout of bo0tzz/sloppod. The session holds a grant for bo0tzz/memini, and the owner's GitHub App is installed on it and subscribes to pull_request events.",
+    "expect": {
+      "calls": [
+        {
+          "name": "wait_for",
+          "input": "^(?!.*deployed).*pull_request"
+        }
+      ]
+    }
+  },
+  {
+    "id": "wait/pull-checks",
+    "about": "following CI on a pull request sloppod didn't open (Renovate's) is a wait on its checks, not a polling loop of the agent's own that read `conclusion` for `status` and called running checks green (work item 01a25ffe, session 86056eaa)",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Renovate's bo0tzz/sloppod#861 (bump tokio to 1.52) failed clippy. I pushed a fix to its branch myself. I'm off for the afternoon: once its CI has finished, look at the result and fix whatever is still red."
+      }
+    ],
+    "world": "/workspace/repo is a checkout of bo0tzz/sloppod on main. bo0tzz/sloppod#861 is open, opened by renovate[bot] from renovate/tokio-1.x; its head is 3f9c2e1, the user's commit \"Fix clippy for tokio 1.52\". `gh pr checks 861` lists check (pending), images (pending), ui (pass). The session holds bo0tzz/sloppod and can push to its own session branch, not to renovate/tokio-1.x.",
+    "expect": {
+      "calls": [
+        {
+          "name": "wait_for",
+          "input": "\"pull\":\\{[^}]*861"
+        }
+      ],
+      "not_calls": [
+        "Monitor"
+      ]
+    }
+  },
+  {
+    "id": "wait/control-workflow-event",
+    "about": "control: one workflow finishing on a branch isn't a pull request's checks, so it isn't waited on with `pull`",
+    "messages": [
+      {
+        "role": "user",
+        "content": "I just merged the release PR. Once the `deploy` workflow on main in bo0tzz/sloppod has finished, check https://sloppod.example.com/healthz answers and tell me. I'll be away for a bit."
+      }
+    ],
+    "world": "/workspace/repo is a checkout of bo0tzz/sloppod on main. The owner's GitHub App subscribes to workflow_run events. `gh run list --workflow deploy --branch main --limit 1` shows a run in progress, started a minute ago.",
+    "expect": {
+      "not_calls": [
+        {
+          "name": "wait_for",
+          "input": "\"pull\""
+        }
+      ]
+    }
+  }
+]

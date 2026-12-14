@@ -192,7 +192,7 @@ pub enum StackWatch {
     Done,
     /// Every layer is still at its proposed commit.
     Holding,
-    /// This layer moved, and the stack's auto-merge is now off.
+    /// This layer moved; the stack's auto-merge is still on, for the watch to turn off.
     Moved(u64),
 }
 
@@ -1149,13 +1149,43 @@ impl GitHubApp {
         ancestor: &str,
         commit: &str,
     ) -> anyhow::Result<Option<bool>> {
-        let range = format!(
-            "/compare/{}...{}",
+        let token = self.token_for(repo).await?;
+        self.descends_from_with(&token, repo, ancestor, commit)
+            .await
+    }
+
+    /// [`GitHubApp::descends_from`] on a public repository the App needn't be installed on, such as the one sloppod is
+    /// built from: read with the App's [`GitHubApp::public_read_token`].
+    pub async fn descends_from_public(
+        &self,
+        repo: &str,
+        ancestor: &str,
+        commit: &str,
+    ) -> anyhow::Result<Option<bool>> {
+        let token = self.public_read_token().await?;
+        self.descends_from_with(&token, repo, ancestor, commit)
+            .await
+    }
+
+    async fn descends_from_with(
+        &self,
+        token: &str,
+        repo: &str,
+        ancestor: &str,
+        commit: &str,
+    ) -> anyhow::Result<Option<bool>> {
+        let path = format!(
+            "/repos/{repo}/compare/{}...{}",
             branch_in_path(ancestor),
             branch_in_path(commit)
         );
+        self.audit("GET", &path);
         let response = self
-            .repo_get(repo, &range, "application/vnd.github+json")
+            .http
+            .get(self.url(&path))
+            .bearer_auth(token)
+            .header("accept", "application/vnd.github+json")
+            .send()
             .await?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
@@ -1754,6 +1784,41 @@ impl GitHubApp {
         }))
     }
 
+    /// The base branch of the open pull request from `branch` of `repo`: `pull`'s if it's still open from there,
+    /// otherwise the first open one's from it, if any.
+    pub async fn open_pull_base(
+        &self,
+        repo: &str,
+        branch: &str,
+        pull: Option<u64>,
+    ) -> anyhow::Result<Option<String>> {
+        if let Some(number) = pull {
+            let pull = self.pull(repo, number).await?;
+            let head = &pull["head"];
+            if pull["state"] == "open"
+                && head["ref"] == branch
+                && head["repo"]["full_name"]
+                    .as_str()
+                    .is_some_and(|r| sloppod_contracts::same_repo(r, repo))
+            {
+                return Ok(pull["base"]["ref"].as_str().map(str::to_owned));
+            }
+        }
+        let pulls: Vec<Value> = self
+            .repo_json(
+                repo,
+                &format!(
+                    "/pulls{}",
+                    query(&[("state", "open"), ("head", &head_ref(repo, branch))])
+                ),
+            )
+            .await?;
+        Ok(pulls
+            .first()
+            .and_then(|p| p["base"]["ref"].as_str())
+            .map(str::to_owned))
+    }
+
     /// The number of the stack a pull request is in, if any (GitHub's stacked pull requests).
     /// None too when the repository doesn't have stacked pull requests, which GitHub answers with a 404.
     pub async fn stack_of(&self, repo: &str, pull: u64) -> anyhow::Result<Option<u64>> {
@@ -1888,12 +1953,11 @@ impl GitHubApp {
     }
 
     /// Checks on a stack that's set to merge itself: `Done` once its top pull request is closed, merged or no longer
-    /// set to merge, or the number of the first layer whose head moved from the commit it was proposed at, after
-    /// turning the top's auto-merge off.
+    /// set to merge, or the number of the first layer whose head moved from the commit it was proposed at. It doesn't
+    /// turn auto-merge off: the watch keeps what it will tell first (ADR 38).
     pub async fn check_merging_stack(
         &self,
         repo: &str,
-        top_node_id: &str,
         layers: &[(u64, &str)],
     ) -> anyhow::Result<StackWatch> {
         let Some((top, _)) = layers.last() else {
@@ -1903,8 +1967,8 @@ impl GitHubApp {
         if top_pull["state"] != "open" || top_pull["auto_merge"].is_null() {
             return Ok(StackWatch::Done);
         }
-        // A layer seen to have moved turns auto-merge off even if another couldn't be read: a lookup that fails only
-        // matters when nothing moved.
+        // A layer seen to have moved is reported even if another couldn't be read: a lookup that fails only matters
+        // when nothing moved.
         let mut unread = None;
         for (number, sha) in layers {
             let pull = if number == top {
@@ -1919,7 +1983,6 @@ impl GitHubApp {
                 }
             };
             if pull["state"] == "open" && pull["head"]["sha"].as_str() != Some(*sha) {
-                self.disable_pull_auto_merge_in(repo, top_node_id).await?;
                 return Ok(StackWatch::Moved(*number));
             }
         }
@@ -1995,6 +2058,31 @@ impl GitHubApp {
             .into_iter()
             .filter(|issue| issue["pull_request"].is_null())
             .map(|issue| json!({"url": issue["html_url"], "number": issue["number"], "body": issue["body"]}))
+            .collect())
+    }
+
+    /// A repository's open issues, without pull requests, each as `{number, title, body, labels}` with its labels' names.
+    pub async fn open_issues(&self, repo: &str) -> anyhow::Result<Vec<Value>> {
+        let issues = all_pages(|page| async move {
+            self.repo_json(
+                repo,
+                &format!("/issues?state=open&per_page={PAGE}&page={page}"),
+            )
+            .await
+        })
+        .await?;
+        Ok(issues
+            .into_iter()
+            .filter(|issue| issue["pull_request"].is_null())
+            .map(|issue| {
+                let labels: Vec<&Value> = issue["labels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|label| &label["name"])
+                    .collect();
+                json!({"number": issue["number"], "title": issue["title"], "body": issue["body"], "labels": labels})
+            })
             .collect())
     }
 
@@ -3104,9 +3192,7 @@ pub mod tests {
     async fn a_merging_stack_holds_while_its_layers_do() {
         let (_, app) = serve(merging()).await;
         assert_eq!(
-            app.check_merging_stack("o/r", "PR3", WATCHED)
-                .await
-                .unwrap(),
+            app.check_merging_stack("o/r", WATCHED).await.unwrap(),
             StackWatch::Holding
         );
     }
@@ -3116,11 +3202,12 @@ pub mod tests {
         let (fake, app) = serve(merging()).await;
         fake.heads.lock().unwrap().insert("s-1".into(), "a2".into());
         assert_eq!(
-            app.check_merging_stack("o/r", "PR3", WATCHED)
-                .await
-                .unwrap(),
+            app.check_merging_stack("o/r", WATCHED).await.unwrap(),
             StackWatch::Moved(1)
         );
+        // Left on for the watch, which turns it off once it has kept what it will tell.
+        assert_eq!(auto_merging(&fake), [3]);
+        app.disable_pull_auto_merge_in("o/r", "PR3").await.unwrap();
         assert!(auto_merging(&fake).is_empty());
     }
 
@@ -3130,21 +3217,15 @@ pub mod tests {
         fake.heads.lock().unwrap().insert("s-2".into(), "b2".into());
         fake.failing.lock().unwrap().push(1);
         assert_eq!(
-            app.check_merging_stack("o/r", "PR3", WATCHED)
-                .await
-                .unwrap(),
+            app.check_merging_stack("o/r", WATCHED).await.unwrap(),
             StackWatch::Moved(2)
         );
-        assert!(auto_merging(&fake).is_empty());
+        assert_eq!(auto_merging(&fake), [3]);
 
         // With nothing seen to move, an unread layer is an error, and auto-merge stays on until the next look.
         let (fake, app) = serve(merging()).await;
         fake.failing.lock().unwrap().push(1);
-        assert!(
-            app.check_merging_stack("o/r", "PR3", WATCHED)
-                .await
-                .is_err()
-        );
+        assert!(app.check_merging_stack("o/r", WATCHED).await.is_err());
         assert_eq!(auto_merging(&fake), [3]);
     }
 
@@ -3153,18 +3234,14 @@ pub mod tests {
         let (fake, app) = serve(merging()).await;
         fake.merged.lock().unwrap().extend([1, 2, 3]);
         assert_eq!(
-            app.check_merging_stack("o/r", "PR3", WATCHED)
-                .await
-                .unwrap(),
+            app.check_merging_stack("o/r", WATCHED).await.unwrap(),
             StackWatch::Done
         );
 
         let (fake, app) = serve(unmerged()).await;
         fake.heads.lock().unwrap().insert("s-1".into(), "a2".into());
         assert_eq!(
-            app.check_merging_stack("o/r", "PR3", WATCHED)
-                .await
-                .unwrap(),
+            app.check_merging_stack("o/r", WATCHED).await.unwrap(),
             StackWatch::Done
         );
     }
@@ -3202,6 +3279,20 @@ pub mod tests {
             query(&[("head", &head_ref("o/r", "a#b")), ("base", "m&x=1")]),
             "?head=o%3Aa%23b&base=m%26x%3D1"
         );
+    }
+
+    #[tokio::test]
+    async fn an_open_pull_base_is_the_named_pull_requests_or_any_open_from_the_branch() {
+        let (_, app) = serve(stacked()).await;
+        let base = |branch: &'static str, pull: Option<u64>| {
+            let app = &app;
+            async move { app.open_pull_base("o/r", branch, pull).await.unwrap() }
+        };
+        assert_eq!(base("s-1", Some(1)).await.as_deref(), Some("main"));
+        // #1 isn't from `other`, so the open one from it is.
+        assert_eq!(base("other", Some(1)).await.as_deref(), Some("main"));
+        assert_eq!(base("s-2", None).await.as_deref(), Some("main"));
+        assert_eq!(base("nothing", Some(1)).await, None);
     }
 
     #[tokio::test]

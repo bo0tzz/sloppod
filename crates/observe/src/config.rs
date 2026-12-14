@@ -3,7 +3,14 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-const DEFAULT_DIRECT_HOSTS: &str = "static.rust-lang.org,sh.rustup.rs,index.crates.io,static.crates.io,crates.io,\
+/// The hosts a session holding `packages` reaches directly, without the authorizer (ADR 11): language package
+/// registries and toolchain downloads, GitHub's release and raw hosts, and the public container and chart registries
+/// with the hosts their downloads redirect to. A `*` matches within one DNS label, and a leading `**.` any number of
+/// labels. Hosts beyond these are the users' own, kept in the database (#95).
+pub static PACKAGE_HOSTS: std::sync::LazyLock<Vec<String>> =
+    std::sync::LazyLock::new(|| PACKAGE_HOSTS_LIST.split(',').map(str::to_owned).collect());
+
+const PACKAGE_HOSTS_LIST: &str = "static.rust-lang.org,sh.rustup.rs,index.crates.io,static.crates.io,crates.io,\
 objects.githubusercontent.com,release-assets.githubusercontent.com,raw.githubusercontent.com,codeload.github.com,\
 registry.npmjs.org,nodejs.org,pypi.org,files.pythonhosted.org,mise.jdx.dev,mise-versions.jdx.dev,\
 dl.k8s.io,get.helm.sh,proxy.golang.org,sum.golang.org,storage.googleapis.com,dl.google.com,go.dev,golang.org,\
@@ -40,6 +47,11 @@ pub struct Config {
     /// Envoy `ext_authz` gRPC listener.
     #[arg(long, env = "SLOPPOD_AUTHZ_LISTEN", default_value = "0.0.0.0:9001")]
     pub authz_listen: SocketAddr,
+
+    /// The peer link (ADR 38): the other replicas forward calls on the sessions this one owns here, over mutual TLS
+    /// from the runtime's CA. Every replica serves it on the same port, where the others dial it.
+    #[arg(long, env = "SLOPPOD_PEER_LISTEN", default_value = "0.0.0.0:8083")]
+    pub peer_listen: SocketAddr,
 
     #[arg(long, env = "DATABASE_URL")]
     pub database_url: String,
@@ -259,6 +271,10 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_SESSION_MEMORY", default_value = "4Gi")]
     pub session_memory: Option<String>,
 
+    /// The PriorityClass every session pod runs at. It has to exist already.
+    #[arg(long, env = "SLOPPOD_SESSION_PRIORITY_CLASS")]
+    pub session_priority_class: Option<String>,
+
     /// 32 bytes, base64: encrypts stored credentials (ADR 21). Losing it makes them unreadable.
     #[arg(long, env = "SLOPPOD_SECRET_KEY", hide_env_values = true)]
     pub secret_key: String,
@@ -282,6 +298,38 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_TOOLHIVE_NAMESPACES", value_delimiter = ',')]
     pub toolhive_namespaces: Vec<String>,
 
+    /// The `kube` capability's levels (ADR 2, 2026-12-10), each `name=ClusterRole`, separated by commas, in the order
+    /// offered. Unset or empty, sessions aren't offered Kubernetes access.
+    #[arg(long, env = "SLOPPOD_KUBE_LEVELS", value_delimiter = ',')]
+    pub kube_levels: Vec<String>,
+
+    /// The namespaces a `kube` grant may name, separated by commas.
+    #[arg(long, env = "SLOPPOD_KUBE_NAMESPACES", value_delimiter = ',')]
+    pub kube_namespaces: Vec<String>,
+
+    /// Also the namespaces whose labels match this selector.
+    #[arg(long, env = "SLOPPOD_KUBE_NAMESPACE_SELECTOR")]
+    pub kube_namespace_selector: Option<String>,
+
+    /// Whether a `kube` grant may be at `cluster` scope.
+    #[arg(long, env = "SLOPPOD_KUBE_CLUSTER")]
+    pub kube_cluster: bool,
+
+    /// The longest a `kube` grant that writes may run for, in hours, before its owner extends it.
+    #[arg(long, env = "SLOPPOD_KUBE_MAX_WRITE_HOURS", default_value_t = 8)]
+    pub kube_max_write_hours: u32,
+
+    /// The longest a stream to the API server may stay open, in seconds: an `exec`, `attach`, port-forward, proxy,
+    /// watch or followed log. One under a grant that's since been revoked ends by then, and one reopened is checked again.
+    /// At least 1: Envoy reads 0 as no limit.
+    #[arg(long, env = "SLOPPOD_KUBE_MAX_STREAM_SECONDS", default_value_t = 600, value_parser = clap::value_parser!(u32).range(1..))]
+    pub kube_max_stream_seconds: u32,
+
+    /// Issue labels the work graphs' sweep leaves alone (#611), separated by commas, e.g. `wontfix`: an open issue with
+    /// one of them gets no item in the Inbox. Unset or empty, none.
+    #[arg(long, env = "SLOPPOD_WORK_SKIP_LABELS", value_delimiter = ',')]
+    pub work_skip_labels: Vec<String>,
+
     /// User for requests without the header, for dev clusters: it can't be set with an OIDC issuer (ADR 23). Unset,
     /// such requests are refused.
     #[arg(long, env = "SLOPPOD_DEFAULT_USER")]
@@ -299,13 +347,14 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_BUILD")]
     pub build: Option<String>,
 
+    /// The public GitHub repository the runtime is built from, whose history says which commits a build has (a wait
+    /// for a deploy, ADR 5).
+    #[arg(long, env = "SLOPPOD_SOURCE_REPO", default_value = "bo0tzz/sloppod")]
+    pub source_repo: String,
+
     /// The version this runtime was released as, e.g. `0.1.2`, or `0.1.2-main.153` for a build of main.
     #[arg(long, env = "SLOPPOD_VERSION")]
     pub version: Option<String>,
-
-    /// Hosts sessions may reach directly, without the authorizer (package registries).
-    #[arg(long, env = "SLOPPOD_DIRECT_HOSTS", value_delimiter = ',', default_value = DEFAULT_DIRECT_HOSTS)]
-    pub direct_hosts: Vec<String>,
 
     #[arg(long, env = "SLOPPOD_UI_DIR", default_value = "/usr/share/sloppod/ui")]
     pub ui_dir: PathBuf,
@@ -513,6 +562,20 @@ impl Config {
         )
     }
 
+    /// Where session pods reach the replica at `ip` directly (ADR 38), rather than through the Service: every replica
+    /// listens for them on the same port.
+    pub fn replica_url(&self, ip: std::net::IpAddr) -> String {
+        format!(
+            "http://{}",
+            SocketAddr::new(ip, self.sessions_listen.port())
+        )
+    }
+
+    /// Where session pods reach this replica directly; `None` when it doesn't know its pod's IP.
+    pub fn own_url(&self) -> Option<String> {
+        self.pod_ip.map(|ip| self.replica_url(ip))
+    }
+
     pub fn runtime_labels(&self) -> Vec<(String, String)> {
         self.runtime_selector
             .split(',')
@@ -540,6 +603,29 @@ impl Config {
     }
 
     /// The namespaces ToolHive operator resources are watched in, without blanks.
+    /// The `kube` levels, as (name, ClusterRole), in the order given; an entry without `=` names a ClusterRole of its
+    /// own name.
+    pub fn kube_levels(&self) -> Vec<(String, String)> {
+        self.kube_levels
+            .iter()
+            .map(|level| level.trim())
+            .filter(|level| !level.is_empty())
+            .map(|level| match level.split_once('=') {
+                Some((name, role)) => (name.trim().to_owned(), role.trim().to_owned()),
+                None => (level.to_owned(), level.to_owned()),
+            })
+            .collect()
+    }
+
+    /// The namespaces a `kube` grant may name, listed.
+    pub fn kube_namespaces(&self) -> Vec<String> {
+        self.kube_namespaces
+            .iter()
+            .map(|ns| ns.trim().to_owned())
+            .filter(|ns| !ns.is_empty())
+            .collect()
+    }
+
     pub fn toolhive_namespaces(&self) -> Vec<String> {
         self.toolhive_namespaces
             .iter()
@@ -735,6 +821,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_kube_stream_lifetime_is_at_least_a_second() {
+        use clap::{CommandFactory, error::ErrorKind};
+        // Values are checked as they're parsed, before the arguments other settings require.
+        let kind = |v: &str| {
+            super::Config::command()
+                .disable_version_flag(true)
+                .try_get_matches_from(["sloppod", "--kube-max-stream-seconds", v])
+                .err()
+                .map(|e| e.kind())
+        };
+        assert_eq!(
+            kind("0"),
+            Some(ErrorKind::ValueValidation),
+            "Envoy reads 0 as no limit"
+        );
+        assert_ne!(kind("1"), Some(ErrorKind::ValueValidation));
+    }
     #[test]
     fn an_empty_build_is_no_build() {
         use super::build_name;

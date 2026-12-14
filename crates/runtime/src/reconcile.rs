@@ -59,6 +59,92 @@ pub async fn run(state: &AppState) {
     reconcile(&cluster, state).await;
 }
 
+/// How long a session may be starting before a replica that finds nobody owns it takes it on: the replica starting it
+/// claims it as it records its first message, a moment after making it, so one still unowned after this lost it.
+const STARTING_FOR: chrono::Duration = chrono::Duration::minutes(10);
+
+/// Claims the sessions nobody owns that need an owner, and takes them on (ADR 38's class 2, the per-session part of
+/// what a runtime did for every session at startup): at startup and every minute after, on every replica. The lease is
+/// the claim, so two replicas sweeping at once take each session once. Claiming loads what the session left in the
+/// store (its usage limit, queue and questions), and an active one with no link here is placed, as a lost pod's
+/// would be, its turn noted as cut off if it was in one. A running pod's supervisor connects again by itself, and is
+/// sent to the replica that claimed it.
+pub async fn claim_unowned(state: &AppState) {
+    // A replica that drains takes nothing on: the others sweep them.
+    if state.hub.draining() {
+        return;
+    }
+    let sessions =
+        match sloppod_db::owners::unowned(&state.db, chrono::Utc::now() - STARTING_FOR).await {
+            Ok(sessions) => sessions,
+            Err(e) => {
+                tracing::warn!(error = %e, "listing the sessions nobody owns");
+                return;
+            }
+        };
+    for session in sessions {
+        match state.hub.claim_unowned(session.id).await {
+            Ok(true) => {}
+            // Another replica claimed it first.
+            Ok(false) => continue,
+            Err(e) => {
+                tracing::warn!(session = %session.id, error = %e, "claiming a session nobody owns");
+                continue;
+            }
+        }
+        if let Err(e) = take_on(state, session.id).await {
+            tracing::error!(session = %session.id, error = %format!("{e:#}"), "taking on a session nobody owned");
+        }
+    }
+}
+
+/// Takes on an active session this replica just claimed that has no link here: marks it disconnected and places it,
+/// as startup did for every session (its pod may be gone with the replica that placed it), and notes that its turn
+/// was cut off if it was in one, for its agent to hear if it has to be launched again.
+async fn take_on(state: &AppState, id: Uuid) -> anyhow::Result<()> {
+    // Read again now that it's claimed, and decided and done under its transition lock, so a park or a wake meanwhile
+    // isn't undone. A session whose copied workspace is still being removed is left to the sweep (#478): placing it
+    // now would apply to a Sandbox that's on its way out, which goes with it, and the session would go with it.
+    state
+        .hub
+        .while_so(
+            id,
+            |row| {
+                row.not_acting().is_none()
+                    && row.workspace_copy_stage.as_deref() != Some(lifecycle::COPY_DROPPING)
+            },
+            |session| async move {
+                if state.hub.agent(id).await.is_some() {
+                    return Ok(());
+                }
+                let interrupted = matches!(session.phase(), Phase::Working | Phase::Waiting);
+                state.hub.save_phase(id, Phase::Disconnected).await?;
+                lifecycle::place(state, &session, "runtime_restarted").await?;
+                if interrupted {
+                    state
+                        .hub
+                        .set_restart_notice(id, restart_notice(state.config.build.as_deref()))
+                        .await;
+                }
+                Ok(())
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+/// Tells an agent whose turn a runtime restart cut off what it lost, so it can carry on without the user.
+fn restart_notice(build: Option<&str>) -> String {
+    let build = build
+        .map(|b| format!(" (now running {b})"))
+        .unwrap_or_default();
+    format!(
+        "sloppod: the runtime restarted{build} while you worked, ending your turn: the running tool call, your \
+         background tasks and any question you awaited are gone; your files are intact. Check what finished, then \
+         carry on."
+    )
+}
+
 /// Sessions as a backend lists them; `None` when it can't tell, or listing failed.
 type Listed = Option<BTreeSet<Uuid>>;
 
@@ -93,6 +179,10 @@ pub async fn reconcile(cluster: &Cluster<'_>, restore: &dyn Restore) {
     match db::active_sessions(cluster.db).await {
         Ok(sessions) => {
             for session in sessions {
+                // Another replica's are its to put right, and one nobody owns is placed as it's claimed (ADR 38).
+                if !cluster.hub.owns(session.id).await {
+                    continue;
+                }
                 if let Err(e) = active(cluster, restore, &session, &running, &in_force).await {
                     tracing::warn!(session = %session.id, error = %e, "reconciling an active session");
                 }
@@ -168,7 +258,8 @@ async fn active(
 }
 
 /// Suspends a parked or stopped session's pod that runs again, and fences it in; removes egress it was released of
-/// once its pod is gone. Release (`storage::release_unused`) takes it from a fence on, as after any park.
+/// once its pod is gone. Release (`storage::release_unused`) takes it from a fence on, as after any park. Any replica
+/// does this, owner or not, so under the session's egress lock, which a wake on any replica takes to leave parked.
 async fn not_acting(
     cluster: &Cluster<'_>,
     id: Uuid,
@@ -181,14 +272,14 @@ async fn not_acting(
     }
     cluster
         .hub
-        .while_so(
+        .while_so_held(
             id,
             |row| matches!(row.phase(), Phase::Parked | Phase::Stopped),
-            |_| async move {
+            |_, egress| async move {
                 let session = id.to_string();
                 if runs {
                     // Fenced first, so a pod that won't suspend is still denied egress, and release takes it from here.
-                    cluster.hub.release_egress(id, cluster.enforcer).await?;
+                    egress.release(cluster.enforcer).await?;
                     db::set_released(cluster.db, id, false).await?;
                     tracing::info!(%session, "suspending the pod of a session that's parked or stopped");
                     return cluster
@@ -205,9 +296,9 @@ async fn not_acting(
                     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                 if gone {
                     tracing::info!(%session, "removing the egress a session was released of");
-                    cluster.hub.remove_egress(id, cluster.enforcer).await
+                    egress.remove(cluster.enforcer).await
                 } else {
-                    cluster.hub.release_egress(id, cluster.enforcer).await?;
+                    egress.release(cluster.enforcer).await?;
                     db::set_released(cluster.db, id, false).await?;
                     Ok(())
                 }
@@ -387,6 +478,9 @@ mod tests {
                         intercepted_hosts: Vec::new(),
                         direct_hosts: Vec::new(),
                         linked_hosts: Vec::new(),
+                        kube: false,
+                        kube_epoch: String::new(),
+                        web_read: false,
                     })
                 })
                 .await
@@ -395,7 +489,7 @@ mod tests {
 
     struct World {
         db: PgPool,
-        hub: Hub,
+        hub: Arc<Hub>,
         placement: Placement,
         enforcer: Enforcing,
     }
@@ -403,7 +497,7 @@ mod tests {
     impl World {
         fn new(db: PgPool) -> Self {
             Self {
-                hub: Hub::new(Arc::new(crate::store::PgStore(db.clone()))),
+                hub: Arc::new(Hub::new(Arc::new(crate::store::PgStore(db.clone())))),
                 db,
                 placement: Placement::default(),
                 enforcer: Enforcing::default(),
@@ -505,6 +599,38 @@ mod tests {
 
         // Put right, it's left alone from then on.
         assert!(world.reconcile().await.is_empty());
+    }
+
+    /// Each replica puts right the active sessions it owns (ADR 38): another's are that one's, and one nobody owns is
+    /// placed by whichever claims it.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn only_the_active_sessions_this_replica_owns_are_put_right(db: PgPool) {
+        let world = World::new(db);
+        let mine = world.session(Phase::Working, false).await;
+        let theirs = world.session(Phase::Working, false).await;
+        let nobodys = world.session(Phase::Working, false).await;
+        let (me, other) = (Uuid::now_v7(), Uuid::now_v7());
+        for replica in [me, other] {
+            sloppod_db::replicas::register(&world.db, replica, None)
+                .await
+                .unwrap();
+        }
+        world.hub.set_replica(me);
+        world.hub.claim(mine).await.unwrap();
+        sloppod_db::owners::claim(&world.db, theirs, other)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(world.reconcile().await, [mine]);
+        assert_eq!(world.enforcer.of(theirs), None);
+        assert_eq!(world.enforcer.of(nobodys), None);
+    }
+
+    #[test]
+    fn the_restart_notice_names_the_build() {
+        assert!(restart_notice(Some("4f1a32e")).contains("restarted (now running 4f1a32e) while"));
+        assert!(restart_notice(None).contains("restarted while"));
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]

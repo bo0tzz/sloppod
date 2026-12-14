@@ -8,7 +8,7 @@ use uuid::Uuid;
 use sloppod_protocol::api::StartingGrant;
 
 use crate::AppState;
-use crate::credentials::{CHATGPT, CredentialRow, token_reaches};
+use crate::credentials::{CHATGPT, CredentialRow, GITHUB_APP, token_reaches};
 use crate::definitions::{Adoption, Definition};
 use crate::work::WorkGraph;
 use crate::work::agent::{grant_of, graph_param};
@@ -78,15 +78,29 @@ pub fn grants(
 /// what's on by default and only ever adds to it: a repository the message names, or failing that the work item it's
 /// for (`item`, as [`with_item`] describes it), which the user's GitHub App reaches; `repo_from` says which. No model judges it, so it never leaves out what the user wants on almost every session: a
 /// missing grant stalls a session partway, while an extra one costs little in a pod whose outward actions are
-/// proposals. `offered` is everything the user can choose from.
+/// proposals. `offered` is everything the user can choose from. When listing the App's repositories fails, it has no
+/// repository and `repos_error` says why.
 pub async fn suggest(
     state: &AppState,
     owner: &str,
     prompt: &str,
     item: Option<&str>,
 ) -> anyhow::Result<Value> {
-    let repos = accessible_repos(state, owner).await;
-    Ok(matched(prompt, item, &repos, &offered(state, owner).await?))
+    let offered = offered(state, owner).await?;
+    // A failed listing still suggests the rest, and says why there's no repository, so the user can choose one a
+    // token reaches, or none, rather than have the App's absence taken for an App that reaches nothing.
+    Ok(match accessible_repos(state, owner).await {
+        Ok(repos) => matched(prompt, item, &repos, &offered),
+        Err(e) => match e.downcast::<ApiError>() {
+            Ok(failed) if failed.kind == sloppod_base::api_error::ErrorKind::Upstream => {
+                let mut set = matched(prompt, None, &[], &offered);
+                set["repos_error"] = json!(failed.message);
+                set
+            }
+            Ok(other) => return Err(other.into()),
+            Err(e) => return Err(e),
+        },
+    })
 }
 
 fn matched(prompt: &str, item: Option<&str>, repos: &[String], offered: &[&'static str]) -> Value {
@@ -119,7 +133,8 @@ pub fn with_item(item: &crate::work::Item, graph: &[crate::work::Item]) -> Strin
 }
 
 /// The repositories a work item is about: those of the issues and pull requests it links; for an item that links
-/// none, its nearest ancestor's that does; failing that, the graph's, if all its items link the one repository.
+/// none, its nearest ancestor's that does; failing that, the graph's: the one linked by the most of its items, each
+/// counted once, done and dropped ones too, since they show where the graph's work lives. A tie gives none.
 /// `graph` is all the items of the item's graph.
 pub fn item_repos<'a>(item: &'a crate::work::Item, graph: &'a [crate::work::Item]) -> Vec<&'a str> {
     let mut repos = linked_repos(std::slice::from_ref(item));
@@ -131,12 +146,35 @@ pub fn item_repos<'a>(item: &'a crate::work::Item, graph: &'a [crate::work::Item
         parent = above.parent_id;
     }
     if repos.is_empty() {
-        repos = linked_repos(graph);
-        if repos.len() > 1 {
-            repos.clear();
-        }
+        repos.extend(graph_repo(graph));
     }
     repos
+}
+
+/// The repository linked by the most of `graph`'s items, each counted once; none on a tie.
+fn graph_repo(graph: &[crate::work::Item]) -> Option<&str> {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for item in graph {
+        for repo in linked_repos(std::slice::from_ref(item)) {
+            match counts
+                .iter_mut()
+                .find(|(r, _)| r.eq_ignore_ascii_case(repo))
+            {
+                Some((_, n)) => *n += 1,
+                None => counts.push((repo, 1)),
+            }
+        }
+    }
+    let most = counts.iter().map(|(_, n)| *n).max()?;
+    match counts
+        .iter()
+        .filter(|(_, n)| *n == most)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [(repo, _)] => Some(repo),
+        _ => None,
+    }
 }
 
 /// The repositories of the issues and pull requests `items` link, each once.
@@ -164,7 +202,15 @@ pub async fn from_grants(
     session: Uuid,
 ) -> anyhow::Result<Result<Starting, String>> {
     let offered = offered(state, owner).await?;
-    let app_repos = accessible_repos(state, owner).await;
+    // Listed only when a repository is asked for through the App, so a failed listing doesn't hold up the rest.
+    let app_repos = if wanted
+        .iter()
+        .any(|w| w.capability.trim() == capability::REPO && w.credential.is_none())
+    {
+        accessible_repos(state, owner).await?
+    } else {
+        Vec::new()
+    };
     let mut tokens = state.credentials.github_users(owner).await?;
     // A token that doesn't reach a repository it's named for, as last read, is read again: it may have been
     // widened on GitHub since.
@@ -357,13 +403,17 @@ fn build(
     Ok((grants, repo))
 }
 
-pub async fn accessible_repos(state: &AppState, user: &str) -> Vec<String> {
-    let Ok(app) = state.credentials.github(user).await else {
-        return Vec::new();
-    };
-    app.repos().await.unwrap_or_else(|e| {
-        tracing::warn!(%user, error = %e, "listing the GitHub App's repositories");
-        Vec::new()
+/// The repositories the user's GitHub App reaches: none without an App, and an error when listing them fails, so a
+/// failed listing isn't taken for an App that reaches nothing.
+pub async fn accessible_repos(state: &AppState, user: &str) -> anyhow::Result<Vec<String>> {
+    if !state.credentials.has_default(user, GITHUB_APP).await? {
+        return Ok(Vec::new());
+    }
+    let app = state.credentials.github(user).await?;
+    app.repos().await.map_err(|e| {
+        tracing::warn!(%user, error = %format!("{e:#}"), "listing the GitHub App's repositories");
+        ApiError::upstream("listing the repositories your GitHub App reaches failed; try again")
+            .into()
     })
 }
 
@@ -432,25 +482,32 @@ pub fn refusal(
 mod tests {
     use super::*;
 
-    const OFFERED: &[&str] = &[capability::GITHUB, capability::PACKAGES, capability::CODEX];
+    const OFFERED: &[&str] = &[
+        capability::GITHUB,
+        capability::PACKAGES,
+        capability::SUBSESSIONS,
+        capability::CODEX,
+    ];
 
     fn repos() -> Vec<String> {
         vec!["bo0tzz/sloppod".into(), "bo0tzz/dotfiles".into()]
     }
 
-    #[test]
-    fn a_work_items_repository_comes_from_what_it_links() {
-        let now = chrono::Utc::now();
-        let link = |kind: &str, target: &str| crate::work::Link {
+    fn link(kind: &str, target: &str) -> crate::work::Link {
+        crate::work::Link {
             id: Uuid::nil(),
             item_id: Uuid::nil(),
             kind: kind.into(),
             target: target.into(),
             role: "completes".into(),
             status: "open".into(),
-            created_at: now,
-        };
-        let item = |id: u128, parent: Option<u128>, links| crate::work::Item {
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    fn item(id: u128, parent: Option<u128>, links: Vec<crate::work::Link>) -> crate::work::Item {
+        let now = chrono::Utc::now();
+        crate::work::Item {
             id: Uuid::from_u128(id),
             graph_id: Uuid::nil(),
             parent_id: parent.map(Uuid::from_u128),
@@ -470,7 +527,62 @@ mod tests {
             delays: Default::default(),
             waits_until: None,
             waits_only_until: None,
+        }
+    }
+
+    #[test]
+    fn with_nothing_up_the_tree_an_item_is_about_the_repository_most_of_its_graph_links() {
+        let done = |mut item: crate::work::Item| {
+            item.state = "done".into();
+            item
         };
+        let bare = item(1, Some(2), vec![]);
+        let parent = item(2, None, vec![]);
+        // Each item counts once, however many of its links name the repository; done ones count too.
+        let many = item(
+            3,
+            None,
+            vec![
+                link("issue", "o/b#1"),
+                link("pull_request", "o/b#2"),
+                link("issue", "o/b#3"),
+            ],
+        );
+        let graph = [
+            bare.clone(),
+            parent.clone(),
+            done(item(4, None, vec![link("pull_request", "o/a#1")])),
+            item(5, None, vec![link("issue", "O/A#2")]),
+            many.clone(),
+            item(6, None, vec![link("session", "o/b#9")]),
+        ];
+        assert_eq!(item_repos(&bare, &graph), ["o/a"]);
+
+        // An even split gives none.
+        let split = [
+            bare.clone(),
+            parent.clone(),
+            item(4, None, vec![link("issue", "o/a#1")]),
+            many.clone(),
+        ];
+        assert!(item_repos(&bare, &split).is_empty());
+        assert!(item_repos(&bare, std::slice::from_ref(&bare)).is_empty());
+
+        // The item's own links, then its ancestors', come before the graph's.
+        let own = item(1, Some(2), vec![link("issue", "o/b#4")]);
+        assert_eq!(item_repos(&own, &graph), ["o/b"]);
+        let linked_parent = item(2, None, vec![link("issue", "o/c#1")]);
+        let graph = [
+            bare.clone(),
+            linked_parent,
+            item(4, None, vec![link("issue", "o/a#1")]),
+            item(5, None, vec![link("issue", "o/a#2")]),
+        ];
+        assert_eq!(item_repos(&bare, &graph), ["o/c"]);
+    }
+
+    #[test]
+    fn a_work_items_repository_comes_from_what_it_links() {
         let linked = item(
             1,
             None,
@@ -504,7 +616,7 @@ mod tests {
         assert_eq!(suggested["repo"], "bo0tzz/dotfiles");
         assert_eq!(suggested["repo_from"], "work_item");
 
-        // With none up the tree, the graph's, if all its items link the one repository.
+        // With none up the tree, the one most of the graph links; none on a tie.
         let unparented = item(5, None, vec![]);
         let one = [linked.clone(), parent.clone(), unparented.clone()];
         let text = with_item(&unparented, &one);
@@ -585,6 +697,8 @@ mod tests {
             id: Uuid::from_u128(7),
             name: "sloppod".into(),
             created_at: chrono::Utc::now(),
+            inbox_id: None,
+            inbox_waiting: None,
         };
         let graphs = [plan];
         let build =
@@ -605,18 +719,11 @@ mod tests {
         assert_eq!(repo.as_deref(), Some("bo0tzz/private"));
         assert_eq!(
             names(&grants),
-            [
-                "model",
-                "docs",
-                "subsessions",
-                "repo",
-                "victorialogs",
-                "github"
-            ]
+            ["model", "docs", "repo", "victorialogs", "github"]
         );
-        assert_eq!(grants[3].param("as"), Some("bo0tzz"));
+        assert_eq!(grants[2].param("as"), Some("bo0tzz"));
         assert_eq!(
-            grants[3].param("credential"),
+            grants[2].param("credential"),
             Some(Uuid::from_u128(1).to_string().as_str())
         );
 
@@ -629,19 +736,19 @@ mod tests {
         .unwrap();
         assert_eq!(
             names(&grants),
-            ["model", "docs", "subsessions", "repo", "packages", "github"]
+            ["model", "docs", "repo", "packages", "github"]
         );
-        assert_eq!(grants[3].param("credential"), None);
+        assert_eq!(grants[2].param("credential"), None);
 
         // One of the owner's work graphs, at the level asked for, or `track`.
         let graph = Uuid::from_u128(7).to_string();
         let (grants, _) =
             build(&[want("work", json!({"graph": graph, "level": "plan"}), None)]).unwrap();
-        assert_eq!(names(&grants), ["model", "docs", "subsessions", "work"]);
-        assert_eq!(grants[3].param("name"), Some("sloppod"));
-        assert_eq!(grants[3].param("level"), Some("plan"));
+        assert_eq!(names(&grants), ["model", "docs", "work"]);
+        assert_eq!(grants[2].param("name"), Some("sloppod"));
+        assert_eq!(grants[2].param("level"), Some("plan"));
         let (grants, _) = build(&[want("work", json!({"graph": graph}), None)]).unwrap();
-        assert_eq!(grants[3].param("level"), Some("track"));
+        assert_eq!(grants[2].param("level"), Some("track"));
 
         for (wanted, why) in [
             (
@@ -714,28 +821,34 @@ mod tests {
         };
         assert_eq!(
             capabilities(grants(OFFERED, None, None, id).unwrap()),
-            ["model", "docs", "subsessions", "github", "packages"],
-            "codex only when chosen"
+            ["model", "docs", "github", "packages"],
+            "codex and sub-sessions only when chosen"
         );
         let codex = ["codex".to_owned()];
         assert_eq!(
             capabilities(grants(OFFERED, Some(&codex), None, id).unwrap()),
-            ["model", "docs", "subsessions", "codex"]
+            ["model", "docs", "codex"]
         );
-        // Model access, docs and the ability to spawn come whatever's chosen, even nothing.
+        // Starting sub-sessions is the user's to turn on (ADR 27, 2026-12-14).
+        let spawn = ["subsessions".to_owned()];
+        assert_eq!(
+            capabilities(grants(OFFERED, Some(&spawn), None, id).unwrap()),
+            ["model", "docs", "subsessions"]
+        );
+        // Model access and docs come whatever's chosen, even nothing.
         assert_eq!(
             capabilities(grants(OFFERED, Some(&[]), None, id).unwrap()),
-            ["model", "docs", "subsessions"]
+            ["model", "docs"]
         );
         let packages = ["packages".to_owned()];
         assert_eq!(
             capabilities(grants(OFFERED, Some(&packages), None, id).unwrap()),
-            ["model", "docs", "subsessions", "packages"]
+            ["model", "docs", "packages"]
         );
         // A repository needs GitHub, so it comes along.
         assert_eq!(
             capabilities(grants(OFFERED, Some(&packages), Some("o/r"), id).unwrap()),
-            ["model", "docs", "subsessions", "github", "packages", "repo"]
+            ["model", "docs", "github", "packages", "repo"]
         );
         let more = ["memory".to_owned()];
         assert!(grants(OFFERED, Some(&more), None, id).is_err());

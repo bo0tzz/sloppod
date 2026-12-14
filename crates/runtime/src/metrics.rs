@@ -1,7 +1,8 @@
 //! The runtime's own metrics (#487), exported over OTLP to where the deployment collects metrics, the same URL
 //! sessions' agents export theirs to. For now each usage-limited account's quota: how much of each window it has
 //! used and when that resets, whether its provider refuses it now, how many sessions are in a turn on it, and how many
-//! hold the slots of the autopilot run going on it; and what each replica holds (ADR 38). Graph autopilot (#543) reads
+//! hold the slots of the autopilot run going on it; what sessions' volumes hold and what keeps parked ones from being
+//! archived (ADR 25); and what each replica holds (ADR 38). Graph autopilot (#543) reads
 //! its per-session rate back from the quotas, rather than the runtime keeping a history of its own.
 
 use std::collections::HashMap;
@@ -24,6 +25,9 @@ use crate::{AppState, db};
 /// How often what the gauges say is read again. The exporter sends every minute.
 const REFRESH: Duration = Duration::from_secs(30);
 
+/// How often what sessions' volumes hold is read again: a scan of the sessions, for what changes slowly.
+const STORAGE_REFRESH: Duration = Duration::from_secs(300);
+
 /// One value of a gauge, with its attributes.
 #[derive(Debug, Clone, PartialEq)]
 struct Reading {
@@ -36,9 +40,21 @@ struct Reading {
 struct Readings {
     utilization: Vec<Reading>,
     resets_at: Vec<Reading>,
+    started_at: Vec<Reading>,
     limited: Vec<Reading>,
     in_turn: Vec<Reading>,
     slots_taken: Vec<Reading>,
+    storage: Storage,
+}
+
+/// What the gauges of sessions' volumes say, by phase and what holds a parked one from archiving
+/// ([`db::session_storage`]), as last read.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Storage {
+    sessions: Vec<Reading>,
+    disk_reported: Vec<Reading>,
+    disk_size: Vec<Reading>,
+    disk_used: Vec<Reading>,
 }
 
 /// The runtime's meter provider, when the deployment collects metrics. The export stops once every clone is dropped.
@@ -134,6 +150,7 @@ pub fn start(state: &AppState, provider: Option<SdkMeterProvider>) {
         let _provider = provider;
         let mut every = tokio::time::interval(CONFIRM_EVERY);
         let mut read_at: Option<std::time::Instant> = None;
+        let mut storage_at: Option<std::time::Instant> = None;
         loop {
             every.tick().await;
             // Reported by the replica that holds their job (ADR 38), so their series aren't doubled; the others report
@@ -148,15 +165,32 @@ pub fn start(state: &AppState, provider: Option<SdkMeterProvider>) {
             };
             let Some(lease) = taken else {
                 read_at = None;
+                storage_at = None;
                 continue;
             };
             if read_at.is_none_or(|at| at.elapsed() >= REFRESH) {
                 match read(&state).await {
                     Ok(read) => {
-                        *readings.lock().unwrap() = read;
+                        let mut readings = readings.lock().unwrap();
+                        *readings = Readings {
+                            storage: std::mem::take(&mut readings.storage),
+                            ..read
+                        };
                         read_at = Some(std::time::Instant::now());
                     }
                     Err(e) => tracing::warn!(error = %e, "reading the quotas for their gauges"),
+                }
+            }
+            if storage_at.is_none_or(|at| at.elapsed() >= STORAGE_REFRESH) {
+                let quiet_since = crate::lifecycle::archive_quiet_since(&state);
+                match db::session_storage(&state.db, quiet_since).await {
+                    Ok(rows) => {
+                        readings.lock().unwrap().storage = storage(&rows);
+                        storage_at = Some(std::time::Instant::now());
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "reading sessions' volumes for their gauges")
+                    }
                 }
             }
             // Confirmed after it's asked, so the time it may report from counts from before the answer.
@@ -204,6 +238,12 @@ fn register(meter: &Meter, readings: Arc<Mutex<Readings>>, held: Held) {
         |r| &r.resets_at,
     );
     gauge(
+        "sloppod.quota.started_at",
+        "When an account's usage window started, in seconds since the epoch: its reset less its length, unless it started over early",
+        "s",
+        |r| &r.started_at,
+    );
+    gauge(
         "sloppod.quota.limited",
         "Whether an account's provider refuses its requests now: 1 if so, 0 if not",
         "1",
@@ -220,6 +260,30 @@ fn register(meter: &Meter, readings: Arc<Mutex<Readings>>, held: Held) {
         "How many sessions hold the slots of the autopilot run going on an account",
         "{session}",
         |r| &r.slots_taken,
+    );
+    gauge(
+        "sloppod.sessions",
+        "How many sessions have a volume, by phase and what holds a parked one from being archived",
+        "{session}",
+        |r| &r.storage.sessions,
+    );
+    gauge(
+        "sloppod.sessions.disk_reported",
+        "How many of the sessions with a volume have a disk report, by phase and what holds a parked one from being archived",
+        "{session}",
+        |r| &r.storage.disk_reported,
+    );
+    gauge(
+        "sloppod.sessions.disk_size",
+        "How many bytes sessions' volumes are provisioned with, by phase and what holds a parked one from being archived",
+        "By",
+        |r| &r.storage.disk_size,
+    );
+    gauge(
+        "sloppod.sessions.disk_used",
+        "How many bytes of sessions' volumes are used, by phase and what holds a parked one from being archived",
+        "By",
+        |r| &r.storage.disk_used,
     );
     register_paces(meter, held);
 }
@@ -287,7 +351,7 @@ async fn read(state: &AppState) -> anyhow::Result<Readings> {
     let quotas = crate::quota::all(&state.db, Utc::now()).await?;
     let mut in_turn: HashMap<Uuid, u64> = HashMap::new();
     for session in db::active_sessions(&state.db).await? {
-        if session.phase != "working" {
+        if session.phase != sloppod_protocol::api::Phase::Working {
             continue;
         }
         if let Some(account) = account(state, &session).await? {
@@ -331,6 +395,12 @@ fn readings(
                     value: utilization,
                 });
             }
+            if let Some(started_at) = window.started_at.as_deref().and_then(epoch_seconds) {
+                readings.started_at.push(Reading {
+                    attributes: attributes.clone(),
+                    value: started_at,
+                });
+            }
             if let Some(resets_at) = window.resets_at.as_deref().and_then(epoch_seconds) {
                 readings.resets_at.push(Reading {
                     attributes,
@@ -354,6 +424,29 @@ fn readings(
         });
     }
     readings
+}
+
+/// The gauges of sessions' volumes from their groups, each with its phase and hold.
+fn storage(rows: &[db::SessionStorage]) -> Storage {
+    let mut storage = Storage::default();
+    for row in rows {
+        let attributes = vec![
+            KeyValue::new("sloppod.session.phase", row.phase.clone()),
+            KeyValue::new("sloppod.session.hold", row.hold.clone()),
+        ];
+        for (gauge, value) in [
+            (&mut storage.sessions, row.sessions),
+            (&mut storage.disk_reported, row.reported),
+            (&mut storage.disk_size, row.disk_size),
+            (&mut storage.disk_used, row.disk_used),
+        ] {
+            gauge.push(Reading {
+                attributes: attributes.clone(),
+                value: value as f64,
+            });
+        }
+    }
+    storage
 }
 
 fn epoch_seconds(at: &str) -> Option<f64> {
@@ -659,7 +752,7 @@ pub(crate) mod tests {
     /// Each metric's name and attribute keys, for checking what the chart's dashboards and alert rules query (#563).
     pub(crate) async fn emitted(db: &PgPool) -> Vec<(String, Vec<String>)> {
         let (credential, _) = reported(db).await;
-        crate::autopilot::pace::tests::a_pace_going();
+        crate::autopilot::pace::test_util::a_pace_going();
         let mut emitted: Vec<(String, Vec<String>)> =
             gauges(db, &HashMap::new(), &HashMap::from([(credential, 1)]))
                 .await
@@ -761,7 +854,7 @@ pub(crate) mod tests {
 
     #[sqlx::test(migrator = "db::MIGRATOR")]
     async fn a_runs_pace_has_gauges_by_run(db: PgPool) {
-        let run = crate::autopilot::pace::tests::a_pace_going().to_string();
+        let run = crate::autopilot::pace::test_util::a_pace_going().to_string();
         let gauges = gauges(&db, &HashMap::new(), &HashMap::new()).await;
         let of_run = |name: &str| -> Vec<f64> {
             gauges[name]
@@ -774,6 +867,41 @@ pub(crate) mod tests {
         assert_eq!(of_run("sloppod.autopilot.others"), [0.03]);
         assert_eq!(of_run("sloppod.autopilot.target"), [3.0]);
         assert_eq!(of_run("sloppod.autopilot.need"), [0.05]);
+    }
+
+    #[test]
+    fn sessions_volumes_are_reported_by_phase_and_hold() {
+        let rows = [db::SessionStorage {
+            phase: "parked".to_owned(),
+            hold: "not_final".to_owned(),
+            sessions: 3,
+            reported: 2,
+            disk_size: 30,
+            disk_used: 10,
+        }];
+        let read = Arc::new(Mutex::new(Readings {
+            storage: storage(&rows),
+            ..Readings::default()
+        }));
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        register(&provider.meter("sloppod"), read, reporting());
+        provider.force_flush().unwrap();
+        let gauges = exported(&exporter);
+        let labels = HashMap::from([
+            ("sloppod.session.phase".to_owned(), "parked".to_owned()),
+            ("sloppod.session.hold".to_owned(), "not_final".to_owned()),
+        ]);
+        for (name, value) in [
+            ("sloppod.sessions", 3.0),
+            ("sloppod.sessions.disk_reported", 2.0),
+            ("sloppod.sessions.disk_size", 30.0),
+            ("sloppod.sessions.disk_used", 10.0),
+        ] {
+            assert_eq!(gauges[name], [(labels.clone(), value)], "{name}");
+        }
     }
 
     #[sqlx::test(migrator = "db::MIGRATOR")]
@@ -804,6 +932,13 @@ pub(crate) mod tests {
         assert_eq!(
             gauges["sloppod.quota.resets_at"],
             [(account(Some("five_hour")), resets_at.timestamp() as f64)]
+        );
+        assert_eq!(
+            gauges["sloppod.quota.started_at"],
+            [(
+                account(Some("five_hour")),
+                (resets_at - Duration::hours(5)).timestamp() as f64
+            )]
         );
         assert_eq!(gauges["sloppod.quota.limited"], [(account(None), 0.0)]);
         assert_eq!(

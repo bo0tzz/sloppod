@@ -33,6 +33,7 @@ pub struct Execution {
     /// An earlier claim was taken and not finished: what that attempt did is unknown. It may have acted, or its
     /// requests may still land, so a create GitHub would repeat isn't tried again.
     pub uncertain: bool,
+    _working: crate::claims::Working,
 }
 
 #[derive(FromRow)]
@@ -52,11 +53,16 @@ pub async fn claimable(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> {
     .bind(DEAD_AFTER.as_secs_f64())
     .fetch_all(db)
     .await
+    .map(crate::db::readable_rows)
 }
 
 /// Takes approved proposal `id` for `replica` to carry out; `None` if it isn't to be: another replica holds its lock or
 /// a live claim on it, or it isn't approved any more.
 pub async fn take(db: &PgPool, id: Uuid, replica: Uuid) -> sqlx::Result<Option<Execution>> {
+    // A replica that drains carries nothing more out, and waits for what it's carrying out (ADR 38).
+    let Some(working) = crate::claims::working(replica) else {
+        return Ok(None);
+    };
     let mut conn = db.acquire().await?;
     let locked: bool = sqlx::query_scalar(AssertSqlSafe(format!(
         "select pg_try_advisory_lock({LOCK})"
@@ -70,7 +76,7 @@ pub async fn take(db: &PgPool, id: Uuid, replica: Uuid) -> sqlx::Result<Option<E
     let mut held = Held(Some(conn));
     let claimed: Option<Claimed> = sqlx::query_as(AssertSqlSafe(format!(
         "with earlier as (select id as earlier_id, claimed_by as earlier_by from proposals where id = $1 for update) \
-         update proposals set claimed_by = $2, claim = claim + 1 from earlier \
+         update proposals set claimed_by = $2, claim = claim + 1, progress = null from earlier \
          where id = earlier_id and status = 'approved' and {} \
          returning {PROPOSAL_COLUMNS}, claim, earlier_by is not null as uncertain",
         unclaimed("$3")
@@ -86,6 +92,7 @@ pub async fn take(db: &PgPool, id: Uuid, replica: Uuid) -> sqlx::Result<Option<E
     };
     Ok(Some(Execution {
         conn: held.0.take(),
+        _working: working,
         proposal: claimed.proposal,
         claim: claimed.claim,
         uncertain: claimed.uncertain,
@@ -103,7 +110,7 @@ pub async fn finish(
     error: Option<&str>,
 ) -> sqlx::Result<Option<ProposalRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "update proposals set status = $3, result = $4, error = $5 \
+        "update proposals set status = $3, result = $4, error = $5, progress = null \
          where id = $1 and claim = $2 and status = 'approved' returning {PROPOSAL_COLUMNS}"
     )))
     .bind(id)
@@ -111,6 +118,25 @@ pub async fn finish(
     .bind(status.as_str())
     .bind(result)
     .bind(error)
+    .fetch_optional(db)
+    .await
+}
+
+/// Records what carrying out proposal `id` under `claim` waits on now (`None`: nothing); `None` if that isn't its claim
+/// any more, or it isn't approved.
+pub async fn progress(
+    db: &PgPool,
+    id: Uuid,
+    claim: i64,
+    progress: Option<&Value>,
+) -> sqlx::Result<Option<ProposalRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "update proposals set progress = $3 where id = $1 and claim = $2 and status = 'approved' \
+         returning {PROPOSAL_COLUMNS}"
+    )))
+    .bind(id)
+    .bind(claim)
+    .bind(progress)
     .fetch_optional(db)
     .await
 }
@@ -256,6 +282,41 @@ mod tests {
         lapse(&db, a).await;
         let again = take(&db, id, b).await.unwrap().unwrap();
         assert_eq!((again.claim, again.uncertain), (2, true));
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn progress_is_recorded_under_its_claim_and_goes_with_it(db: PgPool) {
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        replicas::register(&db, a, None).await.unwrap();
+        replicas::register(&db, b, None).await.unwrap();
+        let id = approved(&db).await;
+        let waiting = serde_json::json!({"note": "waiting", "until": "2026-12-14T16:10:00Z"});
+        let first = take(&db, id, a).await.unwrap().unwrap();
+        let row = progress(&db, id, 1, Some(&waiting)).await.unwrap().unwrap();
+        let shown = row.to_api().progress.unwrap();
+        assert_eq!(
+            (shown.note.as_str(), shown.until.as_deref()),
+            ("waiting", Some("2026-12-14T16:10:00Z"))
+        );
+
+        // A later claim doesn't inherit what the earlier attempt waited on, and the earlier one can't set it again.
+        first.release().await;
+        lapse(&db, a).await;
+        let second = take(&db, id, b).await.unwrap().unwrap();
+        assert!(second.proposal.progress.is_none());
+        assert!(
+            progress(&db, id, 1, Some(&waiting))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        progress(&db, id, 2, Some(&waiting)).await.unwrap().unwrap();
+        let done = finish(&db, id, 2, ProposalStatus::Executed, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(done.progress.is_none(), "it's gone once carried out");
     }
 
     /// Takes the proposal once the lock a closed connection held has gone, which Postgres sees shortly after.

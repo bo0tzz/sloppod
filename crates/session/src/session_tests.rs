@@ -16,7 +16,9 @@ use uuid::Uuid;
 use crate::agent::{AgentConn, RpcError, from_agent};
 use crate::db::SessionRow;
 use crate::limits;
-use crate::session::{CONTAINER_END_NEWS_FOR, Hub, TurnEnd, UiEvent, WakeFor, event_time};
+use crate::session::{
+    CONTAINER_END_NEWS_FOR, Hub, NEWS_RETRY_SAME_FOR, TurnEnd, UiEvent, WakeFor, event_time,
+};
 use crate::store::SessionStore;
 use crate::store::memory::MemoryStore;
 
@@ -135,13 +137,14 @@ impl Harness {
             .collect()
     }
 
-    async fn phase(&self) -> String {
+    async fn phase(&self) -> &'static str {
         self.store
             .get_session(self.id)
             .await
             .unwrap()
             .expect("session")
             .phase
+            .as_str()
     }
 
     /// The ids of the messages waiting behind the running turn.
@@ -282,6 +285,171 @@ async fn a_turn_yields_a_trace_with_its_prompt_and_its_proposals() {
     assert!(
         root.attributes
             .contains(&opentelemetry::KeyValue::new("sloppod.turn.end", "ended"))
+    );
+}
+
+#[tokio::test]
+async fn the_agent_working_by_itself_after_a_turn_is_traced() {
+    let mut h = Harness::ready().await;
+    let (traces, exporter) = crate::traces::Traces::in_memory();
+    h.hub.set_traces(traces.clone());
+    let turn = h.prompt("Run the tests in the background");
+    let request = h.next().await;
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+    // Bookkeeping outside a turn isn't work: with a result after it, no span.
+    let commands = json!({"sessionUpdate": "available_commands_update", "availableCommands": []});
+    from_agent(&h.hub, h.id, &h.agent, agent_update(commands)).await;
+    let cost = json!({"amount": 0.1, "currency": "USD"});
+    let bare = json!({"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": cost});
+    from_agent(&h.hub, h.id, &h.agent, agent_update(bare)).await;
+    // The background task's end starts Claude Code on its own, until its result.
+    let say = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Tests pass."}});
+    from_agent(&h.hub, h.id, &h.agent, agent_update(say)).await;
+    let result = json!({"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": cost,
+        "_meta": {"_claude/origin": {"kind": "task-notification"}}});
+    from_agent(&h.hub, h.id, &h.agent, agent_update(result)).await;
+
+    let background = background_spans(&exporter).await;
+    assert_eq!(background.len(), 1, "{background:?}");
+    let spans = exporter.get_finished_spans().unwrap();
+    let turn = spans.iter().find(|s| s.name == "sloppod.turn").unwrap();
+    assert_eq!(background[0].links.links[0].span_context, turn.span_context);
+    for attribute in [
+        ("sloppod.agent.background.end", "ended"),
+        ("sloppod.agent.background.origin", "task-notification"),
+    ] {
+        assert!(
+            background[0]
+                .attributes
+                .contains(&opentelemetry::KeyValue::new(attribute.0, attribute.1)),
+            "{attribute:?}"
+        );
+    }
+}
+
+/// The `sloppod.agent.background` spans written, which the hub writes in the background: once one is, a little
+/// longer, so one too many shows.
+async fn background_spans(
+    exporter: &opentelemetry_sdk::trace::InMemorySpanExporter,
+) -> Vec<opentelemetry_sdk::trace::SpanData> {
+    let background = || {
+        exporter
+            .get_finished_spans()
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.name == "sloppod.agent.background")
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..100 {
+        if !background().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    background()
+}
+
+#[tokio::test]
+async fn a_turn_taken_over_from_a_link_that_went_is_traced_as_resumed() {
+    let stopped = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+    let turn = json!({"jsonrpc": "2.0", "id": 7, "method": "session/prompt",
+        "params": {"sessionId": "agent-session", "_meta": {"traceparent": stopped}}});
+    let h = Harness::starting().await;
+    let (traces, exporter) = crate::traces::Traces::in_memory();
+    h.hub.set_traces(traces);
+    h.hub
+        .adopt_agent(h.id, &h.agent, running(vec![turn.clone()]))
+        .await;
+    h.respond(&turn, json!({"stopReason": "end_turn"})).await;
+    let mut spans = Vec::new();
+    for _ in 0..100 {
+        spans = exporter.get_finished_spans().unwrap();
+        if spans.iter().any(|s| s.name == "sloppod.turn") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let turn = spans.iter().find(|s| s.name == "sloppod.turn").unwrap();
+    assert!(
+        turn.attributes
+            .contains(&opentelemetry::KeyValue::new("sloppod.turn.resumed", true))
+    );
+    assert!(
+        turn.attributes
+            .contains(&opentelemetry::KeyValue::new("sloppod.turn.end", "ended"))
+    );
+    assert_eq!(
+        turn.links.links[0].span_context,
+        crate::traces::remote(stopped).unwrap()
+    );
+}
+
+/// What the user's request sent the prompt from, with its span named as a UI or the API names it.
+fn prompt_from(id: Uuid, text: &str, traceparent: &str) -> Value {
+    json!({
+        "sessionId": id,
+        "prompt": [{"type": "text", "text": text}],
+        "_meta": {"traceparent": traceparent},
+    })
+}
+
+#[tokio::test]
+async fn a_turn_links_to_the_requests_that_sent_its_prompts() {
+    let mut h = Harness::ready().await;
+    let (traces, exporter) = crate::traces::Traces::in_memory();
+    h.hub.set_traces(traces.clone());
+    let first = "00-11111111111111111111111111111111-1111111111111111-01";
+    let (hub, id) = (h.hub.clone(), h.id);
+    let turn = tokio::spawn({
+        let hub = hub.clone();
+        async move { hub.prompt(id, prompt_from(id, "Fix it", first)).await }
+    });
+    let request = h.next().await;
+    // The agent gets the runtime's prompt span, not the user's.
+    assert_ne!(request["params"]["_meta"]["traceparent"], first);
+    // More, queued behind it, run together as the next turn; one taken back first runs in none.
+    let send = |n: &str| {
+        let traceparent = format!("00-{}-{}-01", n.repeat(16), n.repeat(8));
+        let (hub, n) = (hub.clone(), n.to_owned());
+        tokio::spawn(async move { hub.prompt(id, prompt_from(id, &n, &traceparent)).await })
+    };
+    let mut queued = vec![send("22")];
+    wait_for_queue(&h, 1).await;
+    let taken_back = send("44");
+    let ids = wait_for_queue(&h, 2).await;
+    hub.remove_queued(id, json!({"id": ids[1]})).await.unwrap();
+    taken_back.await.unwrap().unwrap();
+    queued.push(send("33"));
+    wait_for_queue(&h, 2).await;
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+    let next = h.next().await;
+    h.respond(&next, json!({"stopReason": "end_turn"})).await;
+    for queued in queued {
+        queued.await.unwrap().unwrap();
+    }
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let mut turns: Vec<_> = spans.iter().filter(|s| s.name == "sloppod.turn").collect();
+    turns.sort_by_key(|s| s.start_time);
+    let linked: Vec<Vec<String>> = turns
+        .iter()
+        .map(|turn| {
+            let mut traces: Vec<String> = turn
+                .links
+                .links
+                .iter()
+                .map(|link| link.span_context.trace_id().to_string())
+                .collect();
+            traces.sort();
+            traces
+        })
+        .collect();
+    assert_eq!(
+        linked,
+        [vec!["1".repeat(32)], vec!["2".repeat(32), "3".repeat(32)]]
     );
 }
 
@@ -848,7 +1016,7 @@ async fn only_a_highlight_that_was_open_is_heard_about() {
 #[tokio::test]
 async fn a_seen_highlight_wakes_no_parked_session_not_even_after_a_restart() {
     let mut h = Harness::starting().await;
-    h.store.set_phase(h.id, Phase::Parked).await.unwrap();
+    h.store.set_phase(h.id, Phase::Parked, None).await.unwrap();
     let id = Uuid::new_v4();
     h.hub
         .note_highlight_seen(h.id, &seen_highlight(id, h.id, "It's done"))
@@ -872,7 +1040,7 @@ async fn a_seen_highlight_wakes_no_parked_session_not_even_after_a_restart() {
     let (tx, mut to_agent) = mpsc::unbounded_channel();
     let agent = Arc::new(AgentConn::new(tx));
     hub.attach_agent(h.id, agent.clone()).await;
-    h.store.set_phase(h.id, Phase::Idle).await.unwrap();
+    h.store.set_phase(h.id, Phase::Idle, None).await.unwrap();
     hub.agent_ready(h.id, &agent, "agent-session".into(), json!({}), None)
         .await;
     let params = json!({"sessionId": h.id, "prompt": [{"type": "text", "text": "Carry on"}]});
@@ -1984,6 +2152,105 @@ async fn a_failed_wake_leaves_the_session_parked_to_retry() {
         .unwrap();
 }
 
+/// A park asked for while a wake places the session waits for that, so what it does under the lock, such as asking for
+/// an archive (`lifecycle::park_to_archive`), lands after the wake rather than being undone by it; the same for what
+/// runs while it's parked.
+#[tokio::test]
+async fn a_park_during_a_wake_runs_after_it() {
+    let h = Harness::starting().await;
+    h.store.set_phase(h.id, Phase::Parked, None).await.unwrap();
+    let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let (placing, started) = tokio::sync::oneshot::channel::<()>();
+    let wake = {
+        let (hub, id, steps) = (h.hub.clone(), h.id, steps.clone());
+        tokio::spawn(async move {
+            hub.wake(id, || async move {
+                placing.send(()).unwrap();
+                released.await.unwrap();
+                steps.lock().unwrap().push("placed");
+                Ok(())
+            })
+            .await
+        })
+    };
+    started.await.unwrap();
+    let park = {
+        let (hub, id, steps) = (h.hub.clone(), h.id, steps.clone());
+        tokio::spawn(async move {
+            let suspended = steps.clone();
+            hub.park(id, || async move {
+                suspended.lock().unwrap().push("suspended");
+                Ok(())
+            })
+            .await?;
+            hub.while_parked(id, || async move {
+                steps.lock().unwrap().push("asked while parked");
+                Ok(())
+            })
+            .await
+            .map_err(crate::session::ParkError::from)
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(steps.lock().unwrap().is_empty());
+    release.send(()).unwrap();
+    wake.await.unwrap().unwrap();
+    park.await.unwrap().unwrap();
+    assert_eq!(
+        *steps.lock().unwrap(),
+        ["placed", "suspended", "asked while parked"]
+    );
+}
+
+/// Parking a session that's parked already runs what's to be done then under the same lock, not a second one: a wake
+/// that comes meanwhile, as news can, waits for it, and so finds the archive asked for (`lifecycle::park_to_archive`).
+#[tokio::test]
+async fn parking_a_parked_session_runs_its_else_before_a_wake() {
+    let h = Harness::starting().await;
+    h.store.set_phase(h.id, Phase::Parked, None).await.unwrap();
+    let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let (asking, started) = tokio::sync::oneshot::channel::<()>();
+    let park = {
+        let (hub, id, steps) = (h.hub.clone(), h.id, steps.clone());
+        tokio::spawn(async move {
+            let suspended = steps.clone();
+            hub.park_else(
+                id,
+                || async move {
+                    suspended.lock().unwrap().push("suspended");
+                    Ok(())
+                },
+                || async move {
+                    asking.send(()).unwrap();
+                    released.await.unwrap();
+                    steps.lock().unwrap().push("asked");
+                    Ok(())
+                },
+            )
+            .await
+        })
+    };
+    started.await.unwrap();
+    let wake = {
+        let (hub, id, steps) = (h.hub.clone(), h.id, steps.clone());
+        tokio::spawn(async move {
+            hub.wake(id, || async move {
+                steps.lock().unwrap().push("placed");
+                Ok(())
+            })
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(steps.lock().unwrap().is_empty());
+    release.send(()).unwrap();
+    park.await.unwrap().unwrap();
+    wake.await.unwrap().unwrap();
+    assert_eq!(*steps.lock().unwrap(), ["asked", "placed"]);
+}
+
 #[tokio::test]
 async fn a_wake_during_parking_runs_after_it() {
     let h = Harness::ready().await;
@@ -2246,6 +2513,7 @@ fn batch(
         own_work: false,
         reply: Some(reply),
         edits: None,
+        trace: None,
         seq: 0,
     };
     (vec![queued], receiver)
@@ -2584,6 +2852,7 @@ async fn a_queue_kept_before_a_restart_runs_once_the_agent_is_up() {
         .save_queue(
             h.id,
             &[json!({"id": null, "blocks": [{"type": "text", "text": "Sent before the restart"}]})],
+            None,
         )
         .await
         .unwrap();
@@ -2608,6 +2877,7 @@ async fn a_message_taken_back_before_a_restart_does_not_run_from_the_kept_queue(
                 json!({"id": taken, "blocks": [{"type": "text", "text": "Taken back"}]}),
                 json!({"id": kept, "blocks": [{"type": "text", "text": "Kept"}]}),
             ],
+            None,
         )
         .await
         .unwrap();
@@ -2662,7 +2932,7 @@ async fn a_restore_that_cannot_read_removals_changes_nothing_until_it_can() {
         json!({"id": taken, "blocks": [{"type": "text", "text": "Taken back"}]}),
         json!({"id": kept, "blocks": [{"type": "text", "text": "Kept"}]}),
     ];
-    h.store.save_queue(h.id, &queue).await.unwrap();
+    h.store.save_queue(h.id, &queue, None).await.unwrap();
     h.store.remove_message(h.id, taken).await.unwrap();
     h.store.fail_removal_lookups.store(true, Ordering::SeqCst);
     assert!(h.hub.restore_queues().await.is_err());
@@ -2685,6 +2955,7 @@ async fn a_message_taken_back_before_a_restart_leaves_nothing_kept() {
         .save_queue(
             h.id,
             &[json!({"id": taken, "blocks": [{"type": "text", "text": "Taken back"}]})],
+            None,
         )
         .await
         .unwrap();
@@ -2724,6 +2995,7 @@ async fn a_notice_after_a_restore_joins_the_kept_queue() {
         .save_queue(
             h.id,
             &[json!({"id": null, "blocks": [{"type": "text", "text": "Kept"}]})],
+            None,
         )
         .await
         .unwrap();
@@ -2752,7 +3024,7 @@ const FULL_WORKSPACE: &str =
 #[tokio::test]
 async fn what_a_parked_session_is_told_goes_in_its_transcript_and_not_its_queue() {
     let h = Harness::starting().await;
-    h.store.set_phase(h.id, Phase::Parked).await.unwrap();
+    h.store.set_phase(h.id, Phase::Parked, None).await.unwrap();
     // Waking the session would be recorded here; nothing about its workspace should ask for it.
     let woken = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = woken.clone();
@@ -3452,6 +3724,85 @@ async fn a_prompt_whose_link_drops_before_the_agent_gets_it_runs_on_the_next_lin
     assert_eq!(h.logged(), ["Only"]);
 }
 
+/// A ready session that has declared itself done, with news for information waiting to ride along: its next prompt
+/// is led by that note and the line telling the agent its finish was taken back.
+async fn finished_with_a_note() -> Harness {
+    let h = Harness::ready().await;
+    let mut row = h.store.get_session(h.id).await.unwrap().unwrap();
+    row.finished_at = Some(START.parse().unwrap());
+    row.finish_summary = Some("Answered the question".into());
+    h.store.add_session(row);
+    h.hub
+        .notify_info(h.id, "sloppod: o/r#7 was merged.".into())
+        .await;
+    h
+}
+
+#[tokio::test]
+async fn a_prompt_whose_link_drops_before_the_agent_gets_it_keeps_its_riding_notes() {
+    let mut h = finished_with_a_note().await;
+    let _only = h.prompt("Only");
+    let lost = h.next().await;
+    let led = [
+        "sloppod: o/r#7 was merged.",
+        crate::session::FINISH_TAKEN_BACK,
+        "Only",
+    ];
+    assert_eq!(prompt_text(&lost), led);
+
+    // The finish is taken back already, so the line telling of it can't be made again: it's kept with the prompt.
+    h.drop_link().await;
+    assert_eq!(kept_texts(&h).await, ["sloppod: o/r#7 was merged.", "Only"]);
+    h.relink(Vec::new()).await;
+    let again = h.next().await;
+    assert_eq!(prompt_text(&again), led);
+    h.respond(&again, json!({"stopReason": "end_turn"})).await;
+    wait_until_nothing_kept(&h).await;
+    // The news was logged when it came, and neither it nor the prompt is logged again.
+    assert_eq!(h.logged(), ["sloppod: o/r#7 was merged.", "Only"]);
+}
+
+#[tokio::test]
+async fn riding_notes_on_a_prompt_a_restart_caught_unanswered_are_sent_again_with_it() {
+    let mut h = finished_with_a_note().await;
+    let _only = h.prompt("Only");
+    h.next().await;
+
+    // The runtime restarts, and the agent no longer has the prompt open: the kept notes lead it again.
+    let (hub, agent, mut to_agent) = restarted(&h).await;
+    hub.adopt_agent(h.id, &agent, running(Vec::new())).await;
+    assert_eq!(
+        prompt_text(&next_prompt(&mut to_agent).await),
+        [
+            "sloppod: o/r#7 was merged.",
+            crate::session::FINISH_TAKEN_BACK,
+            "Only"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn riding_notes_on_a_prompt_the_agent_got_before_its_link_dropped_arent_told_again() {
+    let mut h = finished_with_a_note().await;
+    let _only = h.prompt("Only");
+    let got = h.next().await;
+
+    h.drop_link().await;
+    h.relink(vec![got.clone()]).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.agent_sent_nothing();
+    assert_eq!(kept_texts(&h).await, Vec::<String>::new());
+    h.respond(&got, json!({"stopReason": "end_turn"})).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(h.phase().await, "idle");
+
+    let next = h.prompt("Next");
+    let request = h.next().await;
+    assert_eq!(prompt_text(&request), ["Next"]);
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    next.await.unwrap().unwrap();
+}
+
 /// `START`, moved on by `minutes`.
 fn later(minutes: i64) -> chrono::DateTime<chrono::Utc> {
     START.parse::<chrono::DateTime<chrono::Utc>>().unwrap() + chrono::Duration::minutes(minutes)
@@ -4095,7 +4446,7 @@ async fn a_session_at_one_account_s_limit_carries_on_at_once_with_the_next() {
     let until = limited(&h).await;
     h.hub.resume_after_limit(h.id, until).await;
     let request = h.next().await;
-    assert!(prompt_text(&request)[0].contains("should have reset"));
+    assert!(prompt_text(&request)[0].contains("has likely reset"));
 }
 #[tokio::test]
 async fn a_wait_for_the_usage_limit_moves_with_the_quota() {
@@ -4134,7 +4485,7 @@ impl Harness {
             .iter()
             .map(|text| json!({"id": Uuid::new_v4(), "blocks": [{"type": "text", "text": text}]}))
             .collect();
-        store.save_queue(id, &stored).await.unwrap();
+        store.save_queue(id, &stored, None).await.unwrap();
         let hub = Arc::new(Hub::new(store.clone()));
         let (tx, to_agent) = mpsc::unbounded_channel();
         let agent = Arc::new(AgentConn::new(tx));
@@ -4366,6 +4717,9 @@ fn egress_spec(row: &SessionRow) -> sloppod_contracts::EgressSpec {
         intercepted_hosts: Vec::new(),
         direct_hosts,
         linked_hosts: Vec::new(),
+        kube: false,
+        kube_epoch: String::new(),
+        web_read: false,
     }
 }
 
@@ -4465,6 +4819,7 @@ async fn a_change_to_what_the_session_waits_on_is_told_to_its_owners_uis() {
         review_session_id: None,
         summary: None,
         version: None,
+        progress: None,
     };
     // Made, then decided: each moves the proposals the session waits on.
     h.hub.broadcast_proposal(&proposal);
@@ -4595,7 +4950,7 @@ async fn a_withdrawal_the_database_cannot_keep_leaves_the_question_open_to_try_a
 #[tokio::test]
 async fn commands_ended_by_a_park_are_recorded_not_queued_so_the_next_start_leaves_it_parked() {
     let h = Harness::ready().await;
-    h.store.set_phase(h.id, Phase::Parked).await.unwrap();
+    h.store.set_phase(h.id, Phase::Parked, None).await.unwrap();
     h.hub
         .commands_ended(h.id, "sloppod: these were ended:\n- `sleep 999`".into())
         .await;
@@ -4721,7 +5076,7 @@ async fn updates_recorded_at_once_go_out_in_the_order_of_the_log() {
 #[tokio::test]
 async fn a_release_while_parked_and_a_wake_dont_interleave() {
     let h = Harness::starting().await;
-    h.store.set_phase(h.id, Phase::Parked).await.unwrap();
+    h.store.set_phase(h.id, Phase::Parked, None).await.unwrap();
     let order = Arc::new(std::sync::Mutex::new(Vec::<&str>::new()));
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let release = {
@@ -4871,7 +5226,7 @@ fn wakes(hub: &Hub) -> mpsc::UnboundedReceiver<(Uuid, WakeFor)> {
 #[tokio::test]
 async fn news_to_act_on_wakes_a_parked_session_and_news_for_information_does_not() {
     let mut h = Harness::starting().await;
-    h.store.set_phase(h.id, Phase::Parked).await.unwrap();
+    h.store.set_phase(h.id, Phase::Parked, None).await.unwrap();
     let mut woken = wakes(&h.hub);
 
     // Information only waits, riding along, for whatever next reaches the agent (#539); it wakes nothing.
@@ -4898,7 +5253,7 @@ async fn news_to_act_on_wakes_a_parked_session_and_news_for_information_does_not
     );
 
     // Once its agent is up, both go as one turn, the note leading.
-    h.store.set_phase(h.id, Phase::Idle).await.unwrap();
+    h.store.set_phase(h.id, Phase::Idle, None).await.unwrap();
     h.agent_ready().await;
     let request = h.next().await;
     let text = prompt_text(&request);
@@ -4935,16 +5290,17 @@ async fn news_for_information_waits_rather_than_taking_back_an_idle_sessions_fin
     let row = h.store.get_session(h.id).await.unwrap().unwrap();
     assert!(row.finished_at.is_some());
 
-    // News to act on still gets a turn, which the note leads, and takes the finish back.
+    // News to act on still gets a turn, which the notes lead, and takes the finish back, telling the agent so.
     h.hub
         .notify(h.id, "sloppod: o/r#8's checks failed.".into())
         .await;
     let request = h.next().await;
     let text = prompt_text(&request);
     assert_eq!(
-        text[text.len() - 2..],
+        text[text.len() - 3..],
         [
             "sloppod: your proposal (skill slop) was approved and done.",
+            crate::session::FINISH_TAKEN_BACK,
             "sloppod: o/r#8's checks failed."
         ]
     );
@@ -4953,9 +5309,92 @@ async fn news_for_information_waits_rather_than_taking_back_an_idle_sessions_fin
 }
 
 #[tokio::test]
+async fn a_message_that_takes_back_the_finish_tells_the_agent_once() {
+    let mut h = Harness::ready().await;
+    let mut row = h.store.get_session(h.id).await.unwrap().unwrap();
+    row.finished_at = Some(START.parse().unwrap());
+    row.finish_summary = Some("Answered the question".into());
+    h.store.add_session(row);
+
+    let turn = h.prompt("One more thing");
+    let request = h.next().await;
+    assert_eq!(
+        prompt_text(&request),
+        [crate::session::FINISH_TAKEN_BACK, "One more thing"]
+    );
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+
+    // With nothing to take back, the next message goes as it is.
+    let turn = h.prompt("And another");
+    let request = h.next().await;
+    assert_eq!(prompt_text(&request), ["And another"]);
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_finish_taken_back_by_waking_is_told_with_the_next_message() {
+    let mut h = Harness::ready().await;
+    h.hub.note_finish_taken_back(h.id).await;
+
+    // Nothing goes to the agent for it alone: it waits for what reaches the agent next.
+    assert!(h.to_agent.try_recv().is_err());
+    assert_eq!(kept_texts(&h).await, [crate::session::FINISH_TAKEN_BACK]);
+
+    let turn = h.prompt("Carry on");
+    let request = h.next().await;
+    assert_eq!(
+        prompt_text(&request),
+        [crate::session::FINISH_TAKEN_BACK, "Carry on"]
+    );
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_line_added_to_notes_put_back_from_an_unsent_prompt_keeps_them_all() {
+    let mut h = Harness::ready().await;
+    let mut row = h.store.get_session(h.id).await.unwrap().unwrap();
+    row.finished_at = Some(START.parse().unwrap());
+    row.finish_summary = Some("Answered the question".into());
+    h.store.add_session(row);
+    h.hub
+        .notify_info(h.id, "sloppod: o/r#7 was merged.".into())
+        .await;
+
+    // The prompt takes the note and the finish, and its link goes before it's sent: both go back as one note.
+    h.hub.send_gate.on.store(true, Ordering::SeqCst);
+    let turn = h.prompt("Carry on");
+    h.hub.send_gate.reached.notified().await;
+    h.hub.send_gate.on.store(false, Ordering::SeqCst);
+    h.drop_link().await;
+    h.hub.send_gate.released.notify_one();
+    turn.await.unwrap().unwrap_err();
+
+    let id = Uuid::new_v4();
+    h.hub
+        .note_highlight_seen(h.id, &seen_highlight(id, h.id, "It's done"))
+        .await;
+    h.relink(Vec::new()).await;
+    let request = h.next().await;
+    assert_eq!(
+        prompt_text(&request),
+        [
+            "sloppod: o/r#7 was merged.".to_owned(),
+            format!(
+                "{}\nsloppod: the user has seen your highlight {id}: It's done",
+                crate::session::FINISH_TAKEN_BACK
+            ),
+            "Carry on".to_owned(),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_restart_wakes_a_parked_session_for_news_to_act_on_as_news() {
     let h = Harness::starting().await;
-    h.store.set_phase(h.id, Phase::Parked).await.unwrap();
+    h.store.set_phase(h.id, Phase::Parked, None).await.unwrap();
     h.hub.notify_info(h.id, "sloppod: merged.".into()).await;
     let hub = Arc::new(Hub::new(h.store.clone()));
     let mut woken = wakes(&hub);
@@ -4978,7 +5417,7 @@ async fn a_restart_wakes_a_parked_session_for_news_to_act_on_as_news() {
 async fn news_about_its_own_work_wakes_a_parked_session_as_such_also_after_a_restart() {
     use sloppod_db::notices::Receipt;
     let h = Harness::starting().await;
-    h.store.set_phase(h.id, Phase::Parked).await.unwrap();
+    h.store.set_phase(h.id, Phase::Parked, None).await.unwrap();
     let mut woken = wakes(&h.hub);
 
     // Other news wakes it as news, which a session held after its autopilot run isn't woken for (ADR 32).
@@ -5001,6 +5440,274 @@ async fn news_about_its_own_work_wakes_a_parked_session_as_such_also_after_a_res
     let mut woken = wakes(&hub);
     hub.restore_queues().await.unwrap();
     assert_eq!(woken.recv().await, Some((h.id, WakeFor::OwnWork)));
+}
+
+/// A waker that fails its first `fails` calls, and the times it was called at, with what for.
+fn failing_wakes(
+    hub: &Hub,
+    fails: usize,
+) -> mpsc::UnboundedReceiver<(tokio::time::Instant, WakeFor)> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let fails = Arc::new(std::sync::atomic::AtomicUsize::new(fails));
+    hub.set_waker(Arc::new(move |_, why| {
+        let _ = tx.send((tokio::time::Instant::now(), why));
+        let failed = fails
+            .try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |n| n.checked_sub(1),
+            )
+            .is_ok();
+        Box::pin(async move {
+            if failed {
+                anyhow::bail!("no room for its pod");
+            }
+            Ok(())
+        })
+    }));
+    rx
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wake_for_news_that_fails_is_tried_again_with_backoff_until_it_wakes() {
+    let h = Harness::starting().await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    let mut tried = failing_wakes(&h.hub, 3);
+    let start = tokio::time::Instant::now();
+    h.hub
+        .notify_own_work(h.id, "sloppod: o/r#7 conflicts with its base.".into())
+        .await;
+    assert_eq!(tried.recv().await, Some((start, WakeFor::OwnWork)));
+    // More news meanwhile tries once itself, and leaves the retrying to the wake already at it.
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    assert_eq!(tried.recv().await, Some((start, WakeFor::News)));
+    // Woken for the news that waits, its own work among it.
+    let again = start + Duration::from_secs(15);
+    assert_eq!(tried.recv().await, Some((again, WakeFor::OwnWork)));
+    let woke = again + Duration::from_secs(30);
+    assert_eq!(tried.recv().await, Some((woke, WakeFor::OwnWork)));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3600), tried.recv())
+            .await
+            .is_err(),
+        "woken: not tried again"
+    );
+}
+
+/// A waker that sends each call, with what it's for, and waits for the test to say how it went.
+type Answered = (WakeFor, tokio::sync::oneshot::Sender<anyhow::Result<()>>);
+
+fn answered_wakes(hub: &Hub) -> mpsc::UnboundedReceiver<Answered> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    hub.set_waker(Arc::new(move |_, why| {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let _ = tx.send((why, answer));
+        Box::pin(async move { answered.await.unwrap_or(Ok(())) })
+    }));
+    rx
+}
+
+/// Answers each wake tried with `error(n)` (`n` counting from 0) until one is tried at or past `until`, which is left
+/// unanswered and returned with when it came.
+async fn fail_wakes_until(
+    tried: &mut mpsc::UnboundedReceiver<Answered>,
+    until: tokio::time::Instant,
+    error: impl Fn(usize) -> String,
+) -> (tokio::time::Instant, Answered) {
+    for n in 0.. {
+        let wake = tried.recv().await.unwrap();
+        let at = tokio::time::Instant::now();
+        if at >= until {
+            return (at, wake);
+        }
+        wake.1.send(Err(anyhow::anyhow!(error(n)))).unwrap();
+    }
+    unreachable!()
+}
+
+/// A wake for news that keeps failing the same way, such as a placement the cluster refuses, stops being tried once it
+/// has for an hour, rather than every 10 minutes for good.
+#[tokio::test(start_paused = true)]
+async fn a_wake_for_news_that_fails_the_same_way_for_an_hour_stops_being_tried() {
+    let h = Harness::starting().await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    let mut tried = answered_wakes(&h.hub);
+    let start = tokio::time::Instant::now();
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    let immutable = |_| "volumeClaimTemplates is immutable".to_owned();
+    let (_, (_, last)) = fail_wakes_until(&mut tried, start + NEWS_RETRY_SAME_FOR, immutable).await;
+    last.send(Err(anyhow::anyhow!(immutable(0)))).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(24 * 3600), tried.recv())
+            .await
+            .is_err(),
+        "given up: not tried again"
+    );
+
+    // News that comes later tries again.
+    h.hub
+        .notify(h.id, "sloppod: it conflicts again.".into())
+        .await;
+    let (_, answer) = tried.recv().await.unwrap();
+    answer.send(Ok(())).unwrap();
+}
+
+/// The controls: a wake that fails the same way many times within the hour, as through an outage of the cluster's API,
+/// is still tried, and wakes once that's over; so is one whose failure keeps changing, past the hour.
+#[tokio::test(start_paused = true)]
+async fn a_wake_for_news_that_fails_alike_for_less_than_an_hour_or_otherwise_is_still_tried() {
+    let h = Harness::starting().await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    let mut tried = answered_wakes(&h.hub);
+    let start = tokio::time::Instant::now();
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    let outage = |_| "503 Service Unavailable".to_owned();
+    // Eight tries, the first seven failed, by 45 minutes in.
+    let (_, (_, answer)) =
+        fail_wakes_until(&mut tried, start + Duration::from_secs(45 * 60), outage).await;
+    answer.send(Ok(())).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3600), tried.recv())
+            .await
+            .is_err(),
+        "woken: not tried again"
+    );
+
+    let start = tokio::time::Instant::now();
+    h.hub
+        .notify(h.id, "sloppod: it conflicts again.".into())
+        .await;
+    let (_, (_, answer)) = fail_wakes_until(&mut tried, start + 2 * NEWS_RETRY_SAME_FOR, |n| {
+        format!("no room for its pod ({})", n % 2)
+    })
+    .await;
+    answer.send(Ok(())).unwrap();
+}
+
+/// News to act on whose own wake fails while the last try before giving up runs is tried for, not left with what
+/// that try gave up on.
+#[tokio::test(start_paused = true)]
+async fn a_wake_that_fails_during_the_last_try_is_tried_before_giving_up() {
+    let h = Harness::starting().await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    let mut tried = answered_wakes(&h.hub);
+    let start = tokio::time::Instant::now();
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    let immutable = |_| "volumeClaimTemplates is immutable".to_owned();
+    let (_, (_, last)) = fail_wakes_until(&mut tried, start + NEWS_RETRY_SAME_FOR, immutable).await;
+    h.hub
+        .notify_own_work(h.id, "sloppod: o/r#7 conflicts with its base.".into())
+        .await;
+    let (why, answer) = tried.recv().await.unwrap();
+    assert_eq!(why, WakeFor::OwnWork);
+    answer
+        .send(Err(anyhow::anyhow!("no room for its pod")))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    last.send(Err(anyhow::anyhow!(immutable(0)))).unwrap();
+    let (why, answer) = tried.recv().await.unwrap();
+    assert_eq!(
+        why,
+        WakeFor::OwnWork,
+        "tried again at once, for its own work"
+    );
+    answer.send(Ok(())).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3600), tried.recv())
+            .await
+            .is_err(),
+        "woken: not tried again"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wake_that_fails_while_one_is_tried_again_is_looked_at_before_that_stops() {
+    let h = Harness::starting().await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    let mut tried = answered_wakes(&h.hub);
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    let (why, answer) = tried.recv().await.unwrap();
+    assert_eq!(why, WakeFor::News);
+    answer
+        .send(Err(anyhow::anyhow!("no room for its pod")))
+        .unwrap();
+    let (why, retried) = tried.recv().await.unwrap();
+    assert_eq!(why, WakeFor::News);
+    // While that's tried, news about its own work comes, and its wake fails.
+    h.hub
+        .notify_own_work(h.id, "sloppod: o/r#7 conflicts with its base.".into())
+        .await;
+    let (why, answer) = tried.recv().await.unwrap();
+    assert_eq!(why, WakeFor::OwnWork);
+    answer
+        .send(Err(anyhow::anyhow!("no room for its pod")))
+        .unwrap();
+    // The retry comes to nothing, as for a session held after its autopilot run, which other news doesn't wake.
+    retried.send(Ok(())).unwrap();
+    let (why, answer) = tried.recv().await.unwrap();
+    assert_eq!(
+        why,
+        WakeFor::OwnWork,
+        "tried again at once, for its own work"
+    );
+    answer.send(Ok(())).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3600), tried.recv())
+            .await
+            .is_err(),
+        "woken: not tried again"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_wake_for_news_is_not_tried_again_once_the_agent_is_back() {
+    let h = Harness::starting().await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    let mut tried = failing_wakes(&h.hub, usize::MAX);
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    assert_eq!(tried.recv().await.map(|(_, why)| why), Some(WakeFor::News));
+    // Something else woke it: its agent takes the news.
+    h.hub.attach_agent(h.id, h.agent.clone()).await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3600), tried.recv())
+            .await
+            .is_err(),
+        "its agent is back: not tried again"
+    );
+}
+
+#[tokio::test]
+async fn news_to_act_on_that_came_as_it_parked_wakes_it_once_parked() {
+    // Information only, waiting for the session's next turn, doesn't.
+    let h = Harness::starting().await;
+    let mut woken = wakes(&h.hub);
+    h.hub.notify_info(h.id, "sloppod: merged.".into()).await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), woken.recv())
+            .await
+            .is_err(),
+        "only information: nothing to wake it for"
+    );
+
+    // Told once parking has taken its agent, and before the parked phase is saved, the news finds the session neither
+    // up nor parked: the wake it asks for comes to nothing, as `lifecycle::wake_queued` reads the phase first.
+    let h = Harness::ready().await;
+    let mut woken = wakes(&h.hub);
+    *h.store.gate_phase.lock().unwrap() = Some(Phase::Parked);
+    let parking = tokio::spawn({
+        let hub = h.hub.clone();
+        let id = h.id;
+        async move { hub.park(id, || async { Ok(()) }).await }
+    });
+    h.store.phase_started.notified().await;
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    assert_eq!(woken.recv().await, Some((h.id, WakeFor::News)));
+    *h.store.gate_phase.lock().unwrap() = None;
+    h.store.phases_released.notify_one();
+    parking.await.unwrap().unwrap();
+    // Parked, it's woken for it again.
+    assert_eq!(woken.recv().await, Some((h.id, WakeFor::News)));
 }
 
 fn agent_update(update: Value) -> Value {
@@ -5364,6 +6071,35 @@ async fn a_background_workflow_outlives_its_turn_until_its_notice() {
     }));
     from_agent(&h.hub, h.id, &h.agent, notified).await;
     assert_eq!(h.hub.background_tasks(h.id).await, 0);
+}
+
+#[tokio::test]
+async fn a_background_workflow_holds_off_a_quiet_park_until_its_notice() {
+    let mut h = Harness::ready().await;
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    let update = |update: Value| json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "agent-session", "update": update}});
+    let turn = h.prompt("Run the reviews");
+    let turn_request = h.next().await;
+    let call = update(json!({
+        "sessionUpdate": "tool_call", "toolCallId": "w1", "status": "completed", "rawInput": {"script": "..."},
+        "_meta": {"claudeCode": {"toolName": "Workflow"}},
+    }));
+    from_agent(&h.hub, h.id, &h.agent, call).await;
+    h.respond(&turn_request, json!({"stopReason": "end_turn"}))
+        .await;
+    turn.await.unwrap().unwrap();
+
+    let busy = || async { panic!("parked mid-workflow") };
+    assert!(!h.hub.park_quiet(h.id, busy).await.unwrap());
+    assert!(!h.hub.replace_pod(h.id, busy).await.unwrap());
+    assert!(!h.hub.switch_provider(h.id, busy, busy, busy).await.unwrap());
+
+    let notified = update(json!({
+        "sessionUpdate": "usage_update", "used": 1000, "size": 200000,
+        "_meta": {"_claude/origin": {"kind": "task-notification"}},
+    }));
+    from_agent(&h.hub, h.id, &h.agent, notified).await;
+    assert!(h.hub.park_quiet(h.id, || async { Ok(()) }).await.unwrap());
 }
 
 #[tokio::test]
@@ -6585,7 +7321,7 @@ async fn the_owner_restarts_an_agent_in_its_turn_and_it_carries_on_with_it_told_
     let mut h = Harness::ready().await;
     assert_eq!(
         h.hub.restart_turn(h.id, "restarted".into()).await,
-        Err("no turn is running")
+        Err("no turn is running".into())
     );
     let restarted = |h: &mut Harness| {
         let mut asked = false;
@@ -7185,4 +7921,1135 @@ async fn stop_while_a_first_messages_file_is_written_keeps_it_from_the_agent_and
     assert_eq!(*h.store.cleared_prompts.lock().unwrap(), [h.id]);
     h.respond(&prompt, json!({"stopReason": "end_turn"})).await;
     assert_eq!(follow_up.await.unwrap().unwrap()["stopReason"], "end_turn");
+}
+
+/// A hub that is one of the runtime's replicas (ADR 38), as `replica`, over `store`, with session `id` in it.
+fn replica_hub(store: &Arc<MemoryStore>, replica: Uuid) -> Arc<Hub> {
+    let hub = Arc::new(Hub::new(store.clone()));
+    hub.set_now(START.parse().unwrap());
+    hub.set_replica(replica);
+    hub
+}
+
+fn chunk(text: &str) -> Value {
+    json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
+}
+
+#[tokio::test]
+async fn a_hub_claims_a_session_as_it_first_writes_it() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    store.add_session(SessionRow::for_test(id, "dev"));
+    let a = Uuid::new_v4();
+    let hub = replica_hub(&store, a);
+    hub.record(id, chunk("hi")).await;
+    assert_eq!(store.owners.lock().unwrap()[&id], (Some(a), 1));
+    // Its later writes go under the lease it has.
+    hub.save_phase(id, Phase::Idle).await.unwrap();
+    hub.record(id, chunk(" there")).await;
+    assert_eq!(store.owners.lock().unwrap()[&id], (Some(a), 1));
+    assert_eq!(store.updates(id).len(), 2);
+}
+
+#[tokio::test]
+async fn a_write_under_a_lease_another_replica_took_drops_the_session() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    store.add_session(SessionRow::for_test(id, "dev"));
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let hub = replica_hub(&store, a);
+    hub.claim(id).await.unwrap();
+    let (tx, _to_agent) = mpsc::unbounded_channel();
+    let agent = Arc::new(AgentConn::new(tx));
+    hub.attach_agent(id, agent.clone()).await;
+    let mut ui = hub.subscribe(id);
+    hub.record(id, chunk("mine")).await;
+    assert!(matches!(
+        ui.recv().await,
+        Ok(UiEvent::Notification { seq: Some(1), .. })
+    ));
+
+    // Another replica takes the session over, as one whose supervisor linked there would.
+    assert_eq!(store.take_over_session(id, b).await.unwrap(), Some(2));
+    hub.record(id, chunk("not mine")).await;
+    assert_eq!(
+        store.updates(id).len(),
+        1,
+        "nothing is written under the stale lease"
+    );
+    assert_eq!(hub.entries(), 0, "the session is dropped here");
+    // Its UIs' stream ends, and its link is dropped, so its supervisor connects again.
+    let ended = tokio::time::timeout(Duration::from_secs(5), ui.recv())
+        .await
+        .unwrap();
+    assert!(matches!(
+        ended,
+        Err(tokio::sync::broadcast::error::RecvError::Closed)
+    ));
+    tokio::time::timeout(Duration::from_secs(5), agent.link_dropped())
+        .await
+        .unwrap();
+    assert!(agent.is_closed());
+
+    // A write doesn't take it back before what it left is loaded; its supervisor linking again does, as the only
+    // runtime would, since nothing forwards to the owner yet.
+    assert!(hub.save_phase(id, Phase::Idle).await.is_err());
+    hub.claim(id).await.unwrap();
+    hub.save_phase(id, Phase::Idle).await.unwrap();
+    assert_eq!(store.owners.lock().unwrap()[&id], (Some(a), 3));
+}
+
+#[tokio::test]
+async fn a_queue_and_a_phase_written_under_a_stale_lease_are_not_kept() {
+    let h = Harness::ready().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    // The harness's hub isn't a replica; this one is, over the same store.
+    let hub = replica_hub(&h.store, a);
+    hub.claim(h.id).await.unwrap();
+    h.store.take_over_session(h.id, b).await.unwrap();
+    assert!(hub.save_phase(h.id, Phase::Parked).await.is_err());
+    assert_ne!(
+        h.store.get_session(h.id).await.unwrap().unwrap().phase(),
+        Phase::Parked
+    );
+    // A notice queued for its absent agent isn't kept either: the queue the store has stays the new owner's.
+    let hub = replica_hub(&h.store, a);
+    hub.claim(h.id).await.unwrap();
+    h.store.take_over_session(h.id, b).await.unwrap();
+    hub.notify_info(h.id, "news".into()).await;
+    assert!(h.store.queues().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn claiming_a_session_loads_what_it_left_in_the_store() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let mut row = SessionRow::for_test(id, "dev");
+    row.phase = Phase::Parked;
+    store.add_session(row);
+    let queued = json!({"id": Uuid::new_v4(), "blocks": [{"type": "text", "text": "left behind"}]});
+    store.save_queue(id, &[queued], None).await.unwrap();
+    store
+        .save_question(
+            id,
+            Uuid::new_v4(),
+            &json!([{"question": "Which?", "options": [{"label": "A"}, {"label": "B"}]}]),
+        )
+        .await
+        .unwrap();
+    let woken = Arc::new(std::sync::Mutex::new(0));
+    let hub = replica_hub(&store, Uuid::new_v4());
+    {
+        let woken = woken.clone();
+        hub.set_waker(Arc::new(move |_, _| {
+            *woken.lock().unwrap() += 1;
+            Box::pin(async { Ok(()) })
+        }));
+    }
+    hub.claim(id).await.unwrap();
+    let replay = hub.replay(id).await.unwrap();
+    assert_eq!(
+        replay.queue["params"]["messages"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(replay.permissions.len(), 1, "its question is asked again");
+    assert_eq!(
+        *woken.lock().unwrap(),
+        1,
+        "a parked session is woken for its queue"
+    );
+
+    // Claimed again by the entry that holds it, it loads nothing twice.
+    hub.claim(id).await.unwrap();
+    let replay = hub.replay(id).await.unwrap();
+    assert_eq!(
+        replay.queue["params"]["messages"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(replay.permissions.len(), 1);
+}
+
+#[tokio::test]
+async fn a_dropped_quiet_session_releases_its_lease() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    store.add_session(SessionRow::for_test(id, "dev"));
+    let a = Uuid::new_v4();
+    let hub = replica_hub(&store, a);
+    hub.save_phase(id, Phase::Idle).await.unwrap();
+    assert_eq!(hub.drop_quiet(Duration::ZERO), 1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.owners.lock().unwrap()[&id].0.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // The next entry claims it afresh.
+    hub.save_phase(id, Phase::Idle).await.unwrap();
+    assert_eq!(store.owners.lock().unwrap()[&id], (Some(a), 2));
+}
+
+/// A replica hub with session `id` claimed and a news notice kept in its queue, its agent linked but not up.
+async fn claimed_with_a_queue(store: &Arc<MemoryStore>, id: Uuid) -> (Arc<Hub>, Arc<AgentConn>) {
+    store.add_session(SessionRow::for_test(id, "dev"));
+    let hub = replica_hub(store, Uuid::new_v4());
+    hub.set_waker(Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    hub.claim(id).await.unwrap();
+    let (tx, _to_agent) = mpsc::unbounded_channel();
+    let agent = Arc::new(AgentConn::new(tx));
+    hub.attach_agent(id, agent.clone()).await;
+    hub.notify(id, "news".into()).await;
+    assert_eq!(store.queues().await.unwrap().len(), 1);
+    (hub, agent)
+}
+
+#[tokio::test]
+async fn an_entry_made_after_its_session_was_dropped_loads_it_before_writing() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let (hub, _agent) = claimed_with_a_queue(&store, id).await;
+    let kept = store.queues().await.unwrap();
+    store.take_over_session(id, Uuid::new_v4()).await.unwrap();
+    hub.record(id, chunk("stale")).await;
+    assert_eq!(hub.entries(), 0);
+    // A UI following it makes an entry, which doesn't claim the session by writing over what it left.
+    let _ui = hub.subscribe(id);
+    hub.notify(id, "more news".into()).await;
+    assert_eq!(store.queues().await.unwrap(), kept);
+    // A link claims it, and its entry loads what it left, ahead of what came since.
+    hub.claim(id).await.unwrap();
+    hub.notify(id, "later news".into()).await;
+    let kept_now = store.queues().await.unwrap();
+    assert_eq!(
+        kept_now[0].1.len(),
+        kept[0].1.len() + 2,
+        "what it left, what came since and the latest"
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_whose_admission_finds_the_lease_lost_is_refused_and_not_logged() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    store.add_session(SessionRow::for_test(id, "dev"));
+    let hub = replica_hub(&store, Uuid::new_v4());
+    hub.set_waker(Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    hub.claim(id).await.unwrap();
+    store.take_over_session(id, Uuid::new_v4()).await.unwrap();
+    let message = Uuid::new_v4();
+    let prompt = json!({"sessionId": id, "prompt": [{"type": "text", "text": "hello"}], "_meta": {"sloppod": {"messageId": message}}});
+    let refused = hub.prompt(id, prompt).await;
+    assert!(refused.is_err());
+    assert!(!store.has_message(id, message).await.unwrap());
+    assert!(store.queues().await.unwrap().is_empty());
+}
+#[tokio::test]
+async fn a_hub_that_steps_down_writes_nothing_until_it_recovers_and_keeps_what_it_held() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let (hub, agent) = claimed_with_a_queue(&store, id).await;
+    let kept = store.queues().await.unwrap();
+    let mut ui = hub.subscribe(id);
+    assert_eq!(hub.step_down(), 1);
+    // Its link is dropped and its UIs' streams end.
+    tokio::time::timeout(Duration::from_secs(5), agent.link_dropped())
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), ui.recv())
+        .await
+        .unwrap();
+    assert!(matches!(
+        ended,
+        Err(tokio::sync::broadcast::error::RecvError::Closed)
+    ));
+    // The dropped link's handler cleans up as for any link that goes.
+    hub.detach_agent(id, &agent).await;
+    // Nothing claims or writes the session meanwhile: not a link, nor a write.
+    assert!(hub.claim(id).await.is_err());
+    hub.record(id, chunk("late")).await;
+    assert!(store.updates(id).iter().all(|u| u != &chunk("late")));
+    assert_eq!(
+        store.queues().await.unwrap(),
+        kept,
+        "what it left stays as it was"
+    );
+
+    hub.recover().await;
+    // The entry kept its queue: a notice after it queues behind it.
+    hub.notify(id, "more news".into()).await;
+    assert_eq!(store.queues().await.unwrap()[0].1.len(), 2);
+    assert_eq!(
+        store.owners.lock().unwrap()[&id].1,
+        2,
+        "claimed again, as nobody claimed it since"
+    );
+}
+
+#[tokio::test]
+async fn a_reconnect_and_a_second_claim_together_load_a_dropped_session_once() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let (hub, _agent) = claimed_with_a_queue(&store, id).await;
+    let kept = store.queues().await.unwrap();
+    store.take_over_session(id, Uuid::new_v4()).await.unwrap();
+    hub.record(id, chunk("stale")).await;
+    assert_eq!(hub.entries(), 0);
+    let (first, second) = tokio::join!(hub.claim(id), hub.claim(id));
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(
+        store.queues().await.unwrap(),
+        kept,
+        "loaded once, not twice"
+    );
+}
+
+#[tokio::test]
+async fn a_hub_that_recovers_after_another_replica_took_a_session_writes_nothing_over_it() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let (hub, _agent) = claimed_with_a_queue(&store, id).await;
+    hub.step_down();
+    // Meanwhile another replica takes the session and keeps a queue of its own.
+    store.take_over_session(id, Uuid::new_v4()).await.unwrap();
+    let theirs = vec![json!({"id": null, "blocks": [{"type": "text", "text": "theirs"}]})];
+    store.save_queue(id, &theirs, None).await.unwrap();
+    hub.recover().await;
+    // Its next write finds the lease stale: the entry goes, and what the other replica kept stays.
+    hub.notify(id, "stale news".into()).await;
+    assert_eq!(store.queues().await.unwrap(), [(id, theirs)]);
+}
+
+#[tokio::test]
+async fn a_hub_whose_leases_lapsed_while_it_was_stepped_down_keeps_its_sessions_when_nobody_took_them()
+ {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let (hub, _agent) = claimed_with_a_queue(&store, id).await;
+    let replica = store.owners.lock().unwrap()[&id].0;
+    hub.step_down();
+    // Its heartbeat came back late, which dropped its leases.
+    store.owners.lock().unwrap().get_mut(&id).unwrap().0 = None;
+    hub.recover().await;
+    assert_eq!(store.owners.lock().unwrap()[&id], (replica, 2));
+    hub.notify(id, "more news".into()).await;
+    assert_eq!(
+        store.queues().await.unwrap()[0].1.len(),
+        2,
+        "it kept its queue"
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_while_the_hub_is_stepped_down_is_refused_and_not_kept() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let (hub, _agent) = claimed_with_a_queue(&store, id).await;
+    hub.step_down();
+    let prompt = json!({"sessionId": id, "prompt": [{"type": "text", "text": "hello"}]});
+    assert!(hub.prompt(id, prompt).await.is_err());
+    hub.recover().await;
+    hub.notify(id, "more news".into()).await;
+    assert_eq!(
+        store.queues().await.unwrap()[0].1.len(),
+        2,
+        "the refused prompt isn't queued"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_claim_after_a_step_down_is_tried_again_before_the_next_write() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let (hub, _agent) = claimed_with_a_queue(&store, id).await;
+    let replica = store.owners.lock().unwrap()[&id].0;
+    hub.step_down();
+    // Its heartbeat came back late, which dropped its leases, and the database fails its claims for a while.
+    store.owners.lock().unwrap().get_mut(&id).unwrap().0 = None;
+    store
+        .fail_reclaims
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    hub.recover().await;
+    store
+        .fail_reclaims
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    hub.notify(id, "more news".into()).await;
+    assert_eq!(store.owners.lock().unwrap()[&id], (replica, 2));
+    assert_eq!(hub.entries(), 1, "the entry stays");
+    assert_eq!(
+        store.queues().await.unwrap()[0].1.len(),
+        2,
+        "it kept its queue, and the notice queued behind it"
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_to_an_unclaimed_session_while_the_hub_is_stepped_down_is_refused_and_not_kept() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    store.add_session(SessionRow::for_test(id, "dev"));
+    let hub = replica_hub(&store, Uuid::new_v4());
+    hub.set_waker(Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    hub.step_down();
+    let prompt = json!({"sessionId": id, "prompt": [{"type": "text", "text": "hello"}]});
+    assert!(hub.prompt(id, prompt).await.is_err());
+    hub.recover().await;
+    hub.notify(id, "news".into()).await;
+    assert_eq!(
+        store.queues().await.unwrap()[0].1.len(),
+        1,
+        "the refused prompt isn't queued in memory either"
+    );
+}
+
+/// A peer link that only carries calls, made by `F`.
+struct Calls<F>(F);
+
+impl<F> crate::handle::PeerLink for Calls<F>
+where
+    F: Fn(
+            crate::handle::Peer,
+            Uuid,
+            crate::handle::Call,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, RpcError>> + Send>>
+        + Send
+        + Sync,
+{
+    fn call(
+        &self,
+        peer: crate::handle::Peer,
+        session: Uuid,
+        call: crate::handle::Call,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, RpcError>> + Send>> {
+        (self.0)(peer, session, call)
+    }
+
+    fn subscribe(
+        &self,
+        _: crate::handle::Peer,
+        _: Uuid,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<crate::handle::Subscription, RpcError>> + Send>,
+    > {
+        Box::pin(async { Err(RpcError::internal(anyhow::anyhow!("no subscriptions here"))) })
+    }
+}
+
+/// Hub `edge` sends calls on sessions another replica owns to `owner`, as the peer link does (ADR 38).
+fn linked(edge: &Arc<Hub>, owner: &Arc<Hub>) {
+    let owner = Arc::downgrade(owner);
+    edge.set_peers(Arc::new(Calls(move |_, id, call| {
+        let owner = owner.upgrade().expect("owner");
+        Box::pin(async move { owner.serve(id, call).await })
+            as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
+    })));
+}
+
+#[tokio::test]
+async fn the_owner_restarts_an_agent_in_its_turn_asked_on_another_replica() {
+    let mut h = Harness::ready().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    h.hub.set_replica(a);
+    h.hub.claim(h.id).await.unwrap();
+    let edge = replica_hub(&h.store, b);
+    linked(&edge, &h.hub);
+    let turn = h.prompt("Build it");
+    h.next().await;
+    h.agent.allow_restart();
+    h.agent.allow_restart_in_turn();
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    h.hub.set_now(
+        START.parse::<chrono::DateTime<chrono::Utc>>().unwrap() + chrono::TimeDelta::seconds(30),
+    );
+
+    // The edge has no turn of the session's; the owner, which has, restarts its agent.
+    assert_eq!(edge.restart_turn(h.id, "restarted".into()).await, Ok(()));
+    let mut asked = false;
+    while let Ok(message) = h.to_agent.try_recv() {
+        asked |= matches!(message, ToSupervisor::RestartInTurn);
+    }
+    assert!(
+        asked,
+        "the owner's supervisor wasn't asked to restart the agent"
+    );
+    assert_eq!(edge.entries(), 0, "the edge holds nothing of the session");
+    drop(turn);
+}
+
+#[tokio::test]
+async fn a_call_that_comes_while_a_claim_loads_the_session_waits_for_the_load() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    store.add_session(SessionRow::for_test(id, "dev"));
+    // The replica that held it last kept a message, which loading it wakes the session for.
+    store.queues.lock().unwrap().insert(
+        id,
+        vec![json!({"id": Uuid::new_v4(), "blocks": [{"type": "text", "text": "Kept elsewhere"}], "notice": false, "seq": 1})],
+    );
+    let hub = replica_hub(&store, Uuid::new_v4());
+    hub.set_peers(Arc::new(Calls(|_, _, _| {
+        Box::pin(async {
+            panic!("nobody else owns the session");
+            #[allow(unreachable_code)]
+            Ok(Value::Null)
+        }) as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
+    })));
+    let (reached, release) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let (r, l) = (reached.clone(), release.clone());
+    hub.set_waker(Arc::new(move |_, why| {
+        let (r, l) = (r.clone(), l.clone());
+        Box::pin(async move {
+            // Only the load's wake for the message it put back is held up.
+            if why == WakeFor::Message {
+                r.notify_one();
+                l.notified().await;
+            }
+            Ok(())
+        })
+    }));
+
+    let first = tokio::spawn({
+        let hub = hub.clone();
+        async move { hub.notify(id, "sloppod: first".into()).await }
+    });
+    reached.notified().await;
+    let second = tokio::spawn({
+        let hub = hub.clone();
+        async move { hub.notify_info(id, "sloppod: second".into()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!second.is_finished(), "a call ran before the load ended");
+    release.notify_one();
+    assert!(first.await.unwrap());
+    assert!(
+        second.await.unwrap(),
+        "the second call's notice wasn't kept"
+    );
+
+    let kept: Vec<String> = store.queues.lock().unwrap()[&id]
+        .iter()
+        .map(|q| {
+            q["blocks"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(kept.len(), 3, "{kept:?}");
+    assert_eq!(
+        kept.iter().filter(|t| t.contains("second")).count(),
+        1,
+        "{kept:?}"
+    );
+    assert_eq!(
+        kept.iter().filter(|t| t.contains("Kept elsewhere")).count(),
+        1,
+        "{kept:?}"
+    );
+}
+
+/// The jobs that decide from sessions' live state go over the sessions their replica owns (ADR 38's class 1): not
+/// another replica's, nor one nobody owns; a hub that is no replica owns them all, as one runtime does.
+#[tokio::test]
+async fn a_job_goes_over_only_the_sessions_its_replica_owns() {
+    let store = Arc::new(MemoryStore::default());
+    let [mine, theirs, nobodys] = [(); 3].map(|_| {
+        let id = Uuid::new_v4();
+        store.add_session(SessionRow::for_test(id, "dev"));
+        id
+    });
+    let a = replica_hub(&store, Uuid::new_v4());
+    let b = replica_hub(&store, Uuid::new_v4());
+    a.claim(mine).await.unwrap();
+    b.claim(theirs).await.unwrap();
+
+    let all = vec![mine, theirs, nobodys];
+    assert_eq!(a.owned(all.clone(), |s| *s).await, [mine]);
+    assert_eq!(b.owned(all.clone(), |s| *s).await, [theirs]);
+    assert_eq!(a.entries(), 1, "looking holds nothing of the others");
+    let single = Arc::new(Hub::new(store.clone()));
+    assert_eq!(single.owned(all.clone(), |s| *s).await, all);
+
+    // Taken over by another replica, it's that one's once this one finds out, as its next write does.
+    b.claim(mine).await.unwrap();
+    a.set_phase(mine, Phase::Idle).await;
+    assert!(!a.owns(mine).await);
+    assert_eq!(b.owned(all, |s| *s).await, [mine, theirs]);
+}
+
+/// The sweep claims a session nobody owns (ADR 38's class 2), loading what it left, such as its wait for its usage
+/// limit; another replica's it leaves alone, holding nothing of it.
+#[tokio::test]
+async fn the_sweep_claims_a_session_nobody_owns_and_loads_what_it_left() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let until: chrono::DateTime<chrono::Utc> = "2026-10-27T20:00:00Z".parse().unwrap();
+    let mut row = SessionRow::for_test(id, "dev");
+    row.limited_until = Some(until);
+    store.add_session(row);
+    // Released by the replica that held it last.
+    store.owners.lock().unwrap().insert(id, (None, 3));
+    let (a, b) = (
+        replica_hub(&store, Uuid::new_v4()),
+        replica_hub(&store, Uuid::new_v4()),
+    );
+
+    assert!(a.claim_unowned(id).await.unwrap());
+    assert!(a.owns(id).await);
+    assert_eq!(a.limited_until(id).await, Some(until));
+    assert!(a.claim_unowned(id).await.unwrap(), "its own already");
+
+    assert!(
+        !b.claim_unowned(id).await.unwrap(),
+        "another replica owns it"
+    );
+    assert!(!b.owns(id).await);
+    assert_eq!(b.entries(), 0);
+}
+
+/// A wait for a usage limit carries on only where the session is owned (ADR 38): a replica that lost the session
+/// leaves the reset to the one that claimed it, which loaded the wait.
+#[tokio::test(start_paused = true)]
+async fn a_usage_limit_resets_only_on_the_replica_that_owns_the_session() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    let until =
+        START.parse::<chrono::DateTime<chrono::Utc>>().unwrap() + chrono::TimeDelta::seconds(60);
+    let mut row = SessionRow::for_test(id, "dev");
+    row.limited_until = Some(until);
+    store.add_session(row);
+    let a = replica_hub(&store, Uuid::new_v4());
+    a.claim(id).await.unwrap();
+    // Another replica takes it over, and `a` finds out at its next write.
+    let b = replica_hub(&store, Uuid::new_v4());
+    b.claim(id).await.unwrap();
+    a.set_phase(id, Phase::Idle).await;
+    assert_eq!(a.entries(), 0);
+
+    tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+    assert_eq!(
+        a.entries(),
+        0,
+        "the replica that lost it carried the wait on"
+    );
+    assert_eq!(b.limited_until(id).await, None, "the owner carried it on");
+}
+
+/// A claim whose load fails lets the lease go (ADR 38), so the next sweep, here or on another replica, claims and loads
+/// the session again rather than finding it owned and passing it by.
+#[tokio::test]
+async fn a_claim_whose_load_fails_lets_the_session_go() {
+    let store = Arc::new(MemoryStore::default());
+    let id = Uuid::new_v4();
+    store.add_session(SessionRow::for_test(id, "dev"));
+    store.owners.lock().unwrap().insert(id, (None, 3));
+    let a = replica_hub(&store, Uuid::new_v4());
+    store
+        .fail_reading_questions
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(a.claim_unowned(id).await.is_err());
+    assert_eq!(store.owners.lock().unwrap()[&id].0, None, "released");
+    assert!(!a.owns(id).await);
+    assert_eq!(a.entries(), 0);
+
+    store
+        .fail_reading_questions
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(a.claim_unowned(id).await.unwrap());
+    assert!(a.owns(id).await);
+}
+
+#[tokio::test]
+async fn a_hand_off_waits_for_a_turn_answered_on_the_old_link_to_let_go_of_what_it_carried() {
+    let mut h = Harness::starting().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    h.hub.set_replica(a);
+    h.store.replicas.lock().unwrap().extend([a, b]);
+    h.agent.allow_redirect();
+    h.agent.set_up();
+    h.agent.set_attachable();
+    h.hub.claim(h.id).await.unwrap();
+    h.agent_ready().await;
+    let turn = h.prompt("Once only");
+    let request = h.next().await;
+    assert_eq!(prompt_text(&request), ["Once only"]);
+
+    h.hub.answer_gate.on.store(true, Ordering::SeqCst);
+    h.hub.drain();
+    let handing = {
+        let hub = h.hub.clone();
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + Duration::from_secs(20);
+            hub.hand_off_all(|_| Some("http://b".into()), until).await
+        })
+    };
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), h.to_agent.recv())
+            .await
+            .expect("the supervisor was sent no redirect")
+            .expect("the link closed");
+        if matches!(message, ToSupervisor::Redirect { .. }) {
+            break;
+        }
+    }
+    // The agent answered the turn just before the supervisor read the redirect, and the link closes straight after,
+    // before the turn has stored how it ended.
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    h.hub.answer_gate.reached.notified().await;
+    h.hub.answer_gate.on.store(false, Ordering::SeqCst);
+    h.drop_link().await;
+    drop(crate::agent::LinkOver(h.agent.clone()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!handing.is_finished(), "the hand-off waits for the turn");
+    assert_eq!(h.store.owners.lock().unwrap()[&h.id].0, Some(a));
+
+    h.hub.answer_gate.released.notify_one();
+    let handed = handing.await.unwrap();
+    assert_eq!(handed.handed, 1);
+    assert_eq!(h.store.owners.lock().unwrap()[&h.id].0, Some(b));
+    // Nothing is kept for the next owner to send the agent again: its supervisor has no request open for it.
+    assert!(kept_texts(&h).await.is_empty());
+    assert_eq!(turn.await.unwrap().unwrap()["stopReason"], "end_turn");
+}
+
+#[tokio::test]
+async fn a_hand_off_keeps_a_session_whose_answered_turn_is_slow_to_store_its_end() {
+    let mut h = Harness::starting().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    h.hub.set_replica(a);
+    h.store.replicas.lock().unwrap().extend([a, b]);
+    h.agent.allow_redirect();
+    h.agent.set_up();
+    h.agent.set_attachable();
+    h.hub.claim(h.id).await.unwrap();
+    h.agent_ready().await;
+    let turn = h.prompt("Once only");
+    let request = h.next().await;
+
+    h.hub.answer_gate.on.store(true, Ordering::SeqCst);
+    h.hub.drain();
+    let handing = {
+        let hub = h.hub.clone();
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + Duration::from_secs(20);
+            hub.hand_off_all(|_| Some("http://b".into()), until).await
+        })
+    };
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), h.to_agent.recv())
+            .await
+            .expect("the supervisor was sent no redirect")
+            .expect("the link closed");
+        if matches!(message, ToSupervisor::Redirect { .. }) {
+            break;
+        }
+    }
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    h.hub.answer_gate.reached.notified().await;
+    h.hub.answer_gate.on.store(false, Ordering::SeqCst);
+    h.drop_link().await;
+    drop(crate::agent::LinkOver(h.agent.clone()));
+    // The turn doesn't store its end in time: the session stays, under the lease it had.
+    let handed = handing.await.unwrap();
+    assert_eq!((handed.handed, handed.kept), (0, 1));
+    assert_eq!(h.store.owners.lock().unwrap()[&h.id].0, Some(a));
+    // And the turn lets go of what it carried under it once it does, leaving nothing to run again.
+    h.hub.answer_gate.released.notify_one();
+    assert_eq!(turn.await.unwrap().unwrap()["stopReason"], "end_turn");
+    assert!(kept_texts(&h).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_hand_off_waits_for_a_steer_answered_on_the_old_link_to_let_go_of_what_it_carried() {
+    let mut h = Harness::starting().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    h.hub.set_replica(a);
+    h.store.replicas.lock().unwrap().extend([a, b]);
+    h.agent.allow_redirect();
+    h.agent.set_up();
+    h.agent.set_attachable();
+    h.hub.claim(h.id).await.unwrap();
+    h.agent_ready().await;
+    let first = h.prompt("First");
+    let first_request = h.next().await;
+    let _second = h.prompt("Steered in");
+    let queued = wait_for_queue(&h, 1).await;
+    let (hub, id) = (h.hub.clone(), h.id);
+    let qid = queued[0].clone();
+    let _steer = tokio::spawn(async move { hub.steer_queued(id, json!({"id": qid})).await });
+    let steering = h.next().await;
+    assert_eq!(steering["method"], "_session/steering");
+    // The turn it was steered into ends first, so only the steer is left to settle.
+    h.respond(&first_request, json!({"stopReason": "end_turn"}))
+        .await;
+    first.await.unwrap().unwrap();
+
+    h.hub.answer_gate.on.store(true, Ordering::SeqCst);
+    h.hub.drain();
+    let handing = {
+        let hub = h.hub.clone();
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + Duration::from_secs(20);
+            hub.hand_off_all(|_| Some("http://b".into()), until).await
+        })
+    };
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), h.to_agent.recv())
+            .await
+            .expect("the supervisor was sent no redirect")
+            .expect("the link closed");
+        if matches!(message, ToSupervisor::Redirect { .. }) {
+            break;
+        }
+    }
+    // The agent took the steer just before the supervisor read the redirect, and the link closes straight after.
+    h.respond(&steering, json!({"outcome": "injected"})).await;
+    h.hub.answer_gate.reached.notified().await;
+    h.hub.answer_gate.on.store(false, Ordering::SeqCst);
+    h.drop_link().await;
+    drop(crate::agent::LinkOver(h.agent.clone()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!handing.is_finished(), "the hand-off waits for the steer");
+
+    h.hub.answer_gate.released.notify_one();
+    let handed = handing.await.unwrap();
+    assert_eq!(handed.handed, 1);
+    assert!(kept_texts(&h).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_hand_off_ends_the_agents_work_without_a_prompt_here() {
+    let mut h = Harness::starting().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    h.hub.set_replica(a);
+    h.store.replicas.lock().unwrap().extend([a, b]);
+    h.agent.allow_redirect();
+    h.agent.set_up();
+    h.agent.set_attachable();
+    h.hub.claim(h.id).await.unwrap();
+    h.agent_ready().await;
+    let (traces, exporter) = crate::traces::Traces::in_memory();
+    h.hub.set_traces(traces);
+    let say = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "On it."}});
+    from_agent(&h.hub, h.id, &h.agent, agent_update(say)).await;
+
+    h.hub.drain();
+    let handing = {
+        let hub = h.hub.clone();
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + Duration::from_secs(20);
+            hub.hand_off_all(|_| Some("http://b".into()), until).await
+        })
+    };
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), h.to_agent.recv())
+            .await
+            .expect("the supervisor was sent no redirect")
+            .expect("the link closed");
+        if matches!(message, ToSupervisor::Redirect { .. }) {
+            break;
+        }
+    }
+    h.drop_link().await;
+    drop(crate::agent::LinkOver(h.agent.clone()));
+    assert_eq!(handing.await.unwrap().handed, 1);
+    let background = background_spans(&exporter).await;
+    assert_eq!(background.len(), 1);
+    assert!(
+        background[0]
+            .attributes
+            .contains(&opentelemetry::KeyValue::new(
+                "sloppod.agent.background.end",
+                "handed_off"
+            ))
+    );
+}
+
+#[tokio::test]
+async fn a_session_whose_state_is_busy_holds_up_no_other_sessions_hand_off() {
+    let store = Arc::new(MemoryStore::default());
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    store.replicas.lock().unwrap().extend([a, b]);
+    let hub = replica_hub(&store, a);
+    let (busy, free) = (Uuid::new_v4(), Uuid::new_v4());
+    for id in [busy, free] {
+        store.add_session(SessionRow::for_test(id, "dev"));
+        hub.claim(id).await.unwrap();
+    }
+    // Something holds one session's state through the deadline.
+    let _held = hub.live(busy).hold_state().await;
+    hub.drain();
+    let until = tokio::time::Instant::now() + Duration::from_millis(300);
+    let handed = hub.hand_off_all(|_| Some("http://b".into()), until).await;
+    assert_eq!((handed.released, handed.kept), (1, 1));
+    assert_eq!(store.owners.lock().unwrap()[&free].0, None, "released");
+    assert_eq!(store.owners.lock().unwrap()[&busy].0, Some(a), "kept");
+}
+
+#[tokio::test]
+async fn a_hand_off_keeps_a_session_whose_old_link_is_still_busy() {
+    let h = Harness::starting().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    h.hub.set_replica(a);
+    h.store.replicas.lock().unwrap().extend([a, b]);
+    h.agent.allow_redirect();
+    h.agent.set_up();
+    h.agent.set_attachable();
+    h.hub.claim(h.id).await.unwrap();
+    h.agent_ready().await;
+    h.hub.drain();
+    // The old link's handler never finishes: it may be writing what the supervisor sent before the redirect.
+    let until = tokio::time::Instant::now() + Duration::from_secs(20);
+    let handed = h.hub.hand_off_all(|_| Some("http://b".into()), until).await;
+    assert_eq!((handed.handed, handed.kept), (0, 1));
+    assert!(h.agent.is_closed(), "the link is dropped");
+    assert_eq!(
+        h.store.owners.lock().unwrap()[&h.id].0,
+        Some(a),
+        "the lease stays"
+    );
+}
+
+#[tokio::test]
+async fn a_hand_off_keeps_a_session_whose_agent_is_still_starting() {
+    let mut h = Harness::starting().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    h.hub.set_replica(a);
+    h.store.replicas.lock().unwrap().extend([a, b]);
+    h.agent.allow_redirect();
+    // The supervisor started the agent, which the runtime is still initializing: it hasn't been sent `AgentReady`, so
+    // a redirected supervisor would start the agent over.
+    h.agent.set_up();
+    h.hub.claim(h.id).await.unwrap();
+    h.hub.drain();
+    let until = tokio::time::Instant::now() + Duration::from_secs(20);
+    let handed = h.hub.hand_off_all(|_| Some("http://b".into()), until).await;
+    assert_eq!((handed.handed, handed.kept), (0, 1));
+    while let Ok(sent) = h.to_agent.try_recv() {
+        assert!(
+            !matches!(sent, ToSupervisor::Redirect { .. }),
+            "no redirect"
+        );
+    }
+    assert!(!h.agent.is_closed(), "the link stays");
+
+    // Once `AgentReady` is queued, a redirect comes behind it.
+    h.agent.ready(AgentReady {
+        agent_session_id: "agent-session".into(),
+        capabilities: json!({}),
+        mcp_servers: None,
+        missing: Vec::new(),
+    });
+    assert!(h.agent.attachable());
+    assert!(h.agent.redirect("http://b".into()));
+    assert!(matches!(
+        h.to_agent.try_recv(),
+        Ok(ToSupervisor::AgentReady(_))
+    ));
+    assert!(matches!(
+        h.to_agent.try_recv(),
+        Ok(ToSupervisor::Redirect { .. })
+    ));
+}
+
+#[tokio::test]
+async fn nothing_is_sent_on_a_link_after_its_redirect() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let agent = AgentConn::new(tx);
+    agent.allow_redirect();
+    assert!(agent.redirect("http://b".into()));
+    assert!(agent.redirected());
+    assert!(matches!(rx.try_recv(), Ok(ToSupervisor::Redirect { .. })));
+    // Refused rather than queued behind the redirect, where the link's writer would drop it: a request is answered at
+    // once as on a link that went.
+    assert!(!agent.notify("session/cancel", json!({})));
+    let (_, answer) = agent.send_request("session/prompt", json!({}));
+    assert!(answer.await.unwrap_err().is_disconnected());
+    let ran = agent
+        .run(
+            vec!["true".into()],
+            Vec::new(),
+            String::new(),
+            Duration::from_secs(1),
+        )
+        .await;
+    assert!(ran.is_err());
+    assert!(rx.try_recv().is_err(), "nothing queued after the redirect");
+}
+
+/// An enforcer that records what each write did, in order, by any replica.
+#[derive(Default)]
+struct Recording(std::sync::Mutex<Vec<&'static str>>);
+
+#[async_trait::async_trait]
+impl sloppod_contracts::Enforcer for Recording {
+    fn manifest(&self) -> sloppod_contracts::Manifest {
+        sloppod_contracts::Manifest::builtin("recording")
+    }
+
+    async fn apply(&self, _: &sloppod_contracts::EgressSpec) -> sloppod_contracts::Result<()> {
+        self.0.lock().unwrap().push("apply");
+        Ok(())
+    }
+
+    async fn release(
+        &self,
+        _: &str,
+        _: &std::collections::BTreeMap<String, String>,
+    ) -> sloppod_contracts::Result<()> {
+        self.0.lock().unwrap().push("release");
+        Ok(())
+    }
+
+    async fn remove(&self, _: &str) -> sloppod_contracts::Result<()> {
+        self.0.lock().unwrap().push("remove");
+        Ok(())
+    }
+}
+
+/// Two replicas' hubs on one database, each with its own transition locks, and a parked session.
+async fn two_replicas(db: &sqlx::PgPool) -> (Arc<Hub>, Arc<Hub>, Uuid) {
+    let id = sloppod_db::test_util::session(db, "dev").await;
+    sloppod_db::db::set_phase(db, id, Phase::Parked)
+        .await
+        .unwrap();
+    let hub = || Arc::new(Hub::new(Arc::new(sloppod_db::store::PgStore(db.clone()))));
+    (hub(), hub(), id)
+}
+
+/// Wakes the session on `hub`, placing it as the runtime does: its egress applied, then its pod.
+fn wake_applying(hub: &Arc<Hub>, enforcer: &Arc<Recording>, id: Uuid) -> JoinHandle<()> {
+    let (hub, enforcer) = (hub.clone(), enforcer.clone());
+    tokio::spawn(async move {
+        let placing = hub.clone();
+        hub.wake(id, || async move {
+            let spec = |row: SessionRow| async move { Ok(egress_spec(&row)) };
+            assert!(placing.apply_egress(id, &*enforcer, spec).await?);
+            Ok(())
+        })
+        .await
+        .unwrap()
+    })
+}
+
+/// Waits, up to a few seconds, until a connection to the test's database waits for an advisory lock.
+async fn waiting_for_a_lock(db: &sqlx::PgPool) {
+    let waiting = async {
+        loop {
+            let (n,): (i64,) = sqlx::query_as(
+                "select count(*) from pg_locks where locktype = 'advisory' and not granted \
+                 and database = (select oid from pg_database where datname = current_database())",
+            )
+            .fetch_one(db)
+            .await
+            .unwrap();
+            if n > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("nothing waited for the egress lock");
+}
+
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn a_wake_on_another_replica_decides_on_what_a_sweep_left(db: sqlx::PgPool) {
+    let (waking, sweeping, id) = two_replicas(&db).await;
+    let (read, go_on) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let archive = tokio::spawn({
+        let (db, read, go_on) = (db.clone(), read.clone(), go_on.clone());
+        async move {
+            sweeping
+                .while_parked_held(id, |_, _egress| async move {
+                    read.notify_one();
+                    go_on.notified().await;
+                    sloppod_db::db::set_archived(&db, id).await?;
+                    Ok(())
+                })
+                .await
+                .unwrap()
+        }
+    });
+    read.notified().await;
+
+    // A wake that only an unarchived session may have, as a preview's does, asked for while it's being archived.
+    let woken = tokio::spawn({
+        let hub = waking.clone();
+        async move {
+            hub.wake_if(
+                id,
+                |row| row.archived_at.is_none(),
+                || async { panic!("an archived session was placed") },
+            )
+            .await
+            .unwrap()
+        }
+    });
+    waiting_for_a_lock(&db).await;
+    go_on.notify_one();
+    assert_eq!(archive.await.unwrap(), Some(()));
+    woken.await.unwrap();
+    let row = sloppod_db::db::get_session(&db, id).await.unwrap().unwrap();
+    assert_eq!(row.phase(), Phase::Parked);
+}
+
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn a_sweep_on_another_replica_cant_undo_a_wake(db: sqlx::PgPool) {
+    let (waking, sweeping, id) = two_replicas(&db).await;
+    let enforcer = Arc::new(Recording::default());
+    let (read, go_on) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+
+    // The sweep reads the session as parked, and its removal comes only once the wake has had every chance to start.
+    let sweep = tokio::spawn({
+        let (enforcer, read, go_on) = (enforcer.clone(), read.clone(), go_on.clone());
+        async move {
+            sweeping
+                .while_parked_held(id, |_, egress| async move {
+                    read.notify_one();
+                    go_on.notified().await;
+                    egress.remove(&*enforcer).await
+                })
+                .await
+                .unwrap()
+        }
+    });
+    read.notified().await;
+    let woken = wake_applying(&waking, &enforcer, id);
+    waiting_for_a_lock(&db).await;
+    assert!(!woken.is_finished(), "the wake waits for the sweep");
+    // Before it leaves parked, not only before its apply: a sweep's other removals, such as archiving's, can't land
+    // on a session already being placed.
+    let row = sloppod_db::db::get_session(&db, id).await.unwrap().unwrap();
+    assert_eq!(row.phase(), Phase::Parked);
+    go_on.notify_one();
+    assert_eq!(sweep.await.unwrap(), Some(()));
+    woken.await.unwrap();
+
+    assert_eq!(*enforcer.0.lock().unwrap(), ["remove", "apply"]);
+    let row = sloppod_db::db::get_session(&db, id).await.unwrap().unwrap();
+    assert_eq!(row.phase(), Phase::Starting);
+
+    // A sweep after the wake finds it isn't parked any more, and leaves its egress alone.
+    let late = waking
+        .while_parked_held(id, |_, egress| {
+            let enforcer = enforcer.clone();
+            async move { egress.remove(&*enforcer).await }
+        })
+        .await
+        .unwrap();
+    assert_eq!(late, None);
+    assert_eq!(*enforcer.0.lock().unwrap(), ["remove", "apply"]);
 }

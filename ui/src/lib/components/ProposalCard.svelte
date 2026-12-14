@@ -3,6 +3,8 @@
   import { onMount } from 'svelte';
   import { api, type Proposal } from '#lib/api.ts';
   import { actingAs, proposalStatus, proposalSummary } from '#lib/presentation.ts';
+  import { timeWithDay } from '#lib/format.ts';
+  import { userTimezone } from '#lib/user-timezone.svelte.ts';
 
   let {
     proposal,
@@ -14,6 +16,9 @@
   const summary = $derived(proposalSummary(proposal));
   const as = $derived(actingAs(proposal));
   const pending = $derived(proposal.status === 'pending');
+  // What carrying it out waits on, while it does.
+  const progress = $derived(proposal.status === 'approved' ? proposal.progress : undefined);
+  const until = $derived(progress?.until ? timeWithDay(progress.until, userTimezone.value) : null);
   // Everything there is to review fits on the card; only pull requests need the full review.
   const actAsOwner = $derived(proposal.kind === 'sloppod.repo.act_as_owner');
   const grantRequest = $derived(proposal.kind === 'sloppod.grant.request');
@@ -28,11 +33,13 @@
       description?: string;
       expires_at?: string | null;
       capability?: string;
-      params?: { host?: string };
+      params?: { host?: string; writes?: boolean };
     },
   );
   /** For a request for a `host`: whether it's for all the user's sessions rather than this one. */
   const hostRequest = $derived(grantRequest && payload.capability === 'host');
+  /** A `kube` grant that writes always runs out (ADR 2): its expiry can't be dropped. */
+  const expiryRequired = $derived(grantRequest && payload.capability === 'kube' && payload.params?.writes !== false);
   let everywhere = $state(false);
   /** For a grant request: whether it's granted for good, rather than until the expiry the session asked for. */
   let forGood = $state(false);
@@ -106,7 +113,13 @@
     {#if proposal.status === 'approved'}
       <span class="text-muted flex shrink-0 items-center gap-2 text-xs" data-testid="proposal-working">
         <LoadingSpinner size="small" />
-        Carrying it out…
+        {#if until}
+          <time datetime={progress?.until} title="Gives up at about {until.title}">Waiting, until about {until.label}</time>
+        {:else if progress}
+          Waiting…
+        {:else}
+          Carrying it out…
+        {/if}
       </span>
     {:else if !inline}
       <Button size="small" shape="round" variant={pending ? 'filled' : 'outline'} color={pending ? 'primary' : 'secondary'} onclick={onOpen}>
@@ -114,6 +127,9 @@
       </Button>
     {/if}
   </div>
+  {#if progress}
+    <p class="text-muted text-xs" data-testid="proposal-progress">{progress.note}</p>
+  {/if}
   {#if proposal.status === 'failed' && proposal.error}
     <p class="text-danger text-xs" data-testid="proposal-error">{proposal.error}</p>
   {/if}
@@ -147,7 +163,11 @@
           For all your sessions, not just this one: listed under Hosts in Settings, and it doesn't run out
         </label>
       {/if}
-      {#if payload.expires_at && !everywhere}
+      {#if payload.expires_at && expiryRequired}
+        <p class="text-muted text-xs" data-testid="proposal-grant-expiry">
+          Runs out {new Date(payload.expires_at).toLocaleString()}: a Kubernetes grant that writes always does
+        </p>
+      {:else if payload.expires_at && !everywhere}
         <label class="text-muted flex items-center gap-2 text-xs" data-testid="proposal-grant-expiry">
           <input type="checkbox" bind:checked={forGood} />
           Without the expiry it asked for ({new Date(payload.expires_at).toLocaleString()})
@@ -174,7 +194,7 @@
         Reject
       </Button>
       <Button size="small" shape="round" color="success" loading={busy === 'approve'} disabled={busy !== null} onclick={() => decide('approve')}>
-        Approve
+        {summary.approve}
       </Button>
     </div>
   {/if}

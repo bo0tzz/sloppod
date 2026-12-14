@@ -9,15 +9,62 @@ use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{AssertSqlSafe, FromRow, Row};
 use uuid::Uuid;
 
-pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+/// The migrations, run at startup. A database that has a migration this binary doesn't know, as a newer release leaves
+/// it after a rollback, is accepted rather than refused: migrations stay additive for a release (expand, then contract
+/// in a later one), so the previous release still runs on the newer schema (`docs/deploy.md`, "Rolling back").
+/// `ignore_missing` has no const setter, so it's set on the struct `migrate!` builds.
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate::Migrator {
+    ignore_missing: true,
+    ..sqlx::migrate!("./migrations")
+};
 
 pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
     let pool = PgPoolOptions::new()
         .max_connections(16)
         .connect(url)
         .await?;
-    MIGRATOR.run(&pool).await?;
+    migrate(&pool, MIGRATION_LOCK_TIMEOUT).await?;
     Ok(pool)
+}
+
+/// How long a migration's statement waits for a lock. During a roll the previous release still serves on this
+/// database (ADR 38), and a statement queued for a table's lock, like `alter table`'s, holds every later query on that
+/// table behind it, so a migration waiting on a long transaction would stall the serving replica's queries.
+const MIGRATION_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Runs [`MIGRATOR`], trying again while a statement gives up on its lock: each try's transaction rolls back and lets
+/// the queries behind it through. The other replicas starting wait the same way on the migrator's advisory lock. Each
+/// try has a connection of its own, closed after it, since a failed run can leave the advisory lock held on it.
+async fn migrate(pool: &PgPool, lock_timeout: std::time::Duration) -> anyhow::Result<()> {
+    use sqlx::Connection;
+    loop {
+        let mut conn = sqlx::PgConnection::connect_with(&pool.connect_options()).await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "set lock_timeout = {}",
+            lock_timeout.as_millis()
+        )))
+        .execute(&mut conn)
+        .await?;
+        // `run_direct` is `run` without the `Acquire` bound, which isn't general enough for a future that's spawned.
+        let result = MIGRATOR.run_direct(None, &mut conn, false).await;
+        let _ = conn.close().await;
+        match result {
+            Err(e) if gave_up_on_a_lock(&e) => {
+                tracing::warn!(error = %e, "a migration waited too long for a lock; trying again");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            result => return Ok(result?),
+        }
+    }
+}
+
+fn gave_up_on_a_lock(e: &sqlx::migrate::MigrateError) -> bool {
+    use sqlx::migrate::MigrateError;
+    let (MigrateError::Execute(e) | MigrateError::ExecuteMigration(e, _)) = e else {
+        return false;
+    };
+    // lock_not_available
+    e.as_database_error().and_then(|d| d.code()).as_deref() == Some("55P03")
 }
 
 #[cfg(test)]
@@ -54,6 +101,172 @@ mod migration_tests {
         }
     }
 
+    /// The newest migration from before the check below. Older ones aren't checked: #685 and #771 broke the rule.
+    const LAST_BEFORE_CONTRACT_CHECK: i64 = 20261213150613;
+
+    /// What a migration does that the previous release may not survive, found by keywords in its SQL: what each is,
+    /// in words. Comments and string literals are left out first. It's a list of patterns, not a parser: other
+    /// changes (a new meaning for existing values, or anything said in a way it doesn't know) still need the
+    /// author's own care.
+    fn contractions(sql: &str) -> Vec<&'static str> {
+        use regex::Regex;
+        let comments_and_strings = Regex::new(r"(?s)--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'").unwrap();
+        let sql = comments_and_strings.replace_all(sql, " ").to_lowercase();
+        let mut found = Vec::new();
+        let mut note = |what| {
+            if !found.contains(&what) {
+                found.push(what);
+            }
+        };
+        let drop_table = Regex::new(r"\bdrop\s+table\b").unwrap();
+        let rename = Regex::new(r"\brename\b").unwrap();
+        let set_not_null = Regex::new(r"\bset\s+not\s+null\b").unwrap();
+        let constraint =
+            Regex::new(r"\badd\s+(?:constraint|primary\s+key|unique|foreign\s+key|check)\b")
+                .unwrap();
+        let alter_table = Regex::new(r"^\s*alter\s+table\b").unwrap();
+        // `drop` in `alter table`, with what it drops. Dropping a constraint, a default or NOT NULL only loosens.
+        let drop = Regex::new(r"\bdrop\s+(column\s+)?(?:if\s+exists\s+)?([a-z_]+)").unwrap();
+        let retype = Regex::new(r"\balter\s+(?:column\s+)?\S+\s+(?:set\s+data\s+)?type\b").unwrap();
+        // A unique index on a table the same migration creates is part of the new shape; on an existing table it
+        // refuses writes the previous release makes, like a constraint. Only an unconditional `create table` makes one:
+        // `if not exists` may find the table there already.
+        let create_table =
+            Regex::new(r#"\bcreate\s+table\s+(if\s+not\s+exists\s+)?([a-z_."]+)"#).unwrap();
+        let unique_index =
+            Regex::new(r#"\bcreate\s+unique\s+index\b[^;]*?\son\s+(?:only\s+)?([a-z_."]+)"#)
+                .unwrap();
+        let created: Vec<&str> = create_table
+            .captures_iter(&sql)
+            .filter(|c| c.get(1).is_none())
+            .map(|c| c.get(2).unwrap().as_str())
+            .collect();
+        if unique_index
+            .captures_iter(&sql)
+            .any(|c| !created.contains(&c.get(1).unwrap().as_str()))
+        {
+            note("adds a unique index to an existing table");
+        }
+        for statement in sql.split(';') {
+            if drop_table.is_match(statement) {
+                note("drops a table");
+            }
+            if rename.is_match(statement) {
+                note("renames something");
+            }
+            if set_not_null.is_match(statement) {
+                note("sets NOT NULL");
+            }
+            if constraint.is_match(statement) {
+                note("adds a constraint");
+            }
+            if !alter_table.is_match(statement) {
+                continue;
+            }
+            if drop.captures_iter(statement).any(|c| {
+                c.get(1).is_some()
+                    || !["constraint", "default", "not", "expression", "identity"].contains(&&c[2])
+            }) {
+                note("drops a column");
+            }
+            if retype.is_match(statement) {
+                note("changes a column's type");
+            }
+        }
+        found
+    }
+
+    /// Whether a migration says which change stopped using what it drops, renames or tightens.
+    fn says_contract(sql: &str) -> bool {
+        regex::Regex::new(r"(?im)^\s*--\s*contract:.*#\d+")
+            .unwrap()
+            .is_match(sql)
+    }
+
+    /// Migrations are expand, then contract (ADR 38): the previous release has to keep running on the schema after a
+    /// rollback (`docs/deploy.md`, "Rolling back"). A new migration that matches one of `contractions`' patterns (drops,
+    /// renames, NOT NULL, constraints, type changes) fails here unless it says, in a `-- contract:` comment, which pull
+    /// request's code stopped using the old shape. It can't see a change in meaning, like #771's rename of owners'
+    /// `branch` capabilities by `update`, or a change it has no pattern for.
+    #[test]
+    fn new_migrations_are_additive_or_say_what_stopped_using_the_old_shape() {
+        for m in MIGRATOR
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+            .filter(|m| m.version > LAST_BEFORE_CONTRACT_CHECK)
+        {
+            let sql = m.sql.as_str();
+            let found = contractions(sql);
+            assert!(
+                found.is_empty() || says_contract(sql),
+                "migration {}_{} {}. Migrations are expand, then contract (ADR 38; docs/deploy.md, \"Rolling \
+                 back\"): the previous release must still run on the new schema after a rollback, so a migration \
+                 only adds, and drops, renames or tightens only a release after the code stopped using the old \
+                 shape. If that's so, say where, with a comment such as `-- contract: the code stopped using this \
+                 in #NNN`; otherwise add the new shape now and remove the old one in a later release. This check \
+                 only looks for a few patterns in the SQL: it can't see a change in what existing values mean (like \
+                 #771's), or one said in a way it has no pattern for, so other changes need the same care",
+                m.version,
+                m.description.replace(' ', "_"),
+                found.join(", ")
+            );
+        }
+    }
+
+    #[test]
+    fn the_contract_check_tells_contractions_from_additions() {
+        // #685's migration, which the check would have refused.
+        let dropped = MIGRATOR
+            .iter()
+            .find(|m| m.version == 20261206194119)
+            .expect("the migration that dropped autopilot_suggest_left");
+        assert_eq!(contractions(dropped.sql.as_str()), ["drops a column"]);
+        assert!(!says_contract(dropped.sql.as_str()));
+
+        for sql in [
+            "drop table if exists old_things;",
+            "ALTER TABLE t RENAME COLUMN a TO b;",
+            "alter table t rename to u;",
+            "alter table t alter column a set not null;",
+            "alter table t add constraint t_a check (a > 0);",
+            "alter table t add constraint t_a check (a > 0) not valid;",
+            "alter table t add primary key (a);",
+            "alter table user_settings drop timezone;",
+            "alter table t drop constraint t_a, drop if exists b;",
+            "alter table t alter column a type bigint;",
+            "alter table t alter a set data type bigint;",
+            // #812's, on `session_grants`, which was there before it.
+            "create unique index if not exists session_grants_one_host on session_grants (session_id, (params->>'host'))\n    where capability = 'host';",
+            "create unique index concurrently t_a on only t (lower(a));",
+            "create table u (a text); create unique index t_a on t (a);",
+            // The table may be there already.
+            "create table if not exists t (a text);\ncreate unique index t_a on t (a) where a is not null;",
+        ] {
+            assert!(!contractions(sql).is_empty(), "{sql}");
+        }
+        for sql in [
+            "create table t (a text not null);",
+            "alter table t add column b text;",
+            "create index t_a on t (a);",
+            "alter table t alter column a drop not null, alter column b drop default;",
+            "alter table t drop constraint t_a;",
+            "alter table t add column kind text not null default 'rename';",
+            "insert into t (a) values ('-- drop table t; rename');",
+            "-- this doesn't drop column a or rename anything\nalter table t add column c int;",
+            "create table t (a text); create unique index t_a on t (a);",
+        ] {
+            assert!(contractions(sql).is_empty(), "{sql}");
+        }
+
+        assert!(says_contract(
+            "-- contract: the code stopped using this in #685\nalter table t drop column a;"
+        ));
+        assert!(!says_contract(
+            "-- contract: later\nalter table t drop column a;"
+        ));
+        assert!(!says_contract("alter table t drop column a;"));
+    }
+
     /// `crates/db/latest-migration` names the newest migration. Every pull request that adds one changes that line,
     /// so two open at once conflict in git, and the second can't merge until it's rebased on the first and these
     /// tests have run on both. Without it, two pull requests that each passed CI against an older main merged with
@@ -77,6 +290,53 @@ mod migration_tests {
              that isn't it, rename yours to a timestamp later than `{newest}` and write your migration's name into \
              the file instead; a new migration is always the newest"
         );
+    }
+
+    /// After a rollback, the database has the newer release's migrations, which this binary doesn't know. It runs
+    /// its own and starts rather than refusing them.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_migration_from_a_newer_release_doesnt_stop_the_start(db: sqlx::PgPool) {
+        sqlx::query(
+            "insert into _sqlx_migrations (version, description, success, checksum, execution_time) \
+             values (99991231235959, 'from a newer release', true, '\\x00', 0)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        MIGRATOR.run(&db).await.expect("starts on the newer schema");
+    }
+
+    /// A migration that can't get its lock gives up and tries again, rather than queueing every query behind it while
+    /// the previous release serves.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_migration_gives_up_on_a_lock_and_tries_again(db: sqlx::PgPool) {
+        let mut holder = db.begin().await.unwrap();
+        sqlx::query("lock table _sqlx_migrations in access exclusive mode")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let migrating = tokio::spawn({
+            let db = db.clone();
+            async move { super::migrate(&db, std::time::Duration::from_millis(100)).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!migrating.is_finished(), "it waits while the lock is held");
+        // Each try gives up after 100 ms, so nothing has queued on a lock for long: a migrator that waited on the table
+        // would have been for the whole 500 ms, holding every later query behind it.
+        let queued: i64 = sqlx::query_scalar(
+            "select count(*) from pg_stat_activity where datname = current_database() \
+             and wait_event_type = 'Lock' and clock_timestamp() - query_start > interval '300 milliseconds'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(queued, 0, "a migration waited on its lock past its timeout");
+        holder.rollback().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), migrating)
+            .await
+            .expect("it gets the lock once it's free")
+            .unwrap()
+            .unwrap();
     }
 
     /// The migration that made `branch` a built-in renames an owner's own `branch` to a name that's free for them, and
@@ -214,6 +474,54 @@ mod migration_tests {
     }
 }
 
+/// A row of a list that this release may not be able to read: after a rollback, the previous release reads rows a newer
+/// one wrote, which can hold a value it doesn't know (a session's kind, review policy or phase, a proposal's status).
+/// A list read through it skips such a row with a warning instead of failing as a whole, so one row can't stop the
+/// runtime's work on the others (docs/deploy.md, "Rolling back"). Other errors still fail the list.
+pub struct Readable<T>(Option<T>);
+
+impl<'r, T: FromRow<'r, sqlx::postgres::PgRow>> FromRow<'r, sqlx::postgres::PgRow> for Readable<T> {
+    fn from_row(row: &'r sqlx::postgres::PgRow) -> sqlx::Result<Self> {
+        match T::from_row(row) {
+            Ok(read) => Ok(Readable(Some(read))),
+            Err(sqlx::Error::ColumnDecode { index, source }) => {
+                let id = row.try_get::<Uuid, _>("id").ok();
+                tracing::warn!(
+                    row = std::any::type_name::<T>(),
+                    id = ?id,
+                    column = %index,
+                    error = %source,
+                    "skipping a row this release can't read; a newer release may have written it"
+                );
+                Ok(Readable(None))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The rows of a list read through [`Readable`] that this release could read.
+pub fn readable_rows<T>(rows: Vec<Readable<T>>) -> Vec<T> {
+    rows.into_iter().filter_map(|row| row.0).collect()
+}
+
+/// A condition on a row of `sessions`: its kind, review policy and phase are ones this release knows. For a query that
+/// changes the rows it returns, such as a claim, which mustn't change one that [`Readable`] then leaves out.
+fn known_session() -> String {
+    fn any(names: impl Iterator<Item = &'static str>) -> String {
+        names
+            .map(|name| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+    format!(
+        "kind in ({}) and review in ({}) and phase in ({})",
+        any(SessionKind::ALL.iter().map(|k| k.as_str())),
+        any(ReviewPolicy::ALL.iter().map(|r| r.as_str())),
+        any(Phase::ALL.iter().map(|p| p.as_str())),
+    )
+}
+
 /// Whether the row of `sessions` in a query is held after its run ended (the runtime's `autopilot::held`, ADR 32).
 pub const HELD: &str = "exists (select 1 from autopilot_runs r where r.id = sessions.autopilot_run \
                         and r.stopped_at is not null)";
@@ -225,7 +533,10 @@ pub struct SessionRow {
     pub title: String,
     /// Whether a person or a parent session chose the title: the agent doesn't name the session then.
     pub custom_title: bool,
-    pub phase: String,
+    /// Read strictly, like `kind` and `review`: a phase a newer release wrote fails the row, which lists skip
+    /// ([`Readable`]), rather than reading as a phase this release would act on.
+    #[sqlx(try_from = "String")]
+    pub phase: Phase,
     /// The agent the session runs, e.g. `claude-code`.
     pub agent: String,
     #[sqlx(try_from = "String")]
@@ -333,10 +644,12 @@ pub struct LiveFields {
 }
 
 impl SessionRow {
-    /// Archived or being archived, so news doesn't wake it (ADR 25); [`archived_for_news`] reads the same from the
+    /// Archived, being archived or asked to be, so news doesn't wake it (ADR 25); [`archived_for_news`] reads the same from the
     /// database.
     pub fn archived_for_news(&self) -> bool {
-        self.archived_at.is_some() || self.archive_started_at.is_some()
+        self.archived_at.is_some()
+            || self.archive_started_at.is_some()
+            || self.archive_requested_at.is_some()
     }
 
     /// A fresh session as the tests need it.
@@ -347,7 +660,7 @@ impl SessionRow {
             owner: owner.to_owned(),
             title: String::new(),
             custom_title: false,
-            phase: "starting".to_owned(),
+            phase: Phase::Starting,
             agent: "claude-code".to_owned(),
             kind: SessionKind::Work,
             review: ReviewPolicy::Off,
@@ -463,9 +776,10 @@ impl SessionRow {
                     id: row["id"].as_str().and_then(|id| id.parse().ok()),
                     created_at: row["created_at"].as_str().map(str::to_owned),
                     expires_at: row["expires_at"].as_str().map(str::to_owned),
+                    idle_for: row["idle_for"].as_i64(),
                 })
                 .collect(),
-            phase: Phase::parse(&self.phase),
+            phase: self.phase,
             agent: self.agent.clone(),
             model: self.model.clone(),
             pending_model: self.pending_model.clone(),
@@ -550,7 +864,7 @@ impl SessionRow {
     }
 
     pub fn phase(&self) -> Phase {
-        Phase::parse(&self.phase)
+        self.phase
     }
 
     /// Why the session can't act any more, if it can't: it's stopped, parked or deleted. A pod of it that's still up
@@ -570,7 +884,8 @@ impl SessionRow {
 pub(crate) const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, tools_problem, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, finished_at, finish_summary, pinned, checkouts, checkouts_complete, checkouts_final, archived_at, archive_requested_at, archive_started_at, reply_seq, status, status_at, plan, condition_wakes, \
      (select count(*) from session_waits w where w.session_id = sessions.id and w.ended_at is null) as open_waits, \
      coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'capability', g.capability, 'params', g.params, \
-     'created_at', g.created_at, 'expires_at', g.expires_at) order by g.created_at) \
+     'created_at', g.created_at, 'expires_at', g.expires_at, \
+     'idle_for', extract(epoch from g.idle_for)::bigint) order by g.created_at) \
      from session_grants g where g.session_id = sessions.id and (g.expires_at is null or g.expires_at > now())), \
      '[]'::jsonb) as grants, \
      exists(select 1 from history_unverified h where h.session_id = sessions.id) as history_unverified, \
@@ -649,6 +964,7 @@ pub async fn children(db: &PgPool, parent: Uuid) -> sqlx::Result<Vec<SessionRow>
     .bind(parent)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Whether `session` or any session it's a sub-session of is deleted.
@@ -664,6 +980,8 @@ pub async fn deleted_in_line(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
 }
 
 /// Every sub-session below `session` that isn't deleted, at any depth, also below sub-sessions that are.
+/// Read strictly, unlike other lists: deleting a session stops each of these, so one this release can't read fails
+/// the whole list rather than being left running.
 pub async fn descendants(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "with recursive down as (select id from sessions where parent_id = $1 \
@@ -752,6 +1070,7 @@ pub async fn list_sessions(db: &PgPool, owner: &str) -> sqlx::Result<Vec<Session
     .bind(owner)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// The owner's work sessions that are live: not deleted, and not below a deleted one (restoring a sub-session leaves its
@@ -774,6 +1093,7 @@ pub async fn live_work_sessions(
     .bind(only)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// The owner's sessions that are deleted but not purged yet, most recently deleted first.
@@ -785,6 +1105,7 @@ pub async fn deleted_sessions(db: &PgPool, owner: &str) -> sqlx::Result<Vec<Sess
     .bind(owner)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Ends a session's preview logins and the tokens not yet used (ADR 34), in the transaction that deletes or archives
@@ -854,20 +1175,23 @@ pub async fn claim_purges(
     age: chrono::Duration,
     only: Option<Uuid>,
 ) -> sqlx::Result<Vec<SessionRow>> {
+    let known = known_session();
     sqlx::query_as(AssertSqlSafe(format!(
         "update sessions set purge_started_at = coalesce(purge_started_at, now()) \
-         where deleted_at < $1 and purged_at is null and ($2::uuid is null or id = $2) returning {SESSION_COLUMNS}"
+         where deleted_at < $1 and purged_at is null and ($2::uuid is null or id = $2) and {known} returning {SESSION_COLUMNS}"
     )))
     .bind(Utc::now() - age)
     .bind(only)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Records that a purge removed everything of the session, its volume's disk use with it, in one update (#455).
 pub async fn finish_purge(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
     sqlx::query(
-        "update sessions set purged_at = now(), disk_used = null, disk_size = null, disk_seen_at = null where id = $1",
+        "with attached as (delete from session_attached_accounts where session_id = $1::text) \
+         update sessions set purged_at = now(), disk_used = null, disk_size = null, disk_seen_at = null where id = $1",
     )
         .bind(id)
         .execute(db)
@@ -958,11 +1282,12 @@ pub async fn session_pull_watches(
         .await
 }
 
-/// Whether a session is archived or being archived, so news doesn't wake it (ADR 25): the test the runtime's wake for
+/// Whether a session is archived, being archived or asked to be, so news doesn't wake it (ADR 25): the test the runtime's wake for
 /// news makes (`lifecycle::wake_as`). False for one that doesn't exist.
 pub async fn archived_for_news(db: impl sqlx::PgExecutor<'_>, id: Uuid) -> sqlx::Result<bool> {
     Ok(sqlx::query_scalar(
-        "select archived_at is not null or archive_started_at is not null from sessions where id = $1",
+        "select archived_at is not null or archive_started_at is not null or archive_requested_at is not null \
+         from sessions where id = $1",
     )
     .bind(id)
     .fetch_optional(db)
@@ -988,6 +1313,7 @@ pub async fn utility_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Keeps what was last seen of a pull request.
@@ -1077,6 +1403,7 @@ pub async fn active_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Notes whether the session was woken by news it has to act on (#539); any other wake, or the user writing to it,
@@ -1115,6 +1442,7 @@ pub async fn settled_after_news(
     .bind(quiet_since)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// The work sessions, sub-sessions included, idle since `quiet_since` with no question open for the user: what idle
@@ -1129,6 +1457,7 @@ pub async fn idle_since(db: &PgPool, quiet_since: DateTime<Utc>) -> sqlx::Result
     .bind(quiet_since)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// The work sessions, not sub-sessions, whose work has landed (#509): they opened at least one pull request or
@@ -1150,6 +1479,7 @@ pub async fn settled_after_pulls(
     .bind(finished_quiet_since)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// The parked work sessions held to an autopilot run, during it or after it (ADR 32), whose work has landed as
@@ -1163,6 +1493,7 @@ pub async fn landed_in_runs(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Whether a session of an autopilot run's can still move it (ADR 32): one held to it that holds a slot, or is parked
@@ -1230,6 +1561,7 @@ pub async fn idle_and_clear_since(
     .bind(quiet_since)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Notes that the session settled (#509), or that the park meant to follow didn't happen: cleared again unless it's
@@ -1340,6 +1672,7 @@ pub async fn parked_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 pub async fn get_session(
@@ -1360,6 +1693,36 @@ pub async fn owned_session(db: &PgPool, id: Uuid, owner: &str) -> sqlx::Result<O
 }
 
 pub async fn set_phase(db: &PgPool, id: Uuid, phase: Phase) -> sqlx::Result<Option<SessionRow>> {
+    set_phase_on(db, id, phase).await
+}
+
+/// [`set_phase`] by the session's owner, under the lease `fence` (ADR 38): it does nothing if that isn't current.
+/// No fence writes it whoever owns the session.
+pub async fn set_phase_fenced(
+    db: &PgPool,
+    id: Uuid,
+    phase: Phase,
+    fence: Option<crate::owners::Fence>,
+) -> sqlx::Result<crate::owners::Fenced<Option<SessionRow>>> {
+    let Some(fence) = fence else {
+        return Ok(crate::owners::Fenced::Written(
+            set_phase(db, id, phase).await?,
+        ));
+    };
+    let mut tx = db.begin().await?;
+    if !crate::owners::hold(&mut tx, id, fence).await? {
+        return Ok(crate::owners::Fenced::Stale);
+    }
+    let row = set_phase_on(&mut *tx, id, phase).await?;
+    tx.commit().await?;
+    Ok(crate::owners::Fenced::Written(row))
+}
+
+async fn set_phase_on<'c>(
+    db: impl sqlx::PgExecutor<'c>,
+    id: Uuid,
+    phase: Phase,
+) -> sqlx::Result<Option<SessionRow>> {
     let stopped = phase == Phase::Stopped;
     sqlx::query_as(AssertSqlSafe(format!(
         "update sessions set phase = $2, updated_at = now(), stopped_at = case when $3 then coalesce(stopped_at, now()) else stopped_at end, \
@@ -1497,17 +1860,77 @@ const HAS_UNPUSHED_WORK: &str = "exists (select 1 from jsonb_array_elements(chec
 
 /// Which parked sessions are to be archived (ADR 25), with `$1` the time they have to have been quiet since (null
 /// when archiving by time is off): one whose archiving began and didn't finish, one the owner asked to have archived,
-/// and one quiet since then that isn't pinned and whose last checkout report read every checkout and shows no work
-/// unpushed. One whose supervisor never reported is left: it may have work no report has shown, until a check takes
-/// one ([`due_for_archive_check`]), whose wake doesn't count as it being active. Not deleted ones, nor archived already.
-/// Not one with an open wait either (#72): its quiet counts from when its last wait ended.
+/// and one held by none of [`ARCHIVE_HOLDS`]. Not deleted ones, nor archived already.
 fn archive_due() -> String {
+    let free = ARCHIVE_HOLDS
+        .iter()
+        .map(|(_, held)| format!("({}) is false", held()))
+        .collect::<Vec<_>>()
+        .join(" and ");
     format!(
         "phase = 'parked' and archived_at is null and deleted_at is null and purged_at is null \
-         and (archive_started_at is not null or archive_requested_at is not null \
-           or (not pinned and {QUIET_SINCE} <= $1 and {FINAL_REPORT} \
-               and not {HAS_UNPUSHED_WORK} and not {WAITING}))"
+         and (archive_started_at is not null or archive_requested_at is not null or ({free}))"
     )
+}
+
+/// A condition on a session's row, as SQL.
+type Condition = fn() -> String;
+
+/// What holds a parked session from being archived by time, in the order [`session_storage`] names a session's hold
+/// by, each with the condition that holds it, `$1` as in [`archive_due`]. A session is free of a hold only where its
+/// condition is false, so a null holds it. Pinned; no final checkout report (one whose supervisor never reported may
+/// have work no report has shown, until a check takes one ([`due_for_archive_check`]), whose wake doesn't count as it
+/// being active); work not pushed; an open wait (#72); not quiet since `$1`, its quiet counting from when its last
+/// wait ended.
+const ARCHIVE_HOLDS: [(&str, Condition); 7] = [
+    ("pinned", || "pinned".to_owned()),
+    ("never_reported", || "checkouts is null".to_owned()),
+    ("incomplete", || "not checkouts_complete".to_owned()),
+    ("not_final", || "not checkouts_final".to_owned()),
+    ("unpushed", || HAS_UNPUSHED_WORK.to_owned()),
+    ("waiting", || WAITING.to_owned()),
+    ("quiet", || format!("not ({QUIET_SINCE} <= $1)")),
+];
+
+/// What a session's volume holds, as last reported, and why it's still there: one row per phase and hold, with the
+/// sessions in it and their volumes' provisioned and used bytes (none for those without a disk report, counted
+/// apart). Every session whose volume isn't gone (archived, removed or purged). Its hold is `deleted` for a deleted
+/// one waiting to be purged, `none` for one that isn't parked, `archiving` for one whose archiving began or was
+/// asked for, the first of [`ARCHIVE_HOLDS`] that holds a parked one, with `$1` as in [`archive_due`], or `due`.
+pub async fn session_storage(
+    db: &PgPool,
+    quiet_since: Option<DateTime<Utc>>,
+) -> sqlx::Result<Vec<SessionStorage>> {
+    let holds: String = ARCHIVE_HOLDS
+        .iter()
+        .map(|(name, held)| format!("when ({}) is not false then '{name}' ", held()))
+        .collect();
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select phase, hold, count(*) as sessions, count(disk_size) as reported, \
+           coalesce(sum(disk_size), 0)::bigint as disk_size, coalesce(sum(disk_used), 0)::bigint as disk_used \
+         from (select phase, disk_size, disk_used, case \
+             when deleted_at is not null then 'deleted' \
+             when phase <> 'parked' then 'none' \
+             when archive_started_at is not null or archive_requested_at is not null then 'archiving' \
+             {holds}else 'due' end as hold \
+           from sessions where archived_at is null and volume_removed_at is null and purged_at is null) s \
+         group by phase, hold order by phase, hold"
+    )))
+    .bind(quiet_since)
+    .fetch_all(db)
+    .await
+}
+
+/// A group of sessions' volumes ([`session_storage`]).
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct SessionStorage {
+    pub phase: String,
+    pub hold: String,
+    pub sessions: i64,
+    /// How many of them have a disk report.
+    pub reported: i64,
+    pub disk_size: i64,
+    pub disk_used: i64,
 }
 
 /// Whether the session has a wait open (#72).
@@ -1538,6 +1961,125 @@ pub async fn due_for_archive_check(
     .bind(quiet_since)
     .fetch_all(db)
     .await
+    .map(readable_rows)
+}
+
+/// The parked sessions quiet since `$1` that archiving by time holds back: not pinned, nor archived, asked to be or
+/// being, so the hold is one the owner didn't choose ([`ArchiveHold::reasons`] says what it is).
+pub async fn held_from_archive(
+    db: &PgPool,
+    quiet_since: DateTime<Utc>,
+) -> sqlx::Result<Vec<ArchiveHold>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select id, checkouts, checkouts_complete, checkouts_final, archive_checked_at is not null as checked, \
+           {WAITING} as waiting, {HELD} as held_by_run from sessions where phase = 'parked' \
+           and archived_at is null and archive_started_at is null and archive_requested_at is null \
+           and deleted_at is null and purged_at is null and not pinned and {QUIET_SINCE} <= $1 \
+           and not ({FINAL_REPORT} and not {HAS_UNPUSHED_WORK} and not {WAITING}) order by active_at"
+    )))
+    .bind(quiet_since)
+    .fetch_all(db)
+    .await
+}
+
+/// A parked session that archiving by time holds back ([`held_from_archive`]).
+#[derive(Debug, Clone, FromRow)]
+pub struct ArchiveHold {
+    pub id: Uuid,
+    checkouts: Option<Value>,
+    checkouts_complete: bool,
+    checkouts_final: bool,
+    /// Whether it was woken once to take a final checkout report ([`begin_archive_check`]).
+    checked: bool,
+    waiting: bool,
+    /// Whether it's held after its autopilot run (ADR 32), which keeps it from being checked.
+    held_by_run: bool,
+}
+
+/// Why archiving by time holds a parked session back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoldReason {
+    /// It has no final checkout report though it was checked for one: this part of it is missing.
+    NoFinalReport(MissingReport),
+    /// Its last report shows work not pushed, in the checkouts at these paths.
+    Unpushed(Vec<String>),
+    /// It has a wait open (#72).
+    Waiting,
+    /// It has no final checkout report and is held after its autopilot run, which keeps it from being checked.
+    HeldAfterRun,
+}
+
+/// Which part of a final checkout report a session lacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingReport {
+    /// Its supervisor never reported.
+    NeverReported,
+    /// Its last report couldn't read every checkout.
+    Incomplete,
+    /// Its last report wasn't taken as its pod stopped.
+    NotFinal,
+}
+
+impl MissingReport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MissingReport::NeverReported => "never reported",
+            MissingReport::Incomplete => "incomplete",
+            MissingReport::NotFinal => "not final",
+        }
+    }
+}
+
+impl HoldReason {
+    /// The kind of hold, the same whatever its details.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            HoldReason::NoFinalReport(_) => "no_final_report",
+            HoldReason::Unpushed(_) => "unpushed_work",
+            HoldReason::Waiting => "open_wait",
+            HoldReason::HeldAfterRun => "held_after_autopilot_run",
+        }
+    }
+}
+
+impl ArchiveHold {
+    /// What holds it back. One without a final report that's still to be checked for one has no reason for that
+    /// yet: the check decides it.
+    pub fn reasons(&self) -> Vec<HoldReason> {
+        let mut reasons = Vec::new();
+        let missing = if self.checkouts.is_none() {
+            Some(MissingReport::NeverReported)
+        } else if !self.checkouts_complete {
+            Some(MissingReport::Incomplete)
+        } else if !self.checkouts_final {
+            Some(MissingReport::NotFinal)
+        } else {
+            None
+        };
+        if let Some(missing) = missing {
+            if self.checked {
+                reasons.push(HoldReason::NoFinalReport(missing));
+            } else if self.held_by_run {
+                reasons.push(HoldReason::HeldAfterRun);
+            }
+        }
+        let unpushed: Vec<String> = self
+            .checkouts
+            .clone()
+            .and_then(|c| serde_json::from_value::<Vec<Checkout>>(c).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(Checkout::has_unpushed_work)
+            .map(|c| c.path)
+            .collect();
+        if !unpushed.is_empty() {
+            reasons.push(HoldReason::Unpushed(unpushed));
+        }
+        if self.waiting {
+            reasons.push(HoldReason::Waiting);
+        }
+        reasons
+    }
 }
 
 /// Notes that a parked session is woken to check it for archiving: once, and its quiet counts from before this.
@@ -1570,6 +2112,7 @@ pub async fn checked_for_archive(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Something other than a check for archiving woke the session: its quiet counts from its activity again.
@@ -1597,6 +2140,7 @@ pub async fn due_for_archive(
     .bind(only)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Notes that archiving a session begins, if it's still due for it ([`archive_due`], decided on the row as it is now,
@@ -1734,6 +2278,28 @@ pub async fn set_agent_session(
         .map(|_| ())
 }
 
+/// [`save_queue`] by the session's owner, under the lease `fence` (ADR 38): it does nothing if that isn't current.
+/// No fence writes it whoever owns the session.
+pub async fn save_queue_fenced(
+    db: &PgPool,
+    id: Uuid,
+    queue: &[Value],
+    fence: Option<crate::owners::Fence>,
+) -> sqlx::Result<crate::owners::Fenced<()>> {
+    let Some(fence) = fence else {
+        return save_queue(db, id, queue)
+            .await
+            .map(crate::owners::Fenced::Written);
+    };
+    let mut tx = db.begin().await?;
+    if !crate::owners::hold(&mut tx, id, fence).await? {
+        return Ok(crate::owners::Fenced::Stale);
+    }
+    save_queue(&mut *tx, id, queue).await?;
+    tx.commit().await?;
+    Ok(crate::owners::Fenced::Written(()))
+}
+
 /// Replaces a session's kept queue (#39); an empty one is removed.
 pub async fn save_queue<'c>(
     db: impl sqlx::PgExecutor<'c>,
@@ -1831,10 +2397,12 @@ pub async fn set_disk_full_told(db: &PgPool, id: Uuid, told: bool) -> sqlx::Resu
         .map(|_| ())
 }
 
-/// Records whether the session's pod-side objects are removed (`true`) or it has been placed again (`false`).
+/// Records whether the session's pod-side objects are removed (`true`) or it has been placed again (`false`). Removed
+/// is recorded only of a parked or stopped session: one woken meanwhile has them back.
 pub async fn set_released(db: &PgPool, id: Uuid, released: bool) -> sqlx::Result<()> {
     sqlx::query(
-        "update sessions set released_at = case when $2 then coalesce(released_at, now()) end where id = $1",
+        "update sessions set released_at = case when $2 then coalesce(released_at, now()) end where id = $1 \
+         and (not $2 or phase in ('parked', 'stopped'))",
     )
     .bind(id)
     .bind(released)
@@ -1855,6 +2423,7 @@ pub async fn unreleased(db: &PgPool, only: Option<Uuid>) -> sqlx::Result<Vec<Ses
     .bind(only)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Of `ids`, the parked and stopped sessions whose volumes are still there, each with whether its egress was released
@@ -1878,17 +2447,20 @@ pub async fn claim_stopped_purges(
     age: chrono::Duration,
     only: Option<Uuid>,
 ) -> sqlx::Result<Vec<SessionRow>> {
+    let known = known_session();
     sqlx::query_as(AssertSqlSafe(format!(
         "update sessions set volume_removal_started_at = coalesce(volume_removal_started_at, now()) \
          where phase = 'stopped' and (stopped_at < $1 or volume_removal_started_at is not null) and not volume_kept \
          and volume_removed_at is null and deleted_at is null and purged_at is null \
          and ($2::uuid is null or id = $2) \
+         and {known} \
          returning {SESSION_COLUMNS}"
     )))
     .bind(Utc::now() - age)
     .bind(only)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Records that a stopped session's volume was removed, and forgets its disk use, in one update.
@@ -1999,6 +2571,7 @@ pub async fn copied_workspaces(db: &PgPool, only: Option<Uuid>) -> sqlx::Result<
 }
 
 /// The sessions with these ids, whoever owns them and whatever became of them.
+/// Read strictly, unlike other lists: a session left out would make its volume look like nobody's.
 pub async fn sessions_by_id(db: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select {SESSION_COLUMNS} from sessions where id = any($1)"
@@ -2031,14 +2604,19 @@ pub async fn set_image_nudged(db: &PgPool, id: Uuid, image: &str) -> sqlx::Resul
         .map(|_| ())
 }
 
-/// Sets when the session, waiting for its usage limit, carries on; none when it isn't waiting.
+/// Sets when the session, waiting for its usage limit, carries on; none when it isn't waiting. A wait set or moved
+/// (e.g. by a quota update) for an autopilot run's digest session is recorded on its run in the same statement, so
+/// one moved to before the run's end is held at the end as any digest the reset carried on before it (ADR 32).
 pub async fn set_limited_until(
     db: &PgPool,
     id: Uuid,
     until: Option<DateTime<Utc>>,
 ) -> sqlx::Result<Option<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "update sessions set limited_until = $2 where id = $1 returning {SESSION_COLUMNS}"
+        "with digest as ( \
+           update autopilot_runs set digest_limited_until = $2 \
+           where digest_session = $1 and $2::timestamptz is not null) \
+         update sessions set limited_until = $2 where id = $1 returning {SESSION_COLUMNS}"
     )))
     .bind(id)
     .bind(until)
@@ -2094,6 +2672,18 @@ pub async fn queues(db: &PgPool) -> sqlx::Result<Vec<(Uuid, Vec<Value>)>> {
         .collect())
 }
 
+/// Session `id`'s kept queue; empty when it has none.
+pub async fn queue_of(db: &PgPool, id: Uuid) -> sqlx::Result<Vec<Value>> {
+    let messages: Option<Value> =
+        sqlx::query_scalar("select messages from session_queues where session_id = $1")
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
+    Ok(messages
+        .and_then(|m| m.as_array().cloned())
+        .unwrap_or_default())
+}
+
 /// Keeps questions the session's agent asked with `ask_user`, until they're answered (#39).
 pub async fn save_question(
     db: &PgPool,
@@ -2123,6 +2713,16 @@ pub async fn questions(db: &PgPool) -> sqlx::Result<Vec<(Uuid, Uuid, Value)>> {
     sqlx::query_as(
         "select session_id, id, questions from session_questions order by created_at, id",
     )
+    .fetch_all(db)
+    .await
+}
+
+/// Session `id`'s kept questions, `(question, questions)`, oldest first.
+pub async fn questions_of(db: &PgPool, id: Uuid) -> sqlx::Result<Vec<(Uuid, Value)>> {
+    sqlx::query_as(
+        "select id, questions from session_questions where session_id = $1 order by created_at, id",
+    )
+    .bind(id)
     .fetch_all(db)
     .await
 }
@@ -2171,8 +2771,27 @@ pub async fn append_event(
     id: Uuid,
     payload: &Value,
 ) -> sqlx::Result<(i64, DateTime<Utc>)> {
+    match append_event_fenced(db, id, payload, None).await? {
+        crate::owners::Fenced::Written(appended) => Ok(appended),
+        crate::owners::Fenced::Stale => unreachable!("an unfenced write is never stale"),
+    }
+}
+
+/// [`append_event`] by the session's owner, under the lease `fence` (ADR 38): it appends nothing if that isn't
+/// current. No fence appends whoever owns the session.
+pub async fn append_event_fenced(
+    db: &PgPool,
+    id: Uuid,
+    payload: &Value,
+    fence: Option<crate::owners::Fence>,
+) -> sqlx::Result<crate::owners::Fenced<(i64, DateTime<Utc>)>> {
     // The event and its search index are stored together, so a stop between them can't leave the event unindexed.
     let mut tx = db.begin().await?;
+    if let Some(fence) = fence
+        && !crate::owners::hold(&mut tx, id, fence).await?
+    {
+        return Ok(crate::owners::Fenced::Stale);
+    }
     crate::history::lock(&mut tx, id).await?;
     let previous = crate::history::previous_event(&mut *tx, id, i64::MAX).await?;
     let previous = previous.as_ref().map(|(seq, payload)| (*seq, payload));
@@ -2187,7 +2806,7 @@ pub async fn append_event(
     // are written once a message, at its start and end (#64).
     if previous.is_some_and(|(_, previous)| crate::history::continues(previous, payload)) {
         tx.commit().await?;
-        return Ok((seq, at));
+        return Ok(crate::owners::Fenced::Written((seq, at)));
     }
     let replied = previous.filter(|(_, p)| p["sessionUpdate"] == "agent_message_chunk");
     touch(
@@ -2216,7 +2835,7 @@ pub async fn append_event(
         }
     }
     tx.commit().await?;
-    Ok((seq, at))
+    Ok(crate::owners::Fenced::Written((seq, at)))
 }
 
 /// Notes on the session's row that its log moved: when, and where the agent's latest reply reaches if it moved.
@@ -2427,6 +3046,8 @@ pub struct ProposalRow {
     pub decided_by: Option<String>,
     /// The session reviewing it, while it's in review (ADR 24).
     pub review_session_id: Option<Uuid>,
+    /// What carrying it out waits on, while it does.
+    pub progress: Option<Value>,
 }
 
 impl ProposalRow {
@@ -2446,6 +3067,10 @@ impl ProposalRow {
             review_session_id: self.review_session_id,
             summary: None,
             version: Some(proposal_version(&self.payload)),
+            progress: self
+                .progress
+                .clone()
+                .and_then(|progress| serde_json::from_value(progress).ok()),
         }
     }
 }
@@ -2568,7 +3193,7 @@ pub async fn matching_standing_approval(
     .await
 }
 
-pub(crate) const PROPOSAL_COLUMNS: &str = "id, session_id, kind, status, payload, result, error, reason, created_at, decided_at, decided_by, review_session_id";
+pub(crate) const PROPOSAL_COLUMNS: &str = "id, session_id, kind, status, payload, result, error, reason, created_at, decided_at, decided_by, review_session_id, progress";
 
 /// A new proposal, `pending` a human's review or `in_review` by a review session first (ADR 24).
 pub async fn insert_proposal(
@@ -2619,6 +3244,7 @@ pub async fn proposals_with_status(
     .bind(status.as_str())
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// The executions that set pull request `$2` of repository `$1` to merge, the one in effect first: opened with
@@ -2693,6 +3319,7 @@ pub async fn merging_stacks(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> {
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Pull requests approved to merge themselves but opened onto another branch, still waiting to be on the default
@@ -2704,6 +3331,7 @@ pub async fn pulls_waiting_to_merge(db: &PgPool) -> sqlx::Result<Vec<ProposalRow
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Records that the watch of a stack set to merge itself ([`merging_stacks`]) ended: it merged, or moved and was told,
@@ -2767,6 +3395,7 @@ pub async fn withdraw_sent_back_of_archived(db: &PgPool) -> sqlx::Result<Vec<Pro
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 pub async fn get_proposal(db: &PgPool, id: Uuid) -> sqlx::Result<Option<ProposalRow>> {
@@ -2793,6 +3422,7 @@ pub async fn list_proposals(
     .bind(status.map(ProposalStatus::as_str))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Moves a pending proposal to a decided state; returns `None` if it was no longer pending.
@@ -2840,7 +3470,7 @@ pub async fn finish_proposal(
     error: Option<&str>,
 ) -> sqlx::Result<ProposalRow> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "update proposals set status = $2, result = $3, error = $4 where id = $1 returning {PROPOSAL_COLUMNS}"
+        "update proposals set status = $2, result = $3, error = $4, progress = null where id = $1 returning {PROPOSAL_COLUMNS}"
     )))
     .bind(id)
     .bind(status.as_str())
@@ -2919,6 +3549,47 @@ pub async fn request_changes(
     Ok(Some((row, request)))
 }
 
+/// Rejects a proposal waiting for the user with `reason` and their line `comments`, only while it's `pending` with
+/// `payload` (what they commented on), and keeps the comments with it as a request already answered, so they're there to
+/// read whatever becomes of the notice. `None` when it isn't any more.
+pub async fn reject_with_comments(
+    db: &PgPool,
+    id: Uuid,
+    payload: &Value,
+    reason: Option<&str>,
+    comments: &Value,
+    decided_by: &str,
+) -> sqlx::Result<Option<ProposalRow>> {
+    let mut tx = db.begin().await?;
+    let row: Option<ProposalRow> = sqlx::query_as(AssertSqlSafe(format!(
+        "update proposals set status = 'rejected', reason = $3, decided_by = $4, decided_at = now() \
+         where id = $1 and status = 'pending' and payload = $2 returning {PROPOSAL_COLUMNS}"
+    )))
+    .bind(id)
+    .bind(payload)
+    .bind(reason)
+    .bind(decided_by)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    sqlx::query(
+        "insert into change_requests (id, proposal_id, version, note, comments, requested_by, answered_at) \
+         values ($1, $2, $3, $4, $5, $6, now())",
+    )
+    .bind(Uuid::now_v7())
+    .bind(id)
+    .bind(proposal_version(payload))
+    .bind(reason)
+    .bind(comments)
+    .bind(decided_by)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(row))
+}
+
 /// A proposal's requests for changes by its user, first to last.
 pub async fn change_requests(db: &PgPool, proposal: Uuid) -> sqlx::Result<Vec<ChangeRequestRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
@@ -2979,14 +3650,21 @@ async fn insert_grant(
     grant: &Grant,
     expires_at: Option<&str>,
 ) -> sqlx::Result<Uuid> {
+    // One given without an expiry that runs out once it's idle (`web:read`) gets one now, which each use moves on.
+    let idle = expires_at
+        .is_none()
+        .then(|| crate::capabilities::idle_expiry(&grant.capability))
+        .flatten()
+        .map(|idle| idle.num_seconds());
     sqlx::query_scalar(
-        "insert into session_grants (session_id, capability, params, expires_at) \
+        "insert into session_grants (session_id, capability, params, expires_at, idle_for) \
          select $1, $2, case when $5::text is null or $3 ? 'credentials' then $3 \
            else $3 || coalesce((select jsonb_build_object('credentials', \
                jsonb_agg(c.id::text order by c.is_default desc, c.created_at)) \
              from credentials c join sessions s on s.owner = c.owner where s.id = $1 and c.kind = $5 \
              having count(*) > 0), '{}') end, \
-           $4::timestamptz \
+           coalesce($4::timestamptz, now() + $6::bigint * interval '1 second'), \
+           $6::bigint * interval '1 second' \
          returning id",
     )
     .bind(session)
@@ -2994,6 +3672,7 @@ async fn insert_grant(
     .bind(&grant.params)
     .bind(expires_at)
     .bind(crate::capabilities::account_kind(&grant.capability))
+    .bind(idle)
     .fetch_one(db)
     .await
 }
@@ -3035,7 +3714,7 @@ pub async fn change_grant(
     }
     if let Some(expires_at) = expires_at {
         found |= sqlx::query(
-            "update session_grants set expires_at = $3 where id = $2 and session_id = $1",
+            "update session_grants set expires_at = $3, idle_for = null where id = $2 and session_id = $1",
         )
         .bind(session)
         .bind(id)
@@ -3047,6 +3726,20 @@ pub async fn change_grant(
     }
     tx.commit().await?;
     Ok(found)
+}
+
+/// Moves the expiry of a session's live grants of `capability` that run out once idle to that long from now: it used
+/// them just now.
+pub async fn slide_grants(db: &PgPool, session: Uuid, capability: &str) -> sqlx::Result<u64> {
+    Ok(sqlx::query(
+        "update session_grants set expires_at = now() + idle_for \
+         where session_id = $1 and capability = $2 and idle_for is not null and expires_at > now()",
+    )
+    .bind(session)
+    .bind(capability)
+    .execute(db)
+    .await?
+    .rows_affected())
 }
 
 /// Revokes one of a session's grants; returns what it was.
@@ -3689,7 +4382,8 @@ pub async fn room_candidates(
     )))
     .bind(quiet_since)
     .fetch_all(db)
-    .await?;
+    .await
+    .map(readable_rows)?;
     let mut candidates = Vec::with_capacity(rows.len());
     for row in rows {
         let kept = row.kind == SessionKind::Review && !reviewing(db, row.id).await?;
@@ -3728,6 +4422,7 @@ pub async fn retired_reviewers(db: &PgPool, since: DateTime<Utc>) -> sqlx::Resul
     .bind(since)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Whether a review session is reviewing a proposal now, as opposed to waiting on its author's fixes.
@@ -3847,6 +4542,21 @@ pub async fn insert_highlight(
     .bind(session)
     .bind(text)
     .fetch_one(db)
+    .await
+}
+
+/// One of a session's highlights.
+pub async fn get_highlight(
+    db: &PgPool,
+    session: Uuid,
+    id: Uuid,
+) -> sqlx::Result<Option<HighlightRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {HIGHLIGHT_COLUMNS} from highlights where session_id = $1 and id = $2"
+    )))
+    .bind(session)
+    .bind(id)
+    .fetch_optional(db)
     .await
 }
 
@@ -4108,6 +4818,7 @@ pub async fn proposals_in_review(db: &PgPool, session: Uuid) -> sqlx::Result<Vec
     .bind(session)
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// Follows an undecided proposal (#141) under its row's lock: `work` runs only while it's still `pending` or
@@ -4199,6 +4910,7 @@ pub async fn undecided_proposals(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> 
     )))
     .fetch_all(db)
     .await
+    .map(readable_rows)
 }
 
 /// The proposal a review session reviews.

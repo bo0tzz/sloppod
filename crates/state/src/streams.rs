@@ -14,15 +14,21 @@ pub const CLAIM_WITHIN: Duration = Duration::from_secs(10);
 type Awaited<S> = HashMap<Uuid, (Uuid, oneshot::Sender<Result<S, String>>)>;
 type Waiting<S> = Arc<Mutex<Awaited<S>>>;
 
-/// The streams awaited from pods, by id, each with the session whose pod is to dial it back.
+/// Each stream asked for on another replica's behalf, with its session and where a failure to open it goes.
+type Relaying = Arc<Mutex<HashMap<Uuid, (Uuid, oneshot::Sender<String>)>>>;
+
+/// The streams awaited from pods, by id, each with the session whose pod is to dial it back; and those the pods were
+/// asked for on another replica's behalf, which dial back there (ADR 38), whose failures come here.
 pub struct Dialbacks<S> {
     waiting: Waiting<S>,
+    relaying: Relaying,
 }
 
 impl<S> Default for Dialbacks<S> {
     fn default() -> Self {
         Self {
             waiting: Arc::default(),
+            relaying: Arc::default(),
         }
     }
 }
@@ -65,10 +71,32 @@ impl<S> Dialbacks<S> {
         }
     }
 
+    /// Notes that `session`'s pod is asked for stream `id` on behalf of the replica that awaits it (ADR 38): it's
+    /// dialled back there, and only a failure to open it comes here, for that replica to hear.
+    pub fn relay(&self, session: Uuid, id: Uuid) -> Relayed {
+        let (tx, rx) = oneshot::channel();
+        self.relaying
+            .lock()
+            .expect("dialbacks lock")
+            .insert(id, (session, tx));
+        Relayed {
+            id,
+            rx,
+            relaying: self.relaying.clone(),
+        }
+    }
+
     /// The pod couldn't open stream `id`.
     pub fn failed(&self, id: Uuid, session: Uuid, reason: String) {
         if let Some(tx) = self.take(id, session) {
             let _ = tx.send(Err(reason));
+            return;
+        }
+        let mut relaying = self.relaying.lock().expect("dialbacks lock");
+        if relaying.get(&id).is_some_and(|(s, _)| *s == session)
+            && let Some((_, tx)) = relaying.remove(&id)
+        {
+            let _ = tx.send(reason);
         }
     }
 
@@ -82,6 +110,34 @@ impl<S> Dialbacks<S> {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Awaited<S>> {
         self.waiting.lock().expect("dialbacks lock")
+    }
+}
+
+/// A stream asked for on another replica's behalf ([`Dialbacks::relay`]); its failure isn't awaited once this is
+/// dropped.
+pub struct Relayed {
+    pub id: Uuid,
+    rx: oneshot::Receiver<String>,
+    relaying: Relaying,
+}
+
+impl Relayed {
+    /// Why the pod couldn't open the stream, if it says so within [`CLAIM_WITHIN`]; `None` if it doesn't, as when it
+    /// dialled the stream back.
+    pub async fn failure(mut self) -> Option<String> {
+        tokio::time::timeout(CLAIM_WITHIN, &mut self.rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+    }
+}
+
+impl Drop for Relayed {
+    fn drop(&mut self) {
+        self.relaying
+            .lock()
+            .expect("dialbacks lock")
+            .remove(&self.id);
     }
 }
 
@@ -147,6 +203,27 @@ mod tests {
             expected.arrive().await,
             Err(DialbackError::Failed("nothing listens on port 3000".into()))
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_asked_for_elsewhere_is_never_claimed_here_but_its_failure_is_heard() {
+        let dialbacks = Dialbacks::<&str>::default();
+        let session = Uuid::new_v4();
+        let relayed = dialbacks.relay(session, Uuid::new_v4());
+        let id = relayed.id;
+        // It's dialled back to the replica that asked, so one that comes here is no stream of this replica's.
+        assert!(!dialbacks.awaited(id, session));
+        assert_eq!(dialbacks.claim(id, session, "stray"), Err("stray"));
+        dialbacks.failed(id, Uuid::new_v4(), "not theirs to fail".into());
+        dialbacks.failed(id, session, "nothing listens on port 3000".into());
+        assert_eq!(
+            relayed.failure().await.as_deref(),
+            Some("nothing listens on port 3000")
+        );
+
+        // One that's dialled back says nothing here.
+        let relayed = dialbacks.relay(session, Uuid::new_v4());
+        assert_eq!(relayed.failure().await, None);
     }
 
     #[tokio::test(start_paused = true)]

@@ -13,6 +13,10 @@ pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
 /// How old a replica's heartbeat may be before it counts as dead, and what it held is free to take.
 pub const DEAD_AFTER: Duration = Duration::from_secs(20);
 
+/// How long a replica goes without writing its heartbeat before it stops acting as any session's owner by itself:
+/// sooner than the others may take it for dead ([`DEAD_AFTER`]).
+pub const STEP_DOWN_AFTER: Duration = Duration::from_secs(15);
+
 /// How long a dead replica's row is kept, for seeing what ran when, before it's deleted. A clean shutdown deletes its
 /// own at once; this is for those that didn't get to.
 pub const FORGET_AFTER: Duration = Duration::from_secs(24 * 3600);
@@ -36,18 +40,36 @@ pub struct ReplicaRow {
 }
 
 /// Registers a replica that has just started; a row it had (written again after it was taken for dead) is replaced.
-/// One registered again comes back holding no job leases (`jobs`): it takes them anew, at a new epoch.
+/// One registered again comes back holding no job or session leases (`jobs`, `owners`): it takes them anew, at a new
+/// epoch. It isn't a target for others' hand-offs until it can accept links ([`accept_links`]).
 pub async fn register(db: &PgPool, id: Uuid, address: Option<IpAddr>) -> sqlx::Result<()> {
+    register_as(db, id, address, false).await
+}
+
+/// [`register`], marking the row draining from the start if `draining`: a replica whose row went while it was down,
+/// and that writes it again as it drains, isn't taken for one that takes sessions on (ADR 38).
+pub async fn register_as(
+    db: &PgPool,
+    id: Uuid,
+    address: Option<IpAddr>,
+    draining: bool,
+) -> sqlx::Result<()> {
     let mut tx = db.begin().await?;
     sqlx::query(
-        "insert into runtime_replicas (id, address) values ($1, $2)
-         on conflict (id) do update set address = excluded.address, heartbeat_at = now()",
+        "insert into runtime_replicas (id, address, draining, accepts_links) values ($1, $2, $3, false)
+         on conflict (id) do update set address = excluded.address, heartbeat_at = now(),
+             draining = runtime_replicas.draining or excluded.draining, accepts_links = false",
     )
     .bind(id)
     .bind(address.map(|a| a.to_string()))
+    .bind(draining)
     .execute(&mut *tx)
     .await?;
     sqlx::query("update job_leases set replica_id = null where replica_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("update session_owners set replica_id = null where replica_id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
@@ -56,13 +78,18 @@ pub async fn register(db: &PgPool, id: Uuid, address: Option<IpAddr>) -> sqlx::R
 
 /// Writes the replica's heartbeat; says whether its row was there to write it to (it's gone once it was forgotten).
 /// A replica whose heartbeat had lapsed was dead to the others meanwhile, so it comes back holding no job leases: a run
-/// of its that checked its lease while it was dead mustn't find it valid again at the same epoch.
+/// of its that checked its lease while it was dead mustn't find it valid again at the same epoch. Nor does it hold
+/// its session leases: a session another replica could have claimed meanwhile is claimed again, at a new epoch.
 pub async fn heartbeat(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
     let written: i64 = sqlx::query_scalar(
         "with was as (select heartbeat_at from runtime_replicas where id = $1),
          renewed as (update runtime_replicas set heartbeat_at = now() where id = $1 returning id),
          dropped as (
              update job_leases set replica_id = null where replica_id = $1
+                 and exists (select 1 from was where heartbeat_at <= now() - make_interval(secs => $2))
+         ),
+         unowned as (
+             update session_owners set replica_id = null where replica_id = $1
                  and exists (select 1 from was where heartbeat_at <= now() - make_interval(secs => $2))
          )
          select count(*) from renewed",
@@ -74,13 +101,38 @@ pub async fn heartbeat(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
     Ok(written > 0)
 }
 
-/// Marks the replica as draining, as it starts to stop: it takes nothing new on, and others needn't send it any.
-pub async fn drain(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
-    sqlx::query("update runtime_replicas set draining = true where id = $1")
+/// Marks the replica as able to take sessions handed to it (ADR 38, "Deploys"): it has bound the listener supervisors
+/// link to. Only while it isn't draining: the row is locked by this and by [`drain`] in turn, so a replica marked
+/// draining stays no target, whichever comes first. Says whether it was marked.
+pub async fn accept_links(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
+    let marked = sqlx::query(
+        "update runtime_replicas set accepts_links = true where id = $1 and not draining",
+    )
+    .bind(id)
+    .execute(db)
+    .await?
+    .rows_affected();
+    Ok(marked > 0)
+}
+
+/// Marks the replica as taking no sessions handed to it, as it starts to stop (ADR 38, "Deploys").
+pub async fn refuse_links(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query("update runtime_replicas set accepts_links = false where id = $1")
         .bind(id)
         .execute(db)
         .await?;
     Ok(())
+}
+
+/// Marks the replica as draining, as it starts to stop: it takes nothing new on, and others needn't send it any.
+/// Says whether its row was there to mark.
+pub async fn drain(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
+    let marked = sqlx::query("update runtime_replicas set draining = true where id = $1")
+        .bind(id)
+        .execute(db)
+        .await?
+        .rows_affected();
+    Ok(marked > 0)
 }
 
 /// Deletes the replica's row, as it stops: what it held is free at once rather than when its heartbeat ages.

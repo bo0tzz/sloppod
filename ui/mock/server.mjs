@@ -18,7 +18,7 @@ import { handleBoards, setBoardPosts } from './boards.mjs';
 import { mintPreview, startPreviewHost } from './previews.mjs';
 import { handleSkills, proposedSkill, proposedSkillDetail, saveProposedSkill } from './skills.mjs';
 import { createTagOnSession, handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
-import { autopilotGoing, autopilotNothingReady, autopilotPast, autopilotRun, autopilotSet, autopilotStopped, dashboardItems, groomersDone, handleWork, itemsOf, linkNewSession, setCosts, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
+import { autopilotGoing, autopilotNothingReady, autopilotPast, autopilotRun, autopilotSet, autopilotStopped, dashboardItems, groomersDone, handleWork, itemsOf, linkNewSession, setCosts, sweepIntoInbox, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
 
 const { values: args } = parseArgs({
   options: {
@@ -61,6 +61,8 @@ const highlights = new Map();
 /** The files agents showed (ADR 34), and their bytes. */
 const shownFiles = new Map();
 const shownBytes = new Map();
+// The shown files the agent deleted from its workspace since: the files host serves their copies, and says so in `gone`.
+const shownDeleted = new Set();
 /** The ports sessions showed (`show_user {port}`, ADR 34), by id. */
 const shownPorts = new Map();
 /** Set by `/_mock/previews?off=1`: the deployment has no preview domain, so ports and the pane don't open. */
@@ -474,6 +476,7 @@ const grantable = {
   model: "Claude's API, with the first of the owner's Claude accounts this grant names.",
   github: "GitHub's API and git.",
   packages: 'Package registries and tool downloads.',
+  'web:read': 'Any public website or API, read only: `GET` and `HEAD` without a body. Runs out a day after it was last used.',
   docs: 'Library documentation, through Context7.',
   codex: "Codex's API on chatgpt.com, with the first of the owner's ChatGPT logins this grant names.",
   subsessions: "Start sub-sessions of its own (`spawn_session`), each with its own pod and at most this session's grants.",
@@ -482,13 +485,47 @@ const grantable = {
 
 
 /** What the runtime says of a `host` grant (`capabilities::describe`). */
-const hostDescription = (host) => `${host}, reached directly on ports 443 and 80: uninspected, and without credentials.`;
+const hostDescription = (host) => `${host}, on ports 443 and 80, with any method and without credentials.`;
 
 /** The hosts the user lets all their sessions reach directly (`owner_hosts`). */
 const ownerHosts = [];
 /** The deployment's package hosts, a few of them. */
 const PACKAGE_HOSTS = ['crates.io', 'registry.npmjs.org', 'pypi.org'];
 
+
+/** What the deployment offers of `kube` (`KubeAccess::offer`). */
+const KUBE = {
+  levels: [
+    { name: 'read', cluster_role: 'sloppod-kube-read', writes: false },
+    { name: 'write', cluster_role: 'sloppod-kube-write', writes: true },
+    { name: 'admin', cluster_role: 'sloppod-kube-admin', unavailable: "its ClusterRole sloppod-kube-admin isn't there" },
+  ],
+  namespaces: ['app', 'sloppod'],
+  cluster: true,
+  max_write_hours: 8,
+};
+/** A `kube` grant checked as the runtime would (`KubeAccess::check`), or why it's refused. */
+function checkKube(params) {
+  const level = KUBE.levels.find((l) => l.name === params?.level && !l.unavailable);
+  if (!level) return { error: '`level` is one of read, write' };
+  const cluster = params.cluster === true;
+  if (cluster && params.namespaces) return { error: 'give `namespaces` or `cluster: true`, not both' };
+  const namespaces = cluster ? (level.writes ? KUBE.namespaces : []) : (params.namespaces ?? []);
+  if (!cluster && namespaces.length === 0) return { error: 'name the `namespaces`, from app, sloppod, or ask for `cluster: true`' };
+  const refused = namespaces.find((ns) => !KUBE.namespaces.includes(ns));
+  if (refused) return { error: `the namespace ${refused} can't be granted; these can: ${KUBE.namespaces.join(', ')}` };
+  const sensitive = cluster || namespaces.includes('sloppod');
+  const warnings = level.writes && sensitive ? ["in sloppod: can read sloppod's database password and master key"] : [];
+  const scope = cluster && !level.writes ? 'across the cluster' : `in ${namespaces.join(', ')}`;
+  return {
+    params: { level: level.name, cluster_role: level.cluster_role, writes: level.writes, warnings, sensitive, ...(cluster ? { cluster: true } : {}), ...(namespaces.length ? { namespaces } : {}) },
+    description: `The Kubernetes API with the level ${level.name} (${level.cluster_role}) ${scope}, through kubectl.`,
+    checked: JSON.stringify([level.cluster_role, namespaces, cluster]),
+    writes: level.writes,
+    sensitive,
+    warnings,
+  };
+}
 /** What the runtime says of a `work` grant (`grants::describe`). */
 const workDescription = (graph, level) =>
   `The work graph ${graph.name} (${graph.id}): ${
@@ -506,6 +543,8 @@ function withAccount(capability, params) {
 }
 
 // A model grant names all the owner's accounts of its kind when it's made, the default first, and keeps them (ADR 29).
+// `web:read` given without an expiry runs out a day after its last use (ADR 11), as `capabilities::idle_expiry` says.
+const IDLE_FOR = { 'web:read': 86400 };
 const newGrant = (capability, params, description, expires_at) => ({
   id: randomUUID(),
   capability,
@@ -513,6 +552,9 @@ const newGrant = (capability, params, description, expires_at) => ({
   description,
   created_at: now(),
   ...(expires_at ? { expires_at } : {}),
+  ...(!expires_at && IDLE_FOR[capability]
+    ? { expires_at: new Date(Date.now() + IDLE_FOR[capability] * 1000).toISOString(), idle_for: IDLE_FOR[capability] }
+    : {}),
 });
 
 /** The repository as a token reaches it: as it lists it, or, for a token that reaches more than it lists, any well-formed
@@ -537,7 +579,6 @@ function buildStartingGrants(wanted, id) {
   const grants = [
     newGrant('model', {}, grantable.model),
     newGrant('docs', {}, grantable.docs),
-    newGrant('subsessions', {}, grantable.subsessions),
   ];
   const has = (name) => grants.some((g) => g.capability === name);
   let repo = null;
@@ -999,9 +1040,11 @@ async function agentScript(session, turn, prompt) {
   }
 
   // The agent shows files (ADR 34): `Show: <path>, <path>, …`, each a `show_user` call; a `.png` is an image, anything
-  // else a file to download. With `Show (retract): <path> | <reason>` it shows one, then takes it back (`retract_shown`).
-  if (/^show( \(retract\))?:/i.test(prompt)) {
-    const [list, reason] = prompt.replace(/^show( \(retract\))?:\s*/i, '').split('|').map((t) => t.trim());
+  // else a file to download. With `Show (retract): <path> | <reason>` it shows one, then takes it back (`retract_shown`);
+  // with `Show (gone): <path>, …` it deletes them from its workspace afterwards, so only their copies are served.
+  if (/^show( \((retract|gone)\))?:/i.test(prompt)) {
+    const deletes = /^show \(gone\):/i.test(prompt);
+    const [list, reason] = prompt.replace(/^show( \((retract|gone)\))?:\s*/i, '').split('|').map((t) => t.trim());
     let last;
     for (const path of list.split(',').map((p) => p.trim())) {
       await step(1);
@@ -1016,6 +1059,7 @@ async function agentScript(session, turn, prompt) {
         status: 'completed',
         content: [{ type: 'content', content: { type: 'text', text: `Shown (shown ${last.id}). It's a card in the chat that the user can open or download; nothing waits on it.` } }],
       });
+      if (deletes && !port) shownDeleted.add(last.id);
     }
     if (reason !== undefined) {
       await step(1);
@@ -1754,7 +1798,12 @@ function createIssues(session, issues) {
       repo: session.data.repo,
       issues: issues ?? [
         { title: 'Steers should land at the next tool boundary', body: 'Steering interrupts the running generation.', labels: ['dogfood'] },
-        { title: 'Fail fast on blocked egress', body: 'Blocked connections hang until the client times out.', labels: ['dogfood', 'enforcement'] },
+        {
+          title: 'Fail fast on blocked egress',
+          body: 'Blocked connections hang until the client times out.',
+          labels: ['dogfood', 'enforcement'],
+          work: { graph: '0192f000-0000-7000-8000-000000000001', item: '0192f000-0000-7000-8000-0000000000aa', role: 'completes' },
+        },
         { title: 'Show the version in the UI', body: '', labels: [] },
       ],
     },
@@ -1973,11 +2022,13 @@ function createShown(session, path) {
     content_type: type,
     read_at: now(),
     kept: true,
+    gone: false,
     // As the runtime decides: what the files host shows, rather than sending as an attachment.
     pane: type !== 'application/octet-stream',
   });
   shownFiles.set(file.id, file);
   shownBytes.set(file.id, bytes);
+  shownDeleted.delete(file.id);
   return file;
 }
 
@@ -2046,9 +2097,9 @@ const availableRepos = () => (credentials.some((c) => c.kind === 'github-app') ?
 /** An `owner/name` the user can access, or a bare name that matches exactly one of them. */
 /** What a new session can start with besides model access, memory and the repository: the runtime's `starting::offered`. */
 // Model access and docs come with every session, so they aren't chosen.
-const startingCapabilities = () => ['github', 'packages', 'history', ...(credentials.some((c) => c.kind === 'chatgpt') ? ['codex'] : [])];
-/** Those a session has unless the user leaves them out: codex only when chosen. */
-const onByDefault = () => startingCapabilities().filter((capability) => capability !== 'codex');
+const startingCapabilities = () => ['github', 'packages', 'history', 'subsessions', 'web:read', ...(credentials.some((c) => c.kind === 'chatgpt') ? ['codex'] : [])];
+/** Those a session has unless the user leaves them out: codex, sub-sessions and web:read only when chosen. */
+const onByDefault = () => startingCapabilities().filter((capability) => !['codex', 'subsessions', 'web:read'].includes(capability));
 /** A suggestion, as `starting::suggestion` makes it. */
 const suggestion = (repo, from = repo ? 'message' : null) => ({ repo, repo_from: from, capabilities: onByDefault(), offered: startingCapabilities() });
 
@@ -2075,7 +2126,7 @@ function modelOf(parent) {
   return model ? { model } : {};
 }
 
-function createSession({ prompt, repo, title, capabilities, parent, starting, images = [] }) {
+function createSession({ prompt, repo, title, capabilities, parent, starting, images = [], uploads = [] }) {
   const id = starting?.id ?? randomUUID();
   const created = now();
   // Absent, the repository is derived from the prompt; null means none. A starting set given as grants has its own.
@@ -2085,7 +2136,7 @@ function createSession({ prompt, repo, title, capabilities, parent, starting, im
   const chosen = (capability) => (capabilities ?? ['github', 'packages', 'history']).includes(capability) || (capability === 'github' && sessionRepo);
   const session = new MockSession({
     id,
-    title: title ?? (defaultTitle(prompt) || images[0]?.uri || 'Image'),
+    title: title ?? (defaultTitle(prompt) || images[0]?.uri || uploaded.get(uploads[0])?.upload.name || 'Image'),
     repo: sessionRepo,
     branch,
     grants: [
@@ -2094,8 +2145,7 @@ function createSession({ prompt, repo, title, capabilities, parent, starting, im
         : [
             newGrant('model', {}, grantable.model),
             newGrant('docs', {}, grantable.docs),
-            newGrant('subsessions', {}, grantable.subsessions),
-            ...['github', 'packages', 'history', 'codex'].filter(chosen).map((capability) => newGrant(capability, {}, grantable[capability])),
+            ...['github', 'packages', 'history', 'subsessions', 'web:read', 'codex'].filter(chosen).map((capability) => newGrant(capability, {}, grantable[capability])),
           ]),
       ...(sessionRepo && !starting
         ? [
@@ -2124,7 +2174,12 @@ function createSession({ prompt, repo, title, capabilities, parent, starting, im
   });
   sessions.set(id, session);
   for (const grant of session.data.grants) if (grant.capability === 'repo') tagSessionRepo(session, grant.params.repo);
-  const blocks = images.map((image) => ({ type: 'image', ...image }));
+  // Like the runtime: the files uploaded for it become the session's, linked after its text and images.
+  for (const upload of uploads) uploaded.get(upload).session = id;
+  const blocks = [
+    ...images.map((image) => ({ type: 'image', ...image })),
+    ...uploads.map((upload) => uploadLink(uploaded.get(upload).upload)),
+  ];
   queuePrompt(session, prompt, undefined, undefined, undefined, blocks);
   return session;
 }
@@ -2150,7 +2205,7 @@ function startWaiting(session) {
   const next = waitingList(session).shift();
   if (!next) return;
   broadcastQueue(session);
-  runTurn(session, next.text, { messageId: next.id }).then(next.resolve, next.reject);
+  runTurn(session, next.text, { messageId: next.id, images: promptExtras(next.prompt ?? []) }).then(next.resolve, next.reject);
 }
 
 function queuePrompt(session, text, done = () => {}, fail = () => {}, messageId = undefined, images = []) {
@@ -2378,6 +2433,14 @@ function handleCall(conn, message) {
         conn.error(id, -32000, 'the runtime refused it');
         return;
       }
+      let prompt;
+      try {
+        prompt = resolveUploads(session.data.id, params.prompt ?? []);
+      } catch (error) {
+        conn.error(id, -32602, error.message);
+        return;
+      }
+      const extras = promptExtras(prompt);
       // A model picked that needs the agent started again is moved onto first (#461).
       if (session.data.pending_model) {
         session.data.model = session.data.pending_model;
@@ -2393,6 +2456,7 @@ function handleCall(conn, message) {
           (stopReason) => conn.respond(id, { stopReason }),
           (error) => conn.error(id, -32603, String(error)),
           messageId,
+          extras,
         );
         startAgent(session, DELAY * 8);
         return;
@@ -2401,6 +2465,7 @@ function handleCall(conn, message) {
         waitingList(session).push({
           id: messageId,
           text: promptText(params.prompt),
+          ...(extras.length ? { prompt } : {}),
           resolve: (stopReason) => conn.respond(id, { stopReason }),
           reject: (error) => conn.error(id, -32603, String(error)),
         });
@@ -2411,8 +2476,7 @@ function handleCall(conn, message) {
         conn.error(id, -32000, `The session is ${session.data.phase}`);
         return;
       }
-      const images = (params.prompt ?? []).filter((block) => block?.type === 'image');
-      runTurn(session, promptText(params.prompt), { messageId, images }).then(
+      runTurn(session, promptText(params.prompt), { messageId, images: extras }).then(
         (stopReason) => conn.respond(id, { stopReason }),
         (error) => 
           error === LINK_DROPPED
@@ -2486,20 +2550,20 @@ function handleCall(conn, message) {
       if (!message) return;
       if (session.turn) {
         const deliver = () => {
-          echoUser(session, message.text, { steering: true, messageId: message.id });
+          echoUser(session, message.text, { steering: true, messageId: message.id, images: promptExtras(message.prompt ?? []) });
           session.turn?.steers.push({ text: message.text });
           conn.respond(id, { outcome: 'injected' });
           message.resolve('end_turn');
         };
         // Like an agent too busy to take it: on its way, shown as steered in, until the test lets it through.
         if (session.holdSteers) {
-          steeringList(session).push({ id: message.id, text: message.text, deliver });
+          steeringList(session).push({ id: message.id, text: message.text, prompt: message.prompt, deliver });
           broadcastQueue(session);
           return;
         }
         deliver();
       } else {
-        runTurn(session, message.text).then(message.resolve, message.reject);
+        runTurn(session, message.text, { images: promptExtras(message.prompt ?? []) }).then(message.resolve, message.reject);
         conn.respond(id, { outcome: 'startedNewTurn' });
       }
       return;
@@ -2589,6 +2653,71 @@ async function readBody(req) {
   return JSON.parse(data);
 }
 
+/** Files uploaded for messages to link to, by id: `{ upload, session }`, `session` null until a new session takes it. */
+const uploaded = new Map();
+const MAX_UPLOAD_BYTES = 25 << 20;
+const MAX_UPLOADS_PER_MESSAGE = 10;
+/** Set by `/_mock/fail-next-upload`: the next upload fails. */
+let failNextUpload = false;
+
+/** Like the runtime: takes a file's bytes, refusing one over the cap as soon as the body passes it. */
+async function upload(req, res, url, session) {
+  const name = url.searchParams.get('name');
+  if (!name) return json(res, 400, { error: { code: 'invalid', message: 'a file needs a name' } });
+  if (failNextUpload) {
+    failNextUpload = false;
+    for await (const _ of req);
+    return json(res, 502, { error: { code: 'unavailable', message: 'the upload was cut off' } });
+  }
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_UPLOAD_BYTES) {
+      res.setHeader('connection', 'close');
+      return json(res, 413, { error: { code: 'invalid', message: 'a file can be at most 25 MB' } });
+    }
+  }
+  const id = randomUUID();
+  const safe = name.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 100) || 'file';
+  const file = {
+    id,
+    name,
+    path: `/workspace/home/uploads/${id}/${safe}`,
+    mimeType: req.headers['content-type'] || 'application/octet-stream',
+    size,
+  };
+  uploaded.set(id, { upload: file, session });
+  return json(res, 201, file);
+}
+
+const uploadLink = (file) => ({
+  type: 'resource_link',
+  uri: `file://${file.path}`,
+  name: file.name,
+  mimeType: file.mimeType,
+  size: file.size,
+  _meta: { sloppod: { upload: file.id } },
+});
+
+/** Like the runtime: a prompt's links to uploaded files become links to where each is in the pod, whatever else they
+ * said. Throws for more than ten, or an id that isn't a file uploaded to `session`. */
+function resolveUploads(session, prompt) {
+  const linking = (block) => block?.type === 'resource_link' && block._meta?.sloppod?.upload !== undefined;
+  if (prompt.filter(linking).length > MAX_UPLOADS_PER_MESSAGE) {
+    throw new Error(`a message links to at most ${MAX_UPLOADS_PER_MESSAGE} files`);
+  }
+  return prompt.map((block) => {
+    if (!linking(block)) return block;
+    const id = block._meta.sloppod.upload;
+    const kept = uploaded.get(id);
+    if (!kept || kept.session !== session) throw new Error(`${id} isn't a file uploaded to this session`);
+    return uploadLink(kept.upload);
+  });
+}
+
+/** What a prompt carries besides its text: its images and links, echoed after the text. */
+const promptExtras = (prompt) => prompt.filter((block) => block?.type === 'image' || block?.type === 'resource_link');
+
 const sortedSessions = () =>
   [...sessions.values()]
     .map((s) => s.data)
@@ -2598,6 +2727,13 @@ const sortedSessions = () =>
 async function handleApi(req, res, url) {
   const parts = url.pathname.replace(/^\/api\/v1\/?/, '').split('/').filter(Boolean);
   const method = req.method;
+
+  if (parts[0] === 'uploads' && parts.length === 1 && method === 'POST') return upload(req, res, url, null);
+  if (parts[0] === 'sessions' && parts[2] === 'uploads' && parts.length === 3 && method === 'POST') {
+    const session = sessions.get(parts[1]);
+    if (!session || session.data.deleted_at) return json(res, 404, { error: 'not found' });
+    return upload(req, res, url, session.data.id);
+  }
 
   if (parts[0] === 'repos' && parts.length === 1 && method === 'GET') return json(res, 200, availableRepos());
   if (parts[0] === 'me' && parts.length === 1 && method === 'GET') {
@@ -2636,6 +2772,11 @@ async function handleApi(req, res, url) {
   }
   if (parts[0] === 'spend' && parts.length === 1 && method === 'GET') return json(res, 200, spend);
   if (parts[0] === 'standing-approvals') return handleStandingApprovals(req, res, parts);
+  if (parts[0] === 'kube' && parts.length === 1 && method === 'GET') return json(res, 200, KUBE);
+  if (parts[0] === 'kube' && parts[1] === 'check' && method === 'POST') {
+    const { params: _, ...checked } = checkKube(await readBody(req));
+    return checked.error ? json(res, 400, { error: checked.error }) : json(res, 200, checked);
+  }
   if (parts[0] === 'hosts') {
     if (parts.length === 1 && method === 'GET') return json(res, 200, { packages: PACKAGE_HOSTS, own: ownerHosts });
     if (parts.length === 1 && method === 'POST') {
@@ -2743,9 +2884,15 @@ async function handleApi(req, res, url) {
     }
     if (parts.length === 1 && method === 'POST') {
       const body = await readBody(req);
-      if (typeof body.prompt !== 'string' || (!body.prompt.trim() && !body.images?.length)) {
+      if (typeof body.prompt !== 'string' || (!body.prompt.trim() && !body.images?.length && !body.uploads?.length)) {
         return json(res, 400, { error: 'prompt is required' });
       }
+      const uploads = body.uploads ?? [];
+      if (uploads.length > MAX_UPLOADS_PER_MESSAGE) {
+        return json(res, 400, { error: `a message links to at most ${MAX_UPLOADS_PER_MESSAGE} files` });
+      }
+      const notWaiting = uploads.find((upload) => !uploaded.has(upload) || uploaded.get(upload).session !== null);
+      if (notWaiting) return json(res, 400, { error: `${notWaiting} isn't a file waiting for a new session` });
       if (body.repo !== undefined && body.repo !== null && !availableRepos().includes(body.repo)) {
         return json(res, 400, { error: `unknown repository ${body.repo}` });
       }
@@ -2884,6 +3031,7 @@ async function handleApi(req, res, url) {
       const file = shownFiles.get(parts[3]);
       if (!file || file.session_id !== session.data.id) return json(res, 404, { error: { code: 'not_found', message: 'no such shown file' } });
       if (file.retracted_at) return json(res, 410, { error: { code: 'gone', message: `the agent took it back: ${file.retraction_reason}` } });
+      file.gone = shownDeleted.has(file.id);
       const download = url.searchParams.has('download');
       if (!download && file.content_type !== 'image/png') {
         return json(res, 415, { error: { code: 'unsupported_type', message: 'only PNG, JPEG, GIF and WebP images show inline' } });
@@ -3036,6 +3184,23 @@ async function handleApi(req, res, url) {
         void notifyAgent(session, 'sloppod: the user granted this session work.', 'Thanks, I can see the work graph now.');
         return json(res, 201, session.data);
       }
+      if (body.capability === 'kube') {
+        const checked = checkKube(body.params);
+        if (checked.error) return json(res, 400, { error: checked.error });
+        if (body.params.checked && body.params.checked !== checked.checked) {
+          return json(res, 409, { error: 'what this grant reaches changed since it was checked; check it again' });
+        }
+        const latest = Date.now() + KUBE.max_write_hours * 3600_000;
+        if (checked.writes && body.expires_at && Date.parse(body.expires_at) > latest + 60_000) {
+          return json(res, 400, { error: `Kubernetes access that writes runs for at most ${KUBE.max_write_hours} hours at a time` });
+        }
+        const expires = checked.writes && !body.expires_at ? new Date(latest).toISOString() : body.expires_at;
+        const beware = checked.warnings.length ? ` Beware: it ${checked.warnings.join('; ')}.` : '';
+        session.data.grants.push(newGrant('kube', checked.params, checked.description + beware, expires));
+        session.broadcast();
+        void notifyAgent(session, 'sloppod: the user granted this session kube.', 'Thanks, I can reach the Kubernetes API now.');
+        return json(res, 201, session.data);
+      }
       if (body.capability === 'host') {
         const host = String(body.params?.host ?? '').trim().toLowerCase();
         if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host)) return json(res, 400, { error: `${JSON.stringify(host)} isn't a host's name` });
@@ -3100,6 +3265,7 @@ async function handleApi(req, res, url) {
       if (body.credentials) grant.params = { ...grant.params, credentials: body.credentials };
       if (body.expires_at === null) delete grant.expires_at;
       else if (body.expires_at) grant.expires_at = body.expires_at;
+      if (body.expires_at !== undefined) delete grant.idle_for;
       session.broadcast();
       void notifyAgent(session, `sloppod: the user changed this session's grant ${grant.capability}.`, 'Noted.');
       return json(res, 200, session.data);
@@ -3153,37 +3319,42 @@ async function handleApi(req, res, url) {
     }
     if (parts.length === 3 && parts[2] === 'reviews' && method === 'GET') return json(res, 200, reviews.get(proposal.id) ?? []);
     if (parts.length === 3 && parts[2] === 'change-requests' && method === 'GET') return json(res, 200, changeRequests.get(proposal.id) ?? []);
-    if (parts.length === 3 && parts[2] === 'request-changes' && method === 'POST') {
-      // As the runtime: a pull request or stack waiting for the user goes back to its agent with the note and comments.
-      if (proposal.kind !== 'github.pr.create' && proposal.kind !== 'github.stack.create') {
-        return json(res, 400, { error: 'only a change, like a pull request or a stack, can have changes requested' });
-      }
-      if (proposal.status !== 'pending') return json(res, 409, { error: `proposal is already ${proposal.status}` });
-      const body = await readBody(req);
-      const note = body.note?.trim() || undefined;
-      const comments = (body.comments ?? []).map((comment, index) => ({ id: `c${index + 1}`, ...comment, side: comment.side ?? 'new' }));
-      if (!note && comments.length === 0) return json(res, 400, { error: 'say what to change: a `note`, or `comments` on lines' });
-      const requests = changeRequests.get(proposal.id) ?? [];
-      requests.push({ id: randomUUID(), version: proposal.version ?? '', ...(note ? { note } : {}), comments, requested_by: 'dev', created_at: now() });
-      changeRequests.set(proposal.id, requests);
-      proposal.status = 'changes_requested';
-      broadcastProposal(proposal);
-      const session = sessions.get(proposal.session_id);
-      const listed = comments.map((c) => `- [${c.id}] ${c.path}:${c.line}${c.end_line ? `-${c.end_line}` : ''}: ${c.body}`).join('\n');
-      if (session) void notifyAgent(session, `The user asks for changes to your proposal.${note ? ` ${note}` : ''}${listed ? `\n\n${listed}` : ''}`, "I'll work on those changes.");
-      return json(res, 200, publicProposal(proposal));
-    }
     if (parts.length === 3 && method === 'POST' && (parts[2] === 'approve' || parts[2] === 'reject')) {
       if (proposal.status !== 'pending') return json(res, 409, { error: `proposal is already ${proposal.status}` });
       const body = await readBody(req);
       const session = sessions.get(proposal.session_id);
-      proposal.decided_at = now();
       let notice;
       let ack;
       if (parts[2] === 'reject') {
+        // As the runtime: comments on lines go only with a change, on the version the user saw, to its agent.
+        const comments = (body.comments ?? []).map((comment, index) => ({ id: `c${index + 1}`, ...comment, side: comment.side ?? 'new' }));
+        if (comments.length > 0) {
+          if (proposal.kind !== 'github.pr.create' && proposal.kind !== 'github.stack.create') {
+            return json(res, 400, { error: 'only a change, like a pull request or a stack, takes comments on lines' });
+          }
+          if ((url.searchParams.get('seen') ?? '') !== (proposal.version ?? '')) return json(res, 409, { error: 'the proposal changed since it was shown' });
+        }
         proposal.status = 'rejected';
+        proposal.decided_at = now();
         if (body.reason) proposal.reason = body.reason;
-        notice = `Your proposal was rejected${body.reason ? `: ${body.reason}` : '.'}`;
+        if (comments.length > 0) {
+          // Kept with it as a request already answered, as the runtime keeps them.
+          const requests = changeRequests.get(proposal.id) ?? [];
+          requests.push({
+            id: randomUUID(),
+            version: proposal.version ?? '',
+            ...(body.reason ? { note: body.reason } : {}),
+            comments,
+            requested_by: 'dev',
+            created_at: now(),
+            answered_at: now(),
+          });
+          changeRequests.set(proposal.id, requests);
+        }
+        const listed = comments
+          .map((c) => `- [${c.id}] ${c.path}:${c.line}${c.end_line ? `-${c.end_line}` : ''}${c.side === 'old' ? ' (removed lines)' : ''}${c.head ? ` on ${c.head}` : ''}: ${c.body}`)
+          .join('\n');
+        notice = `Your proposal was rejected${body.reason ? `: ${body.reason}` : '.'}${listed ? `\n\n${listed}` : ''}`;
         ack = "Understood, I'll leave that be.";
       } else {
         return json(res, 200, approve(proposal, body, 'dev'));
@@ -4100,20 +4271,25 @@ const server = http.createServer(async (req, res) => {
       failures.push({ session_id: session.data.id, title: url.searchParams.get('title') ?? 'The turn failed', description, at: now() });
       return json(res, 200, {});
     }
-    if (url.pathname === '/_mock/changes-answered' && req.method === 'POST') {
-      // The agent sends a proposal it was asked to change back to the user, as `request_review` does: { proposal, replies? }.
+    if (url.pathname === '/_mock/change-request' && req.method === 'POST') {
+      // A request for changes from before Reject carried line comments, answered by its agent: { proposal, note?,
+      // comments, replies? }.
       const body = await readBody(req);
       const proposal = proposals.get(body.proposal ?? '');
-      const open = changeRequests.get(proposal?.id)?.at(-1);
-      if (!proposal || proposal.status !== 'changes_requested' || !open || open.answered_at) {
-        return json(res, 409, { error: 'no request for changes waits on it' });
-      }
-      open.answered_at = now();
-      if (body.replies) open.replies = body.replies;
-      proposal.status = 'pending';
-      broadcastProposal(proposal);
-      sessions.get(proposal.session_id)?.broadcast();
-      return json(res, 200, publicProposal(proposal));
+      if (!proposal) return json(res, 404, { error: 'proposal not found' });
+      const requests = changeRequests.get(proposal.id) ?? [];
+      requests.push({
+        id: randomUUID(),
+        version: proposal.version ?? '',
+        ...(body.note ? { note: body.note } : {}),
+        comments: body.comments ?? [],
+        requested_by: 'dev',
+        created_at: now(),
+        answered_at: now(),
+        ...(body.replies ? { replies: body.replies } : {}),
+      });
+      changeRequests.set(proposal.id, requests);
+      return json(res, 200, requests);
     }
     if (url.pathname === '/_mock/proposal' && req.method === 'POST') {
       // A proposal of a session in any state: { session, kind, status, payload, result?, error?, review?: {verdict, summary,
@@ -4138,6 +4314,35 @@ const server = http.createServer(async (req, res) => {
       proposals.set(proposal.id, proposal);
       broadcastProposal(proposal);
       session.broadcast();
+      return json(res, 200, publicProposal(proposal));
+    }
+    if (url.pathname === '/_mock/proposal-moved' && req.method === 'POST') {
+      // An undecided change follows a push to its branch: { proposal }, with a new head and version.
+      const body = await readBody(req);
+      const proposal = proposals.get(body.proposal ?? '');
+      if (!proposal) return json(res, 404, { error: 'proposal not found' });
+      proposal.payload = { ...proposal.payload, head_sha: sha() };
+      proposal.version = sha();
+      broadcastProposal(proposal);
+      return json(res, 200, publicProposal(proposal));
+    }
+    if (url.pathname === '/_mock/progress' && req.method === 'POST') {
+      // What an approved proposal being carried out waits on, as the runtime tells it: { id, note, until? }.
+      const body = await readBody(req);
+      const proposal = proposals.get(body.id ?? '');
+      if (!proposal || proposal.status !== 'approved') return json(res, 409, { error: 'no approved proposal by that id' });
+      proposal.progress = { note: body.note, at: now(), ...(body.until ? { until: body.until } : {}) };
+      broadcastProposal(proposal);
+      return json(res, 200, publicProposal(proposal));
+    }
+    if (url.pathname === '/_mock/carried' && req.method === 'POST') {
+      // An approved proposal carried out, as the runtime tells it: { id, status, result?, error? }; what it waited on goes.
+      const body = await readBody(req);
+      const proposal = proposals.get(body.id ?? '');
+      if (!proposal || proposal.status !== 'approved') return json(res, 409, { error: 'no approved proposal by that id' });
+      Object.assign(proposal, { status: body.status, result: body.result, error: body.error });
+      delete proposal.progress;
+      broadcastProposal(proposal);
       return json(res, 200, publicProposal(proposal));
     }
     if (url.pathname === '/_mock/wrap-up' && req.method === 'POST') {
@@ -4178,6 +4383,11 @@ const server = http.createServer(async (req, res) => {
       // What a graph's items cost, as the runtime reads them: { graph, ...WorkCosts }.
       const { graph, ...costs } = await readBody(req);
       return json(res, 200, setCosts(graph, costs));
+    }
+    if (url.pathname === '/_mock/inbox' && req.method === 'POST') {
+      // The sweep filing open issues into a graph's Inbox (#611): { graph, titles }.
+      const { graph, titles } = await readBody(req);
+      return json(res, 200, sweepIntoInbox(graph, titles));
     }
     if (url.pathname === '/_mock/groomers-done' && req.method === 'POST') {
       groomersDone();
@@ -4223,6 +4433,10 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/_mock/forget-timezone' && req.method === 'POST') {
       settings.timezone = null;
       return json(res, 200, {});
+    }
+    if (url.pathname === '/_mock/fail-next-upload' && req.method === 'POST') {
+      failNextUpload = true;
+      return json(res, 200, { failNextUpload });
     }
     if (url.pathname === '/_mock/fail-next-prompt' && req.method === 'POST') {
       failNextPrompt = true;
@@ -4703,7 +4917,7 @@ server.on('upgrade', (req, socket, head) => {
 
 if (!args['no-seed']) await seed();
 /** The stand-in preview origin (`mock/previews.mjs`): another origin, as the preview domain's hosts are. */
-const previewOrigin = await startPreviewHost({ files: shownFiles, bytes: shownBytes });
+const previewOrigin = await startPreviewHost({ files: shownFiles, bytes: shownBytes, deleted: shownDeleted });
 server.listen(Number(args.port), () => {
   // The port it got, which `--port 0` leaves to the system: the end-to-end tests read it from this line.
   console.log(`mock sloppod runtime on http://localhost:${server.address().port}${args.static ? ` serving ${args.static}` : ''}`);

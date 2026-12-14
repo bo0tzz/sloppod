@@ -457,6 +457,15 @@ async fn a_purge_claim_wins_over_restoring_and_is_retried_until_done(db: PgPool)
     assert!(!db::restore(&db, s).await.unwrap());
     assert!(db::deleted_sessions(&db, "dev").await.unwrap().is_empty());
 
+    sqlx::query("insert into credentials (id, owner, kind, name, secret) values (gen_random_uuid(), 'dev', 'claude', 'Work', '')")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("insert into session_attached_accounts (session_id, kind, credential_id) select $1, 'claude', id from credentials")
+        .bind(s.to_string())
+        .execute(&db)
+        .await
+        .unwrap();
     // Cleanup failed, so the next sweep claims it again; once done, never again.
     assert_eq!(
         claimed(
@@ -467,6 +476,11 @@ async fn a_purge_claim_wins_over_restoring_and_is_retried_until_done(db: PgPool)
         [s]
     );
     db::finish_purge(&db, s).await.unwrap();
+    let attached: i64 = sqlx::query_scalar("select count(*) from session_attached_accounts")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(attached, 0, "a purged session keeps no attached account");
     assert!(
         db::claim_purges(&db, chrono::Duration::zero(), None)
             .await
@@ -1225,6 +1239,70 @@ async fn a_sub_session_s_copy_of_a_grant_runs_out_with_it(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
+async fn web_read_runs_out_a_day_after_its_last_use(db: PgPool) {
+    use sloppod_contracts::Grant;
+
+    let id = session(&db, "dev").await;
+    let grant = db::grant(&db, id, &Grant::new("web:read", json!({})), None)
+        .await
+        .unwrap();
+    let api_grant = || async {
+        db::get_session(&db, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .to_api()
+            .grants
+            .into_iter()
+            .find(|g| g.capability == "web:read")
+            .unwrap()
+    };
+    let given = api_grant().await;
+    assert_eq!(given.idle_for, Some(86400));
+    let expires = |g: &sloppod_protocol::api::Grant| {
+        chrono::DateTime::parse_from_rfc3339(g.expires_at.as_deref().unwrap()).unwrap()
+    };
+    assert!(
+        (expires(&given).timestamp() - (Utc::now() + Duration::days(1)).timestamp()).abs() < 60
+    );
+
+    // A use moves it a day on from now.
+    sqlx::query("update session_grants set expires_at = now() + interval '1 hour' where id = $1")
+        .bind(grant)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(db::slide_grants(&db, id, "web:read").await.unwrap(), 1);
+    assert!(expires(&api_grant().await) > Utc::now() + Duration::hours(23));
+
+    // One set by hand is fixed, and doesn't move.
+    let fixed = Utc::now() + Duration::hours(2);
+    assert!(
+        db::change_grant(&db, id, grant, None, Some(Some(fixed)))
+            .await
+            .unwrap()
+    );
+    assert_eq!(api_grant().await.idle_for, None);
+    assert_eq!(db::slide_grants(&db, id, "web:read").await.unwrap(), 0);
+    assert_eq!(expires(&api_grant().await).timestamp(), fixed.timestamp());
+
+    // Others given without an expiry don't run out.
+    db::grant(&db, id, &Grant::new("packages", json!({})), None)
+        .await
+        .unwrap();
+    let packages = db::get_session(&db, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .to_api()
+        .grants
+        .into_iter()
+        .find(|g| g.capability == "packages")
+        .unwrap();
+    assert!(packages.expires_at.is_none() && packages.idle_for.is_none());
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_session_s_turns_start_at_messages_not_steered_in(db: PgPool) {
     let id = session(&db, "dev").await;
     let user = |message: &str, steering: bool| {
@@ -1805,6 +1883,12 @@ async fn what_parked_and_stopped_sessions_keep_is_found_to_release(db: PgPool) {
     db::set_released(&db, parked, true).await.unwrap();
     assert!(!ids(db::unreleased(&db, None).await.unwrap()).contains(&parked));
     db::set_released(&db, parked, false).await.unwrap();
+    assert!(ids(db::unreleased(&db, None).await.unwrap()).contains(&parked));
+
+    // One woken since a sweep read it as parked isn't recorded as released.
+    db::set_phase(&db, parked, Phase::Starting).await.unwrap();
+    db::set_released(&db, parked, true).await.unwrap();
+    db::set_phase(&db, parked, Phase::Parked).await.unwrap();
     assert!(ids(db::unreleased(&db, None).await.unwrap()).contains(&parked));
 }
 
@@ -3260,6 +3344,118 @@ async fn a_long_parked_session_is_archived_only_when_its_work_is_known_to_be_pus
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_parked_session_held_back_from_archiving_says_why(db: PgPool) {
+    use db::{HoldReason, MissingReport};
+    use sloppod_protocol::link::Checkout;
+    let later = Utc::now() + Duration::minutes(1);
+    let held = |db: PgPool| async move {
+        db::held_from_archive(&db, later)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.id, h.reasons()))
+            .collect::<Vec<_>>()
+    };
+    let checkout = |path: &str, unpushed| Checkout {
+        path: path.to_owned(),
+        head: Some("abc".to_owned()),
+        uncommitted: false,
+        unpushed,
+        branches: Vec::new(),
+        stashes: 0,
+    };
+    let s = session(&db, "dev").await;
+    db::set_phase(&db, s, Phase::Parked).await.unwrap();
+    // Not checked yet: the check decides it.
+    assert_eq!(held(db.clone()).await, [(s, vec![])]);
+    db::begin_archive_check(&db, s).await.unwrap();
+    assert_eq!(
+        held(db.clone()).await,
+        [(
+            s,
+            vec![HoldReason::NoFinalReport(MissingReport::NeverReported)]
+        )]
+    );
+    db::set_checkouts(&db, s, &[checkout("a", 0)], false, true, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        held(db.clone()).await,
+        [(
+            s,
+            vec![HoldReason::NoFinalReport(MissingReport::Incomplete)]
+        )]
+    );
+    let report = [checkout("a", 0), checkout("b", 2)];
+    db::set_checkouts(&db, s, &report, true, false, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        held(db.clone()).await,
+        [(
+            s,
+            vec![
+                HoldReason::NoFinalReport(MissingReport::NotFinal),
+                HoldReason::Unpushed(vec!["b".to_owned()])
+            ]
+        )]
+    );
+    db::set_checkouts(&db, s, &report, true, true, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        held(db.clone()).await,
+        [(s, vec![HoldReason::Unpushed(vec!["b".to_owned()])])]
+    );
+    db::set_checkouts(&db, s, &[checkout("a", 0)], true, true, Utc::now())
+        .await
+        .unwrap();
+    assert!(held(db.clone()).await.is_empty(), "due to be archived");
+    sqlx::query(
+        "insert into session_waits (id, session_id, reason, until) values ($1, $2, 'ci', now() + interval '1 day')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(s)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(held(db.clone()).await, [(s, vec![HoldReason::Waiting])]);
+    db::set_pinned(&db, s, true).await.unwrap();
+    assert!(held(db.clone()).await.is_empty(), "the owner's hold");
+
+    // One held after its autopilot run isn't checked, so that's what holds it.
+    let r = session(&db, "dev").await;
+    db::set_phase(&db, r, Phase::Parked).await.unwrap();
+    let graph = Uuid::now_v7();
+    sqlx::query("insert into work_graphs (id, owner, name) values ($1, 'dev', 'g')")
+        .bind(graph)
+        .execute(&db)
+        .await
+        .unwrap();
+    let run = Uuid::now_v7();
+    sqlx::query(
+        "insert into autopilot_runs (id, graph_id, owner, account, ends_at, stopped_at) \
+         values ($1, $2, 'dev', $3, now(), now())",
+    )
+    .bind(run)
+    .bind(graph)
+    .bind(Uuid::now_v7())
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query("update sessions set autopilot_run = $2 where id = $1")
+        .bind(r)
+        .bind(run)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        held(db.clone()).await,
+        [(r, vec![HoldReason::HeldAfterRun])]
+    );
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
 async fn the_servers_due_to_an_agent_are_kept_with_its_session(db: PgPool) {
     let s = session(&db, "dev").await;
     assert!(db::tools_due(&db, s).await.unwrap().is_empty());
@@ -3897,4 +4093,257 @@ async fn a_request_for_changes_holds_only_the_version_the_user_saw(db: PgPool) {
         .unwrap()
         .unwrap();
     assert!(db::open_change_request(&db, other).await.unwrap().is_none());
+}
+
+/// After a rollback, the previous release reads rows a newer one wrote (docs/deploy.md, "Rolling back"): a session of a
+/// kind, review policy or phase it doesn't know is left out of the lists, rather than failing them for every other
+/// session, or being read as a phase the runtime would act on (`starting` places its pod).
+/// A rejection with line comments holds only to the version the user saw, and keeps its comments with the proposal.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_rejection_with_comments_keeps_them_and_holds_to_the_version_seen(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let seen = json!({"head_sha": "a"});
+    let comments = json!([{"id": "c1", "path": "a.rs", "side": "new", "line": 1, "body": "x"}]);
+    let id = db::insert_proposal(&db, s, "github.pr.create", ProposalStatus::Pending, &seen)
+        .await
+        .unwrap()
+        .id;
+    let moved = json!({"head_sha": "b"});
+    assert!(
+        db::reject_with_comments(&db, id, &moved, Some("no"), &comments, "dev")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(db::change_requests(&db, id).await.unwrap().is_empty());
+
+    let row = db::reject_with_comments(&db, id, &seen, Some("no"), &comments, "dev")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, ProposalStatus::Rejected);
+    assert_eq!(row.reason.as_deref(), Some("no"));
+    let kept = db::change_requests(&db, id).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].version, db::proposal_version(&seen));
+    assert_eq!(
+        (kept[0].note.as_deref(), &kept[0].comments),
+        (Some("no"), &comments)
+    );
+    assert!(kept[0].answered_at.is_some(), "nothing waits on it");
+    assert!(db::open_change_request(&db, id).await.unwrap().is_none());
+    // Not twice: it isn't pending any more.
+    assert!(
+        db::reject_with_comments(&db, id, &seen, None, &comments, "dev")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn lists_skip_a_session_a_newer_release_wrote(db: PgPool) {
+    let known = session(&db, "dev").await;
+    let mut newer = Vec::new();
+    for (column, value) in [
+        ("kind", "planner"),
+        ("review", "sometimes"),
+        ("phase", "hibernating"),
+    ] {
+        let id = session(&db, "dev").await;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update sessions set {column} = $2 where id = $1"
+        )))
+        .bind(id)
+        .bind(value)
+        .execute(&db)
+        .await
+        .unwrap();
+        newer.push(id);
+    }
+
+    let ids = |rows: Vec<db::SessionRow>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
+    assert_eq!(ids(db::active_sessions(&db).await.unwrap()), vec![known]);
+    // The sweep that claims sessions nobody owns (ADR 38) carries on with the others.
+    let unowned = crate::owners::unowned(&db, Utc::now() + Duration::minutes(1))
+        .await
+        .unwrap();
+    assert_eq!(ids(unowned), vec![known]);
+    // `list_sessions` lists work sessions, so the one of another kind isn't in it anyway.
+    assert_eq!(
+        ids(db::list_sessions(&db, "dev").await.unwrap()),
+        vec![known]
+    );
+    // Read on its own, such a session is an error for that session only.
+    for &id in &newer {
+        assert!(db::get_session(&db, id).await.is_err());
+    }
+    assert!(db::get_session(&db, known).await.unwrap().is_some());
+    // Where leaving one out would act on it wrongly, the list fails instead: its volume would look like nobody's, or
+    // deleting its parent would leave it running.
+    let mut all = newer.clone();
+    all.push(known);
+    assert!(db::sessions_by_id(&db, &all).await.is_err());
+    let parent = session(&db, "dev").await;
+    sqlx::query("update sessions set parent_id = $1 where id = $2")
+        .bind(parent)
+        .bind(newer[2])
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(db::descendants(&db, parent).await.is_err());
+    // A purge doesn't claim one, which would leave it neither restorable nor purged.
+    sqlx::query("update sessions set deleted_at = now() - interval '30 days' where id = any($1)")
+        .bind(&all)
+        .execute(&db)
+        .await
+        .unwrap();
+    let claimed = db::claim_purges(&db, Duration::days(7), None)
+        .await
+        .unwrap();
+    assert_eq!(ids(claimed), vec![known]);
+    let unclaimed: i64 = sqlx::query_scalar(
+        "select count(*) from sessions where id = any($1) and purge_started_at is null",
+    )
+    .bind(&newer)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(unclaimed, 3);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn lists_skip_a_proposal_whose_status_a_newer_release_wrote(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let known = db::insert_proposal(
+        &db,
+        s,
+        "github.pr.create",
+        ProposalStatus::Pending,
+        &json!({}),
+    )
+    .await
+    .unwrap()
+    .id;
+    let newer = db::insert_proposal(
+        &db,
+        s,
+        "github.pr.create",
+        ProposalStatus::Pending,
+        &json!({}),
+    )
+    .await
+    .unwrap()
+    .id;
+    sqlx::query("update proposals set status = 'deferred' where id = $1")
+        .bind(newer)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let listed = db::list_proposals(&db, "dev", None, None).await.unwrap();
+    assert_eq!(listed.iter().map(|p| p.id).collect::<Vec<_>>(), vec![known]);
+    assert!(db::get_proposal(&db, newer).await.is_err());
+}
+
+#[test]
+fn an_unknown_phase_is_an_error() {
+    assert_eq!("parked".parse::<Phase>(), Ok(Phase::Parked));
+    assert!("hibernating".parse::<Phase>().is_err());
+    for phase in Phase::ALL {
+        assert_eq!(phase.as_str().parse::<Phase>(), Ok(*phase));
+    }
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn session_storage_names_what_holds_each_parked_session_from_archiving(db: PgPool) {
+    use sloppod_protocol::link::Checkout;
+    let later = Some(Utc::now() + Duration::minutes(1));
+    let checkout = |uncommitted, unpushed| Checkout {
+        path: "repo".to_owned(),
+        head: Some("abc".to_owned()),
+        uncommitted,
+        unpushed,
+        branches: Vec::new(),
+        stashes: 0,
+    };
+    let s = session(&db, "dev").await;
+    db::set_phase(&db, s, Phase::Parked).await.unwrap();
+    db::set_disk(&db, s, 3, 10).await.unwrap();
+    // The hold named for `s`, checked against whether it's due: `due` exactly when archiving would take it.
+    let hold = |db: PgPool, quiet_since: Option<DateTime<Utc>>| async move {
+        let rows = db::session_storage(&db, quiet_since).await.unwrap();
+        let row = rows.iter().find(|r| r.phase == "parked").unwrap().clone();
+        let due = !db::due_for_archive(&db, quiet_since, None)
+            .await
+            .unwrap()
+            .is_empty();
+        assert_eq!(row.hold == "due" || row.hold == "archiving", due, "{row:?}");
+        row
+    };
+    let row = hold(db.clone(), later).await;
+    assert_eq!(
+        row,
+        db::SessionStorage {
+            phase: "parked".to_owned(),
+            hold: "never_reported".to_owned(),
+            sessions: 1,
+            reported: 1,
+            disk_size: 10,
+            disk_used: 3,
+        }
+    );
+    db::set_checkouts(&db, s, &[checkout(false, 0)], false, true, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(hold(db.clone(), later).await.hold, "incomplete");
+    db::set_checkouts(&db, s, &[checkout(false, 0)], true, false, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(hold(db.clone(), later).await.hold, "not_final");
+    db::set_checkouts(&db, s, &[checkout(false, 1)], true, true, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(hold(db.clone(), later).await.hold, "unpushed");
+    db::set_checkouts(&db, s, &[checkout(false, 0)], true, true, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(hold(db.clone(), later).await.hold, "due");
+    assert_eq!(
+        hold(db.clone(), Some(Utc::now() - Duration::minutes(1)))
+            .await
+            .hold,
+        "quiet"
+    );
+    assert_eq!(hold(db.clone(), None).await.hold, "quiet", "turned off");
+    sqlx::query(
+        "insert into session_waits (id, session_id, reason, until) values ($1, $2, 'r', now() + interval '1 day')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(s)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(hold(db.clone(), later).await.hold, "waiting");
+    db::set_pinned(&db, s, true).await.unwrap();
+    assert_eq!(hold(db.clone(), later).await.hold, "pinned");
+    db::request_archive(&db, s).await.unwrap();
+    assert_eq!(hold(db.clone(), later).await.hold, "archiving");
+
+    // Others by phase, without a hold; an archived one's volume is gone.
+    let idle = session(&db, "dev").await;
+    db::set_phase(&db, idle, Phase::Idle).await.unwrap();
+    db::set_archived(&db, s).await.unwrap();
+    let rows = db::session_storage(&db, later).await.unwrap();
+    assert_eq!(
+        rows,
+        [db::SessionStorage {
+            phase: "idle".to_owned(),
+            hold: "none".to_owned(),
+            sessions: 1,
+            reported: 0,
+            disk_size: 0,
+            disk_used: 0,
+        }]
+    );
 }

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+pub mod peer;
 pub mod tool_store;
 
 pub mod api {
@@ -116,16 +117,42 @@ pub mod api {
             }
         }
 
-        pub fn parse(s: &str) -> Self {
-            match s {
-                "idle" => Phase::Idle,
-                "working" => Phase::Working,
-                "waiting" => Phase::Waiting,
-                "disconnected" => Phase::Disconnected,
-                "parked" => Phase::Parked,
-                "stopped" => Phase::Stopped,
-                _ => Phase::Starting,
-            }
+        pub const ALL: &[Phase] = &[
+            Phase::Starting,
+            Phase::Idle,
+            Phase::Working,
+            Phase::Waiting,
+            Phase::Disconnected,
+            Phase::Parked,
+            Phase::Stopped,
+        ];
+    }
+
+    /// A phase this release doesn't know, e.g. one a newer release wrote before a rollback, is an error: read as another
+    /// phase, it would have the runtime act on the session (start its pod for `starting`).
+    impl std::str::FromStr for Phase {
+        type Err = String;
+
+        fn from_str(s: &str) -> Result<Self, String> {
+            Phase::ALL
+                .iter()
+                .copied()
+                .find(|phase| phase.as_str() == s)
+                .ok_or_else(|| format!("unknown phase {s}"))
+        }
+    }
+
+    impl TryFrom<String> for Phase {
+        type Error = String;
+
+        fn try_from(s: String) -> Result<Self, String> {
+            s.parse()
+        }
+    }
+
+    impl std::fmt::Display for Phase {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.as_str())
         }
     }
 
@@ -361,12 +388,43 @@ pub mod api {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub ended_at: Option<String>,
         /// How it ended: `time`, `event`, `check` (a run said to wake), `check_failed` (three runs failed in a row),
-        /// `stopped` (by the agent), `ended` (by the user) or `archived`.
+        /// `deployed`, `pull` (its pull request's checks came out), `stopped` (by the agent), `ended` (by the user) or
+        /// `archived`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub ended: Option<String>,
         /// The check that also ends it, for one that has one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub check: Option<WaitCheck>,
+        /// The commit whose deploy also ends it: once the runtime's build has it in its history.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub deployed: Option<String>,
+        /// The pull request whose checks also end it, for one that has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub pull: Option<WaitPull>,
+    }
+
+    /// A pull request whose checks end a wait: once every check and status on its head commit has finished (`checks`:
+    /// `done`), or already at the first that fails (`failed`). A push that moves its head follows the new head.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct WaitPull {
+        pub repo: String,
+        pub number: u64,
+        /// `done` or `failed`.
+        pub checks: String,
+        /// The head commit it follows, as last read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub head: Option<String>,
+        /// The head commit it had when the wait was set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub set_on: Option<String>,
+        /// When every check on `head` was first seen to have passed: it fires once they still have a little later, in
+        /// case more checks were still to be created.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub passed_at: Option<String>,
+        /// A digest of the checks that had passed then, each run or status: other checks passing, or one run again,
+        /// starts that over.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub passed_checks: Option<String>,
     }
 
     /// A wait's check: a wasm module of the session's that the runtime runs every `every_secs` seconds, given
@@ -621,6 +679,10 @@ pub mod api {
         pub retracted_at: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub retraction_reason: Option<String>,
+        /// Whether the last open found the file gone from its running pod and served its copy, as of `read_at`;
+        /// the next read that finds it clears it.
+        #[serde(default)]
+        pub gone: bool,
     }
 
     /// A port the agent showed the user with `show_user {port}` (ADR 34): the UI opens it on the preview domain, with a
@@ -688,6 +750,10 @@ pub mod api {
         /// When it runs out (RFC 3339), if it does.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub expires_at: Option<String>,
+        /// For a grant that runs out once idle (`web:read`): each use moves `expires_at` to this many seconds after
+        /// it. Set by the runtime; setting an expiry by hand clears it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub idle_for: Option<i64>,
     }
 
     #[derive(Clone, Serialize, Deserialize)]
@@ -797,6 +863,15 @@ pub mod api {
         pub utilization: Option<f64>,
         pub resets_at: Option<String>,
         pub status: QuotaStatus,
+        /// When the window started: its reset less its length, unless it started over before its reset.
+        #[serde(default)]
+        pub started_at: Option<String>,
+        /// How much of it would be used at its reset at the pace since it started: over 1 when it runs out before.
+        #[serde(default)]
+        pub projected: Option<f64>,
+        /// When it runs out at that pace, if that's before its reset.
+        #[serde(default)]
+        pub runs_out_at: Option<String>,
     }
 
     /// What sessions on endpoint models have spent, as the endpoints last said (#461): every key's, and their sum.
@@ -860,6 +935,21 @@ pub mod api {
         /// `seen` applies only if the proposal is still what the user saw.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub version: Option<String>,
+        /// What carrying out an approved proposal waits on, while it does; gone once it's carried out or failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub progress: Option<ProposalProgress>,
+    }
+
+    /// What carrying out a proposal waits on.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ProposalProgress {
+        pub note: String,
+        /// When it was said, which orders copies of a proposal still being carried out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub at: Option<String>,
+        /// About when it gives up waiting (RFC 3339): a look after it that still finds it held ends the wait.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub until: Option<String>,
     }
 
     /// One round of a proposal's review by another model (ADR 24).
@@ -944,6 +1034,9 @@ pub mod api {
     pub struct Decision {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub reason: Option<String>,
+        /// Comments on lines of a change's diff that go with the rejection to its agent.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub comments: Vec<Value>,
     }
 }
 
@@ -1164,6 +1257,12 @@ pub mod link {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct Launch {
         pub session_id: Uuid,
+        /// Where the runtime replica this link is on takes the pod's traffic (ADR 38), e.g. `http://10.0.0.5:8081`:
+        /// a supervisor that says `redirect` sends its local proxy's requests, transcript fetches and streams dialled
+        /// back there while the link lasts, and to the Service while it's down. None from a replica that doesn't know
+        /// its own address.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub address: Option<String>,
         pub files: Vec<File>,
         pub transcript_dir: String,
         /// Transcript files inline, for a supervisor that doesn't fetch them.
@@ -1206,6 +1305,25 @@ pub mod link {
         /// (`Hello::late_git_identities`), they come as `GitIdentities` once the runtime can read them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub git_identities: Option<GitIdentities>,
+        /// Where the session reaches the Kubernetes API, while it holds a `kube` grant; the supervisor writes it as
+        /// `~/.kube/config` (ADR 17, 2026-12-10).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub kube: Option<KubeConfig>,
+    }
+
+    /// What `~/.kube/config` points kubectl at (ADR 11, 2026-12-10): the API server through the session's kube listener,
+    /// checked against the runtime's CA the pod already trusts, with a placeholder token the listener replaces. Not a
+    /// credential.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct KubeConfig {
+        pub server: String,
+        /// The context's namespace: the first of the session's grants'.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub namespace: Option<String>,
+        /// Whether the session holds a live grant now; the file is there on every deployment that offers `kube`, so a
+        /// grant made through another replica than the one its link is on finds it, but kubectl comes with a grant.
+        #[serde(default)]
+        pub live: bool,
     }
 
     /// Who the session's commits are by (ADR 29): `default` on every repository but those in `repos`, which the
@@ -1282,6 +1400,15 @@ pub mod link {
         Attach {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             runtime_build: Option<String>,
+            /// The runtime replica this link is on (`Launch::address`).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            address: Option<String>,
+        },
+        /// Another runtime replica owns the session (ADR 38): link to it at `address` instead, at once, and drop this
+        /// link. As the answer to the hello, or later, as a replica hands the session over. Only to a supervisor that
+        /// says `redirect`.
+        Redirect {
+            address: String,
         },
         AgentReady(AgentReady),
         Acp {
@@ -1317,6 +1444,9 @@ pub mod link {
         /// Who the session's commits are by now, e.g. after its grants changed; for a supervisor that said
         /// `git_identities`.
         GitIdentities(GitIdentities),
+        /// Where the session reaches the Kubernetes API now (ADR 17, 2026-12-10), e.g. after its `kube` grants changed:
+        /// the supervisor rewrites `~/.kube/config`, or removes the one it wrote. Older supervisors ignore it.
+        KubeConfig(Option<KubeConfig>),
         /// Write a sealed file (ADR 36) at `path` in the checkout at `dir`, replacing what's there, but never through a
         /// symlink; for a supervisor that said `write_files`. Answered with `FileWritten`.
         WriteFile {
@@ -1326,11 +1456,15 @@ pub mod link {
             content: String,
         },
         /// Open a stream (ADR 34): connect to the port, or open the file, then dial back to `{STREAM_PATH}/{id}`; or
-        /// answer `StreamFailed` if it can't. For a supervisor that said `streams`.
+        /// answer `StreamFailed` if it can't. For a supervisor that said `streams`. The stream is dialled back to `to`,
+        /// the replica that holds the request for it (ADR 38), or, without one, to the replica the link is on; only a
+        /// supervisor that said `streams_to` is sent one.
         OpenStream {
             id: Uuid,
             #[serde(flatten)]
             target: StreamTarget,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            to: Option<String>,
         },
         /// A piece of a file uploaded to the session, to write as `name` (an [`upload_file_name`]) in the directory named
         /// by `id` in [`UPLOADS_DIR`]. Pieces come in order from offset 0, the last
@@ -1394,6 +1528,14 @@ pub mod link {
             /// The supervisor writes files uploaded to the session (`Upload`); older ones don't.
             #[serde(default)]
             uploads: bool,
+            /// The supervisor follows `Redirect` to the replica that owns the session, and sends the pod's traffic to
+            /// the replica its link is on (ADR 38); older ones are linked wherever they land.
+            #[serde(default)]
+            redirect: bool,
+            /// The supervisor dials a stream back to the replica `OpenStream::to` names (ADR 38); older ones dial back to
+            /// the replica their link is on.
+            #[serde(default)]
+            streams_to: bool,
         },
         Status {
             message: String,
@@ -1711,6 +1853,7 @@ mod stream_tests {
         let port = ToSupervisor::OpenStream {
             id,
             target: StreamTarget::Port(5173),
+            to: None,
         };
         let file = ToSupervisor::OpenStream {
             id,
@@ -1718,6 +1861,13 @@ mod stream_tests {
                 path: "repo/out.png".to_owned(),
                 unless: Some(FileStamp { size: 3, mtime: 7 }),
             }),
+            to: None,
+        };
+        // Dialled back to the replica that holds the request, when that's another than the link's.
+        let elsewhere = ToSupervisor::OpenStream {
+            id,
+            target: StreamTarget::Port(5173),
+            to: Some("http://10.0.0.6:8081".to_owned()),
         };
         let wire = |m: &ToSupervisor| serde_json::to_value(m).unwrap();
         assert_eq!(
@@ -1728,7 +1878,11 @@ mod stream_tests {
             wire(&file),
             json!({"type": "open_stream", "id": id, "file": {"path": "repo/out.png", "unless": {"size": 3, "mtime": 7}}})
         );
-        for message in [port, file] {
+        assert_eq!(
+            wire(&elsewhere),
+            json!({"type": "open_stream", "id": id, "port": 5173, "to": "http://10.0.0.6:8081"})
+        );
+        for message in [port, file, elsewhere] {
             let back: ToSupervisor = serde_json::from_value(wire(&message)).unwrap();
             assert_eq!(wire(&back), wire(&message));
         }

@@ -234,3 +234,18 @@ spec:
     requests:
       storage: {{ .Values.toolStore.cache.size | quote }}
 {{- end }}
+{{- if gt (int (include "sloppod.replicas" .)) 1 }}
+---
+# A node drain takes one replica at a time (ADR 38): it hands its sessions to the others as it stops.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "sloppod.fullname" . }}
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "sloppod.selectorLabels" . | nindent 6 }}
+{{- end }}

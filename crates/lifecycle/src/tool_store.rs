@@ -203,7 +203,15 @@ pub fn plan(request: &InstallRequest) -> Result<Plan, String> {
 }
 
 fn unsupported(kind: &str) -> String {
-    format!("{kind} tools aren't in the tool store yet; they install into the session's own volume")
+    if kind == "packslip" {
+        return "only packslip tools from GitHub (`packslip:github.com/...`) are in the tool store, so it wasn't \
+                installed; `mise install` in the session installs it into the session's own volume"
+            .to_owned();
+    }
+    format!(
+        "{kind} tools aren't in the tool store yet, so it wasn't installed; `mise install` in the session installs it \
+         into the session's own volume"
+    )
 }
 
 /// Whether a `mise.toml` tool asks for options (`{ version = "1", bin = "x" }`), which the store doesn't take; rust's
@@ -424,6 +432,63 @@ backend = "core:rust"
     }
 
     #[test]
+    fn sends_packslip_tools_from_github_with_what_their_locks_pin() {
+        let mut request =
+            request("[tools]\nhelmfile = \"1.9.0\"\nglab = \"1.138.0\"\nelsewhere = \"1.0.0\"\n");
+        request.mise_lock = r#"
+[[tools.helmfile]]
+version = "1.9.0"
+backend = "packslip:github.com/helmfile/helmfile"
+[tools.helmfile."platforms.linux-x64"]
+checksum = "sha256:ccc"
+url = "https://github.com/helmfile/helmfile/releases/download/v1.9.0/helmfile.tar.gz"
+signer = "sigstore-oidc:https://github.com/helmfile/helmfile/.github/workflows/releaser.yaml"
+repository_ids = { repository = "474521466" }
+
+[[tools.glab]]
+version = "1.138.0"
+backend = "gitlab:gitlab-org/cli"
+[tools.glab."platforms.linux-x64"]
+checksum = "sha256:ddd"
+url = "https://gitlab.com/gitlab-org/cli/-/releases/v1.138.0/downloads/glab"
+
+[[tools.elsewhere]]
+version = "1.0.0"
+backend = "packslip:example.com/elsewhere"
+[tools.elsewhere."platforms.linux-x64"]
+checksum = "sha256:eee"
+url = "https://example.com/elsewhere"
+"#
+        .into();
+        let plan = plan(&request).unwrap();
+        let [helmfile] = &plan.job.tools[..] else {
+            panic!("{:?}", plan.job.tools)
+        };
+        assert_eq!(helmfile.tool, "helmfile");
+        assert_eq!(
+            helmfile.entry.backend,
+            "packslip:github.com/helmfile/helmfile"
+        );
+        assert!(helmfile.entry.signer.is_some() && helmfile.entry.repository_id.is_some());
+        let mut refused = reasons(&plan);
+        refused.sort_by_key(|(tool, _)| *tool);
+        assert_eq!(
+            refused,
+            [
+                ("elsewhere", Refusal::Unsupported),
+                ("glab", Refusal::Unsupported)
+            ]
+        );
+        let detail =
+            |tool: &str| match &plan.refused.iter().find(|o| o.tool == tool).unwrap().result {
+                ToolResult::Refused { detail, .. } => detail.clone(),
+                other => panic!("{other:?}"),
+            };
+        assert!(detail("elsewhere").contains("only packslip tools from GitHub"));
+        assert!(detail("glab").starts_with("gitlab tools aren't in the tool store"));
+    }
+
+    #[test]
     fn sends_the_installer_only_the_locked_versions_the_store_takes() {
         let plan = plan(&with_toolchain(request(
             r#"
@@ -451,6 +516,8 @@ rust = "1.90.0"
                         version: "1.7.1".into(),
                         url: Some("https://example.com/jq".into()),
                         checksum: Some("sha256:aaa".into()),
+                        signer: None,
+                        repository_id: None,
                         options: None,
                     },
                 },
@@ -461,6 +528,8 @@ rust = "1.90.0"
                         version: "1.90.0".into(),
                         url: None,
                         checksum: None,
+                        signer: None,
+                        repository_id: None,
                         options: None,
                     },
                 },

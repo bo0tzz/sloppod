@@ -565,7 +565,7 @@ async fn trace_run(state: &AppState, run: &Run) {
 }
 
 /// [`trace_run`]'s span, for `run` that stopped and the sessions it started or woke.
-pub(crate) fn run_span(run: &Run, sessions: &[RunSession]) -> crate::traces::Written {
+pub fn run_span(run: &Run, sessions: &[RunSession]) -> crate::traces::Written {
     let mut span = crate::traces::Written::new(
         "sloppod.autopilot.run",
         run.started_at,
@@ -955,11 +955,11 @@ pub fn first_message(item: &crate::work::Item, graph: &str, excluded: &[String])
     };
     text.push_str(&format!(
         "Autopilot started this session for the item (id {}), from the graph `{graph}`, while the user is away: \
-         nobody is there to answer. If the item turns out to need a decision only they can make, don't ask and \
-         don't wait: hand it back as your instructions on unattended items say. Each pull request or stack you \
-         propose is reviewed, and once its review passes it's approved for you and merges by itself when its checks \
-         pass{except}. Once your work is proposed and nothing is left to do, stop: an idle session is parked, and \
-         news it has to act on, like failing checks or review findings, wakes it.",
+         nobody is there to answer. If it needs a decision only they can make, don't ask or wait: hand it back as \
+         your instructions on unattended items say. Each pull request or stack you propose is reviewed, approved for \
+         you once that passes, and merges by itself when its checks pass{except}. Once your work is proposed and \
+         nothing is left, stop: an idle session is parked, and news to act on (failing checks, review findings) \
+         wakes it.",
         item.id
     ));
     text
@@ -1134,27 +1134,46 @@ async fn launch(
     let (_, model) = checked_account(state, owner, run.account, settings.model.as_deref())
         .await?
         .map_err(anyhow::Error::msg)?;
-    let accessible = crate::api::accessible_repos(state, owner).await;
-    let repos: Vec<String> = match new.repos {
+    let (wanted, first_only, of) = match new.repos {
         Repos::Of(item) => {
             let graph_items = crate::work::graph_items(&state.db, owner, run.graph_id)
                 .await?
                 .unwrap_or_default();
-            crate::starting::item_repos(item, &graph_items)
+            let wanted = crate::starting::item_repos(item, &graph_items)
                 .into_iter()
-                .find_map(|wanted| find_repo(&accessible, wanted).cloned())
-                .into_iter()
-                .collect()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            (wanted, true, format!("item {}", item.id))
         }
-        Repos::These(wanted) => wanted
-            .iter()
-            .filter_map(|wanted| find_repo(&accessible, wanted).cloned())
-            .collect(),
+        Repos::These(wanted) => (wanted.to_vec(), false, format!("run {}", run.id)),
     };
+    // The repositories the settings grant with a token of the owner's, which don't need the App.
+    let mut extra = settings.starting_grants();
+    let by_app =
+        |g: &StartingGrant| g.capability.trim() == capability::REPO && g.credential.is_none();
+    let by_token: Vec<String> = extra
+        .iter()
+        .filter(|g| g.capability.trim() == capability::REPO && g.credential.is_some())
+        .filter_map(|g| g.params["repo"].as_str().map(|r| r.trim().to_owned()))
+        .collect();
+    // Only what the App has to reach needs listing, so a failed listing doesn't hold up the rest.
+    let listing =
+        if wanted.iter().all(|w| find_repo(&by_token, w).is_some()) && !extra.iter().any(by_app) {
+            Ok(Vec::new())
+        } else {
+            crate::starting::accessible_repos(state, owner).await
+        };
+    let app_down = listing.is_err();
+    let repos = starting_repos(listing, &by_token, &wanted, first_only, &of)?;
+    // Started on a token while the App's listing fails: the settings' repositories through the App are left out, since
+    // checking them would list again.
+    if app_down {
+        extra.retain(|g| !by_app(g));
+    }
     let wanted = starting_set(
         &repos,
         &crate::starting::on_by_default(&crate::starting::offered(state, owner).await?),
-        &settings.starting_grants(),
+        &extra,
         run.graph_id,
         new.level,
     );
@@ -1209,7 +1228,46 @@ async fn launch(
     Ok(id)
 }
 
-/// A run's session's starting set: its repositories, the built-ins on by default, the settings' grants (less any
+/// The repositories a session [`launch`] starts for `of` starts with: those of `wanted` the settings grant with a token
+/// (`by_token`) or the GitHub App's `listing` has, or only the first of them with `first_only`. A failed listing starts
+/// nothing, unless a token reaches one of them, so the next pass tries again rather than start the session without its
+/// repository; wanting some and reaching none starts it without, and says so.
+fn starting_repos(
+    listing: anyhow::Result<Vec<String>>,
+    by_token: &[String],
+    wanted: &[String],
+    first_only: bool,
+    of: &str,
+) -> anyhow::Result<Vec<String>> {
+    let accessible = match listing {
+        Ok(accessible) => accessible,
+        Err(e) if wanted.iter().any(|w| find_repo(by_token, w).is_some()) => {
+            tracing::warn!(of, error = %format!("{e:#}"), "an autopilot session starts with only the repositories tokens reach");
+            Vec::new()
+        }
+        Err(e) => return Err(e),
+    };
+    let mut repos = wanted.iter().filter_map(|wanted| {
+        find_repo(&accessible, wanted)
+            .or_else(|| find_repo(by_token, wanted))
+            .cloned()
+    });
+    let repos: Vec<String> = if first_only {
+        repos.next().into_iter().collect()
+    } else {
+        repos.collect()
+    };
+    if repos.is_empty() && !wanted.is_empty() {
+        tracing::warn!(
+            of,
+            wanted = %wanted.join(", "),
+            "an autopilot session starts without a repository: neither the GitHub App nor a token reaches any it wants"
+        );
+    }
+    Ok(repos)
+}
+
+/// A run's session's starting set: its repositories (as the settings grant them, if they do), the built-ins on by default, the settings' grants (less any
 /// for the same repository or this graph), and `work` on the graph at `level`.
 fn starting_set(
     repos: &[String],
@@ -1220,10 +1278,19 @@ fn starting_set(
 ) -> Vec<StartingGrant> {
     let mut wanted: Vec<StartingGrant> = Vec::new();
     for repo in repos {
+        // The settings' grant for the same repository, with its credential and branches, as GitHub spells it.
+        let configured = extra.iter().find(|g| {
+            g.capability.trim() == capability::REPO
+                && g.params["repo"]
+                    .as_str()
+                    .is_some_and(|b| sloppod_contracts::same_repo(repo, b.trim()))
+        });
+        let mut params = configured.map_or_else(|| json!({}), |g| g.params.clone());
+        params["repo"] = json!(repo);
         wanted.push(StartingGrant {
             capability: capability::REPO.into(),
-            params: json!({"repo": repo}),
-            credential: None,
+            params,
+            credential: configured.and_then(|g| g.credential.clone()),
         });
     }
     wanted.extend(built_ins.iter().map(|c| StartingGrant {
@@ -1236,10 +1303,12 @@ fn starting_set(
         extra
             .iter()
             .filter(|g| {
-                let same_repo = g.capability == capability::REPO
-                    && g.params["repo"]
-                        .as_str()
-                        .is_some_and(|b| repos.iter().any(|a| sloppod_contracts::same_repo(a, b)));
+                let same_repo = g.capability.trim() == capability::REPO
+                    && g.params["repo"].as_str().is_some_and(|b| {
+                        repos
+                            .iter()
+                            .any(|a| sloppod_contracts::same_repo(a, b.trim()))
+                    });
                 let same_graph =
                     g.capability == capability::WORK && g.params["graph"].as_str() == Some(&graph);
                 !same_repo && !same_graph
@@ -1430,12 +1499,11 @@ pub async fn still_starting(db: &PgPool, run: Uuid) -> sqlx::Result<bool> {
 pub fn wrap_up_notice(ends_at: DateTime<Utc>, items: &[(Uuid, String)]) -> String {
     let minutes = (ends_at - Utc::now()).num_minutes().max(0);
     let mut text = format!(
-        "sloppod: this session's autopilot run ends at {} UTC, in about {minutes} minutes, and the user wants their \
-         account back then: wrap up now, and don't start anything new. If your work is proposed already and only \
-         waits on review, checks or a merge, there's nothing to wrap up: stop. Otherwise commit and push what you \
-         have, then hand the item back with `update_work`, `action: \"wrap_up\"`, its `item` and a `note` of what's \
-         done, what's left and what the next session should know; a later run starts a session on it from your branch \
-         and note. At the end, a turn still running is stopped and the session parked.",
+        "sloppod: this session's autopilot run ends at {} UTC, in about {minutes} minutes: wrap up now and start \
+         nothing new. If your work is proposed and only waits on review, checks or a merge, there's nothing to wrap \
+         up: stop. Otherwise commit and push, then hand the item back with `update_work`, `action: \"wrap_up\"`, its \
+         `item` and a `note` of what's done, what's left and what the next session should know. At the end, a \
+         running turn is stopped and the session parked.",
         ends_at.format("%H:%M"),
     );
     if !items.is_empty() {

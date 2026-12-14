@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
 # End-to-end tests on the kind cluster from up.sh + deploy.sh, against a scripted model (#477): no Claude account,
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on
-# it, and has the session go through what the mock scripts: answering, egress with and without a grant, a request the
+# it, and has the session go through what the mock scripts (after the chart's Helm test: egress through the canary):
+# answering, egress with and without a grant, a request the
 # authorizer decides (ext_authz, through the session's Envoy listener) and its access log, a proposal
 # decided, a sub-session's report, an uploaded file read at its link, parking and waking, a port it serves opened
 # through its preview host (ADR 34; in Chromium too, by dev/e2e-browser.mjs: no service worker registers there), a file
 # it shows served live and from its copy once parked, waits (#72) for a time, for news, for a signed webhook delivery
-# and for a check (dev/checks), a pull request the user asks for changes on lines of its diff and its session sends
-# back (#52), signing in to OAuth-only MCP servers (dev/mock-oauth.js: discovery, CIMD, dynamic
-# registration and a client given by hand, a refresh and a revoked refresh token), a session on a fake repository
-# whose tools the runtime's installer Job installs into the tool store for real (dev/e2e-repo, which the mock serves as
-# a git host, into a store of the run's own), and a runtime restart in the middle
-# of a turn. CI runs it on pull requests. It adds an
-# endpoint credential `e2e-mock` for the user if they have none, and deletes the sessions and work graph it made. For the
+# and for a check (dev/checks), a pull request the user rejects with comments on lines of its diff, which its session is
+# told (#52), signing in to OAuth-only MCP servers (dev/mock-oauth.js: discovery, CIMD, dynamic
+# registration and a client given by hand, a refresh and a revoked refresh token), a session on a fake repository whose
+# tools the runtime's installer Job installs into the tool store for real (dev/e2e-repo, which the mock serves as a git
+# host, into a store of the run's own), and a runtime restart in the middle
+# of a turn. It runs the runtime as two replicas (ADR 38), putting the count back at the end: a session reached through
+# the replica that doesn't own it, a proposal and a wait's notice done once, and the owner killed mid-turn. CI runs it
+# on pull requests. It adds an
+# endpoint credential `e2e-mock` for the user if they have none, and deletes the session and work graph it made. For the
 # waits it sets the runtime's `SLOPPOD_WAIT_MIN`, `SLOPPOD_WAIT_CHECK_EVERY_MIN`, `SLOPPOD_WAIT_CHECK_TIMEOUT`,
 # `SLOPPOD_WAIT_PARK_AFTER` and `SLOPPOD_WAIT_TICK` to seconds, gives the runtime's tool store claims to the run's own
 # (dev/e2e-tool-store.yaml), points `SLOPPOD_GITHUB_API` at the mock's fake GitHub, `SLOPPOD_GIT_BASE` at the mock's
@@ -20,9 +23,10 @@
 # `SLOPPOD_OAUTH_INSECURE_HTTP`, putting them back at the end. The run takes the deployment over while it lasts: it's
 # for the dev cluster up.sh and deploy.sh made, not one other sessions are using (a session placed meanwhile gets the
 # run's settings too). The session on the fake repository is granted its repository with a `github-user` token of the
-# fake GitHub's (`e2e-token`), so the installer's Job is given none of the fake GitHub's tokens. It adds a GitHub App
-# `e2e-app` (the fake GitHub's one installation, on `e2e/repo`), which the webhook and pull request steps run as, and
-# are skipped for a user who has an App of their own.
+# fake GitHub's (`e2e-token`); the installer's own token comes from the owner's App, which the mock mints from
+# `GITHUB_TOKEN` when CI gave the run one, and the run makes `e2e-app` (the fake GitHub's one installation, on
+# `e2e/repo`) before the tools then. The webhook and pull request steps run as `e2e-app`, and are skipped for a user who
+# has an App of their own.
 set -euo pipefail
 
 name=${SLOPPOD_KIND_NAME:-sloppod}
@@ -73,16 +77,22 @@ e2e_store() {
 }
 
 forwarder=
+# Forwards the API's port to `$1`: the Service (which picks a replica) by default, or a given pod. kubectl itself is
+# the background job, not a subshell around `k`, so stopping the last forward frees the port before the next binds it.
 forward() {
-  [[ -n $forwarder ]] && kill "$forwarder" 2>/dev/null || true
-  k port-forward svc/sloppod "$port:8080" >/dev/null 2>&1 &
+  if [[ -n $forwarder ]]; then
+    kill "$forwarder" 2>/dev/null || true
+    wait "$forwarder" 2>/dev/null || true
+  fi
+  kubectl --context "$ctx" -n sloppod port-forward "${1:-svc/sloppod}" "$port:8080" >/dev/null 2>&1 &
   forwarder=$!
-  until_ok 'get me' 60 || fail "the runtime isn't answering"
+  until_ok 'kill -0 $forwarder && get me' 60 || fail "the runtime isn't answering through ${1:-svc/sloppod}"
 }
 restore_env() { :; }
-# Credentials this run made are its own to take away: an App left behind would look like the user's own to the next
-# run, which would then skip the webhook and pull request steps, and a user token left behind keeps reaching e2e/repo
-# once the runtime reads real GitHub again. One the run reused is the user's, and stays.
+# Credentials this run made are its own to take away, while the runtime's port is still forwarded: an App left
+# behind would look like the user's own to the next run, which would then skip the webhook and pull request steps,
+# and a user token left behind keeps reaching e2e/repo once the runtime reads real GitHub again. One the run reused
+# is the user's, and stays.
 app_created=
 cleanup_app() {
   [[ -n ${app_created:-} ]] || return 0
@@ -93,10 +103,26 @@ cleanup_token() {
   [[ -n ${token_created:-} ]] || return 0
   curl -fsS -X DELETE "$api/credentials/$token_created" >/dev/null 2>&1
 }
+selector=app.kubernetes.io/name=sloppod,app.kubernetes.io/component=runtime
 previews_forwarder=
-# The credentials first, while the runtime's port is still forwarded, and the port last, after the settings are put
-# back. A run that stops early still says here what it leaves behind.
-trap 'cleanup_app || echo "the e2e-app credential $app_created could not be deleted: it stays" >&2; cleanup_token || echo "the e2e-token credential $token_created could not be deleted: it stays" >&2; [[ -n $forwarder ]] && { kill $forwarder 2>/dev/null || true; }; [[ -n $previews_forwarder ]] && { kill $previews_forwarder 2>/dev/null || true; }; restore_env' EXIT
+# On a failure, every replica's log is printed before restore_env rolls the runtime and they go.
+on_exit() {
+  local status=$?
+  cleanup_app || echo "the e2e-app credential $app_created could not be deleted: it stays" >&2
+  cleanup_token || echo "the e2e-token credential $token_created could not be deleted: it stays" >&2
+  [[ -n $forwarder ]] && { kill "$forwarder" 2>/dev/null || true; }
+  [[ -n $previews_forwarder ]] && { kill "$previews_forwarder" 2>/dev/null || true; }
+  if ((status != 0)); then
+    echo "== the runtime's replicas' logs" >&2
+    k logs -l "$selector" --prefix --tail=300 --max-log-requests=5 >&2 || true
+  fi
+  restore_env
+}
+trap on_exit EXIT
+
+step "the Helm test: egress through the canary's listener reaches the authorizer"
+# What Flux runs after an upgrade, rolling back if it fails (docs/deploy.md, "Rolling back").
+helm test sloppod --kube-context "$ctx" -n sloppod --logs --timeout 5m
 
 step "the scripted model"
 # The mock serves the fake repository too, from dev/e2e-repo beside its script: one commit of that directory's
@@ -105,6 +131,14 @@ script_changed=$(k create configmap mock-model \
   --from-file="$here/mock-model.js" --from-file="$here/e2e-repo/mise.toml" --from-file="$here/e2e-repo/mise.lock" \
   --dry-run=client -o yaml | k apply -f -)
 k apply -f "$here/mock-model.yaml" >/dev/null
+# The token the mock mints for the installer's Job, whose mise calls go to the real GitHub: CI's own, so they carry a
+# token rather than share the anonymous rate limit. A run given none hands out a placeholder GitHub refuses, and
+# leaves the App unmade until after the repository's tools are installed (below).
+if [[ -n ${GITHUB_TOKEN:-} ]]; then
+  k set env deploy/mock-model "MOCK_GITHUB_TOKEN=$GITHUB_TOKEN" >/dev/null
+else
+  k set env deploy/mock-model MOCK_GITHUB_TOKEN- >/dev/null 2>&1 || true
+fi
 [[ $script_changed == *configured* ]] && k rollout restart deploy/mock-model >/dev/null
 k rollout status deploy/mock-model --timeout 3m
 e2e_store
@@ -128,6 +162,7 @@ store_before=$(env_before SLOPPOD_TOOL_STORE_CLAIM)
 cache_before=$(env_before SLOPPOD_TOOL_STORE_CACHE_CLAIM)
 git_base_before=$(env_before SLOPPOD_GIT_BASE)
 egress_pods_before=$(env_before SLOPPOD_EGRESS_PODS)
+replicas_before=$(k get deploy sloppod -o jsonpath='{.spec.replicas}')
 # `NAME=value` to put it back, `NAME-` to remove one that wasn't set.
 env_back() { if [[ -n $2 ]]; then echo "$1=$2"; else echo "$1-"; fi; }
 restore_env() {
@@ -139,7 +174,11 @@ restore_env() {
     "$(env_back SLOPPOD_EGRESS_PODS "$egress_pods_before")" \
     "SLOPPOD_WAIT_MIN=${min_before:-10m}" "SLOPPOD_WAIT_CHECK_EVERY_MIN=${every_before:-15m}" \
     "SLOPPOD_WAIT_CHECK_TIMEOUT=${timeout_before:-10s}" >/dev/null 2>&1 || true
+  k scale deploy/sloppod "--replicas=${replicas_before:-1}" >/dev/null 2>&1 || true
 }
+# Two replicas (ADR 38, the chart's default), so every step below runs against both, and the ones that say so go where a
+# session's owner is and isn't.
+k scale deploy/sloppod --replicas=2 >/dev/null
 # A check's run times out after 2 seconds, and checks run every 5 seconds at the most often, which leaves room for one
 # run's wasm call before the next. The session on the fake repository reaches the mock's pod by its identity, on the
 # one port the mock listens on, and clones the repository from its Service.
@@ -151,12 +190,22 @@ k set env deploy/sloppod SLOPPOD_GITHUB_API=http://mock-model:8000/github "SLOPP
   SLOPPOD_TOOL_STORE_CLAIM=sloppod-e2e-tool-store SLOPPOD_TOOL_STORE_CACHE_CLAIM=sloppod-e2e-tool-store-cache >/dev/null
 k rollout status deploy/sloppod --timeout 5m
 forward
+# The App the webhook and pull request steps act as, and where the installer's token comes from (the runtime mints it
+# from the owner's default App, not from the grant below). It's made here when the run has a real token for the mock to
+# mint — CI's own — so the installer's mise calls to the real GitHub are authenticated; a run without one leaves it for
+# the webhook step, and the installer then runs unauthenticated rather than with a token GitHub refuses. A user who has
+# an App of their own keeps it.
+app=
+if [[ -n ${GITHUB_TOKEN:-} ]] &&
+  get credentials | jq -e '[.[] | select(.kind == "github-app")] | length == 0' >/dev/null; then
+  key=$(openssl genrsa -traditional 2048 2>/dev/null)
+  app=$(post credentials "$(jq -nc --arg key "$key" '{kind: "github-app", name: "e2e-app", config: {app_id: "1"}, secret: $key}')" | jq -r .id)
+  app_created=$app
+fi
 # The token the session on the fake repository is granted its repository by: one of the user's (`github-user`), which
 # the fake GitHub serves through `/user` and `/user/repos`. A fine-grained token's shape (`github_pat_`) is checked
-# before the fake GitHub is asked anything. Not the App's: a grant made as the App leaves the installer's Job a token
-# minted from the fake GitHub, and mise's calls to the real GitHub refuse it (401). The installer's own token comes from
-# the owner's default App, which this doesn't change: a user with an App of their own mints one from the fake GitHub
-# too, so the fixture is for a user without one, as the webhook and pull request steps already are.
+# before the fake GitHub is asked anything. A grant made as the App would do as well in CI, where the mock mints a real
+# token; this keeps the grant's own path out of the App's.
 token=$(get credentials | jq -r '[.[] | select(.kind == "github-user" and .name == "e2e-token")][0].id // empty')
 if [[ -z $token ]]; then
   token=$(post credentials '{"kind": "github-user", "name": "e2e-token", "secret": "github_pat_e2e_user_token"}' | jq -r .id)
@@ -175,7 +224,7 @@ graph=$(post work/graphs "$(jq -nc --arg n "e2e $(date +%s)" '{name: $n}')" | jq
 item=$(post "work/graphs/$graph/items" '{"title": "e2e item"}' | jq -r .id)
 # No packages: the egress step below grants them.
 id=$(post sessions "$(jq -nc --arg p "$(script 'p{prompts}ng')" --arg m "$model" --arg g "$graph" \
-  '{prompt: $p, title: "e2e", model: $m, grants: [{capability: "work", params: {graph: $g, level: "plan"}}]}')" | jq -r .id)
+  '{prompt: $p, title: "e2e", model: $m, grants: [{capability: "work", params: {graph: $g, level: "plan"}}, {capability: "subsessions"}]}')" | jq -r .id)
 echo "$id"
 until_ok "ctl log $id | grep -q p1ng" 600 || fail "the first message wasn't answered"
 ctl log "$id" | tail -3
@@ -240,7 +289,8 @@ step "egress is refused without a grant"
 get "sessions/$id" | jq -c "[.grants[].capability]"
 out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'egress {result}' "$(bash_tool "$curl_npm")")" --allow)
 echo "$out" | tail -3
-grep -q 'status=000 exit=6' <<<"$out" || fail "the name wasn't refused (6 is curl's for a name it couldn't resolve)"
+# 6 is curl's for a name it couldn't resolve, 56 for the pod's proxy refusing one it couldn't.
+grep -Eq 'status=000 exit=(6|56)' <<<"$out" || fail "the name wasn't refused"
 
 step "and allowed once the session's request for it is approved"
 ctl wait "$id" --timeout 120
@@ -259,8 +309,8 @@ echo "$out" | tail -3
 grep -q 'status=200' <<<"$out" || fail "egress was refused with the grant"
 
 step "a policy's host is decided by the authorizer"
-# npm is a direct host, which never reaches Envoy's ext_authz. github.com, with the grant, goes through the listener,
-# so its refusal has to come from the authorizer; Envoy answers 503 when it can't reach one (no endpoints for it).
+# github.com, with the grant, goes through the listener (as npm, a direct host, did: below), so its refusal has to
+# come from the authorizer; Envoy answers 503 when it can't reach one (no endpoints for it).
 ctl wait "$id" --timeout 120
 github=$(post "sessions/$id/grants" '{"capability": "github"}' | jq -r '.grants[] | select(.capability == "github") | .id')
 curl_github='host=github.com; curl -sS -X POST -w " status=%{http_code}" --retry 10 --retry-delay 3 --retry-all-errors --max-time 15 "https://$host/e2e/repo"; echo " exit=$?"'
@@ -274,7 +324,7 @@ step "the listener's access log reaches the runtime"
 # Envoy sends its entries every second; the runtime logs each one it decodes with the labels the authorizer stamped on
 # it, so the refusal above shows up with what decided it and its status. The logs are captured in a variable before
 # matching, so a match that stops reading early can't fail the pipe, and nothing is left on disk.
-runtime_logs() { runtime_log=$(k logs deploy/sloppod --since=15m); }
+runtime_logs() { runtime_log=$(k logs -l "$selector" --since=15m --tail=-1 --max-log-requests=5); }
 logged='runtime_logs && grep "an egress request" <<<"$runtime_log" | grep "sloppod.egress.decided_by=github" |
   grep "sloppod.egress.decision=deny" | grep "sloppod.egress.status=4xx" | grep "seconds=" >/dev/null'
 until_ok "$logged" 60 || fail "the refusal's access-log entry didn't reach the runtime with its labels"
@@ -282,6 +332,185 @@ runtime_logs || fail "reading the runtime's logs"
 if grep -q "reading the listeners' access log" <<<"$runtime_log"; then
   fail "the runtime couldn't read the listeners' access log"
 fi
+
+step "a direct host goes through the listener (ADR 11, 2026-12-05)"
+# Every port-443 connection goes through the pod's proxy (the supervisor's), which terminates its TLS, and the listener's
+# plain chain: npm's fetch above was decided by the authorizer as a direct host's.
+logged='runtime_logs && grep "an egress request" <<<"$runtime_log" | grep "sloppod.egress.decided_by=direct" >/dev/null'
+until_ok "$logged" 60 || fail "npm's fetch wasn't decided as a direct host's through the listener"
+# And a client that ignores the proxy reaches it too, through the listener's TLS chain, with the runtime's certificate.
+ctl wait "$id" --timeout 120
+tls='host=registry.npmjs.org; curl -sS -o /dev/null --noproxy "*" -w "status=%{http_code}" --max-time 15 "https://$host/"; echo " exit=$?"'
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'tls {result}' "$(bash_tool "$tls")")" --allow)
+echo "$out" | tail -3
+grep -q 'status=200' <<<"$out" || fail "a direct TLS connection, past the pod's proxy, didn't reach a direct host"
+
+# The hosts are put together in the shell, as above, so none is a link the user sent.
+web='h=example; host=$h.com'
+step "web:read: a host on no list is refused without it"
+ctl wait "$id" --timeout 120
+fetch="$web; curl -sS -o /dev/null -w \"status=%{http_code}\" --max-time 15 \"https://\$host/\"; echo \" exit=\$?\""
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'web {result}' "$(bash_tool "$fetch")")" --allow)
+echo "$out" | tail -3
+grep -Eq 'status=000 exit=(6|56)' <<<"$out" || fail "a host on no list was reached without web:read"
+
+step "web:read: and read with it, over HTTPS through the pod's proxy and over plain HTTP"
+ctl wait "$id" --timeout 120
+post "sessions/$id/grants" '{"capability": "web:read"}' | jq -e '.grants[] | select(.capability == "web:read") | .idle_for == 86400' >/dev/null ||
+  fail "web:read wasn't granted with its idle expiry"
+reads="$web"'
+for url in "https://$host/" "http://$host/"; do
+  curl -sS -o /dev/null -w "$url status=%{http_code}" --retry 10 --retry-delay 3 --retry-all-errors --max-time 15 "$url"; echo " exit=$?"
+done
+for url in "https://$host/" "http://$host/"; do
+  body=$(curl -sS -X POST -d x -w " status=%{http_code}" --max-time 15 "$url"); echo "post $url: $body" | tr "\n" " "; echo
+done'
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'web {result}' "$(bash_tool "$reads")")" --allow)
+echo "$out" | tail -8
+grep -q 'https://example.com/ status=200' <<<"$out" || fail "web:read didn't read a host over HTTPS"
+grep -q 'http://example.com/ status=200' <<<"$out" || fail "web:read didn't read a host over plain HTTP"
+for url in https://example.com/ http://example.com/; do
+  grep -q "post $url: .*web:read is read only.* status=403" <<<"$out" || fail "web:read let a POST to $url through"
+done
+
+step "web:read: a private address is refused"
+ctl wait "$id" --timeout 120
+private='for url in https://10.255.255.1/ http://10.255.255.1/; do
+  curl -sS -w " $url status=%{http_code}" --max-time 15 "$url"; echo
+done'
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'private {result}' "$(bash_tool "$private")")" --allow)
+echo "$out" | tail -4
+grep -q 'https://10.255.255.1/ status=403' <<<"$out" && grep -q 'http://10.255.255.1/ status=403' <<<"$out" &&
+  grep -q "isn't a public address" <<<"$out" || fail "web:read reached a private address"
+
+step "web:read: a connection to an address that isn't its host's fails before the request leaves"
+# Straight to another host's address on 443 naming npm (a direct host) or GitHub (a policy's host): over TLS, past the
+# proxy, and as plain HTTP, as the pod's proxy would send it. The upstream's handshake has to prove it's the host, which
+# the other can't, so Envoy answers itself (503) and nothing reaches it. npm's decoy is github.com, not example.com:
+# both of those are on Cloudflare, whose every edge serves npm with its certificate.
+ctl wait "$id" --timeout 120
+post "sessions/$id/grants" '{"capability": "github"}' >/dev/null
+forged='for pair in registry.npmjs.org=github.com api.github.com=example.com; do
+  name=${pair%=*}; ip=$(getent ahostsv4 "${pair#*=}" | awk "NR==1 {print \$1}"); echo "$name at ${pair#*=} ip=$ip"
+  curl -sS -o /dev/null --noproxy "*" --resolve "$name:443:$ip" -w " tls-$name=%{http_code}" --max-time 15 "https://$name/"; echo
+  curl -sS -o /dev/null --noproxy "*" -H "Host: $name" -w " plain-$name=%{http_code}" --max-time 15 "http://$ip:443/"; echo
+done'
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'forged {result}' "$(bash_tool "$forged")")" --allow)
+echo "$out" | tail -6
+for name in registry.npmjs.org api.github.com; do
+  grep -q "tls-$name=503" <<<"$out" && grep -q "plain-$name=503" <<<"$out" ||
+    fail "a connection to an address that isn't $name's wasn't stopped at the upstream's handshake"
+done
+
+step "web:read: plain HTTP naming another host gets only web:read's rule"
+# On port 80 nothing ties `Host` to where the connection goes, so naming a policy's host or a direct host there gets
+# neither's rule: a POST is refused, and a GET goes with no credential.
+ctl wait "$id" --timeout 120
+plain="$web"'; ip=$(getent ahostsv4 "$host" | awk "NR==1 {print \$1}")
+curl -sS -X POST -d "{}" -H "Host: api.anthropic.com" -w " anthropic=%{http_code}" --max-time 15 "http://$ip/v1/messages"; echo
+curl -sS -X POST -d x -H "Host: registry.npmjs.org" -w " npm=%{http_code}" --max-time 15 "http://$ip/"; echo
+curl -sS -o /dev/null -D - -H "Host: api.github.com" -w " github=%{http_code}" --max-time 15 "http://$ip/" | grep -i -e x-sloppod-authz -e github='
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'plain {result}' "$(bash_tool "$plain")")" --allow)
+echo "$out" | tail -6
+grep -q 'anthropic=403' <<<"$out" && grep -q 'npm=403' <<<"$out" || fail "a plain POST naming another host wasn't refused"
+grep -qi 'x-sloppod-authz: allow' <<<"$out" || fail "a plain GET naming GitHub wasn't let through by web:read's rule"
+logged='runtime_logs && grep "an egress request" <<<"$runtime_log" | grep "sloppod.egress.decided_by=web_read" |
+  grep "sloppod.egress.decision=allow" >/dev/null'
+until_ok "$logged" 60 || fail "web:read's decisions didn't reach the access log"
+runtime_logs || fail "reading the runtime's logs"
+if grep "an egress request" <<<"$runtime_log" | grep -q "sloppod.egress.decided_by=github.*sloppod.egress.decision=allow"; then
+  fail "a plain request was decided by GitHub's policy"
+fi
+for capability in web:read github; do
+  grant=$(get "sessions/$id" | jq -r --arg c "$capability" '.grants[] | select(.capability == $c) | .id')
+  curl -fsS -X DELETE "$api/sessions/$id/grants/$grant" >/dev/null
+done
+
+step "a kube grant reaches its namespace and runs exec there, but not another namespace"
+# dev/values.yaml offers `e2e-kube` (deploy.sh makes it) at the chart's levels. The session image has no kubectl, so
+# the session is given this one; it reaches the API server through the kubeconfig its supervisor writes on a
+# deployment that offers `kube`.
+kn() { kubectl --context "$ctx" -n e2e-kube "$@"; }
+# Runs `$1` in the session until what it prints matches `$2`, up to `$3` times. Each run stays under the 15 seconds
+# after which Claude Code moves a command to the background, so the waiting is done here.
+session_until() {
+  local i
+  for ((i = 0; i < $3; i++)); do
+    ctl wait "$id" --timeout 120
+    out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'kube {result}' "$(bash_tool "$1")")" --allow)
+    grep -Eq "$2" <<<"$out" && return 0
+    sleep 3
+  done
+  echo "$out" | tail -5
+  return 1
+}
+kn delete pod e2e-target --ignore-not-found --wait >/dev/null
+kn run e2e-target --image=ghcr.io/bo0tzz/sloppod-session:dev --image-pull-policy=Never --restart=Never \
+  --port=8080 --command -- node -e "require('http').createServer((q, s) => s.end('e2e-pong')).listen(8080); setInterval(() => console.log('e2e-log'), 1000)" >/dev/null
+kn wait pod/e2e-target --for=condition=Ready --timeout=120s >/dev/null
+pod=$(k get pod -l "sloppod.dev/session=$id" -o jsonpath='{.items[0].metadata.name}')
+k exec -i "$pod" -- sh -c 'cat > "$HOME/kubectl" && chmod +x "$HOME/kubectl"' <"$(command -v kubectl)"
+ctl wait "$id" --timeout 120
+kube=$(post "sessions/$id/grants" '{"capability": "kube", "params": {"level": "write", "namespaces": ["e2e-kube"]}}' |
+  jq -r '.grants[] | select(.capability == "kube") | .id')
+[[ -n $kube ]] || fail "the kube grant wasn't made"
+until_ok "kn get rolebinding -l sloppod.dev/session=$id -o name | grep -q ." 60 || fail "the grant wasn't bound"
+# The listener comes with the session's egress, a moment after the grant.
+kube_get='~/kubectl -n e2e-kube get pod e2e-target -o name --request-timeout=5s 2>&1; echo " exit=$?"'
+session_until "$kube_get" 'pod/e2e-target' 10 || fail "the grant didn't reach its namespace"
+kube_exec='~/kubectl -n e2e-kube exec e2e-target --request-timeout=10s -- sh -c "echo e2e-exec-\$((40 + 2))" 2>&1'
+session_until "$kube_exec" 'e2e-exec-42' 3 || fail "exec under the write grant didn't run"
+kube_denied='~/kubectl -n kube-system get pods --request-timeout=5s 2>&1; echo " exit=$?"'
+session_until "$kube_denied" "Forbidden|none of this session's Kubernetes grants" 1 || fail "the other namespace wasn't refused"
+! grep -q 'coredns' <<<"$out" || fail "the grant reached a namespace it doesn't name"
+
+step "revoking one kube grant ends its open streams within the stream cap and leaves the other's access"
+ctl wait "$id" --timeout 120
+kube_read=$(post "sessions/$id/grants" '{"capability": "kube", "params": {"level": "read", "namespaces": ["e2e-kube"]}}' |
+  jq -r '.grants[] | select(.capability == "kube" and .params.level == "read") | .id')
+[[ -n $kube_read ]] || fail "the read grant wasn't made"
+# An exec that prints every second, a port-forward and a followed log of a pod that logs every second, left open in
+# the background. Revoking the grant they were opened under refuses new requests at once, and the streams already open
+# end within the stream cap (`kube.maxStreamSeconds`, 90 s in dev/values.yaml): deleting the listener doesn't end
+# them, since Envoy keeps the connections it accepted. An exec opened again is refused.
+kube_streams='cd ~; setsid nohup ./kubectl -n e2e-kube exec e2e-target -- sh -c "while :; do echo e2e-tick; sleep 1; done" >kube-exec.log 2>&1 &
+setsid nohup ./kubectl -n e2e-kube port-forward pod/e2e-target 18999:8080 >kube-forward.log 2>&1 &
+setsid nohup ./kubectl -n e2e-kube logs -f e2e-target >kube-logs.log 2>&1 &
+sleep 4; a=$(grep -c e2e-tick kube-exec.log); sleep 2; b=$(grep -c e2e-tick kube-exec.log); [ "$b" -gt "$a" ] && echo exec-"ticking"
+c=$(grep -c e2e-log kube-logs.log); [ "$c" -gt 0 ] && echo logs-"following"
+curl -sS --max-time 5 localhost:18999; echo'
+session_until "$kube_streams" 'e2e-pong' 1 && grep -q 'exec-ticking' <<<"$out" && grep -q 'logs-following' <<<"$out" ||
+  fail "the exec or the followed log didn't print, or nothing came through the port-forward"
+curl -fsS -X DELETE "$api/sessions/$id/grants/$kube" >/dev/null
+kube_stalled='cd ~; a=$(grep -c e2e-tick kube-exec.log); c=$(grep -c e2e-log kube-logs.log); sleep 3; b=$(grep -c e2e-tick kube-exec.log); d=$(grep -c e2e-log kube-logs.log)
+[ "$a" = "$b" ] && [ "$c" = "$d" ] && echo streams-"stalled"
+curl -sS --max-time 3 localhost:18999 >/dev/null 2>&1 || echo forward-"stopped"'
+kube_debug() {
+  echo "kube listeners now:"; k get ciliumenvoyconfigs -l sloppod.dev/kube=true -o name
+  echo "the session's policy's kube rules:"
+  k get ciliumnetworkpolicy "sloppod-session-$id" -o json | jq -c '.spec.egress[] | select(.toEntities) | .toPorts[0].listener'
+}
+deadline=$((SECONDS + 180))
+until session_until "$kube_stalled" 'streams-stalled' 1 && grep -q 'forward-stopped' <<<"$out"; do
+  ((SECONDS < deadline)) ||
+    { echo "$out"; kube_debug; fail "the exec, the followed log or the port-forward outlived the stream cap after the grant was revoked"; }
+done
+session_until "$kube_get" 'pod/e2e-target' 10 || fail "the read grant left didn't reach its namespace"
+session_until "$kube_stalled" 'streams-stalled' 1 && grep -q 'forward-stopped' <<<"$out" ||
+  fail "a stream opened under the revoked grant came back"
+kube_exec_after='~/kubectl -n e2e-kube exec e2e-target --request-timeout=10s -- true >/dev/null 2>&1; echo " exec=$?"'
+session_until "$kube_exec_after" 'exec=[0-9]' 1
+! grep -q 'exec=0' <<<"$out" || fail "exec outlived the write grant revoked"
+
+step "revoking the last kube grant cuts its access and deletes its bindings"
+ctl wait "$id" --timeout 120
+curl -fsS -X DELETE "$api/sessions/$id/grants/$kube_read" >/dev/null
+session_until "$kube_get" 'exit=[0-9]' 1
+! grep -q 'pod/e2e-target' <<<"$out" && ! grep -q 'exit=0' <<<"$out" || fail "the revoked grant still reached the API"
+# Each list has to succeed and come back empty: an error isn't proof that they're gone.
+until_ok "left=\$(kn get rolebinding -l sloppod.dev/session=$id -o name) && [[ -z \$left ]]" 60 || fail "the binding outlived the grant"
+until_ok "left=\$(k get serviceaccount sloppod-session-$id --ignore-not-found -o name) && [[ -z \$left ]]" 60 || fail "the session's ServiceAccount outlived its last grant"
+kn delete pod e2e-target --ignore-not-found --wait=false >/dev/null
 
 step "a proposal is made and decided"
 ctl wait "$id" --timeout 120
@@ -340,7 +569,7 @@ url=$(post "sessions/$id/previews" '{"port": 8765, "path": "/hello"}' | jq -r .u
 host=${url#https://}
 host=${host%%/*}
 [[ $host == "$(tr -d - <<<"$id" | cut -c1-12)-8765.preview.localhost" ]] || fail "unexpected preview host $host"
-k port-forward deploy/sloppod 18082:8082 >/dev/null 2>&1 &
+kubectl --context "$ctx" -n sloppod port-forward deploy/sloppod 18082:8082 >/dev/null 2>&1 &
 previews_forwarder=$!
 until_ok "curl -sS -o /dev/null http://localhost:18082/" 30 || fail "the previews port isn't answering"
 landed=$(curl -sS -o /dev/null -D - -H "Host: $host" "http://localhost:18082/${url#https://*/}")
@@ -435,14 +664,17 @@ echo "$out" | tail -3
 [[ $(open_waits) == 0 ]] || fail "stop_waiting left the wait open"
 
 step "an event wait fires at a signed webhook delivery its filter matches, and not at one it doesn't"
-if get credentials | jq -e '[.[] | select(.kind == "github-app")] | length > 0' >/dev/null; then
+if [[ -z $app ]] && get credentials | jq -e '[.[] | select(.kind == "github-app")] | length > 0' >/dev/null; then
   # Its webhook secret would have to change; the waits' own tests cover this.
   echo "skipped: the user has a GitHub App of their own"
 else
-  # The App the webhook and pull request steps run as: the fake GitHub's one installation, on e2e/repo.
-  key=$(openssl genrsa -traditional 2048 2>/dev/null)
-  app=$(post credentials "$(jq -nc --arg key "$key" '{kind: "github-app", name: "e2e-app", config: {app_id: "1"}, secret: $key}')" | jq -r .id)
-  app_created=$app
+  # The App the webhook and pull request steps run as, if the run didn't make one before the fake repository's tools
+  # were installed: the fake GitHub's one installation, on e2e/repo.
+  if [[ -z $app ]]; then
+    key=$(openssl genrsa -traditional 2048 2>/dev/null)
+    app=$(post credentials "$(jq -nc --arg key "$key" '{kind: "github-app", name: "e2e-app", config: {app_id: "1"}, secret: $key}')" | jq -r .id)
+    app_created=$app
+  fi
   webhook_secret=e2e-webhook-secret
   curl -fsS -X PUT -H 'content-type: application/json' -d "{\"secret\": \"$webhook_secret\"}" "$api/credentials/$app/webhook-secret" >/dev/null
   post "sessions/$id/repos" '{"repo": "e2e/repo"}' >/dev/null
@@ -473,7 +705,7 @@ else
     fail "the matching delivery didn't wake the session"
   [[ $(open_waits) == 0 ]] || fail "the wait an event fired is still open"
 
-  step "the user asks for changes on lines of a pull request's diff, and the session sends it back"
+  step "the user rejects a pull request with comments on lines of its diff, and the session is told them"
   ctl wait "$id" --timeout 120
   tools=$(jq -nc '[["propose_pull_request", {title: "e2e change", body: "e2e"}]]')
   out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'proposed: {result}' "$tools")" --allow)
@@ -482,22 +714,37 @@ else
   [[ -n $pr ]] || fail "no pending pull request"
   get "proposals/$pr" | jq -e '.diff | contains("+++ b/e2e.txt")' >/dev/null || fail "the pull request's diff isn't there"
   version=$(get "proposals/$pr" | jq -r .version)
-  asked=$(jq -nc '{note: "e2e: tidy it", comments: [{path: "e2e.txt", side: "new", line: 1, end_line: 2, body: "e2e: say hello", suggestion: "hello"}]}')
-  post "proposals/$pr/request-changes?seen=$version" "$asked" | jq -e '.status == "changes_requested"' >/dev/null ||
-    fail "requesting changes didn't hold the pull request"
-  until_ok "ctl log $id | grep -q 'the user asks for changes to your proposal $pr'" 120 || fail "the session wasn't told"
+  rejected=$(jq -nc '{reason: "e2e: tidy it", comments: [{path: "e2e.txt", side: "new", line: 1, end_line: 2, body: "e2e: say hello", suggestion: "hello"}]}')
+  status_of() { curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d "$2" "$api/$1"; }
+  [[ $(status_of "proposals/$pr/reject" "$rejected") == 400 ]] || fail "comments without seen weren't refused"
+  [[ $(status_of "proposals/$pr/reject?seen=stale" "$rejected") == 409 ]] || fail "comments on a stale version weren't refused"
+  get "proposals/$pr" | jq -e '.status == "pending"' >/dev/null || fail "a refused rejection decided the pull request"
+  post "proposals/$pr/reject?seen=$version" "$rejected" | jq -e '.status == "rejected"' >/dev/null ||
+    fail "rejecting with comments didn't reject the pull request"
+  until_ok "ctl log $id | grep -q 'the user rejected your proposal'" 120 || fail "the session wasn't told"
   ctl log "$id" | grep -q '\[c1\] e2e.txt:1-2:' || fail "the notice doesn't give the comment at its lines"
-  pushed=$(mock push | jq -r .sha)
+
+  step "two replicas: an approved proposal is carried out once"
+  # The replica the approval reaches carries it out, and every replica's minute sweep (`resume_approved`) carries out
+  # what's approved and not yet done; the fake GitHub counts the issues filed.
   ctl wait "$id" --timeout 120
-  tools=$(jq -nc --arg pr "$pr" '[["request_review", {id: $pr, replies: "c1: e2e done"}]]')
-  out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'sent back: {result}' "$tools")" --allow)
+  filed=$(mock issues | jq .filed)
+  tools=$(jq -nc '[["propose_issues", {repo: "e2e/repo", issues: [{title: "e2e filed once", body: "e2e"}]}]]')
+  out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'filing: {result}' "$tools")" --allow)
   echo "$out" | tail -3
-  grep -q "back with the user, with your replies" <<<"$out" || fail "request_review didn't send it back to the user"
-  get "proposals/$pr" | jq -e --arg sha "$pushed" '.status == "pending" and .payload.head_sha == $sha' >/dev/null ||
-    fail "it isn't pending at the pushed commit"
-  get "proposals/$pr/change-requests" | jq -e 'length == 1 and .[0].replies == "c1: e2e done" and .[0].answered_at != null
-    and .[0].comments[0].id == "c1"' >/dev/null || fail "the request for changes doesn't hold the replies"
-  post "proposals/$pr/reject" '{"reason": "e2e"}' >/dev/null
+  filing=$(get "proposals?session=$id&status=pending" | jq -r '[.[] | select(.kind == "github.issue.create")][0].id // empty')
+  [[ -n $filing ]] || fail "no pending issue"
+  ctl approve "$filing" >/dev/null
+  until_ok "get proposals/$filing | jq -e '.status == \"executed\"'" 60 ||
+    fail "the issue wasn't filed: $(get "proposals/$filing" | jq -c '{status, error}')"
+  # Past both replicas' next sweeps, then a turn that takes the outcome's news.
+  sleep 65
+  out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'counted')" --allow)
+  [[ $(mock issues | jq .filed) == $((filed + 1)) ]] || fail "the issue was filed $(($(mock issues | jq .filed) - filed)) times"
+  told=$(ctl log "$id" | grep -c 'your proposal (issue "e2e filed once" on e2e/repo) was approved' || true)
+  [[ $told == 1 ]] || fail "the proposal's outcome was told $told times"
+  curl -fsS -X DELETE "$api/credentials/$app" >/dev/null
+  app_created=
 fi
 step "a check's first run says how it went: refused a host no grant reaches, and timed out"
 # dev/checks' modules, written into the workspace as the agent would build them: not /tmp, which a pod that parked
@@ -513,9 +760,9 @@ out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'checking: {result}' "$tools"
 echo "$out" | tail -3
 denied=$(wait_id "$out")
 [[ -n $denied ]] || fail "wait_for didn't set a wait with a check"
-grep -q 'its first run, just now, failed: GET https://example.com/ was refused (403): sloppod: no request policy for example.com' <<<"$out" ||
+grep -q 'its first run, just now, failed: GET https://example.com/ was refused (403): sloppod: this session holds no grant that reaches example.com' <<<"$out" ||
   fail "the check's request to a host outside its grants wasn't refused"
-get "sessions/$id/waits" | jq -e --arg w "$denied" '.[] | select(.id == $w) | .check.failures == 1 and (.check.runs[0].error | test("no request policy"))' >/dev/null ||
+get "sessions/$id/waits" | jq -e --arg w "$denied" '.[] | select(.id == $w) | .check.failures == 1 and (.check.runs[0].error | test("holds no grant that reaches example.com"))' >/dev/null ||
   fail "the failed run wasn't kept on the wait"
 out=$(timeout 600 "$ctlbin" prompt "$id" "$(script 'stopped: {result}' "$(jq -nc --arg w "$denied" '[["stop_waiting", {id: $w}]]')")" --allow)
 [[ $(open_waits) == 0 ]] || fail "stop_waiting left the wait open"
@@ -640,22 +887,130 @@ for scenario in cimd dcr manual; do
   curl -fsS -X DELETE "$api/capabilities/${defs[$scenario]}" >/dev/null
 done
 
-step "the runtime restarts mid-turn"
+# The pod of the live replica that owns session `$1` (ADR 38): its lease's replica, by the address that replica
+# registered, which is its pod's IP.
+owner_pod() {
+  local ip
+  ip=$(k exec deploy/postgres -- psql -U sloppod -tAc "select r.address from session_owners o
+    join runtime_replicas r on r.id = o.replica_id
+    where o.session_id = '$1' and r.heartbeat_at > now() - interval '20 seconds'")
+  [[ -n $ip ]] || return 1
+  k get pod -l "$selector" -o json | jq -er --arg ip "$ip" \
+    'first(.items[] | select(.status.podIP == $ip and .metadata.deletionTimestamp == null) | .metadata.name)'
+}
+# A ready replica's pod other than `$1`.
+other_pod() {
+  k get pod -l "$selector" -o json | jq -er --arg not "$1" 'first(.items[] | select(.metadata.name != $not
+    and .metadata.deletionTimestamp == null and any(.status.conditions[]?; .type == "Ready" and .status == "True"))
+    | .metadata.name)'
+}
+
+step "two replicas: the UI and REST reach a session through the replica that doesn't own it"
+k rollout status deploy/sloppod --timeout 5m
 ctl wait "$id" --timeout 120
-# The model's first answer is held while the runtime restarts, and let go once the old runtime is stopping: it lets
-# that answer finish before it exits, and the turn's next requests can only go to the new one, once the session's
-# link is back. (A slow command wouldn't hold the turn open: Claude Code moves one to the background after 15 seconds.)
-selector=app.kubernetes.io/name=sloppod,app.kubernetes.io/component=runtime
-old=$(k get pod -l "$selector" -o jsonpath='{.items[0].metadata.name}')
+until_ok "owner_pod $id" 120 || fail "no live replica owns the session"
+owner=$(owner_pod "$id")
+other=$(other_pod "$owner") || fail "no second replica: $(k get pod -l "$selector" -o wide)"
+echo "owned by $owner, reached through $other"
+forward "pod/$other"
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'through the other: {result}' "$(bash_tool 'echo forwarded')")" --allow)
+echo "$out" | tail -3
+grep -q 'through the other: forwarded' <<<"$out" || fail "a prompt through the replica that doesn't own the session wasn't answered"
+[[ $(owner_pod "$id") == "$owner" ]] || fail "the session moved to the replica its UI is on"
+ctl log "$id" | grep -q 'through the other: forwarded' || fail "the log read through the other replica doesn't have the answer"
+ctl wait "$id" --timeout 120
+post "sessions/$id/park" >/dev/null
+until_ok "phase_is parked" 120 || fail "parking through the replica that doesn't own the session didn't park it"
+out=$(timeout 600 "$ctlbin" prompt "$id" "$(script 'woken through the other after {prompts}')" --allow)
+echo "$out" | tail -3
+grep -Eq 'woken through the other after [0-9]+' <<<"$out" || fail "a prompt through the other replica didn't wake the session"
+
+step "two replicas: a wait's notice is sent once"
+# Every replica's tick looks for waits to fire; each wait must fire on one of them.
+ctl wait "$id" --timeout 120
+tools=$(jq -nc '[["wait_for", {reason: "e2e: once", until: "20s"}]]')
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'once: {result}' "$tools")" --allow)
+echo "$out" | tail -3
+once_wait=$(wait_id "$out")
+[[ -n $once_wait ]] || fail "wait_for didn't set a wait"
+until_ok "ctl log $id | grep -q 'your wait $once_wait (\"e2e: once\") fired'" 300 || fail "the wait didn't fire"
+until_ok "! phase_is parked" 120 || fail "the session wasn't woken"
+ctl wait "$id" --timeout 120
+# Many ticks (SLOPPOD_WAIT_TICK) later, on both replicas.
+sleep 20
+fired=$(ctl log "$id" | grep -c "your wait $once_wait (\"e2e: once\") fired" || true)
+[[ $fired == 1 ]] || fail "the wait's notice was sent $fired times"
+
+step "two replicas: the owner is killed mid-turn, and the session carries on from the other"
+ctl wait "$id" --timeout 120
+until_ok "owner_pod $id" 120 || fail "no live replica owns the session"
+owner=$(owner_pod "$id")
+other=$(other_pod "$owner") || fail "no second replica: $(k get pod -l "$selector" -o wide)"
+echo "killing $owner; the UI is on $other"
+forward "pod/$other"
+# A UI that stays connected to the surviving replica throughout, following the session's updates.
+followed=$(mktemp)
+"$ctlbin" log "$id" --follow >"$followed" 2>&1 &
+follower=$!
+until_ok "grep -q 'once: ' $followed" 60 || fail "the following UI didn't load the session: $(cat "$followed")"
+timeout 600 "$ctlbin" prompt "$id" "$(script 'carried on from the other: {result}' "$(bash_tool 'echo survived')" true)" \
+  --allow >/dev/null 2>&1 &
+until_ok "mock held | jq -e '.held > 0'" 120 || fail "the model wasn't asked"
+first=$(mock held | jq '.ids[0]')
+k delete pod "$owner" --grace-period=0 --force >/dev/null 2>&1
+# The held answer's caller dies with the replica, before anything is let go. The agent asks again once its link is
+# back, on a live replica; that answer is let go.
+until_ok "mock held | jq -e --argjson id $first 'all(.ids[]; . != \$id)'" 60 || fail "the held request outlived its replica"
+until_ok "mock release >/dev/null; grep -q 'carried on from the other: survived' $followed" 300 ||
+  fail "the UI on the surviving replica didn't see the turn carry on after its owner was killed: $(tail -20 "$followed")"
+kill "$follower" 2>/dev/null || true
+rm -f "$followed"
+now=$(owner_pod "$id") || fail "no live replica owns the session after its owner was killed"
+[[ $now != "$owner" ]] || fail "the killed replica still owns the session"
+echo "now owned by $now"
+k rollout status deploy/sloppod --timeout 5m
+forward
+
+step "a rolling deploy mid-turn: the session is handed over, and its turn carries on"
+ctl wait "$id" --timeout 120
+rolling=$(k get deploy sloppod -o jsonpath='{.spec.strategy.type} {.spec.strategy.rollingUpdate.maxSurge} {.spec.strategy.rollingUpdate.maxUnavailable}')
+[[ $rolling == "RollingUpdate 1 0" ]] || fail "the chart doesn't roll the runtime one surged pod at a time: $rolling"
+k get pdb sloppod >/dev/null || fail "the chart has no PodDisruptionBudget for two replicas"
+# The model's first answer is held while the deploy rolls, and let go once the session has moved: its owner, stopping,
+# hands it to another replica as it drains (ADR 38), which carries the turn on without relaunching the agent, and lets
+# that answer finish before it exits. (A slow command wouldn't hold the turn open: Claude Code moves one to the
+# background after 15 seconds.)
+until_ok "owner_pod $id" 120 || fail "no live replica owns the session"
+old=$(owner_pod "$id")
+old_ip=$(k get pod "$old" -o jsonpath='{.status.podIP}')
+restarts=$(ctl log "$id" | grep -c 'the runtime restarted' || true)
 timeout 600 "$ctlbin" prompt "$id" "$(script 'carried on: {result}' "$(bash_tool 'echo slept')" true)" --allow >/dev/null 2>&1 &
 until_ok "mock held | jq -e '.held > 0'" 120 || fail "the model wasn't asked"
+held_id=$(mock held | jq '.ids[0]')
 k rollout restart deploy/sloppod >/dev/null
-until_ok "k get pod $old -o jsonpath='{.metadata.deletionTimestamp}' | grep -q ." 60 || fail "the runtime wasn't stopped"
-sleep 2
+until_ok "k get pod $old -o jsonpath='{.metadata.deletionTimestamp}' | grep -q ." 120 || fail "the runtime wasn't stopped"
+# The lease moves to a live replica while the old one is still there, holding the answer: a handoff, not a takeover
+# after it exited.
+lease_moved() {
+  local ip
+  ip=$(k exec deploy/postgres -- psql -U sloppod -tAc "select r.address from session_owners o
+    join runtime_replicas r on r.id = o.replica_id
+    where o.session_id = '$id' and r.heartbeat_at > now() - interval '20 seconds' and not r.draining")
+  [[ -n $ip && $ip != "$old_ip" ]]
+}
+until_ok lease_moved 40 || fail "the stopping replica didn't hand the session over"
+k get pod "$old" >/dev/null 2>&1 || fail "the old replica exited before the session was handed over"
+# The answer held from before the roll is still the one held: the old replica didn't cut it, and no retry took its place.
+mock held | jq -e --argjson id "$held_id" 'any(.ids[]; . == $id)' >/dev/null ||
+  fail "the answer in flight through the stopping replica was cut before the session was handed over"
 mock release >/dev/null
 k rollout status deploy/sloppod --timeout 5m
 forward
-until_ok "ctl log $id | grep -q 'carried on: slept'" 300 || fail "the turn didn't carry on after the restart"
+until_ok "ctl log $id | grep -q 'carried on: slept'" 300 || fail "the turn didn't carry on through the rolling deploy"
+now=$(owner_pod "$id") || fail "no live replica owns the session after the deploy"
+[[ $now != "$old" ]] || fail "the stopped replica still owns the session"
+after=$(ctl log "$id" | grep -c 'the runtime restarted' || true)
+[[ $after == "$restarts" ]] || fail "the rolling deploy cut the turn off rather than handing the session over"
 
 step "clean up"
 curl -fsS -X DELETE "$api/sessions/$id" >/dev/null

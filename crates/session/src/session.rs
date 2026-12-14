@@ -23,6 +23,7 @@ use crate::store::SessionStore;
 use sloppod_base::api_error::ErrorKind;
 use sloppod_db::fanout::{Outbox, Signal};
 use sloppod_db::notices::{Receipt, Saved};
+use sloppod_db::owners::{Fence, Fenced};
 use sloppod_db::uploads;
 
 /// When this process last started a turn, in milliseconds since the epoch, or 0. A turn that fails within seconds, as
@@ -40,7 +41,8 @@ pub fn last_turn_started() -> u64 {
     LAST_TURN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
 pub enum UiEvent {
     /// A notification to forward as-is; `seq` is the event-log position for recorded updates.
     Notification { seq: Option<i64>, message: Value },
@@ -80,6 +82,9 @@ pub struct Queued {
     /// steer takes its old place. Kept with the queue, and numbered afresh when a restart restores it; 0 for what's
     /// put at the front.
     pub seq: u64,
+    /// The span that sent it, as a traceparent: a user's request, or their UI's connection. The turn that takes it links
+    /// to it.
+    pub trace: Option<String>,
 }
 
 /// Whether the queue holds anything that asks for the agent: a note riding along with the next turn doesn't (#462),
@@ -87,6 +92,28 @@ pub struct Queued {
 pub fn asks_for_agent(queue: &[Queued]) -> bool {
     queue.iter().any(|q| !q.ride_along)
 }
+
+/// What news queued for the agent, that it has to act on, wakes the session for, if there is any.
+fn news_waiting(queue: &[Queued]) -> Option<WakeFor> {
+    let mut news = queue
+        .iter()
+        .filter(|q| q.notice && !q.ride_along)
+        .peekable();
+    news.peek()?;
+    Some(if news.any(|q| q.own_work) {
+        WakeFor::OwnWork
+    } else {
+        WakeFor::News
+    })
+}
+
+/// How long a wake for news that failed waits before it's tried again, doubling up to [`NEWS_RETRY_MOST`].
+const NEWS_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(15);
+const NEWS_RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// How long wakes for news may keep failing the same way before the hub stops trying: long enough to ride out an outage
+/// of the cluster's API, while one that fails alike for an hour, such as a placement the cluster refuses, isn't retried
+/// for good. The failed wake shows on the session meanwhile, and news that arrives later, or a restart, tries again.
+pub(crate) const NEWS_RETRY_SAME_FOR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// How many messages wait behind the running turn, as `_sloppod/queue` lists them.
 fn waiting_behind(queue: &[Queued]) -> usize {
@@ -105,7 +132,7 @@ fn has_queued(state: &LiveState, id: Uuid) -> bool {
 
 /// How a queued prompt is kept in the store.
 fn stored(q: &Queued) -> Value {
-    json!({"id": q.id, "blocks": q.blocks, "notice": q.notice, "rideAlong": q.ride_along, "ownWork": q.own_work, "edits": q.edits, "seq": q.seq})
+    json!({"id": q.id, "blocks": q.blocks, "notice": q.notice, "rideAlong": q.ride_along, "ownWork": q.own_work, "edits": q.edits, "seq": q.seq, "trace": q.trace})
 }
 
 /// A queued prompt from how it's kept in the store.
@@ -118,14 +145,15 @@ fn unstored(q: &Value) -> Queued {
         own_work: q["ownWork"] == true,
         reply: None,
         edits: q["edits"].as_str().and_then(|s| s.parse().ok()),
+        trace: q["trace"].as_str().map(str::to_owned),
         seq: q["seq"].as_u64().unwrap_or_default(),
     }
 }
 
 /// The line leading an edited message (#47), for the agent only: the message it replaces stays in the agent's context,
 /// as does what the agent did about it.
-pub const EDITED_LINE: &str = "[sloppod: the user edited their previous message, and this replaces it: answer this \
-version. Anything you did for the earlier one (files, commits, proposals) is still there]";
+pub const EDITED_LINE: &str = "[sloppod: the user edited their previous message into this one: answer this version. \
+What you did for the earlier one (files, commits, proposals) is still there]";
 
 /// A queued prompt's blocks as the agent gets them: an edit led by [`EDITED_LINE`].
 fn agent_blocks(q: &Queued) -> Vec<Value> {
@@ -146,6 +174,7 @@ fn notice_queued(text: &str) -> Queued {
         own_work: false,
         reply: None,
         edits: None,
+        trace: None,
         seq: 0,
     }
 }
@@ -230,8 +259,12 @@ impl TurnEnd {
 }
 
 /// What a session that waited for its usage limit is told when it carries on.
-pub const LIMIT_RESET_NOTICE: &str = "sloppod: your last turn stopped at the account's usage limit, which should have \
-     reset by now. Carry on where you left off.";
+pub const LIMIT_RESET_NOTICE: &str = "sloppod: your last turn stopped at the account's usage limit, which has likely reset. Carry on.";
+
+/// What leads the next thing that reaches the agent once its `finish_session` was taken back, so it knows to call it
+/// again: the tool's description says so too, but nothing else tells it when.
+pub const FINISH_TAKEN_BACK: &str =
+    "sloppod: this took back your `finish_session`; call it again once you've dealt with it.";
 
 /// The session's queue as it's kept: what's held on its way to the agent, then what waits.
 fn stored_queue(state: &LiveState) -> Vec<Value> {
@@ -262,6 +295,30 @@ fn push_held(state: &mut LiveState, batch: &[Queued]) -> Uuid {
         stored: batch.iter().map(stored).collect(),
     });
     key
+}
+
+/// Keeps the riding notes a turn is sent with (#462) in its held batch, ahead of what it carries: a link that drops
+/// before the agent gets the turn sends them again with it, and one the agent got lets them go with it. They can't be
+/// taken again, as the finish they may tell of is taken back already. Keeping the queue is the caller's.
+fn hold_riding(state: &mut LiveState, key: Option<Uuid>, riding: &[Value]) {
+    if riding.is_empty() {
+        return;
+    }
+    let Some(held) = key.and_then(|key| state.in_flight.iter_mut().find(|h| h.key == key)) else {
+        return;
+    };
+    let notes = Queued {
+        id: None,
+        blocks: riding.to_vec(),
+        notice: false,
+        ride_along: true,
+        own_work: false,
+        reply: None,
+        edits: None,
+        trace: None,
+        seq: 0,
+    };
+    held.stored.insert(0, stored(&notes));
 }
 
 /// A batch of prompts on its way to the agent.
@@ -296,6 +353,26 @@ enum Tell {
     Info,
     Act,
     OwnWork,
+}
+
+impl From<Tell> for crate::handle::TellKind {
+    fn from(tell: Tell) -> Self {
+        match tell {
+            Tell::Info => Self::Info,
+            Tell::Act => Self::Act,
+            Tell::OwnWork => Self::OwnWork,
+        }
+    }
+}
+
+impl From<crate::handle::TellKind> for Tell {
+    fn from(tell: crate::handle::TellKind) -> Self {
+        match tell {
+            crate::handle::TellKind::Info => Self::Info,
+            crate::handle::TellKind::Act => Self::Act,
+            crate::handle::TellKind::OwnWork => Self::OwnWork,
+        }
+    }
 }
 
 /// How a notice gets to the agent.
@@ -346,8 +423,119 @@ impl Settling {
     }
 }
 
+/// Work under way that the drain waits for ([`Hub::hold_off_drain`]), until it's dropped.
+pub struct DrainHold(tokio::sync::watch::Sender<(bool, usize)>);
+
+impl Drop for DrainHold {
+    fn drop(&mut self) {
+        self.0.send_modify(|(_, under_way)| *under_way -= 1);
+    }
+}
+
+/// What came of a draining replica handing off its sessions ([`Hub::hand_off_all`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HandOffs {
+    /// Sessions with a link, whose lease moved to another replica, and whose supervisor was sent there.
+    pub handed: usize,
+    /// Sessions without one, whose lease was released.
+    pub released: usize,
+    /// Sessions kept, with no other replica to take them, or after an error: their leases go as this replica
+    /// deregisters.
+    pub kept: usize,
+}
+
+/// A turn running on entry `Live`'s agent ([`Live::turning`]), until it's dropped.
+struct Turning(Arc<Live>);
+
+impl Turning {
+    fn new(live: Arc<Live>) -> Self {
+        live.turning
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(live)
+    }
+}
+
+impl Drop for Turning {
+    fn drop(&mut self) {
+        self.0
+            .turning
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Live {
+    /// Holds the entry's state until the sender it gives is used or dropped, as a slow operation on it would.
+    #[cfg(test)]
+    pub(crate) async fn hold_state(self: &Arc<Self>) -> tokio::sync::oneshot::Sender<()> {
+        let (locked_tx, locked) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let live = self.clone();
+        tokio::spawn(async move {
+            let _state = live.state.lock().await;
+            let _ = locked_tx.send(());
+            let _ = released.await;
+        });
+        let _ = locked.await;
+        release
+    }
+}
+
+/// Whether a claim takes a session over from another live replica that holds it ([`Hub::claim_lease`]).
+#[derive(Clone, Copy)]
+enum Taking {
+    No,
+    Any,
+    /// Only from one that gave no address to redirect to and isn't draining.
+    Unaddressed,
+}
+
+/// How far past the deadline a step of a hand-off under way may run ([`Hub::hand_off_all`]).
+const HAND_OFF_STEP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What came of handing one session off.
+enum HandOff {
+    Handed,
+    Released,
+    Kept,
+    /// This replica's entry held no lease of it, or no longer did.
+    Unheld,
+}
+
+/// This replica's lease on a session (ADR 38), as the hub's entry for it holds it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Lease {
+    /// Not claimed yet: the entry's first write of the session's state claims it.
+    #[default]
+    Unclaimed,
+    /// Claimed at this epoch, which the entry's writes of the session's state carry.
+    Held(i64),
+    /// This replica stepped down ([`Hub::step_down`]) holding the lease at this epoch: the entry writes nothing until it
+    /// recovers and claims the session again from that epoch ([`Hub::reclaim`]), which fails if another replica claimed
+    /// it meanwhile, so the entry is dropped rather than writing over what that replica kept.
+    Suspended(i64),
+    /// Another replica claimed the session since, or the entry was dropped: the entry writes nothing more.
+    Lost,
+}
+
+tokio::task_local! {
+    /// The session whose stored state the current task is loading into its entry ([`Hub::claim`]): its writes go
+    /// through, while others' are refused until the load ends.
+    static LOADING: Uuid;
+}
+
+/// An entry's lease, shared by the entry and its state, so writes made under the state lock find it too.
+type LeaseCell = Arc<Mutex<Lease>>;
+
+/// Why a write of a session's state wasn't made under its lease.
+enum Unfenced {
+    Lost,
+    Failed(sqlx::Error),
+}
+
 #[derive(Default)]
 struct LiveState {
+    /// The entry's lease on the session, the same as [`Live::lease`].
+    lease: LeaseCell,
     agent: Option<Arc<AgentConn>>,
     agent_session_id: Option<String>,
     agent_state: Value,
@@ -452,6 +640,12 @@ impl LiveState {
     /// the hub hears it's gone. A closed link's turns didn't end; their answers were dropped.
     fn ends_on(&self, agent: &Arc<AgentConn>) -> bool {
         self.runs_on(agent) && !agent.is_closed()
+    }
+
+    /// Whether a turn is sent on `agent`: one it ends on, and not redirected, which sends nothing more. A turn not sent
+    /// goes back to the queue, for the session's next owner (ADR 38).
+    fn sends_on(&self, agent: &Arc<AgentConn>) -> bool {
+        self.ends_on(agent) && !agent.redirected()
     }
 
     /// Whether nothing starts a turn by itself: the session waits for its usage limit, or one is being worked out.
@@ -565,6 +759,13 @@ fn unneeded(live: &Arc<Live>) -> bool {
 }
 
 impl Live {
+    /// Whether the entry may still write its session: its lease isn't suspended by a step-down or lost (ADR 38).
+    async fn owned(&self) -> bool {
+        !matches!(*self.lease.lock().await, Lease::Suspended(_) | Lease::Lost)
+    }
+}
+
+impl Live {
     /// Notes that something uses the session now, such as a UI following it or its agent linking, which starts its
     /// quiet period over even if it's gone again by the next sweep.
     fn used(&self) {
@@ -574,6 +775,10 @@ impl Live {
 
 pub struct Live {
     pub id: Uuid,
+    /// This replica's lease on the session (ADR 38).
+    lease: LeaseCell,
+    /// Held while a claim loads what the session left in the store into the entry, so two claims load it once.
+    loading: Mutex<()>,
     /// The session's updates to its UIs; made when the first subscribes, since a channel's slots are allocated up
     /// front (about 360 KB) and most sessions a runtime touches have none.
     events: StdMutex<Option<broadcast::Sender<UiEvent>>>,
@@ -592,6 +797,9 @@ pub struct Live {
     reports: Mutex<Reports>,
     /// Held while files a prompt links to are written to the pod, so two prompts linking one file write it once.
     delivering: Mutex<()>,
+    /// How many turns and steers run on the session's agent here ([`Turning`]), from sending (or adopting) each until
+    /// what its answer settles is stored: a hand-off waits for them before the lease moves.
+    turning: std::sync::atomic::AtomicUsize,
     /// Notified when something a steer waits for ends: a compaction, a tool call, a permission request, the turn.
     boundary: Notify,
     /// When the agent was last heard from, for telling it the time after a gap; `None` until this runtime knows.
@@ -619,6 +827,17 @@ pub struct Live {
     stored: Mutex<StoredLive>,
     /// When the pod's container last ended, as the agent was last told of it ([`Hub::first_told_of_container_end`]).
     container_end_told: StdMutex<Option<DateTime<Utc>>>,
+    /// Whether a wake for news that failed is being tried again.
+    news_retry: StdMutex<NewsRetry>,
+}
+
+/// A session's retrying of a wake for news that failed ([`Hub::wake_for_news`]).
+#[derive(Default)]
+struct NewsRetry {
+    /// A wake is being tried again, so another that fails leaves it to that.
+    running: bool,
+    /// Another wake failed while it tried, so it looks at what's queued again before it stops.
+    failed: bool,
 }
 
 /// A session's workspace-volume reports (#479): one at a time, in the order they came in. Two a session's supervisor
@@ -878,6 +1097,9 @@ pub enum ParkError {
     InTurn,
     #[error("the session is stopped")]
     Stopped,
+    /// It woke before what was to be done while it's parked was done, such as asking for its archive.
+    #[error("the session woke before its archive was asked for; try again")]
+    Woke,
     #[error(transparent)]
     Failed(#[from] anyhow::Error),
 }
@@ -944,8 +1166,63 @@ impl Silence {
     }
 }
 
+/// Says on a turn's trace how it ended.
+fn trace_end(
+    trace: &mut crate::traces::Turn,
+    result: &Result<Value, RpcError>,
+    end: &TurnEnd,
+    forced: bool,
+) {
+    match end {
+        _ if matches!(result, Err(e) if e.is_disconnected()) => trace.end("disconnected", None),
+        TurnEnd::Ended if forced => trace.end("force_settled", None),
+        TurnEnd::Ended => trace.end("ended", None),
+        TurnEnd::Cancelled => trace.end("cancelled", None),
+        TurnEnd::Limited => trace.end("limited", None),
+        TurnEnd::Failed(error) => trace.end("failed", Some(error)),
+    }
+}
+
+/// Whether an update shows the agent at work, rather than its bookkeeping (its commands, mode, title or usage).
+fn works(update: &Value) -> bool {
+    matches!(
+        update["sessionUpdate"].as_str(),
+        Some(
+            "user_message_chunk"
+                | "agent_message_chunk"
+                | "agent_thought_chunk"
+                | "tool_call"
+                | "tool_call_update"
+                | "plan"
+                | "compaction_update"
+        )
+    )
+}
+
+/// What started the work a result ends, as Claude Code tells it (`_claude/origin`): e.g. `task-notification`, or
+/// `task-notification/scheduled-trigger` for one that delivers a prompt.
+fn origin(update: &Value) -> Option<String> {
+    let origin = &update["_meta"]["_claude/origin"];
+    let kind = origin["kind"].as_str()?;
+    Some(match origin["subkind"].as_str() {
+        Some(subkind) => format!("{kind}/{subkind}"),
+        None => kind.to_owned(),
+    })
+}
+
+/// Whether this replica acts as an owner of sessions (ADR 38): not while it has stepped down, until it writes its
+/// heartbeat again.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Ownership {
+    stepped_down: bool,
+    /// How many times it stepped down: a claim that started before one installs nothing.
+    generation: u64,
+    /// It's draining (ADR 38, "Deploys"): it claims nothing more while it hands off what it owns.
+    draining: bool,
+}
+
 pub struct Hub {
-    store: Arc<dyn SessionStore>,
+    pub(crate) store: Arc<dyn SessionStore>,
     /// Why the cluster can't place each session pod it can't place, in words (`room::check`).
     unschedulable: StdMutex<HashMap<Uuid, String>>,
     waker: StdMutex<Option<Waker>>,
@@ -957,6 +1234,12 @@ pub struct Hub {
     settle_silent_after: StdMutex<Option<std::time::Duration>>,
     force_settled: StdMutex<Option<ForceSettled>>,
     sessions: StdMutex<HashMap<Uuid, Arc<Live>>>,
+    /// Sessions whose stored state their entry has yet to load (ADR 38): those whose entry this replica dropped as it
+    /// lost their lease, and those whose entry a claim is making. Their entry writes nothing until it has loaded it
+    /// ([`Hub::claim`]).
+    unloaded: StdMutex<std::collections::HashSet<Uuid>>,
+    /// Whether this replica stepped down, and how many times it has.
+    ownership: StdMutex<Ownership>,
     agent_capabilities: StdMutex<Option<Value>>,
     /// The time the tests say it is, instead of the clock's.
     now: StdMutex<Option<DateTime<Utc>>>,
@@ -970,10 +1253,21 @@ pub struct Hub {
     /// This process as one of the runtime's replicas (ADR 38), which the live fields it stores are good for as long
     /// as it lives; `None` (tests) stores them with no replica, good for as long as they're there.
     replica: StdMutex<Option<Uuid>>,
+    /// How calls reach the replica that owns a session, when that's another (ADR 38); `None` runs every call here.
+    pub(crate) peers: StdMutex<Option<crate::handle::Peers>>,
     /// What dropped entries stored of their sessions' live fields that's still to be cleared, by the version they last
     /// stored ([`Hub::drop_quiet`]).
     uncleared: Arc<StdMutex<HashMap<Uuid, i64>>>,
     touched: broadcast::Sender<Uuid>,
+    /// Sessions whose lease a replica claimed, this one or another (ADR 38): a UI's subscription follows the owner.
+    claims: broadcast::Sender<Uuid>,
+    /// Each time this replica steps down ([`Hub::step_down`]): its UIs' connections close.
+    step_downs: broadcast::Sender<()>,
+    /// Whether this replica, draining, has closed its UIs' connections and takes no more ([`Hub::go_away`]).
+    going_away: tokio::sync::watch::Sender<bool>,
+    /// Work that may claim sessions, which the hub lets finish before it drains ([`Hub::hold_off_drain`]): whether it takes any
+    /// more, and how much is under way.
+    holds: tokio::sync::watch::Sender<(bool, usize)>,
     /// Where `touched` sessions go for the other replicas' UIs (ADR 38).
     fanout: StdMutex<Outbox>,
     /// Hold a turn just before it starts, and just before it's sent, until released; for tests of a link going
@@ -982,6 +1276,9 @@ pub struct Hub {
     pub start_gate: Gate,
     #[cfg(test)]
     pub send_gate: Gate,
+    /// Holds a turn the agent has answered before it stores how it ended; for tests of a hand-off meanwhile.
+    #[cfg(test)]
+    pub answer_gate: Gate,
 }
 
 /// See `Hub::start_gate` and `Hub::send_gate`.
@@ -1001,6 +1298,26 @@ impl Gate {
             self.released.notified().await;
         }
     }
+}
+
+/// What a write of a session's state comes back with once this replica no longer owns the session (ADR 38).
+fn not_owner() -> sqlx::Error {
+    sqlx::Error::Protocol("this runtime replica no longer owns the session".into())
+}
+
+/// What a claim comes back with while this replica has stepped down (ADR 38).
+fn stepped_down() -> sqlx::Error {
+    sqlx::Error::Protocol(
+        "this runtime replica has stepped down until it can write its heartbeat".into(),
+    )
+}
+
+/// What a prompt comes back with when this replica can't keep it: it stepped down, or no longer owns the session.
+fn not_admitted() -> RpcError {
+    RpcError::of(
+        ErrorKind::Conflict,
+        "this runtime replica can't keep the message now; send it again",
+    )
 }
 
 fn notification(method: &str, params: Value) -> Value {
@@ -1037,6 +1354,7 @@ pub fn session_update_at(session: Uuid, seq: i64, at: DateTime<Utc>, update: &Va
     )
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Replay {
     pub agent_state: Value,
     /// Open permission requests and questions: id, method, params.
@@ -1057,19 +1375,28 @@ impl Hub {
             settle_silent_after: StdMutex::default(),
             force_settled: StdMutex::default(),
             sessions: StdMutex::default(),
+            unloaded: StdMutex::default(),
+            ownership: StdMutex::default(),
             agent_capabilities: StdMutex::default(),
             limit_hit: StdMutex::default(),
             blobs: StdMutex::default(),
             traces: StdMutex::default(),
             touched: broadcast::channel(256).0,
+            claims: broadcast::channel(256).0,
+            step_downs: broadcast::channel(1).0,
+            going_away: tokio::sync::watch::channel(false).0,
+            holds: tokio::sync::watch::channel((false, 0)).0,
             fanout: StdMutex::default(),
             replica: StdMutex::default(),
+            peers: StdMutex::default(),
             uncleared: Arc::default(),
             now: StdMutex::default(),
             #[cfg(test)]
             start_gate: Gate::default(),
             #[cfg(test)]
             send_gate: Gate::default(),
+            #[cfg(test)]
+            answer_gate: Gate::default(),
         }
     }
 
@@ -1084,13 +1411,17 @@ impl Hub {
         self.live(id).fields()
     }
 
-    fn replica(&self) -> Option<Uuid> {
+    pub(crate) fn replica(&self) -> Option<Uuid> {
         *self.replica.lock().expect("hub lock")
     }
 
     /// Stores the session's live fields for every replica's reads (ADR 38), or, when they were stored too recently,
     /// has them stored and pushed in a moment.
     async fn store_live(&self, id: Uuid) -> Stored {
+        // Only the owner knows them: another replica's entry, made by a read, would store empty fields over the owner's.
+        if !self.owns(id).await {
+            return Stored::Unchanged;
+        }
         let live = self.live(id);
         let stored = live.store(&*self.store, self.replica()).await;
         if let Stored::Due(_) = stored {
@@ -1118,13 +1449,26 @@ impl Hub {
     }
 
     /// Takes back the session's declaration that it's done (`finish_session`): whatever reaches the agent after it may
-    /// be more work, so it settles only once the agent declares it done again.
-    async fn unfinish(&self, id: Uuid) {
+    /// be more work, so it settles only once the agent declares it done again. Gives the note telling the agent so, to
+    /// lead what reaches it, when there was a declaration to take back.
+    async fn unfinish(&self, id: Uuid) -> Option<Value> {
         match self.store.unfinish(id).await {
-            Ok(true) => self.broadcast_session(id).await,
-            Ok(false) => {}
-            Err(e) => tracing::warn!(session = %id, error = %e, "taking back a session's finish"),
+            Ok(true) => {
+                self.broadcast_session(id).await;
+                Some(json!({"type": "text", "text": FINISH_TAKEN_BACK}))
+            }
+            Ok(false) => None,
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "taking back a session's finish");
+                None
+            }
         }
+    }
+
+    /// Tells the agent, with whatever reaches it next, that its `finish_session` was taken back by something other
+    /// than a prompt or steer: the owner waking the session, which took it back itself.
+    pub async fn note_finish_taken_back(self: &Arc<Self>, id: Uuid) {
+        self.add_riding_line(id, FINISH_TAKEN_BACK).await;
     }
 
     /// `blocks` as the agent gets them: after a gap, and always for a notice, led by a line with the time; then the
@@ -1188,6 +1532,7 @@ impl Hub {
                 own_work: false,
                 reply: None,
                 edits: None,
+                trace: None,
                 seq: 0,
             },
         );
@@ -1237,6 +1582,35 @@ impl Hub {
         let _ = self.touched.send(id);
     }
 
+    /// Sessions whose lease a replica claims from now on, this one or another ([`Hub::claimed_elsewhere`]).
+    pub fn claims(&self) -> broadcast::Receiver<Uuid> {
+        self.claims.subscribe()
+    }
+
+    /// Another replica claimed session `id`'s lease, as its signal says (ADR 38).
+    pub fn claimed_elsewhere(&self, id: Uuid) {
+        let _ = self.claims.send(id);
+    }
+
+    /// Tells this replica's UIs and the other replicas' that this one claimed session `id` (ADR 38, "/acp").
+    fn announce_claim(&self, id: Uuid) {
+        let _ = self.claims.send(id);
+        self.fanout
+            .lock()
+            .unwrap()
+            .send(Signal::Claimed { session: id });
+    }
+
+    /// Each time this replica steps down from now on, whether or not it has recovered since.
+    pub fn step_downs(&self) -> broadcast::Receiver<()> {
+        self.step_downs.subscribe()
+    }
+
+    /// Whether this replica has stepped down from owning sessions ([`Hub::step_down`]).
+    pub fn stepped_down(&self) -> bool {
+        self.ownership.lock().expect("hub lock").stepped_down
+    }
+
     pub fn set_traces(&self, traces: crate::traces::Traces) {
         *self.traces.lock().unwrap() = traces;
     }
@@ -1282,33 +1656,130 @@ impl Hub {
         }
     }
 
-    /// Wakes the session, in the background, if it's parked, for news queued for it (#539).
-    fn wake_for_news(&self, id: Uuid, why: WakeFor) {
+    /// Wakes the session, in the background, if it's parked, for news queued for it (#539). A wake that fails, as
+    /// placing its pod can for the moment, is tried again with backoff while news it has to act on waits for an absent
+    /// agent; the waker asks each time whether the session may still wake (its hold, its archive). Retrying stops
+    /// once tries have failed the same way for [`NEWS_RETRY_SAME_FOR`].
+    fn wake_for_news(self: &Arc<Self>, id: Uuid, why: WakeFor) {
         let Some(waker) = self.waker.lock().unwrap().clone() else {
             return;
         };
+        let hub = Arc::downgrade(self);
         tokio::spawn(async move {
-            if let Err(e) = waker(id, why).await {
-                tracing::warn!(session = %id, error = %e, "waking a session for news; it stays queued");
+            let Err(e) = waker(id, why).await else {
+                return;
+            };
+            tracing::warn!(session = %id, error = %e, "waking a session for news; it stays queued, and is tried again");
+            let live = || hub.upgrade().and_then(|hub| hub.existing(id));
+            {
+                let Some(entry) = live() else {
+                    return;
+                };
+                let mut retry = entry.news_retry.lock().expect("hub lock");
+                if retry.running {
+                    retry.failed = true;
+                    return;
+                }
+                retry.running = true;
+            }
+            let mut wait = NEWS_RETRY_FIRST;
+            let mut pause = true;
+            // The failure the last try ended in, and since when tries have failed that way.
+            let mut failure = (format!("{e:#}"), tokio::time::Instant::now());
+            loop {
+                if pause {
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(NEWS_RETRY_MOST);
+                }
+                let Some(entry) = live() else {
+                    return;
+                };
+                entry.news_retry.lock().expect("hub lock").failed = false;
+                let why = {
+                    let state = entry.state.lock().await;
+                    let absent = !state.stopped && state.agent.is_none() && !state.held_for_limit();
+                    absent.then(|| news_waiting(&state.queue)).flatten()
+                };
+                drop(entry);
+                let woke = match why {
+                    Some(why) => waker(id, why).await.inspect_err(|e| {
+                        tracing::warn!(session = %id, error = %e, retry_in = ?wait, "waking a session for news again");
+                    }),
+                    None => Ok(()),
+                };
+                if let Err(e) = &woke {
+                    let now = format!("{e:#}");
+                    if failure.0 != now {
+                        failure = (now, tokio::time::Instant::now());
+                    }
+                    if failure.1.elapsed() >= NEWS_RETRY_SAME_FOR {
+                        let Some(entry) = live() else {
+                            return;
+                        };
+                        let mut retry = entry.news_retry.lock().expect("hub lock");
+                        // A newer wake failed meanwhile, maybe otherwise and for other news: that one is tried.
+                        if std::mem::take(&mut retry.failed) {
+                            failure.1 = tokio::time::Instant::now();
+                            pause = false;
+                            continue;
+                        }
+                        tracing::warn!(session = %id, error = %e, "giving up waking a session for news: it has failed the same way for an hour");
+                        retry.running = false;
+                        return;
+                    }
+                    pause = true;
+                    continue;
+                }
+                let Some(entry) = live() else {
+                    return;
+                };
+                let mut retry = entry.news_retry.lock().expect("hub lock");
+                // Another wake failed meanwhile, for news this one may not have woken it for: look again now.
+                if std::mem::take(&mut retry.failed) {
+                    pause = false;
+                    continue;
+                }
+                retry.running = false;
+                return;
             }
         });
     }
 
     pub fn live(&self, id: Uuid) -> Arc<Live> {
+        self.entry(id).0
+    }
+
+    /// The hub's entry for session `id`, if it has one.
+    fn existing(&self, id: Uuid) -> Option<Arc<Live>> {
+        self.sessions.lock().expect("hub lock").get(&id).cloned()
+    }
+
+    /// The hub's entry for session `id`, and whether it was made now.
+    fn entry(&self, id: Uuid) -> (Arc<Live>, bool) {
         let mut sessions = self.sessions.lock().expect("hub lock");
-        sessions
+        let mut new = false;
+        let live = sessions
             .entry(id)
             .or_insert_with(|| {
+                new = true;
+                let lease = LeaseCell::default();
                 Arc::new(Live {
                     id,
+                    lease: lease.clone(),
+                    loading: Mutex::default(),
                     events: StdMutex::default(),
                     quiet_since: StdMutex::default(),
-                    state: Mutex::default(),
+                    state: Mutex::new(LiveState {
+                        lease,
+                        next_permission: first_permission(),
+                        ..LiveState::default()
+                    }),
                     transition: Mutex::default(),
                     switching: Mutex::default(),
                     recording: Mutex::default(),
                     reports: Mutex::default(),
                     delivering: Mutex::default(),
+                    turning: Default::default(),
                     boundary: Notify::new(),
                     heard_at: StdMutex::default(),
                     heard_shown: StdMutex::default(),
@@ -1320,9 +1791,762 @@ impl Hub {
                     push_due: Default::default(),
                     stored: Mutex::default(),
                     container_end_told: StdMutex::default(),
+                    news_retry: Default::default(),
                 })
             })
-            .clone()
+            .clone();
+        (live, new)
+    }
+
+    /// The lease a write of session `id`'s state goes under (ADR 38), claiming it first if the entry whose `lease` it is
+    /// hasn't yet; `None` for a hub that isn't one of the runtime's replicas (tests), whose writes aren't fenced. A
+    /// session whose stored state its entry has yet to load ([`Hub::claim`]) is written only by the load. An entry that
+    /// hasn't claimed the session doesn't take it over from another live replica that holds it, or it would write over
+    /// what that one keeps: the write fails with [`OWNED_ELSEWHERE`](crate::handle::OWNED_ELSEWHERE). A call that means
+    /// to change the session goes to its owner ([`Hub::handle`]); only a supervisor's link takes it over ([`Hub::claim`]).
+    async fn fence(&self, id: Uuid, lease: &Mutex<Lease>) -> Result<Option<Fence>, Unfenced> {
+        self.fence_taking(id, lease, Taking::No).await
+    }
+
+    /// [`Hub::fence`], taking the session over from another live replica that holds it as `take_over` allows, else
+    /// failing with [`OWNED_ELSEWHERE`](crate::handle::OWNED_ELSEWHERE).
+    async fn fence_taking(
+        &self,
+        id: Uuid,
+        lease: &Mutex<Lease>,
+        take_over: Taking,
+    ) -> Result<Option<Fence>, Unfenced> {
+        let Some(replica) = self.replica() else {
+            return Ok(None);
+        };
+        let loading = LOADING.try_with(|loading| *loading == id).unwrap_or(false);
+        if !loading && self.unloaded.lock().expect("hub lock").contains(&id) {
+            return Err(Unfenced::Failed(sqlx::Error::Protocol(
+                "the session's state is to be loaded again before it's written".into(),
+            )));
+        }
+        let mut lease = lease.lock().await;
+        match *lease {
+            Lease::Held(epoch) => Ok(Some(Fence { replica, epoch })),
+            Lease::Suspended(_) => {
+                self.reclaim(id, &mut lease)
+                    .await
+                    .map_err(Unfenced::Failed)?;
+                match *lease {
+                    Lease::Held(epoch) => Ok(Some(Fence { replica, epoch })),
+                    Lease::Lost => Err(Unfenced::Lost),
+                    _ => Err(Unfenced::Failed(stepped_down())),
+                }
+            }
+            Lease::Lost => Err(Unfenced::Lost),
+            Lease::Unclaimed => {
+                let before = self.owning().map_err(Unfenced::Failed)?;
+                let epoch = self
+                    .claim_lease(id, replica, take_over)
+                    .await
+                    .map_err(Unfenced::Failed)?;
+                // Stepping down meanwhile suspended the entries' leases it could; this claim installs nothing, and the
+                // lease it took lapses or is claimed again at a newer epoch.
+                if self.owning().ok() != Some(before) {
+                    // One that started to drain meanwhile lets it go at once, or nobody else could claim the session
+                    // until it's gone: it hands off only the leases its entries hold.
+                    if self.draining() {
+                        let fence = Fence { replica, epoch };
+                        if let Err(e) = self.store.release_session(id, fence).await {
+                            tracing::warn!(session = %id, error = %e, "releasing a lease claimed as the replica started to drain");
+                        }
+                    }
+                    return Err(Unfenced::Failed(stepped_down()));
+                }
+                *lease = Lease::Held(epoch);
+                self.announce_claim(id);
+                Ok(Some(Fence { replica, epoch }))
+            }
+        }
+    }
+
+    /// Claims session `id` again, as an entry whose lease `lease` was suspended by a step-down that's over (ADR 38): under
+    /// a new epoch if nobody claimed it since (a lease dropped as this replica's heartbeat came back late is no other
+    /// claim), else the lease is lost and the caller drops the entry. A lease that isn't suspended, or a replica still
+    /// stepped down, is left as it is, as is one this replica stepped down again during.
+    async fn reclaim(&self, id: Uuid, lease: &mut Lease) -> sqlx::Result<()> {
+        let (Lease::Suspended(epoch), Some(replica)) = (*lease, self.replica()) else {
+            return Ok(());
+        };
+        let before = self.owning()?;
+        *lease = match self
+            .store
+            .reclaim_session(id, Fence { replica, epoch })
+            .await?
+        {
+            Some(epoch) if self.owning().ok() == Some(before) => {
+                // Edges that followed the session elsewhere meanwhile come back to it here.
+                self.announce_claim(id);
+                Lease::Held(epoch)
+            }
+            Some(epoch) => Lease::Suspended(epoch),
+            None => Lease::Lost,
+        };
+        Ok(())
+    }
+
+    /// How many times this replica has stepped down, while it isn't stepped down now; an error while it is, or while it drains.
+    fn owning(&self) -> sqlx::Result<u64> {
+        let ownership = *self.ownership.lock().expect("hub lock");
+        if ownership.stepped_down {
+            return Err(stepped_down());
+        }
+        if ownership.draining {
+            return Err(sqlx::Error::Protocol(
+                "this runtime replica is draining, and takes no session on".into(),
+            ));
+        }
+        Ok(ownership.generation)
+    }
+
+    /// Claims session `id`'s lease for `replica`. If another live replica holds it, a call that found no owner
+    /// ([`Hub::handle`]) fails with [`OWNED_ELSEWHERE`](crate::handle::OWNED_ELSEWHERE), to be forwarded to it instead;
+    /// otherwise (`take_over`) the session is taken over, as a supervisor that can't be redirected is owned where it
+    /// links. The one it took the session from finds its lease stale at its next write, and drops the session.
+    async fn claim_lease(&self, id: Uuid, replica: Uuid, take_over: Taking) -> sqlx::Result<i64> {
+        if let Some(epoch) = self.store.claim_session(id, replica).await? {
+            return Ok(epoch);
+        }
+        let taken = match take_over {
+            Taking::No => None,
+            Taking::Any => Some(self.store.take_over_session(id, replica).await?),
+            Taking::Unaddressed => self
+                .store
+                .take_over_unaddressed_session(id, replica)
+                .await?
+                .map(Some),
+        };
+        let Some(taken) = taken else {
+            return Err(sqlx::Error::Protocol(crate::handle::OWNED_ELSEWHERE.into()));
+        };
+        let epoch = taken
+            .ok_or_else(|| sqlx::Error::Protocol("this runtime replica counts as dead".into()))?;
+        tracing::warn!(session = %id, epoch, "took the session over from another live runtime replica");
+        Ok(epoch)
+    }
+
+    /// Makes a write of session `id`'s state under the lease in `lease` (ADR 38). A lease lost before the write, or
+    /// found stale by it, is marked lost and drops the entry whose lease it is ([`Hub::lose`]), and the write comes
+    /// back `Stale`.
+    async fn fenced<T, F, Fut>(
+        &self,
+        id: Uuid,
+        lease: &LeaseCell,
+        write: F,
+    ) -> sqlx::Result<Fenced<T>>
+    where
+        F: FnOnce(Option<Fence>) -> Fut,
+        Fut: Future<Output = sqlx::Result<Fenced<T>>>,
+    {
+        let written = match self.fence(id, lease).await {
+            Ok(fence) => write(fence).await,
+            Err(Unfenced::Lost) => Ok(Fenced::Stale),
+            Err(Unfenced::Failed(e)) => Err(e),
+        };
+        if let Ok(Fenced::Stale) = written {
+            *lease.lock().await = Lease::Lost;
+            self.lose(id, lease);
+        }
+        written
+    }
+
+    /// The entry whose lease `lease` is lost it (ADR 38): another replica claimed session `id` since. It writes nothing
+    /// more and goes, if it's still the hub's entry for the session; its link closes, so its supervisor connects again
+    /// and is owned where it lands, and its UIs' streams end, so they load the session again. The session's next entry
+    /// loads what it left in the store before writing it.
+    fn lose(&self, id: Uuid, lease: &LeaseCell) {
+        let live = {
+            let mut sessions = self.sessions.lock().expect("hub lock");
+            match sessions.get(&id) {
+                Some(live) if Arc::ptr_eq(&live.lease, lease) => sessions.remove(&id),
+                _ => None,
+            }
+        };
+        let Some(live) = live else {
+            return;
+        };
+        tracing::warn!(session = %id, "another runtime replica owns the session now; dropping it here");
+        self.unloaded.lock().expect("hub lock").insert(id);
+        Self::disconnect(live);
+    }
+
+    /// Closes the link and the UIs' streams of `live`, once its state is free: a write that found its lease stale may
+    /// hold it.
+    fn disconnect(live: Arc<Live>) {
+        live.events.lock().expect("hub lock").take();
+        tokio::spawn(async move {
+            let agent = live.state.lock().await.agent.clone();
+            if let Some(agent) = agent {
+                agent.drop_link();
+            }
+        });
+    }
+
+    /// Claims session `id` for this replica (ADR 38), as its supervisor links, taking it over if another holds it. An
+    /// entry made now, or one of a session this replica dropped, loads what the session left in the store, as a runtime
+    /// does for every session at startup: its usage limit, its queue and its questions. So does one that has never held
+    /// the session while another replica held it last: it was made by a read here, and the other replica may have kept
+    /// state since. Two claims load it once, and nothing else writes the session meanwhile. On an error the load is
+    /// left for the next claim.
+    pub async fn claim(self: &Arc<Self>, id: Uuid) -> sqlx::Result<()> {
+        self.claim_taking(id, Taking::Any).await
+    }
+
+    /// [`Hub::claim`] for a supervisor that follows redirects but whose session's owner gave no address to send it to:
+    /// takes the session over only while that owner still has none and isn't draining (ADR 38), else fails as
+    /// [`Hub::claim_unless_owned`] does.
+    pub async fn claim_from_unaddressed(self: &Arc<Self>, id: Uuid) -> sqlx::Result<()> {
+        self.claim_taking(id, Taking::Unaddressed).await
+    }
+
+    /// [`Hub::claim`] for a supervisor that follows redirects and found no other owner to be sent to: fails rather than
+    /// taking the session over from a replica that claimed it, or still holds it as it drains, meanwhile (ADR 38), so
+    /// its link is refused and it's routed again.
+    pub async fn claim_unless_owned(self: &Arc<Self>, id: Uuid) -> sqlx::Result<()> {
+        self.claim_taking(id, Taking::No).await
+    }
+
+    /// [`Hub::claim`] for a call that found no other owner ([`Hub::handle`]): fails with
+    /// [`OWNED_ELSEWHERE`](crate::handle::OWNED_ELSEWHERE) rather than taking the session over from a replica that
+    /// claimed it meanwhile.
+    pub(crate) async fn claim_for_call(self: &Arc<Self>, id: Uuid) -> sqlx::Result<()> {
+        self.claim_taking(id, Taking::No).await
+    }
+
+    /// Whether this replica holds session `id`'s lease, as far as its entry knows (its writes find out if it's stale),
+    /// and its entry has loaded what the session left in the store: a call that comes while a claim is loading it
+    /// claims it too ([`Hub::claim`]), which waits for the load. Calls the load makes itself, such as the wake for
+    /// what it put back in the queue, run here.
+    pub(crate) async fn holds(&self, id: Uuid) -> bool {
+        if LOADING.try_with(|loading| *loading == id).unwrap_or(false) {
+            return true;
+        }
+        let Some(live) = self.existing(id) else {
+            return false;
+        };
+        matches!(*live.lease.lock().await, Lease::Held(_))
+            && !self.unloaded.lock().expect("hub lock").contains(&id)
+    }
+
+    /// Whether this replica owns session `id` (ADR 38), for the jobs that decide from its live state ([`Hub::owned`]):
+    /// it holds the session's lease and has loaded what the session left. A hub that isn't one of the runtime's
+    /// replicas (tests) owns every session, as one replica does.
+    pub async fn owns(&self, id: Uuid) -> bool {
+        self.replica().is_none() || self.holds(id).await
+    }
+
+    /// Those of `items` whose session this replica owns ([`Hub::owns`]), by `session`: what a job that decides from
+    /// sessions' live state goes over (ADR 38's class 1). Another replica's sessions are for that one to decide, and a
+    /// session nobody owns has no live state to decide from until it's claimed.
+    pub async fn owned<T>(&self, items: Vec<T>, session: impl Fn(&T) -> Uuid) -> Vec<T> {
+        let mut owned = Vec::with_capacity(items.len());
+        for item in items {
+            if self.owns(session(&item)).await {
+                owned.push(item);
+            }
+        }
+        owned
+    }
+
+    /// Claims session `id` for this replica if nobody owns it (ADR 38): for the sweep that claims sessions with no
+    /// owner (an active one whose link is down or whose pod is lost, or one with a queue, a question or a usage limit
+    /// kept), loading what it left as any claim does. Says whether this replica owns it now; `false` when another live
+    /// replica holds it. A hub that isn't one of the runtime's replicas owns every session already.
+    pub async fn claim_unowned(self: &Arc<Self>, id: Uuid) -> sqlx::Result<bool> {
+        if self.replica().is_none() || self.holds(id).await {
+            return Ok(true);
+        }
+        match self.claim_for_call(id).await {
+            Ok(()) => Ok(true),
+            Err(sqlx::Error::Protocol(m)) if m == crate::handle::OWNED_ELSEWHERE => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn claim_taking(self: &Arc<Self>, id: Uuid, take_over: Taking) -> sqlx::Result<()> {
+        let Some(me) = self.replica() else {
+            return Ok(());
+        };
+        let (live, new) = {
+            // Made and marked unloaded at once, so nothing writes the new entry before it has loaded.
+            let sessions = self.sessions.lock().expect("hub lock");
+            let new = !sessions.contains_key(&id);
+            if new {
+                self.unloaded.lock().expect("hub lock").insert(id);
+            }
+            drop(sessions);
+            (self.live(id), new)
+        };
+        let _loading = live.loading.lock().await;
+        let mut unloaded = self.unloaded.lock().expect("hub lock").contains(&id);
+        // An entry that never held the session, of one another replica held last.
+        let mut foreign = false;
+        if !unloaded && *live.lease.lock().await == Lease::Unclaimed {
+            // Any row of who holds it says a replica claimed it before, so the session may have left something to load:
+            // one released, or one handed to this replica while a UI following it had made the entry (ADR 38).
+            foreign = self.store.session_holder(id).await?.is_some();
+            if foreign {
+                self.unloaded.lock().expect("hub lock").insert(id);
+                unloaded = true;
+            }
+        }
+        let claimed = LOADING
+            .scope(id, async {
+                self.fence_taking(id, &live.lease, take_over)
+                    .await
+                    .map_err(|unfenced| match unfenced {
+                        Unfenced::Lost => not_owner(),
+                        Unfenced::Failed(e) => e,
+                    })?;
+                if unloaded {
+                    self.restore(id).await?;
+                    // Another replica claimed it while it loaded, and the entry went with what it loaded.
+                    if !live.owned().await {
+                        return Err(not_owner());
+                    }
+                }
+                Ok(())
+            })
+            .await;
+        // One marked only as it found another replica held it last is left as it was, unloaded only if it's claimed.
+        if (claimed.is_ok() && unloaded) || (claimed.is_err() && foreign) {
+            self.unloaded.lock().expect("hub lock").remove(&id);
+        }
+        if claimed.is_err() && new {
+            let mut sessions = self.sessions.lock().expect("hub lock");
+            if sessions.get(&id).is_some_and(|l| Arc::ptr_eq(l, &live)) {
+                sessions.remove(&id);
+                self.unloaded.lock().expect("hub lock").remove(&id);
+            }
+        }
+        // A lease taken for a load that failed is let go, with the entry, so the next claim loads the session afresh:
+        // the sweep's here or another replica's (ADR 38). One it can't release lapses with this replica.
+        if claimed.is_err() && unloaded {
+            let held = {
+                let mut lease = live.lease.lock().await;
+                match *lease {
+                    Lease::Held(epoch) => {
+                        *lease = Lease::Lost;
+                        Some(epoch)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(epoch) = held {
+                if !new {
+                    self.lose(id, &live.lease);
+                }
+                if let Err(e) = self
+                    .store
+                    .release_session(id, Fence { replica: me, epoch })
+                    .await
+                {
+                    tracing::warn!(session = %id, error = %e, "releasing a session whose load failed");
+                }
+            }
+        }
+        claimed
+    }
+
+    /// Loads what session `id` left in the store into its entry: [`Hub::restore_limits`], [`Hub::restore_queues`] and
+    /// [`Hub::restore_questions`] for one session, in that order. Reads everything before changing anything.
+    async fn restore(self: &Arc<Self>, id: Uuid) -> sqlx::Result<()> {
+        let until = self
+            .store
+            .get_session(id)
+            .await?
+            .and_then(|row| row.limited_until);
+        let stored = self.store.queue_of(id).await?;
+        let questions = self.store.questions_of(id).await?;
+        let (restored, held) = self.unstored_queue(id, stored).await?;
+        if let Some(until) = until {
+            self.live(id).state.lock().await.limited_until = Some(until);
+        }
+        self.put_back_queue(id, restored, held).await;
+        for (key, questions) in questions {
+            self.restore_question(id, key, questions).await;
+        }
+        if let Some(until) = until {
+            self.resume_at(id, until);
+        }
+        Ok(())
+    }
+
+    /// This replica stops acting as any session's owner (ADR 38), as it does once it hasn't written its heartbeat for
+    /// long enough that the others may soon take it for dead. Its entries keep what they hold, but write nothing and
+    /// claim nothing until it [`Hub::recover`]s; their links close, so their supervisors connect again, and their UIs'
+    /// streams end, so they load them again. Says how many sessions it held.
+    pub fn step_down(&self) -> usize {
+        {
+            let mut ownership = self.ownership.lock().expect("hub lock");
+            ownership.stepped_down = true;
+            ownership.generation += 1;
+        }
+        let _ = self.step_downs.send(());
+        let entries: Vec<Arc<Live>> = self
+            .sessions
+            .lock()
+            .expect("hub lock")
+            .values()
+            .cloned()
+            .collect();
+        let went = entries.len();
+        for live in entries {
+            // A lease being claimed now isn't installed: the claim sees the step-down.
+            if let Ok(mut lease) = live.lease.try_lock()
+                && let Lease::Held(epoch) = *lease
+            {
+                *lease = Lease::Suspended(epoch);
+            }
+            Self::disconnect(live);
+        }
+        went
+    }
+
+    /// This replica can write its heartbeat again after it stepped down (ADR 38): each entry claims its session again,
+    /// keeping what it holds of it, if nobody claimed the session since it stepped down (its lease may have been dropped
+    /// as its heartbeat came back late, which is no other claim). One another replica claimed meanwhile goes; the
+    /// session's next entry loads what that replica kept. One whose claim fails stays suspended, and claims again before
+    /// its next write or at the next recovery.
+    pub async fn recover(self: &Arc<Self>) {
+        self.ownership.lock().expect("hub lock").stepped_down = false;
+        if self.replica().is_none() {
+            return;
+        }
+        let entries: Vec<(Uuid, Arc<Live>)> = self
+            .sessions
+            .lock()
+            .expect("hub lock")
+            .iter()
+            .map(|(id, live)| (*id, live.clone()))
+            .collect();
+        for (id, live) in entries {
+            let mut lease = live.lease.lock().await;
+            if !matches!(*lease, Lease::Suspended(_)) {
+                continue;
+            }
+            match self.reclaim(id, &mut lease).await {
+                Ok(()) if *lease == Lease::Lost => {
+                    drop(lease);
+                    self.lose(id, &live.lease);
+                }
+                Ok(()) if matches!(*lease, Lease::Held(_)) => {
+                    drop(lease);
+                    // A wait for its usage limit whose timer ran out while it was stepped down carries on now.
+                    let until = live.state.lock().await.limited_until;
+                    if let Some(until) = until {
+                        self.resume_at(id, until);
+                    }
+                }
+                Ok(()) => {}
+                // Still suspended: its next write, or the next recovery, tries again.
+                Err(e) => {
+                    tracing::warn!(session = %id, error = %e, "claiming a session again after stepping down");
+                }
+            }
+        }
+    }
+
+    /// This replica starts to drain (ADR 38, "Deploys"): it claims no session from now on, so it takes none on while it
+    /// hands off those it owns ([`Hub::hand_off_all`]). Its entries' leases are kept until then.
+    pub fn drain(&self) {
+        self.ownership.lock().expect("hub lock").draining = true;
+    }
+
+    /// Whether this replica is draining ([`Hub::drain`]).
+    pub fn draining(&self) -> bool {
+        self.ownership.lock().expect("hub lock").draining
+    }
+
+    /// Holds off the drain while work that may need to claim a session runs, such as ending a wait and telling its
+    /// session, which may be one no replica owns: the drain waits for it ([`Hub::holds_ended`]), so it can still claim
+    /// the sessions it needs. `None` once the replica starts to stop, when the work is to start nothing.
+    pub fn hold_off_drain(&self) -> Option<DrainHold> {
+        let mut held = false;
+        self.holds.send_if_modified(|(closed, under_way)| {
+            if !*closed {
+                *under_way += 1;
+                held = true;
+            }
+            held
+        });
+        held.then(|| DrainHold(self.holds.clone()))
+    }
+
+    /// Whether the replica has started to stop ([`Hub::close_holds`]): draining, or about to.
+    pub fn stopping(&self) -> bool {
+        self.holds.borrow().0 || self.draining()
+    }
+
+    /// Takes no more [`DrainHold`]s: the replica starts to stop ([`Hub::stopping`]).
+    pub fn close_holds(&self) {
+        self.holds.send_modify(|(closed, _)| *closed = true);
+    }
+
+    /// Waits up to `within` for the [`DrainHold`]s under way to end; says whether they all did. The hub drains after
+    /// this, so work under way finishes while it can still claim sessions.
+    pub async fn holds_ended(&self, within: std::time::Duration) -> bool {
+        let mut holds = self.holds.subscribe();
+        tokio::time::timeout(within, holds.wait_for(|(_, under_way)| *under_way == 0))
+            .await
+            .is_ok()
+    }
+
+    /// This replica, draining, closes its UIs' connections with "going away" and takes no more: they reconnect to
+    /// another replica and resume (ADR 38, "Deploys").
+    pub fn go_away(&self) {
+        self.going_away.send_replace(true);
+    }
+
+    /// Whether this replica has gone away ([`Hub::go_away`]), and when it does.
+    pub fn going_away(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.going_away.subscribe()
+    }
+
+    /// Hands each session this replica owns to another as it drains (ADR 38, "Deploys"), quiet ones first; one mid-turn
+    /// is handed off like the rest, since attaching takes a turn over. A session whose agent is up goes to the live
+    /// replica that isn't draining and owns the fewest: its supervisor is sent there (`Redirect`, built from the
+    /// replica's registered address by `address`), and once its link here has closed, with everything it sent before
+    /// recorded, its lease moves there in one statement. Its agent keeps running, and the other replica attaches as its
+    /// supervisor links there, waiting for the lease if it links first. A session with no link has no live state to
+    /// carry over: its lease is released, and whichever replica needs it next claims it (the sweep of sessions nobody
+    /// owns, or a call). With no other replica to take them, or once `until` has passed, sessions are kept, and their
+    /// leases go as this replica deregisters; one already being handed off is finished, which takes at most a few
+    /// seconds more.
+    pub async fn hand_off_all(
+        &self,
+        address: impl Fn(&str) -> Option<String>,
+        until: tokio::time::Instant,
+    ) -> HandOffs {
+        let mut done = HandOffs::default();
+        let Some(me) = self.replica() else {
+            return done;
+        };
+        let entries: Vec<(Uuid, Arc<Live>)> = self
+            .sessions
+            .lock()
+            .expect("hub lock")
+            .iter()
+            .map(|(id, live)| (*id, live.clone()))
+            .collect();
+        // Ordered by what can be read at once; one whose state is busy goes last, read then, so it holds up no other.
+        let mut ordered = Vec::with_capacity(entries.len());
+        let mut busy = Vec::new();
+        for (id, live) in entries {
+            let read = live
+                .state
+                .try_lock()
+                .map(|state| (state.agent.clone(), state.turn_running));
+            match read {
+                Ok((agent, running)) => ordered.push((running, id, live, Some(agent))),
+                Err(_) => busy.push((true, id, live, None)),
+            }
+        }
+        ordered.sort_by_key(|(running, ..)| *running);
+        ordered.extend(busy);
+        for (_, id, live, agent) in ordered {
+            if tokio::time::Instant::now() >= until {
+                done.kept += 1;
+                continue;
+            }
+            let agent = match agent {
+                Some(agent) => agent,
+                // One whose state is held past the deadline is kept, as it would be once that has passed.
+                None => match tokio::time::timeout_at(until, live.state.lock()).await {
+                    Ok(state) => state.agent.clone(),
+                    Err(_) => {
+                        done.kept += 1;
+                        continue;
+                    }
+                },
+            };
+            match self.hand_off(me, id, &live, agent, &address, until).await {
+                Ok(HandOff::Handed) => done.handed += 1,
+                Ok(HandOff::Released) => done.released += 1,
+                Ok(HandOff::Kept) => done.kept += 1,
+                Ok(HandOff::Unheld) => {}
+                Err(e) => {
+                    tracing::warn!(session = %id, error = %e, "handing the session off; its lease goes as this replica deregisters");
+                    done.kept += 1;
+                }
+            }
+        }
+        done
+    }
+
+    async fn hand_off(
+        &self,
+        me: Uuid,
+        id: Uuid,
+        live: &Arc<Live>,
+        agent: Option<Arc<AgentConn>>,
+        address: &impl Fn(&str) -> Option<String>,
+        until: tokio::time::Instant,
+    ) -> sqlx::Result<HandOff> {
+        let Ok(mut lease) = tokio::time::timeout_at(until, live.lease.lock()).await else {
+            return Ok(HandOff::Kept);
+        };
+        let Lease::Held(epoch) = *lease else {
+            return Ok(HandOff::Unheld);
+        };
+        let fence = Fence { replica: me, epoch };
+        let Some(agent) = agent else {
+            // Bounded, so a lock on its row held past the deadline holds up no other session's hand-off.
+            let Ok(released) =
+                tokio::time::timeout_at(until, self.store.release_session(id, fence)).await
+            else {
+                return Ok(HandOff::Kept);
+            };
+            let released = released?;
+            *lease = Lease::Lost;
+            drop(lease);
+            if released {
+                self.let_go(id, live);
+                return Ok(HandOff::Released);
+            }
+            self.lose(id, &live.lease);
+            return Ok(HandOff::Unheld);
+        };
+        // A supervisor still preparing the pod or its agent, or not yet sent `AgentReady` for it, would start the agent
+        // over on its next link; one too old to follow redirects doesn't follow one at all. Either keeps its link here
+        // until this replica exits, as with one replica.
+        if !agent.attachable() || !agent.follows_redirects() {
+            return Ok(HandOff::Kept);
+        }
+        let Ok(target) = tokio::time::timeout_at(until, self.store.fewest_owned(me)).await else {
+            return Ok(HandOff::Kept);
+        };
+        let Some((to, at)) = target? else {
+            return Ok(HandOff::Kept);
+        };
+        let Some(url) = address(&at) else {
+            tracing::warn!(session = %id, replica = %to, address = at, "the replica to hand the session to has no address to send its supervisor to");
+            return Ok(HandOff::Kept);
+        };
+        // Writes under the lease need it while the link ends.
+        drop(lease);
+        // What the supervisor sent before it read the redirect is recorded here, as its owner, before the lease moves: it
+        // reads no more of the agent until it links to the next owner. One that doesn't close the link in time loses it,
+        // as does one the redirect couldn't be sent on (its link was going already).
+        let over = |within| {
+            tokio::time::timeout(within, async {
+                while !agent.link_over() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+        };
+        let sent = agent.redirect(url.clone());
+        if !sent || over(std::time::Duration::from_secs(5)).await.is_err() {
+            if sent {
+                tracing::warn!(session = %id, "the supervisor didn't end its link after it was redirected; dropping it");
+                agent.drop_link();
+            }
+            // A message the link's handler is still handling may yet write: the lease stays until it's done, or until this
+            // replica exits.
+            if over(HAND_OFF_STEP).await.is_err() {
+                tracing::warn!(session = %id, "the link's handler is still busy; keeping the session");
+                return Ok(HandOff::Kept);
+            }
+        }
+        // A turn whose answer came before the link closed stores how it ended (and lets go of what it carried) under
+        // this lease; one still waiting fails with the link at once, and is the next owner's.
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while live.turning.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        // One still storing it would be run again by the next owner, whose supervisor no longer has it open: the session
+        // stays, and its lease goes as this replica deregisters.
+        // From here each step is bounded by the deadline, or a few seconds past it, so a hand-off under way finishes
+        // rather than stopping halfway, and the drain still fits in the pod's grace period.
+        let step = || until.max(tokio::time::Instant::now() + HAND_OFF_STEP);
+        if settled.is_err() {
+            tracing::warn!(session = %id, "a turn was still storing what its answer settled; keeping the session");
+            let _ = tokio::time::timeout_at(step(), self.detach(id, &agent)).await;
+            return Ok(HandOff::Kept);
+        }
+        let Ok(mut lease) = tokio::time::timeout_at(step(), live.lease.lock()).await else {
+            let _ = tokio::time::timeout_at(step(), self.detach(id, &agent)).await;
+            return Ok(HandOff::Kept);
+        };
+        let moved = if *lease == Lease::Held(epoch) {
+            match tokio::time::timeout_at(step(), self.store.hand_off_session(id, fence, to)).await
+            {
+                Ok(moved) => moved,
+                // Whether it committed isn't known: this replica writes nothing more of the session either way. If the
+                // lease stayed, it goes as this replica deregisters.
+                Err(_) => {
+                    tracing::warn!(session = %id, "moving the session's lease took too long; letting the session go");
+                    *lease = Lease::Lost;
+                    drop(lease);
+                    self.lose(id, &live.lease);
+                    return Ok(HandOff::Kept);
+                }
+            }
+        } else {
+            Ok(None)
+        };
+        let moved = match moved {
+            Ok(moved) => moved,
+            Err(e) => {
+                drop(lease);
+                let _ = tokio::time::timeout_at(step(), self.detach(id, &agent)).await;
+                return Err(e);
+            }
+        };
+        if moved.is_none() {
+            // Another replica claimed it since, or the one picked stopped taking sessions meanwhile: the link is gone
+            // either way, and its supervisor links again wherever it was sent.
+            let kept = *lease == Lease::Held(epoch)
+                && matches!(
+                    tokio::time::timeout_at(step(), self.store.current_session(id, fence)).await,
+                    Ok(Ok(true))
+                );
+            if kept {
+                drop(lease);
+                let _ = tokio::time::timeout_at(step(), self.detach(id, &agent)).await;
+                return Ok(HandOff::Kept);
+            }
+            *lease = Lease::Lost;
+            drop(lease);
+            self.lose(id, &live.lease);
+            return Ok(HandOff::Unheld);
+        }
+        *lease = Lease::Lost;
+        drop(lease);
+        self.let_go(id, live);
+        tracing::info!(session = %id, replica = %to, "handed the session off");
+        // The supervisor may have linked again since the sessions were ordered: the link it's on now is sent on too.
+        let current = match tokio::time::timeout_at(step(), live.state.lock()).await {
+            Ok(state) => state.agent.clone(),
+            Err(_) => None,
+        };
+        if let Some(current) = current.filter(|c| !Arc::ptr_eq(c, &agent)) {
+            current.redirect(url);
+            current.drop_link();
+        }
+        Ok(HandOff::Handed)
+    }
+
+    /// Drops entry `live` of session `id`, whose lease this replica let go of, as [`Hub::lose`] does: it writes nothing
+    /// more, and its UIs' streams end, so they follow the session to its next owner. Its link is left to the caller.
+    fn let_go(&self, id: Uuid, live: &Arc<Live>) {
+        {
+            let mut sessions = self.sessions.lock().expect("hub lock");
+            if sessions.get(&id).is_some_and(|l| Arc::ptr_eq(l, live)) {
+                sessions.remove(&id);
+            }
+        }
+        self.unloaded.lock().expect("hub lock").insert(id);
+        live.events.lock().expect("hub lock").take();
+        // The agent's work from here is the next owner's to see.
+        self.traces().agent_idle(id, "handed_off", None);
     }
 
     /// The sessions that changed, as they do, whoever owns them.
@@ -1349,8 +2573,8 @@ impl Hub {
     /// subscribed, nothing queued, held or asked, no usage limit or restart notice pending, no container end told
     /// within [`CONTAINER_END_NEWS_FOR`], and nothing holding the entry. What else they kept is what a runtime
     /// restart loses too (what the agent did last, the count of its turns), and the next call that needs the session
-    /// makes its entry afresh. What it stored of their live fields goes with them, so reads don't serve it on. Says
-    /// how many went.
+    /// makes its entry afresh. What it stored of their live fields goes with them, so reads don't serve it on, and
+    /// their leases are released. Says how many went.
     pub fn drop_quiet(&self, quiet: std::time::Duration) -> usize {
         let now = tokio::time::Instant::now();
         let mut dropped = Vec::new();
@@ -1364,17 +2588,40 @@ impl Hub {
             if now.duration_since(*since.get_or_insert(now)) < quiet {
                 return true;
             }
-            // Nothing holds the entry, so nothing is storing its fields.
+            // Nothing holds the entry, so nothing is storing its fields or claiming its lease.
             let Ok(stored) = live.stored.try_lock() else {
                 return true;
             };
-            dropped.push((*id, stored.version));
+            let Ok(mut lease) = live.lease.try_lock() else {
+                return true;
+            };
+            // A task still holding the entry writes nothing more under its lease.
+            let held = match std::mem::replace(&mut *lease, Lease::Lost) {
+                Lease::Held(epoch) => Some(epoch),
+                _ => None,
+            };
+            dropped.push((*id, stored.version, held));
             false
         });
         let went = dropped.len();
+        // Its lease is released, so the next replica that needs the session claims it at once (ADR 38); one this replica
+        // failed to release lapses with it, and this replica claims it again whenever it needs it.
+        if let Some(replica) = self.replica() {
+            for (id, epoch) in dropped
+                .iter()
+                .filter_map(|(id, _, held)| Some((*id, (*held)?)))
+            {
+                let store = self.store.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = store.release_session(id, Fence { replica, epoch }).await {
+                        tracing::warn!(session = %id, error = %e, "releasing the session's lease");
+                    }
+                });
+            }
+        }
         let pending = {
             let mut uncleared = self.uncleared.lock().expect("hub lock");
-            for (id, version) in dropped {
+            for (id, version, _) in dropped {
                 if let Some(version) = version {
                     uncleared.insert(id, version);
                 }
@@ -1442,7 +2689,15 @@ impl Hub {
         }
         // A phase goes out at once; live fields that can't be stored yet follow within a second.
         self.store_live(id).await;
-        if let Some(row) = self.store.set_phase(id, phase).await? {
+        let saved = self
+            .fenced(id, &live.lease, |fence| {
+                self.store.set_phase(id, phase, fence)
+            })
+            .await?;
+        let Fenced::Written(row) = saved else {
+            return Err(not_owner());
+        };
+        if let Some(row) = row {
             self.touch(id);
             self.broadcast(
                 id,
@@ -1459,9 +2714,9 @@ impl Hub {
     }
 
     /// Records why each session pod the cluster can't place can't be placed, replacing what was recorded, and tells
-    /// the UIs of the sessions whose reason changed. Returns the sessions that weren't recorded before.
-    pub async fn set_unschedulable(&self, now: HashMap<Uuid, String>) -> Vec<Uuid> {
-        let (changed, added): (Vec<Uuid>, Vec<Uuid>) = {
+    /// the UIs of the sessions whose reason changed.
+    pub async fn set_unschedulable(&self, now: HashMap<Uuid, String>) {
+        let changed: Vec<Uuid> = {
             let mut known = self.unschedulable.lock().expect("hub lock");
             let changed = known
                 .keys()
@@ -1471,18 +2726,17 @@ impl Hub {
                 .collect::<std::collections::HashSet<_>>()
                 .into_iter()
                 .collect();
-            let added = now
-                .keys()
-                .filter(|id| !known.contains_key(id))
-                .copied()
-                .collect();
             *known = now;
-            (changed, added)
+            changed
         };
         for id in changed {
-            self.broadcast_session(id).await;
+            // Only the owner stores the session's live fields: another replica's entry has none to store.
+            if self.owns(id).await {
+                self.broadcast_session(id).await;
+            } else {
+                self.broadcast_row(id).await;
+            }
         }
-        added
     }
 
     /// Tells the session's UIs and its owner's of it as it is now. When its live fields changed but can't be stored yet,
@@ -1491,6 +2745,11 @@ impl Hub {
         if let Stored::Due(_) = self.store_live(id).await {
             return;
         }
+        self.broadcast_row(id).await;
+    }
+
+    /// [`Hub::broadcast_session`] without storing this hub's live fields of the session.
+    async fn broadcast_row(&self, id: Uuid) {
         self.touch(id);
         if let Ok(Some(row)) = self.store.get_session(id).await {
             self.broadcast(
@@ -1506,13 +2765,28 @@ impl Hub {
         }
     }
 
+    /// Tells the UIs here and, through the other replicas, theirs that a proposal changed.
     pub fn broadcast_proposal(&self, proposal: &Proposal) {
+        self.fanout
+            .lock()
+            .unwrap()
+            .send(Signal::Proposal { id: proposal.id });
+        // A proposal made, decided, withdrawn or carried out changes what the session waits on.
+        self.touch(proposal.session_id);
+        self.proposal_here(proposal);
+    }
+
+    /// Tells the UIs here that a proposal changed, as another replica said it did.
+    pub fn proposal_elsewhere(&self, proposal: &Proposal) {
+        self.touched_elsewhere(proposal.session_id);
+        self.proposal_here(proposal);
+    }
+
+    fn proposal_here(&self, proposal: &Proposal) {
         let proposal = match &*self.proposal_kinds.lock().expect("hub lock") {
             Some(kinds) => kinds.summarized(proposal.clone()),
             None => proposal.clone(),
         };
-        // A proposal made, decided, withdrawn or carried out changes what the session waits on.
-        self.touch(proposal.session_id);
         self.broadcast(
             proposal.session_id,
             UiEvent::Notification {
@@ -1525,7 +2799,21 @@ impl Hub {
     /// Tells the UIs that a highlight was made or marked seen (#439), and the owner's, that what the session waits on
     /// changed.
     pub fn broadcast_highlight(&self, highlight: &sloppod_protocol::api::Highlight) {
+        self.fanout.lock().unwrap().send(Signal::Highlight {
+            session: highlight.session_id,
+            id: highlight.id,
+        });
         self.touch(highlight.session_id);
+        self.highlight_here(highlight);
+    }
+
+    /// Tells the UIs here that a highlight changed, as another replica said it did.
+    pub fn highlight_elsewhere(&self, highlight: &sloppod_protocol::api::Highlight) {
+        self.touched_elsewhere(highlight.session_id);
+        self.highlight_here(highlight);
+    }
+
+    fn highlight_here(&self, highlight: &sloppod_protocol::api::Highlight) {
         self.broadcast(
             highlight.session_id,
             UiEvent::Notification {
@@ -1538,7 +2826,21 @@ impl Hub {
     /// Tells the UIs that a secret request was made, sealed, declined, withdrawn or delivered (ADR 36), and the
     /// owner's, that what the session waits on changed.
     pub fn broadcast_secret_request(&self, request: &sloppod_protocol::api::SecretRequest) {
+        self.fanout.lock().unwrap().send(Signal::SecretRequest {
+            session: request.session_id,
+            id: request.id,
+        });
         self.touch(request.session_id);
+        self.secret_request_here(request);
+    }
+
+    /// Tells the UIs here that a secret request changed, as another replica said it did.
+    pub fn secret_request_elsewhere(&self, request: &sloppod_protocol::api::SecretRequest) {
+        self.touched_elsewhere(request.session_id);
+        self.secret_request_here(request);
+    }
+
+    fn secret_request_here(&self, request: &sloppod_protocol::api::SecretRequest) {
         self.broadcast(
             request.session_id,
             UiEvent::Notification {
@@ -1651,8 +2953,14 @@ impl Hub {
         }
         let live = self.live(id);
         let mut replying = live.recording.lock().await;
-        match self.store.append_event(id, &update).await {
-            Ok((seq, at)) => {
+        let appended = self
+            .fenced(id, &live.lease, |fence| {
+                self.store.append_event(id, &update, fence)
+            })
+            .await;
+        match appended {
+            Ok(Fenced::Stale) => {}
+            Ok(Fenced::Written((seq, at))) => {
                 // A reply that starts or ends moves the session's `reply_seq`, which the owner's lists go by for what's
                 // unread.
                 let reply = update["sessionUpdate"] == "agent_message_chunk";
@@ -1685,6 +2993,7 @@ impl Hub {
             state.turn_running = false;
             *live.commands.lock().expect("hub lock") = None;
             live.end_work(&mut state);
+            self.traces().agent_idle(id, "disconnected", None);
             // Tasks of an agent whose pod restarted never report their end.
             state.background = Background::default();
             // The new link reports the requests the agent still has open, and they're asked again under it.
@@ -1922,13 +3231,17 @@ impl Hub {
             if let Some(request_id) = request["id"].as_i64() {
                 let reply = agent.adopt(request_id);
                 if request["method"] == "session/prompt" {
-                    turn = Some((request_id, reply));
+                    let stopped = request["params"]["_meta"]["traceparent"].as_str();
+                    turn = Some((request_id, reply, stopped.map(str::to_owned)));
                 } else if request["method"] == "_session/steering" {
                     let hub = self.clone();
+                    let turning = Turning::new(self.live(id));
                     tokio::spawn(async move {
-                        let answer = reply
-                            .await
-                            .unwrap_or_else(|_| Err(RpcError::disconnected()));
+                        let _turning = turning;
+                        // Unanswered, the link closed: it stays held, and the next link says whether the agent has it.
+                        let Ok(answer) = reply.await else {
+                            return;
+                        };
                         hub.steer_answered(id, request_id, answer).await;
                     });
                 }
@@ -1961,7 +3274,7 @@ impl Hub {
                 )
                 .await
             }
-            Some((request, turn)) => {
+            Some((request, turn, stopped)) => {
                 {
                     let live = self.live(id);
                     let mut state = live.state.lock().await;
@@ -2009,16 +3322,23 @@ impl Hub {
                         tracing::error!(session = %id, error = %e, "setting phase");
                     }
                 }
+                // The turn's trace ended with the runtime or link that sent it; the rest of it is traced from here.
+                let mut trace = self.traces().resumed_turn(id, stopped.as_deref());
+                trace.send();
                 let (hub, agent) = (self.clone(), agent.clone());
+                let turning = Turning::new(self.live(id));
                 tokio::spawn(async move {
+                    let _turning = turning;
                     // Unanswered, the link closed: the turn goes on under the agent's next one, if any.
                     let Ok(result) = turn.await else {
+                        trace.end("disconnected", None);
                         return;
                     };
                     if let Err(e) = &result {
                         tracing::warn!(session = %id, error = %e, "adopted turn failed");
                     }
-                    let (end, _) = hub.turn_end_of(id, &agent, request, &result).await;
+                    let (end, forced) = hub.turn_end_of(id, &agent, request, &result).await;
+                    trace_end(&mut trace, &result, &end, forced);
                     hub.turn_finished(id, &agent, end).await;
                     hub.end_turn(id, &agent).await;
                 });
@@ -2313,8 +3633,15 @@ impl Hub {
     /// Keeps the session's queue in the store as it is now, so a restart doesn't lose it (#39). Called under the
     /// session's state lock, right after the queue changes. Says whether it was kept.
     async fn save_queue(&self, id: Uuid, state: &LiveState) -> bool {
-        match self.store.save_queue(id, &stored_queue(state)).await {
-            Ok(()) => true,
+        let queue = stored_queue(state);
+        let saved = self
+            .fenced(id, &state.lease, |fence| {
+                self.store.save_queue(id, &queue, fence)
+            })
+            .await;
+        match saved {
+            Ok(Fenced::Written(())) => true,
+            Ok(Fenced::Stale) => false,
             Err(e) => {
                 tracing::warn!(session = %id, error = %e, "keeping the session's queue");
                 false
@@ -2508,86 +3835,102 @@ impl Hub {
     pub async fn restore_queues(self: &Arc<Self>) -> sqlx::Result<()> {
         let mut restoring = Vec::new();
         for (id, stored) in self.store.queues().await? {
-            // What was on its way to the agent waits, held, until its agent says what it has.
-            let mut held: Vec<Held> = Vec::new();
-            let mut restored: Vec<Queued> = Vec::new();
-            for q in stored {
-                if q["held"].is_object() {
-                    let key = q["held"]["batch"]
-                        .as_str()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or_default();
-                    let mut entry = q.clone();
-                    if let Some(entry) = entry.as_object_mut() {
-                        entry.remove("held");
-                    }
-                    match held.iter_mut().find(|h| h.key == key) {
-                        Some(batch) => batch.stored.push(entry),
-                        None => held.push(Held {
-                            key,
-                            request: q["held"]["request"].as_i64(),
-                            restored: true,
-                            turn: false,
-                            steer: q["held"]["steer"] == true,
-                            stored: vec![entry],
-                        }),
-                    }
-                } else {
-                    let queued = unstored(&q);
-                    // Taken back before a restart that came before its queue was saved without it.
-                    if let Some(qid) = queued.id
-                        && self.store.message_removed(id, qid).await?
-                    {
-                        continue;
-                    }
-                    restored.push(queued);
-                }
-            }
+            let (restored, held) = self.unstored_queue(id, stored).await?;
             restoring.push((id, restored, held));
         }
         for (id, restored, held) in restoring {
-            let nothing = restored.is_empty() && held.is_empty();
-            // Read before the queue is put back, which takes both.
-            let asks = asks_for_agent(&restored);
-            let on_its_way = !held.is_empty();
-            let messages = restored.iter().any(|q| !q.notice && !q.ride_along);
-            let news = if restored.iter().any(|q| q.own_work) {
-                WakeFor::OwnWork
-            } else {
-                WakeFor::News
-            };
-            {
-                let live = self.live(id);
-                let mut state = live.state.lock().await;
-                let since = std::mem::take(&mut state.queue);
-                state.queue = restored.into_iter().chain(since).collect();
-                state.in_flight.extend(held);
-                state.renumber();
-                self.save_queue(id, &state).await;
-            }
-            if nothing {
-                continue;
-            }
-            self.broadcast_queue(id).await;
-            // One waiting for its usage limit is woken when that ends.
-            if self.limited_until(id).await.is_some() {
-                continue;
-            }
-            // Notes riding along, about seen highlights (#462) or news that's information only (#539), wait for the
-            // session's next turn rather than waking it; what was on its way to the agent does wake it, since the
-            // agent has to say whether it ever got it. Woken for nothing but news, it's woken as for news.
-            if !asks && !on_its_way {
-                continue;
-            }
-            if !messages && !on_its_way {
-                self.wake_for_news(id, news);
-                continue;
-            }
-            if let Err(e) = self.wake_for_message(id).await {
-                tracing::warn!(session = %id, error = %e.message, "waking a session for its queued messages");
-            }
+            self.put_back_queue(id, restored, held).await;
         }
         Ok(())
+    }
+
+    /// Session `id`'s queue as the store kept it: what was queued, less what the user took back, and the batches that
+    /// were on their way to the agent.
+    async fn unstored_queue(
+        &self,
+        id: Uuid,
+        stored: Vec<Value>,
+    ) -> sqlx::Result<(Vec<Queued>, Vec<Held>)> {
+        // What was on its way to the agent waits, held, until its agent says what it has.
+        let mut held: Vec<Held> = Vec::new();
+        let mut restored: Vec<Queued> = Vec::new();
+        for q in stored {
+            if q["held"].is_object() {
+                let key = q["held"]["batch"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_default();
+                let mut entry = q.clone();
+                if let Some(entry) = entry.as_object_mut() {
+                    entry.remove("held");
+                }
+                match held.iter_mut().find(|h| h.key == key) {
+                    Some(batch) => batch.stored.push(entry),
+                    None => held.push(Held {
+                        key,
+                        request: q["held"]["request"].as_i64(),
+                        restored: true,
+                        turn: false,
+                        steer: q["held"]["steer"] == true,
+                        stored: vec![entry],
+                    }),
+                }
+            } else {
+                let queued = unstored(&q);
+                // Taken back before a restart that came before its queue was saved without it.
+                if let Some(qid) = queued.id
+                    && self.store.message_removed(id, qid).await?
+                {
+                    continue;
+                }
+                restored.push(queued);
+            }
+        }
+        Ok((restored, held))
+    }
+
+    /// Puts session `id`'s kept queue back ([`Hub::restore_queues`]).
+    async fn put_back_queue(self: &Arc<Self>, id: Uuid, restored: Vec<Queued>, held: Vec<Held>) {
+        let nothing = restored.is_empty() && held.is_empty();
+        // Read before the queue is put back, which takes both.
+        let asks = asks_for_agent(&restored);
+        let on_its_way = !held.is_empty();
+        let messages = restored.iter().any(|q| !q.notice && !q.ride_along);
+        let news = if restored.iter().any(|q| q.own_work) {
+            WakeFor::OwnWork
+        } else {
+            WakeFor::News
+        };
+        {
+            let live = self.live(id);
+            let mut state = live.state.lock().await;
+            let since = std::mem::take(&mut state.queue);
+            state.queue = restored.into_iter().chain(since).collect();
+            state.in_flight.extend(held);
+            state.renumber();
+            self.save_queue(id, &state).await;
+        }
+        if nothing {
+            return;
+        }
+        self.broadcast_queue(id).await;
+        // One waiting for its usage limit is woken when that ends.
+        if self.limited_until(id).await.is_some() {
+            return;
+        }
+        // Notes riding along, about seen highlights (#462) or news that's information only (#539), wait for the
+        // session's next turn rather than waking it; what was on its way to the agent does wake it, since the
+        // agent has to say whether it ever got it. Woken for nothing but news, it's woken as for news.
+        if !asks && !on_its_way {
+            return;
+        }
+        if !messages && !on_its_way {
+            self.wake_for_news(id, news);
+            return;
+        }
+        if let Err(e) = self.wake_for_message(id).await {
+            tracing::warn!(session = %id, error = %e.message, "waking a session for its queued messages");
+        }
     }
 
     /// The `_sloppod/queue` notification for the messages waiting behind the running turn, and the user's steers
@@ -2639,8 +3982,20 @@ impl Hub {
     }
 
     pub async fn detach_agent(&self, id: Uuid, agent: &Arc<AgentConn>) {
+        // A link this hub redirected as it hands the session off ([`Hub::hand_off_all`]) is the next owner's to take
+        // over, turn and requests and all: the hand-off detaches it only if it keeps the session.
+        if agent.redirected() {
+            return;
+        }
+        self.detach(id, agent).await;
+    }
+
+    async fn detach(&self, id: Uuid, agent: &Arc<AgentConn>) {
         let resolved: Vec<(u64, Option<String>)> = {
-            let live = self.live(id);
+            // A link this hub dropped finds no entry, and makes none: the session's next entry loads its state afresh.
+            let Some(live) = self.existing(id) else {
+                return;
+            };
             let mut state = live.state.lock().await;
             if !state.runs_on(agent) {
                 return;
@@ -2651,6 +4006,7 @@ impl Hub {
             state.turn_running = false;
             *live.commands.lock().expect("hub lock") = None;
             live.end_work(&mut state);
+            self.traces().agent_idle(id, "disconnected", None);
             let resolved = take_agent_permissions(&mut state);
             live.sync_asks(&mut state);
             // After its requests are taken, so the phase goes out, and is stored, with them closed.
@@ -2689,6 +4045,13 @@ impl Hub {
             }
             self.heard_from_agent(id);
             state.background.note(&update, Instant::now());
+            if !state.turn_running {
+                if works(&update) {
+                    self.traces().agent_working(id);
+                } else if Silence::of(&update) == Silence::Starts {
+                    self.traces().agent_idle(id, "ended", origin(&update));
+                }
+            }
             match Silence::of(&update) {
                 // A stopped turn ends stopped: the result its Stop brings starts no silence.
                 Silence::Starts
@@ -2916,6 +4279,42 @@ impl Hub {
         result: Result<Value, RpcError>,
         by: &str,
     ) {
+        // The UI took `pid` from this replica's hub: an `ask_user` question it shows goes to the owner by the question's
+        // own id, as the owner may number it otherwise.
+        let question = match self.existing(id) {
+            Some(live) => {
+                live.state
+                    .lock()
+                    .await
+                    .permissions
+                    .get(&pid)
+                    .and_then(|p| match &p.asker {
+                        Asker::Tool { key, .. } => Some(*key),
+                        _ => None,
+                    })
+            }
+            None => None,
+        };
+        let forwarded = self
+            .forward(id, || {
+                let (result, error) = match &result {
+                    Ok(answer) => (Some(answer.clone()), None),
+                    Err(e) => (None, serde_json::to_value(e).ok()),
+                };
+                crate::handle::Call::Answer {
+                    request: pid,
+                    question,
+                    result,
+                    error,
+                    by: by.to_owned(),
+                }
+            })
+            .await;
+        match forwarded {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(e) => tracing::warn!(session = %id, error = %e, "answering at the session's owner"),
+        }
         let permission = {
             let live = self.live(id);
             let mut state = live.state.lock().await;
@@ -2952,7 +4351,13 @@ impl Hub {
             "permission request answered"
         );
         match permission.asker {
-            Asker::Agent { request_id, agent } => agent.respond(request_id, result),
+            Asker::Agent { request_id, agent } => {
+                // Its supervisor still has the request waiting, and reports it to the next link, which asks again: the
+                // link went, or was redirected as this replica hands the session off.
+                if !agent.respond(request_id, result) {
+                    tracing::info!(session = %id, permission = pid, "the answer didn't reach the agent; it's asked again once the agent links");
+                }
+            }
             Asker::Tool { key, questions } => {
                 let answer = result.unwrap_or_else(|_| json!({"action": "cancel"}));
                 // The notice is kept until it reaches the agent, so the question can go once that's stored. If it
@@ -3086,9 +4491,28 @@ impl Hub {
             None => false,
         };
         let logged_as = message_id.unwrap_or_else(Uuid::new_v4);
+        let sender = params["_meta"]["traceparent"]
+            .as_str()
+            .filter(|traceparent| crate::traces::remote(traceparent).is_some())
+            .map(str::to_owned);
         let mut cancelled = false;
+        let live = self.live(id);
+        // Nor is one this replica can't keep: it stepped down, or another replica owns the session (ADR 38).
+        let owning = self.owning().map_err(|_| not_admitted())?;
+        {
+            let mut lease = live.lease.lock().await;
+            self.reclaim(id, &mut lease)
+                .await
+                .map_err(|_| not_admitted())?;
+            if *lease == Lease::Lost {
+                drop(lease);
+                self.lose(id, &live.lease);
+            }
+        }
+        if !live.owned().await {
+            return Err(not_admitted());
+        }
         let (queued, behind_turn, held) = {
-            let live = self.live(id);
             let mut state = live.state.lock().await;
             // Nor does one the user took back out of the queue, sent again by a UI that didn't hear so. Read under
             // the lock taking it back holds, so a resend can't miss a removal that's under way.
@@ -3127,6 +4551,7 @@ impl Hub {
                     own_work: false,
                     reply: None,
                     edits,
+                    trace: sender.clone(),
                     seq: 0,
                 };
                 let held = self.hold(id, &mut state, std::slice::from_ref(&turn)).await;
@@ -3143,6 +4568,7 @@ impl Hub {
                     own_work: false,
                     reply: Some(reply),
                     edits,
+                    trace: sender.clone(),
                     seq: 0,
                 });
                 self.save_queue(id, &state).await;
@@ -3153,6 +4579,27 @@ impl Hub {
                 (Some(receiver), waiting, None)
             }
         };
+        // Its admission lost the lease (ADR 38): another replica claimed the session, and the entry is gone with what it
+        // kept, or this one stepped down meanwhile (so its queue's save may have been refused), and what it admitted is
+        // taken back out. The message isn't logged or sent here, and the caller is told to send it again.
+        if self.owning().ok() != Some(owning) || !live.owned().await {
+            let mut state = live.state.lock().await;
+            match queued {
+                Some(receiver) => {
+                    drop(receiver);
+                    state
+                        .queue
+                        .retain(|q| !q.reply.as_ref().is_some_and(|r| r.is_closed()));
+                }
+                None => {
+                    state.in_flight.retain(|h| Some(h.key) != held);
+                    state.turn_running = false;
+                }
+            }
+            return Err(not_admitted());
+        }
+        // Held no longer than admission, or a prompt waiting in the queue would keep the entry from being dropped.
+        drop(live);
         if cancelled {
             self.answer_cancelled(id, "an edit of the user's message")
                 .await;
@@ -3182,6 +4629,25 @@ impl Hub {
     }
 
     /// Runs one turn; the caller has set `turn_running`. Messages queued behind it run as the next turn.
+    /// The spans that sent the messages batch `held` carries, which its turn links to.
+    async fn senders(&self, id: Uuid, held: Option<Uuid>) -> Vec<crate::traces::SpanContext> {
+        let Some(held) = held else {
+            return Vec::new();
+        };
+        if !self.traces().on() {
+            return Vec::new();
+        }
+        let live = self.live(id);
+        let state = live.state.lock().await;
+        state
+            .in_flight
+            .iter()
+            .filter(|h| h.key == held)
+            .flat_map(|h| h.stored.iter())
+            .filter_map(|q| q["trace"].as_str().and_then(crate::traces::remote))
+            .collect()
+    }
+
     async fn run_turn(
         self: &Arc<Self>,
         id: Uuid,
@@ -3245,11 +4711,13 @@ impl Hub {
         held: Option<Uuid>,
         delivered: bool,
     ) -> Result<Value, RpcError> {
+        let _turning = Turning::new(self.live(id));
         // Taken for this turn, and put back if it turns out not to be sent: the agent hears them with whatever goes
-        // after it instead (#462).
-        let mut trace = self.traces().turn(id);
-        let riding = self.take_riding_notes(id).await;
-        self.unfinish(id).await;
+        // after it instead (#462). Once it's sent, they're held with it (`hold_riding`).
+        let senders = self.senders(id, held).await;
+        let mut trace = self.traces().turn_from(id, senders);
+        let mut riding = self.take_riding_notes(id).await;
+        riding.extend(self.unfinish(id).await);
         let mut prompt = self.with_time(id, blocks, notice, riding.clone()).await;
         // The files it links to are in the pod before the agent reads it; a link that goes meanwhile leaves it unsent.
         if !delivered
@@ -3272,7 +4740,7 @@ impl Hub {
             if held.is_some() && state.cancel_unsent == held {
                 state.cancel_unsent = None;
                 Err(true)
-            } else if state.ends_on(agent) {
+            } else if state.sends_on(agent) {
                 let mut params = json!({"sessionId": agent_session_id, "prompt": prompt});
                 // Where ACP reserves it, for an agent that puts its work under the runtime's trace.
                 if let Some(traceparent) = trace.send() {
@@ -3283,6 +4751,7 @@ impl Hub {
                 state.force_settled = None;
                 state.stopped_prompt = None;
                 state.prompt_request = Some(request);
+                hold_riding(&mut state, held, &riding);
                 self.note_sent(id, &mut state, held, request, true).await;
                 Ok((request, answer))
             } else {
@@ -3308,17 +4777,10 @@ impl Hub {
             return Err(self.unsent(id, held).await);
         };
         let result = answer.await;
+        #[cfg(test)]
+        self.answer_gate.pass().await;
         let (end, forced) = self.turn_end_of(id, agent, request, &result).await;
-        match &end {
-            _ if matches!(&result, Err(e) if e.is_disconnected()) => {
-                trace.end("disconnected", None)
-            }
-            TurnEnd::Ended if forced => trace.end("force_settled", None),
-            TurnEnd::Ended => trace.end("ended", None),
-            TurnEnd::Cancelled => trace.end("cancelled", None),
-            TurnEnd::Limited => trace.end("limited", None),
-            TurnEnd::Failed(error) => trace.end("failed", Some(error)),
-        }
+        trace_end(&mut trace, &result, &end, forced);
         {
             let live = self.live(id);
             let mut state = live.state.lock().await;
@@ -3529,6 +4991,20 @@ impl Hub {
         turns_ended: Option<u64>,
         text: String,
     ) -> bool {
+        let forwarded = self
+            .forward(id, || crate::handle::Call::NotifyWhenIdle {
+                turns_ended,
+                text: text.clone(),
+            })
+            .await;
+        match forwarded {
+            Ok(Some(sent)) => return sent.as_bool().unwrap_or(false),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "telling the session at its owner");
+                return false;
+            }
+        }
         let notice = notice_queued(&text);
         let (agent, held) = {
             let live = self.live(id);
@@ -3607,6 +5083,20 @@ impl Hub {
     /// read and telling afterwards would let a park take the agent away in between, leaving the notice queued behind
     /// the parked session, which its next start would then wake for.
     pub async fn notify_or_record(self: &Arc<Self>, id: Uuid, title: &str, text: String) -> bool {
+        let forwarded = self
+            .forward(id, || crate::handle::Call::NotifyOrRecord {
+                title: title.to_owned(),
+                text: text.clone(),
+            })
+            .await;
+        match forwarded {
+            Ok(Some(told)) => return told.as_bool().unwrap_or(false),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "telling the session at its owner");
+                return false;
+            }
+        }
         let live = self.live(id);
         let _transition = live.transition.lock().await;
         match self.store.get_session(id).await {
@@ -3732,6 +5222,19 @@ impl Hub {
             .await
     }
 
+    /// A notice forwarded from another replica ([`crate::handle::Call::Tell`]).
+    pub(crate) async fn tell_kind(
+        self: &Arc<Self>,
+        id: Uuid,
+        text: String,
+        summary: Option<String>,
+        tell: crate::handle::TellKind,
+        receipt: Option<&Receipt>,
+    ) -> bool {
+        self.tell_once(id, text, summary, tell.into(), receipt)
+            .await
+    }
+
     async fn tell_once(
         self: &Arc<Self>,
         id: Uuid,
@@ -3740,6 +5243,23 @@ impl Hub {
         tell: Tell,
         receipt: Option<&Receipt>,
     ) -> bool {
+        // Told where the session lives (ADR 38). One that can't reach it isn't kept, for its producer to try again.
+        let forwarded = self
+            .forward(id, || crate::handle::Call::Tell {
+                text: text.clone(),
+                summary: summary.clone(),
+                tell: tell.into(),
+                receipt: receipt.map(crate::handle::WireReceipt::from),
+            })
+            .await;
+        match forwarded {
+            Ok(Some(kept)) => return kept.as_bool().unwrap_or(false),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "telling the session at its owner");
+                return false;
+            }
+        }
         let act = tell != Tell::Info;
         let mut notice = notice_queued(&text);
         notice.own_work = tell == Tell::OwnWork;
@@ -3778,21 +5298,24 @@ impl Hub {
                 let kept = self.save_queue(id, &state).await;
                 break 'told (delivery, kept, false);
             };
-            match self
-                .store
-                .save_queue_once(id, &stored_queue(&state), receipt)
-                .await
-            {
+            let queue = stored_queue(&state);
+            let saved = self
+                .fenced(id, &state.lease, |fence| {
+                    self.store.save_queue_once(id, &queue, receipt, fence)
+                })
+                .await;
+            match saved {
                 // Recorded under the state lock, so a copy that comes meanwhile finds it in the log.
                 // It goes to the agent either way; until it's in the log too, the producer is told to try again, and its
                 // next copy, a duplicate, logs it.
-                Ok(Saved::Kept) => {
+                Ok(Fenced::Written(Saved::Kept)) => {
                     let logged = self
                         .ensure_logged(id, &blocks[0], summary.as_deref(), receipt)
                         .await;
                     (delivery, logged, true)
                 }
-                // Nothing was kept, so nothing goes: a copy is dropped, and a failure leaves it to the producer.
+                // Nothing was kept, so nothing goes: a copy is dropped, and a failure or a lost lease leaves it to the
+                // producer.
                 dropped => {
                     match delivery {
                         Delivery::Queued(_) => {
@@ -3805,11 +5328,13 @@ impl Hub {
                         }
                     }
                     return match dropped {
-                        Ok(saved) => {
+                        Ok(Fenced::Written(saved)) => {
                             tracing::info!(session = %id, notice = %receipt.notice_id(), ?saved, "dropped a copy of a notice");
                             saved == Saved::Stale
                                 || self.ensure_logged(id, &blocks[0], None, receipt).await
                         }
+                        // This replica no longer owns the session: the producer tries again, and its owner takes it.
+                        Ok(Fenced::Stale) => false,
                         Err(e) => {
                             tracing::warn!(session = %id, error = %e, "keeping the session's queue");
                             false
@@ -4024,16 +5549,46 @@ impl Hub {
             highlight.id,
             first_line(&highlight.text)
         );
+        self.add_riding_line(id, &line).await;
+    }
+
+    /// Adds a line to the note riding along with the agent's next prompt or steer (#462), starting one if there's none:
+    /// at the session's owner (ADR 38), whose queue it joins.
+    async fn add_riding_line(self: &Arc<Self>, id: Uuid, line: &str) {
+        let forwarded = self
+            .forward(id, || crate::handle::Call::Ride {
+                line: line.to_owned(),
+            })
+            .await;
+        match forwarded {
+            Ok(Some(_)) => {}
+            Ok(None) => self.ride_here(id, line).await,
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "adding a note to ride along at the session's owner");
+            }
+        }
+    }
+
+    /// [`Hub::add_riding_line`] on this replica, which owns the session.
+    pub(crate) async fn ride_here(&self, id: Uuid, line: &str) {
         let live = self.live(id);
         let mut state = live.state.lock().await;
         match state.queue.iter_mut().find(|q| q.ride_along) {
+            // A note put back from a prompt that wasn't sent holds several blocks: each is kept.
             Some(note) => {
-                let text = note
-                    .blocks
-                    .first()
+                let last = note.blocks.last_mut();
+                match last
+                    .as_ref()
                     .and_then(|b| b["text"].as_str())
-                    .unwrap_or_default();
-                note.blocks = vec![json!({"type": "text", "text": format!("{text}\n{line}")})];
+                    .map(str::to_owned)
+                {
+                    Some(text) => {
+                        if let Some(block) = last {
+                            block["text"] = json!(format!("{text}\n{line}"));
+                        }
+                    }
+                    None => note.blocks.push(json!({"type": "text", "text": line})),
+                }
             }
             None => state.enqueue(Queued {
                 id: None,
@@ -4043,6 +5598,7 @@ impl Hub {
                 own_work: false,
                 reply: None,
                 edits: None,
+                trace: None,
                 seq: 0,
             }),
         }
@@ -4061,9 +5617,10 @@ impl Hub {
         held: Option<Uuid>,
         message: Option<Uuid>,
     ) -> Result<Value, RpcError> {
+        let _turning = Turning::new(self.live(id));
         // Taken once, and with every attempt from here on: a steer the agent turns into a prompt, or one that can't be
         // delivered at all, must not lose the notes that were meant to lead this message (#462).
-        let riding = self.take_riding_notes(id).await;
+        let mut riding = self.take_riding_notes(id).await;
         for _ in 0..10 {
             self.before_steer(id, notice).await;
             let (agent, agent_session_id) = match self.agent_for(id).await {
@@ -4073,7 +5630,7 @@ impl Hub {
                     return Err(e);
                 }
             };
-            self.unfinish(id).await;
+            riding.extend(self.unfinish(id).await);
             let mut prompt = self
                 .with_time(id, blocks.clone(), notice, riding.clone())
                 .await;
@@ -4101,7 +5658,10 @@ impl Hub {
                 )
             };
             self.sent(id, held, request, false).await;
-            let result = match answer.await {
+            let answer = answer.await;
+            #[cfg(test)]
+            self.answer_gate.pass().await;
+            let result = match answer {
                 Ok(result) => result,
                 Err(e) => {
                     self.return_riding_notes(id, riding).await;
@@ -4137,6 +5697,7 @@ impl Hub {
                     own_work: false,
                     reply: None,
                     edits: None,
+                    trace: None,
                     seq: 0,
                 }];
                 tokio::spawn(self.clone().run_queued(id, agent, None, queued, held));
@@ -4192,6 +5753,7 @@ impl Hub {
                     own_work: false,
                     reply: None,
                     edits: None,
+                    trace: None,
                     seq: 0,
                 });
                 self.save_queue(id, &state).await;
@@ -4214,6 +5776,7 @@ impl Hub {
                 own_work: false,
                 reply: None,
                 edits: None,
+                trace: None,
                 seq: 0,
             };
             self.hold_steer(id, &mut state, &steer).await
@@ -4334,6 +5897,17 @@ impl Hub {
 
     /// Cancels the running turn; `by` says who did, for the log.
     pub async fn cancel(self: &Arc<Self>, id: Uuid, by: &str) {
+        // A cancel that can't reach the session's owner is made here, where it does nothing worse than nothing.
+        match self
+            .forward(id, || crate::handle::Call::Cancel { by: by.to_owned() })
+            .await
+        {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "cancelling at the session's owner")
+            }
+        }
         {
             let live = self.live(id);
             let mut state = live.state.lock().await;
@@ -4626,7 +6200,19 @@ impl Hub {
 
     /// Shows the user questions from the agent's `ask_user` tool, without the agent waiting: the answer reaches it
     /// as a notice.
-    pub async fn ask(&self, id: Uuid, questions: Value) -> Result<Uuid, String> {
+    pub async fn ask(self: &Arc<Self>, id: Uuid, questions: Value) -> Result<Uuid, String> {
+        let forwarded = self
+            .forward(id, || crate::handle::Call::Ask {
+                questions: questions.clone(),
+            })
+            .await
+            .map_err(crate::handle::question_refusal)?;
+        if let Some(key) = forwarded {
+            return key
+                .as_str()
+                .and_then(|k| k.parse().ok())
+                .ok_or_else(|| "the session's owner kept the question, but didn't say how".into());
+        }
         let params = crate::questions::elicitation(&questions, &id.to_string())?;
         let key = Uuid::new_v4();
         self.store
@@ -4647,7 +6233,22 @@ impl Hub {
     /// The agent takes back a question it asked with `ask_user` that no longer applies, saying why: it closes for the
     /// user, stops counting as waiting, and is kept out of the restart's restore; the chat says it was withdrawn. The
     /// agent is told nothing: it did this itself, and nothing answers it.
-    pub async fn withdraw_question(&self, id: Uuid, key: Uuid, reason: &str) -> Result<(), String> {
+    pub async fn withdraw_question(
+        self: &Arc<Self>,
+        id: Uuid,
+        key: Uuid,
+        reason: &str,
+    ) -> Result<(), String> {
+        let forwarded = self
+            .forward(id, || crate::handle::Call::WithdrawQuestion {
+                key,
+                reason: reason.to_owned(),
+            })
+            .await
+            .map_err(crate::handle::question_refusal)?;
+        if forwarded.is_some() {
+            return Ok(());
+        }
         let live = self.live(id);
         let open = |state: &LiveState| {
             state
@@ -4710,12 +6311,29 @@ impl Hub {
     /// caller to try again.
     pub async fn restore_questions(&self) -> sqlx::Result<()> {
         for (id, key, questions) in self.store.questions().await? {
-            match crate::questions::elicitation(&questions, &id.to_string()) {
-                Ok(params) => self.show_question(id, key, questions, params).await,
-                Err(e) => tracing::warn!(session = %id, error = %e, "restoring a question"),
-            }
+            self.restore_question(id, key, questions).await;
         }
         Ok(())
+    }
+
+    /// Shows one of session `id`'s unanswered questions again ([`Hub::restore_questions`]).
+    async fn restore_question(&self, id: Uuid, key: Uuid, questions: Value) {
+        // Shown already: by startup's restore, before the entry loaded what its session left on its first claim.
+        let shown = self
+            .live(id)
+            .state
+            .lock()
+            .await
+            .permissions
+            .values()
+            .any(|p| matches!(&p.asker, Asker::Tool { key: shown, .. } if *shown == key));
+        if shown {
+            return;
+        }
+        match crate::questions::elicitation(&questions, &id.to_string()) {
+            Ok(params) => self.show_question(id, key, questions, params).await,
+            Err(e) => tracing::warn!(session = %id, error = %e, "restoring a question"),
+        }
     }
 
     async fn show_question(&self, id: Uuid, key: Uuid, questions: Value, mut params: Value) {
@@ -4752,8 +6370,29 @@ impl Hub {
         );
     }
 
+    /// Whether a turn of session `id`'s is running: as this replica knows if it owns the session, or as the phase its
+    /// owner stored says if that's another replica (ADR 38): working, or waiting on a permission request its agent made
+    /// mid-turn.
     pub async fn turn_running(&self, id: Uuid) -> bool {
-        self.live(id).state.lock().await.turn_running
+        if !self.owns(id).await {
+            let elsewhere = match self.store.session_owner(id).await {
+                Ok(owner) => owner.is_some_and(|(replica, _)| Some(replica) != self.replica()),
+                Err(e) => {
+                    tracing::warn!(session = %id, error = %e, "finding the session's owner");
+                    false
+                }
+            };
+            if elsewhere {
+                return matches!(
+                    self.store.get_session(id).await,
+                    Ok(Some(row)) if matches!(row.phase, Phase::Working | Phase::Waiting)
+                );
+            }
+        }
+        match self.existing(id) {
+            Some(live) => live.state.lock().await.turn_running,
+            None => false,
+        }
     }
 
     /// Counts a turn the hub sent to `agent` as ended, if that is still the current agent. One that hit the usage
@@ -4921,6 +6560,17 @@ impl Hub {
     /// Moves a session's wait for its usage limit to end at `until`, e.g. now that its credential isn't limited any
     /// more; a session that isn't waiting is left alone.
     pub async fn move_limit(self: &Arc<Self>, id: Uuid, until: DateTime<Utc>) {
+        match self
+            .forward(id, || crate::handle::Call::MoveLimit { until })
+            .await
+        {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "moving a usage limit at the session's owner");
+                return;
+            }
+        }
         {
             let live = self.live(id);
             let mut state = live.state.lock().await;
@@ -4935,7 +6585,15 @@ impl Hub {
 
     /// Drops a session's wait for its usage limit, so the reset doesn't carry it on: e.g. one held after its autopilot
     /// run (ADR 32). What was queued stays queued for its next wake.
-    pub async fn drop_limit(&self, id: Uuid) {
+    pub async fn drop_limit(self: &Arc<Self>, id: Uuid) {
+        match self.forward(id, || crate::handle::Call::DropLimit).await {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "dropping a usage limit at the session's owner");
+                return;
+            }
+        }
         let live = self.live(id);
         let mut state = live.state.lock().await;
         if state.limited_until.take().is_some() {
@@ -4944,13 +6602,16 @@ impl Hub {
         }
     }
 
-    /// Carries the session on at `until`, unless its wait has ended or moved meanwhile.
+    /// Carries the session on at `until`, unless its wait has ended or moved meanwhile, or this replica no longer owns
+    /// the session (ADR 38): the replica that claimed it since loaded its wait, and carries it on itself.
     fn resume_at(self: &Arc<Self>, id: Uuid, until: DateTime<Utc>) {
         let hub = self.clone();
         tokio::spawn(async move {
             let wait = (until - hub.now()).to_std().unwrap_or_default();
             tokio::time::sleep(wait).await;
-            hub.resume_after_limit(id, until).await;
+            if hub.owns(id).await {
+                hub.resume_after_limit(id, until).await;
+            }
         });
     }
 
@@ -5043,11 +6704,32 @@ impl Hub {
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<()>>,
     {
-        self.park_if(id, false, suspend).await.map(|_| ())
+        self.park_if(id, false, suspend, || async { Ok(()) })
+            .await
+            .map(|_| ())
+    }
+
+    /// Parks a session like [`Hub::park`], or runs `parked` under the same transition lock if it's parked already: so
+    /// what `parked` does lands before a wake that comes meanwhile, as what `suspend` does when it parks the session.
+    pub async fn park_else<F, Fut, G, GFut>(
+        self: &Arc<Self>,
+        id: Uuid,
+        suspend: F,
+        parked: G,
+    ) -> Result<(), ParkError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<()>>,
+        G: FnOnce() -> GFut,
+        GFut: Future<Output = anyhow::Result<()>>,
+    {
+        self.park_if(id, false, suspend, parked).await.map(|_| ())
     }
 
     /// Parks a session like [`Hub::park`], but only if it's idle with nothing going on: no turn, nothing queued, no
-    /// open request, and its supervisor says none of the agent's commands are running. Checked under its transition
+    /// open request, its supervisor says none of the agent's commands are running, and no task in the agent's own
+    /// process (a Workflow, a background Agent) started within [`HOLDS_PARK_FOR`](crate::background::HOLDS_PARK_FOR) is running as far as its updates
+    /// tell. Checked under its transition
     /// lock; says whether it parked it.
     pub async fn park_quiet<F, Fut>(
         self: &Arc<Self>,
@@ -5058,18 +6740,21 @@ impl Hub {
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<()>>,
     {
-        self.park_if(id, true, suspend).await
+        self.park_if(id, true, suspend, || async { Ok(()) }).await
     }
 
-    async fn park_if<F, Fut>(
+    async fn park_if<F, Fut, G, GFut>(
         self: &Arc<Self>,
         id: Uuid,
         quiet: bool,
         suspend: F,
+        parked: G,
     ) -> Result<bool, ParkError>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<()>>,
+        G: FnOnce() -> GFut,
+        GFut: Future<Output = anyhow::Result<()>>,
     {
         let live = self.live(id);
         let _transition = live.transition.lock().await;
@@ -5080,7 +6765,10 @@ impl Hub {
             .map_err(anyhow::Error::from)?
         {
             Some(row) if row.phase() == Phase::Stopped => return Err(ParkError::Stopped),
-            Some(row) if row.phase() == Phase::Parked => return Ok(!quiet),
+            Some(row) if row.phase() == Phase::Parked => {
+                parked().await?;
+                return Ok(!quiet);
+            }
             Some(row) if quiet && row.phase() != Phase::Idle => return Ok(false),
             Some(_) => {}
             None => return Err(ParkError::Stopped),
@@ -5096,11 +6784,13 @@ impl Hub {
             }
             let busy = asks_for_agent(&state.queue)
                 || !state.permissions.is_empty()
-                || live.running_commands().is_none_or(|running| running > 0);
+                || live.running_commands().is_none_or(|running| running > 0)
+                || state.background.holds_park(Instant::now());
             if quiet && busy {
                 return Ok(false);
             }
             live.end_work(&mut state);
+            self.traces().agent_idle(id, "parked", None);
             (state.agent.take(), state.agent_session_id.take())
         };
         // Parked before the pod ends, so its supervisor's attempts to reconnect meanwhile are turned away. Unsaved, the
@@ -5118,12 +6808,23 @@ impl Hub {
         if let Some(agent) = agent {
             agent.close();
         }
+        // News told it once its agent was taken, before it was parked, found it neither up nor parked; its wake, which
+        // waits for this transition, goes ahead now that it is.
+        let news = {
+            let state = live.state.lock().await;
+            (!state.held_for_limit())
+                .then(|| news_waiting(&state.queue))
+                .flatten()
+        };
+        if let Some(why) = news {
+            self.wake_for_news(id, why);
+        }
         Ok(true)
     }
 
     /// Replaces a quiet session's pod (#28), and says whether it did. Under the session's transition lock, and only
     /// if it's idle with nothing going on (no turn, nothing queued, no open request, none of the agent's commands
-    /// known to be running), its agent stops getting work: what comes in meanwhile waits for the agent in the new
+    /// known to be running, no recent task in the agent's own process, as for [`Hub::park_quiet`]), its agent stops getting work: what comes in meanwhile waits for the agent in the new
     /// pod. Then `replace` ends the pod. If that fails, the agent is given back.
     pub async fn replace_pod<F, Fut>(self: &Arc<Self>, id: Uuid, replace: F) -> anyhow::Result<bool>
     where
@@ -5151,13 +6852,42 @@ impl Hub {
         .await
     }
 
+    /// The number this hub showed `ask_user` question `key` of session `id` under, while it's open.
+    pub(crate) async fn question_request(&self, id: Uuid, key: Uuid) -> Option<u64> {
+        let live = self.existing(id)?;
+        let state = live.state.lock().await;
+        state
+            .permissions
+            .iter()
+            .find_map(|(pid, p)| match &p.asker {
+                Asker::Tool { key: shown, .. } if *shown == key => Some(*pid),
+                _ => None,
+            })
+    }
+
+    /// Restarts the agent in its running turn, at the session's owner (ADR 38); why not, if it can't.
+    pub async fn restart_turn(self: &Arc<Self>, id: Uuid, notice: String) -> Result<(), String> {
+        let forwarded = self
+            .forward(id, || crate::handle::Call::RestartTurn {
+                notice: notice.clone(),
+            })
+            .await
+            .map_err(|e| e.message)?;
+        if forwarded.is_some() {
+            return Ok(());
+        }
+        self.restart_turn_here(id, notice)
+            .await
+            .map_err(str::to_owned)
+    }
+
     /// Restarts the agent in its pod in the middle of its turn, as its owner asks when it has gone quiet: one that has
     /// stopped answering may not take a cancel either. The agent loads the session again and is told `notice`; the
     /// turn's messages go to it again, as after a runtime restart, since it may not have taken them. Refused, with why,
     /// without a running turn, an agent whose supervisor restarts it, or a count from that supervisor of none of the
     /// agent's commands running: the supervisor stops only the agent's own process, and a command it leaves behind
     /// would go on beside the next agent.
-    pub async fn restart_turn(&self, id: Uuid, notice: String) -> Result<(), &'static str> {
+    async fn restart_turn_here(&self, id: Uuid, notice: String) -> Result<(), &'static str> {
         let live = self.live(id);
         let mut state = live.state.lock().await;
         if !state.turn_running {
@@ -5290,7 +7020,8 @@ impl Hub {
             let busy = state.turn_running
                 || asks_for_agent(&state.queue)
                 || !state.permissions.is_empty()
-                || live.running_commands().is_some_and(|running| running > 0);
+                || live.running_commands().is_some_and(|running| running > 0)
+                || state.background.holds_park(Instant::now());
             let unsettled = settled
                 && (live.running_commands() != Some(0)
                     || state
@@ -5349,7 +7080,8 @@ impl Hub {
                 let busy = state.turn_running
                     || asks_for_agent(&state.queue)
                     || !state.permissions.is_empty()
-                    || live.running_commands().is_some_and(|running| running > 0);
+                    || live.running_commands().is_some_and(|running| running > 0)
+                    || state.background.holds_park(Instant::now());
                 if busy || state.agent_session_id.is_none() {
                     return Ok(false);
                 }
@@ -5413,6 +7145,18 @@ impl Hub {
         }
     }
 
+    /// Runs `run` with the session as it is now, read under its egress lock, held until `run` ends: for work that
+    /// writes to its egress only sometimes, such as its Kubernetes access, which follows its grants whether it's acting
+    /// or not.
+    pub async fn with_egress<T, F, Fut>(&self, id: Uuid, run: F) -> anyhow::Result<T>
+    where
+        F: FnOnce(Option<SessionRow>) -> Fut,
+        Fut: Future<Output = anyhow::Result<T>>,
+    {
+        let (_egress, session) = self.store.lock_egress(id).await?;
+        run(session).await
+    }
+
     /// Applies the egress `spec` makes of the session as it is now, read under its egress lock: writes to a session's
     /// egress land one at a time, each with what it read, so the last to land reflects the current grants and phase.
     /// A session that isn't acting gets none, and `false` says so; waking applies its egress again.
@@ -5443,20 +7187,51 @@ impl Hub {
     /// landed.
     pub async fn release_egress(&self, id: Uuid, enforcer: &dyn Enforcer) -> anyhow::Result<()> {
         let (_egress, _) = self.store.lock_egress(id).await?;
-        let session = id.to_string();
-        enforcer
-            .release(&session, &crate::pods::pod_labels(&session))
-            .await
-            .map_err(|e| anyhow::anyhow!(e.to_string()))
+        release_egress(id, enforcer).await
     }
 
     /// Removes a stopped session's egress for good, once any apply already under way has landed.
     pub async fn remove_egress(&self, id: Uuid, enforcer: &dyn Enforcer) -> anyhow::Result<()> {
         let (_egress, _) = self.store.lock_egress(id).await?;
-        enforcer
-            .remove(&id.to_string())
+        remove_egress(id, enforcer).await
+    }
+
+    /// Runs `f` on a session while it's parked, under its transition lock and its egress lock, with the egress lock
+    /// for `f` to write its egress under. Like [`Hub::while_parked`], but it holds across replicas too: a wake on any
+    /// replica takes the egress lock to leave parked ([`Hub::wake_if_checked`]), so it waits for `f`, and what it puts
+    /// back can't be undone by a sweep that read the session as parked.
+    pub async fn while_parked_held<T, F, Fut>(&self, id: Uuid, f: F) -> anyhow::Result<Option<T>>
+    where
+        F: FnOnce(SessionRow, HeldEgress) -> Fut,
+        Fut: Future<Output = anyhow::Result<T>>,
+    {
+        self.while_so_held(id, |row| row.phase() == Phase::Parked, f)
             .await
-            .map_err(|e| anyhow::anyhow!(e.to_string()))
+    }
+
+    /// Runs `f` like [`Hub::while_so`], under the session's egress lock too, if `holds` says so of its row read under
+    /// that lock: for sweeps that act on a session that isn't acting (#71, #455), which a wake on any replica waits for
+    /// (see [`Hub::while_parked_held`]). `f` writes the session's egress through the [`HeldEgress`] it's given: taking
+    /// the egress lock again, as [`Hub::remove_egress`] does, would wait for itself.
+    pub async fn while_so_held<P, T, F, Fut>(
+        &self,
+        id: Uuid,
+        holds: P,
+        f: F,
+    ) -> anyhow::Result<Option<T>>
+    where
+        P: FnOnce(&SessionRow) -> bool,
+        F: FnOnce(SessionRow, HeldEgress) -> Fut,
+        Fut: Future<Output = anyhow::Result<T>>,
+    {
+        let live = self.live(id);
+        let _transition = live.transition.lock().await;
+        // Held here, not by what `f` is given, so it's held until `f` ends whether or not `f` keeps that.
+        let (_egress, row) = self.store.lock_egress(id).await?;
+        match row {
+            Some(row) if holds(&row) => f(row, HeldEgress { id }).await.map(Some),
+            _ => Ok(None),
+        }
     }
 
     /// Runs `f` on a session while it's parked, under its transition lock, so it doesn't wake meanwhile; nothing if it
@@ -5534,15 +7309,16 @@ impl Hub {
     {
         let live = self.live(id);
         let _transition = live.transition.lock().await;
-        let parked = self
-            .store
-            .get_session(id)
-            .await?
-            .is_some_and(|row| row.phase() == Phase::Parked && may(&row));
+        // Decided and left parked under its egress lock: a sweep on another replica that read it as parked under that
+        // lock ([`Hub::while_so_held`]), such as archiving, is done before `may` and `check` see it, and one after sees
+        // it isn't parked.
+        let (egress, row) = self.store.lock_egress(id).await?;
+        let parked = row.is_some_and(|row| row.phase() == Phase::Parked && may(&row));
         if !parked || !check().await? {
             return Ok(());
         }
         self.save_phase(id, Phase::Starting).await?;
+        drop(egress);
         if let Err(e) = place().await {
             self.set_phase(id, Phase::Parked).await;
             return Err(e);
@@ -5551,12 +7327,29 @@ impl Hub {
     }
 
     /// Stops a session for good; errs if that couldn't be saved, when it would still look active to the next startup.
-    pub async fn stop(&self, id: Uuid) -> sqlx::Result<()> {
+    pub async fn stop(self: &Arc<Self>, id: Uuid) -> sqlx::Result<()> {
+        // Stopped where the session lives (ADR 38), so its owner's queue and lease aren't written over from here.
+        match self.forward(id, || crate::handle::Call::Stop).await {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(e) => {
+                return Err(sqlx::Error::Protocol(format!(
+                    "stopping the session at its owner: {}",
+                    e.message
+                )));
+            }
+        }
+        self.stop_here(id).await
+    }
+
+    /// [`Hub::stop`] on this replica, which owns the session.
+    pub(crate) async fn stop_here(&self, id: Uuid) -> sqlx::Result<()> {
         let (agent, queued) = {
             let live = self.live(id);
             let mut state = live.state.lock().await;
             state.stopped = true;
             live.end_work(&mut state);
+            self.traces().agent_idle(id, "stopped", None);
             let queued = std::mem::take(&mut state.queue);
             state.in_flight.clear();
             self.save_queue(id, &state).await;
@@ -5573,6 +7366,39 @@ impl Hub {
         }
         self.save_phase(id, Phase::Stopped).await
     }
+}
+
+/// Writes of a session's egress for a sweep that holds its egress lock ([`Hub::while_so_held`]), which only that
+/// gives.
+pub struct HeldEgress {
+    id: Uuid,
+}
+
+impl HeldEgress {
+    /// Denies the session's pod all egress but its link to the runtime.
+    pub async fn release(&self, enforcer: &dyn Enforcer) -> anyhow::Result<()> {
+        release_egress(self.id, enforcer).await
+    }
+
+    /// Removes the session's egress for good.
+    pub async fn remove(&self, enforcer: &dyn Enforcer) -> anyhow::Result<()> {
+        remove_egress(self.id, enforcer).await
+    }
+}
+
+async fn release_egress(id: Uuid, enforcer: &dyn Enforcer) -> anyhow::Result<()> {
+    let session = id.to_string();
+    enforcer
+        .release(&session, &crate::pods::pod_labels(&session))
+        .await
+        .map_err(|e| anyhow::anyhow!(e.to_string()))
+}
+
+async fn remove_egress(id: Uuid, enforcer: &dyn Enforcer) -> anyhow::Result<()> {
+    enforcer
+        .remove(&id.to_string())
+        .await
+        .map_err(|e| anyhow::anyhow!(e.to_string()))
 }
 
 /// The id the UI gave a message it sent (`_meta.sloppod.messageId`), if it gave one.
@@ -5676,8 +7502,7 @@ fn tools_arrived(new: &[String]) -> Option<String> {
         [rest @ .., last] => format!("the {} and {last} MCP servers are", rest.join(", ")),
     };
     Some(format!(
-        "sloppod: your new tools are here: {names} now available to you, from the grants you were given. Carry on \
-         with what you needed them for."
+        "sloppod: from the grants you were given, {names} now available. Carry on with what you needed them for."
     ))
 }
 
@@ -5845,4 +7670,12 @@ fn holds_for(state: &LiveState, agent: &Arc<AgentConn>) -> bool {
         .limit_pending
         .as_ref()
         .is_some_and(|a| Arc::ptr_eq(a, agent))
+}
+
+/// Where an entry starts numbering its permission requests and questions: at random, so a number one entry gave a UI
+/// names no request of another's, on another replica or after this one dropped the session (ADR 38). An answer that
+/// reaches the session's new owner with its old owner's number then finds nothing, and the UI is sent the request
+/// again under the new number. Below 2^52, so it stays a whole number in JavaScript too.
+fn first_permission() -> u64 {
+    (Uuid::new_v4().as_u128() as u64) >> 12
 }

@@ -7,7 +7,7 @@
 // input, `{file}` is the path of the first `file://` link in the scripted message, as the agent's adapter rendered an
 // attached file (left as it is when there's none). With
 // `"hold": true`, the first answer to the script is held until `POST /e2e/release`; `GET /e2e/held` says how many
-// answers are held. A tool is
+// answers are held, and their ids (`ids`), which stay unique across releases. A tool is
 // named as Claude Code knows it or by its MCP name alone (`spawn_session` for `mcp__sloppod__spawn_session`).
 // Anything else, such as Claude Code's own side requests, gets a short answer; its auto-mode classifier is told
 // that nothing is blocked. It also fakes the little of GitHub's REST API the runtime needs to wait on a webhook event and
@@ -112,8 +112,10 @@ function pick(script, step, tools, searched, result, messages, file) {
 }
 
 let count = 0;
-/// Answers held back, each a function that sends it.
+/// Answers held back, each `{id, send, gone}`: its id, the function that sends it, and whether its caller hung up
+/// meanwhile (a runtime replica killed mid-turn), which `held` doesn't count and `release` skips.
 let held = [];
+let holds = 0;
 
 function message(body, reply) {
   const id = `msg_mock_${++count}`;
@@ -153,11 +155,14 @@ function stream(res, msg) {
 
 // A fake of GitHub's REST API under `/github`, for the runtime's GitHub App calls when it's pointed here
 // (`SLOPPOD_GITHUB_API`): one installation, on the repository `e2e/repo`, whose App subscribes to a few webhook events,
-// and one user, whose token reaches the same repository (`/user` and `/user/repos`). Enough for a session to be granted
-// the repository and wait on its events, and to propose a pull request from any branch: each is one commit adding
-// `e2e.txt` on `main`, and `POST /e2e/push` moves every branch but `main` to a new commit. Nothing a session pod reads.
+// and one user, whose token reaches the same repository (`/user` and `/user/repos`). Enough for a session to be
+// granted the repository and wait on its events, to file issues, and to propose a pull request from any branch:
+// each is one commit adding `e2e.txt` on `main`, and `POST /e2e/push` moves every branch but `main` to a new commit.
+// Nothing a session pod reads.
 const GITHUB_REPO = "e2e/repo";
 let pushes = 0;
+/// Issues filed, which `GET /e2e/issues` says, so a proposal carried out twice shows.
+let filed = 0;
 const MAIN_SHA = "a".repeat(40);
 const branchSha = (branch) => (branch === "main" ? MAIN_SHA : `${"b".repeat(32)}${String(pushes).padStart(8, "0")}`);
 const sha = (ref) => (/^[0-9a-f]{40}$/.test(ref) ? ref : branchSha(ref));
@@ -174,15 +179,27 @@ function github(method, path, accept) {
     return [{ full_name: GITHUB_REPO, private: true, permissions: { push: true } }];
   }
   if (method === "POST" && route === "/app/installations/1/access_tokens") {
-    return { token: "e2e-installation-token", expires_at: new Date(Date.now() + 3600_000).toISOString() };
+    // The token the runtime mints and hands the installer's Job for its mise calls, which go to the real GitHub: the
+    // one the cluster was given (`GITHUB_TOKEN`, which dev/e2e.sh passes from its own environment — CI's own, so those
+    // calls carry a token instead of sharing the anonymous rate limit), or this placeholder, which GitHub refuses. A
+    // cluster given none leaves the App unmade until after the repository's tools are installed.
+    return {
+      token: process.env.MOCK_GITHUB_TOKEN || "e2e-installation-token",
+      expires_at: new Date(Date.now() + 3600_000).toISOString(),
+    };
   }
   if (method === "GET" && route === "/installation/repositories") {
     return { total_count: 1, repositories: [{ full_name: GITHUB_REPO, private: true }] };
   }
   const repo = `/repos/${GITHUB_REPO}`;
+  if (method === "POST" && route === `${repo}/issues`) {
+    filed++;
+    return { number: 100 + filed, html_url: `https://github.com/${GITHUB_REPO}/issues/${100 + filed}` };
+  }
   if (method !== "GET" || !route.startsWith(repo)) return null;
   const rest = decodeURIComponent(route.slice(repo.length));
   if (rest === "/installation") return installation;
+  if (rest === "/labels") return [];
   if (rest === "") return { full_name: GITHUB_REPO, default_branch: "main", private: true };
   if (rest.startsWith("/branches/")) {
     const name = rest.slice("/branches/".length);
@@ -284,11 +301,16 @@ http
       }
       if (path === "/e2e/held" || path === "/e2e/release") {
         if (path === "/e2e/release" && req.method === "POST") {
-          held.forEach((send) => send());
+          held.forEach((h) => h.gone || h.send());
           held = [];
         }
         res.writeHead(200, { "content-type": "application/json" });
-        return res.end(JSON.stringify({ held: held.length }));
+        const live = held.filter((h) => !h.gone);
+        return res.end(JSON.stringify({ held: live.length, ids: live.map((h) => h.id) }));
+      }
+      if (path === "/e2e/issues") {
+        res.writeHead(200, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ filed }));
       }
       if (path === "/e2e/push" && req.method === "POST") {
         pushes++;
@@ -325,7 +347,10 @@ http
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(msg));
       };
-      reply.hold ? held.push(send) : send();
+      if (!reply.hold) return send();
+      const h = { id: ++holds, send, gone: false };
+      res.on("close", () => (h.gone = !res.writableEnded));
+      held.push(h);
     });
   })
   .listen(Number(process.env.PORT || 8000), () =>

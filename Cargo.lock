@@ -4157,6 +4157,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "sloppod-autopilot"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "opentelemetry",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sloppod-accounts",
+ "sloppod-base",
+ "sloppod-board",
+ "sloppod-contracts",
+ "sloppod-db",
+ "sloppod-github",
+ "sloppod-lifecycle",
+ "sloppod-observe",
+ "sloppod-proposals",
+ "sloppod-protocol",
+ "sloppod-provisions",
+ "sloppod-session",
+ "sloppod-state",
+ "sloppod-work",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "sloppod-base"
 version = "0.1.1"
 dependencies = [
@@ -4174,6 +4205,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
+ "sha2 0.11.1",
  "sloppod-contracts",
  "sloppod-protocol",
  "sqlx",
@@ -4252,6 +4284,7 @@ dependencies = [
  "axum",
  "chrono",
  "chrono-tz",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
@@ -4274,9 +4307,11 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "rcgen",
+ "regex",
  "serde",
  "serde_json",
  "sloppod-contracts",
+ "tokio",
  "uuid",
 ]
 
@@ -4345,6 +4380,7 @@ dependencies = [
 name = "sloppod-observe"
 version = "0.1.1"
 dependencies = [
+ "anyhow",
  "axum",
  "chrono",
  "clap",
@@ -4360,6 +4396,7 @@ dependencies = [
  "sloppod-protocol",
  "sqlx",
  "tokio",
+ "tower",
  "tracing",
  "url",
  "uuid",
@@ -4484,6 +4521,7 @@ dependencies = [
  "serde_norway",
  "sha2 0.11.1",
  "sloppod-accounts",
+ "sloppod-autopilot",
  "sloppod-base",
  "sloppod-board",
  "sloppod-contracts",
@@ -4502,6 +4540,7 @@ dependencies = [
  "tar",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.30.0",
  "tonic",
  "tonic-prost",
@@ -4524,6 +4563,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "opentelemetry",
+ "opentelemetry_sdk",
  "serde",
  "serde_json",
  "sloppod-accounts",
@@ -4578,13 +4618,16 @@ dependencies = [
  "base64 0.23.1",
  "clap",
  "futures",
+ "rcgen",
  "reqwest",
  "rustix",
  "rustls",
  "serde_json",
+ "serde_norway",
  "sloppod-contracts",
  "sloppod-protocol",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.30.0",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
@@ -4598,6 +4641,7 @@ version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "base64 0.23.1",
  "chrono",
  "serde",

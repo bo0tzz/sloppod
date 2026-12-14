@@ -761,7 +761,7 @@ const HIGHLIGHT_LIMIT: usize = 2000;
 fn highlight_tool() -> Value {
     json!({
         "name": HIGHLIGHT,
-        "description": "Put something in front of the user that would otherwise get lost, that they'd want to find again without reading the whole conversation: something they have to do that isn't a decision and nothing else shows them, a serious finding they didn't ask about, or the answer to what they asked once other work has buried it (in a session about one thing, your last reply is the answer). It shows in the chat where you call it, as a highlighted card like a message of yours, so don't also write its content in a reply: a reply around it adds only what isn't in it. It's also in the session's \"for you\" list, where each stays until they mark it seen, and the session counts as waiting on them meanwhile. Marking one seen starts no turn; you hear which of your highlights were marked seen with your next turn. Read out of context: say what it answers, lead with the conclusion, keep it to a few lines, link what it refers to. Highlight each thing once; if it changes, highlight the new state. Not for progress, plans, a summary of finished work, or a proposal or question, which waits in their list by itself (not even to say the work is ready for review).",
+        "description": "Put something in front of the user that would otherwise get lost, that they'd want to find again without reading the whole conversation: something they have to do that isn't a decision and nothing else shows them, a serious finding they didn't ask about (a security hole, a leaked secret: highlight it, don't only mention it in a reply), or the answer to what they asked once other work has buried it (in a session about one thing, your last reply is the answer). It shows in the chat where you call it, as a highlighted card like a message of yours, so don't also write its content in a reply: a reply around it adds only what isn't in it. It's also in the session's \"for you\" list, where each stays until they mark it seen, and the session counts as waiting on them meanwhile. Marking one seen starts no turn; you hear which of your highlights were marked seen with your next turn. Read out of context: say what it answers, lead with the conclusion, keep it to a few lines, link what it refers to. Highlight each thing once; if it changes, highlight the new state. Not for progress, plans, a summary of finished work, or a proposal or question, which waits in their list by itself (not even to say the work is ready for review).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -968,16 +968,39 @@ async fn call(
     agent: Option<&SpanContext>,
     params: &Value,
 ) -> Value {
+    let started = std::time::Instant::now();
     let name = params["name"].as_str().unwrap_or_default();
     let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
-    let row = match session_kind(state, session).await {
-        Ok(row) => row,
-        Err(e) => return text(e.message, true),
+    // A name the session wasn't given is counted as `other`, so names an agent makes up can't grow the count's series.
+    let (counted, outcome, reply) = match session_kind(state, session).await {
+        Err(e) => ("other", "no_session", text(e.message, true)),
+        Ok(row) if !tools(state, &row).await.iter().any(|t| t["name"] == name) => (
+            "other",
+            "unlisted",
+            text(format!("{name} isn't one of this session's tools"), true),
+        ),
+        Ok(row) => match run(state, session, agent, &row, name, arguments).await {
+            Ok(message) => (name, "ok", text(message, false)),
+            Err(e) => (name, "error", text(e, true)),
+        },
     };
-    if !tools(state, &row).await.iter().any(|t| t["name"] == name) {
-        return text(format!("{name} isn't one of this session's tools"), true);
-    }
-    let result = match name {
+    state.events.emit(
+        session,
+        crate::events::tool_called(counted, outcome, started.elapsed()),
+    );
+    reply
+}
+
+/// Runs `name`, one of the session's tools.
+async fn run(
+    state: &AppState,
+    session: Uuid,
+    agent: Option<&SpanContext>,
+    row: &db::SessionRow,
+    name: &str,
+    arguments: Value,
+) -> Result<String, String> {
+    match name {
         "submit_review" => reviews::submit(state, session, &arguments).await,
         "request_review" => reviews::request(state, session, &arguments).await,
         "ask_user" => ask_user(state, session, &arguments).await,
@@ -985,10 +1008,10 @@ async fn call(
         RETRACT_HIGHLIGHT => retract_highlight(state, session, &arguments).await,
         COPY_TO_CLIPBOARD => copy_to_clipboard(&arguments),
         RETRACT_CLIPBOARD => retract_clipboard(state, session, &arguments).await,
-        SHOW_USER => show_user(state, &row, &arguments).await,
+        SHOW_USER => show_user(state, row, &arguments).await,
         RETRACT_SHOWN => retract_shown(state, session, &arguments).await,
         WITHDRAW_QUESTION => withdraw_question(state, session, &arguments).await,
-        crate::secrets::REQUEST => crate::secrets::request(state, &row, &arguments).await,
+        crate::secrets::REQUEST => crate::secrets::request(state, row, &arguments).await,
         crate::secrets::WITHDRAW => crate::secrets::withdraw(state, session, &arguments).await,
         NAME_SESSION => name_session(state, session, &arguments).await,
         SET_STATUS => set_status(state, session, &arguments).await,
@@ -996,7 +1019,7 @@ async fn call(
         crate::autopilot::digest::WRITE => {
             crate::autopilot::digest::write(&state.db, session, &arguments).await
         }
-        ADD_TAG | REMOVE_TAG => tag_session(state, &row, agent, name, &arguments).await,
+        ADD_TAG | REMOVE_TAG => tag_session(state, row, agent, name, &arguments).await,
         LIST_GRANTS => list_grants_text(state, session).await,
         "get_proposal" => get_proposal(state, session, &arguments).await,
         "withdraw_proposal" => withdraw_proposal(state, session, &arguments).await,
@@ -1005,33 +1028,28 @@ async fn call(
         "message_session" => subsessions::message(state, session, &arguments).await,
         "park_session" => subsessions::park(state, session, &arguments).await,
         history::LIST | history::SEARCH | history::READ => {
-            history::call(&state.db, state.semantic.as_deref(), &row, name, &arguments).await
+            history::call(&state.db, state.semantic.as_deref(), row, name, &arguments).await
         }
         work::agent::UPDATE if work::agent::adds_unattended(&arguments) => {
-            add_unattended(state, session, agent, &row, &arguments).await
+            add_unattended(state, session, agent, row, &arguments).await
         }
         work::agent::LIST | work::agent::UPDATE => {
             let result = work::agent::call(&state.db, &row.context(), name, &arguments).await;
             if result.is_ok()
                 && let Some(item) = work::agent::linked_itself(&row.context(), &arguments)
-                && let Err(e) =
-                    crate::board::session_linked(&state.db, &state.hub, &row, item).await
+                && let Err(e) = crate::board::session_linked(&state.db, &state.hub, row, item).await
             {
                 tracing::warn!(%session, error = ?e, "posting a session's item on the board");
             }
             result
         }
         crate::waits::WAIT_FOR | crate::waits::STOP_WAITING | crate::waits::LIST_WAITS => {
-            crate::waits::call(state, &row, name, &arguments).await
+            crate::waits::call(state, row, name, &arguments).await
         }
         crate::board::POST_PLAN | crate::board::WITHDRAW_PLAN | crate::board::SEARCH_BOARD => {
-            crate::board::call(&state.db, &state.hub, &row, name, &arguments).await
+            crate::board::call(&state.db, &state.hub, row, name, &arguments).await
         }
         _ => propose(state, session, agent, name, arguments).await,
-    };
-    match result {
-        Ok(message) => text(message, false),
-        Err(e) => text(e, true),
     }
 }
 
@@ -1316,7 +1334,8 @@ async fn list_grants_text(state: &AppState, session: Uuid) -> Result<String, Str
                 _ => crate::grants::requestable_lines(
                     &state.db,
                     &state.credentials,
-                    &state.config.direct_hosts,
+                    &sloppod_observe::config::PACKAGE_HOSTS,
+                    &state.kube_access,
                     &row.context(),
                 )
                 .await
@@ -1333,6 +1352,17 @@ async fn list_grants_text(state: &AppState, session: Uuid) -> Result<String, Str
                 }
             };
             let mut grants = grant_lines(&row.to_api().grants);
+            for grant in &row.context().grants {
+                if grant.capability == sloppod_contracts::capability::KUBE
+                    && !state.kube_access.as_approved(&grant.params)
+                {
+                    grants.push(format!(
+                        "- Suspended: the Kubernetes access at level {} gives nothing now, since its level's rules changed \
+                         after it was approved. Ask for it again with `request_grant` if it's still needed.",
+                        grant.param("level").unwrap_or_default()
+                    ));
+                }
+            }
             if !owner_hosts.is_empty() {
                 grants.push(format!(
                     "- The user lets all their sessions reach these hosts directly, as with `host`: {}.",
@@ -1742,6 +1772,7 @@ mod tests {
             review_session_id: None,
             summary: Some("Open a pull request on o/r".into()),
             version: None,
+            progress: None,
         };
         assert_eq!(
             proposal_text(&proposal),

@@ -348,18 +348,19 @@ pub async fn pod_gone(state: &AppState, id: Uuid) -> anyhow::Result<bool> {
         .map_err(|e| anyhow::anyhow!(e.to_string()))
 }
 
-/// Removes a parked session's egress policy once its pod is gone, and records it, all under its transition lock: a
-/// wake waits for it, and so can't have its newly applied policy removed. Says whether it released it.
+/// Removes a parked session's egress policy once its pod is gone, and records it, all under its transition and egress
+/// locks: a wake on any replica waits for it, and so can't have its newly applied policy removed. Says whether it
+/// released it.
 async fn release_parked(state: &AppState, id: Uuid) -> anyhow::Result<bool> {
     let released = state
         .hub
-        .while_parked(id, || async {
+        .while_parked_held(id, |_, egress| async move {
             // Its pod may run on for a while after it's told to stop; the fence holds until it's gone.
             // Asked of the cluster, not a cache that may not have caught up (e.g. just after a restart).
             if !pod_gone(state, id).await? {
                 return Ok(false);
             }
-            state.hub.remove_egress(id, &*state.enforcer).await?;
+            egress.remove(&*state.enforcer).await?;
             db::set_released(&state.db, id, true).await?;
             Ok(true)
         })
@@ -407,16 +408,20 @@ pub async fn purge_stopped(state: &AppState) {
         |session, _| async move {
             // A failure leaves it begun, so the next sweep tries again at once.
             let purged = async {
-                lifecycle::remove_session(state, &session).await?;
+                if !lifecycle::remove_session(state, &session).await? {
+                    return anyhow::Ok(false);
+                }
                 // Its disk use goes with it, in the same update: nothing of it counts towards what sessions use.
                 db::finish_volume_removal(&state.db, session.id).await?;
-                anyhow::Ok(())
+                anyhow::Ok(true)
             }
             .await;
             match purged {
-                Ok(()) => {
+                Ok(true) => {
                     tracing::info!(session = %session.id, "removed a stopped session's volume")
                 }
+                // Its pod is still going, fenced in; the next sweep finishes it.
+                Ok(false) => {}
                 Err(e) => {
                     tracing::warn!(session = %session.id, error = %e, "purging a stopped session")
                 }
@@ -592,7 +597,7 @@ mod tests {
             resizing: false,
         };
         let mut parked = db::SessionRow::for_test(Uuid::new_v4(), "dev");
-        parked.phase = "parked".into();
+        parked.phase = Phase::Parked;
         let mut reviewer = db::SessionRow::for_test(Uuid::new_v4(), "dev");
         reviewer.kind = sloppod_protocol::api::SessionKind::Review;
         let mut deleted = db::SessionRow::for_test(Uuid::new_v4(), "dev");

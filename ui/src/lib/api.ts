@@ -1,4 +1,5 @@
 import type { Attachment } from './images.ts';
+import { newTraceparent } from './trace.ts';
 
 export type Phase = 'starting' | 'idle' | 'working' | 'waiting' | 'disconnected' | 'parked' | 'stopped';
 
@@ -210,6 +211,8 @@ export type ShownFile = {
   read_at: string;
   /** Whether a copy is kept for while the session is parked. */
   kept: boolean;
+  /** Whether the last open found it gone from the running pod and served its copy, as of `read_at`. */
+  gone: boolean;
   /** Whether the files host shows it (an image, SVG, HTML, PDF or text) rather than sending it as an attachment: only those open in the pane. */
   pane: boolean;
   created_at: string;
@@ -260,6 +263,10 @@ export type Wait = {
   created_at: string;
   /** A wasm module of the agent's the runtime runs every so often, which ends the wait once a run says to wake. */
   check?: WaitCheck;
+  /** A sloppod commit that also ends it, once the runtime's build has it in its history (a deploy brings it). */
+  deployed?: string;
+  /** A pull request whose checks end the wait once they've all finished (`done`), or at the first failure (`failed`). */
+  pull?: { repo: string; number: number; checks: 'done' | 'failed'; head?: string; set_on?: string; passed_at?: string; passed_checks?: string };
 };
 
 export type WaitCheck = {
@@ -333,7 +340,12 @@ export type NewSession = {
   work_item?: string;
   /** Images sent with the first message; with any, `prompt` may be empty. */
   images?: Attachment[];
+  /** Files uploaded for the first message (`api.uploadFile` without a session), by id; with any, `prompt` may be empty. */
+  uploads?: string[];
 };
+
+/** A file uploaded for a message to link to, and where it will be in the session's pod. */
+export type Upload = { id: string; name: string; path: string; mimeType: string; size: number };
 
 /** One grant of a starting set: a built-in offered, `repo` with its repository, or one of the user's own capabilities by name. */
 export type StartingGrant = {
@@ -355,6 +367,8 @@ export type StartingSet = {
   capabilities: string[];
   /** The built-ins the user can choose from, those suggested among them. */
   offered: string[];
+  /** Why there's no repository: listing the GitHub App's repositories failed. */
+  repos_error?: string;
 };
 
 export type Grant = {
@@ -366,6 +380,8 @@ export type Grant = {
   created_at?: string;
   /** When it runs out; it stops counting then. */
   expires_at?: string;
+  /** For a grant that runs out once idle (`web:read`): each use moves `expires_at` this many seconds on. */
+  idle_for?: number;
 };
 
 /** A change to one of a session's grants: when it runs out (`null`: never), narrowing it, or the accounts a model grant
@@ -392,7 +408,8 @@ export type BoardPlan = { id: string; text: string; paths: string[]; branch: str
 export type Board = { repo: string; sessions: BoardSession[] };
 
 /** One of the user's work graphs (ADR 30). */
-export type WorkGraph = { id: string; name: string; created_at: string };
+/** `inbox_id` and `inbox_waiting` (#611) come with the list of graphs, once the sweep has made an Inbox. */
+export type WorkGraph = { id: string; name: string; created_at: string; inbox_id?: string; inbox_waiting?: number };
 /** What a `work` grant lets a session do with its graph. */
 export type WorkLevel = 'read' | 'track' | 'plan';
 
@@ -707,7 +724,8 @@ export type MergePayload = {
 };
 /** `branches: 'named'`: the session names its own branches there, each granted by a person (ADR 2, 2026-12-10). */
 export type RepoGrantPayload = { repo: string; reason: string; branch: string; branches?: 'session' | 'named' };
-export type IssueDraft = { title: string; body: string; labels: string[] };
+/** `work`, where it goes in a work graph once filed, is the session's and kept as it is through edits. */
+export type IssueDraft = { title: string; body: string; labels: string[]; work?: Record<string, unknown> };
 export type IssuesPayload = { repo: string; issues: IssueDraft[] };
 /** An update to an issue, or to a pull request: a pull request's `close` is just `true`, and it can be marked `ready`. */
 export type IssueUpdate = {
@@ -766,6 +784,8 @@ export type Proposal = {
   /** A digest of its payload, which changes as an undecided proposal follows its branch; an approval sends it back as
    * `seen`, so it applies only to the proposal as it was shown. */
   version?: string;
+  /** What carrying out an approved proposal waits on, while it does: when it said so, and about when it gives up. */
+  progress?: { note: string; at?: string; until?: string };
 };
 
 /** A proposal on the dashboard, with its latest review round's verdict (ADR 24), absent while the round runs. */
@@ -860,7 +880,7 @@ export type OwnerHost = {
   added_at: string;
 };
 
-/** The hosts sessions reach directly besides their own `host` grants: the deployment's package hosts, which sessions
+/** The hosts sessions reach directly besides their own `host` grants: the built-in package hosts, which sessions
  * with `packages` reach, and the user's own, which all their sessions reach. */
 export type DirectHosts = { packages: string[]; own: OwnerHost[] };
 
@@ -1031,6 +1051,20 @@ export type OfferedServer = {
   headers: string[];
 };
 
+/** What the deployment offers of `kube` (ADR 2): its levels, where they may be granted, and how long one that writes runs. */
+export type KubeOffer = {
+  /** In the order offered; `unavailable` says why one can't be granted now, `writes` whether one that can writes. */
+  levels: { name: string; cluster_role: string; writes?: boolean; unavailable?: string }[];
+  /** Those listed and those the selector matches now. */
+  namespaces: string[];
+  cluster: boolean;
+  max_write_hours: number;
+};
+/** A `kube` grant's params: a level, and the namespaces it's in or `cluster: true`. */
+export type KubeParams = { level: string; namespaces?: string[]; cluster?: boolean; checked?: string };
+/** A `kube` grant checked but not made. */
+/** `checked` is what it was checked as: given with the grant, the runtime refuses it (409) if that changed since. */
+export type KubeCheck = { description: string; writes: boolean; sensitive: boolean; warnings: string[]; checked: string };
 export type AddOfferedServer = { reference: string; name: string; description: string; credential_id?: string };
 
 export type NewCredential = {
@@ -1078,6 +1112,12 @@ export type QuotaWindow = {
   utilization: number | null;
   resets_at: string | null;
   status: QuotaStatus;
+  /** When the window started: its reset less its length, unless it started over before its reset. */
+  started_at?: string | null;
+  /** How much of it would be used at its reset at the pace since it started: over 1 when it runs out before. */
+  projected?: number | null;
+  /** When it runs out at that pace, if that's before its reset. */
+  runs_out_at?: string | null;
 };
 
 /** Defaults for new sessions. `models` is what the agent offered most recently; empty before the first session. */
@@ -1151,7 +1191,7 @@ async function failure(response: Response): Promise<ApiError> {
 async function imageLink(url: string): Promise<Blob | null> {
   const response = await fetch('/api/v1/image-link', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', traceparent: newTraceparent() },
     body: JSON.stringify({ url }),
   });
   if (!response.ok) {
@@ -1162,10 +1202,48 @@ async function imageLink(url: string): Promise<Blob | null> {
   return response.blob();
 }
 
+/**
+ * Uploads a file to a session, or for the first message of one about to start (`session` null). Through
+ * XMLHttpRequest, since fetch doesn't report how much of a body is sent.
+ */
+function uploadFile(
+  session: string | null,
+  file: File,
+  onProgress?: (sent: number) => void,
+  signal?: AbortSignal,
+): Promise<Upload> {
+  const path = session ? `/sessions/${encodeURIComponent(session)}/uploads` : '/uploads';
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open('POST', `/api/v1${path}?name=${encodeURIComponent(file.name)}`);
+    request.setRequestHeader('content-type', file.type || 'application/octet-stream');
+    request.upload.onprogress = (event) => onProgress?.(event.loaded);
+    request.onerror = () => reject(new Error("the upload didn't get through"));
+    request.onabort = () => reject(new Error('the upload was cancelled'));
+    signal?.addEventListener('abort', () => request.abort(), { once: true });
+    request.onload = () => {
+      if (request.status >= 200 && request.status < 300) {
+        try {
+          resolve(JSON.parse(request.responseText) as Upload);
+        } catch {
+          reject(new Error("the runtime's answer wasn't an upload"));
+        }
+        return;
+      }
+      const response = new Response(request.responseText, { status: request.status, statusText: request.statusText });
+      failure(response).then(reject, reject);
+    };
+    request.send(file);
+  });
+}
+
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   const response = await fetch(`/api/v1${path}`, {
     method,
-    headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+    headers: {
+      traceparent: newTraceparent(),
+      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+    },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!response.ok) throw await failure(response);
@@ -1177,6 +1255,7 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 
 export const api = {
   imageLink,
+  uploadFile,
   listSessions: () => call<Session[]>('GET', '/sessions'),
   /** The user is here now; says when their visit before this one ended. */
   seen: () => call<{ last_visit: string | null }>('POST', '/me/seen', {}),
@@ -1197,6 +1276,10 @@ export const api = {
     call<{ authorize_url: string }>('POST', `/capabilities/${encodeURIComponent(id)}/oauth`, body),
   listOfferedServers: () => call<OfferedServer[]>('GET', '/capabilities/offered'),
   addOfferedServer: (body: AddOfferedServer) => call<Definition>('POST', '/capabilities/offered', body),
+  /** `null` where the deployment doesn't offer Kubernetes access. */
+  getKubeOffer: () => call<KubeOffer | null>('GET', '/kube'),
+  /** What a `kube` grant would reach and its warnings, before it's made; refused as granting it would be. */
+  checkKube: (params: KubeParams) => call<KubeCheck>('POST', '/kube/check', params),
   /** Renames it (the agent doesn't rename it after this), or pins or unpins it. */
   updateSession: (id: string, change: { title?: string; pinned?: boolean }) =>
     call<Session>('PATCH', `/sessions/${encodeURIComponent(id)}`, change),
@@ -1223,7 +1306,7 @@ export const api = {
     id: string,
     capability: string,
     expires_at?: string,
-    params?: { graph: string; level: WorkLevel } | { offered: string } | { host: string },
+    params?: { graph: string; level: WorkLevel } | { offered: string } | { host: string } | KubeParams,
   ) =>
     call<Session>('POST', `/sessions/${encodeURIComponent(id)}/grants`, { capability, expires_at, params }),
   /** The repositories whose boards have posts, with how many sessions each. */
@@ -1371,13 +1454,12 @@ export const api = {
       `/proposals/${encodeURIComponent(id)}/approve${seen ? `?seen=${encodeURIComponent(seen)}` : ''}`,
       edits,
     ),
-  rejectProposal: (id: string, reason?: string) =>
-    call<Proposal>('POST', `/proposals/${encodeURIComponent(id)}/reject`, reason ? { reason } : {}),
-  requestChanges: (id: string, request: { note?: string; comments: LineComment[] }, seen?: string) =>
+  /** `comments` on lines of a change go with it, on the `seen` version whose diff they're on. */
+  rejectProposal: (id: string, reason?: string, comments: LineComment[] = [], seen?: string) =>
     call<Proposal>(
       'POST',
-      `/proposals/${encodeURIComponent(id)}/request-changes${seen ? `?seen=${encodeURIComponent(seen)}` : ''}`,
-      request,
+      `/proposals/${encodeURIComponent(id)}/reject${seen ? `?seen=${encodeURIComponent(seen)}` : ''}`,
+      { ...(reason ? { reason } : {}), ...(comments.length > 0 ? { comments } : {}) },
     ),
   listChangeRequests: (id: string) => call<ChangeRequest[]>('GET', `/proposals/${encodeURIComponent(id)}/change-requests`),
 };
@@ -1406,9 +1488,15 @@ const proposalStage: Record<ProposalStatus, number> = {
   withdrawn: 2,
 };
 
+const progressAt = (proposal: Proposal) => (proposal.progress?.at ? Date.parse(proposal.progress.at) : 0);
+
 /** Keeps whichever copy of a proposal is further along, so a stale copy (e.g. a slow refetch) can't undo a decision. */
 export function newerProposal(current: Proposal | undefined, incoming: Proposal): Proposal {
   if (current && proposalStage[current.status] > proposalStage[incoming.status]) {
+    return current;
+  }
+  // Both still being carried out: the one that said last what it waits on is the newer.
+  if (current?.status === 'approved' && incoming.status === 'approved' && progressAt(current) > progressAt(incoming)) {
     return current;
   }
   return incoming;

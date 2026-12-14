@@ -34,4 +34,47 @@ spec:
         - ports:
             - port: "8081"
               protocol: TCP
+    # The other replicas, over the peer link (ADR 38): mutual TLS from the runtime's CA.
+    - fromEndpoints:
+        - matchLabels:
+            {{- include "sloppod.selectorLabels" . | nindent 12 }}
+      toPorts:
+        - ports:
+            - port: "8083"
+              protocol: TCP
+{{- end }}
+{{- if and .Values.networkPolicy.enabled .Values.toolStore.enabled }}
+---
+# The tool store's installer (ADR 12) fetches from hosts a session's chosen project names (a packslip's resources), so
+# it reaches only DNS and public addresses, never the cluster or a private network.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "sloppod.fullname" . }}-tool-installer
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/component: sloppod-tool-installer
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+    - toCIDRSet:
+        - cidr: 0.0.0.0/0
+          except: [0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16]
+        - cidr: ::/0
+          except: ["::1/128", fc00::/7, fe80::/10]
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "80"
+              protocol: TCP
 {{- end }}

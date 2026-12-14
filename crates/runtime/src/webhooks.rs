@@ -92,7 +92,12 @@ fn events(kind: &str, payload: &Value) -> Vec<Event> {
                 .into_iter()
                 .collect()
         }
-        "issues" if matches!(payload["action"].as_str(), Some("closed" | "reopened")) => {
+        "issues"
+            if matches!(
+                payload["action"].as_str(),
+                Some("closed" | "reopened" | "opened" | "transferred" | "unlabeled")
+            ) =>
+        {
             payload["issue"]["number"]
                 .as_u64()
                 .map(About::Issue)
@@ -131,7 +136,8 @@ pub async fn receive(State(state): State<AppState>, headers: HeaderMap, body: By
     .await;
     if let Some(delivery) = delivery {
         let state = state.clone();
-        tokio::spawn(async move { crate::waits::delivered(&state, &delivery).await });
+        let ending = crate::waits::ending(&state.hub, state.replica);
+        tokio::spawn(async move { crate::waits::delivered(&state, &delivery, ending).await });
     }
     (status, text).into_response()
 }
@@ -291,6 +297,14 @@ mod tests {
                 &json!({"action": "closed", "repository": repo, "issue": {"number": 9}})
             ),
             [on(About::Issue(9))]
+        );
+        // A new issue is swept into its graph's Inbox (#611).
+        assert_eq!(
+            events(
+                "issues",
+                &json!({"action": "opened", "repository": repo, "issue": {"number": 10}})
+            ),
+            [on(About::Issue(10))]
         );
         assert!(
             events(

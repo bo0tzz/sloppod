@@ -11,13 +11,13 @@ use sloppod_contracts::{
 };
 use sloppod_contracts::{operation, same_repo};
 
-use sloppod_accounts::credentials::Credentials;
+use sloppod_accounts::credentials::{self, Credentials};
 use sloppod_base::capabilities::{Part, holds};
 use tracing::Instrument;
 
 use super::pack;
 use crate::rebases::{Recheck, Rechecks};
-use sloppod_github::names::may_push;
+use sloppod_github::names::{granted_branch, is_own_branch, may_push};
 use sloppod_github::{GitHubApp, PushLog, acting_span};
 
 /// GitHub: reads and session-branch pushes with the owner's GitHub App, through tokens scoped to the session's
@@ -158,7 +158,9 @@ impl GitHubPolicy {
 
     /// Whether the owner's token the session acts with on `repo` reaches nothing the session isn't granted with it:
     /// every repository it listed when it was added is granted with that token, in full (not a sub-session's grant
-    /// limited to reading and pushing), and it listed them all.
+    /// limited to reading and pushing), and it listed them all, read within [`credentials::REACH_TRUSTED_FOR`]: the
+    /// hourly read keeps it so, and one whose reads keep failing stops counting as narrow, as it may have been widened
+    /// on GitHub since.
     async fn reaches_only_grants(&self, session: &SessionContext, repo: &str) -> bool {
         let Some(credential) = session.repo_credential(repo) else {
             return false;
@@ -174,6 +176,8 @@ impl GitHubPolicy {
             return false;
         };
         row.config["more_repositories"].as_bool() == Some(false)
+            && credentials::reach_read_at(&row)
+                > chrono::Utc::now() - credentials::REACH_TRUSTED_FOR
             && reach.iter().all(|reached| {
                 reached.as_str().is_some_and(|r| {
                     session.repo_credential(r) == Some(credential) && !session.repo_limited(r)
@@ -341,6 +345,12 @@ impl GitHubPolicy {
                             credential: session.repo_credential(repo).map(str::to_owned),
                             session: session_id,
                             repo: repo.to_owned(),
+                            granted: (!is_own_branch(session, repo, &branch))
+                                .then(|| granted_branch(session, repo, &branch))
+                                .flatten()
+                                .map(|g| crate::board::Granted {
+                                    pull: g.params["pull"].as_u64(),
+                                }),
                             branch,
                             sha,
                         });
@@ -772,6 +782,7 @@ impl Push {
             status: 200,
             message: body,
             content_type: Some("application/x-git-receive-pack-result".into()),
+            expected: false,
         }
     }
 }
@@ -1096,7 +1107,7 @@ mod tests {
         use serde_json::json;
 
         let (policy, fake, users) = reads_policy(
-            db,
+            db.clone(),
             Default::default(),
             &[
                 (&["u/mine", "U/Two"], false),
@@ -1204,6 +1215,30 @@ mod tests {
             policy.decide(&session, &mutation).await.unwrap(),
             Decision::Deny { .. }
         ));
+
+        // A reach last read longer ago than the hourly read keeps it (its reads failing since) may have widened on
+        // GitHub, so GraphQL reads as the App until it's read again; REST still uses the token.
+        let read_ago = async |ago: chrono::TimeDelta| {
+            sqlx::query(
+                "update credentials set config = config || jsonb_build_object('checked_at', $2::text) \
+                 where id = $1::uuid",
+            )
+            .bind(&users[1])
+            .bind((chrono::Utc::now() - ago).to_rfc3339())
+            .execute(&db)
+            .await
+            .unwrap();
+        };
+        read_ago(chrono::TimeDelta::hours(2)).await;
+        assert_eq!(decide(pr_view("u/three")).await.as_deref(), Some("token-1"));
+        assert_eq!(last_minted(&fake), app_read);
+        let rest = api_request("GET", "/repos/u/three/pulls", serde_json::Value::Null);
+        assert_eq!(decide(rest).await.as_deref(), Some("github_pat_1"));
+        read_ago(chrono::TimeDelta::minutes(30)).await;
+        assert_eq!(
+            decide(pr_view("u/three")).await.as_deref(),
+            Some("github_pat_1")
+        );
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
@@ -1297,10 +1332,13 @@ mod tests {
         use serde_json::json;
         use sloppod_contracts::{Grant, capability};
 
-        let (policy, fake, _) = reads_policy(db, Default::default(), &[]).await;
+        let (mut policy, fake, _) = reads_policy(db, Default::default(), &[]).await;
+        let (pushes, mut landed) = crate::board::Pushes::new();
+        policy.board = pushes;
         let (head, elsewhere) = ("1".repeat(40), "2".repeat(40));
         fake.add_commits(&[(&head, &[]), (&elsewhere, &[])]);
         let mut session = reading(&[]);
+        session.session_id = "1234abcd-0000-0000-0000-000000000000".into();
         session.grants.extend([
             Grant::new(
                 capability::REPO,
@@ -1391,13 +1429,25 @@ mod tests {
                 .await
                 .unwrap();
             match why {
-                None => assert!(
-                    matches!(decision, Decision::Allow { .. }),
-                    "{branch} {new}: {decision:?}"
-                ),
+                None => {
+                    assert!(
+                        matches!(decision, Decision::Allow { .. }),
+                        "{branch} {new}: {decision:?}"
+                    );
+                    // The board looks up the pull request of a branch others push too, not of the session's own.
+                    let pushed = landed.try_recv().unwrap();
+                    assert_eq!(pushed.branch, branch);
+                    let granted = match branch {
+                        "renovate/x" => Some(crate::board::Granted { pull: Some(640) }),
+                        "feat/y" => Some(crate::board::Granted { pull: None }),
+                        _ => None,
+                    };
+                    assert_eq!(pushed.granted, granted, "{branch}");
+                }
                 Some(why) => assert!(refused(&decision, why), "{branch} {new}: {decision:?}"),
             }
         }
+        assert!(landed.try_recv().is_err());
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]

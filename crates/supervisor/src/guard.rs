@@ -282,7 +282,7 @@ fn pkill(words: &[String]) -> Option<String> {
 /// the agent hears it before a request is made and however it tried.
 ///
 /// `raw.githubusercontent.com` stays reachable at the network level — package and tool installers fetch from it, so
-/// it's one of the hosts a session reaches directly (`SLOPPOD_DIRECT_HOSTS`, ADR 11) — which is why an agent's own
+/// it's one of the hosts a session reaches directly (the package hosts, ADR 11) — which is why an agent's own
 /// commands are refused here rather than at egress.
 fn file_fetch(words: &[String]) -> Option<String> {
     let program = program(words);

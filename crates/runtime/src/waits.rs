@@ -1,11 +1,13 @@
-//! Sessions wait for a time, a GitHub event or a check (#72, ADR 5). The agent sets a wait with `wait_for`: a reason, a
-//! timer and, optionally, webhook events, each with a CEL filter on its payload, and a check ([`check`]), a wasm module
-//! of its own the runtime runs on a schedule. Its conditions are alternatives: the first to
-//! fire ends the wait, and the session is told as news it has to act on, which wakes it if it's parked. A session with
-//! an open wait parks once it's quiet for a minute, unless the user woke it or wrote to it since; it doesn't settle,
+//! Sessions wait for a time, a GitHub event, a pull request's checks ([`pull`]), a check or a deploy (#72, ADR 5). The
+//! agent sets a wait with `wait_for`: a reason, a timer and, optionally, webhook events, each with a CEL filter on its
+//! payload, a pull request whose checks it waits on, a check ([`check`]), a wasm module of its own the runtime runs on a
+//! schedule, and a commit of sloppod's that the runtime's build has to have. Its conditions are alternatives: the first
+//! to fire ends the wait, and the session is told as news it has to act on, which wakes it if it's parked. A session
+//! with an open wait parks once it's quiet for a minute, unless the user woke it or wrote to it since; it doesn't settle,
 //! and isn't archived by time. Waits end only when they fire or are cleared (`stop_waiting`, the user, archiving): news,
 //! messages and waking clear nothing. Every wait has a timer, since webhooks get missed.
 
+use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -15,6 +17,7 @@ use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sloppod_contracts::{SessionRole, same_repo};
+use sloppod_db::claims;
 use sloppod_db::notices::Receipt;
 use sloppod_db::waits::{self, WaitRow};
 use sloppod_protocol::api::WaitEvent;
@@ -22,12 +25,15 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::{ApiError, ApiResult, not_found};
+use crate::github::GitHubApp;
+use crate::session::Hub;
 use crate::users::User;
 use crate::webhooks::Delivery;
 use crate::{AppState, db, lifecycle};
 use sloppod_base::api_error::failure_message;
 
 pub mod check;
+pub mod pull;
 
 pub const WAIT_FOR: &str = "wait_for";
 pub const STOP_WAITING: &str = "stop_waiting";
@@ -49,6 +55,24 @@ const TEXT_LIMIT: usize = 500;
 /// the minute.
 const EVERY: Duration = Duration::from_secs(60);
 
+/// Work that ends waits and tells their sessions (ADR 38): claimed work, which the replica's claims wait for as it
+/// drains, that also holds off the hub's drain ([`Hub::hold_off_drain`]), so a session it tells that no replica owns (one parked,
+/// say) can still be claimed to queue the notice. `None` once the replica starts to stop: it ends no more waits, and
+/// another replica's loops end them.
+pub(crate) struct Ending {
+    _hold: crate::session::DrainHold,
+    _working: claims::Working,
+}
+
+pub(crate) fn ending(hub: &Hub, replica: Uuid) -> Option<Ending> {
+    let hold = hub.hold_off_drain()?;
+    let working = claims::working(replica)?;
+    Some(Ending {
+        _hold: hold,
+        _working: working,
+    })
+}
+
 /// Whether a session has the wait tools: work sessions and sub-sessions, not reviewers.
 pub fn offered(role: &SessionRole) -> bool {
     matches!(role, SessionRole::Work | SessionRole::SubSession { .. })
@@ -61,7 +85,7 @@ pub fn tools(role: &SessionRole) -> Vec<Value> {
     vec![
         json!({
             "name": WAIT_FOR,
-            "description": "Wait for something outside this session: a time, a GitHub event on a repository, or what a check of yours finds. Once you've set a wait and gone quiet for a minute (nothing queued, no permission request open, none of your commands running), the session parks; an open question or a pending proposal doesn't hold it up, since their outcomes wake it anyway. The first of the wait's conditions to fire ends the wait and wakes the session with a notice naming the wait and what fired, for you to act on. A wait is one-shot: once it has fired it's over, so set a new one if you still need to wait. Every wait has a timer, since webhooks get missed: `until`, or the deployment's default (a week, unless it's set otherwise) without it; the reply says when it runs out. When the timer fires first, check for yourself whether what you waited for happened. You can hold several waits at once. News, messages and the user waking the session don't end a wait; only its firing, `stop_waiting`, the user ending it or archiving the session do. While a wait is open the session doesn't settle, so `stop_waiting` what you no longer need before `finish_session`. Say what you wait for in your status (`set_status`) before you go quiet.\n\nEvents come from the owner's GitHub App's webhook: only events the App subscribes to, on repositories it's installed on and this session holds a grant for. For anything else, such as an upstream project's releases on a repository without the App, use a `check`. `filter` is a CEL expression on the delivery's `payload` (and `event`, its name) that has to be true for the event to count; a field the payload lacks makes it false, so guard optional ones with `has()`. Examples:\n- a pull request in another repository merged: {\"event\": \"pull_request\", \"repo\": \"o/other\", \"filter\": \"payload.action == 'closed' && payload.pull_request.number == 42 && payload.pull_request.merged\"}\n- Renovate opened a pull request: {\"event\": \"pull_request\", \"repo\": \"o/r\", \"filter\": \"payload.action == 'opened' && payload.sender.login == 'renovate[bot]'\"}\n- the deploy workflow on main finished: {\"event\": \"workflow_run\", \"repo\": \"o/r\", \"filter\": \"payload.action == 'completed' && payload.workflow_run.name == 'deploy' && payload.workflow_run.head_branch == 'main'\"}\n- issue 7 got a comment or closed, as two events of one wait: {\"event\": \"issue_comment\", \"repo\": \"o/r\", \"filter\": \"payload.action == 'created' && payload.issue.number == 7\"} and {\"event\": \"issues\", \"repo\": \"o/r\", \"filter\": \"payload.action == 'closed' && payload.issue.number == 7\"}\n- a release of one of the owner's repositories: {\"event\": \"release\", \"repo\": \"o/lib\", \"filter\": \"payload.action == 'published'\"}\n\n`check` is for what sends no webhook (an upstream release, a package version, an endpoint coming up): a WebAssembly module of yours that the runtime runs every `every` (at least 15m), without a model. It's read from your workspace and run once as the wait is set, and the reply says how that went. The module exports `check`, which gets `config` as its JSON input and outputs JSON {\"wake\": bool, \"note\"?: string}: a run that says wake fires the wait with its note, and 3 failed runs in a row end it with the error. Build it with an Extism PDK: JS (`mise use -g github:extism/js-pdk aqua:WebAssembly/binaryen`, then `extism-js check.js -i check.d.ts -o check.wasm`, check.d.ts being `declare module \"main\" { export function check(): I32; }`) or Rust (`extism-pdk`, `--target wasm32-unknown-unknown`). Its HTTP (the PDK's `Http.request` or `http::request`) goes through this session's egress like yours, credentials included, but https only, to public addresses, following no redirects; no files, environment, sockets or sleep. A run gets about 10s, 64 MiB and 10 requests of up to 1 MiB. Example, a new release of o/r, with config {\"repo\": \"o/r\", \"current\": \"v1.2.0\"}:\n```js\nfunction check() {\n  const { repo, current } = JSON.parse(Host.inputString());\n  const r = Http.request({ url: `https://api.github.com/repos/${repo}/releases/latest`, method: \"GET\" });\n  if (r.status !== 200) throw new Error(`${r.status}: ${r.body}`);\n  const tag = JSON.parse(r.body).tag_name;\n  Host.outputString(JSON.stringify({ wake: tag !== current, note: tag }));\n}\nmodule.exports = { check };\n```",
+            "description": "Wait for something outside this session: a time, a GitHub event on a repository, a pull request's checks finishing, what a check of yours finds, or a deploy of sloppod. Once you've set a wait and gone quiet for a minute (nothing queued, no permission request open, none of your commands running), the session parks; an open question or a pending proposal doesn't hold it up, since their outcomes wake it anyway. The first of the wait's conditions to fire ends the wait and wakes the session with a notice naming the wait and what fired, for you to act on. A wait is one-shot: once it has fired it's over, so set a new one if you still need to wait. Every wait has a timer, since webhooks get missed: `until`, or the deployment's default (a week, unless it's set otherwise) without it; the reply says when it runs out. When the timer fires first, check for yourself whether what you waited for happened. You can hold several waits at once. News, messages and the user waking the session don't end a wait; only its firing, `stop_waiting`, the user ending it or archiving the session do. While a wait is open the session doesn't settle, so `stop_waiting` what you no longer need before `finish_session`. Say what you wait for in your status (`set_status`) before you go quiet.\n\nEvents come from the owner's GitHub App's webhook: only events the App subscribes to, on repositories it's installed on and this session holds a grant for. For anything else, such as an upstream project's releases on a repository without the App, use a `check`. `filter` is a CEL expression on the delivery's `payload` (and `event`, its name) that has to be true for the event to count; a field the payload lacks makes it false, so guard optional ones with `has()`. Examples:\n- a pull request in another repository merged: {\"event\": \"pull_request\", \"repo\": \"o/other\", \"filter\": \"payload.action == 'closed' && payload.pull_request.number == 42 && payload.pull_request.merged\"}\n- Renovate opened a pull request: {\"event\": \"pull_request\", \"repo\": \"o/r\", \"filter\": \"payload.action == 'opened' && payload.sender.login == 'renovate[bot]'\"}\n- the deploy workflow on main finished: {\"event\": \"workflow_run\", \"repo\": \"o/r\", \"filter\": \"payload.action == 'completed' && payload.workflow_run.name == 'deploy' && payload.workflow_run.head_branch == 'main'\"}\n- issue 7 got a comment or closed, as two events of one wait: {\"event\": \"issue_comment\", \"repo\": \"o/r\", \"filter\": \"payload.action == 'created' && payload.issue.number == 7\"} and {\"event\": \"issues\", \"repo\": \"o/r\", \"filter\": \"payload.action == 'closed' && payload.issue.number == 7\"}\n- a release of one of the owner's repositories: {\"event\": \"release\", \"repo\": \"o/lib\", \"filter\": \"payload.action == 'published'\"}\n\n`pull` waits on a pull request's checks (any in a repository you hold, Renovate's too): it fires once every check on its head has finished (`checks: \"done\"`, the default; all passing must still hold 2 minutes later, as workflows add checks as they start), or, with `\"failed\"`, at the first failure even while others run, with the head commit and each check's outcome, and follows a push to the head. Use it rather than polling `gh pr checks`; a result already in (with `\"done\"`, all finished and one failed; with `\"failed\"`, any failure) is answered at once, with no wait set.\n\n`check` is for what sends no webhook (an upstream release, a package version, an endpoint coming up): a WebAssembly module of yours that the runtime runs every `every` (at least 15m), without a model. It's read from your workspace and run once as the wait is set, and the reply says how that went. The module exports `check`, which gets `config` as its JSON input and outputs JSON {\"wake\": bool, \"note\"?: string}: a run that says wake fires the wait with its note, and 3 failed runs in a row end it with the error. Build it with an Extism PDK: JS (`mise use -g github:extism/js-pdk aqua:WebAssembly/binaryen`, then `extism-js check.js -i check.d.ts -o check.wasm`, check.d.ts being `declare module \"main\" { export function check(): I32; }`) or Rust (`extism-pdk`, `--target wasm32-unknown-unknown`). Its HTTP (the PDK's `Http.request` or `http::request`) goes through this session's egress like yours, credentials included, but https only, to public addresses, following no redirects; no files, environment, sockets or sleep. A run gets about 10s, 64 MiB and 10 requests of up to 1 MiB. Example, a new release of o/r, with config {\"repo\": \"o/r\", \"current\": \"v1.2.0\"}:\n```js\nfunction check() {\n  const { repo, current } = JSON.parse(Host.inputString());\n  const r = Http.request({ url: `https://api.github.com/repos/${repo}/releases/latest`, method: \"GET\" });\n  if (r.status !== 200) throw new Error(`${r.status}: ${r.body}`);\n  const tag = JSON.parse(r.body).tag_name;\n  Host.outputString(JSON.stringify({ wake: tag !== current, note: tag }));\n}\nmodule.exports = { check };\n```\n\n`deployed: {\"contains\": \"<sha>\"}` is for a fix to sloppod itself that you need live before acting on it: the wait fires once a runtime replica is up whose build has that commit of sloppod's repository in its history, as a deploy brings it; act once `.sloppod/runtime.json` names that build. When it already has, `wait_for` says so and sets no wait.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -90,6 +114,24 @@ pub fn tools(role: &SessionRole) -> Vec<Value> {
                             "config": {"description": "JSON it's given as its input"},
                         },
                         "required": ["module", "every"],
+                    },
+                    "deployed": {
+                        "type": "object",
+                        "description": "A deploy that also ends the wait",
+                        "properties": {
+                            "contains": {"type": "string", "description": "The sloppod commit the runtime's build has to have in its history"},
+                        },
+                        "required": ["contains"],
+                    },
+                    "pull": {
+                        "type": "object",
+                        "description": "A pull request whose checks also end the wait",
+                        "properties": {
+                            "repo": {"type": "string", "description": "owner/name"},
+                            "number": {"type": "integer"},
+                            "checks": {"type": "string", "enum": ["done", "failed"]},
+                        },
+                        "required": ["repo", "number"],
                     },
                 },
                 "required": ["reason"],
@@ -151,17 +193,52 @@ async fn wait_for(
     if !events.is_empty() {
         check_events(state, row, &events).await?;
     }
+    let deployed = parse_deployed(&arguments["deployed"])?;
+    if let Some(commit) = &deployed {
+        let build = state.config.build.as_deref().ok_or(
+            "this runtime reports no build, so it can't tell which commits it has; wait on a time instead",
+        )?;
+        let github = state.credentials.github(&row.owner).await.map_err(|_| {
+            "telling whether a build has a commit takes the owner's GitHub App, and they have none; wait on a time instead"
+                .to_owned()
+        })?;
+        let repo = &state.config.source_repo;
+        if has_commit(&github, repo, build, commit).await? {
+            return Ok(format!(
+                "No wait was set: the runtime's build ({build}) already has {commit} in its history, so it's deployed."
+            ));
+        }
+    }
     let check = match &arguments["check"] {
         Value::Null => None,
         given => Some(check::prepare(state, row.id, given).await?),
     };
-    let wait = waits::insert(
+    let pull = match &arguments["pull"] {
+        Value::Null => None,
+        given => match pull::prepare(state, row, given).await? {
+            pull::Prepared::Follow {
+                pull,
+                read_at,
+                next_at,
+            } => Some((pull, read_at, next_at)),
+            pull::Prepared::Already(answer) => return Ok(answer),
+        },
+    };
+    let wait = waits::insert_with(
         &state.db,
         row.id,
         reason,
         until,
         &events,
         check.as_ref().map(|c| c.new_check(Utc::now())).as_ref(),
+        deployed.as_deref(),
+        pull.as_ref()
+            .map(|(pull, read_at, next_at)| waits::NewPull {
+                pull,
+                next_at: *next_at,
+                read_at: *read_at,
+            })
+            .as_ref(),
     )
     .await
     .map_err(failure_message)?;
@@ -175,13 +252,19 @@ async fn wait_for(
     } else {
         format!(", or until {}", describe_events(&events))
     };
+    let pull = pull
+        .map(|(p, _, _)| format!(", or until {}", pull::describe(&p)))
+        .unwrap_or_default();
     let check = check.map(|c| c.describe()).unwrap_or_default();
     let quiet = match state.config.wait_park_after {
         d if d == chrono::Duration::minutes(1) => "a minute".to_owned(),
         d => period(d),
     };
+    let deployed = deployed
+        .map(|commit| format!(", or until a deploy brings {commit}"))
+        .unwrap_or_default();
     Ok(format!(
-        "Waiting (wait {}) until {} at the latest{events}{}.{check} The session parks once you've been quiet for {quiet}, and the first condition to fire wakes it with a notice. `stop_waiting` ends the wait; `list_waits` lists your open ones.",
+        "Waiting (wait {}) until {} at the latest{events}{pull}{}{deployed}.{check} The session parks once you've been quiet for {quiet}, and the first condition to fire wakes it with a notice. `stop_waiting` ends the wait; `list_waits` lists your open ones.",
         wait.id,
         time(until),
         if check.is_empty() {
@@ -292,6 +375,43 @@ fn parse_events(given: &Value) -> Result<Vec<WaitEvent>, String> {
             })
         })
         .collect()
+}
+
+/// The commit `deployed: {contains}` waits for, lowercased: a commit's sha, in full or cut to at least 7 characters.
+fn parse_deployed(given: &Value) -> Result<Option<String>, String> {
+    if given.is_null() {
+        return Ok(None);
+    }
+    let commit = given["contains"]
+        .as_str()
+        .map(|c| c.trim().to_ascii_lowercase())
+        .ok_or(
+            "`deployed` is {\"contains\": \"<sha>\"}, the sloppod commit a deploy has to bring",
+        )?;
+    if !(7..=40).contains(&commit.len()) || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "`deployed.contains` is a commit's sha (at least 7 hex digits), not {commit:?}"
+        ));
+    }
+    Ok(Some(commit))
+}
+
+/// Whether the runtime's `build` (a commit or tag of `repo`) has `commit` in its history.
+async fn has_commit(
+    github: &GitHubApp,
+    repo: &str,
+    build: &str,
+    commit: &str,
+) -> Result<bool, String> {
+    match github.descends_from_public(repo, commit, build).await {
+        Ok(Some(has)) => Ok(has),
+        Ok(None) => Err(format!(
+            "GitHub knows no commit {commit} on {repo}, or not the runtime's build ({build})"
+        )),
+        Err(e) => Err(format!(
+            "couldn't compare {commit} with the runtime's build ({build}) on {repo}: {e}"
+        )),
+    }
 }
 
 /// Whether the session can listen for `events`: the owner's GitHub App has a webhook, subscribes to each event, and is
@@ -445,8 +565,17 @@ async fn list(state: &AppState, session: Uuid) -> Result<String, String> {
                 ),
                 (None, _) => String::new(),
             };
+            let pull = w
+                .pull()
+                .map(|p| format!(", or {}", pull::describe(&p)))
+                .unwrap_or_default();
+            let deployed = w
+                .deployed
+                .as_ref()
+                .map(|c| format!(", or a deploy that brings {c}"))
+                .unwrap_or_default();
             format!(
-                "- {}: \"{}\", until {}{events}{check} (set {})",
+                "- {}: \"{}\", until {}{events}{pull}{check}{deployed} (set {})",
                 w.id,
                 w.reason,
                 time(w.until),
@@ -475,7 +604,9 @@ fn trace(state: &AppState, wait: &WaitRow) {
     .attribute("sloppod.wait.id", wait.id.to_string())
     .attribute("sloppod.wait.end", how.to_owned())
     .attribute("sloppod.wait.events", wait.events().len() as i64)
-    .attribute("sloppod.wait.check", wait.check_every_secs.is_some());
+    .attribute("sloppod.wait.check", wait.check_every_secs.is_some())
+    .attribute("sloppod.wait.pull", wait.pull().is_some())
+    .attribute("sloppod.wait.deployed", wait.deployed.is_some());
     if let Some(event) = wait.fired.as_ref().and_then(|f| f["event"].as_str()) {
         span = span.attribute("sloppod.wait.event", event.to_owned());
     }
@@ -486,8 +617,13 @@ fn trace(state: &AppState, wait: &WaitRow) {
 async fn fired(state: &AppState, wait: &WaitRow) {
     trace(state, wait);
     tracing::info!(session = %wait.session_id, wait = %wait.id, how = ?wait.ended_how, "a wait fired");
-    match waits::claim_notice(&state.db, wait.id, state.replica).await {
-        Ok(Some(claimed)) => tell(state, &claimed).await,
+    claim_and_tell(&state.db, &state.hub, state.replica, wait).await;
+}
+
+/// Claims a wait's notice for `replica` and tells its session ([`tell`]), unless another replica tells it.
+async fn claim_and_tell(db: &PgPool, hub: &Arc<Hub>, replica: Uuid, wait: &WaitRow) {
+    match waits::claim_notice(db, wait.id, replica).await {
+        Ok(Some(claimed)) => tell(db, hub, &claimed).await,
         // Another replica tells it, or already has.
         Ok(None) => {}
         Err(e) => {
@@ -502,21 +638,17 @@ async fn fired(state: &AppState, wait: &WaitRow) {
 /// told under that claim and counts the wake. The notice is queued only while the claim is current and its session's
 /// queue hasn't taken it before, so a copy from a stale or second teller is dropped. Until it's marked told it stays
 /// with the wait, for [`tell_untold`] to try again, through a restart too.
-async fn tell(state: &AppState, wait: &WaitRow) {
+async fn tell(db: &PgPool, hub: &Arc<Hub>, wait: &WaitRow) {
     let Some(notice) = wait.notice.clone() else {
         return;
     };
     let receipt = Receipt::wait(wait.id, wait.claim);
-    if !state
-        .hub
-        .notify_once(wait.session_id, notice, &receipt)
-        .await
-    {
+    if !hub.notify_once(wait.session_id, notice, &receipt).await {
         tracing::warn!(session = %wait.session_id, wait = %wait.id, "a wait's notice wasn't kept; trying again later");
         return;
     }
-    match waits::told(&state.db, wait.id, wait.claim).await {
-        Ok(true) => state.hub.broadcast_session(wait.session_id).await,
+    match waits::told(db, wait.id, wait.claim).await {
+        Ok(true) => hub.broadcast_session(wait.session_id).await,
         // A newer claim took it over; its teller marks it.
         Ok(false) => {}
         // Tried again under a new claim, whose copy the receipt drops.
@@ -539,24 +671,40 @@ async fn tell_untold(state: &AppState) {
             }
         };
     for wait in untold {
-        tell(state, &wait).await;
+        tell(&state.db, &state.hub, &wait).await;
     }
 }
 
 fn timer_notice(wait: &WaitRow) -> String {
     let events = wait.events();
-    let before = if events.is_empty() {
+    let mut before: Vec<String> = Vec::new();
+    if !events.is_empty() {
+        before.push(describe_events(&events));
+    }
+    if let Some(commit) = &wait.deployed {
+        before.push(format!("a deploy brought {commit}"));
+    }
+    if let Some(pull) = wait.pull() {
+        before.push(format!(
+            "the checks of {}#{} came out",
+            pull.repo, pull.number
+        ));
+    }
+    let before = if before.is_empty() {
         String::new()
     } else {
-        format!(", before {}", describe_events(&events))
+        format!(", before {}", before.join(" or "))
     };
     format!(
-        "sloppod: your wait {} (\"{}\") fired: its timer ran out ({}){before}. Check for yourself whether what you waited for has happened. The wait is over; set a new one with `wait_for` if you still need to wait.",
+        "sloppod: your wait {} (\"{}\") fired: its timer ran out ({}){before}. Check whether what you waited for happened. {OVER}",
         wait.id,
         wait.reason,
         time(wait.until)
     )
 }
+
+/// How every notice of a wait that fired ends: the tool's description says waits are one-shot, so this only reminds.
+pub(crate) const OVER: &str = "It's over: set a new one if you still need to wait.";
 
 fn event_notice(wait: &WaitRow, event: &WaitEvent, payload: &Value) -> String {
     let action = payload["action"]
@@ -572,7 +720,7 @@ fn event_notice(wait: &WaitRow, event: &WaitEvent, payload: &Value) -> String {
         .map(|u| format!(" {u}"))
         .unwrap_or_default();
     format!(
-        "sloppod: your wait {} (\"{}\") fired: a `{}` event{action} came on {}{filter}.{url}\nIts payload, trimmed:\n```json\n{}\n```\nThe wait is over; set a new one with `wait_for` if you still need to wait.",
+        "sloppod: your wait {} (\"{}\") fired: a `{}` event{action} came on {}{filter}.{url}\nIts payload, trimmed:\n```json\n{}\n```\n{OVER}",
         wait.id,
         wait.reason,
         event.event,
@@ -648,16 +796,150 @@ fn trimmed(payload: &Value) -> String {
 }
 
 /// Fires the waits whose timers have run out, and tells the sessions of those that fired untold, every [`EVERY`] (or
-/// `wait_tick`) and at startup.
+/// `wait_tick`) and at startup, until the replica starts to stop (ADR 38): a tick under way then finishes, telling what
+/// it ended before the hub drains ([`ending`]), and another replica's loop fires the rest. Waiting pull requests are
+/// read by [`pull::run`].
 pub async fn run(state: AppState) {
     let mut every = tokio::time::interval(state.config.wait_tick.unwrap_or(EVERY));
+    tokio::spawn(run_deployed(state.clone()));
     loop {
         every.tick().await;
+        let Some(_ending) = ending(&state.hub, state.replica) else {
+            return;
+        };
         tell_untold(&state).await;
         for wait in end_due(&state.db, Utc::now()).await {
             fired(&state, &wait).await;
         }
     }
+}
+
+/// How long asking GitHub about one wait's commit may take, so an outage doesn't hold up the others for long.
+const DEPLOYED_ASK_TIME: Duration = Duration::from_secs(15);
+
+/// Fires the waits for a deploy that this runtime's build brings, every [`EVERY`] (or `wait_tick`) and at startup, on
+/// a loop of its own, since it asks GitHub and the timers' loop mustn't wait on that. A build doesn't change while the
+/// runtime runs, so each wait is asked about once (`checked`), unless asking failed: at startup, which is what a
+/// deploy is, and for the waits set since, on this replica or another.
+async fn run_deployed(state: AppState) {
+    let Some(build) = state.config.build.clone() else {
+        return;
+    };
+    let mut every = tokio::time::interval(state.config.wait_tick.unwrap_or(EVERY));
+    let mut checked = HashSet::new();
+    loop {
+        every.tick().await;
+        check_deployed(&state, &build, &mut checked).await;
+    }
+}
+
+async fn check_deployed(state: &AppState, build: &str, checked: &mut HashSet<Uuid>) {
+    let repo = state.config.source_repo.as_str();
+    let has = |owner: String, commit: String| async move {
+        let ask = async {
+            let github = state.credentials.github(&owner).await?;
+            github.descends_from_public(repo, &commit, build).await
+        };
+        tokio::time::timeout(DEPLOYED_ASK_TIME, ask)
+            .await
+            .map_err(|_| anyhow::anyhow!("GitHub took over {DEPLOYED_ASK_TIME:?}"))?
+    };
+    let fire = |wait: WaitRow| async move { fired(state, &wait).await };
+    end_deployed(
+        &state.db,
+        &state.hub,
+        state.replica,
+        build,
+        checked,
+        has,
+        fire,
+    )
+    .await;
+}
+
+/// Ends the open waits for a deploy whose commit `build` has, as `has` says for the wait's owner and commit, each
+/// with the notice its session gets. Those `build` lacks, or that GitHub knows nothing of, go into `checked` and aren't
+/// asked about again; those whose asking failed (GitHub or the owner's App unreachable) are, next time. Each is ended and
+/// told (`fire`) as the work of [`ending`], which `replica` stopping waits for, before the next is asked about, so a
+/// slow answer doesn't hold up the drain with a notice untold; once it starts to stop, it ends none. Returns those it
+/// ended.
+async fn end_deployed<F, G>(
+    db: &PgPool,
+    hub: &Hub,
+    replica: Uuid,
+    build: &str,
+    checked: &mut HashSet<Uuid>,
+    has: impl Fn(String, String) -> F,
+    fire: impl Fn(WaitRow) -> G,
+) -> Vec<WaitRow>
+where
+    F: Future<Output = anyhow::Result<Option<bool>>>,
+    G: Future<Output = ()>,
+{
+    let open = match waits::open_deployed(db).await {
+        Ok(open) => open,
+        Err(e) => {
+            tracing::warn!(error = %e, "listing the waits for a deploy");
+            return Vec::new();
+        }
+    };
+    checked.retain(|id| open.iter().any(|(w, _)| w.id == *id));
+    let mut ended = Vec::new();
+    for (wait, owner) in open {
+        let Some(commit) = wait.deployed.as_deref() else {
+            continue;
+        };
+        if checked.contains(&wait.id) {
+            continue;
+        }
+        match has(owner, commit.to_owned()).await {
+            Ok(Some(true)) => {}
+            Ok(Some(false)) => {
+                checked.insert(wait.id);
+                continue;
+            }
+            Ok(None) => {
+                tracing::warn!(wait = %wait.id, commit, build, "can't tell whether the build has a wait's commit");
+                checked.insert(wait.id);
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!(wait = %wait.id, error = %e, "asking whether the build has a wait's commit; trying again later");
+                continue;
+            }
+        }
+        let notice = deployed_notice(&wait, commit, build);
+        let what = json!({"commit": commit, "build": build});
+        let Some(_ending) = ending(hub, replica) else {
+            return ended;
+        };
+        match waits::end(
+            db,
+            wait.session_id,
+            wait.id,
+            "deployed",
+            Some(&what),
+            Some(&notice),
+        )
+        .await
+        {
+            Ok(Some(wait)) => {
+                fire(wait.clone()).await;
+                ended.push(wait);
+            }
+            // A timer, an event or a stop got there first.
+            Ok(None) => {}
+            Err(e) => tracing::warn!(wait = %wait.id, error = %e, "ending a wait a deploy fired"),
+        }
+    }
+    ended
+}
+
+fn deployed_notice(wait: &WaitRow, commit: &str, build: &str) -> String {
+    format!(
+        "sloppod: your wait {} (\"{}\") fired: a runtime replica on build {build}, which has {commit} in its history, is up. Your pod may stay linked to an older replica for a minute: check that `.sloppod/runtime.json` names {build} before acting on it. {OVER}",
+        wait.id, wait.reason
+    )
 }
 
 /// Ends the waits whose timer has run out by `now`, each with the notice its session gets.
@@ -684,11 +966,17 @@ async fn end_due(db: &PgPool, now: DateTime<Utc>) -> Vec<WaitRow> {
     ended
 }
 
-/// Ends the waits a delivery fires, and tells their sessions.
-pub async fn delivered(state: &AppState, delivery: &Delivery) {
+/// Ends the waits a delivery fires, and tells their sessions; then reads again the checks of the waiting pull requests
+/// it may have changed. `ending` was taken as the delivery came ([`ending`]), so a replica that starts to stop lets it
+/// finish before its hub drains. One that came after that (on a connection still open, or before its readiness failing
+/// reached the Service) has none: its waits are ended all the same, since no other replica gets the delivery, and a
+/// notice the draining hub can't queue is told by another replica's [`tell_untold`].
+pub async fn delivered(state: &AppState, delivery: &Delivery, ending: Option<Ending>) {
     for wait in end_delivered(&state.db, delivery).await {
         fired(state, &wait).await;
     }
+    drop(ending);
+    pull::delivered(state, delivery).await;
 }
 
 /// Ends the waits a delivery fires, each with the notice its session gets: those of sessions owned by whoever's

@@ -1,0 +1,267 @@
+{{- define "sloppod.kubeReadRules" }}
+  - apiGroups: [""]
+    resources: [configmaps, endpoints, persistentvolumeclaims, persistentvolumeclaims/status, pods,
+      replicationcontrollers, replicationcontrollers/scale, serviceaccounts, services, services/status]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [bindings, events, limitranges, namespaces/status, pods/log, pods/status,
+      replicationcontrollers/status, resourcequotas, resourcequotas/status]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [controllerrevisions, daemonsets, daemonsets/status, deployments, deployments/scale,
+      deployments/status, replicasets, replicasets/scale, replicasets/status, statefulsets, statefulsets/scale,
+      statefulsets/status]
+    verbs: [get, list, watch]
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers, horizontalpodautoscalers/status]
+    verbs: [get, list, watch]
+  - apiGroups: [batch]
+    resources: [cronjobs, cronjobs/status, jobs, jobs/status]
+    verbs: [get, list, watch]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets, poddisruptionbudgets/status]
+    verbs: [get, list, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses, ingresses/status, networkpolicies]
+    verbs: [get, list, watch]
+{{- end }}
+{{- define "sloppod.kubeWriteRules" }}
+  - apiGroups: [""]
+    resources: [pods/attach, pods/exec, pods/portforward, pods/proxy, secrets, services/proxy]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [serviceaccounts]
+    verbs: [impersonate]
+  - apiGroups: [""]
+    resources: [pods, pods/attach, pods/exec, pods/portforward, pods/proxy]
+    verbs: [create, delete, deletecollection, patch, update]
+  - apiGroups: [""]
+    resources: [pods/eviction]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps, events, persistentvolumeclaims, replicationcontrollers, replicationcontrollers/scale,
+      secrets, serviceaccounts, services, services/proxy]
+    verbs: [create, delete, deletecollection, patch, update]
+  - apiGroups: [""]
+    resources: [serviceaccounts/token]
+    verbs: [create]
+  - apiGroups: [apps]
+    resources: [daemonsets, deployments, deployments/rollback, deployments/scale, replicasets, replicasets/scale,
+      statefulsets, statefulsets/scale]
+    verbs: [create, delete, deletecollection, patch, update]
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    verbs: [create, delete, deletecollection, patch, update]
+  - apiGroups: [batch]
+    resources: [cronjobs, jobs]
+    verbs: [create, delete, deletecollection, patch, update]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [create, delete, deletecollection, patch, update]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses, networkpolicies]
+    verbs: [create, delete, deletecollection, patch, update]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create, delete, deletecollection, get, list, patch, update, watch]
+{{- include "sloppod.kubeReadRules" . }}
+{{- end }}
+{{- if include "sloppod.kubeEnabled" . }}
+{{- $fullname := include "sloppod.fullname" . }}
+{{- if not .Values.kube.levels }}
+# The chart's kube levels (ADR 2): `view`'s, `edit`'s and `admin`'s rules for Kubernetes' built-in API groups, written
+# out rather than aggregated, so nothing installed later widens a live grant. Rights to CRDs come from levels the
+# operator adds.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $fullname }}-kube-read
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+rules:
+{{- include "sloppod.kubeReadRules" . }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $fullname }}-kube-write
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+rules:
+{{- include "sloppod.kubeWriteRules" . }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $fullname }}-kube-admin
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings, roles]
+    verbs: [create, delete, deletecollection, get, list, patch, update, watch]
+  - apiGroups: [authorization.k8s.io]
+    resources: [localsubjectaccessreviews]
+    verbs: [create]
+{{- include "sloppod.kubeWriteRules" . }}
+---
+{{- end }}
+{{- $roles := list }}
+{{- range include "sloppod.kubeLevels" . | fromJsonArray }}
+{{- $roles = append $roles .clusterRole }}
+{{- end }}
+{{- $runtime := include "sloppod.serviceAccountName" . }}
+{{- $wide := or .Values.kube.namespaceSelector .Values.kube.cluster }}
+# The runtime reads the levels' rules, to judge what a grant allows and to suspend grants whose level changed, and binds
+# them, and only them, to sessions' ServiceAccounts (ADR 2). It never impersonates.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $fullname }}-{{ .Release.Namespace }}-kube
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles]
+    resourceNames: {{ $roles | toJson }}
+    verbs: [get, list, watch, bind]
+  {{- if .Values.kube.namespaceSelector }}
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [list, watch]
+  {{- end }}
+  {{- if $wide }}
+  # Namespaces matched by a selector aren't known when the chart installs, so RoleBindings anywhere; the admission policy
+  # below still keeps them to the levels and the sessions.
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings]
+    verbs: [create, delete]
+  {{- end }}
+  {{- if .Values.kube.cluster }}
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterrolebindings]
+    verbs: [create, delete]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $fullname }}-{{ .Release.Namespace }}-kube
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $fullname }}-{{ .Release.Namespace }}-kube
+subjects:
+  - kind: ServiceAccount
+    name: {{ $runtime }}
+    namespace: {{ .Release.Namespace }}
+---
+# Each session's ServiceAccount, beside the runtime's, and the tokens the authorizer attaches for it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $fullname }}-kube-identities
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [serviceaccounts]
+    verbs: [create, delete]
+  - apiGroups: [""]
+    resources: [serviceaccounts/token]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $fullname }}-kube-identities
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $fullname }}-kube-identities
+subjects:
+  - kind: ServiceAccount
+    name: {{ $runtime }}
+    namespace: {{ .Release.Namespace }}
+{{- if not $wide }}
+{{- range .Values.kube.namespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $fullname }}-{{ $.Release.Namespace }}-kube-grants
+  namespace: {{ . }}
+  labels:
+    {{- include "sloppod.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings]
+    verbs: [create, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $fullname }}-{{ $.Release.Namespace }}-kube-grants
+  namespace: {{ . }}
+  labels:
+    {{- include "sloppod.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $fullname }}-{{ $.Release.Namespace }}-kube-grants
+subjects:
+  - kind: ServiceAccount
+    name: {{ $runtime }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- end }}
+---
+# RBAC's escalation check lets the runtime bind any role it holds itself (it holds system:auth-delegator), not only the
+# levels it has `bind` on. So the bindings it writes are kept to a listed level's ClusterRole and the sessions'
+# ServiceAccounts, even if it's compromised.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $fullname }}-{{ .Release.Namespace }}-kube-bindings
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [rbac.authorization.k8s.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [rolebindings, clusterrolebindings]
+  matchConditions:
+    - name: written-by-the-runtime
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:%s:%s" .Release.Namespace $runtime | quote }}
+  validations:
+    - expression: object.roleRef.kind == 'ClusterRole' && object.roleRef.name in {{ $roles | toJson }}
+      message: sloppod binds only the kube levels' ClusterRoles
+    - expression: >-
+        has(object.subjects) && size(object.subjects) > 0 && object.subjects.all(s, s.kind == 'ServiceAccount' &&
+        s.namespace == {{ .Release.Namespace | squote }} &&
+        s.name.matches('^sloppod-session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'))
+      message: sloppod binds levels only to sessions' ServiceAccounts
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $fullname }}-{{ .Release.Namespace }}-kube-bindings
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $fullname }}-{{ .Release.Namespace }}-kube-bindings
+  validationActions: [Deny]
+{{- end }}

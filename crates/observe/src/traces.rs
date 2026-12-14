@@ -16,7 +16,17 @@
 //! has it, rather than held open: an autopilot run, a question to the user, a highlight, a session's active stretch.
 //! A run's span has a context worked out from its id, so the sessions it starts link to it before it's written.
 //!
+//! The agent works outside the runtime's turns too: Claude Code starts work by itself, e.g. when a background task it
+//! ran ends. Each such stretch is a `sloppod.agent.background` span of its own, from the agent's first update with no
+//! turn running to the result that ends it, linking to the turn it followed and the agent traces seen meanwhile. A
+//! turn the agent was running when the runtime restarted or handed the session off goes on under a new `sloppod.turn`
+//! with `sloppod.turn.resumed`, linking to the prompt span it was sent under.
+//!
 //! A session's start or wake is timed a stage at a time, and written once its first turn runs (`start`).
+//!
+//! What users do is traced too: each request to the API is a server span (`requests`), and a UI's connection on `/acp`
+//! is written once it closes, with a context worked out from its id. A turn links to the requests and connections
+//! that sent its prompts, and carrying out a proposal to the request that approved it.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -25,9 +35,10 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
 use opentelemetry::propagation::TextMapPropagator;
+pub use opentelemetry::trace::SpanContext;
 use opentelemetry::trace::{
-    Link, Span as _, SpanContext, SpanId, SpanKind, Status, TraceContextExt, TraceFlags, TraceId,
-    TraceState, Tracer as _, TracerProvider as _,
+    Link, Span as _, SpanId, SpanKind, Status, TraceContextExt, TraceFlags, TraceId, TraceState,
+    Tracer as _, TracerProvider as _,
 };
 use opentelemetry::{Context, KeyValue};
 use opentelemetry_otlp::WithExportConfig;
@@ -40,8 +51,10 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::texts::Texts;
 
+pub mod requests;
 mod start;
 
+pub use requests::Request;
 pub use start::Stage as StartStage;
 
 /// The runtime's tracer, or nothing when the deployment doesn't collect traces. Cheap to clone.
@@ -57,6 +70,10 @@ struct Inner {
     started_from: Mutex<HashMap<Uuid, SpanContext>>,
     /// Each session's start under way (`start`).
     starts: Mutex<HashMap<Uuid, start::Pending>>,
+    /// Each session's agent working with no turn running ([`Traces::agent_working`]).
+    unprompted: Mutex<HashMap<Uuid, Unprompted>>,
+    /// Each session's last turn, which the agent's work after it links to.
+    last_turn: Mutex<HashMap<Uuid, SpanContext>>,
     /// Where the attributes of the session a span is about are read from.
     sessions: OnceLock<(PgPool, Arc<Texts>)>,
 }
@@ -96,11 +113,16 @@ pub struct Written {
     pub parent: Option<String>,
     /// Its own context, when that was worked out before it was written ([`autopilot_run`]).
     pub context: Option<SpanContext>,
+    pub kind: SpanKind,
+    /// The spans it links to.
+    pub links: Vec<SpanContext>,
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
     pub attributes: Vec<KeyValue>,
     /// What happened meanwhile: name, when, attributes.
     pub events: Vec<(&'static str, DateTime<Utc>, Vec<KeyValue>)>,
+    /// Why what it covers failed, as its status; none leaves its status unset.
+    pub error: Option<String>,
 }
 
 impl Written {
@@ -109,10 +131,13 @@ impl Written {
             name,
             parent: None,
             context: None,
+            kind: SpanKind::Internal,
+            links: Vec::new(),
             start,
             end,
             attributes: Vec::new(),
             events: Vec::new(),
+            error: None,
         }
     }
 
@@ -126,6 +151,12 @@ impl Written {
 /// and it's written when the run stops.
 pub fn autopilot_run(run: Uuid) -> SpanContext {
     context_of(run)
+}
+
+/// The context of UI connection `id`'s span on `/acp`, worked out from its id: the turns its prompts start link to it
+/// while it's open, and it's written when it closes.
+pub fn acp_connection(id: Uuid) -> SpanContext {
+    context_of(id)
 }
 
 /// A span context whose ids are `id`'s bytes.
@@ -151,6 +182,26 @@ struct Running {
     turn: Context,
     prompt: Context,
     linked: HashSet<TraceId>,
+}
+
+/// The agent working without a prompt: since when, the turn it followed, and the agent traces seen meanwhile.
+struct Unprompted {
+    since: DateTime<Utc>,
+    after: Option<SpanContext>,
+    linked: Vec<SpanContext>,
+}
+
+impl Unprompted {
+    fn written(self, how: &'static str, origin: Option<String>) -> Written {
+        let end = Utc::now().max(self.since);
+        let mut span = Written::new("sloppod.agent.background", self.since, end)
+            .attribute("sloppod.agent.background.end", how);
+        if let Some(origin) = origin {
+            span = span.attribute("sloppod.agent.background.origin", origin);
+        }
+        span.links = self.after.into_iter().chain(self.linked).collect();
+        span
+    }
 }
 
 impl Traces {
@@ -198,6 +249,8 @@ impl Traces {
             turns: Mutex::default(),
             started_from: Mutex::default(),
             starts: Mutex::default(),
+            unprompted: Mutex::default(),
+            last_turn: Mutex::default(),
             sessions: OnceLock::new(),
         })))
     }
@@ -250,6 +303,15 @@ impl Traces {
                 span.end();
             }
         }
+        // So does the agent's work without a prompt, with only the session's id: reading the rest takes a query.
+        let unprompted: Vec<_> = inner.unprompted.lock().unwrap().drain().collect();
+        for (session, stretch) in unprompted {
+            self.write(
+                stretch
+                    .written("stopped", None)
+                    .attribute("sloppod.session.id", session.to_string()),
+            );
+        }
         match tokio::task::spawn_blocking(move || inner.provider.shutdown()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => tracing::warn!(error = %e, "sending the last of the runtime's traces"),
@@ -264,16 +326,74 @@ impl Traces {
 
     /// Starts a turn of `session`: its trace, until the returned turn is dropped.
     pub fn turn(&self, session: Uuid) -> Turn {
+        self.turn_from(session, Vec::new())
+    }
+
+    /// Starts a turn of `session` that its agent was running already when this runtime took the session over: after a
+    /// restart, a hand-off or a lost link. It links to `stopped`, the prompt span (as a traceparent) the turn was sent
+    /// under, whose turn ended `stopped` or `disconnected` while the agent's went on.
+    pub fn resumed_turn(&self, session: Uuid, stopped: Option<&str>) -> Turn {
+        let turn = self.turn(session);
+        if let Some(context) = &turn.turn {
+            let span = context.span();
+            span.set_attribute(KeyValue::new("sloppod.turn.resumed", true));
+            if let Some(stopped) = stopped.and_then(remote) {
+                span.add_link(stopped, vec![KeyValue::new("sloppod.link", "resumed")]);
+            }
+        }
+        turn
+    }
+
+    /// `session`'s agent works with no turn of the runtime's running, e.g. on a background task's end: a
+    /// `sloppod.agent.background` span starts, unless one has.
+    pub fn agent_working(&self, session: Uuid) {
+        let Some(inner) = &self.0 else {
+            return;
+        };
+        let after = inner.last_turn.lock().unwrap().get(&session).cloned();
+        inner
+            .unprompted
+            .lock()
+            .unwrap()
+            .entry(session)
+            .or_insert_with(|| Unprompted {
+                since: Utc::now(),
+                after,
+                linked: Vec::new(),
+            });
+    }
+
+    /// `session`'s agent stopped working without a prompt, `how`: `ended` with a result, which says what started it
+    /// (`origin`) when the agent tells; `turn` as a turn starts; or its link or the session going. Writes its
+    /// `sloppod.agent.background` span, if one started.
+    pub fn agent_idle(&self, session: Uuid, how: &'static str, origin: Option<String>) {
+        let Some(inner) = &self.0 else {
+            return;
+        };
+        let stretch = inner.unprompted.lock().unwrap().remove(&session);
+        if let Some(stretch) = stretch {
+            self.finished_about(session, stretch.written(how, origin));
+        }
+    }
+
+    /// Starts a turn of `session` that takes the prompts `senders` sent: a user's requests, or their UIs' connections.
+    /// It links to each.
+    pub fn turn_from(&self, session: Uuid, senders: Vec<SpanContext>) -> Turn {
         let Some(inner) = &self.0 else {
             return Turn::default();
         };
-        let links = inner
+        let mut links: Vec<Link> = inner
             .started_from
             .lock()
             .unwrap()
             .get(&session)
             .map(|from| vec![Link::with_context(from.clone())])
             .unwrap_or_default();
+        links.extend(
+            senders
+                .into_iter()
+                .map(|from| Link::new(from, vec![KeyValue::new("sloppod.link", "prompt")], 0)),
+        );
         let span = inner
             .tracer
             .span_builder("sloppod.turn")
@@ -281,12 +401,61 @@ impl Traces {
             .with_attributes([KeyValue::new("sloppod.session.id", session.to_string())])
             .with_links(links)
             .start_with_context(&inner.tracer, &Context::new());
+        let turn = Context::new().with_span(span);
+        let stamp = Arc::new(Mutex::new(Stamp::default()));
+        self.stamp_session(session, &turn, &stamp);
         Turn {
             traces: self.clone(),
             session,
-            turn: Some(Context::new().with_span(span)),
+            turn: Some(turn),
             prompt: None,
+            stamp,
         }
+    }
+
+    /// A span of the runtime's receiving something `parent` sent, e.g. a UI's message under the user's action, that
+    /// links to `links`.
+    pub fn received(
+        &self,
+        name: &'static str,
+        parent: &SpanContext,
+        links: impl IntoIterator<Item = SpanContext>,
+        attributes: Vec<KeyValue>,
+    ) -> Span {
+        let Some(inner) = &self.0 else {
+            return Span(None);
+        };
+        let span = inner
+            .tracer
+            .span_builder(name)
+            .with_kind(SpanKind::Server)
+            .with_attributes(attributes)
+            .with_links(links.into_iter().map(Link::with_context).collect())
+            .start_with_context(
+                &inner.tracer,
+                &Context::new().with_remote_span_context(parent.clone()),
+            );
+        Span(Some(span))
+    }
+
+    /// The root of a trace of its own, linking to `links`: for work that outlives what started it.
+    pub fn linked(
+        &self,
+        name: &'static str,
+        links: impl IntoIterator<Item = SpanContext>,
+        attributes: Vec<KeyValue>,
+    ) -> Span {
+        let Some(inner) = &self.0 else {
+            return Span(None);
+        };
+        let span = inner
+            .tracer
+            .span_builder(name)
+            .with_kind(SpanKind::Internal)
+            .with_attributes(attributes)
+            .with_links(links.into_iter().map(Link::with_context).collect())
+            .start_with_context(&inner.tracer, &Context::new());
+        Span(Some(span))
     }
 
     /// A span for something `session`'s agent asked of the runtime: under its running turn's prompt, linking to
@@ -339,13 +508,23 @@ impl Traces {
             return;
         };
         let mut turns = inner.turns.lock().unwrap();
-        if let Some(running) = turns.get_mut(&session)
-            && running.linked.insert(agent.trace_id())
+        if let Some(running) = turns.get_mut(&session) {
+            if running.linked.insert(agent.trace_id()) {
+                running
+                    .prompt
+                    .span()
+                    .add_link(agent.clone(), vec![KeyValue::new("sloppod.link", "agent")]);
+            }
+            return;
+        }
+        drop(turns);
+        if let Some(stretch) = inner.unprompted.lock().unwrap().get_mut(&session)
+            && !stretch
+                .linked
+                .iter()
+                .any(|seen| seen.trace_id() == agent.trace_id())
         {
-            running
-                .prompt
-                .span()
-                .add_link(agent.clone(), vec![KeyValue::new("sloppod.link", "agent")]);
+            stretch.linked.push(agent.clone());
         }
     }
 
@@ -401,13 +580,17 @@ impl Traces {
         let mut written = inner
             .tracer
             .span_builder(span.name)
-            .with_kind(SpanKind::Internal)
+            .with_kind(span.kind)
+            .with_links(span.links.into_iter().map(Link::with_context).collect())
             .with_start_time(SystemTime::from(span.start))
             .with_attributes(span.attributes)
             .start_with_context(&inner.tracer, &parent);
         NEXT_IDS.set(None);
         for (name, at, attributes) in span.events {
             written.add_event_with_timestamp(name, SystemTime::from(at), attributes);
+        }
+        if let Some(error) = span.error {
+            written.set_status(Status::error(error));
         }
         written.end_with_timestamp(SystemTime::from(span.end));
     }
@@ -450,6 +633,35 @@ impl Traces {
         });
     }
 
+    /// Stamps a turn's spans with its session's attributes (kind, agent, model, work items, …), as the spans about the
+    /// session have them: read in the background, as that takes a query, and set on the turn and, once it starts or if
+    /// it has, its prompt.
+    fn stamp_session(&self, session: Uuid, turn: &Context, stamp: &Arc<Mutex<Stamp>>) {
+        let Some(inner) = &self.0 else {
+            return;
+        };
+        let (Some((db, texts)), Ok(runtime)) =
+            (inner.sessions.get(), tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        let (db, texts, turn, stamp) = (db.clone(), texts.clone(), turn.clone(), stamp.clone());
+        runtime.spawn(async move {
+            let attributes: Vec<KeyValue> =
+                crate::telemetry::session_attributes(&db, session, &texts)
+                    .await
+                    .into_iter()
+                    .filter(|(key, _)| key != "sloppod.session.id")
+                    .map(|(key, value)| KeyValue::new(key, value))
+                    .collect();
+            let mut stamp = stamp.lock().unwrap();
+            for context in [Some(&turn), stamp.prompt.as_ref()].into_iter().flatten() {
+                context.span().set_attributes(attributes.clone());
+            }
+            stamp.attributes = Some(attributes);
+        });
+    }
+
     fn running(&self, session: Uuid, turn: &Context, prompt: &Context) {
         if let Some(inner) = &self.0 {
             inner.turns.lock().unwrap().insert(
@@ -470,8 +682,13 @@ impl Traces {
             if turns.get(&session).is_some_and(|running| {
                 running.prompt.span().span_context().span_id()
                     == prompt.span().span_context().span_id()
-            }) {
-                turns.remove(&session);
+            }) && let Some(running) = turns.remove(&session)
+            {
+                inner
+                    .last_turn
+                    .lock()
+                    .unwrap()
+                    .insert(session, running.turn.span().span_context().clone());
             }
         }
     }
@@ -484,6 +701,15 @@ pub struct Turn {
     session: Uuid,
     turn: Option<Context>,
     prompt: Option<Context>,
+    stamp: Arc<Mutex<Stamp>>,
+}
+
+/// The session's attributes for a turn's spans, once read, and its prompt span, once started: kept together, so the
+/// prompt gets them whichever comes first.
+#[derive(Default)]
+struct Stamp {
+    attributes: Option<Vec<KeyValue>>,
+    prompt: Option<Context>,
 }
 
 impl Turn {
@@ -491,19 +717,25 @@ impl Turn {
     /// context, as the `traceparent` to send the agent.
     pub fn send(&mut self) -> Option<String> {
         self.traces.turn_began(self.session);
+        self.traces.agent_idle(self.session, "turn", None);
         let (Some(inner), Some(turn)) = (&self.traces.0, &self.turn) else {
             return None;
         };
+        let mut stamp = self.stamp.lock().unwrap();
+        let mut attributes = vec![KeyValue::new(
+            "sloppod.session.id",
+            self.session.to_string(),
+        )];
+        attributes.extend(stamp.attributes.iter().flatten().cloned());
         let span = inner
             .tracer
             .span_builder("sloppod.prompt")
             .with_kind(SpanKind::Client)
-            .with_attributes([KeyValue::new(
-                "sloppod.session.id",
-                self.session.to_string(),
-            )])
+            .with_attributes(attributes)
             .start_with_context(&inner.tracer, turn);
         let prompt = turn.with_span(span);
+        stamp.prompt = Some(prompt.clone());
+        drop(stamp);
         self.traces.running(self.session, turn, &prompt);
         let traceparent = traceparent(&prompt);
         self.prompt = Some(prompt);
@@ -594,6 +826,63 @@ mod tests {
             .iter()
             .find(|span| span.name == name)
             .unwrap_or_else(|| panic!("no {name} span"))
+    }
+
+    fn value_of(span: &SpanData, key: &str) -> Option<String> {
+        span.attributes
+            .iter()
+            .find(|kv| kv.key.as_str() == key)
+            .map(|kv| kv.value.to_string())
+    }
+
+    /// A turn's spans say which session they're of, as the spans about it do: its kind, agent, model and work items,
+    /// read in the background, whether that's done before the prompt starts or after.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_turn_says_which_kind_of_session_agent_and_model_it_is(db: PgPool) {
+        let (session, item) = crate::events::test_util::session_on_an_item(&db).await;
+        let (traces, exporter) = Traces::in_memory();
+        traces.read_sessions_from(db, Arc::new(Texts::default()));
+        for wait in [true, false] {
+            let mut turn = traces.turn(session);
+            if wait {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            turn.send();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(turn);
+        }
+        let spans = exporter.get_finished_spans().unwrap();
+        let stamped: Vec<_> = spans
+            .iter()
+            .filter(|s| s.name == "sloppod.turn" || s.name == "sloppod.prompt")
+            .collect();
+        assert_eq!(stamped.len(), 4);
+        for span in stamped {
+            let attributes: Vec<_> = span
+                .attributes
+                .iter()
+                .filter(|kv| kv.key.as_str() == "sloppod.session.id")
+                .collect();
+            assert_eq!(attributes.len(), 1, "{}: the id once", span.name);
+            assert_eq!(
+                value_of(span, "sloppod.session.kind").as_deref(),
+                Some("work")
+            );
+            assert_eq!(
+                value_of(span, "sloppod.agent").as_deref(),
+                Some("claude-code")
+            );
+            assert_eq!(
+                value_of(span, "sloppod.model").as_deref(),
+                Some("claude-opus")
+            );
+            assert_eq!(
+                value_of(span, "sloppod.work_items"),
+                Some(item.to_string()),
+                "{}",
+                span.name
+            );
+        }
     }
 
     #[test]
@@ -805,6 +1094,103 @@ mod tests {
         );
     }
 
+    /// Waits for the span named `name` that `finished_about` writes in the background.
+    async fn written(
+        exporter: &opentelemetry_sdk::trace::InMemorySpanExporter,
+        name: &str,
+    ) -> Vec<SpanData> {
+        for _ in 0..100 {
+            let spans = exporter.get_finished_spans().unwrap();
+            if spans.iter().any(|span| span.name == name) {
+                return spans;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no {name} span");
+    }
+
+    #[tokio::test]
+    async fn the_agent_working_without_a_prompt_is_a_span_after_its_turn() {
+        let (traces, exporter) = Traces::in_memory();
+        let session = Uuid::now_v7();
+        let agent = remote("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01").unwrap();
+        // With no work since, a result ends nothing.
+        traces.agent_idle(session, "ended", None);
+        let mut turn = traces.turn(session);
+        turn.send();
+        turn.end("ended", None);
+        drop(turn);
+        traces.agent_working(session);
+        traces.agent_working(session);
+        traces.agent_seen(session, &agent);
+        traces.agent_seen(session, &agent);
+        traces.agent_idle(session, "ended", Some("task-notification".into()));
+
+        let spans = written(&exporter, "sloppod.agent.background").await;
+        let background: Vec<_> = spans
+            .iter()
+            .filter(|span| span.name == "sloppod.agent.background")
+            .collect();
+        assert_eq!(background.len(), 1);
+        let (background, turn) = (background[0], named(&spans, "sloppod.turn"));
+        assert_ne!(
+            background.span_context.trace_id(),
+            turn.span_context.trace_id()
+        );
+        let linked: Vec<_> = background
+            .links
+            .links
+            .iter()
+            .map(|link| link.span_context.clone())
+            .collect();
+        assert_eq!(linked, [turn.span_context.clone(), agent]);
+        for attribute in [
+            KeyValue::new("sloppod.agent.background.end", "ended"),
+            KeyValue::new("sloppod.agent.background.origin", "task-notification"),
+            KeyValue::new("sloppod.session.id", session.to_string()),
+        ] {
+            assert!(background.attributes.contains(&attribute), "{attribute:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_starting_ends_the_agents_work_without_a_prompt() {
+        let (traces, exporter) = Traces::in_memory();
+        let session = Uuid::now_v7();
+        traces.agent_working(session);
+        let mut turn = traces.turn(session);
+        turn.send();
+        let spans = written(&exporter, "sloppod.agent.background").await;
+        assert!(
+            named(&spans, "sloppod.agent.background")
+                .attributes
+                .contains(&KeyValue::new("sloppod.agent.background.end", "turn"))
+        );
+    }
+
+    #[test]
+    fn a_resumed_turn_links_to_the_prompt_it_was_sent_under() {
+        let (traces, exporter) = Traces::in_memory();
+        let session = Uuid::now_v7();
+        let stopped = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let mut turn = traces.resumed_turn(session, Some(stopped));
+        turn.send();
+        turn.end("ended", None);
+        drop(turn);
+        let spans = exporter.get_finished_spans().unwrap();
+        let turn = named(&spans, "sloppod.turn");
+        assert!(
+            turn.attributes
+                .contains(&KeyValue::new("sloppod.turn.resumed", true))
+        );
+        assert_eq!(turn.links.links[0].span_context, remote(stopped).unwrap());
+        assert!(
+            turn.links.links[0]
+                .attributes
+                .contains(&KeyValue::new("sloppod.link", "resumed"))
+        );
+    }
+
     /// Keeps the names of the spans exported, which the in-memory exporter forgets on shutdown.
     #[derive(Debug, Clone, Default)]
     struct Names(Arc<Mutex<Vec<String>>>);
@@ -831,6 +1217,8 @@ mod tests {
         // Its agent is still at work when the runtime stops.
         let mut running = traces.turn(Uuid::now_v7());
         running.send();
+        // So is another agent working without a prompt.
+        traces.agent_working(Uuid::now_v7());
         // A batch goes every few seconds; these haven't yet.
         assert!(names.0.lock().unwrap().is_empty());
         traces.shutdown().await;
@@ -839,6 +1227,7 @@ mod tests {
         assert_eq!(
             sent,
             [
+                "sloppod.agent.background",
                 "sloppod.prompt",
                 "sloppod.prompt",
                 "sloppod.turn",

@@ -1799,7 +1799,7 @@
         "x": 0,
         "y": 74
       },
-      "description": "Requests from sessions that the authorizer's decision refused (sloppod.egress.denied), by host. Why each was refused is sloppod.egress.reason on the event in the logs."
+      "description": "Requests from sessions that the authorizer's decision refused (sloppod.egress.denied), by host, leaving out the refusals its policies expect (Claude Code's own settings calls). Why each was refused is sloppod.egress.reason on the event in the logs."
     },
     {
       "type": "row",

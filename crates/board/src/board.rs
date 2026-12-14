@@ -50,6 +50,16 @@ pub struct Pushed {
     pub repo: String,
     pub branch: String,
     pub sha: String,
+    /// The branch is granted to the session and others push it too, such as an open pull request's head: the board
+    /// follows only pull requests sessions opened, so its pull request's base is looked up on GitHub.
+    pub granted: Option<Granted>,
+}
+
+/// A branch granted to a session that isn't only its own work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Granted {
+    /// The pull request the grant names, if it names one.
+    pub pull: Option<u64>,
 }
 
 /// Where the git proxy hands pushes to the board.
@@ -87,6 +97,13 @@ pub trait Source: Send + Sync {
     async fn branch_sha(&self, repo: &str, branch: &str) -> anyhow::Result<String>;
     /// Whether `branch` is on GitHub; an error when GitHub can't say.
     async fn branch_exists(&self, repo: &str, branch: &str) -> anyhow::Result<bool>;
+    /// The base of the open pull request from `branch`: `pull`'s if it's still open from there, otherwise any's.
+    async fn open_pull_base(
+        &self,
+        repo: &str,
+        branch: &str,
+        pull: Option<u64>,
+    ) -> anyhow::Result<Option<String>>;
 }
 
 #[async_trait]
@@ -110,6 +127,15 @@ impl Source for GitHubApp {
 
     async fn branch_exists(&self, repo: &str, branch: &str) -> anyhow::Result<bool> {
         GitHubApp::branch_exists(self, repo, branch).await
+    }
+
+    async fn open_pull_base(
+        &self,
+        repo: &str,
+        branch: &str,
+        pull: Option<u64>,
+    ) -> anyhow::Result<Option<String>> {
+        GitHubApp::open_pull_base(self, repo, branch, pull).await
     }
 }
 
@@ -174,7 +200,13 @@ async fn push_landing(
     let Some(session) = db::get_session(db, pushed.session).await? else {
         return Ok(());
     };
-    branch_changed(db, hub, source, &session, repo, branch, None).await
+    let base = match pushed.granted {
+        Some(Granted { pull }) if db::board_pull_base(db, repo, branch).await?.is_none() => {
+            source.open_pull_base(repo, branch, pull).await?
+        }
+        _ => None,
+    };
+    branch_changed(db, hub, source, &session, repo, branch, base.as_deref()).await
 }
 
 /// Reads the files `branch` changes against `base` (or its open pull request's base, or the default branch), posts
@@ -368,9 +400,9 @@ fn merge_notice(pull: &db::PullSeen<'_>, title: &str, overlaps: &[db::BoardOverl
     let branches: Vec<String> = overlaps.iter().map(|o| format!("`{}`", o.branch)).collect();
     format!(
         "sloppod: pull request {} ({}) from session \"{title}\" ({}) merged into `{base}` on {repo}. It changes files \
-         {} too: {}.\nGit may merge the two cleanly and the result still not hold. Merge `{base}` into your work (or \
-         rebase onto it), see that it still builds and its tests pass, and push, so its checks run against the new \
-         `{base}`; an open pull request of yours could otherwise merge with checks that never saw this change.",
+         {} too: {}.\nA clean git merge may still not hold. Merge `{base}` into your work (or rebase), check it builds \
+         and its tests pass, and push, so its checks run against the new `{base}`; otherwise a pull request of yours \
+         could merge with checks that never saw this change.",
         crate::pulls::pull_ref(repo, number),
         crate::pulls::pull_url(repo, number),
         pull.session,

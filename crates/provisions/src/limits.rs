@@ -187,7 +187,7 @@ pub async fn switched(state: &AppState, session: Uuid) {
 
 /// Keeps the sessions waiting for a usage limit in step with their accounts' quotas: one whose accounts are all
 /// limited until known times waits until just after the earliest, and one with an account that isn't limited any
-/// more carries on now.
+/// more carries on now. Each replica keeps the sessions it owns (ADR 38), which hold their waits.
 pub fn follow_quotas(state: &AppState) {
     let state = state.clone();
     let mut changes = state.quotas.subscribe();
@@ -205,7 +205,7 @@ pub fn follow_quotas(state: &AppState) {
                     continue;
                 }
             };
-            for (id, _) in waiting {
+            for (id, _) in state.hub.owned(waiting, |(s, _)| *s).await {
                 let Some((kind, context)) = of_session(&state, id).await else {
                     continue;
                 };

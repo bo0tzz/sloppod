@@ -52,7 +52,12 @@ enum Cmd {
     /// Steer a running turn.
     Steer { session: Uuid, text: String },
     /// Print a session's history.
-    Log { session: Uuid },
+    Log {
+        session: Uuid,
+        /// Keep printing its updates as they come, until the connection closes.
+        #[arg(long)]
+        follow: bool,
+    },
     /// Wait until the session's agent is idle.
     Wait {
         session: Uuid,
@@ -222,6 +227,7 @@ async fn main() -> anyhow::Result<()> {
                 Some(("session/prompt", prompt)),
                 allow,
                 false,
+                false,
             )
             .await?;
         }
@@ -235,11 +241,12 @@ async fn main() -> anyhow::Result<()> {
                 )),
                 false,
                 false,
+                false,
             )
             .await?;
         }
-        Cmd::Log { session } => {
-            acp(&args.url, session, None, false, true).await?;
+        Cmd::Log { session, follow } => {
+            acp(&args.url, session, None, false, true, follow).await?;
         }
         Cmd::Wait { session, timeout } => {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
@@ -402,6 +409,7 @@ async fn acp(
     send: Option<(&str, Vec<Value>)>,
     allow: bool,
     replay: bool,
+    follow: bool,
 ) -> anyhow::Result<()> {
     let url = format!(
         "{}/acp",
@@ -499,6 +507,9 @@ async fn acp(
                 }
                 loaded = true;
                 let Some((method, prompt)) = &send else {
+                    if follow {
+                        continue;
+                    }
                     return Ok(());
                 };
                 send_message(json!({"jsonrpc": "2.0", "id": 3, "method": method, "params": {"sessionId": session, "prompt": prompt}})).await?;

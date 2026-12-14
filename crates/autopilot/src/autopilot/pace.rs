@@ -1,5 +1,5 @@
 //! Pacing a run by its account's five-hour windows (ADR 32, step 3). A run on an account with usage limits reads how
-//! fast its sessions spend back from the quota gauges the runtime exports (`crate::metrics`) and from Claude Code's
+//! fast its sessions spend back from the quota gauges the runtime's `metrics` exports and from Claude Code's
 //! own cost counter, through the deployment's Prometheus-compatible query API (`telemetry.metricsQuery`), and starts
 //! sessions only as fast as the window has room for. A run on an endpoint has no windows: it fills its slots.
 //!
@@ -836,7 +836,7 @@ const MOST_READINGS: i64 = 1000;
 
 /// How far apart a range query from `start` to `end` asks for readings, in seconds: further apart over a long span, so
 /// it stays within what a store answers for one series.
-pub(crate) fn step(start: DateTime<Utc>, end: DateTime<Utc>) -> i64 {
+pub fn step(start: DateTime<Utc>, end: DateTime<Utc>) -> i64 {
     ((end - start).num_seconds() / MOST_READINGS).max(60)
 }
 
@@ -846,7 +846,7 @@ pub struct Query<'a> {
     pub base: &'a str,
 }
 
-pub(crate) static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+pub static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         // Under a store's own idle timeout (VictoriaMetrics' is a minute), so a pass doesn't reuse a connection the
@@ -855,6 +855,9 @@ pub(crate) static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .build()
         .expect("building the metrics query client")
 });
+
+/// The label a series of a session's telemetry names the session by.
+const SESSION: &str = "sloppod.session.id";
 
 /// A label of a series under either spelling: as the runtime exports it (`sloppod.credential.id`), or as a store
 /// that converts names to Prometheus' has it (`sloppod_credential_id`).
@@ -872,12 +875,15 @@ fn label<'a>(metric: &'a serde_json::Map<String, Value>, name: &str) -> Option<&
 pub struct Spent {
     pub session: Option<Uuid>,
     pub account: Option<Uuid>,
+    /// Where the endpoint is, for a series stamped with an endpoint model (`sloppod.model` =
+    /// `endpoint:<location>:<model>`), which Claude Code prices at Anthropic's rates all the same, so its dollars aren't what was spent.
+    pub endpoint: Option<String>,
     /// When, and how many dollars since the reading before.
     pub steps: Vec<Reading>,
 }
 
 impl Spent {
-    pub(crate) fn total(&self) -> f64 {
+    pub fn total(&self) -> f64 {
         self.steps.iter().map(|(_, dollars)| dollars).sum()
     }
 }
@@ -886,23 +892,38 @@ impl Spent {
 type Series = (serde_json::Map<String, Value>, Vec<Reading>);
 
 impl Query<'_> {
-    /// Every series of a metric from `start` to `end`, a minute apart or more. `name` is a regex of its name under
-    /// either spelling. With `summed`, each reading is the sum of the points since the one before (`sum_over_time`),
-    /// which is how a delta counter's are read.
+    /// Every series of a metric from `start` to `end`, a minute apart or more, or only a session's if `session` says
+    /// which. `name` is a regex of its name under either spelling. With `summed`, each reading is the sum of the points
+    /// since the one before (`sum_over_time`), which is how a delta counter's are read.
     async fn series(
         &self,
         name: &str,
         summed: bool,
+        session: Option<Uuid>,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> anyhow::Result<Vec<Series>> {
         let step = step(start, end);
-        let selector = format!("{{__name__=~\"{name}\"}}");
-        let query = if summed {
-            format!("sum_over_time({selector}[{step}s])")
-        } else {
-            selector
+        let selectors = match session {
+            None => vec![format!("{{__name__=~\"{name}\"}}")],
+            // The session's label under either spelling, as `label` reads it: a store has only one of them. Quoted, as
+            // Prometheus before 3.0 parses a name with dots only so.
+            Some(session) => [SESSION.to_string(), SESSION.replace('.', "_")]
+                .into_iter()
+                .map(|label| format!("{{__name__=~\"{name}\", \"{label}\"=\"{session}\"}}"))
+                .collect(),
         };
+        let query = selectors
+            .into_iter()
+            .map(|selector| {
+                if summed {
+                    format!("sum_over_time({selector}[{step}s])")
+                } else {
+                    selector
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" or ");
         let url = reqwest::Url::parse_with_params(
             &format!("{}/api/v1/query_range", self.base.trim_end_matches('/')),
             &[
@@ -956,7 +977,7 @@ impl Query<'_> {
     ) -> anyhow::Result<Vec<Reading>> {
         let account = account.to_string();
         let mut merged: BTreeMap<i64, f64> = BTreeMap::new();
-        for (metric, readings) in self.series(name, false, start, end).await? {
+        for (metric, readings) in self.series(name, false, None, start, end).await? {
             if label(&metric, "sloppod.credential.id") != Some(account.as_str())
                 || window.is_some_and(|w| label(&metric, "sloppod.quota.window") != Some(w))
             {
@@ -973,11 +994,12 @@ impl Query<'_> {
             .collect())
     }
 
-    /// What every session spent from `start` to `end`, by Claude Code's cost counter, a series at a time. Sessions
-    /// export it as deltas, stamped so ([`TEMPORALITY`]); what's left of it from before was cumulative, and is read
-    /// as such.
+    /// What every session spent from `start` to `end`, or only `session` if it says which, by Claude Code's cost
+    /// counter, a series at a time. Sessions export it as deltas, stamped so ([`TEMPORALITY`]); what's left of it from
+    /// before was cumulative, and is read as such.
     pub async fn spent(
         &self,
+        session: Option<Uuid>,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> anyhow::Result<Vec<Spent>> {
@@ -986,14 +1008,20 @@ impl Query<'_> {
         };
         let delta =
             |metric: &serde_json::Map<String, Value>| label(metric, TEMPORALITY) == Some("delta");
+        let endpoint = |metric: &serde_json::Map<String, Value>| {
+            label(metric, "sloppod.model")
+                .and_then(|model| model.strip_prefix("endpoint:"))
+                .map(|rest| rest.split_once(':').map_or(rest, |(at, _)| at).to_owned())
+        };
         let deltas = self
-            .series(COST, true, start, end)
+            .series(COST, true, session, start, end)
             .await?
             .into_iter()
             .filter(|(metric, _)| delta(metric))
             .map(|(metric, readings)| Spent {
-                session: uuid(&metric, "sloppod.session.id"),
+                session: uuid(&metric, SESSION),
                 account: uuid(&metric, "sloppod.credential.id"),
+                endpoint: endpoint(&metric),
                 // The first reading sums what came before `start`.
                 steps: readings
                     .into_iter()
@@ -1003,13 +1031,14 @@ impl Query<'_> {
                     .collect(),
             });
         let cumulative = self
-            .series(COST, false, start, end)
+            .series(COST, false, session, start, end)
             .await?
             .into_iter()
             .filter(|(metric, _)| !delta(metric))
             .map(|(metric, readings)| Spent {
-                session: uuid(&metric, "sloppod.session.id"),
+                session: uuid(&metric, SESSION),
                 account: uuid(&metric, "sloppod.credential.id"),
+                endpoint: endpoint(&metric),
                 // A series whose first reading comes after `start` began within the span: its process started there, from
                 // nothing, so all of that first reading was spent in it.
                 steps: readings
@@ -1164,7 +1193,7 @@ impl Query<'_> {
         let utilization = self
             .readings(UTILIZATION, account, Some("five_hour"), start, now)
             .await?;
-        let spent = self.spent(start, now).await?;
+        let spent = self.spent(None, start, now).await?;
         let mut totals: HashMap<Uuid, f64> = HashMap::new();
         for series in &spent {
             if let Some(session) = series.session {
@@ -1215,7 +1244,7 @@ type FittedAt = (DateTime<Utc>, Fitted);
 static FITTED: LazyLock<Mutex<HashMap<Uuid, FittedAt>>> = LazyLock::new(Default::default);
 
 /// An account's [`Fit`] as last read, if it was read since `since`, with no query.
-pub(crate) fn fit_read_since(account: Uuid, since: DateTime<Utc>) -> Option<Fit> {
+pub fn fit_read_since(account: Uuid, since: DateTime<Utc>) -> Option<Fit> {
     FITTED
         .lock()
         .unwrap()
@@ -1224,7 +1253,7 @@ pub(crate) fn fit_read_since(account: Uuid, since: DateTime<Utc>) -> Option<Fit>
         .and_then(|(_, fitted)| fitted.fit)
 }
 
-pub(crate) async fn fitted(
+pub async fn fitted(
     query: &Query<'_>,
     account: Uuid,
     now: DateTime<Utc>,
@@ -1279,7 +1308,7 @@ async fn by_spend(
             .into_iter()
             .collect();
     let (spent, others_spent) = split_spent(
-        &query.spent(now - OTHERS_OVER, now).await?,
+        &query.spent(None, now - OTHERS_OVER, now).await?,
         &own,
         run.account,
         now,
@@ -1429,17 +1458,215 @@ pub async fn count_slots(db: &PgPool, run: Uuid, every: std::time::Duration) -> 
     Ok(due)
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// What the tests here and the runtime's tests share.
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_util {
+    use std::collections::HashMap;
+
     use axum::extract::Query as Params;
     use axum::routing::get;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
 
-    pub(crate) fn at(minutes: i64) -> DateTime<Utc> {
+    pub fn at(minutes: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_800_000_000, 0).unwrap() + Duration::minutes(minutes)
     }
+
+    pub fn a_run() -> Run {
+        Run {
+            id: Uuid::now_v7(),
+            graph_id: Uuid::now_v7(),
+            owner: "dev".into(),
+            account: Uuid::now_v7(),
+            started_at: at(-60),
+            ends_at: at(LATER),
+            stopped_at: None,
+            stop_reason: None,
+            released: false,
+            stop_requested_at: None,
+            target: None,
+            groomer: None,
+            waiting_on: None,
+            stuck_since: None,
+            quota_at_start: None,
+            quota_at_stop: None,
+            digest_session: None,
+            digest: None,
+            digest_at: None,
+            digest_error: None,
+        }
+    }
+
+    /// A pass that measured by spend, started a session, and then waited.
+    pub fn a_full_pass() -> (Pass, Uuid, Uuid) {
+        let fit = Fit {
+            per_dollar: 0.01,
+            baseline: 0.02,
+            intervals: 10,
+            hours: 5.0,
+            dollars: 23.0,
+        };
+        let measure = Measure {
+            others: Some(0.03),
+            basis: Basis {
+                fit: Some((at(-5), fit)),
+                spent: Some(2.0),
+                others_spent: Some(0.5),
+                slot_hours: Some(1.0),
+                per_slot: Some(2.0),
+                finished_per_slot: Some(1.5),
+                held_hours: Some(0.5),
+                rate_by: Some("spend"),
+                need_from: Some("run_spend"),
+                spend_error: None,
+            },
+            ..measure(Some(0.1))
+        };
+        let first = decide(&measure, 8, 1, Some(at(-30)), at(LATER));
+        let then = decide(&measure, 8, 2, Some(at(0)), at(LATER));
+        let (session, item) = (Uuid::now_v7(), Uuid::now_v7());
+        let pass = Pass {
+            slots: 8,
+            measure: Some(measure),
+            decisions: vec![
+                Decision {
+                    taken: 1,
+                    last_added: Some(at(-30)),
+                    pace: first,
+                },
+                Decision {
+                    taken: 2,
+                    last_added: Some(at(0)),
+                    pace: then,
+                },
+            ],
+            started: vec![(session, item)],
+            ..Default::default()
+        };
+        (pass, session, item)
+    }
+
+    pub fn a_pass_event() -> crate::events::Event {
+        event(&a_run(), &a_full_pass().0)
+    }
+
+    /// A run going with a pace, for the gauges: its id.
+    pub fn a_pace_going() -> Uuid {
+        let run = a_run();
+        let (pass, _, _) = a_full_pass();
+        PACES.lock().unwrap().insert(
+            run.id,
+            Paced {
+                account: run.account,
+                owner: run.owner,
+                pace: pass.decisions.last().unwrap().pace.clone(),
+            },
+        );
+        run.id
+    }
+
+    /// A query API answering a range query for the utilization, the sessions in a turn, the slots taken or the cost
+    /// with those of `series`.
+    pub async fn query_api(series: Vec<Value>) -> String {
+        recording_query_api(series).await.0
+    }
+
+    /// A [`query_api`] that also keeps the queries it was asked.
+    pub async fn recording_query_api(
+        series: Vec<Value>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let asked_queries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = asked_queries.clone();
+        let app = axum::Router::new().route(
+            "/api/v1/query_range",
+            get(move |Params(params): Params<HashMap<String, String>>| {
+                let series = series.clone();
+                kept.lock().unwrap().push(params["query"].clone());
+                async move {
+                    let kind = |name: &str| {
+                        ["utilization", "turn", "slots", "cost"]
+                            .into_iter()
+                            .find(|kind| name.contains(kind))
+                    };
+                    let asked = kind(&params["query"]);
+                    // A delta series' readings are sums over each step; read as it is, it says nothing useful.
+                    let summed = params["query"].starts_with("sum_over_time(")
+                        && params["query"].ends_with(&format!("[{}s])", params["step"]));
+                    let result: Vec<Value> = series
+                        .into_iter()
+                        .filter(|s| kind(s["metric"]["__name__"].as_str().unwrap()) == asked)
+                        .filter(|s| summed || s["metric"]["sloppod.temporality"] != "delta")
+                        .filter(|s| selects(&params["query"], &s["metric"]))
+                        .collect();
+                    axum::Json(json!({
+                        "status": "success",
+                        "data": {"resultType": "matrix", "result": result},
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (base, asked_queries)
+    }
+
+    /// Whether a series' labels match a session's in `query`, as a store matches them: under the spelling the query
+    /// names, exactly. A query that names no session matches every series.
+    pub fn selects(query: &str, metric: &Value) -> bool {
+        let wanted: Vec<(String, &str)> = [SESSION.to_string(), SESSION.replace('.', "_")]
+            .into_iter()
+            .flat_map(|label| {
+                let prefix = format!("\"{label}\"=\"");
+                query
+                    .match_indices(&prefix)
+                    .filter_map(|(i, _)| query[i + prefix.len()..].split('"').next())
+                    .map(|id| (label.clone(), id))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        wanted.is_empty()
+            || wanted
+                .iter()
+                .any(|(label, id)| metric[label.as_str()].as_str() == Some(*id))
+    }
+
+    pub fn series(metric: Value, values: &[(i64, f64)]) -> Value {
+        json!({
+            "metric": metric,
+            "values": values
+                .iter()
+                .map(|(m, v)| json!([at(*m).timestamp(), v.to_string()]))
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    pub fn measure(rate: Option<f64>) -> Measure {
+        Measure {
+            now: at(0),
+            used: 0.4,
+            resets_at: Some(at(120)),
+            limited: false,
+            rate,
+            others: None,
+            // Half an hour at the rate.
+            need: rate.map(|rate| rate / 2.0),
+            basis: Basis::default(),
+        }
+    }
+
+    pub const LATER: i64 = 24 * 60;
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::routing::get;
+    use serde_json::json;
+
+    use super::test_util::measure;
+    use super::test_util::*;
+    use super::*;
 
     #[test]
     fn the_boundaries_are_the_running_windows_reset_and_every_five_hours_after() {
@@ -1559,22 +1786,6 @@ pub(crate) mod tests {
         assert_eq!(rate(&minutes(&[(0, 0.1), (20, 0.1)]), &one), None);
         assert_eq!(rate(&[], &one), None);
     }
-
-    fn measure(rate: Option<f64>) -> Measure {
-        Measure {
-            now: at(0),
-            used: 0.4,
-            resets_at: Some(at(120)),
-            limited: false,
-            rate,
-            others: None,
-            // Half an hour at the rate.
-            need: rate.map(|rate| rate / 2.0),
-            basis: Basis::default(),
-        }
-    }
-
-    const LATER: i64 = 24 * 60;
 
     #[test]
     fn the_target_is_whats_left_over_the_time_left_over_the_rate_capped_by_the_slots() {
@@ -1831,17 +2042,20 @@ pub(crate) mod tests {
             Spent {
                 session: Some(other),
                 account: Some(account),
+                endpoint: None,
                 steps: vec![(ago(200), 44.45), (ago(10), 8.55)],
             },
             // The run's own count over the last 30 minutes only.
             Spent {
                 session: Some(run),
                 account: Some(account),
+                endpoint: None,
                 steps: vec![(ago(60), 5.0), (ago(5), 1.0)],
             },
             Spent {
                 session: Some(Uuid::now_v7()),
                 account: Some(Uuid::now_v7()),
+                endpoint: None,
                 steps: vec![(ago(5), 100.0)],
             },
         ];
@@ -1976,99 +2190,6 @@ pub(crate) mod tests {
         assert_eq!(paired_per_slot(&[], &totals), None);
     }
 
-    fn a_run() -> Run {
-        Run {
-            id: Uuid::now_v7(),
-            graph_id: Uuid::now_v7(),
-            owner: "dev".into(),
-            account: Uuid::now_v7(),
-            started_at: at(-60),
-            ends_at: at(LATER),
-            stopped_at: None,
-            stop_reason: None,
-            released: false,
-            stop_requested_at: None,
-            target: None,
-            groomer: None,
-            waiting_on: None,
-            stuck_since: None,
-            quota_at_start: None,
-            quota_at_stop: None,
-            digest_session: None,
-            digest: None,
-            digest_at: None,
-            digest_error: None,
-        }
-    }
-
-    /// A pass that measured by spend, started a session, and then waited.
-    fn a_full_pass() -> (Pass, Uuid, Uuid) {
-        let fit = Fit {
-            per_dollar: 0.01,
-            baseline: 0.02,
-            intervals: 10,
-            hours: 5.0,
-            dollars: 23.0,
-        };
-        let measure = Measure {
-            others: Some(0.03),
-            basis: Basis {
-                fit: Some((at(-5), fit)),
-                spent: Some(2.0),
-                others_spent: Some(0.5),
-                slot_hours: Some(1.0),
-                per_slot: Some(2.0),
-                finished_per_slot: Some(1.5),
-                held_hours: Some(0.5),
-                rate_by: Some("spend"),
-                need_from: Some("run_spend"),
-                spend_error: None,
-            },
-            ..measure(Some(0.1))
-        };
-        let first = decide(&measure, 8, 1, Some(at(-30)), at(LATER));
-        let then = decide(&measure, 8, 2, Some(at(0)), at(LATER));
-        let (session, item) = (Uuid::now_v7(), Uuid::now_v7());
-        let pass = Pass {
-            slots: 8,
-            measure: Some(measure),
-            decisions: vec![
-                Decision {
-                    taken: 1,
-                    last_added: Some(at(-30)),
-                    pace: first,
-                },
-                Decision {
-                    taken: 2,
-                    last_added: Some(at(0)),
-                    pace: then,
-                },
-            ],
-            started: vec![(session, item)],
-            ..Default::default()
-        };
-        (pass, session, item)
-    }
-
-    pub(crate) fn a_pass_event() -> crate::events::Event {
-        event(&a_run(), &a_full_pass().0)
-    }
-
-    /// A run going with a pace, for the gauges: its id.
-    pub(crate) fn a_pace_going() -> Uuid {
-        let run = a_run();
-        let (pass, _, _) = a_full_pass();
-        PACES.lock().unwrap().insert(
-            run.id,
-            Paced {
-                account: run.account,
-                owner: run.owner,
-                pace: pass.decisions.last().unwrap().pace.clone(),
-            },
-        );
-        run.id
-    }
-
     #[test]
     fn a_pass_is_recorded_whole() {
         use opentelemetry::Value;
@@ -2199,7 +2320,7 @@ pub(crate) mod tests {
             http: &http,
             base: &base,
         };
-        let mut spent = query.spent(at(0), at(30)).await.unwrap();
+        let mut spent = query.spent(None, at(0), at(30)).await.unwrap();
         let deltas = spent.iter().position(|s| s.session == Some(since)).unwrap();
         let deltas = spent.remove(deltas);
         assert_eq!(deltas.account, Some(account));
@@ -2216,51 +2337,6 @@ pub(crate) mod tests {
         assert_eq!(spent[0].total(), 1.5);
         assert_eq!(spent[1].account, None);
         assert_eq!(spent[1].total(), 0.5);
-    }
-
-    /// A query API answering a range query for the utilization, the sessions in a turn, the slots taken or the cost
-    /// with those of `series`.
-    pub(crate) async fn query_api(series: Vec<Value>) -> String {
-        let app = axum::Router::new().route(
-            "/api/v1/query_range",
-            get(move |Params(params): Params<HashMap<String, String>>| {
-                let series = series.clone();
-                async move {
-                    let kind = |name: &str| {
-                        ["utilization", "turn", "slots", "cost"]
-                            .into_iter()
-                            .find(|kind| name.contains(kind))
-                    };
-                    let asked = kind(&params["query"]);
-                    // A delta series' readings are sums over each step; read as it is, it says nothing useful.
-                    let summed = params["query"].starts_with("sum_over_time(")
-                        && params["query"].ends_with(&format!("[{}s])", params["step"]));
-                    let result: Vec<Value> = series
-                        .into_iter()
-                        .filter(|s| kind(s["metric"]["__name__"].as_str().unwrap()) == asked)
-                        .filter(|s| summed || s["metric"]["sloppod.temporality"] != "delta")
-                        .collect();
-                    axum::Json(json!({
-                        "status": "success",
-                        "data": {"resultType": "matrix", "result": result},
-                    }))
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await });
-        base
-    }
-
-    pub(crate) fn series(metric: Value, values: &[(i64, f64)]) -> Value {
-        json!({
-            "metric": metric,
-            "values": values
-                .iter()
-                .map(|(m, v)| json!([at(*m).timestamp(), v.to_string()]))
-                .collect::<Vec<_>>(),
-        })
     }
 
     #[tokio::test]

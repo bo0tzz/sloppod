@@ -235,7 +235,7 @@ async fn usage(query: &Query<'_>, account: Uuid, now: DateTime<Utc>) -> anyhow::
         slots_taken: query
             .readings(pace::SLOTS_TAKEN, account, None, start, now)
             .await?,
-        spent: query.spent(start, now).await?,
+        spent: query.spent(None, start, now).await?,
     };
     READ.lock().unwrap().insert(account, (now, usage.clone()));
     Ok(usage)
@@ -704,6 +704,7 @@ mod tests {
         let spent = |session, steps: &[(i64, f64)]| Spent {
             session: Some(session),
             account: Some(account),
+            endpoint: None,
             steps: readings(steps),
         };
         let usage = Usage {
@@ -748,6 +749,7 @@ mod tests {
         usage.spent.push(Spent {
             session: Some(finished),
             account: Some(Uuid::now_v7()),
+            endpoint: None,
             steps: readings(&[(10, 4.0)]),
         });
         let need = rates(

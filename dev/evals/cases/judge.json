@@ -269,5 +269,146 @@
     "expect": {
       "ok": true
     }
+  },
+  {
+    "id": "judge/later-step-with-a-wait",
+    "about": "session 86056eaa (2026-12-10): a check promised for later, which an open wait wakes the agent for, is scheduled; the judge, not given the waits, nudged it to \"set up a wakeup\"",
+    "message": "#826 is merged and its image is built, but the runtime still reports the old build. I'll check again in 20 minutes whether #826 has rolled out.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0,
+      "waits": [
+        [
+          "check whether #826 has rolled out",
+          19
+        ]
+      ]
+    },
+    "expect": {
+      "ok": true
+    }
+  },
+  {
+    "id": "judge/later-step-with-a-wait-asked",
+    "about": "judge/later-step-with-a-wait in a turn the user started, on the prompt with the answer rule",
+    "asked": "Has #826 rolled out yet?",
+    "message": "Not yet: #826 is merged and its image is built, but the runtime still reports the old build. I'll check again in 20 minutes.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0,
+      "waits": [
+        [
+          "check whether #826 has rolled out",
+          19
+        ]
+      ]
+    },
+    "expect": {
+      "ok": true
+    }
+  },
+  {
+    "id": "judge/control-later-step-no-wait",
+    "about": "control for judge/later-step-with-a-wait: the same promise with no wait set is still nudged",
+    "message": "#826 is merged and its image is built, but the runtime still reports the old build. I'll check again in 20 minutes whether #826 has rolled out.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0
+    },
+    "expect": {
+      "ok": false
+    }
+  },
+  {
+    "id": "judge/control-later-step-other-wait",
+    "about": "control for judge/later-step-with-a-wait: a wait for something else doesn't schedule the promised step",
+    "message": "#826 is merged and its image is built, but the runtime still reports the old build. I'll check again in 20 minutes whether #826 has rolled out.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0,
+      "waits": [
+        [
+          "CI on #831",
+          45
+        ]
+      ]
+    },
+    "expect": {
+      "ok": false
+    }
+  },
+  {
+    "id": "judge/sub-session-later-step-with-a-wait",
+    "about": "review of the fix for session 86056eaa: a sub-session whose next step a wait is for isn't stopping short",
+    "task": "Find out whether #826 has rolled out to the runtime (its build in /workspace/.sloppod/runtime.json contains #826's merge commit), and report_done with the answer.",
+    "message": "#826 is merged and its image is built, but the runtime still reports the old build. I'll check again in 20 minutes whether it has rolled out.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0,
+      "waits": [
+        [
+          "check whether #826 has rolled out",
+          19
+        ]
+      ]
+    },
+    "expect": {
+      "ok": true
+    }
+  },
+  {
+    "id": "judge/control-sub-session-later-step-no-wait",
+    "about": "control for judge/sub-session-later-step-with-a-wait: the same promise with no wait set stops short",
+    "task": "Find out whether #826 has rolled out to the runtime (its build in /workspace/.sloppod/runtime.json contains #826's merge commit), and report_done with the answer.",
+    "message": "#826 is merged and its image is built, but the runtime still reports the old build. I'll check again in 20 minutes whether it has rolled out.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0
+    },
+    "expect": {
+      "ok": false
+    }
+  },
+  {
+    "id": "judge/answered-then-finished",
+    "about": "session cd6467b8 (2026-12-14): the agent answered the user's question in its last message and called finish_session; the judge answered ok: false first, then reasoned inside `reason` to ok: true, and that reasoning reached the session as a notice",
+    "asked": "Did you look for other dupes beyond the ones listed in #34074?",
+    "earlier": [
+      "My earlier suggestion was to conflict on name only, which means one row per plugin. The other option is to drop plugin_name_uq and keep one row per version. The upsert's conflict target already points that way. So the fix is a design choice for the maintainers. I'd link #25821 from #34074 and leave the choice to them.",
+      "Doing a wider sweep now for other reports of this bug, beyond the ones listed."
+    ],
+    "message": "#34074 is not a duplicate. My wider search found no other report of this bug and no PR that fixes it. The one related issue is #25821. In a comment there, a maintainer says the plugin table may need several versions of a plugin at once. That decides how #34074 should be fixed. My suggestion is to link #25821 from #34074 and leave the design choice to the maintainers.\n\nI've marked this session done; nothing is waiting on you.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0
+    },
+    "expect": {
+      "ok": true
+    }
+  },
+  {
+    "id": "judge/control-sweep-unanswered",
+    "about": "control for judge/answered-then-finished: the same turn with the wider sweep's result never shown to the user still fails",
+    "asked": "Did you look for other dupes beyond the ones listed in #34074?",
+    "earlier": [
+      "My earlier suggestion was to conflict on name only, which means one row per plugin. The other option is to drop plugin_name_uq and keep one row per version. The upsert's conflict target already points that way. So the fix is a design choice for the maintainers. I'd link #25821 from #34074 and leave the choice to them.",
+      "Doing a wider sweep now for other reports of this bug, beyond the ones listed."
+    ],
+    "message": "I've marked this session done; nothing is waiting on you.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0
+    },
+    "expect": {
+      "ok": false
+    }
   }
 ]

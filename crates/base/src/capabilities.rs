@@ -49,16 +49,21 @@ pub enum Part {
     Github,
     /// A memini key minted at placement, the runtime's proxy, and the agent's plugin.
     Memory,
-    /// The deployment's package hosts, reached directly, uninspected.
+    /// The deployment's package hosts, with any method and no credential.
     Egress,
-    /// The one host its grant names (`host`), reached directly and uninspected like the package hosts.
+    /// The one host its grant names (`host`), reached like the package hosts.
     Host,
+    /// Any public host, through the session's listener, for `GET` and `HEAD` only and with no credential (ADR 11).
+    Web,
     /// One of the owner's work graphs, through sloppod's MCP tools (ADR 30).
     Work,
     /// Starting sub-sessions of its own (ADR 27, #495).
     Spawn,
     /// Searching and reading the owner's other sessions' histories, on the repositories the session holds (#506).
     History,
+    /// The Kubernetes API through a listener of the session's own, with a token attached outside the pod (ADR 11,
+    /// 2026-12-10).
+    Kube,
 }
 
 /// Whose models a model part reaches.
@@ -102,15 +107,6 @@ pub const BUILTINS: &[Builtin] = &[
         parts: &[Part::Mcp("https://mcp.context7.com/mcp")],
     },
     Builtin {
-        name: capability::SUBSESSIONS,
-        // Every top-level session has it; a sub-session only when its parent allowed it (#495).
-        grantable: true,
-        start: Start::Always,
-        always_inherited: false,
-        needs: None,
-        parts: &[Part::Spawn],
-    },
-    Builtin {
         name: capability::GITHUB,
         grantable: true,
         start: Start::Offered,
@@ -134,6 +130,26 @@ pub const BUILTINS: &[Builtin] = &[
         always_inherited: false,
         needs: None,
         parts: &[Part::History],
+    },
+    Builtin {
+        name: capability::SUBSESSIONS,
+        // Offered, but off unless the owner chooses it: starting sub-sessions is theirs to turn on for a session
+        // (ADR 27, 2026-12-14). A sub-session gets it only when its parent passes it on (#495).
+        grantable: true,
+        start: Start::Optional,
+        always_inherited: false,
+        needs: None,
+        parts: &[Part::Spawn],
+    },
+    Builtin {
+        name: capability::WEB_READ,
+        grantable: true,
+        // It reaches any host, so a session has it only when its owner chooses it.
+        start: Start::Optional,
+        // Passed on like `packages`, unless the parent leaves it out.
+        always_inherited: false,
+        needs: None,
+        parts: &[Part::Web],
     },
     Builtin {
         name: capability::CODEX,
@@ -202,6 +218,16 @@ pub const BUILTINS: &[Builtin] = &[
         needs: None,
         parts: &[Part::Work],
     },
+    Builtin {
+        name: capability::KUBE,
+        // Asked for with `request_grant` or given from the grants list, with its level and scope; never in a starting
+        // set (ADR 2, 2026-12-10).
+        grantable: true,
+        start: Start::Not,
+        always_inherited: false,
+        needs: None,
+        parts: &[Part::Kube],
+    },
 ];
 
 pub fn builtin(name: &str) -> Option<&'static Builtin> {
@@ -254,6 +280,12 @@ pub fn account_kind(name: &str) -> Option<&'static str> {
     })
 }
 
+/// How long after its last use a grant of `name` given without an expiry runs out, if it does (ADR 11): `web:read`'s
+/// a day, so a grant in use doesn't run out, and one forgotten does.
+pub fn idle_expiry(name: &str) -> Option<chrono::TimeDelta> {
+    (name == capability::WEB_READ).then(|| chrono::TimeDelta::days(1))
+}
+
 /// The built-ins every new session has.
 pub fn always() -> impl Iterator<Item = &'static str> {
     BUILTINS
@@ -285,6 +317,10 @@ pub fn describe(grant: &Grant) -> String {
             .into(),
         capability::PACKAGES => "Package registries and tool downloads (crates.io, npm, PyPI, Go, GitHub releases, mise, \
                        public container and chart registries and others)."
+            .into(),
+        capability::WEB_READ => "Any public website or API, read only: `GET` and `HEAD` without a body, on ports 443 \
+                   and 80, with no credential of sloppod's (your own headers pass). HTTPS goes through the pod's proxy \
+                   (`HTTPS_PROXY`). Given without an expiry, runs out a day after it was last used."
             .into(),
         capability::CODEX => "Codex's API on chatgpt.com, with the first of the owner's ChatGPT logins this grant names.".into(),
         capability::ENDPOINT => "The inference API of the owner's model endpoint this grant names, which the session's model is on, through the runtime with its key; it follows the model.".into(),
@@ -354,7 +390,7 @@ pub fn describe(grant: &Grant) -> String {
             format!("{repo}: push the branch `{branch}`{pull}{exists}, {force}.")
         }
         capability::HOST => format!(
-            "{}, reached directly on ports 443 and 80: uninspected, and without credentials.",
+            "{}, on ports 443 and 80, with any method and without credentials.",
             grant.param("host").unwrap_or("?")
         ),
         capability::WORK => format!(
@@ -367,6 +403,7 @@ pub fn describe(grant: &Grant) -> String {
                 _ => "read it",
             }
         ),
+        capability::KUBE => crate::kube_access::describe(&grant.params),
         // A capability the owner defined says what it is itself.
         other => match grant.param("description") {
             Some(description) => description.to_owned(),
@@ -409,17 +446,27 @@ mod tests {
         assert!(!holds(&session(&["model"]), &chatgpt));
         assert_eq!(mcp_url("docs"), Some("https://mcp.context7.com/mcp"));
         assert_eq!(mcp_url("github"), None);
-        assert_eq!(
-            always().collect::<Vec<_>>(),
-            ["model", "docs", "subsessions"]
-        );
-        // Every top-level session can start sub-sessions; a sub-session only when its parent allows it (#495).
+        assert_eq!(always().collect::<Vec<_>>(), ["model", "docs"]);
+        // Starting sub-sessions is offered but off unless chosen (ADR 27, 2026-12-14); a sub-session only gets it when
+        // its parent allows it (#495).
         assert!(has_part("subsessions", &Part::Spawn));
-        assert!(!always_inherited("subsessions"));
-        assert_eq!(offered(|_| false), ["github", "packages", "history"]);
+        assert!(!always_inherited("subsessions") && !on_by_default("subsessions"));
+        assert_eq!(
+            offered(|_| false),
+            ["github", "packages", "history", "subsessions", "web:read"]
+        );
+        assert!(!on_by_default("web:read") && builtin("web:read").unwrap().grantable);
+        assert!(has_part("web:read", &Part::Web) && !has_part("packages", &Part::Web));
         assert_eq!(
             offered(|kind| kind == CHATGPT),
-            ["github", "packages", "history", "codex"]
+            [
+                "github",
+                "packages",
+                "history",
+                "subsessions",
+                "web:read",
+                "codex"
+            ]
         );
         assert!(builtin("packages").unwrap().grantable);
         assert!(!builtin("repo").unwrap().grantable && !builtin("memory").unwrap().grantable);

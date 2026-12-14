@@ -47,3 +47,30 @@ own when it's unset. An empty list turns it off.
 {{- define "sloppod.authzName" -}}
 {{- printf "%s-authz" (include "sloppod.fullname" . | trunc 57 | trimSuffix "-") -}}
 {{- end -}}
+
+{{/* Whether sessions may be granted Kubernetes access (ADR 2): somewhere to grant it. */}}
+{{- define "sloppod.kubeEnabled" -}}
+{{- if or .Values.kube.namespaces .Values.kube.namespaceSelector .Values.kube.cluster -}}true{{- end -}}
+{{- end -}}
+
+{{/* The kube levels, as a JSON list of {name, clusterRole}: kube.levels, or the chart's own read, write and admin. */}}
+{{- define "sloppod.kubeLevels" -}}
+{{- if .Values.kube.levels -}}
+{{- .Values.kube.levels | toJson -}}
+{{- else -}}
+{{- $fullname := include "sloppod.fullname" . -}}
+{{- list (dict "name" "read" "clusterRole" (printf "%s-kube-read" $fullname)) (dict "name" "write" "clusterRole" (printf "%s-kube-write" $fullname)) (dict "name" "admin" "clusterRole" (printf "%s-kube-admin" $fullname)) | toJson -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+The runtime's replicas: 2 when the values have no `replicas`, as after `helm upgrade --reuse-values` from a chart
+without it.
+*/}}
+{{- define "sloppod.replicas" -}}
+{{- if hasKey .Values "replicas" -}}
+{{- $r := toString .Values.replicas -}}
+{{- if not (regexMatch "^[0-9]+$" $r) }}{{ fail (printf "replicas must be a whole number, not %q" $r) }}{{ end -}}
+{{- $r -}}
+{{- else -}}2{{- end -}}
+{{- end -}}

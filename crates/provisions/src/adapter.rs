@@ -36,8 +36,8 @@ const DISALLOWED_TOOLS: &[&str] = &[
 pub fn session_prompt(context: &AgentContext, subagents: bool, memory: bool) -> String {
     let role = &context.session.role;
     let acts = role.acts();
-    // Whether it may start sub-sessions of its own (#495): every top-level session may, a sub-session only when its
-    // parent allowed it.
+    // Whether it may start sub-sessions of its own (#495): a top-level session when its owner turned it on, a
+    // sub-session when its parent allowed it.
     let spawns = crate::capabilities::holds(&context.session, &crate::capabilities::Part::Spawn);
     let mut prompt =
         String::from("You are running in a sloppod session: a sandboxed Kubernetes pod.\n");
@@ -265,7 +265,8 @@ const OUTWARD: &str = "\n# Acting outside the pod\n\
     - For write access to another repository, call `request_repository`.\n\
     - For a capability this session lacks, call `request_grant`; `list_grants` lists what you can ask for. A host \
     that doesn't resolve is blocked, e.g. a package registry while you lack `packages`: ask for the capability that \
-    reaches it, or for `host` with the host when none does, rather than working around it.\n";
+    reaches it, `web:read` to read one on no list, or `host` with the host when you need more than reads, rather \
+    than working around it.\n";
 
 /// The repository's board (ADR 33): when to post a plan, and what a delivered one is.
 const BOARD: &str = "\n# The repository's board\n\
@@ -296,7 +297,10 @@ const ASYNC: &str = "\n# Working asynchronously\n\
     expensive, out of scope, outward-facing, irreversible or theirs to decide, through `ask_user`.\n\
     - To ask the user something, call `ask_user`. It doesn't wait; the answer arrives later as a message. Use it for \
     decisions you can't make yourself, not to report progress or to ask leave for what the task already covers. Your \
-    own recommendation isn't the user's decision until they've answered. A question that no longer applies (they \
+    own recommendation isn't the user's decision until they've answered. A task doesn't cover breaking what others \
+    rely on that it didn't name, such as a contract documented as stable or data that can't be got back: call \
+    `ask_user` before you start on that, since a reply that says you need their decision doesn't ask them. Dropping \
+    or withdrawing your own work when they say so isn't that. A question that no longer applies (they \
     answered it in the chat, or you decided otherwise) is taken back with `withdraw_question`, saying why.\n\
     - Run long commands (builds, test suites) in the background and keep working. Don't end your turn saying \
     something is running unless it is.\n\
@@ -318,8 +322,9 @@ const ASYNC: &str = "\n# Working asynchronously\n\
     (building, waiting on CI or review, blocked on the user) and before you go quiet, saying what you wait for. Call \
     it in the same message as another tool call, so it costs no round of its own. A plan of the work's steps (your \
     todo list) shows as its progress.\n\
-    - If you have `wait_for`, use it to wait for what nothing else will tell you of: a time, or a GitHub event such \
-    as another repository's pull request merging or a workflow finishing. The session parks once you're quiet, and \
+    - If you have `wait_for`, use it to wait for what nothing else will tell you of: a time, a GitHub event such \
+    as another repository's pull request merging or a workflow finishing, or a fix to sloppod going live \
+    (`deployed`). The session parks once you're quiet, and \
     the first of the wait's conditions wakes it. News about your own pull requests and proposals, and answers to \
     your questions, wake it without one.\n\
     - If you have `add_tag` and `remove_tag`, the user's tags are labels they find sessions by: once you know what \
@@ -397,7 +402,8 @@ const HIGHLIGHT: &str = "\n# Highlighting for the user\n\
     chat wouldn't easily turn up. Each one costs them too: the session waits on them until they mark it seen. So:\n\
     - something they have to do that isn't a decision and that nothing else shows them: merge by hand, re-run a job, \
     add a credential;\n\
-    - a finding with serious consequences they didn't ask about: a security hole, data at risk;\n\
+    - a finding with serious consequences they didn't ask about: a security hole, a leaked secret, data at risk. \
+    Highlight it when you find it, even mid-task, not only in your reply, which scrolls away;\n\
     - the answer to something they asked, when other work has buried it or will. In a session about one thing, your \
     last reply is the answer; don't highlight it.\n\
     \n\
@@ -452,9 +458,10 @@ fn auto_mode_environment(context: &AgentContext) -> Vec<String> {
         "**Network posture**: egress is denied by default, outside the pod. The pod reaches the sloppod runtime \
          and, through an authorizing proxy that checks each request against the session's grants, the model API, \
          GitHub, the memory service and other granted services; with the `packages` grant it also reaches package \
-         registries and toolchain downloads directly. Hosts that aren't granted don't resolve, except that a link \
-         the user sends in a message opens that exact URL to `GET` for a day. The `list_grants` tool lists what the \
-         session may reach."
+         registries and toolchain downloads, and with `web:read` any public host for `GET` and `HEAD`. The pod's own \
+         HTTPS proxy (`HTTPS_PROXY`) decrypts its TLS so that proxy can check each request. Hosts that aren't \
+         granted don't resolve, except that a link the user sends in a message opens that exact URL to `GET` for a \
+         day. The `list_grants` tool lists what the session may reach."
             .to_owned(),
         "**Secrets management**: credentials never enter the pod. The tokens in its environment and config \
          (`CLAUDE_CODE_OAUTH_TOKEN`, `GH_TOKEN`, `MEMINI_API_KEY`, anything reading `sloppod-placeholder`) are \
@@ -961,7 +968,7 @@ mod tests {
             session: SessionContext {
                 session_id: "s".into(),
                 owner: "dev".into(),
-                // A top-level session starts with the ability to spawn (#495).
+                // One the user let start sub-sessions (#495, ADR 27 2026-12-14).
                 grants: vec![sloppod_contracts::Grant::new(
                     capability::SUBSESSIONS,
                     json!({}),
@@ -1065,6 +1072,17 @@ mod tests {
             !session_prompt(&with_repo(context(), "rw"), false, false)
                 .contains("built-in subagents")
         );
+
+        // A session starts without the `subsessions` grant unless the user turned it on (ADR 27, 2026-12-14): it isn't
+        // pointed at sub-sessions, only at its built-in subagents.
+        let mut plain = with_repo(context(), "rw");
+        plain
+            .session
+            .grants
+            .retain(|g| g.capability != capability::SUBSESSIONS);
+        let plain = session_prompt(&plain, true, false);
+        assert!(plain.contains("# Delegating") && plain.contains("built-in subagents"));
+        assert!(!plain.contains("spawn_session") && !plain.contains("goes to a sub-session"));
 
         // A sub-session doesn't start its own unless its parent allowed it (#495): it asks the parent instead.
         let mut sub = with_repo(context(), "rw");

@@ -1,6 +1,7 @@
 //! The runtime's database layer: its queries and migrations, the sessions' histories as tools and their semantic
 //! search, the session store, tags, the agents' raw transcript files (`transcripts`), sessions' waits, carrying
-//! proposals out once across replicas (`executions`) and the leases of jobs that run once across them (`jobs`).
+//! proposals out once across replicas (`executions`), the leases of jobs that run once across them (`jobs`) and the
+//! sessions each replica owns (`owners`).
 
 pub mod autopilot;
 pub mod claims;
@@ -14,7 +15,10 @@ pub mod executions;
 pub mod fanout;
 pub mod history;
 pub mod jobs;
+pub mod kube;
 pub mod notices;
+pub mod outbox;
+pub mod owners;
 pub mod previews;
 pub mod pushes;
 pub mod replicas;

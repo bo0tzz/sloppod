@@ -165,9 +165,6 @@ pub struct Credentials {
     db: PgPool,
     vault: Vault,
     github: Mutex<HashMap<Uuid, Arc<GitHubApp>>>,
-    /// The account last attached to each session's requests, by session and kind: what a quota report or a failed
-    /// turn is about, whichever account would be chosen now (#252). Lost on a restart, when the choice stands in.
-    attached: std::sync::Mutex<HashMap<(String, String), Uuid>>,
     /// When this replica last started reading each `github-user` token's reach again for a miss, whether or not it
     /// succeeded: a refused token or GitHub being down records no `checked_at`, and concurrent misses would each read it.
     reach_tries: std::sync::Mutex<HashMap<Uuid, DateTime<Utc>>>,
@@ -276,8 +273,16 @@ pub fn token_reaches(row: &CredentialRow, wanted: &str) -> Option<String> {
 /// How long after a `github-user` token's reach was read [`Credentials::reaching`] trusts it on a miss.
 pub const REACH_FRESH_FOR: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
 
+/// How often every `github-user` token's reach is read again ([`Credentials::refresh_github_users`]).
+pub const REACH_READ_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// How long after a `github-user` token's reach was read GraphQL's narrow-token rule (ADR 29) trusts it: one
+/// scheduled read's interval, with room for a run that comes late, so a token whose reads keep failing stops counting
+/// as narrow.
+pub const REACH_TRUSTED_FOR: chrono::TimeDelta = chrono::TimeDelta::minutes(90);
+
 /// When a `github-user` token's reach was last read from GitHub: when it was refreshed, or else added.
-fn reach_read_at(token: &CredentialRow) -> DateTime<Utc> {
+pub fn reach_read_at(token: &CredentialRow) -> DateTime<Utc> {
     token
         .config("checked_at")
         .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
@@ -314,7 +319,6 @@ impl Credentials {
             db,
             vault,
             github: Mutex::default(),
-            attached: Default::default(),
             reach_tries: Default::default(),
             github_api: sloppod_github::API.to_owned(),
             // The refresh runs while a session's request waits on the authorizer, which Envoy gives 10 s.
@@ -666,26 +670,64 @@ impl Credentials {
         Ok(Some((row, secret)))
     }
 
-    /// [`Self::account`], for a request it's attached to: kept as the account the session last used.
+    /// [`Self::account`], for a request it's attached to: kept as the account the session last used, where every
+    /// replica reads it, since the authorizer that attaches it runs on whichever replica Envoy picked, not
+    /// necessarily the session's owner (ADR 38). The row is only written when the account changes.
     pub async fn attach(&self, session: &SessionContext, kind: &str) -> sqlx::Result<Account> {
         let account = self.account(session, kind).await?;
         if let Account::Found(row) = &account {
-            self.attached
-                .lock()
-                .unwrap()
-                .insert((session.session_id.clone(), kind.to_owned()), row.id);
+            sqlx::query(
+                // Checked before the insert, so attaching the same account again neither writes nor locks the row;
+                // checked again on conflict, so a concurrent request making the same switch keeps the previous account.
+                "insert into session_attached_accounts (session_id, kind, credential_id)
+                 select $1, $2, $3 where not exists (
+                     select 1 from session_attached_accounts
+                     where session_id = $1 and kind = $2 and credential_id = $3
+                 )
+                 on conflict (session_id, kind) do update
+                 set previous_credential_id = session_attached_accounts.credential_id,
+                     credential_id = excluded.credential_id, attached_at = now()
+                 where session_attached_accounts.credential_id <> excluded.credential_id",
+            )
+            .bind(&session.session_id)
+            .bind(kind)
+            .bind(row.id)
+            .execute(&self.db)
+            .await?;
         }
         Ok(account)
     }
 
-    /// The id of the account last attached to a session's requests for a kind. Read when something about those
-    /// requests arrives (a quota report), before anything waits: a fallback meanwhile attaches another (#252).
-    pub fn attached(&self, session_id: &str, kind: &str) -> Option<Uuid> {
-        self.attached
-            .lock()
-            .unwrap()
-            .get(&(session_id.to_owned(), kind.to_owned()))
-            .copied()
+    /// The id of the account last attached to a session's requests for a kind, on any replica.
+    pub async fn attached(&self, session_id: &str, kind: &str) -> sqlx::Result<Option<Uuid>> {
+        sqlx::query_scalar(
+            "select credential_id from session_attached_accounts where session_id = $1 and kind = $2",
+        )
+        .bind(session_id)
+        .bind(kind)
+        .fetch_optional(&self.db)
+        .await
+    }
+
+    /// The id of the account attached to a session's requests for a kind as of a moment, for a quota report that
+    /// arrived then: one attached since, on any replica, isn't the one the report is about (#252). The moment is the
+    /// runtime's clock and the change the database's, so this relies on their clocks agreeing.
+    pub async fn attached_as_of(
+        &self,
+        session_id: &str,
+        kind: &str,
+        at: DateTime<Utc>,
+    ) -> sqlx::Result<Option<Uuid>> {
+        let id: Option<Option<Uuid>> = sqlx::query_scalar(
+            "select case when attached_at > $3 then previous_credential_id else credential_id end
+             from session_attached_accounts where session_id = $1 and kind = $2",
+        )
+        .bind(session_id)
+        .bind(kind)
+        .bind(at)
+        .fetch_optional(&self.db)
+        .await?;
+        Ok(id.flatten())
     }
 
     /// The account a session last used for a kind: the one last attached to its requests, if it's still there,
@@ -695,7 +737,7 @@ impl Credentials {
         session: &SessionContext,
         kind: &str,
     ) -> sqlx::Result<Option<CredentialRow>> {
-        let attached = self.attached(&session.session_id, kind);
+        let attached = self.attached(&session.session_id, kind).await?;
         self.used_as_of(session, kind, attached).await
     }
 
@@ -1002,6 +1044,17 @@ impl Credentials {
         owner: &str,
         id: Uuid,
     ) -> anyhow::Result<Option<Result<CredentialRow, Invalid>>> {
+        self.refresh_github_user_under(owner, id, None).await
+    }
+
+    /// [`Credentials::refresh_github_user`]; under `lease`, it keeps what it read only while the replica still holds
+    /// the job, so a former holder can't write an older read over a newer holder's.
+    async fn refresh_github_user_under(
+        &self,
+        owner: &str,
+        id: Uuid,
+        lease: Option<&sloppod_db::jobs::Lease>,
+    ) -> anyhow::Result<Option<Result<CredentialRow, Invalid>>> {
         let Some(row) = self.github_user(owner, &id.to_string()).await? else {
             return Ok(None);
         };
@@ -1010,6 +1063,12 @@ impl Credentials {
             Ok(config) => config,
             Err(why) => return Ok(Some(Err(why))),
         };
+        let mut tx = self.db.begin().await?;
+        if let Some(lease) = lease
+            && !lease.fence(&mut tx).await?
+        {
+            return Ok(None);
+        }
         let row: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "update credentials set config = $3 where id = $1 and owner = $2 and kind = $4 returning {COLUMNS}"
         )))
@@ -1017,9 +1076,47 @@ impl Credentials {
         .bind(owner)
         .bind(&config)
         .bind(GITHUB_USER)
-        .fetch_optional(&self.db)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(row.map(Ok))
+    }
+
+    /// Reads every owner's GitHub tokens' reach again ([`Credentials::refresh_github_user`]), under the job's `lease`,
+    /// so GraphQL's narrow-token rule (ADR 29) has a recent reach to trust ([`REACH_TRUSTED_FOR`]). A token GitHub
+    /// refuses, or one that can't be read, is logged and left as it was, and so stops counting as narrow once that
+    /// passes. Says whether it could list them.
+    pub async fn refresh_github_users(&self, lease: &sloppod_db::jobs::Lease) -> bool {
+        let tokens = match self.of_kind(GITHUB_USER).await {
+            Ok(tokens) => tokens,
+            Err(e) => {
+                tracing::warn!(error = %e, "listing GitHub tokens to read their reach again");
+                return false;
+            }
+        };
+        for token in tokens {
+            match lease.check().await {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    tracing::warn!(error = %e, "checking the GitHub tokens job's lease");
+                    return false;
+                }
+            }
+            match self
+                .refresh_github_user_under(&token.owner, token.id, Some(lease))
+                .await
+            {
+                Ok(Some(Ok(_)) | None) => {}
+                Ok(Some(Err(why))) => {
+                    tracing::info!(owner = %token.owner, credential = %token.id, "GitHub refused a token on reading its reach again: {why}");
+                }
+                Err(e) => {
+                    tracing::warn!(owner = %token.owner, credential = %token.id, error = %e, "reading a token's reach again");
+                }
+            }
+        }
+        true
     }
 
     /// One of the owner's GitHub tokens, by id, with the repository it reaches that's `wanted`, if it does (see
@@ -1471,12 +1568,27 @@ mod tests {
             role: SessionRole::Work,
         };
         credentials.attach(&session, CLAUDE).await.unwrap();
-        // Work's report arrives; before it's handled, Work's turn fails and the session falls back to Personal.
-        let arrived = credentials.attached("s", CLAUDE);
+        // Work's report arrives; before it's handled, Work's turn fails and the session falls back to Personal, on
+        // another replica.
+        let received = Utc::now();
         crate::quota::mark_limited(&db, work.id, Utc::now())
             .await
             .unwrap();
-        credentials.attach(&session, CLAUDE).await.unwrap();
+        // Several requests make the switch at once, as concurrent model requests do.
+        let other = std::sync::Arc::new(self::credentials(db.clone()).await);
+        let switches: Vec<_> = (0..8)
+            .map(|_| {
+                let (other, session) = (other.clone(), session.clone());
+                tokio::spawn(async move { other.attach(&session, CLAUDE).await.unwrap() })
+            })
+            .collect();
+        for switch in switches {
+            switch.await.unwrap();
+        }
+        let arrived = credentials
+            .attached_as_of("s", CLAUDE, received)
+            .await
+            .unwrap();
         let name = |row: Option<CredentialRow>| row.map(|r| r.name);
         assert_eq!(
             name(credentials.used(&session, CLAUDE).await.unwrap()).as_deref(),
@@ -1487,6 +1599,58 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(name(reported).as_deref(), Some("Work"));
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn an_account_attached_on_one_replica_is_the_one_another_reads(db: PgPool) {
+        // The authorizer that attaches runs on whichever replica Envoy picked; the session's owner reads (ADR 38).
+        let (authorizer, owner) = (credentials(db.clone()).await, credentials(db.clone()).await);
+        let work = add(&owner, "dev", claude("Work")).await;
+        let personal = add(&owner, "dev", claude("Personal")).await;
+        let session = SessionContext {
+            session_id: "s".into(),
+            owner: "dev".into(),
+            grants: vec![Grant::new(
+                "model",
+                json!({"credentials": [work.id.to_string(), personal.id.to_string()]}),
+            )],
+            role: SessionRole::Work,
+        };
+        let name = |row: Option<CredentialRow>| row.map(|r| r.name);
+        owner.attach(&session, CLAUDE).await.unwrap();
+        crate::quota::mark_limited(&db, work.id, Utc::now())
+            .await
+            .unwrap();
+        authorizer.attach(&session, CLAUDE).await.unwrap();
+        let attached_at = || async {
+            sqlx::query_scalar::<_, DateTime<Utc>>(
+                "select attached_at from session_attached_accounts where session_id = 's'",
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        };
+        let first = attached_at().await;
+        authorizer.attach(&session, CLAUDE).await.unwrap();
+        assert_eq!(
+            attached_at().await,
+            first,
+            "the same account again isn't written"
+        );
+        // Work's limit is lifted, so it would be chosen now, but Personal is the one the session's requests last used.
+        sqlx::query("delete from credential_quotas")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            name(owner.used(&session, CLAUDE).await.unwrap()).as_deref(),
+            Some("Personal")
+        );
+        owner.attach(&session, CLAUDE).await.unwrap();
+        assert_eq!(
+            name(authorizer.used(&session, CLAUDE).await.unwrap()).as_deref(),
+            Some("Work")
+        );
     }
     async fn defaults(credentials: &Credentials) -> Vec<String> {
         let rows = credentials.list("dev").await.unwrap();
@@ -1605,6 +1769,63 @@ mod tests {
             kept.config["repositories"],
             refreshed.config["repositories"]
         );
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn every_github_token_s_reach_is_read_again_under_the_job_s_lease(db: PgPool) {
+        use sloppod_db::jobs::{Job, Lease};
+        let api = sloppod_github::tests::user_github(3).await;
+        let credentials = credentials(db.clone()).await.with_github_api(Some(api));
+        let mut tokens = Vec::new();
+        for owner in ["dev", "other"] {
+            let token = credentials
+                .create(
+                    owner,
+                    NewCredential {
+                        kind: GITHUB_USER.into(),
+                        name: "mine".into(),
+                        config: Default::default(),
+                        secret: "github_pat_good".into(),
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            // As if it was read before octo/r1 and octo/r2 were added to it on GitHub.
+            sqlx::query(
+                "update credentials set config = config || '{\"repositories\": [\"octo/r0\"]}' \
+                 where id = $1",
+            )
+            .bind(token.id)
+            .execute(&db)
+            .await
+            .unwrap();
+            tokens.push(token);
+        }
+        // Revoked on GitHub since: left as it was, and the others are still read.
+        sqlx::query("update credentials set secret = $2 where id = $1")
+            .bind(tokens[0].id)
+            .bind(credentials.vault.encrypt(b"github_pat_revoked").unwrap())
+            .execute(&db)
+            .await
+            .unwrap();
+        let replica = Uuid::now_v7();
+        sloppod_db::replicas::register(&db, replica, None)
+            .await
+            .unwrap();
+        let lease = Lease::take(&db, replica, Job::GithubTokens).await.unwrap();
+
+        assert!(credentials.refresh_github_users(&lease).await);
+        let reach = async |token: &CredentialRow| {
+            let row = credentials
+                .get(&token.owner, token.id)
+                .await
+                .unwrap()
+                .unwrap();
+            row.config["repositories"].as_array().unwrap().len()
+        };
+        assert_eq!(reach(&tokens[0]).await, 1);
+        assert_eq!(reach(&tokens[1]).await, 3);
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]

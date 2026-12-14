@@ -95,6 +95,8 @@ pub fn routes() -> Router<AppState> {
             get(list_definitions).post(create_definition),
         )
         .route("/capabilities/offered", get(list_offered).post(add_offered))
+        .route("/kube", get(kube_offer))
+        .route("/kube/check", post(kube_check))
         .route(
             "/capabilities/{id}",
             delete(delete_definition).patch(update_definition),
@@ -120,7 +122,6 @@ pub fn routes() -> Router<AppState> {
         .route("/proposals/{id}/reviews", get(list_reviews))
         .route("/proposals/{id}/approve", post(approve))
         .route("/proposals/{id}/reject", post(reject))
-        .route("/proposals/{id}/request-changes", post(request_changes))
         .route("/proposals/{id}/change-requests", get(list_change_requests))
         .merge(crate::dashboard::routes())
         .merge(crate::work::api::routes())
@@ -147,7 +148,9 @@ fn decide_error(e: DecideError) -> ApiError {
 /// A session that's in a turn or deleted can't be parked: a conflict, not a failure.
 fn park_error(e: ParkError) -> ApiError {
     match e {
-        ParkError::InTurn | ParkError::Stopped => ApiError::conflict(e.to_string()),
+        ParkError::InTurn | ParkError::Stopped | ParkError::Woke => {
+            ApiError::conflict(e.to_string())
+        }
         ParkError::Failed(e) => e.into(),
     }
 }
@@ -530,7 +533,7 @@ async fn add_repo(
         )
         .await;
     }
-    let accessible = accessible_repos(&state, &user).await;
+    let accessible = accessible_repos(&state, &user).await?;
     let repo = find_repo(&accessible, wanted)
         .cloned()
         .ok_or_else(|| bad_request(format!("{wanted} isn't accessible to your GitHub App")))?;
@@ -628,6 +631,7 @@ async fn add_grant(
         &body.params,
         defined,
         &lifecycle::reserved_hosts(&state),
+        &state.kube_access,
     )
     .await?
     {
@@ -643,9 +647,30 @@ async fn add_grant(
         }
         Err(crate::grants::Refusal::Held(why)) => return Err(ApiError::conflict(why)),
     };
+    // A `kube` grant from the grants list names what its preview checked it as, so a level's rules or the namespaces
+    // changing since grant nothing the owner didn't see (ADR 2).
+    if grant.capability == sloppod_contracts::capability::KUBE
+        && let Some(seen) = body.params.get("checked").and_then(|c| c.as_str())
+        && seen != sloppod_base::kube_access::params_hash(&grant.params)
+    {
+        return Err(ApiError::conflict(
+            "what this grant reaches changed since it was checked; check it again",
+        ));
+    }
     if body.expires_at.is_some_and(|at| at <= chrono::Utc::now()) {
         return Err(bad_request("expires_at is in the past"));
     }
+    let expires_at = if grant.capability == sloppod_contracts::capability::KUBE {
+        sloppod_base::kube_access::bounded_expiry(
+            &grant.params,
+            body.expires_at,
+            state.kube_access.settings.max_write_hours,
+            chrono::Utc::now(),
+        )
+        .map_err(bad_request)?
+    } else {
+        body.expires_at
+    };
     if let Some(adoption) = &adoption {
         crate::definitions::add_adopted(&state.db, &user, std::slice::from_ref(adoption))
             .await?
@@ -655,7 +680,7 @@ async fn add_grant(
         let named = grant
             .param("repo")
             .is_some_and(|repo| session.context().names_branches(repo));
-        match db::grant_branch_once(&state.db, id, &grant, body.expires_at, named).await? {
+        match db::grant_branch_once(&state.db, id, &grant, expires_at, named).await? {
             db::BranchGranted::Granted => {}
             db::BranchGranted::Held => {
                 return Err(ApiError::conflict("the session already has that branch"));
@@ -667,11 +692,11 @@ async fn add_grant(
             }
         }
     } else if grant.capability == sloppod_contracts::capability::HOST {
-        if !db::grant_host(&state.db, id, &grant, body.expires_at).await? {
+        if !db::grant_host(&state.db, id, &grant, expires_at).await? {
             return Err(ApiError::conflict("the session already reaches that host"));
         }
     } else {
-        db::grant(&state.db, id, &grant, body.expires_at).await?;
+        db::grant(&state.db, id, &grant, expires_at).await?;
     }
     let what = format!(
         "the user granted this session {}",
@@ -713,6 +738,27 @@ async fn change_grant(
             "expires_at is in the past; revoke the grant instead",
         ));
     }
+    // Kubernetes access that writes is extended a few hours at a time, never made standing (ADR 2), and stored as
+    // capped.
+    let mut expires_at = body.expires_at;
+    if grant.capability == sloppod_contracts::capability::KUBE
+        && let Some(asked) = body.expires_at
+    {
+        expires_at = Some(
+            sloppod_base::kube_access::bounded_expiry(
+                &grant.params,
+                asked,
+                state.kube_access.settings.max_write_hours,
+                chrono::Utc::now(),
+            )
+            .map_err(bad_request)?,
+        );
+        if asked.is_none() && grant.params["writes"] != false {
+            return Err(bad_request(
+                "Kubernetes access that writes always runs out; extend it with a later expires_at",
+            ));
+        }
+    }
     let narrower = match body.narrow {
         true => Some(
             crate::grants::narrowed(&grant)
@@ -741,7 +787,7 @@ async fn change_grant(
         }
         None => narrower.clone(),
     };
-    db::change_grant(&state.db, id, grant_id, params.as_ref(), body.expires_at).await?;
+    db::change_grant(&state.db, id, grant_id, params.as_ref(), expires_at).await?;
     let mut changes = Vec::new();
     if let Some(params) = narrower {
         let narrowed = Grant {
@@ -753,7 +799,7 @@ async fn change_grant(
             crate::grants::describe(&narrowed)
         ));
     }
-    if let Some(expires_at) = body.expires_at {
+    if let Some(expires_at) = expires_at {
         changes.push(match expires_at {
             Some(at) => format!("now runs out at {}", at.to_rfc3339()),
             None => "no longer runs out".to_owned(),
@@ -812,8 +858,8 @@ async fn revoke_grant(
     Ok(Json(state.hub.session_api(&session).await))
 }
 
-async fn repos(State(state): State<AppState>, User(user): User) -> impl IntoResponse {
-    Json(accessible_repos(&state, &user).await)
+async fn repos(State(state): State<AppState>, User(user): User) -> ApiResult<impl IntoResponse> {
+    Ok(Json(accessible_repos(&state, &user).await?))
 }
 
 /// The most images a first message carries, as the UI allows for any message.
@@ -861,6 +907,7 @@ fn image_blocks(images: &[PromptImage]) -> Result<Vec<serde_json::Value>, String
 async fn create_session(
     State(state): State<AppState>,
     User(user): User,
+    request: crate::traces::Request,
     Json(new): Json<NewSession>,
 ) -> ApiResult<impl IntoResponse> {
     let requested_at = chrono::Utc::now();
@@ -944,15 +991,15 @@ async fn create_session(
             (starting.grants, starting.repo, starting.adoptions)
         }
         None => {
-            let repos = accessible_repos(&state, &user).await;
             let repo = match &new.repo {
                 Some(None) => None,
                 Some(Some(wanted)) => {
+                    let repos = accessible_repos(&state, &user).await?;
                     Some(find_repo(&repos, wanted.trim()).cloned().ok_or_else(|| {
                         bad_request(format!("{wanted} isn't accessible to your GitHub App"))
                     })?)
                 }
-                None => derive_repo(prompt, &repos),
+                None => derive_repo(prompt, &accessible_repos(&state, &user).await?),
             };
             let offered = crate::starting::offered(&state, &user).await?;
             let grants =
@@ -1007,7 +1054,8 @@ async fn create_session(
             workspace_copied_from: None,
             work_item: item.as_ref().map(|item| item.id),
             run: None,
-            started_from: None,
+            // Its turns link to the user's request that started it.
+            started_from: request.traceparent(),
             images: &images,
             uploads: &new.uploads,
             requested_at: Some(requested_at),
@@ -1088,8 +1136,11 @@ async fn delete_session(
     // waits while the root is marked and the tree listed, and refuses below a deleted session after.
     let mut pending = {
         let _tree = subsessions::lock_tree(&sloppod_base::locks::LOCKS, &state.db, id).await?;
+        // Listed before the root is marked: a sub-session this release can't read fails the delete before it changes
+        // anything.
+        let descendants = db::descendants(&state.db, id).await?;
         db::mark_deleted(&state.db, id).await?;
-        db::descendants(&state.db, id).await?
+        descendants
     };
     pending.push(session);
     while let Some(session) = pending.pop() {
@@ -1221,9 +1272,8 @@ async fn restart_session(
 }
 
 /// What an agent its owner restarted in its turn is told, so it can carry on.
-const RESTARTED_BY_USER: &str = "sloppod: the user restarted you in the middle of your turn, which ended it. The tool \
-    call that was running and any background tasks you started are gone; your working tree and files are intact. \
-    Check what had finished, then carry on where you left off.";
+const RESTARTED_BY_USER: &str = "sloppod: the user restarted you mid-turn, ending it: the running tool call and your \
+    background tasks are gone; your files are intact. Check what finished, then carry on.";
 
 async fn wake_session(
     State(state): State<AppState>,
@@ -1269,10 +1319,9 @@ async fn archive_session(
         ));
     }
     if session.archived_at.is_none() {
-        lifecycle::park(&state, &session, "archive")
+        lifecycle::park_to_archive(&state, &session)
             .await
             .map_err(park_error)?;
-        db::request_archive(&state.db, id).await?;
         crate::waits::end_all(&state, id, "archived", "the user archived the session").await;
     }
     let session = db::get_session(&state.db, id)
@@ -1476,6 +1525,27 @@ async fn list_offered(
         .map(crate::sources::shown)
         .collect();
     Ok(Json(offered))
+}
+
+/// What the deployment offers of `kube` for the grants list to offer (ADR 2); `null` where it's off.
+async fn kube_offer(State(state): State<AppState>, User(_): User) -> ApiResult<impl IntoResponse> {
+    Ok(Json(state.kube_access.offer().await?))
+}
+
+/// A `kube` grant checked as granting it would, without making it: what it reaches, whether it writes, and its
+/// warnings, for the grants list to show before the owner grants it.
+async fn kube_check(
+    State(state): State<AppState>,
+    User(_): User,
+    Json(params): Json<serde_json::Value>,
+) -> ApiResult<impl IntoResponse> {
+    Ok(Json(
+        state
+            .kube_access
+            .preview(&params)
+            .await
+            .map_err(bad_request)?,
+    ))
 }
 
 /// Adds an offered server as the caller's own definition, following its source.
@@ -1736,7 +1806,7 @@ async fn revoke_standing_approval(
     }
 }
 
-/// The hosts the user's sessions reach directly besides their grants (#95): the deployment's package hosts, which
+/// The hosts the user's sessions reach directly besides their grants (#95): the built-in package hosts, which
 /// sessions with `packages` reach, and the user's own, which all their sessions reach.
 async fn list_hosts(
     State(state): State<AppState>,
@@ -1744,7 +1814,7 @@ async fn list_hosts(
 ) -> ApiResult<impl IntoResponse> {
     let own = db::owner_hosts(&state.db, &user).await?;
     Ok(Json(json!({
-        "packages": state.config.direct_hosts,
+        "packages": &*sloppod_observe::config::PACKAGE_HOSTS,
         "own": own,
     })))
 }
@@ -1918,6 +1988,7 @@ struct Approval {
 async fn approve(
     State(state): State<AppState>,
     User(user): User,
+    request: crate::traces::Request,
     Path(id): Path<Uuid>,
     Query(approval): Query<Approval>,
     body: Option<Json<serde_json::Value>>,
@@ -1935,17 +2006,19 @@ async fn approve(
         edits: body.map(|Json(edits)| edits).unwrap_or_default(),
         seen: approval.seen,
     };
-    match proposals::decide(&state, id, verdict, &user, &user).await {
+    match proposals::decide(&state, id, verdict, &user, &user, request.context()).await {
         Ok(Some(proposal)) => Ok(Json(state.proposals.summarized(proposal))),
         Ok(None) => Err(not_found()),
         Err(e) => Err(decide_error(e)),
     }
 }
 
+/// `seen`: the `version` whose diff the decision's line comments are on, which they need.
 async fn reject(
     State(state): State<AppState>,
     User(user): User,
     Path(id): Path<Uuid>,
+    Query(approval): Query<Approval>,
     body: Option<Json<Decision>>,
 ) -> ApiResult<impl IntoResponse> {
     let decision = body.map(|Json(d)| d).unwrap_or_default();
@@ -1954,28 +2027,16 @@ async fn reject(
         id,
         Verdict::Reject {
             reason: decision.reason,
+            comments: decision.comments,
+            seen: approval.seen,
         },
         &user,
         &user,
+        None,
     )
     .await
     {
         Ok(Some(proposal)) => Ok(Json(state.proposals.summarized(proposal))),
-        Ok(None) => Err(not_found()),
-        Err(e) => Err(decide_error(e)),
-    }
-}
-
-/// `seen`: the proposal's `version` the user commented on, so the comments' lines are its.
-async fn request_changes(
-    State(state): State<AppState>,
-    User(user): User,
-    Path(id): Path<Uuid>,
-    Query(approval): Query<Approval>,
-    Json(body): Json<serde_json::Value>,
-) -> ApiResult<impl IntoResponse> {
-    match reviews::request_changes(&state, id, &user, approval.seen.as_deref(), &body).await {
-        Ok(Some(proposal)) => Ok(Json(proposal)),
         Ok(None) => Err(not_found()),
         Err(e) => Err(decide_error(e)),
     }
@@ -2006,6 +2067,7 @@ mod tests {
     fn parking_conflicts_are_409s() {
         assert_eq!(park_error(ParkError::InTurn).kind, ErrorKind::Conflict);
         assert_eq!(park_error(ParkError::Stopped).kind, ErrorKind::Conflict);
+        assert_eq!(park_error(ParkError::Woke).kind, ErrorKind::Conflict);
         assert_eq!(
             park_error(ParkError::Failed(anyhow::anyhow!("no"))).kind,
             ErrorKind::Internal

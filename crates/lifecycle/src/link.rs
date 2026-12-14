@@ -423,6 +423,7 @@ async fn launch_for(
     }
     let launch = Launch {
         session_id: session.id,
+        address: state.config.own_url(),
         files: agent
             .files
             .iter()
@@ -482,6 +483,7 @@ async fn launch_for(
         wait_for: wait_for(context),
         skills,
         git_identities,
+        kube: crate::kube::config_for(state, session.id).await,
     };
     Ok((launch, agent, identities_owed))
 }
@@ -591,7 +593,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     let _open = state.connections.links.open();
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ToSupervisor>();
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         let mut ping = tokio::time::interval(Duration::from_secs(20));
         loop {
             tokio::select! {
@@ -599,6 +601,11 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                     let Some(message) = message else { break };
                     let Ok(text) = serde_json::to_string(&message) else { continue };
                     if sink.send(Message::Text(text.into())).await.is_err() { break; }
+                    // The last word on a link this replica hands off (ADR 38): the supervisor goes to the new owner.
+                    if matches!(message, ToSupervisor::Redirect { .. }) {
+                        let _ = sink.close().await;
+                        break;
+                    }
                 }
                 _ = ping.tick() => {
                     if sink.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
@@ -618,6 +625,8 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
         write_files: writes_files,
         streams,
         uploads,
+        redirect,
+        streams_to,
     }) = hello(&mut stream).await
     else {
         tracing::warn!(session = %session_id, "supervisor connected without a hello");
@@ -628,6 +637,66 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     // 2026-10-28 serve the endpoints, and exit if they can't.
     if !local_proxy {
         tracing::error!(session = %session_id, %version, "supervisor doesn't serve the runtime's endpoints locally");
+        writer.abort();
+        return;
+    }
+    // A supervisor that follows redirects links where the session is owned (ADR 38); one that doesn't is linked here,
+    // taking the session over.
+    // One sent here by a replica that drains may link before that replica has moved the session's lease here: it waits
+    // for the lease to move, a few seconds at most, rather than taking the session over.
+    // One whose owner is still handing it off when the wait ends is refused, and tries again: taking the session over
+    // then could run again what the owner has yet to store.
+    let handing_until = tokio::time::Instant::now() + HAND_OFF_WAIT;
+    while redirect && !state.hub.draining() {
+        let draining = tokio::time::timeout_at(
+            handing_until,
+            sloppod_db::owners::draining_elsewhere(&state.db, session_id, state.replica),
+        )
+        .await
+        .unwrap_or(Ok(true));
+        match draining {
+            Ok(true) if tokio::time::Instant::now() >= handing_until => {
+                tracing::info!(session = %session_id, "the session's owner is still handing it off; refusing the link");
+                writer.abort();
+                return;
+            }
+            Ok(true) => tokio::time::sleep(Duration::from_millis(50)).await,
+            Ok(false) => break,
+            Err(e) => {
+                tracing::warn!(session = %session_id, error = %e, "looking up the session's owner; closing the link");
+                writer.abort();
+                return;
+            }
+        }
+    }
+    if redirect {
+        match sloppod_db::owners::owned_elsewhere(&state.db, session_id, state.replica).await {
+            Ok(Some(owner)) => match owner.parse() {
+                Ok(ip) => {
+                    let address = state.config.replica_url(ip);
+                    tracing::info!(session = %session_id, %address, "redirecting the supervisor to the session's owner");
+                    let _ = tx.send(ToSupervisor::Redirect { address });
+                    drop(tx);
+                    // The writer ends once it has sent what it was given, and the link with it.
+                    let _ = tokio::time::timeout(Duration::from_secs(5), writer).await;
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(session = %session_id, %owner, error = %e, "the session's owner has no address to redirect to");
+                }
+            },
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session = %session_id, error = %e, "looking up the session's owner; closing the link");
+                writer.abort();
+                return;
+            }
+        }
+    }
+    // A replica that drains links nothing, not even a session it still owns, which it's about to hand off (ADR 38): the
+    // supervisor tries again, and is linked to, or sent to, the session's next owner.
+    if state.hub.draining() {
+        tracing::info!(session = %session_id, "refusing a supervisor's link while draining");
         writer.abort();
         return;
     }
@@ -656,24 +725,61 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     if streams {
         agent.allow_streams();
     }
+    if streams_to {
+        agent.allow_streams_to();
+    }
+    if redirect {
+        agent.allow_redirect();
+    }
     if uploads {
         agent.allow_uploads();
     }
+    // The session is owned where its supervisor links (ADR 38). One that follows redirects found no other owner above:
+    // it doesn't take the session over from one that claimed it since, or started handing it off, but tries again.
+    // One whose owner gave no address to be sent to is linked here, taking the session over, as before redirects.
+    let unaddressed = redirect
+        && sloppod_db::owners::owned_unaddressed(&state.db, session_id, state.replica)
+            .await
+            .unwrap_or(false);
+    let claimed = if !redirect {
+        state.hub.claim(session_id).await
+    } else if unaddressed {
+        state.hub.claim_from_unaddressed(session_id).await
+    } else {
+        state.hub.claim_unless_owned(session_id).await
+    };
+    if let Err(e) = claimed {
+        tracing::warn!(session = %session_id, error = %e, "claiming the session for its supervisor's link; closing it");
+        writer.abort();
+        return;
+    }
     state.hub.attach_agent(session_id, agent.clone()).await;
+    let _over = sloppod_session::agent::LinkOver(agent.clone());
+    // Linked as the replica started to drain: whether the hand-off found it or not, it's to link to the next owner
+    // instead, so a session it took as unlinked and released keeps no link here.
+    if state.hub.draining() {
+        agent.close();
+        state.hub.detach_agent(session_id, &agent).await;
+        writer.abort();
+        return;
+    }
     let restart_notice = state.hub.take_restart_notice(session_id).await;
 
     let (agent_launch, identities_owed) = match running {
         Some(running) => {
             let _ = tx.send(ToSupervisor::Attach {
                 runtime_build: state.config.build.clone(),
+                address: state.config.own_url(),
             });
             state.traces.found_running(session_id);
             agent.started_as(&running.ready);
             state.hub.adopt_agent(session_id, &agent, running).await;
             agent.set_up();
-            crate::sealed::deliver(&state, session_id).await;
+            agent.set_attachable();
+            crate::sealed::deliver_here(&state, session_id).await;
             // The grants may have changed while the link was down.
             send_git_identities(&state, &agent, session_id);
+            crate::kube::send_config(&state, session_id).await;
             (None, false)
         }
         None => {
@@ -741,6 +847,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
         let next = tokio::select! {
             next = tokio::time::timeout(LINK_TIMEOUT, stream.next()) => next,
             _ = start_failures.recv() => break,
+            _ = agent.link_dropped() => break,
         };
         let message = match next {
             Ok(Some(Ok(message))) => message,
@@ -787,7 +894,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                 state.traces.prepared(session_id, &stages);
                 agent.started_without(missing);
                 agent.set_up();
-                crate::sealed::deliver(&state, session_id).await;
+                crate::sealed::deliver_here(&state, session_id).await;
                 // Not before: the supervisor doesn't hear them while it prepares the pod.
                 if identities_owed {
                     send_git_identities(&state, &agent, session_id);
@@ -1021,7 +1128,17 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     tracing::info!(session = %session_id, "supervisor disconnected");
     agent.close();
     state.hub.detach_agent(session_id, &agent).await;
-    writer.abort();
+    // A redirect is to reach the supervisor before the link closes; the writer ends once it has sent it.
+    if agent.redirected() {
+        if tokio::time::timeout(Duration::from_secs(5), &mut writer)
+            .await
+            .is_err()
+        {
+            writer.abort();
+        }
+    } else {
+        writer.abort();
+    }
 }
 
 /// The transcript files a retry is pending for after a storage error, so each has at most one (#350).
@@ -1182,23 +1299,22 @@ fn container_end_notice(
         (None, _) => format!(" (exit code {})", ended.exit_code),
     };
     let memory = if ended.reason.as_deref() == Some("OOMKilled") {
-        " Running out of memory ends everything in the container, not just the largest process, so run less at once: \
-         fewer parallel jobs, one large build at a time, less debug info."
+        " Running out of memory ends everything in it, not just the largest process: run less at once (fewer \
+         parallel jobs, one large build at a time, less debug info)."
     } else {
         ""
     };
     Some((
         at,
         format!(
-            "sloppod: your session's container ended{why} and was started again. That ended your agent and every \
-             command it had running, background ones too: a command whose output stops partway was killed, not \
-             finished. Your working tree and files are intact. Check what had finished, then run again what you \
-             still need.{memory}"
+            "sloppod: your session's container ended{why} and was restarted, ending your agent and all its \
+             commands, background ones too: output that stops partway was killed, not finished. Your files are \
+             intact. Check what finished, then rerun what you still need.{memory}"
         ),
     ))
 }
 
-async fn agent_failed(state: &AppState, session: Uuid, title: &str, error: &str) {
+pub(crate) async fn agent_failed(state: &AppState, session: Uuid, title: &str, error: &str) {
     match db::set_agent_error(&state.db, session, error).await {
         Ok(true) => {
             if let Err(e) =
@@ -1250,14 +1366,12 @@ async fn keep_tools_problem(state: &AppState, session: Uuid, problem: Option<Str
 fn tools_news(before: Option<&str>, now: Option<&str>) -> Option<String> {
     match (before, now) {
         (_, Some(_)) if before != now => Some(
-            "sloppod: as your session's pod started, some of the repository's tools weren't installed, so commands \
-             that need them may fail. The user sees why in the session; `mise ls` shows which are missing. They're \
-             set up again each time the pod starts."
+            "sloppod: as your pod started, some of the repository's tools weren't installed, so commands needing \
+             them may fail. The user sees why; `mise ls` shows which are missing. Each pod start sets them up again."
                 .to_owned(),
         ),
         (Some(_), None) => Some(
-            "sloppod: this start of your session's pod reported no problem setting up the repository's tools; the \
-             one reported before no longer applies."
+            "sloppod: this pod start set up the repository's tools with no problem; the earlier one no longer applies."
                 .to_owned(),
         ),
         _ => None,
@@ -1306,8 +1420,8 @@ pub async fn keep_context(
 
 /// Tells the agent which of its commands its pod's ending cut off.
 fn shutdown_notice(running: &[sloppod_protocol::link::RunningProcess]) -> String {
-    let mut notice = "sloppod: your session's pod was stopped (to be replaced, parked, or moved) while these of your \
-                      commands were still running. They were ended; start again whichever you still need:"
+    let mut notice = "sloppod: your session's pod was stopped (replaced, parked or moved), ending these commands \
+                      of yours; rerun what you still need:"
         .to_owned();
     for process in running {
         notice.push_str(&format!("\n- `{}`", process.command));
@@ -1448,6 +1562,10 @@ async fn set_mode(
 
 /// How long the link may be silent before it counts as dead; the supervisor pings every 20 s.
 const LINK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a supervisor that links while its session's owner drains waits for the lease to move to it (ADR 38,
+/// "Deploys"): past the five seconds the owner gives the old link to close, and the statement that moves the lease.
+const HAND_OFF_WAIT: Duration = Duration::from_secs(10);
 
 /// The supervisor's first message: its version, and the agent it kept running if there is one.
 async fn hello(stream: &mut futures::stream::SplitStream<WebSocket>) -> Option<FromSupervisor> {

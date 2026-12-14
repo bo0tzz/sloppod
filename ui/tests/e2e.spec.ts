@@ -447,7 +447,7 @@ test('sends images picked, pasted or dropped into the message box', async ({ pag
   await finishTurn(page);
   const attachments = page.getByTestId('attachment');
 
-  await page.getByTestId('image-picker').setInputFiles({ name: 'a.png', mimeType: 'image/png', buffer: Buffer.from(PIXEL, 'base64') });
+  await page.getByTestId('file-picker').setInputFiles({ name: 'a.png', mimeType: 'image/png', buffer: Buffer.from(PIXEL, 'base64') });
   await expect(attachments).toHaveCount(1);
   await handImage(page, 'paste', 'b.png');
   await expect(attachments).toHaveCount(2);
@@ -486,7 +486,7 @@ test('an image removed while another is being prepared stays removed', async ({ 
   await createSession(page, 'Look at my screenshots in sloppod');
   await finishTurn(page);
   const attachments = page.getByTestId('attachment');
-  await page.getByTestId('image-picker').setInputFiles({ name: 'a.png', mimeType: 'image/png', buffer: Buffer.from(PIXEL, 'base64') });
+  await page.getByTestId('file-picker').setInputFiles({ name: 'a.png', mimeType: 'image/png', buffer: Buffer.from(PIXEL, 'base64') });
   await expect(attachments).toHaveCount(1);
 
   await page.evaluate(() => ((window as unknown as { holdImages: boolean }).holdImages = true));
@@ -539,7 +539,7 @@ test("a new session's first message can be images, or a link to one", async ({ p
   // Picked, pasted or dropped, with text or alone.
   await page.goto('/new');
   const attachments = page.getByTestId('attachment');
-  await page.getByTestId('image-picker').setInputFiles({ name: 'a.png', mimeType: 'image/png', buffer: Buffer.from(PIXEL, 'base64') });
+  await page.getByTestId('file-picker').setInputFiles({ name: 'a.png', mimeType: 'image/png', buffer: Buffer.from(PIXEL, 'base64') });
   await handImage(page, 'paste', 'b.png');
   await expect(attachments).toHaveCount(2);
 
@@ -552,7 +552,7 @@ test("a new session's first message can be images, or a link to one", async ({ p
   });
   await box.fill('What do these show?');
   await box.press('Enter');
-  await expect(page.getByRole('button', { name: 'Add images' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Attach files' })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'Remove image 1' })).toBeDisabled();
   await handImage(page, 'paste', 'c.png');
   await expect(attachments).toHaveCount(2);
@@ -561,12 +561,184 @@ test("a new session's first message can be images, or a link to one", async ({ p
   await expect(userMessages(page).filter({ hasText: 'What do these show?' }).locator('img')).toHaveCount(2);
 });
 
-test('a file that is not an image is not attached', async ({ page }) => {
-  await createSession(page, 'Look at my files in sloppod');
+/** A small PDF's bytes. */
+const PDF = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n');
+
+/** Hands the composer a file the way the browser would for a paste or a drop. */
+async function handFile(page: Page, kind: 'paste' | 'drop', name: string, type: string, content: Buffer) {
+  await page.evaluate(
+    ([kind, name, type, base64]) => {
+      const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+      const data = new DataTransfer();
+      data.items.add(new File([bytes], name, { type }));
+      const box = document.querySelector('textarea[aria-label="Prompt"]')!;
+      const event =
+        kind === 'paste'
+          ? new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true })
+          : new DragEvent('drop', { dataTransfer: data, bubbles: true, cancelable: true });
+      box.dispatchEvent(event);
+    },
+    [kind, name, type, content.toString('base64')] as const,
+  );
+}
+
+test('attaches files picked, pasted or dropped, and shows each as a chip in the message', async ({ page }) => {
+  await createSession(page, 'Read my documents in sloppod');
   await finishTurn(page);
-  await page.getByTestId('image-picker').setInputFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('hi') });
-  await expect(page.getByText("notes.txt isn't an image")).toBeVisible();
+  const attached = page.getByTestId('attached-file');
+
+  await page.getByTestId('file-picker').setInputFiles({ name: 'picked.pdf', mimeType: 'application/pdf', buffer: PDF });
+  await handFile(page, 'paste', 'pasted.pdf', 'application/pdf', PDF);
+  await handFile(page, 'drop', 'dropped.pdf', 'application/pdf', PDF);
+  await handFile(page, 'drop', 'extra.csv', 'text/csv', Buffer.from('a,b\n1,2\n'));
+  await expect(attached).toHaveCount(4);
+  await expect(attached.and(page.locator('[data-state="uploaded"]'))).toHaveCount(4);
+  // An image still goes inline, not as a file.
+  await handImage(page, 'paste', 'shot.png');
+  await expect(page.getByTestId('attachment')).toHaveCount(1);
+  await expect(attached).toHaveCount(4);
+
+  // Removed before sending, it isn't sent.
+  await page.getByRole('button', { name: 'Remove extra.csv' }).click();
+  await expect(attached).toHaveCount(3);
+
+  await page.getByRole('textbox', { name: 'Prompt' }).fill('What do these say?');
+  await page.getByRole('button', { name: 'Send' }).click();
+  await expect(attached).toHaveCount(0);
+  const sent = userMessages(page).filter({ hasText: 'What do these say?' });
+  const chips = sent.getByTestId('file-chip');
+  await expect(chips).toHaveCount(3);
+  await expect(chips.getByTestId('file-chip-name')).toHaveText(['picked.pdf', 'pasted.pdf', 'dropped.pdf']);
+  await expect(chips.first().getByTestId('file-chip-size')).toHaveText(`${PDF.length} B`);
+  await expect(chips.first()).toHaveAttribute('title', /^\/workspace\/home\/uploads\/[0-9a-f-]+\/picked\.pdf$/);
+  await expect(sent.locator('img')).toHaveCount(1);
+  await expect(sent).not.toContainText('extra.csv');
+
+  // And from the session's history after a reload.
+  await page.reload();
+  const reloaded = userMessages(page).filter({ hasText: 'What do these say?' }).getByTestId('file-chip');
+  await expect(reloaded.getByTestId('file-chip-name')).toHaveText(['picked.pdf', 'pasted.pdf', 'dropped.pdf']);
+});
+
+test('a file over the cap is refused, saying which, and the message holds at most ten', async ({ page }) => {
+  await createSession(page, 'Read my documents in sloppod');
+  await finishTurn(page);
+  const attached = page.getByTestId('attached-file');
+
+  await page.getByTestId('file-picker').setInputFiles([
+    { name: 'small.pdf', mimeType: 'application/pdf', buffer: PDF },
+    { name: 'huge.pdf', mimeType: 'application/pdf', buffer: Buffer.alloc(25 * 1024 * 1024 + 1) },
+  ]);
+  await expect(page.getByText('huge.pdf is over 25 MB')).toBeVisible();
+  await expect(attached).toHaveCount(1);
+  await expect(attached).toContainText('small.pdf');
+
+  const many = Array.from({ length: 10 }, (_, i) => ({ name: `n${i}.txt`, mimeType: 'text/plain', buffer: Buffer.from(`${i}`) }));
+  await page.getByTestId('file-picker').setInputFiles(many);
+  await expect(page.getByText('A message can carry up to 10 files')).toBeVisible();
+  await expect(attached).toHaveCount(10);
+  await expect(attached.filter({ hasText: 'n9.txt' })).toHaveCount(0);
+});
+
+test('an upload shows its progress, and a failed one can be retried or removed, keeping the text', async ({ page }) => {
+  await createSession(page, 'Read my documents in sloppod');
+  await finishTurn(page);
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  const send = page.getByRole('button', { name: 'Send' });
+  const attached = page.getByTestId('attached-file');
+  await box.fill('Summarise this');
+
+  // While it uploads, it shows how far it is, and the message waits for it.
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route('**/api/v1/sessions/*/uploads?*', async (route) => {
+    await held;
+    await route.fallback();
+  });
+  await page.getByTestId('file-picker').setInputFiles({ name: 'report.pdf', mimeType: 'application/pdf', buffer: PDF });
+  await expect(attached).toHaveAttribute('data-state', 'uploading');
+  await expect(page.getByRole('progressbar', { name: 'Uploading report.pdf' })).toBeVisible();
+  await expect(send).toBeDisabled();
+  release();
+  await expect(attached).toHaveAttribute('data-state', 'uploaded');
+  await page.unroute('**/api/v1/sessions/*/uploads?*');
+  await page.getByRole('button', { name: 'Remove report.pdf' }).click();
+
+  // A failed one can't be sent until it's retried or removed; the text stays all along.
+  await page.request.post('/_mock/fail-next-upload');
+  await page.getByTestId('file-picker').setInputFiles({ name: 'report.pdf', mimeType: 'application/pdf', buffer: PDF });
+  await expect(attached).toHaveAttribute('data-state', 'failed');
+  await expect(attached).toContainText("Didn't upload");
+  await expect(send).toBeDisabled();
+  await page.getByRole('button', { name: 'Retry report.pdf' }).click();
+  await expect(attached).toHaveAttribute('data-state', 'uploaded');
+  await expect(box).toHaveValue('Summarise this');
+
+  await page.request.post('/_mock/fail-next-upload');
+  await handFile(page, 'drop', 'other.pdf', 'application/pdf', PDF);
+  await expect(attached.filter({ hasText: 'other.pdf' })).toHaveAttribute('data-state', 'failed');
+  await page.getByRole('button', { name: 'Remove other.pdf' }).click();
+  await expect(attached).toHaveCount(1);
+  await expect(box).toHaveValue('Summarise this');
+
+  await send.click();
+  await expect(userMessages(page).filter({ hasText: 'Summarise this' }).getByTestId('file-chip')).toHaveText(/report\.pdf/);
+});
+
+test('a file sent while a turn runs shows in the queue, and steered in, in the chat', async ({ page }) => {
+  await createSession(page, 'Steer me in sloppod');
+  await expect(permissionCard(page)).toBeVisible();
+  await page.getByTestId('file-picker').setInputFiles({ name: 'spec.pdf', mimeType: 'application/pdf', buffer: PDF });
+  await expect(page.getByTestId('attached-file')).toHaveAttribute('data-state', 'uploaded');
+  await page.getByRole('button', { name: 'Send' }).click();
+  const queued = page.getByTestId('queued-message');
+  await expect(queued.getByTestId('file-chip')).toHaveText(/spec\.pdf/);
+  await queued.getByRole('button', { name: 'Steer' }).click();
+  await expect(page.getByTestId('queued-messages')).toBeHidden();
+  const steered = userMessages(page).and(page.locator('[data-steering="true"]'));
+  await expect(steered.getByTestId('file-chip')).toHaveText(/spec\.pdf/);
+});
+
+test('a queued message with a file comes back to edit with its file', async ({ page }) => {
+  await createSession(page, 'Edit my queue in sloppod');
+  await expect(permissionCard(page)).toBeVisible();
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await page.getByTestId('file-picker').setInputFiles({ name: 'spec.pdf', mimeType: 'application/pdf', buffer: PDF });
+  await expect(page.getByTestId('attached-file')).toHaveAttribute('data-state', 'uploaded');
+  await box.fill('Read this sepc');
+  await page.getByRole('button', { name: 'Send' }).click();
+  await expect(page.getByTestId('queued-message').getByTestId('file-chip')).toHaveText(/spec\.pdf/);
+
+  await page.getByTestId('queued-message').getByRole('button', { name: 'Edit' }).click();
+  await expect(page.getByTestId('queued-messages')).toBeHidden();
+  await expect(box).toHaveValue('Read this sepc');
+  await expect(page.getByTestId('attached-file')).toHaveAttribute('data-state', 'uploaded');
+  await box.fill('Read this spec');
+  await page.getByRole('button', { name: 'Send' }).click();
+  await expect(page.getByTestId('queued-message').getByTestId('file-chip')).toHaveText(/spec\.pdf/);
+  await expect(page.getByTestId('queued-message')).toContainText('Read this spec');
+});
+
+test('an image the browser cannot prepare is attached as a file', async ({ page }) => {
+  await createSession(page, 'Read my documents in sloppod');
+  await finishTurn(page);
+  await page.getByTestId('file-picker').setInputFiles({ name: 'scan.tiff', mimeType: 'image/tiff', buffer: Buffer.from('not really a tiff') });
+  await expect(page.getByTestId('attached-file')).toHaveAttribute('data-state', 'uploaded');
+  await expect(page.getByTestId('attached-file')).toContainText('scan.tiff');
   await expect(page.getByTestId('attachment')).toHaveCount(0);
+});
+
+test("a new session's first message can be files alone", async ({ page }) => {
+  await page.goto('/new');
+  await page.getByTestId('file-picker').setInputFiles({ name: 'brief.pdf', mimeType: 'application/pdf', buffer: PDF });
+  await expect(page.getByTestId('attached-file')).toHaveAttribute('data-state', 'uploaded');
+  await page.getByRole('button', { name: 'Send' }).click();
+  await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
+  // Shown as soon as it's queued, while the agent starts, and named for the file until the agent names it.
+  await expect(userMessages(page).getByTestId('file-chip')).toHaveText(/brief\.pdf/);
+  await expect(page.getByTestId('session-title')).toHaveText('brief.pdf');
+  await page.reload();
+  await expect(userMessages(page).getByTestId('file-chip')).toHaveText(/brief\.pdf/);
 });
 
 test('steers a queued message into the running turn', async ({ page }) => {
@@ -899,12 +1071,12 @@ test('a card the user acts on stays in the chat when the turn that made it is fo
   await expect(page.getByTestId('highlight-card')).toBeVisible();
   await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
   await startEditing(page);
-  // An edit is text alone: no images to add while editing.
-  await expect(page.getByRole('button', { name: 'Add images' })).toHaveCount(0);
+  // An edit is text alone: nothing to attach while editing.
+  await expect(page.getByRole('button', { name: 'Attach files' })).toHaveCount(0);
   await page.getByRole('textbox', { name: 'Prompt' }).fill('Think between tools');
   await page.getByRole('button', { name: 'Send edit' }).click();
   await expect(agentMessages(page).filter({ hasText: 'Here is the answer.' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Add images' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Attach files' })).toBeVisible();
   await expect(userMessages(page)).toHaveCount(1);
   await expect(page.getByTestId('highlight-card')).toHaveCount(1);
   await expect(page.getByTestId('highlight-card')).toBeVisible();
@@ -994,7 +1166,7 @@ test('approves a proposal with an edited title', async ({ page }) => {
   await page.getByRole('checkbox', { name: 'Merge when checks pass' }).click();
   await page.getByRole('button', { name: 'Edit', exact: true }).click();
   await page.getByRole('textbox', { name: 'Title' }).fill('Back off when reconnecting the ACP socket');
-  await page.getByRole('button', { name: 'Approve with edits' }).click();
+  await page.getByRole('button', { name: 'Open PR', exact: true }).click();
 
   await expect(detail).toBeHidden();
   await expect(page.getByTestId('proposal-card')).toBeHidden();
@@ -1013,7 +1185,7 @@ test('a draft pull request is not offered auto-merge, even when the agent asked 
   const detail = page.getByTestId('proposal-detail');
   await expect(detail.getByTestId('proposal-title')).toBeVisible();
   await expect(page.getByRole('checkbox', { name: 'Merge when checks pass' })).toHaveCount(0);
-  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await page.getByRole('button', { name: 'Open PR', exact: true }).click();
 
   await expect(detail).toBeHidden();
   const proposals: Proposal[] = await (await page.request.get(`/api/v1/proposals?session=${id}`)).json();
@@ -1091,6 +1263,33 @@ test('a proposal made with the user\'s own GitHub token says so', async ({ page 
   await expect(page.getByTestId('proposal-detail').getByTestId('proposal-acts-as')).toHaveText('Acts as bo0tzz');
 });
 
+test('a proposal held off while it is carried out says why, and until when', async ({ page }) => {
+  const id = await quietSession(page, 'a merge waiting on a push');
+  const until = new Date(Date.now() + 15 * 60_000).toISOString();
+  const note = 'Waiting to set it to merge: a push to `sloppod/x` from the last few minutes may still be landing on its proposed commit.';
+  const proposal = await mockProposal(page, {
+    session: id,
+    kind: 'github.pr.merge',
+    status: 'approved',
+    payload: { repo: 'bo0tzz/sloppod', number: 7, title: 'Settle', head: 'sloppod/x', head_sha: 'abcdef1234', base: 'main' },
+  });
+  await page.goto(`/sessions/${id}`);
+  const card = page.getByTestId('proposal-card');
+  const working = card.getByTestId('proposal-working');
+  await expect(working).toHaveText('Carrying it out…');
+
+  // Held off while the page is open: the update says why, and until about when.
+  await page.request.post('/_mock/progress', { data: { id: proposal.id, note, until } });
+  await expect(card.getByTestId('proposal-progress')).toHaveText(note);
+  await expect(working).toContainText('Waiting, until about');
+  await expect(working.locator('time')).toHaveAttribute('datetime', until);
+
+  // Carried out, it leaves the session's open proposals, and what it waited on with it.
+  await page.request.post('/_mock/carried', { data: { id: proposal.id, status: 'executed', result: { message: 'Set to merge.' } } });
+  await expect(card).toBeHidden();
+  await expect(page.getByTestId('proposal-progress')).toBeHidden();
+});
+
 test('approves a stack of pull requests', async ({ page }) => {
   await createSession(page, 'Propose a stack for sloppod');
   const card = page.getByTestId('proposal-card');
@@ -1111,7 +1310,7 @@ test('approves a stack of pull requests', async ({ page }) => {
 
   await layers.first().getByText('1. Back off when reconnecting').click();
   await page.getByRole('checkbox', { name: 'Merge when checks pass' }).click();
-  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await page.getByRole('button', { name: 'Open 2 PRs', exact: true }).click();
   await expect(page.getByTestId('system-notice')).toContainText('as stack #7. The stack merges once its required checks pass.');
 });
 
@@ -1129,10 +1328,10 @@ test("a proposal shows at once, and only its changes wait for the detail", async
     await expect(dialog.getByTestId('proposal-status')).toBeVisible({ timeout: 1000 });
     // Only where the changes go says they're coming, and approving waits for them.
     await expect(dialog.getByTestId('proposal-changes-loading')).toBeVisible();
-    await expect(dialog.getByRole('button', { name: 'Approve' })).toBeDisabled();
+    await expect(dialog.getByRole('button', { name: 'Open PR', exact: true })).toBeDisabled();
     await expect(dialog.getByTestId('changes')).toBeVisible({ timeout: 10_000 });
     await expect(dialog.getByTestId('proposal-changes-loading')).toHaveCount(0);
-    await expect(dialog.getByRole('button', { name: 'Approve' })).toBeEnabled();
+    await expect(dialog.getByRole('button', { name: 'Open PR', exact: true })).toBeEnabled();
   } finally {
     await page.request.post('/_mock/slow-proposals?ms=0');
   }
@@ -1171,13 +1370,13 @@ test('an open proposal follows a decision made elsewhere', async ({ page }) => {
   const id = await createSession(page, 'Propose something for sloppod I will approve elsewhere');
   await finishTurn(page);
   await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
-  await expect(page.getByRole('button', { name: 'Approve', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Open PR', exact: true })).toBeVisible();
 
   const proposals: { id: string }[] = await (await page.request.get(`/api/v1/proposals?session=${id}`)).json();
   const approved = await page.request.post(`/api/v1/proposals/${proposals[0].id}/approve`, { data: {} });
   expect(approved.status()).toBe(200);
 
-  await expect(page.getByRole('button', { name: 'Approve', exact: true })).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Open PR', exact: true })).toBeHidden();
   await expect(page.getByTestId('proposal-result')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Done' })).toBeVisible();
 });
@@ -1246,6 +1445,9 @@ test('files issues, leaving one out and editing another', async ({ page }) => {
   const drafts = page.getByTestId('issue-draft');
   await expect(drafts).toHaveCount(3);
   await expect(drafts.nth(1)).toContainText('enforcement');
+  // Where filing it puts it in the work graph (#611) shows, since approving it approves that too.
+  await expect(drafts.nth(1).getByTestId('issue-work')).toContainText('Linked from 0192f000-0000-7000-8000-0000000000aa, which it completes');
+  await expect(drafts.nth(0).getByTestId('issue-work')).toHaveCount(0);
   // Labels are the agent's until the reviewer edits, which is when they become changeable (#108).
   await expect(drafts.nth(1).getByTestId('issue-labels')).toHaveCount(0);
   await drafts.nth(2).getByRole('checkbox', { name: 'File this issue' }).click();
@@ -1276,6 +1478,7 @@ test('files issues, leaving one out and editing another', async ({ page }) => {
     ['dogfood'],
     ['dogfood', 'priority'],
   ]);
+  expect((filed.payload.issues as { work?: { item: string } }[])[1].work?.item).toBe('0192f000-0000-7000-8000-0000000000aa');
 });
 
 test('the sidebar does not scroll sideways', async ({ page }) => {
@@ -1483,7 +1686,7 @@ test('lists the pull requests and issues a session acted on, with where a pull r
   const panel = page.getByTestId('side-panel');
   await expect(panel.getByTestId('work-done-empty')).toBeVisible();
   await panel.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
-  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await page.getByRole('button', { name: 'Open PR', exact: true }).click();
 
   const item = panel.getByTestId('work-done-item');
   await expect(item).toHaveCount(1);
@@ -2931,7 +3134,7 @@ test('approves a repository access request', async ({ page }) => {
   // Decided on the card itself; there's nothing more to review.
   await expect(card.getByRole('button', { name: 'Review' })).toHaveCount(0);
   await expect(card.getByTestId('proposal-reason')).toContainText('this session has none yet');
-  await card.getByRole('button', { name: 'Approve' }).click();
+  await card.getByRole('button', { name: 'Grant write', exact: true }).click();
   await expect(card).toBeHidden();
   await expect(page.getByRole('dialog')).toHaveCount(0);
 
@@ -2952,7 +3155,7 @@ test('approves a grant request on its card, without the expiry it asked for', as
   await expect(card.getByTestId('proposal-grant-description')).toHaveText('Package registries and tool downloads.');
   await card.getByTestId('proposal-grant-expiry').getByRole('checkbox').check();
   const approving = page.waitForRequest((request) => request.url().endsWith('/approve'));
-  await card.getByRole('button', { name: 'Approve' }).click();
+  await card.getByRole('button', { name: 'Grant', exact: true }).click();
   expect((await approving).postDataJSON()).toMatchObject({ expires_at: null });
   await expect(card).toBeHidden();
   await expect(page.getByTestId('system-notice')).toContainText('This session now has packages');
@@ -2981,7 +3184,7 @@ test('approves a request to act as the user, with the token they pick', async ({
     await expect(card.getByTestId('proposal-card-title')).toHaveText('Act as bo0tzz on bo0tzz/dotfiles');
     await expect(card).toContainText('act on bo0tzz/dotfiles as bo0tzz, with your own GitHub token');
     const approving = page.waitForRequest((request) => request.url().endsWith('/approve'));
-    await card.getByRole('button', { name: 'Approve' }).click();
+    await card.getByRole('button', { name: 'Act as you', exact: true }).click();
     expect((await approving).postDataJSON()).toEqual({ credential: personal.id });
     await expect(card).toBeHidden();
     // Who it acted as stays on the proposal once it's carried out.
@@ -3192,6 +3395,33 @@ test('the card shows while the suggestion for a draft typed before the empty one
   await expect(card.getByTestId('capability-github').getByRole('checkbox')).toBeChecked();
 });
 
+test('without the App’s repositories, sending says so once and then starts without a repository', async ({ page }) => {
+  await page.route('**/api/v1/sessions/suggest', async (route) => {
+    const response = await route.fetch();
+    const set = await response.json();
+    await route.fulfill({ response, json: { ...set, repo: null, repo_from: null, repos_error: 'listing the repositories your GitHub App reaches failed; try again' } });
+  });
+  await openNewSession(page);
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('Fix the build in bo0tzz/sloppod');
+  const card = page.getByTestId('starting-card');
+  await expect(card.getByTestId('capability-github').getByRole('checkbox')).toBeChecked();
+  await expect(page.getByTestId('composer-error')).toContainText('listing the repositories your GitHub App reaches failed');
+  let created = 0;
+  page.on('request', (request) => {
+    if (request.url().endsWith('/api/v1/sessions') && request.method() === 'POST') created++;
+  });
+  await box.press('Enter');
+  await expect(page.getByTestId('composer-error')).toContainText('Send again to start without a repository');
+  await expect(box).toHaveValue('Fix the build in bo0tzz/sloppod');
+  expect(created).toBe(0);
+  const sent = page.waitForRequest((request) => request.url().endsWith('/api/v1/sessions') && request.method() === 'POST');
+  await box.press('Enter');
+  const grants: { capability: string }[] = (await sent).postDataJSON().grants;
+  expect(grants.map((grant) => grant.capability)).not.toContain('repo');
+  expect(grants.map((grant) => grant.capability)).toContain('github');
+});
+
 test('codex is offered in the card, but off unless chosen', async ({ page }) => {
   const login = await addCredential(page, 'chatgpt', 'Starting');
   try {
@@ -3212,6 +3442,25 @@ test('codex is offered in the card, but off unless chosen', async ({ page }) => 
   } finally {
     await page.request.delete(`/api/v1/credentials/${login}`);
   }
+});
+
+test('starting sub-sessions is offered in the card, but off unless chosen', async ({ page }) => {
+  await openNewSession(page);
+  const card = page.getByTestId('starting-card');
+  const spawn = card.getByTestId('capability-subsessions').getByRole('checkbox');
+  await expect(spawn).toBeVisible();
+  await expect(spawn).not.toBeChecked();
+  await spawn.click();
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('Fix the build in bo0tzz/sloppod');
+  await expect(card.getByTestId('starting-source')).toHaveText('Added bo0tzz/sloppod, named in your message');
+  await expect(spawn).toBeChecked();
+  const created = page.waitForResponse((response) => response.url().endsWith('/api/v1/sessions') && response.request().method() === 'POST');
+  await box.press('Enter');
+  const response = await created;
+  expect((response.request().postDataJSON().grants as { capability: string }[]).map((grant) => grant.capability)).toContain('subsessions');
+  const session: { grants: { capability: string }[] } = await response.json();
+  expect(session.grants.map((grant) => grant.capability)).toContain('subsessions');
 });
 
 test('an answer for an earlier draft never replaces the card for a later one', async ({ page }) => {
@@ -4052,6 +4301,31 @@ test('a shown SVG opens in the pane, and says how old it is once parked', async 
   await expect(paneFrame(page).locator('#shape')).toBeVisible();
 });
 
+test('a shown file gone from a running pod says how old its copy is, in the pane and on the card', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await createSession(page, 'Show (gone): out/chart.svg');
+  await expect(agentMessages(page).filter({ hasText: 'Those are the files.' })).toBeVisible();
+  await expect(phase(page)).not.toHaveAttribute('data-phase', 'parked');
+  const card = page.locator('[data-testid="shown-card"][data-kind="file"]');
+  await expect(card.getByTestId('shown-as-of')).toHaveCount(0);
+  await card.getByTestId('shown-open').click();
+  await expect(paneFrame(page).locator('#shape')).toBeVisible();
+  // The session runs, but what the frame got is the copy: the records read again on its load say so.
+  await expect(page.getByTestId('pane-as-of')).toContainText('as of');
+  await expect(card.first().getByTestId('shown-as-of')).toContainText('as of');
+  const copied = await page.getByTestId('pane-frame').getAttribute('src');
+
+  // Written and shown again, it's framed live again, as the line no longer says otherwise.
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('Show: out/chart.svg');
+  await box.press('Enter');
+  await expect(agentMessages(page).filter({ hasText: 'Those are the files.' })).toHaveCount(2);
+  await expect(page.getByTestId('pane-as-of')).toHaveCount(0);
+  await expect(page.getByTestId('pane-frame')).not.toHaveAttribute('src', copied!);
+  await expect(paneFrame(page).locator('#shape')).toBeVisible();
+  await expect(card.getByTestId('shown-as-of')).toHaveCount(0);
+});
+
 test('open in new tab opens what the pane shows with a fresh login and no opener', async ({ page, context }) => {
   await page.setViewportSize({ width: 1400, height: 900 });
   const id = await createSession(page, 'Show: :5173');
@@ -4110,18 +4384,20 @@ test('the docked pane keeps to the room beside the chat, whatever width was kept
   expect(screen.width - (await pane.boundingBox())!.width).toBeGreaterThanOrEqual(480 - 1);
 });
 
-test('a shown PDF opens in the pane, or in a new tab where the browser can not show it framed @firefox', async ({ page, context, browserName }) => {
+test('a shown PDF opens in the pane, or in a new tab where the browser can not show it framed @firefox @pdf-off', async ({ page, context, browserName }, testInfo) => {
   await page.setViewportSize({ width: 1400, height: 900 });
   await createSession(page, 'Show: out/report.pdf');
   await page.locator('[data-testid="shown-card"][data-kind="file"]').getByTestId('shown-open').click();
   await expect(page.getByTestId('pane-title')).toHaveText('report.pdf');
-  // Firefox's viewer runs in the sandboxed frame; Chromium's refuses to, so it gets a new tab, as does a Firefox whose
-  // viewer is off (Playwright's may be).
+  // Firefox's viewer runs in the sandboxed frame (the config turns on the viewer Playwright's Firefox has off); Chromium's
+  // refuses to, so it gets a new tab, as does a Firefox whose viewer is off (the `firefox-pdf-off` project).
   const framed = await page.evaluate(() => navigator.pdfViewerEnabled && /\bFirefox\//.test(navigator.userAgent));
-  if (browserName !== 'firefox') expect(framed).toBe(false);
+  expect(framed).toBe(browserName === 'firefox' && testInfo.project.name !== 'firefox-pdf-off');
   if (framed) {
     await expect(page.getByTestId('pane-pdf-link')).toHaveCount(0);
     await expect.poll(() => page.frames().some((frame) => /\/files\/[0-9a-f-]+\/report\.pdf/.test(frame.url()))).toBe(true);
+    // pdf.js renders it, with the page's text in its text layer.
+    await expect(paneFrame(page).locator('.textLayer')).toContainText('Hello PDF');
   } else {
     await expect(page.getByTestId('pane-frame')).toHaveCount(0);
     // The new tab goes to the files host through a login of its own; a browser without a viewer may download it there.
@@ -4641,7 +4917,7 @@ test('a stale copy of a proposal does not undo its approval', async ({ page }) =
   );
 
   await pr.getByRole('button', { name: 'Review' }).click();
-  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await page.getByRole('button', { name: 'Open PR', exact: true }).click();
   await expect(pr).toBeHidden();
 
   // A reconnect refetches proposals.
@@ -4686,7 +4962,7 @@ test("the next proposal waiting shows its own review history, not the last one's
   const rounds = history.getByTestId('review-round');
   await expect(rounds).toHaveCount(2);
   const first = await rounds.first().textContent();
-  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await page.getByRole('button', { name: 'Open PR', exact: true }).click();
 
   // The next one opens in its place with its history folded, and its own rounds once opened.
   await expect(page.getByTestId('proposal-previous')).toBeVisible();
@@ -4711,7 +4987,7 @@ test('deciding a proposal moves on to the next one waiting', async ({ page }) =>
   await page.getByTestId('proposals-bar').getByRole('button', { name: 'Review' }).click();
   const detail = page.getByTestId('proposal-detail');
   await expect(detail.getByTestId('proposal-title')).toHaveText('Reconnect the ACP socket with exponential backoff');
-  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await page.getByRole('button', { name: 'Open PR', exact: true }).click();
 
   // The oldest one decided, the issues show in its place, saying what became of the pull request.
   await expect(detail.getByTestId('issue-draft')).toHaveCount(3);
@@ -5797,6 +6073,15 @@ test('grants, narrows, times and revokes the grants of a running session', async
   // One that doesn't run out says so, rather than saying nothing.
   await expect(grants.getByTestId('grant-packages')).toContainText("Doesn't run out");
   await expect(codex).not.toContainText("Doesn't run out");
+  // web:read given without an expiry runs out a day after it was last used (ADR 11), and says so.
+  await add.getByRole('combobox', { name: 'Grant' }).click();
+  await page.getByRole('option', { name: 'web:read' }).click();
+  await add.getByRole('combobox', { name: 'Runs out' }).click();
+  await page.getByRole('option', { name: 'Never' }).click();
+  await add.getByRole('button', { name: 'Grant' }).click();
+  const web = grants.getByTestId('grant-web:read');
+  await expect(web).toContainText('read only');
+  await expect(web).toContainText('unless used');
 
   const repo = grants.getByTestId('grant-repo');
   // The description is Markdown: the branch shows as code, not as backticks (#292).
@@ -5817,16 +6102,20 @@ test('grants, narrows, times and revokes the grants of a running session', async
 test('grants the ability to start sub-sessions, revokes it, and grants it again', async ({ page }) => {
   await createSession(page, 'Fix the build in bo0tzz/sloppod');
   const grants = await openGrants(page);
-  // A top-level session starts with it.
-  await expect(grants.getByTestId('grant-subsessions')).toContainText('Start sub-sessions');
+  // A session starts without it unless the user turned it on (ADR 27, 2026-12-14).
+  await expect(grants.getByTestId('grant-subsessions')).toHaveCount(0);
+  const add = grants.getByTestId('add-grant');
+  const grant = async () => {
+    await add.getByRole('combobox', { name: 'Grant' }).click();
+    await page.getByRole('option', { name: 'subsessions' }).click();
+    await add.getByRole('button', { name: 'Grant' }).click();
+    await expect(grants.getByTestId('grant-subsessions')).toContainText('Start sub-sessions');
+  };
+  await grant();
   await grants.getByTestId('grant-subsessions').getByRole('button', { name: 'Revoke' }).click();
   await expect(grants.getByTestId('grant-subsessions')).toHaveCount(0);
   // It's offered again, so a session that lost it can get it back.
-  const add = grants.getByTestId('add-grant');
-  await add.getByRole('combobox', { name: 'Grant' }).click();
-  await page.getByRole('option', { name: 'subsessions' }).click();
-  await add.getByRole('button', { name: 'Grant' }).click();
-  await expect(grants.getByTestId('grant-subsessions')).toContainText('Start sub-sessions');
+  await grant();
 });
 
 test("grants reading the user's other sessions' histories, revokes it, and grants it again", async ({ page }) => {
@@ -6202,7 +6491,7 @@ test('reviews and approves updates to existing issues', async ({ page }) => {
   await updates.nth(1).getByRole('checkbox', { name: 'Make this update' }).click();
   await page.getByRole('button', { name: 'Edit', exact: true }).click();
   await updates.nth(0).getByRole('textbox', { name: 'Comment' }).fill('Fixed by #148, closing.');
-  await page.getByRole('button', { name: 'Make 2 updates' }).click();
+  await page.getByRole('button', { name: 'Update 2 issues' }).click();
   await expect(page.getByTestId('system-notice').last()).toContainText('Your issue updates were approved and made');
   const proposals: { kind: string; payload: { updates: { number: number; comment?: string }[] } }[] = await (
     await page.request.get('/api/v1/proposals')
@@ -6263,7 +6552,7 @@ test('reviews and approves updates to open pull requests', async ({ page }) => {
 
   // Leave the close out, and make the other.
   await updates.nth(0).getByRole('checkbox', { name: 'Make this update' }).click();
-  await page.getByRole('button', { name: 'Make 1 update' }).click();
+  await page.getByRole('button', { name: 'Update 1 PR' }).click();
   await expect(page.getByTestId('system-notice').last()).toContainText('Your pull request updates were approved and made');
   const proposals: { kind: string; payload: { updates: { number: number; ready?: boolean }[] } }[] = await (
     await page.request.get('/api/v1/proposals')
@@ -6285,7 +6574,7 @@ test('a pull request whose change moved since it was approved shows what changed
   const interdiff = page.getByTestId('interdiff');
   await expect(interdiff.getByText('retry_with_backoff();', { exact: false })).toBeVisible();
   await expect(page.getByTestId('changes')).toBeVisible();
-  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await page.getByRole('button', { name: 'Merge', exact: true }).click();
   await expect(page.getByTestId('system-notice').last()).toContainText('merges once its required checks pass');
 });
 
@@ -6421,6 +6710,45 @@ test('the sidebar shows every usage window of each account, by its name', async 
     await expect(reviews).toContainText('ChatGPT');
     await expect(reviews.getByTestId('quota-limited')).toContainText('Limit reached, resets in 2 hours');
     await expect(reviews.getByTestId('quota-window')).toHaveAttribute('data-level', 'danger');
+  } finally {
+    await page.request.post('/_mock/quotas', { data: [] });
+  }
+});
+
+test('a usage window shows where it is heading at its reset, as the runtime projects it', async ({ page }) => {
+  const at = (hours: number) => new Date(Date.now() + hours * 3600_000).toISOString();
+  const window = (name: string, utilization: number, projected: number | null, runs_out_at: string | null) => ({
+    window: name,
+    utilization,
+    resets_at: at(50),
+    status: 'allowed',
+    started_at: at(-118),
+    projected,
+    runs_out_at,
+  });
+  const quota = (kind: string, name: string, windows: ReturnType<typeof window>[]) => ({
+    credential_id: `${kind}-${name}`,
+    kind,
+    name,
+    limited: false,
+    resets_at: null,
+    windows,
+    observed_at: new Date().toISOString(),
+  });
+  await page.request.post('/_mock/quotas', {
+    data: [
+      quota('claude', 'work', [window('seven_day', 0.49, 0.7, null)]),
+      quota('chatgpt', 'reviews', [window('seven_day', 0.8, 1.14, at(22)), window('five_hour', 0.1, null, null)]),
+    ],
+  });
+  try {
+    await page.goto('/settings');
+    const meters = page.getByTestId('sidebar').getByTestId('quota');
+    await expect(meters.filter({ hasText: 'work' }).getByTestId('quota-projection')).toHaveText('On course for 70% at the reset');
+    // Only the window with a projection says so, running out a day and four hours early.
+    const reviews = meters.filter({ hasText: 'reviews' }).getByTestId('quota-projection');
+    await expect(reviews).toHaveCount(1);
+    await expect(reviews).toHaveText('Runs out ~1 d 4 h before the reset');
   } finally {
     await page.request.post('/_mock/quotas', { data: [] });
   }
@@ -7492,6 +7820,22 @@ test('items rerank by dragging, and the home page shows what is ready', async ({
   await expect(page.getByTestId('work-item-detail')).toBeVisible();
 });
 
+test('the home page says how many swept issues wait in a graph’s Inbox, and opens it', async ({ page }) => {
+  const name = await workGraph(page, ['Planned']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  await page.goto('/');
+  const frontier = page.locator(`[data-testid="work-frontier-graph"][data-graph="${name}"]`);
+  await expect(frontier.getByRole('link', { name: 'Planned' })).toBeVisible();
+  await expect(frontier.getByTestId('work-inbox')).toHaveCount(0);
+
+  await page.request.post('/_mock/inbox', { data: { graph, titles: ['Flaky test', 'Unpruned deliveries'] } });
+  await page.reload();
+  await expect(frontier.getByTestId('work-inbox')).toHaveText('Inbox: 2 issues to triage');
+  await frontier.getByTestId('work-inbox').click();
+  await expect(page.getByRole('dialog')).toContainText('Inbox');
+  await expect(page.getByTestId('work-item-detail')).toContainText('Flaky test');
+});
+
 test('work graphs are a click away in the sidebar', async ({ page }) => {
   await page.goto('/settings');
   await page.getByTestId('sidebar').getByRole('link', { name: 'Work', exact: true }).click();
@@ -8279,7 +8623,7 @@ test('a skill a session proposes is reviewed as its files, then as a diff when i
   // A new skill's files, every one shown as added.
   await expect(detail.getByTestId('skill-changes').getByTestId('diff')).toHaveCount(2);
   await expect(detail.getByTestId('skill-changes')).toContainText('git tag');
-  await page.getByRole('button', { name: 'Approve' }).click();
+  await page.getByRole('button', { name: 'Add skill', exact: true }).click();
   await expect(detail).toBeHidden();
   await expect(page.getByTestId('system-notice')).toContainText('The user has the skill release now');
   const skills: { id: string; name: string }[] = await (await page.request.get('/api/v1/skills')).json();
@@ -8295,6 +8639,7 @@ test('a skill a session proposes is reviewed as its files, then as a diff when i
     const changes = detail.getByTestId('skill-changes');
     await expect(changes.getByTestId('diff')).toHaveCount(1);
     await expect(changes).toContainText('git push --tags');
+    await expect(page.getByRole('button', { name: 'Update skill', exact: true })).toBeVisible();
   } finally {
     await page.request.delete(`/api/v1/skills/${release!.id}`);
   }
@@ -8309,7 +8654,7 @@ test('a new tag a session proposes is reviewed with its reason, and approving ta
   const detail = page.getByTestId('proposal-detail');
   await expect(detail.getByTestId('proposal-reason')).toContainText('none of your tags says so');
   await expect(detail).toContainText('only a name');
-  await page.getByRole('button', { name: 'Approve' }).click();
+  await page.getByRole('button', { name: 'Create tag', exact: true }).click();
   await expect(detail).toBeHidden();
   await expect(page.getByTestId('system-notice')).toContainText('The tag photos is created');
   const session: { tags: { name: string }[] } = await (await page.request.get(`/api/v1/sessions/${id}`)).json();
@@ -9523,7 +9868,7 @@ test('a server whose authorization server takes no client sloppod can make asks 
   }
 });
 
-test('comments on lines of a pull request and requests changes; the agent sends it back with replies (#52)', async ({ page }) => {
+test('comments on lines of a pull request go to its agent with the rejection (#52)', async ({ page }) => {
   const id = await createSession(page, 'Propose a PR for sloppod');
   await finishTurn(page);
   const card = page.getByTestId('proposal-card');
@@ -9583,47 +9928,48 @@ test('comments on lines of a pull request and requests changes; the agent sends 
   await test_.getByTestId('line-comment').getByRole('button', { name: 'Delete' }).click();
   await expect(detail.getByTestId('line-comment')).toHaveCount(2);
 
-  // Request changes, next to Reject, sends the comments and a note.
-  await page.getByRole('button', { name: 'Request changes (2)…' }).click();
-  const note = page.getByRole('textbox', { name: 'Note' });
-  await expect(note).toBeFocused();
-  await expect(page.getByTestId('request-changes-count')).toHaveText('2 comments on lines go with it.');
-  await note.fill('Tidy it before it goes out.');
-  await page.getByRole('button', { name: 'Request changes', exact: true }).click();
+  // Reject carries the comments with its reason.
+  await page.getByRole('button', { name: 'Reject (2)…' }).click();
+  const reason = page.getByRole('textbox', { name: 'Reason (optional)' });
+  await expect(reason).toBeFocused();
+  await expect(page.getByTestId('reject-comments-count')).toHaveText('2 comments on lines go with it.');
+  await reason.fill('Tidy it before it goes out.');
+  await page.getByRole('button', { name: 'Reject', exact: true }).click();
   await expect(detail).toBeHidden();
 
   const [proposal] = (await (await page.request.get(`/api/v1/proposals?session=${id}`)).json()) as Proposal[];
-  expect(proposal.status).toBe('changes_requested');
-  const requests = await (await page.request.get(`/api/v1/proposals/${proposal.id}/change-requests`)).json();
-  expect(requests).toHaveLength(1);
-  expect(requests[0].note).toBe('Tidy it before it goes out.');
-  expect(requests[0].comments).toEqual([
-    { id: 'c1', path: 'ui/src/lib/acp/connection.ts', side: 'new', line: 1, body: 'Say the unit in the name' },
-    {
-      id: 'c2',
-      path: 'ui/src/lib/acp/connection.ts',
-      side: 'new',
-      line: 4,
-      end_line: 5,
-      body: 'One field is enough',
-      suggestion: '  #attempt = 0;',
-    },
-  ]);
-  await expect(page.getByText('The user asks for changes to your proposal. Tidy it before it goes out.')).toBeVisible();
+  expect(proposal.status).toBe('rejected');
+  expect(proposal.reason).toBe('Tidy it before it goes out.');
+  // The comments are kept with it, to read however the notice fares.
+  const [kept] = await (await page.request.get(`/api/v1/proposals/${proposal.id}/change-requests`)).json();
+  expect(kept.note).toBe('Tidy it before it goes out.');
+  expect(kept.comments.map((c: { id: string }) => c.id)).toEqual(['c1', 'c2']);
+  const notice = page.getByTestId('system-notice').filter({ hasText: 'Your proposal was rejected: Tidy it before it goes out.' });
+  await expect(notice).toBeVisible();
+  await expect(notice).toContainText('[c1] ui/src/lib/acp/connection.ts:1: Say the unit in the name');
+  await expect(notice).toContainText('[c2] ui/src/lib/acp/connection.ts:4-5: One field is enough');
+  await expect(agentMessages(page).filter({ hasText: "Understood, I'll leave that be." })).toBeVisible();
+});
 
-  // The agent sends it back: the user sees their request with its replies, and no drafts are left.
-  await expect(agentMessages(page).filter({ hasText: "I'll work on those changes." })).toBeVisible();
-  await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
-  const answered = await page.request.post('/_mock/changes-answered', { data: { proposal: proposal.id, replies: 'c1: renamed\nc2: dropped #timer' } });
-  expect(answered.status()).toBe(200);
-  await card.getByRole('button', { name: 'Review' }).click();
-  const asked = detail.getByTestId('change-requests');
+test('a request for changes from before Reject carried comments still shows, with its replies (#52)', async ({ page }) => {
+  const id = await createSession(page, 'Propose a PR for sloppod');
+  await finishTurn(page);
+  const [proposal] = (await (await page.request.get(`/api/v1/proposals?session=${id}`)).json()) as Proposal[];
+  const seeded = await page.request.post('/_mock/change-request', {
+    data: {
+      proposal: proposal.id,
+      note: 'Tidy it',
+      comments: [{ id: 'c1', path: 'ui/src/lib/acp/connection.ts', side: 'new', line: 4, end_line: 5, body: 'One field is enough' }],
+      replies: 'c1: dropped #timer',
+    },
+  });
+  expect(seeded.status()).toBe(200);
+  await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
+  const asked = page.getByTestId('proposal-detail').getByTestId('change-requests');
   await expect(asked).toContainText('Changes you asked for (1)');
   await asked.getByText('Changes you asked for').click();
-  await expect(asked.getByTestId('change-request-replies')).toHaveText('c1: renamed\nc2: dropped #timer');
+  await expect(asked.getByTestId('change-request-replies')).toHaveText('c1: dropped #timer');
   await expect(asked).toContainText('ui/src/lib/acp/connection.ts:4–5');
-  await expect(detail.getByTestId('line-comment')).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Request changes…' })).toBeVisible();
 });
 
 test("a stack's line comments name their layer, and removed lines are on the old side (#52)", async ({ page }) => {
@@ -9637,16 +9983,41 @@ test("a stack's line comments name their layer, and removed lines are on the old
   await expect(composer).toContainText('Line 1, removed');
   await composer.getByRole('textbox', { name: 'Comment' }).fill('Keep the old name as an alias');
   await composer.getByRole('button', { name: 'Add comment' }).click();
-  await page.getByRole('button', { name: 'Request changes (1)…' }).click();
-  await page.getByRole('button', { name: 'Request changes', exact: true }).click();
+  const sent = page.waitForRequest((request) => request.method() === 'POST' && request.url().includes('/reject'));
+  await page.getByRole('button', { name: 'Reject (1)…' }).click();
+  await page.getByRole('button', { name: 'Reject', exact: true }).click();
   await expect(detail).toBeHidden();
 
   const [proposal] = (await (await page.request.get(`/api/v1/proposals?session=${id}`)).json()) as Proposal[];
-  const [request] = await (await page.request.get(`/api/v1/proposals/${proposal.id}/change-requests`)).json();
   const branch = (proposal.payload as { pull_requests: { head: string }[] }).pull_requests[0].head;
-  expect(request.comments).toEqual([
-    { id: 'c1', path: 'ui/src/lib/acp/connection.ts', side: 'old', line: 1, body: 'Keep the old name as an alias', head: branch },
-  ]);
+  const request = await sent;
+  expect(new URL(request.url()).searchParams.get('seen')).toBe(proposal.version ?? null);
+  expect(request.postDataJSON()).toEqual({
+    comments: [{ path: 'ui/src/lib/acp/connection.ts', side: 'old', line: 1, body: 'Keep the old name as an alias', head: branch }],
+  });
+  await expect(page.getByTestId('system-notice')).toContainText(`[c1] ui/src/lib/acp/connection.ts:1 (removed lines) on ${branch}: Keep the old name as an alias`);
+});
+
+test("a rejection being written of a change whose branch moves isn't sent on the new diff (#52)", async ({ page }) => {
+  const id = await createSession(page, 'Propose a PR for sloppod');
+  await finishTurn(page);
+  const detail = page.getByTestId('proposal-detail');
+  await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
+  const code = detail.getByTestId('diff').filter({ hasText: 'ui/src/lib/acp/connection.ts' });
+  await code.getByRole('button', { name: 'Comment on line 1', exact: true }).click();
+  const composer = detail.getByTestId('comment-composer');
+  await composer.getByRole('textbox', { name: 'Comment' }).fill('Say what the unit is');
+  await composer.getByRole('button', { name: 'Add comment' }).click();
+  await page.getByRole('button', { name: 'Reject (1)…' }).click();
+  await expect(page.getByTestId('reject-comments-count')).toHaveText('1 comment on lines goes with it.');
+
+  const [proposal] = (await (await page.request.get(`/api/v1/proposals?session=${id}`)).json()) as Proposal[];
+  expect((await page.request.post('/_mock/proposal-moved', { data: { proposal: proposal.id } })).status()).toBe(200);
+  await expect(page.getByText('Its branch moved while you were rejecting it')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Reject', exact: true })).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Reject…' })).toBeVisible();
+  const [still] = (await (await page.request.get(`/api/v1/proposals?session=${id}`)).json()) as Proposal[];
+  expect(still.status).toBe('pending');
 });
 
 test("the reviewer's findings on the version shown are at their lines in the diff (#52)", async ({ page }) => {
@@ -9690,7 +10061,7 @@ test('approves a request for a host for all the user\'s sessions, which Settings
   await card.getByTestId('proposal-host-scope').getByRole('checkbox').check();
   await expect(card).toContainText('remove it under Hosts in Settings');
   const approving = page.waitForRequest((request) => request.url().endsWith('/approve'));
-  await card.getByRole('button', { name: 'Approve' }).click();
+  await card.getByRole('button', { name: 'Allow host', exact: true }).click();
   expect((await approving).postDataJSON()).toMatchObject({ scope: 'owner' });
   await expect(card).toBeHidden();
   await expect(page.getByTestId('system-notice')).toContainText('All your sessions now reach git.example.com directly');
@@ -9735,4 +10106,98 @@ test('grants a running session one host, and revokes it', async ({ page }) => {
   await expect(host).toContainText('forgejo.example.org');
   await host.getByRole('button', { name: 'Revoke' }).click();
   await expect(host).toHaveCount(0);
+});
+
+test('grants a running session Kubernetes access, showing its warnings and bounding its expiry first', async ({ page }) => {
+  await createSession(page, 'Fix the build in bo0tzz/sloppod');
+  const grants = await openGrants(page);
+  const add = grants.getByTestId('add-grant');
+  await add.getByRole('combobox', { name: 'Grant' }).click();
+  await page.getByRole('option', { name: 'kube', exact: true }).click();
+  await expect(add.getByRole('button', { name: 'Grant' })).toBeDisabled();
+  // A level that can't be granted now isn't offered.
+  await add.getByRole('combobox', { name: 'Level' }).click();
+  await expect(page.getByRole('option', { name: 'admin' })).toHaveCount(0);
+  await page.getByRole('option', { name: 'write' }).click();
+  await expect(add.getByRole('button', { name: 'Grant' })).toBeDisabled();
+
+  // Into sloppod's own namespace it warns before it's granted.
+  const scope = add.getByTestId('kube-scope');
+  await scope.getByRole('checkbox', { name: 'sloppod' }).click();
+  const check = add.getByTestId('kube-check');
+  await expect(check).toContainText("can read sloppod's database password");
+  await expect(check).toContainText('runs out within 8 hours');
+  await scope.getByRole('checkbox', { name: 'sloppod' }).click();
+  await scope.getByRole('checkbox', { name: 'app' }).click();
+  await expect(check).toContainText('write (sloppod-kube-write) in app');
+  await expect(check).not.toContainText('Beware');
+
+  // A grant that writes runs out within the deployment's longest, by default at it.
+  await add.getByRole('combobox', { name: 'Runs out' }).click();
+  await expect(page.getByRole('option', { name: 'Never' })).toHaveCount(0);
+  await expect(page.getByRole('option', { name: 'In a day' })).toHaveCount(0);
+  await page.getByRole('option', { name: 'In 8 hours' }).click();
+  // Refused as changed since its check, it's checked again before it can be granted.
+  let refused = false;
+  await page.route('**/api/v1/sessions/*/grants', async (route) => {
+    if (refused) return route.fallback();
+    refused = true;
+    await route.fulfill({
+      status: 409,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: { code: 'conflict', message: 'what this grant reaches changed since it was checked; check it again' } }),
+    });
+  });
+  const rechecking = page.waitForRequest((request) => request.url().endsWith('/kube/check'));
+  await add.getByRole('button', { name: 'Grant' }).click();
+  await expect(grants.getByText('changed since it was checked')).toBeVisible();
+  await rechecking;
+  await expect(check).toContainText('in app');
+  // The longest is left to the runtime, which bounds it by its own clock; what was checked goes with it.
+  const granting = page.waitForRequest((request) => request.url().endsWith('/grants') && request.method() === 'POST');
+  await add.getByRole('button', { name: 'Grant' }).click();
+  const sent = (await granting).postDataJSON();
+  expect(sent).toMatchObject({ capability: 'kube', params: { level: 'write', namespaces: ['app'] } });
+  expect(sent.params.checked).toBeTruthy();
+  expect(sent.expires_at).toBeUndefined();
+  const kube = grants.getByTestId('grant-kube');
+  await expect(kube).toContainText('app');
+  await expect(kube).toContainText('Runs out');
+
+  // Its menu extends it only within the longest, and never makes it standing.
+  await kube.getByRole('button', { name: 'Change kube' }).click();
+  await expect(page.getByRole('menuitem', { name: 'Runs out in 8 hours' })).toBeVisible();
+  await expect(page.getByRole('menuitem', { name: 'Runs out in a day' })).toHaveCount(0);
+  await expect(page.getByRole('menuitem', { name: 'Never runs out' })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  // Reading across the cluster needs no expiry.
+  await add.getByRole('combobox', { name: 'Grant' }).click();
+  await page.getByRole('option', { name: 'kube', exact: true }).click();
+  await add.getByRole('combobox', { name: 'Level' }).click();
+  await page.getByRole('option', { name: 'read' }).click();
+  await add.getByTestId('kube-scope').getByRole('checkbox', { name: 'The whole cluster' }).click();
+  await expect(check).toContainText('across the cluster');
+  await add.getByRole('combobox', { name: 'Runs out' }).click();
+  await page.getByRole('option', { name: 'Never' }).click();
+  await add.getByRole('button', { name: 'Grant' }).click();
+  await expect(grants.getByTestId('grant-kube')).toHaveCount(2);
+  await expect(grants.getByTestId('grant-kube').nth(1)).toContainText('the cluster');
+});
+
+test('says when what Kubernetes access is offered could not be read, and reads it again', async ({ page }) => {
+  let failed = false;
+  await page.route('**/api/v1/kube', async (route) => {
+    if (failed) return route.fallback();
+    failed = true;
+    await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: { code: 'internal', message: 'an internal error' } }) });
+  });
+  await createSession(page, 'Fix the build in bo0tzz/sloppod');
+  const grants = await openGrants(page);
+  const add = grants.getByTestId('add-grant');
+  await expect(add.getByTestId('kube-offer-error')).toContainText('an internal error');
+  await add.getByTestId('kube-offer-error').getByRole('button', { name: 'Retry' }).click();
+  await expect(add.getByTestId('kube-offer-error')).toHaveCount(0);
+  await add.getByRole('combobox', { name: 'Grant' }).click();
+  await expect(page.getByRole('option', { name: 'kube', exact: true })).toBeVisible();
 });

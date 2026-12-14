@@ -1,11 +1,22 @@
 <script lang="ts">
-  import { Alert, Badge, Button, Field, Input, ModalBody, Select, Text, type MenuItems } from '@immich/ui';
+  import { Alert, Badge, Button, Checkbox, Field, Input, ModalBody, Select, Text, type MenuItems } from '@immich/ui';
   import MenuButton from './MenuButton.svelte';
   import Dialog from './Dialog.svelte';
   import Markdown from './Markdown.svelte';
   import { mdiClockOutline, mdiEyeOutline, mdiShieldKeyOutline, mdiSourceRepository } from '@mdi/js';
   import { onMount } from 'svelte';
-  import { api, type Credential, type Grant, type GrantChange, type Session, type WorkGraph, type WorkLevel } from '#lib/api.ts';
+  import {
+    api,
+    type Credential,
+    type Grant,
+    type GrantChange,
+    type KubeCheck,
+    type KubeOffer,
+    type KubeParams,
+    type Session,
+    type WorkGraph,
+    type WorkLevel,
+  } from '#lib/api.ts';
   import { absoluteTime, clockTime } from '#lib/format.ts';
   import { grantableOffers, type GrantableOffer } from '#lib/offered.ts';
 
@@ -18,7 +29,7 @@
   }: { session: Session; onChange: (session: Session) => void; onAddRepo?: () => void; onClose: () => void } = $props();
 
   /** What can be granted while a session runs; repositories are added on their own. */
-  const builtIn = ['model', 'github', 'packages', 'host', 'docs', 'codex', 'work', 'subsessions', 'history'];
+  const builtIn = ['model', 'github', 'packages', 'web:read', 'host', 'docs', 'codex', 'work', 'subsessions', 'history'];
   /** The user's own capabilities, offered by name after the built-ins; without them, only the built-ins. */
   let own = $state<string[]>([]);
   /** Servers the cluster offers that need no credential and aren't the user's yet: granting one adds it as theirs. */
@@ -28,6 +39,20 @@
   /** The user's credentials, for the accounts a model grant names (ADR 29). */
   let credentials = $state<Credential[]>([]);
   let credentialsLoaded = $state(false);
+  /** What the deployment offers of `kube` (ADR 2); `null` where it doesn't, which leaves it out of the picker. */
+  let kubeOffer = $state<KubeOffer | null>(null);
+  /** Bumped to check the grant again: after the runtime refused it as changed since its check. */
+  let kubeRecheck = $state(0);
+  /** Why reading the offer failed (listing a selector's namespaces can), till it's read again. */
+  let kubeOfferError = $state<string | null>(null);
+  const loadKubeOffer = () =>
+    api.getKubeOffer().then(
+      (offer) => {
+        kubeOffer = offer;
+        kubeOfferError = null;
+      },
+      (e) => (kubeOfferError = e instanceof Error ? e.message : String(e)),
+    );
   onMount(() => {
     Promise.all([api.listCapabilities(), api.listOfferedServers().catch(() => [])]).then(
       ([definitions, offered]) => {
@@ -36,6 +61,7 @@
       },
       () => {},
     );
+    void loadKubeOffer();
     api.listWorkGraphs().then(
       (listed) => (graphs = listed),
       () => {},
@@ -60,7 +86,9 @@
   /** For a `host` grant: the one host it reaches directly. */
   let host = $state('');
   let level = $state<WorkLevel>('track');
-  const grantable = $derived([...builtIn, ...own]);
+  let capability = $state<string>();
+  let lasts = $state('never');
+  const grantable = $derived([...builtIn, ...(kubeOffer ? ['kube'] : []), ...own]);
   const durations: Record<string, number> = { hour: 3600_000, day: 24 * 3600_000, week: 7 * 24 * 3600_000 };
   const runsOut = [
     { value: 'never', label: 'Never' },
@@ -68,14 +96,69 @@
     { value: 'day', label: 'In a day' },
     { value: 'week', label: 'In a week' },
   ];
-  const expiry = (choice: string) => (choice in durations ? new Date(Date.now() + durations[choice]).toISOString() : null);
+  /** The longest a `kube` grant that writes may run at a time (`kube.maxWriteHours`), in milliseconds. */
+  const maxWrite = $derived((kubeOffer?.max_write_hours ?? 0) * 3600_000);
+  const expiry = (choice: string) =>
+    choice === 'max'
+      ? new Date(Date.now() + maxWrite).toISOString()
+      : choice in durations
+        ? new Date(Date.now() + durations[choice]).toISOString()
+        : null;
+
+  /** For a `kube` grant: its level, and the namespaces it's in or the whole cluster. */
+  let kubeLevel = $state<string>();
+  let kubeNamespaces = $state<string[]>([]);
+  let kubeCluster = $state(false);
+  /** The grant as the runtime checked it, unmade, or why it would refuse it. */
+  let kubeCheck = $state<KubeCheck | null>(null);
+  let kubeRefusal = $state<string | null>(null);
+  const kubeLevels = $derived((kubeOffer?.levels ?? []).filter((l) => !l.unavailable));
+  const kubeParams = $derived<KubeParams | null>(
+    !kubeLevel
+      ? null
+      : kubeCluster
+        ? { level: kubeLevel, cluster: true }
+        : kubeNamespaces.length > 0
+          ? { level: kubeLevel, namespaces: kubeNamespaces }
+          : null,
+  );
+  $effect(() => {
+    const params = capability === 'kube' ? kubeParams : null;
+    void kubeRecheck;
+    kubeCheck = null;
+    kubeRefusal = null;
+    if (!params) return;
+    let current = true;
+    api.checkKube(params).then(
+      (checked) => current && (kubeCheck = checked),
+      (e) => current && (kubeRefusal = e instanceof Error ? e.message : String(e)),
+    );
+    return () => (current = false);
+  });
+  /** A `kube` grant that writes runs out within `kube.maxWriteHours` (ADR 2), by its check or else by its level. */
+  const writesKube = $derived(
+    capability === 'kube' && (kubeCheck?.writes ?? kubeLevels.find((l) => l.name === kubeLevel)?.writes ?? true),
+  );
+  /** When a `kube` grant that writes may run out: never later than `kube.maxWriteHours` from now, by default at that.
+   * Until the deployment's offer has loaded, the usual choices but never, which the runtime bounds. */
+  const writeChoices = $derived.by(() => {
+    if (!kubeOffer) return runsOut.filter((choice) => choice.value !== 'never');
+    const hours = kubeOffer.max_write_hours;
+    const within = runsOut.filter((choice) => choice.value in durations && durations[choice.value] < maxWrite);
+    return [...within, { value: 'max', label: hours === 1 ? 'In an hour' : `In ${hours} hours` }];
+  });
+  /** When a new grant may run out. */
+  const lastsOptions = $derived(writesKube ? writeChoices : runsOut);
+  $effect(() => {
+    if (!lastsOptions.some((choice) => choice.value === lasts)) lasts = writesKube ? lastsOptions[lastsOptions.length - 1].value : 'never';
+  });
 
   const changeable = $derived(session.phase !== 'stopped' && session.kind === 'work');
   const missing = $derived(
     grantable.filter((capability) =>
       capability === 'work'
         ? ungranted.length > 0
-        : capability === 'host' || !session.grants.some((grant) => grant.capability === capability),
+        : capability === 'host' || capability === 'kube' || !session.grants.some((grant) => grant.capability === capability),
     ),
   );
   /** What the picker offers: the capabilities by name, then the offered servers, by a value no capability's name has. */
@@ -83,18 +166,19 @@
     ...missing.map((name) => ({ value: name, label: name })),
     ...offers.map((offer) => ({ value: `offered:${offer.reference}`, label: `${offer.name} (offered)` })),
   ]);
-  let capability = $state<string>();
-  let lasts = $state('never');
   let busy = $state(false);
   /** Bumped after every change, so the expiry pickers, which only act, show no choice again. */
   let settled = $state(0);
   let error = $state<string | null>(null);
 
   const narrowable = (grant: Grant) => grant.capability === 'repo' && grant.params.access === 'rw';
-  /** The changes a grant's menu offers: when it runs out, and for a repository that can push, to read only. */
+  /** A `kube` grant that writes always runs out (ADR 2). */
+  const expiryRequired = (grant: Grant) => grant.capability === 'kube' && grant.params.writes !== false;
+  /** The changes a grant's menu offers: when it runs out (for a `kube` grant that writes, within its longest), and for a
+   * repository that can push, to read only. */
   const changes = (grant: Grant): MenuItems => [
-    ...runsOut
-      .filter((choice) => choice.value !== 'never' || grant.expires_at)
+    ...(expiryRequired(grant) ? writeChoices : runsOut)
+      .filter((choice) => choice.value !== 'never' || (grant.expires_at && !expiryRequired(grant)))
       .map((choice) => ({
         title: choice.value === 'never' ? 'Never runs out' : `Runs out ${choice.label.toLowerCase()}`,
         icon: mdiClockOutline,
@@ -102,7 +186,7 @@
       })),
     ...(narrowable(grant) ? [{ title: 'Make read only', icon: mdiEyeOutline, onAction: () => void change(grant, { narrow: true }) }] : []),
   ];
-  /** What a grant is of, beside its capability: a repository or a graph. */
+  /** What a grant is of, beside its capability: a repository, a graph, a host or where it reaches the Kubernetes API. */
   const target = (grant: Grant) =>
     grant.capability === 'repo'
       ? String(grant.params.repo ?? '')
@@ -110,7 +194,11 @@
         ? String(grant.params.name ?? '')
         : grant.capability === 'host'
           ? String(grant.params.host ?? '')
-          : '';
+          : grant.capability === 'kube'
+            ? grant.params.cluster === true && !Array.isArray(grant.params.namespaces)
+              ? 'the cluster'
+              : ((grant.params.namespaces as string[] | undefined) ?? []).join(', ')
+            : '';
 
   /** The kind of account a model grant names (`capabilities::account_kind`). */
   const accountKinds: Record<string, string> = { model: 'claude', codex: 'chatgpt' };
@@ -147,9 +235,16 @@
 
   const change = (grant: Grant, change: GrantChange) => act(() => api.changeGrant(session.id, grant.id!, change));
   const revoke = (grant: Grant) => act(() => api.revokeGrant(session.id, grant.id!));
+  /** Whether the chosen capability has what it needs: a graph, a host, or a `kube` grant the runtime checked. */
+  const ready = $derived(
+    !!capability &&
+      !(capability === 'work' && !graph) &&
+      !(capability === 'host' && !host.trim()) &&
+      !(capability === 'kube' && !kubeCheck),
+  );
   async function add() {
     const chosen = capability;
-    if (!chosen || (chosen === 'work' && !graph) || (chosen === 'host' && !host.trim())) return;
+    if (!chosen || !ready) return;
     const offer = offers.find((o) => `offered:${o.reference}` === chosen);
     const name = offer?.name ?? chosen;
     const params =
@@ -157,10 +252,16 @@
         ? { graph, level }
         : chosen === 'host'
           ? { host: host.trim() }
-          : offer
-            ? { offered: offer.reference }
-            : undefined;
-    if (await act(() => api.grantSession(session.id, name, expiry(lasts) ?? undefined, params))) {
+          : chosen === 'kube' && kubeParams && kubeCheck
+            ? { ...kubeParams, checked: kubeCheck.checked }
+            : offer
+              ? { offered: offer.reference }
+              : undefined;
+    // The longest a `kube` grant that writes may run is left to the runtime, which bounds it by its own clock.
+    const expires = chosen === 'kube' && lasts === 'max' ? undefined : (expiry(lasts) ?? undefined);
+    if (!(await act(() => api.grantSession(session.id, name, expires, params)))) {
+      if (chosen === 'kube') kubeRecheck++;
+    } else {
       if (offer) {
         offers = offers.filter((o) => o !== offer);
         own = [...own, name];
@@ -168,12 +269,17 @@
       capability = undefined;
       graph = undefined;
       host = '';
+      kubeLevel = undefined;
+      kubeNamespaces = [];
+      kubeCluster = false;
     }
   }
 </script>
 
 {#snippet expiryLine(grant: Grant)}
-  {#if grant.expires_at}
+  {#if grant.expires_at && grant.idle_for}
+    <span title={absoluteTime(grant.expires_at)}>Runs out {clockTime(grant.expires_at)} unless used</span>
+  {:else if grant.expires_at}
     <span title={absoluteTime(grant.expires_at)}>Runs out {clockTime(grant.expires_at)}</span>
   {:else}
     <span>Doesn't run out</span>
@@ -199,6 +305,8 @@
                 </Badge>
               {:else if grant.capability === 'work' && grant.params.level}
                 <Badge size="tiny" shape="round" color="secondary">{grant.params.level}</Badge>
+              {:else if grant.capability === 'kube' && grant.params.level}
+                <Badge size="tiny" shape="round" color={grant.params.writes === false ? 'secondary' : 'primary'}>{grant.params.level}</Badge>
               {/if}
               <span class="text-muted text-xs">{@render expiryLine(grant)}</span>
               {#if changeable && grant.id}
@@ -271,6 +379,12 @@
               <Button size="tiny" shape="round" variant="ghost" leadingIcon={mdiSourceRepository} onclick={onAddRepo}>Add a repository…</Button>
             {/if}
           </div>
+          {#if kubeOfferError}
+            <div class="flex items-center gap-2" data-testid="kube-offer-error">
+              <Text color="danger" size="tiny">Couldn't read what Kubernetes access is offered: {kubeOfferError}</Text>
+              <Button size="tiny" variant="ghost" shape="round" onclick={() => void loadKubeOffer()}>Retry</Button>
+            </div>
+          {/if}
           {#if options.length > 0}
             <div class="flex flex-wrap items-end gap-2">
               <div class="min-w-40 grow">
@@ -297,12 +411,63 @@
                   </Field>
                 </div>
               {/if}
+              {#if capability === 'kube'}
+                <div class="w-36">
+                  <Field label="Level">
+                    <Select size="small" options={kubeLevels.map((l) => ({ value: l.name, label: l.name }))} bind:value={kubeLevel} placeholder="Level" />
+                  </Field>
+                </div>
+                <fieldset class="flex w-full flex-wrap items-center gap-x-4 gap-y-1 text-sm" data-testid="kube-scope">
+                  <legend class="mb-1 text-xs font-medium">Where</legend>
+                  {#each kubeOffer?.namespaces ?? [] as ns (ns)}
+                    <label class="flex items-center gap-1.5 font-mono">
+                      <Checkbox
+                        size="tiny"
+                        aria-label={ns}
+                        disabled={kubeCluster}
+                        checked={kubeNamespaces.includes(ns)}
+                        onCheckedChange={(on) => (kubeNamespaces = on ? [...kubeNamespaces, ns] : kubeNamespaces.filter((n) => n !== ns))}
+                      />
+                      {ns}
+                    </label>
+                  {:else}
+                    {#if !kubeOffer?.cluster}<Text color="muted" size="tiny">No namespace can be granted now.</Text>{/if}
+                  {/each}
+                  {#if kubeOffer?.cluster}
+                    <label class="flex items-center gap-1.5">
+                      <Checkbox size="tiny" aria-label="The whole cluster" bind:checked={kubeCluster} />
+                      The whole cluster
+                    </label>
+                  {/if}
+                </fieldset>
+                {#if kubeRefusal}
+                  <Alert color="danger" size="small" class="w-full">{kubeRefusal}</Alert>
+                {:else if kubeCheck}
+                  <div class="flex w-full flex-col gap-1.5" data-testid="kube-check">
+                    <Markdown text={kubeCheck.description} class="text-muted text-xs" />
+                    {#if kubeCheck.warnings.length > 0}
+                      <Alert color="warning" size="small" title="Beware: it">
+                        <ul class="list-disc ps-4">
+                          {#each kubeCheck.warnings as warning, index (index)}<li>{warning}</li>{/each}
+                        </ul>
+                      </Alert>
+                    {:else if kubeCheck.sensitive}
+                      <Alert color="warning" size="small">It reaches into a namespace sloppod or the servers it runs work in.</Alert>
+                    {/if}
+                    {#if kubeCheck.writes}
+                      <Text size="tiny" color="muted">
+                        It writes, so it runs out within {kubeOffer?.max_write_hours} hours; you can extend it from its line here.
+                      </Text>
+                    {/if}
+                  </div>
+                {/if}
+              {/if}
               <div class="w-36">
                 <Field label="Runs out">
-                  <Select size="small" options={runsOut} bind:value={lasts} />
+                  <Select size="small" options={lastsOptions} bind:value={lasts} />
                 </Field>
               </div>
-              <Button size="small" shape="round" disabled={!capability || (capability === 'work' && !graph) || (capability === 'host' && !host.trim()) || busy} onclick={add}>Grant</Button>
+              <Button size="small" shape="round" disabled={!ready || busy} onclick={add}>Grant</Button>
             </div>
           {/if}
         </div>

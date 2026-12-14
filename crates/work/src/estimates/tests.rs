@@ -41,12 +41,15 @@ async fn costed(db: &PgPool, item: Uuid, dollars: f64) {
     .execute(db)
     .await
     .unwrap();
-    sqlx::query("insert into session_spend (session_id, dollars, read_to, whole) values ($1, $2, now(), true)")
-        .bind(session)
-        .bind(dollars)
-        .execute(db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "insert into session_costs (session_id, dollars, read_to, whole, endpoint_locations) \
+         values ($1, $2, now(), true, '{}')",
+    )
+    .bind(session)
+    .bind(dollars)
+    .execute(db)
+    .await
+    .unwrap();
     sqlx::query("update work_items set state = 'done' where id = $1")
         .bind(item)
         .execute(db)
@@ -144,7 +147,7 @@ fn anchors_are_the_closest_in_text_under_the_ancestor_then_others_across_the_ran
 
     let prompt = anchors.prompt(&items[1]);
     assert!(prompt.contains("Title: Export spend per session\nIn: Telemetry\n"));
-    assert!(prompt.contains("- \"Read spend per session\" (in: Telemetry): The cost counter, read by session once it's quiet. — cost $7.00\n"));
+    assert!(prompt.contains("- \"Read spend per session\" (in: Telemetry): The cost counter, read by session once it's quiet. — cost $7.0\n"));
     assert!(prompt.contains("Other finished items in the graph, for scale:\n"));
     assert!(prompt.ends_with("as {\"estimate_usd\": <number>}."));
 
@@ -491,6 +494,125 @@ fn the_same_graph_gives_the_same_prompt_each_time() {
     let prompt = Anchors::new(&costs, &items).prompt(&items[1]);
     for _ in 0..20 {
         assert_eq!(Anchors::new(&costs, &items).prompt(&items[1]), prompt);
+    }
+}
+
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn a_woken_session_of_a_done_item_leaves_other_items_prompts_alone(db: PgPool) {
+    let graph = crate::create_graph(&db, "dev", "estimates")
+        .await
+        .unwrap()
+        .id;
+    let mut done = Vec::new();
+    for n in 0..12 {
+        let id = item(&db, graph, None, &format!("done {n}"), "work").await;
+        costed(&db, id, 1.0 + n as f64).await;
+        done.push(id);
+    }
+    let open = [
+        item(&db, graph, None, "open", "to do").await,
+        item(&db, graph, None, "another", "more to do").await,
+    ];
+    costs::settle(&db).await.unwrap();
+    let hashes = async || -> HashMap<Uuid, String> {
+        super::due(&db, Utc::now(), 100, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|a| open.contains(&a.item))
+            .map(|a| (a.item, a.hash))
+            .collect()
+    };
+    let before = hashes().await;
+    assert_eq!(before.len(), 2);
+
+    // A done item's session is woken: by news, or to check whether it can be archived.
+    let session: Uuid =
+        sqlx::query_scalar("select session_id from work_session_items where item_id = $1")
+            .bind(done[4])
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    sqlx::query(
+        "update sessions set phase = 'idle', active_at = now() + interval '1 minute' where id = $1",
+    )
+    .bind(session)
+    .execute(&db)
+    .await
+    .unwrap();
+    costs::settle(&db).await.unwrap();
+    assert_eq!(hashes().await, before);
+
+    // It parks again, having spent a few cents, and is read: what they'd be asked is the same.
+    sqlx::query("update sessions set phase = 'parked' where id = $1")
+        .bind(session)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update session_costs set dollars = dollars + 0.02, read_to = now() + interval '2 minutes' \
+         where session_id = $1",
+    )
+    .bind(session)
+    .execute(&db)
+    .await
+    .unwrap();
+    costs::settle(&db).await.unwrap();
+    assert_eq!(hashes().await, before);
+
+    // Once its cost has changed by more than that, they're asked about it again.
+    sqlx::query("update session_costs set dollars = 9.0 where session_id = $1")
+        .bind(session)
+        .execute(&db)
+        .await
+        .unwrap();
+    let after = hashes().await;
+    assert!(open.iter().all(|id| after[id] != before[id]));
+}
+
+#[test]
+fn costs_that_change_within_what_they_show_leave_the_prompt_alone() {
+    // Two anchors close to the item that both show as $5.0, and one elsewhere at the edge of a bin, among others
+    // across the range of costs.
+    let item = Uuid::now_v7();
+    let (a, b, edge) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let mut items = vec![
+        plain(item, None, "Export spend per session", ""),
+        plain(a, None, "Export spend per session", "first"),
+        plain(b, None, "Export spend per session", "second"),
+        plain(edge, None, "Elsewhere", ""),
+    ];
+    let mut actual = HashMap::from([(a, 5.01), (b, 5.02), (edge, 7.99)]);
+    for n in 0..25 {
+        let id = Uuid::now_v7();
+        items.push(plain(id, None, "Elsewhere", &format!("other {n}")));
+        actual.insert(id, 0.3 * 1.5f64.powi(n));
+    }
+    let prompt = |actual: &HashMap<Uuid, f64>| {
+        let costs = Costs::new(items.iter().map(|i| (i.id, i.parent_id)), actual.clone());
+        Anchors::new(&costs, &items).prompt(&items[0])
+    };
+    let before = prompt(&actual);
+    assert!(before.contains("first — cost $5.0\n") && before.contains("second — cost $5.0\n"));
+    actual.insert(a, 5.03);
+    actual.insert(edge, 8.01);
+    assert_eq!(prompt(&actual), before);
+}
+
+#[test]
+fn anchors_costs_are_shown_to_two_significant_figures() {
+    for (cost, shown) in [
+        (247.55, "250"),
+        (12.34, "12"),
+        (99.6, "100"),
+        (9.96, "10"),
+        (4.79, "4.8"),
+        (7.0, "7.0"),
+        (0.374, "0.37"),
+        (0.996, "1.0"),
+        (0.0, "0"),
+    ] {
+        assert_eq!(dollars(cost), shown, "{cost}");
     }
 }
 

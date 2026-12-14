@@ -1,4 +1,5 @@
-//! Sessions' waits (#72, ADR 5): what `wait_for` sets, until a time, a GitHub event or a check ends it.
+//! Sessions' waits (#72, ADR 5): what `wait_for` sets, until a time, a GitHub event, a pull request's checks, a check
+//! or a deploy ends it.
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -19,7 +20,7 @@ pub struct WaitRow {
     events: Value,
     pub created_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
-    /// How it ended: `time`, `event`, `check`, `check_failed`, `stopped`, `ended` or `archived`.
+    /// How it ended: `time`, `event`, `check`, `check_failed`, `deployed`, `pull`, `stopped`, `ended` or `archived`.
     pub ended_how: Option<String>,
     /// For one an event ended: which of its events fired, and what the delivery was about; for one its check ended,
     /// the run that did.
@@ -34,10 +35,16 @@ pub struct WaitRow {
     pub check_next_at: Option<DateTime<Utc>>,
     check_runs: Value,
     pub check_failures: i32,
+    /// For one that waits for a deploy: the commit the runtime's build has to have in its history.
+    pub deployed: Option<String>,
     /// The replica telling its notice, and the number of that claim (ADR 38), which the notice is queued and marked
     /// told under.
     pub claimed_by: Option<Uuid>,
     pub claim: i64,
+    /// For one on a pull request's checks: which, and the head commit it follows; and when they're read next.
+    pull: Option<Value>,
+    pub pull_next_at: Option<DateTime<Utc>>,
+    pub pull_read_at: Option<DateTime<Utc>>,
 }
 
 impl WaitRow {
@@ -49,6 +56,12 @@ impl WaitRow {
         serde_json::from_value(self.check_runs.clone()).unwrap_or_default()
     }
 
+    pub fn pull(&self) -> Option<api::WaitPull> {
+        self.pull
+            .clone()
+            .and_then(|pull| serde_json::from_value(pull).ok())
+    }
+
     pub fn to_api(&self) -> api::Wait {
         api::Wait {
             id: self.id,
@@ -58,6 +71,7 @@ impl WaitRow {
             created_at: self.created_at.to_rfc3339(),
             ended_at: self.ended_at.map(|at| at.to_rfc3339()),
             ended: self.ended_how.clone(),
+            deployed: self.deployed.clone(),
             check: self.check_every_secs.map(|every| api::WaitCheck {
                 every_secs: every.max(0) as u32,
                 config: self.check_config.clone().unwrap_or(Value::Null),
@@ -68,12 +82,14 @@ impl WaitRow {
                 failures: self.check_failures.max(0) as u32,
                 runs: self.check_runs(),
             }),
+            pull: self.pull(),
         }
     }
 }
 
 const COLUMNS: &str = "id, session_id, reason, until, events, created_at, ended_at, ended_how, fired, notice, notified_at, \
-     check_every_secs, check_config, check_next_at, check_runs, check_failures, claimed_by, claim";
+     check_every_secs, check_config, check_next_at, check_runs, check_failures, deployed, claimed_by, claim, pull, \
+     pull_next_at, pull_read_at";
 
 /// A check a wait is set with: its module, how often it runs, what it's given, and its first run, which `wait_for`
 /// made as it set the wait.
@@ -92,13 +108,37 @@ pub async fn insert(
     until: DateTime<Utc>,
     events: &[api::WaitEvent],
     check: Option<&NewCheck<'_>>,
+    deployed: Option<&str>,
+) -> sqlx::Result<WaitRow> {
+    insert_with(db, session, reason, until, events, check, deployed, None).await
+}
+
+/// A wait's pull request, and when its checks are read next.
+pub struct NewPull<'a> {
+    pub pull: &'a api::WaitPull,
+    pub next_at: DateTime<Utc>,
+    /// When the read it was set from started.
+    pub read_at: DateTime<Utc>,
+}
+
+/// [`insert`], with a pull request whose checks also end the wait.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_with(
+    db: &PgPool,
+    session: Uuid,
+    reason: &str,
+    until: DateTime<Utc>,
+    events: &[api::WaitEvent],
+    check: Option<&NewCheck<'_>>,
+    deployed: Option<&str>,
+    pull: Option<&NewPull<'_>>,
 ) -> sqlx::Result<WaitRow> {
     let events = serde_json::to_value(events).expect("wait events serialize");
     let mut tx = db.begin().await?;
     let wait: WaitRow = sqlx::query_as(AssertSqlSafe(format!(
         "insert into session_waits (id, session_id, reason, until, events, check_every_secs, check_config, \
-           check_next_at, check_runs, check_failures) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, coalesce($9, '[]'::jsonb), $10) returning {COLUMNS}"
+           check_next_at, check_runs, check_failures, deployed, pull, pull_next_at, pull_read_at) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, coalesce($9, '[]'::jsonb), $10, $11, $12, $13, $14) returning {COLUMNS}"
     )))
     .bind(Uuid::now_v7())
     .bind(session)
@@ -110,6 +150,10 @@ pub async fn insert(
     .bind(check.map(|c| c.next_at))
     .bind(check.map(|c| Value::Array(vec![serde_json::to_value(c.first_run).expect("a run serializes")])))
     .bind(check.map_or(0, |c| i32::from(c.first_run.error.is_some())))
+    .bind(deployed)
+    .bind(pull.map(|p| serde_json::to_value(p.pull).expect("a pull request serializes")))
+    .bind(pull.map(|p| p.next_at))
+    .bind(pull.map(|p| p.read_at))
     .fetch_one(&mut *tx)
     .await?;
     if let Some(check) = check {
@@ -178,6 +222,110 @@ pub async fn record_check(
     .await
 }
 
+/// Takes the open waits on a pull request's checks that are due to be read by `now`, at most `limit` of them, setting
+/// each one's next read `every` later; not those of deleted sessions. Another runtime taking them at once takes others.
+pub async fn take_due_pulls(
+    db: &PgPool,
+    now: DateTime<Utc>,
+    every: chrono::Duration,
+    limit: i64,
+) -> sqlx::Result<Vec<WaitRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "update session_waits set pull_next_at = $1 + make_interval(secs => $2) \
+         where id in (select id from session_waits w where ended_at is null and pull_next_at <= $1 \
+           and exists (select 1 from sessions s where s.id = w.session_id and s.deleted_at is null) \
+           order by pull_next_at limit $3 for update skip locked) \
+         returning {COLUMNS}"
+    )))
+    .bind(now)
+    .bind(every.num_seconds() as f64)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// The open waits on the checks of a pull request of `repo`, of sessions owned by one of `owners`: what a delivery
+/// about the repository's checks from those owners' GitHub Apps has their checks read again for.
+pub async fn on_pulls(db: &PgPool, owners: &[String], repo: &str) -> sqlx::Result<Vec<WaitRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {} from session_waits w join sessions s on s.id = w.session_id \
+         where w.ended_at is null and w.pull is not null and s.owner = any($1) and s.deleted_at is null \
+           and lower(w.pull->>'repo') = lower($2) \
+         order by w.created_at",
+        COLUMNS
+            .split(", ")
+            .map(|c| format!("w.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )))
+    .bind(owners)
+    .bind(repo)
+    .fetch_all(db)
+    .await
+}
+
+/// Applies a read of open wait `id`'s pull request that started at `read_at`: what it now follows (`pull`), and, if
+/// given, when its checks are read next; only if the read it was worked out from, `from`, is still the latest applied
+/// and started no later. `None` otherwise ([`get_open`] says which), or once the wait has ended.
+pub async fn observe_pull(
+    db: &PgPool,
+    id: Uuid,
+    read_at: DateTime<Utc>,
+    from: Option<DateTime<Utc>>,
+    pull: &api::WaitPull,
+    next_at: Option<DateTime<Utc>>,
+) -> sqlx::Result<Option<WaitRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "update session_waits set pull = $3, pull_read_at = $2, pull_next_at = coalesce($4, pull_next_at) \
+         where id = $1 and ended_at is null and pull is not null and pull_read_at is not distinct from $5 \
+           and ($5::timestamptz is null or $5 <= $2) \
+         returning {COLUMNS}"
+    )))
+    .bind(id)
+    .bind(read_at)
+    .bind(serde_json::to_value(pull).expect("a pull request serializes"))
+    .bind(next_at)
+    .bind(from)
+    .fetch_optional(db)
+    .await
+}
+
+/// Open wait `id`, as it is now.
+pub async fn get_open(db: &PgPool, id: Uuid) -> sqlx::Result<Option<WaitRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {COLUMNS} from session_waits where id = $1 and ended_at is null"
+    )))
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
+/// Ends open wait `id` on its pull request's checks, as [`end`] does, if the read that started at `read_at` is still
+/// the latest applied to it.
+pub async fn end_pull(
+    db: &PgPool,
+    id: Uuid,
+    read_at: DateTime<Utc>,
+    fired: &Value,
+    notice: &str,
+) -> sqlx::Result<Option<WaitRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "update session_waits set ended_at = now(), ended_how = 'pull', fired = $3, notice = $4 \
+         where id = $1 and ended_at is null and pull_read_at = $2 returning {COLUMNS}"
+    )))
+    .bind(id)
+    .bind(read_at)
+    .bind(fired)
+    .bind(notice)
+    .fetch_optional(db)
+    .await
+}
+
+/// The database's clock, which reads of waiting pull requests are ordered by, so replicas' clocks needn't agree.
+pub async fn clock(db: &PgPool) -> sqlx::Result<DateTime<Utc>> {
+    sqlx::query_scalar("select now()").fetch_one(db).await
+}
+
 /// The session's open waits, the soonest timer first.
 pub async fn open(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<WaitRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
@@ -225,6 +373,35 @@ pub async fn end_all(db: &PgPool, session: Uuid, how: &str) -> sqlx::Result<Vec<
     .await
 }
 
+/// The open waits for a deploy, with their sessions' owners, the oldest first; not those of deleted sessions.
+pub async fn open_deployed(db: &PgPool) -> sqlx::Result<Vec<(WaitRow, String)>> {
+    let rows: Vec<WaitWithOwner> = sqlx::query_as(AssertSqlSafe(format!(
+        "select {}, s.owner from session_waits w join sessions s on s.id = w.session_id \
+         where w.ended_at is null and w.deployed is not null and s.deleted_at is null \
+         order by w.created_at",
+        prefixed("w")
+    )))
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.wait, r.owner)).collect())
+}
+
+#[derive(FromRow)]
+struct WaitWithOwner {
+    #[sqlx(flatten)]
+    wait: WaitRow,
+    owner: String,
+}
+
+/// [`COLUMNS`], each of the table `alias`.
+fn prefixed(alias: &str) -> String {
+    COLUMNS
+        .split(", ")
+        .map(|c| format!("{alias}.{c}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The open waits whose timer has run out by `now`.
 pub async fn due(db: &PgPool, now: DateTime<Utc>) -> sqlx::Result<Vec<WaitRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
@@ -249,11 +426,7 @@ pub async fn listening(
            and exists (select 1 from jsonb_array_elements(w.events) e \
              where e->>'event' = $2 and lower(e->>'repo') = lower($3)) \
          order by w.created_at",
-        COLUMNS
-            .split(", ")
-            .map(|c| format!("w.{c}"))
-            .collect::<Vec<_>>()
-            .join(", ")
+        prefixed("w")
     )))
     .bind(owners)
     .bind(event)
@@ -264,7 +437,8 @@ pub async fn listening(
 
 /// Claims wait `id`'s notice for `replica` to tell (ADR 38), if it fired and its session hasn't been told: unclaimed,
 /// claimed by a replica that died since, or by `replica` itself, which is trying again. The row comes back with the
-/// claim's number, which the notice is queued and marked told under.
+/// claim's number, which the notice is queued and marked told under. A draining replica still claims the notice of a
+/// wait it ended: the loops that end waits stop ending them as it drains, and finish telling those they ended.
 pub async fn claim_notice(db: &PgPool, id: Uuid, replica: Uuid) -> sqlx::Result<Option<WaitRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "update session_waits set claimed_by = $2, claim = claim + 1 \
@@ -287,6 +461,9 @@ pub async fn claim_untold(
     ended_before: DateTime<Utc>,
     replica: Uuid,
 ) -> sqlx::Result<Vec<WaitRow>> {
+    if crate::claims::stopping(replica) {
+        return Ok(Vec::new());
+    }
     sqlx::query_as(AssertSqlSafe(format!(
         "update session_waits set claimed_by = $2, claim = claim + 1 \
          where id in (select id from session_waits \
@@ -352,4 +529,5 @@ pub async fn to_park(db: &PgPool, quiet_since: DateTime<Utc>) -> sqlx::Result<Ve
     .bind(quiet_since)
     .fetch_all(db)
     .await
+    .map(crate::db::readable_rows)
 }
