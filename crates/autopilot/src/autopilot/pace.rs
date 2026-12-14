@@ -903,10 +903,11 @@ impl Query<'_> {
         let step = step(start, end);
         let selectors = match session {
             None => vec![format!("{{__name__=~\"{name}\"}}")],
-            // The session's label under either spelling, as `label` reads it: a store has only one of them.
+            // The session's label under either spelling, as `label` reads it: a store has only one of them. Quoted, as
+            // Prometheus before 3.0 parses a name with dots only so.
             Some(session) => [SESSION.to_string(), SESSION.replace('.', "_")]
                 .into_iter()
-                .map(|label| format!("{{__name__=~\"{name}\", {label}=\"{session}\"}}"))
+                .map(|label| format!("{{__name__=~\"{name}\", \"{label}\"=\"{session}\"}}"))
                 .collect(),
         };
         let query = selectors
@@ -1558,10 +1559,20 @@ pub mod test_util {
     /// A query API answering a range query for the utilization, the sessions in a turn, the slots taken or the cost
     /// with those of `series`.
     pub async fn query_api(series: Vec<Value>) -> String {
+        recording_query_api(series).await.0
+    }
+
+    /// A [`query_api`] that also keeps the queries it was asked.
+    pub async fn recording_query_api(
+        series: Vec<Value>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let asked_queries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = asked_queries.clone();
         let app = axum::Router::new().route(
             "/api/v1/query_range",
             get(move |Params(params): Params<HashMap<String, String>>| {
                 let series = series.clone();
+                kept.lock().unwrap().push(params["query"].clone());
                 async move {
                     let kind = |name: &str| {
                         ["utilization", "turn", "slots", "cost"]
@@ -1588,7 +1599,7 @@ pub mod test_util {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await });
-        base
+        (base, asked_queries)
     }
 
     /// Whether a series' labels match a session's in `query`, as a store matches them: under the spelling the query
@@ -1597,7 +1608,7 @@ pub mod test_util {
         let wanted: Vec<(String, &str)> = [SESSION.to_string(), SESSION.replace('.', "_")]
             .into_iter()
             .flat_map(|label| {
-                let prefix = format!("{label}=\"");
+                let prefix = format!("\"{label}\"=\"");
                 query
                     .match_indices(&prefix)
                     .filter_map(|(i, _)| query[i + prefix.len()..].split('"').next())

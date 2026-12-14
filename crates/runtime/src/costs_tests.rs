@@ -3,7 +3,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::*;
-use crate::autopilot::pace::test_util::{at, query_api, selects, series};
+use crate::autopilot::pace::test_util::{at, query_api, recording_query_api, selects, series};
 use crate::work::rules::{LinkKind, Role};
 use crate::work::{Actor, NewItem, NewLink};
 
@@ -452,7 +452,7 @@ async fn a_session_is_read_from_its_own_series_alone(db: PgPool) {
     };
     let exported = linked_session(&db, item(&db, graph, "exported").await, 60, 100).await;
     let renamed = linked_session(&db, item(&db, graph, "converted").await, 60, 100).await;
-    let base = query_api(vec![
+    let (base, asked) = recording_query_api(vec![
         cost(Uuid::now_v7(), &[(0, 0.5)]),
         cost(exported, &[(70, 1.0), (80, 2.0)]),
         converted(renamed, &[(70, 4.0)]),
@@ -464,4 +464,12 @@ async fn a_session_is_read_from_its_own_series_alone(db: PgPool) {
     read_all(&db, &base, 200).await;
     assert_eq!(spend(&db, exported).await, Some((3.0, true)));
     assert_eq!(spend(&db, renamed).await, Some((4.0, true)));
+    // The store is asked for each session's series under either spelling, not for every session's.
+    let asked = asked.lock().unwrap();
+    for session in [exported, renamed] {
+        assert!(asked.iter().any(|query| {
+            query.contains(&format!("\"sloppod.session.id\"=\"{session}\""))
+                && query.contains(&format!("\"sloppod_session_id\"=\"{session}\""))
+        }));
+    }
 }
