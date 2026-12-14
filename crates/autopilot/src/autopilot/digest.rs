@@ -410,7 +410,8 @@ pub async fn write(db: &PgPool, session: Uuid, arguments: &Value) -> Result<Stri
 
 /// Records that the digest session `session` stopped at its account's usage limit and waits until `until`, if it's
 /// one: one that waits until its run's end or later isn't held at the end ([`hold_past_end`]), and the limit's reset
-/// carries it on. Recorded as the limit is hit, before the session waits, so no reset can come before it.
+/// carries it on. Recorded as the limit is hit, before the session waits, so no reset can come before it. A wait moved
+/// since (a quota update, the owner steering) is recorded as it's saved (`db::set_limited_until`).
 pub async fn limited(db: &PgPool, session: Uuid, until: DateTime<Utc>) -> sqlx::Result<()> {
     sqlx::query("update autopilot_runs set digest_limited_until = $2 where digest_session = $1")
         .bind(session)

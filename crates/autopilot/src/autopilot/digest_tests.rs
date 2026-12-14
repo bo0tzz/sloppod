@@ -453,3 +453,39 @@ async fn a_digest_the_reset_carried_on_before_its_run_s_end_is_held_at_the_end(d
     assert_eq!(digest::hold_past_end(&db).await.unwrap(), [writer]);
     assert!(held(&db, writer).await.unwrap());
 }
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_digest_whose_wait_moved_before_its_run_s_end_is_held_at_the_end(db: PgPool) {
+    let run = run_ending_in(&db, Duration::minutes(5)).await;
+    adopt_session(&db, &run, "parked").await;
+    let writer = session(&db, "working").await;
+    sqlx::query("update autopilot_runs set digest_session = $2 where id = $1")
+        .bind(run.id)
+        .bind(writer)
+        .execute(&db)
+        .await
+        .unwrap();
+    // It stops at the usage limit until after the run's end, then the account recovers early: a quota update moves its
+    // wait to before the end, and the reset carries it on then.
+    let reset = Utc::now() + Duration::hours(2);
+    digest::limited(&db, writer, reset).await.unwrap();
+    db::set_limited_until(&db, writer, Some(reset))
+        .await
+        .unwrap();
+    db::set_limited_until(&db, writer, Some(Utc::now() - Duration::minutes(10)))
+        .await
+        .unwrap();
+    db::set_limited_until(&db, writer, None).await.unwrap();
+
+    // Still at it when the end comes: held, as any digest the reset carried on before the end.
+    sqlx::query(
+        "update autopilot_runs set stopped_at = now(), stop_reason = 'spent', \
+           ends_at = now() - interval '1 minute' where id = $1",
+    )
+    .bind(run.id)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(digest::hold_past_end(&db).await.unwrap(), [writer]);
+    assert!(held(&db, writer).await.unwrap());
+}
