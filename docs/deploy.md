@@ -649,6 +649,7 @@ Access through those grants pauses for the cut, and the authorizer refuses all o
 The listener written for the grants left has a name of its own (`sloppod-kube-<session>-<epoch>`, the epoch moving on with each cut).
 An `exec`, `attach`, port-forward, proxy, watch or followed log (`kubectl logs -f`) already open isn't ended by the cut: Envoy keeps the connections a listener accepted when the listener goes.
 Each ends within `kube.maxStreamSeconds` (10 minutes by default) of when it opened, and opened again it's checked against the grants left; kubectl opens a watch again by itself.
+The listener tells a stream by its path or its `watch` or `follow` parameter as sent, so the authorizer refuses a request whose query names a parameter percent-encoded, which the API server would decode.
 Every session finds `~/.kube/config` written for it, with a placeholder token, and while it holds a grant, kubectl in mise's global config for `mise install`.
 A sub-session never inherits its parent's grants of `kube`: it asks for its own.
 Narrowing a grant isn't offered; revoke it and grant the narrower one.

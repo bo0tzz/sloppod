@@ -267,6 +267,14 @@ fn plain_segment(segment: &str) -> bool {
 /// Parses `method` and `path` (with its query) the way the API server does before it authorizes a request.
 pub fn parse(method: &str, path: &str) -> Request {
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    // A query parameter's name as sent, so the kube listener's routes, which match names undecoded (its stream cap on
+    // `watch` and `follow`), see what the API server decodes.
+    if query
+        .split('&')
+        .any(|p| p.split_once('=').map_or(p, |(k, _)| k).contains(['%', '+']))
+    {
+        return Request::Other;
+    }
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     let read = matches!(method, "GET" | "HEAD");
     match parts.as_slice() {
@@ -332,7 +340,8 @@ pub fn parse(method: &str, path: &str) -> Request {
             .map(|(_, v)| v.as_str())
     };
     if name.is_none() && verb == "get" {
-        verb = if matches!(param("watch"), Some("true" | "1")) {
+        // As the API server converts it: any value but `0` or `false` (in any case) is true, an empty one too.
+        verb = if param("watch").is_some_and(|v| v != "0" && !v.eq_ignore_ascii_case("false")) {
             "watch"
         } else {
             "list"
@@ -1303,6 +1312,27 @@ mod tests {
             "/api/v1/namespaces/app/pods?watch=true&resourceVersion=1",
         );
         assert_eq!(r.verb, "watch");
+        // The API server's boolean: only `0` and `false` (any case) aren't a watch.
+        for (query, verb) in [
+            ("watch=yes", "watch"),
+            ("watch=TRUE", "watch"),
+            ("watch=", "watch"),
+            ("watch", "watch"),
+            ("watch=0", "list"),
+            ("watch=False", "list"),
+            ("watch=0&watch=1", "list"),
+        ] {
+            let r = resource("GET", &format!("/api/v1/namespaces/app/pods?{query}"));
+            assert_eq!(r.verb, verb, "{query}");
+        }
+        // A parameter's name encoded would get past the kube listener's stream cap, which matches names as sent.
+        for query in ["w%61tch=true", "follow%3D=1", "a+b=c"] {
+            assert_eq!(
+                parse("GET", &format!("/api/v1/namespaces/app/pods?{query}")),
+                Request::Other,
+                "{query}"
+            );
+        }
         let r = resource("GET", "/api/v1/watch/namespaces/app/pods");
         assert_eq!(r.verb, "watch");
         let r = resource("GET", "/apis/apps/v1/namespaces/app/deployments/web");
