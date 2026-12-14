@@ -164,15 +164,18 @@ pub async fn reconcile(
             records::forget_binding(&state.db, binding).await?;
         }
     }
+    // Recorded before anything is asked for: one whose creation didn't come back counts as made, for the authorizer,
+    // and its record is what has the ServiceAccount cleaned up if it ends here.
+    for (binding, _) in &wanted {
+        if !recorded.contains(binding) {
+            records::record_binding(&state.db, id, binding).await?;
+        }
+    }
     if !wanted.is_empty() {
         ensure_service_account(state, &id_text).await?;
     }
     // Every binding wanted, not only new ones: one recorded whose creation failed, or never went out, is made now.
     for (binding, role) in &wanted {
-        if !recorded.contains(binding) {
-            // Recorded before it's asked for: one whose creation didn't come back counts as made, for the authorizer.
-            records::record_binding(&state.db, id, binding).await?;
-        }
         create_binding(state, &id_text, binding, role).await?;
     }
     Ok(Reconciled {
