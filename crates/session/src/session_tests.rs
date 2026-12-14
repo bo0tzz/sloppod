@@ -5240,6 +5240,98 @@ async fn news_about_its_own_work_wakes_a_parked_session_as_such_also_after_a_res
     assert_eq!(woken.recv().await, Some((h.id, WakeFor::OwnWork)));
 }
 
+/// A waker that fails its first `fails` calls, and the times it was called at, with what for.
+fn failing_wakes(
+    hub: &Hub,
+    fails: usize,
+) -> mpsc::UnboundedReceiver<(tokio::time::Instant, WakeFor)> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let fails = Arc::new(std::sync::atomic::AtomicUsize::new(fails));
+    hub.set_waker(Arc::new(move |_, why| {
+        let _ = tx.send((tokio::time::Instant::now(), why));
+        let failed = fails
+            .try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |n| n.checked_sub(1),
+            )
+            .is_ok();
+        Box::pin(async move {
+            if failed {
+                anyhow::bail!("no room for its pod");
+            }
+            Ok(())
+        })
+    }));
+    rx
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wake_for_news_that_fails_is_tried_again_with_backoff_until_it_wakes() {
+    let h = Harness::starting().await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    let mut tried = failing_wakes(&h.hub, 3);
+    let start = tokio::time::Instant::now();
+    h.hub
+        .notify_own_work(h.id, "sloppod: o/r#7 conflicts with its base.".into())
+        .await;
+    assert_eq!(tried.recv().await, Some((start, WakeFor::OwnWork)));
+    // More news meanwhile tries once itself, and leaves the retrying to the wake already at it.
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    assert_eq!(tried.recv().await, Some((start, WakeFor::News)));
+    // Woken for the news that waits, its own work among it.
+    let again = start + Duration::from_secs(15);
+    assert_eq!(tried.recv().await, Some((again, WakeFor::OwnWork)));
+    let woke = again + Duration::from_secs(30);
+    assert_eq!(tried.recv().await, Some((woke, WakeFor::OwnWork)));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3600), tried.recv())
+            .await
+            .is_err(),
+        "woken: not tried again"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_wake_for_news_is_not_tried_again_once_the_agent_is_back() {
+    let h = Harness::starting().await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    let mut tried = failing_wakes(&h.hub, usize::MAX);
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    assert_eq!(tried.recv().await.map(|(_, why)| why), Some(WakeFor::News));
+    // Something else woke it: its agent takes the news.
+    h.hub.attach_agent(h.id, h.agent.clone()).await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3600), tried.recv())
+            .await
+            .is_err(),
+        "its agent is back: not tried again"
+    );
+}
+
+#[tokio::test]
+async fn news_to_act_on_that_came_as_it_parked_wakes_it_once_parked() {
+    // Information only, waiting for the session's next turn, doesn't.
+    let h = Harness::starting().await;
+    let mut woken = wakes(&h.hub);
+    h.hub.notify_info(h.id, "sloppod: merged.".into()).await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), woken.recv())
+            .await
+            .is_err(),
+        "only information: nothing to wake it for"
+    );
+
+    // Its agent's start not finished, the news waits for it; the session isn't parked yet, so that wake does nothing.
+    let h = Harness::starting().await;
+    let mut woken = wakes(&h.hub);
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    assert_eq!(woken.recv().await, Some((h.id, WakeFor::News)));
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    assert_eq!(woken.recv().await, Some((h.id, WakeFor::News)));
+}
+
 fn agent_update(update: Value) -> Value {
     json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "agent-session", "update": update}})
 }

@@ -93,6 +93,24 @@ pub fn asks_for_agent(queue: &[Queued]) -> bool {
     queue.iter().any(|q| !q.ride_along)
 }
 
+/// What news queued for the agent, that it has to act on, wakes the session for, if there is any.
+fn news_waiting(queue: &[Queued]) -> Option<WakeFor> {
+    let mut news = queue
+        .iter()
+        .filter(|q| q.notice && !q.ride_along)
+        .peekable();
+    news.peek()?;
+    Some(if news.any(|q| q.own_work) {
+        WakeFor::OwnWork
+    } else {
+        WakeFor::News
+    })
+}
+
+/// How long a wake for news that failed waits before it's tried again, doubling up to [`NEWS_RETRY_MOST`].
+const NEWS_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(15);
+const NEWS_RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 /// How many messages wait behind the running turn, as `_sloppod/queue` lists them.
 fn waiting_behind(queue: &[Queued]) -> usize {
     queue.iter().filter(|q| q.id.is_some()).count()
@@ -718,6 +736,8 @@ pub struct Live {
     stored: Mutex<StoredLive>,
     /// When the pod's container last ended, as the agent was last told of it ([`Hub::first_told_of_container_end`]).
     container_end_told: StdMutex<Option<DateTime<Utc>>>,
+    /// A wake for news that failed is being tried again ([`Hub::wake_for_news`]), so another failure leaves it to that.
+    news_retry: std::sync::atomic::AtomicBool,
 }
 
 /// A session's workspace-volume reports (#479): one at a time, in the order they came in. Two a session's supervisor
@@ -1471,14 +1491,53 @@ impl Hub {
         }
     }
 
-    /// Wakes the session, in the background, if it's parked, for news queued for it (#539).
-    fn wake_for_news(&self, id: Uuid, why: WakeFor) {
+    /// Wakes the session, in the background, if it's parked, for news queued for it (#539). A wake that fails, as
+    /// placing its pod can for the moment, is tried again with backoff while news it has to act on waits for an absent
+    /// agent; the waker asks each time whether the session may still wake (its hold, its archive).
+    fn wake_for_news(self: &Arc<Self>, id: Uuid, why: WakeFor) {
         let Some(waker) = self.waker.lock().unwrap().clone() else {
             return;
         };
+        let hub = Arc::downgrade(self);
         tokio::spawn(async move {
-            if let Err(e) = waker(id, why).await {
-                tracing::warn!(session = %id, error = %e, "waking a session for news; it stays queued");
+            let Err(e) = waker(id, why).await else {
+                return;
+            };
+            tracing::warn!(session = %id, error = %e, "waking a session for news; it stays queued, and is tried again");
+            let live = || hub.upgrade().and_then(|hub| hub.existing(id));
+            if live().is_none_or(|live| {
+                live.news_retry
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+            }) {
+                return;
+            }
+            let mut wait = NEWS_RETRY_FIRST;
+            loop {
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(NEWS_RETRY_MOST);
+                let Some(entry) = live() else {
+                    return;
+                };
+                let why = {
+                    let state = entry.state.lock().await;
+                    let absent = !state.stopped && state.agent.is_none() && !state.held_for_limit();
+                    absent.then(|| news_waiting(&state.queue)).flatten()
+                };
+                drop(entry);
+                let woke = match why {
+                    Some(why) => waker(id, why).await.inspect_err(|e| {
+                        tracing::warn!(session = %id, error = %e, retry_in = ?wait, "waking a session for news again");
+                    }),
+                    None => Ok(()),
+                };
+                if woke.is_ok() {
+                    if let Some(entry) = live() {
+                        entry
+                            .news_retry
+                            .store(false, std::sync::atomic::Ordering::Release);
+                    }
+                    return;
+                }
             }
         });
     }
@@ -1528,6 +1587,7 @@ impl Hub {
                     push_due: Default::default(),
                     stored: Mutex::default(),
                     container_end_told: StdMutex::default(),
+                    news_retry: Default::default(),
                 })
             })
             .clone();
@@ -6062,6 +6122,17 @@ impl Hub {
         }
         if let Some(agent) = agent {
             agent.close();
+        }
+        // News told it once its agent was taken, before it was parked, found it neither up nor parked; its wake, which
+        // waits for this transition, goes ahead now that it is.
+        let news = {
+            let state = live.state.lock().await;
+            (!state.held_for_limit())
+                .then(|| news_waiting(&state.queue))
+                .flatten()
+        };
+        if let Some(why) = news {
+            self.wake_for_news(id, why);
         }
         Ok(true)
     }
