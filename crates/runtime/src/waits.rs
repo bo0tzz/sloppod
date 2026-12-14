@@ -28,6 +28,7 @@ use crate::api::{ApiError, ApiResult, not_found};
 use crate::github::GitHubApp;
 use crate::users::User;
 use crate::webhooks::Delivery;
+use crate::session::Hub;
 use crate::{AppState, db, lifecycle};
 use sloppod_base::api_error::failure_message;
 
@@ -53,6 +54,24 @@ const TEXT_LIMIT: usize = 500;
 /// How often timers are checked, unless the deployment sets it (`wait_tick`): about when they run out, rather than at
 /// the minute.
 const EVERY: Duration = Duration::from_secs(60);
+
+/// Work that ends waits and tells their sessions (ADR 38): claimed work, which the replica's claims wait for as it
+/// drains, that also holds off the hub's drain ([`Hub::hold_off_drain`]), so a session it tells that no replica owns (one parked,
+/// say) can still be claimed to queue the notice. `None` once the replica starts to stop: it ends no more waits, and
+/// another replica's loops end them.
+pub(crate) struct Ending {
+    _hold: crate::session::DrainHold,
+    _working: claims::Working,
+}
+
+pub(crate) fn ending(hub: &Hub, replica: Uuid) -> Option<Ending> {
+    let hold = hub.hold_off_drain()?;
+    let working = claims::working(replica)?;
+    Some(Ending {
+        _hold: hold,
+        _working: working,
+    })
+}
 
 /// Whether a session has the wait tools: work sessions and sub-sessions, not reviewers.
 pub fn offered(role: &SessionRole) -> bool {
@@ -598,8 +617,13 @@ fn trace(state: &AppState, wait: &WaitRow) {
 async fn fired(state: &AppState, wait: &WaitRow) {
     trace(state, wait);
     tracing::info!(session = %wait.session_id, wait = %wait.id, how = ?wait.ended_how, "a wait fired");
-    match waits::claim_notice(&state.db, wait.id, state.replica).await {
-        Ok(Some(claimed)) => tell(state, &claimed).await,
+    claim_and_tell(&state.db, &state.hub, state.replica, wait).await;
+}
+
+/// Claims a wait's notice for `replica` and tells its session ([`tell`]), unless another replica tells it.
+async fn claim_and_tell(db: &PgPool, hub: &Arc<Hub>, replica: Uuid, wait: &WaitRow) {
+    match waits::claim_notice(db, wait.id, replica).await {
+        Ok(Some(claimed)) => tell(db, hub, &claimed).await,
         // Another replica tells it, or already has.
         Ok(None) => {}
         Err(e) => {
@@ -614,21 +638,17 @@ async fn fired(state: &AppState, wait: &WaitRow) {
 /// told under that claim and counts the wake. The notice is queued only while the claim is current and its session's
 /// queue hasn't taken it before, so a copy from a stale or second teller is dropped. Until it's marked told it stays
 /// with the wait, for [`tell_untold`] to try again, through a restart too.
-async fn tell(state: &AppState, wait: &WaitRow) {
+async fn tell(db: &PgPool, hub: &Arc<Hub>, wait: &WaitRow) {
     let Some(notice) = wait.notice.clone() else {
         return;
     };
     let receipt = Receipt::wait(wait.id, wait.claim);
-    if !state
-        .hub
-        .notify_once(wait.session_id, notice, &receipt)
-        .await
-    {
+    if !hub.notify_once(wait.session_id, notice, &receipt).await {
         tracing::warn!(session = %wait.session_id, wait = %wait.id, "a wait's notice wasn't kept; trying again later");
         return;
     }
-    match waits::told(&state.db, wait.id, wait.claim).await {
-        Ok(true) => state.hub.broadcast_session(wait.session_id).await,
+    match waits::told(db, wait.id, wait.claim).await {
+        Ok(true) => hub.broadcast_session(wait.session_id).await,
         // A newer claim took it over; its teller marks it.
         Ok(false) => {}
         // Tried again under a new claim, whose copy the receipt drops.
@@ -651,7 +671,7 @@ async fn tell_untold(state: &AppState) {
             }
         };
     for wait in untold {
-        tell(state, &wait).await;
+        tell(&state.db, &state.hub, &wait).await;
     }
 }
 
@@ -776,18 +796,15 @@ fn trimmed(payload: &Value) -> String {
 }
 
 /// Fires the waits whose timers have run out, and tells the sessions of those that fired untold, every [`EVERY`] (or
-/// `wait_tick`) and at startup, until the hub drains (ADR 38): a tick under way then finishes, telling what it
-/// ended, and another replica's loop fires the rest. Waiting pull requests are read by [`pull::run`].
+/// `wait_tick`) and at startup, until the replica starts to stop (ADR 38): a tick under way then finishes, telling what
+/// it ended before the hub drains ([`ending`]), and another replica's loop fires the rest. Waiting pull requests are
+/// read by [`pull::run`].
 pub async fn run(state: AppState) {
     let mut every = tokio::time::interval(state.config.wait_tick.unwrap_or(EVERY));
     tokio::spawn(run_deployed(state.clone()));
     loop {
         every.tick().await;
-        // Not once the hub drains either: it claims no session then, so it couldn't tell one it doesn't own.
-        if state.hub.draining() {
-            return;
-        }
-        let Some(_working) = claims::working(state.replica) else {
+        let Some(_ending) = ending(&state.hub, state.replica) else {
             return;
         };
         tell_untold(&state).await;
@@ -827,7 +844,7 @@ async fn check_deployed(state: &AppState, build: &str, checked: &mut HashSet<Uui
             .await
             .map_err(|_| anyhow::anyhow!("GitHub took over {DEPLOYED_ASK_TIME:?}"))?
     };
-    for (wait, _working) in end_deployed(&state.db, state.replica, build, checked, has).await {
+    for (wait, _ending) in end_deployed(&state.db, &state.hub, state.replica, build, checked, has).await {
         fired(state, &wait).await;
     }
 }
@@ -835,14 +852,16 @@ async fn check_deployed(state: &AppState, build: &str, checked: &mut HashSet<Uui
 /// Ends the open waits for a deploy whose commit `build` has, as `has` says for the wait's owner and commit, each
 /// with the notice its session gets. Those `build` lacks, or that GitHub knows nothing of, go into `checked` and aren't
 /// asked about again; those whose asking failed (GitHub or the owner's App unreachable) are, next time. Each comes with
-/// the claimed work that telling it is, which `replica` draining waits for; once it's draining, it ends none.
+/// the work of ending and telling it ([`ending`]), which `replica` stopping waits for; once it starts to stop, it ends
+/// none.
 async fn end_deployed<F>(
     db: &PgPool,
+    hub: &Hub,
     replica: Uuid,
     build: &str,
     checked: &mut HashSet<Uuid>,
     has: impl Fn(String, String) -> F,
-) -> Vec<(WaitRow, claims::Working)>
+) -> Vec<(WaitRow, Ending)>
 where
     F: Future<Output = anyhow::Result<Option<bool>>>,
 {
@@ -880,7 +899,7 @@ where
         }
         let notice = deployed_notice(&wait, commit, build);
         let what = json!({"commit": commit, "build": build});
-        let Some(working) = claims::working(replica) else {
+        let Some(working) = ending(hub, replica) else {
             return ended;
         };
         match waits::end(
@@ -934,11 +953,15 @@ async fn end_due(db: &PgPool, now: DateTime<Utc>) -> Vec<WaitRow> {
 }
 
 /// Ends the waits a delivery fires, and tells their sessions; then reads again the checks of the waiting pull requests
-/// it may have changed.
-pub async fn delivered(state: &AppState, delivery: &Delivery) {
+/// it may have changed. `ending` was taken as the delivery came ([`ending`]), so a replica that starts to stop lets it
+/// finish before its hub drains. One that came after that (on a connection still open, or before its readiness failing
+/// reached the Service) has none: its waits are ended all the same, since no other replica gets the delivery, and a
+/// notice the draining hub can't queue is told by another replica's [`tell_untold`].
+pub async fn delivered(state: &AppState, delivery: &Delivery, ending: Option<Ending>) {
     for wait in end_delivered(&state.db, delivery).await {
         fired(state, &wait).await;
     }
+    drop(ending);
     pull::delivered(state, delivery).await;
 }
 

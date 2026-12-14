@@ -257,7 +257,7 @@ pub async fn release_all(db: &PgPool, replica: Uuid) -> sqlx::Result<u64> {
 }
 
 /// Hands session `session`'s lease to replica `to`, at the next epoch, as the replica of `fence` drains (ADR 38,
-/// "Deploys"): only if `fence` is still the lease and `to` is alive and not draining itself. The lease moves in one
+/// "Deploys"): only if `fence` is still the lease and `to` is alive, accepts links and isn't draining itself. The lease moves in one
 /// transaction, so the session is never without an owner. It first waits, for up to 2 s (an error after), for a write
 /// under `fence` that holds the lease ([`hold`]), and only then holds `to`'s row while it moves the lease, so `to`
 /// starting to drain ([`replicas::drain`]) comes wholly before the move, which then refuses it, or after it, and `to`'s
@@ -287,7 +287,7 @@ pub async fn hand_off(
     }
     let open: Option<i32> = sqlx::query_scalar(
         "select 1 from runtime_replicas
-         where id = $1 and not draining and heartbeat_at > now() - make_interval(secs => $2)
+         where id = $1 and not draining and accepts_links and heartbeat_at > now() - make_interval(secs => $2)
          for share",
     )
     .bind(to)
@@ -311,12 +311,12 @@ pub async fn hand_off(
     Ok(epoch)
 }
 
-/// The live replica other than `except`, not draining and with an address, that owns the fewest sessions, and its
+/// The live replica other than `except`, not draining, accepting links and with an address, that owns the fewest sessions, and its
 /// address: where a draining replica hands its next session (ADR 38, "Deploys"). `None` when there's none.
 pub async fn fewest_owned(db: &PgPool, except: Uuid) -> sqlx::Result<Option<(Uuid, String)>> {
     sqlx::query_as(
         "select r.id, r.address from runtime_replicas r
-         where r.id <> $1 and not r.draining and r.address is not null
+         where r.id <> $1 and not r.draining and r.accepts_links and r.address is not null
            and r.heartbeat_at > now() - make_interval(secs => $2)
          order by (select count(*) from session_owners o where o.replica_id = r.id), r.started_at desc
          limit 1",
@@ -385,6 +385,7 @@ mod tests {
     async fn replica(db: &PgPool) -> Uuid {
         let id = Uuid::now_v7();
         replicas::register(db, id, None).await.unwrap();
+        replicas::accept_links(db, id).await.unwrap();
         id
     }
 
@@ -696,6 +697,7 @@ mod tests {
         let (a, b, c) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
         for (id, n) in [(a, 1), (b, 2), (c, 3)] {
             replicas::register(&db, id, ip(n)).await.unwrap();
+            replicas::accept_links(&db, id).await.unwrap();
         }
         // One with no address can't be linked to.
         replica(&db).await;
@@ -733,6 +735,42 @@ mod tests {
         assert_eq!(hand_off(&db, t, on_t, c).await.unwrap(), None, "draining");
         assert_eq!(hand_off(&db, t, on_t, b).await.unwrap(), None, "dead");
         assert_eq!(owner(&db, t).await.unwrap(), Some((a, on_t.epoch)));
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_replica_is_a_target_only_while_it_accepts_links(db: PgPool) {
+        let ip = |n: u8| Some(std::net::IpAddr::from([10, 0, 0, n]));
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        replicas::register(&db, a, ip(1)).await.unwrap();
+        replicas::register(&db, b, ip(2)).await.unwrap();
+        let s = session(&db).await;
+        let held = fence(a, claim(&db, s, a).await.unwrap().unwrap());
+
+        // `b` has registered and heartbeats, but hasn't bound the listener supervisors link to yet.
+        assert_eq!(fewest_owned(&db, a).await.unwrap(), None);
+        assert_eq!(hand_off(&db, s, held, b).await.unwrap(), None);
+        assert!(replicas::accept_links(&db, b).await.unwrap());
+        assert_eq!(
+            fewest_owned(&db, a).await.unwrap(),
+            Some((b, "10.0.0.2".into()))
+        );
+
+        // `b`'s row is forgotten and written again, as its heartbeat comes back: no target until it accepts links
+        // again, which it doesn't once it drains, whichever of the two the database takes first.
+        replicas::register(&db, b, ip(2)).await.unwrap();
+        assert_eq!(fewest_owned(&db, a).await.unwrap(), None);
+        assert_eq!(hand_off(&db, s, held, b).await.unwrap(), None);
+        replicas::drain(&db, b).await.unwrap();
+        assert!(!replicas::accept_links(&db, b).await.unwrap());
+        assert_eq!(fewest_owned(&db, a).await.unwrap(), None);
+
+        let c = Uuid::now_v7();
+        replicas::register(&db, c, ip(3)).await.unwrap();
+        assert!(replicas::accept_links(&db, c).await.unwrap());
+        replicas::drain(&db, c).await.unwrap();
+        assert_eq!(fewest_owned(&db, a).await.unwrap(), None);
+        assert_eq!(hand_off(&db, s, held, c).await.unwrap(), None);
+        assert_eq!(owner(&db, s).await.unwrap(), Some((a, held.epoch)));
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]

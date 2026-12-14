@@ -522,7 +522,7 @@ async fn reread(state: &AppState, wait: &WaitRow) {
         }
     };
     // A draining replica leaves the wait to another's reading (ADR 38).
-    let Some(_working) = sloppod_db::claims::working(state.replica) else {
+    let Some(_ending) = super::ending(&state.hub, state.replica) else {
         return;
     };
     match settle(&state.db, wait, &seen, read_at).await {

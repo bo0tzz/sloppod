@@ -419,6 +419,15 @@ impl Settling {
     }
 }
 
+/// Work under way that the drain waits for ([`Hub::hold_off_drain`]), until it's dropped.
+pub struct DrainHold(tokio::sync::watch::Sender<(bool, usize)>);
+
+impl Drop for DrainHold {
+    fn drop(&mut self) {
+        self.0.send_modify(|(_, under_way)| *under_way -= 1);
+    }
+}
+
 /// What came of a draining replica handing off its sessions ([`Hub::hand_off_all`]).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct HandOffs {
@@ -1199,6 +1208,9 @@ pub struct Hub {
     step_downs: broadcast::Sender<()>,
     /// Whether this replica, draining, has closed its UIs' connections and takes no more ([`Hub::go_away`]).
     going_away: tokio::sync::watch::Sender<bool>,
+    /// Work that may claim sessions, which the hub lets finish before it drains ([`Hub::hold_off_drain`]): whether it takes any
+    /// more, and how much is under way.
+    holds: tokio::sync::watch::Sender<(bool, usize)>,
     /// Where `touched` sessions go for the other replicas' UIs (ADR 38).
     fanout: StdMutex<Outbox>,
     /// Hold a turn just before it starts, and just before it's sent, until released; for tests of a link going
@@ -1316,6 +1328,7 @@ impl Hub {
             claims: broadcast::channel(256).0,
             step_downs: broadcast::channel(1).0,
             going_away: tokio::sync::watch::channel(false).0,
+            holds: tokio::sync::watch::channel((false, 0)).0,
             fanout: StdMutex::default(),
             replica: StdMutex::default(),
             peers: StdMutex::default(),
@@ -2169,6 +2182,36 @@ impl Hub {
     /// Whether this replica is draining ([`Hub::drain`]).
     pub fn draining(&self) -> bool {
         self.ownership.lock().expect("hub lock").draining
+    }
+
+    /// Holds off the drain while work that may need to claim a session runs, such as ending a wait and telling its
+    /// session, which may be one no replica owns: the drain waits for it ([`Hub::close_holds`]), so it can still claim
+    /// the sessions it needs. `None` once the replica starts to stop, when the work is to start nothing.
+    pub fn hold_off_drain(&self) -> Option<DrainHold> {
+        let mut held = false;
+        self.holds.send_if_modified(|(closed, under_way)| {
+            if !*closed {
+                *under_way += 1;
+                held = true;
+            }
+            held
+        });
+        held.then(|| DrainHold(self.holds.clone()))
+    }
+
+    /// Whether the replica has started to stop ([`Hub::close_holds`]): draining, or about to.
+    pub fn stopping(&self) -> bool {
+        self.holds.borrow().0 || self.draining()
+    }
+
+    /// Takes no more [`DrainHold`]s, and waits up to `within` for those under way to end; says whether they all did. The
+    /// hub drains after this, so work under way finishes while it can still claim sessions.
+    pub async fn close_holds(&self, within: std::time::Duration) -> bool {
+        self.holds.send_modify(|(closed, _)| *closed = true);
+        let mut holds = self.holds.subscribe();
+        tokio::time::timeout(within, holds.wait_for(|(_, under_way)| *under_way == 0))
+            .await
+            .is_ok()
     }
 
     /// This replica, draining, closes its UIs' connections with "going away" and takes no more: they reconnect to

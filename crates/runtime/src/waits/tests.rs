@@ -933,12 +933,12 @@ async fn a_wait_for_a_deploy_fires_once_a_build_with_the_commit_runs(db: PgPool)
     // Not yet: the runtime runs a build from before the fix, and asks about the wait once.
     let mut checked = HashSet::new();
     assert!(
-        end_deployed(&db, Uuid::now_v7(), "aaaaaaa", &mut checked, has("aaaaaaa"))
+        end_deployed(&db, &hub(&db), Uuid::now_v7(), "aaaaaaa", &mut checked, has("aaaaaaa"))
             .await
             .is_empty()
     );
     assert!(
-        end_deployed(&db, Uuid::now_v7(), "aaaaaaa", &mut checked, has("aaaaaaa"))
+        end_deployed(&db, &hub(&db), Uuid::now_v7(), "aaaaaaa", &mut checked, has("aaaaaaa"))
             .await
             .is_empty()
     );
@@ -950,7 +950,7 @@ async fn a_wait_for_a_deploy_fires_once_a_build_with_the_commit_runs(db: PgPool)
     let mut checked = HashSet::new();
     let failing = |_owner: String, _commit: String| async { anyhow::bail!("unreachable") };
     assert!(
-        end_deployed(&db, Uuid::now_v7(), "ccccccc", &mut checked, failing)
+        end_deployed(&db, &hub(&db), Uuid::now_v7(), "ccccccc", &mut checked, failing)
             .await
             .is_empty()
     );
@@ -960,6 +960,7 @@ async fn a_wait_for_a_deploy_fires_once_a_build_with_the_commit_runs(db: PgPool)
     assert!(
         end_deployed(
             &db,
+            &hub(&db),
             draining,
             "ccccccc",
             &mut HashSet::new(),
@@ -968,7 +969,7 @@ async fn a_wait_for_a_deploy_fires_once_a_build_with_the_commit_runs(db: PgPool)
         .await
         .is_empty()
     );
-    let ended = end_deployed(&db, Uuid::now_v7(), "ccccccc", &mut checked, has("ccccccc")).await;
+    let ended = end_deployed(&db, &hub(&db), Uuid::now_v7(), "ccccccc", &mut checked, has("ccccccc")).await;
     assert_eq!(ended.len(), 1);
     let wait = &ended[0].0;
     assert_eq!(
@@ -985,6 +986,7 @@ async fn a_wait_for_a_deploy_fires_once_a_build_with_the_commit_runs(db: PgPool)
     assert!(
         end_deployed(
             &db,
+            &hub(&db),
             Uuid::now_v7(),
             "ccccccc",
             &mut HashSet::new(),
@@ -1001,4 +1003,67 @@ async fn a_wait_for_a_deploy_fires_once_a_build_with_the_commit_runs(db: PgPool)
         .map(|w| w.id)
         .collect();
     assert_eq!(open, [other.id]);
+}
+
+/// A wait ended by a tick under way as the replica starts to stop (ADR 38), for a session no replica owns, is told
+/// before the hub drains: a draining hub claims no session, so it couldn't queue the notice.
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_wait_ended_as_the_replica_starts_to_stop_is_told_before_the_hub_drains(db: PgPool) {
+    let s = sloppod_db::test_util::session(&db, "dev").await;
+    sqlx::query("update sessions set phase = 'parked' where id = $1")
+        .bind(s)
+        .execute(&db)
+        .await
+        .unwrap();
+    waits::insert(
+        &db,
+        s,
+        "the deploy",
+        Utc::now() + Span::minutes(10),
+        &[],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let replica = replica(&db).await;
+    let hub = hub(&db);
+    hub.set_replica(replica);
+
+    // A tick is under way as the replica is told to stop.
+    let tick = ending(&hub, replica).expect("not stopping yet");
+    let draining = tokio::spawn({
+        let hub = hub.clone();
+        async move { crate::replicas::start_draining(&hub).await }
+    });
+    while !hub.stopping() {
+        tokio::task::yield_now().await;
+    }
+    assert!(ending(&hub, replica).is_none(), "no new work starts");
+    assert!(!hub.draining(), "the drain waits for the tick");
+
+    let ended = end_due(&db, Utc::now() + Span::minutes(11)).await;
+    assert_eq!(ended.len(), 1);
+    claim_and_tell(&db, &hub, replica, &ended[0]).await;
+    let notice = ended[0].notice.clone().unwrap();
+    assert_eq!(
+        copies(&db, s, &notice).await,
+        (1, 1),
+        "queued for the session no replica owned"
+    );
+    assert!(
+        waits::claim_untold(&db, Utc::now(), replica)
+            .await
+            .unwrap()
+            .is_empty(),
+        "and marked told"
+    );
+    assert!(!draining.is_finished());
+
+    drop(tick);
+    draining.await.unwrap();
+    assert!(hub.draining());
+    // What the tick finishing first avoided: once the hub drains, a session no replica owns can't be claimed to tell it.
+    let other = sloppod_db::test_util::session(&db, "dev").await;
+    assert!(!hub.notify(other, "sloppod: news".into()).await);
 }
