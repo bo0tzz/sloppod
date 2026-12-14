@@ -53,5 +53,9 @@ The runtime's replicas: 2 when the values have no `replicas`, as after `helm upg
 without it.
 */}}
 {{- define "sloppod.replicas" -}}
-{{- if hasKey .Values "replicas" }}{{ int .Values.replicas }}{{ else }}2{{ end -}}
+{{- if hasKey .Values "replicas" -}}
+{{- $r := toString .Values.replicas -}}
+{{- if not (regexMatch "^[0-9]+$" $r) }}{{ fail (printf "replicas must be a whole number, not %q" $r) }}{{ end -}}
+{{- $r -}}
+{{- else -}}2{{- end -}}
 {{- end -}}
