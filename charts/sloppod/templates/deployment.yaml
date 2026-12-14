@@ -230,6 +230,8 @@ spec:
               value: {{ .Values.kube.cluster | quote }}
             - name: SLOPPOD_KUBE_MAX_WRITE_HOURS
               value: {{ .Values.kube.maxWriteHours | quote }}
+            - name: SLOPPOD_KUBE_MAX_STREAM_SECONDS
+              value: {{ .Values.kube.maxStreamSeconds | quote }}
             {{- end }}
             {{- with .Values.work.skipLabels }}
             - name: SLOPPOD_WORK_SKIP_LABELS

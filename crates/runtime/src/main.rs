@@ -207,6 +207,7 @@ async fn main() -> anyhow::Result<()> {
         &config.cluster_domain,
         ca.clone(),
     ));
+    cilium.set_kube_max_stream(config.kube_max_stream_seconds);
     if kube_access.settings.enabled() {
         // Every replica writes kube listeners, each with an upstream checked against the cluster's CA.
         cilium.set_kube_ca(

@@ -40,3 +40,5 @@ toolStore:
 # namespace and revocation.
 kube:
   namespaces: [e2e-kube]
+  # Short, so the e2e sees streams under a revoked grant end.
+  maxStreamSeconds: 90

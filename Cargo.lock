@@ -4307,6 +4307,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "rcgen",
+ "regex",
  "serde_json",
  "sloppod-contracts",
  "tokio",

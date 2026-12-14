@@ -294,6 +294,11 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_KUBE_MAX_WRITE_HOURS", default_value_t = 8)]
     pub kube_max_write_hours: u32,
 
+    /// The longest a stream to the API server may stay open, in seconds: an `exec`, `attach`, port-forward, proxy or watch.
+    /// One under a grant that's since been revoked ends by then, and one reopened is checked again.
+    #[arg(long, env = "SLOPPOD_KUBE_MAX_STREAM_SECONDS", default_value_t = 600)]
+    pub kube_max_stream_seconds: u32,
+
     /// Issue labels the work graphs' sweep leaves alone (#611), separated by commas, e.g. `wontfix`: an open issue with
     /// one of them gets no item in the Inbox. Unset or empty, none.
     #[arg(long, env = "SLOPPOD_WORK_SKIP_LABELS", value_delimiter = ',')]

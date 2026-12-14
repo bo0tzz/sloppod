@@ -318,3 +318,6 @@ kube:
   cluster: false
   # The longest a grant that writes runs before its owner extends it.
   maxWriteHours: 8
+  # The longest a stream to the API server (an exec, attach, port-forward, proxy or watch) stays open, in seconds. One
+  # opened under a grant revoked since ends by then; kubectl opens a watch again by itself, and that's checked anew.
+  maxStreamSeconds: 600

@@ -60,6 +60,8 @@ pub struct Cilium {
     ca: Arc<Ca>,
     /// The cluster's CA, which each kube listener's upstream checks the API server against: set by `install_kube`.
     kube_ca: std::sync::RwLock<String>,
+    /// The longest a stream to the API server stays open, in seconds.
+    kube_max_stream: std::sync::atomic::AtomicU32,
 }
 
 fn api(client: &kube::Client, namespace: &str, kind: &str, plural: &str) -> Api<DynamicObject> {
@@ -98,6 +100,7 @@ impl Cilium {
             cluster_domain: cluster_domain.to_owned(),
             ca,
             kube_ca: Default::default(),
+            kube_max_stream: std::sync::atomic::AtomicU32::new(600),
         }
     }
 
@@ -612,7 +615,10 @@ impl Enforcer for Cilium {
         self.patch_listener(id, &listener(owner.as_deref())).await?;
         let kube = |owner: Option<&str>| {
             let ca = self.kube_ca.read().expect("kube CA lock").clone();
-            let mut config = kube_config(&self.namespace, id, &egress.kube_epoch, &ca);
+            let max_stream = self
+                .kube_max_stream
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let mut config = kube_config(&self.namespace, id, &egress.kube_epoch, &ca, max_stream);
             if let Some(uid) = owner {
                 config["metadata"]["ownerReferences"] = json!([{
                     "apiVersion": "cilium.io/v2",
@@ -720,8 +726,8 @@ impl Enforcer for Cilium {
     }
 
     async fn cut_kube(&self, session_id: &str) -> Result<()> {
-        // The redirect goes first, then the listener: deleting a listener a policy still redirects to left the streams
-        // open through it going (CI on #898), where the spike, which took the redirect away first, saw them stop.
+        // The redirect goes first, then the listener, as the spike did. Neither ends what's open (Envoy keeps the
+        // connections a listener accepted): the streaming routes' `max_stream_duration` does (ADR 11).
         if let Some(policy) = self
             .policies
             .get_opt(&policy_name(session_id))
@@ -823,6 +829,10 @@ impl Enforcer for Cilium {
 const KUBE_SHARED: &str = "sloppod-kube";
 const KUBE_CERT: &str = "sloppod-kube-cert";
 
+/// The API server's paths that open a stream which runs as long as its client wants: `exec`, `attach`, port-forward and
+/// proxying, to pods, services and nodes.
+const STREAMING_PATHS: &str = "^/api/v1/(namespaces/[^/]+/)?(pods|services|nodes)/[^/]+/(exec|attach|portforward|proxy)(/.*)?$";
+
 /// The name the API server's certificate is checked for, and the SNI it's sent.
 const KUBE_SERVER_NAME: &str = "kubernetes.default.svc";
 
@@ -855,7 +865,12 @@ pub fn kube_hosts(cluster_ip: &str, cluster_domain: &str) -> Vec<String> {
 /// The kube listener's connection manager: a session's, but carrying `exec`'s and `port-forward`'s upgrades, idle for
 /// up to an hour (past the API server's own watch timeout, so it's what ends a watch), with no request body for the
 /// authorizer, to the API server's upstream, and naming the session's kube listener to the authorizer.
-fn kube_connection_manager(namespace: &str, session_id: &str, name: &str) -> Value {
+fn kube_connection_manager(
+    namespace: &str,
+    session_id: &str,
+    name: &str,
+    max_stream: u32,
+) -> Value {
     let mut manager = connection_manager(namespace, session_id);
     manager["stat_prefix"] = json!(name);
     manager["stream_idle_timeout"] = json!("3600s");
@@ -864,6 +879,17 @@ fn kube_connection_manager(namespace: &str, session_id: &str, name: &str) -> Val
     manager["route_config"]["name"] = json!(name);
     let host = &mut manager["route_config"]["virtual_hosts"][0];
     host["routes"][0]["route"]["cluster"] = json!(format!("{namespace}/{name}/{name}-upstream"));
+    // Streams end by `max_stream`, so one opened under a grant revoked since can't outlast it by more; reopened, it's
+    // checked again. Envoy keeps the connections a listener accepted when the listener goes, so deleting it doesn't
+    // end them (CI on #898).
+    let any = host["routes"][0].clone();
+    let mut streaming = any["route"].clone();
+    streaming["max_stream_duration"] = json!({"max_stream_duration": format!("{max_stream}s")});
+    host["routes"] = json!([
+        {"match": {"safe_regex": {"regex": STREAMING_PATHS}}, "route": streaming},
+        {"match": {"prefix": "/", "query_parameters": [{"name": "watch", "present_match": true}]}, "route": streaming},
+        any,
+    ]);
     host["typed_per_filter_config"]["envoy.filters.http.ext_authz"]["check_settings"]["context_extensions"]
         ["kube"] = json!("true");
     if let Some(filter) = manager["http_filters"][0]["typed_config"].as_object_mut() {
@@ -873,10 +899,15 @@ fn kube_connection_manager(namespace: &str, session_id: &str, name: &str) -> Val
 }
 
 /// A session's kube listener and its upstream, which re-originates TLS to the API server checked against `cluster_ca`,
-/// in a CiliumEnvoyConfig of their own. Deleting it stops the session's open streams to the API server without
-/// touching its web listener (ADR 11): Envoy drains a listener taken away, leaving the connections it accepted open,
-/// but closes the connections of a cluster taken away, which is what ends them (CI on #898).
-fn kube_config(namespace: &str, session_id: &str, epoch: &str, cluster_ca: &str) -> Value {
+/// in a CiliumEnvoyConfig of their own, apart from its web listener (ADR 11), with its streams ending by `max_stream`
+/// seconds.
+fn kube_config(
+    namespace: &str,
+    session_id: &str,
+    epoch: &str,
+    cluster_ca: &str,
+    max_stream: u32,
+) -> Value {
     let name = kube_listener_name(session_id, epoch);
     let upstream = format!("{name}-upstream");
     json!({
@@ -893,7 +924,7 @@ fn kube_config(namespace: &str, session_id: &str, epoch: &str, cluster_ca: &str)
             "filter_chains": [{
                 "filters": [{
                     "name": "envoy.filters.network.http_connection_manager",
-                    "typed_config": kube_connection_manager(namespace, session_id, &name),
+                    "typed_config": kube_connection_manager(namespace, session_id, &name, max_stream),
                 }],
                 "transport_socket": {
                     "name": "envoy.transport_sockets.tls",
@@ -990,6 +1021,12 @@ impl Cilium {
     /// Sets the cluster's CA, which each kube listener's upstream checks the API server against.
     pub fn set_kube_ca(&self, cluster_ca: &str) {
         *self.kube_ca.write().expect("kube CA lock") = cluster_ca.to_owned();
+    }
+
+    /// Sets the longest a stream to the API server stays open, in seconds.
+    pub fn set_kube_max_stream(&self, seconds: u32) {
+        self.kube_max_stream
+            .store(seconds, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Writes the kube listeners' shared config, with a certificate for `hosts` ([`kube_hosts`]).
@@ -1339,7 +1376,7 @@ mod tests {
 
     #[test]
     fn a_kube_listener_carries_upgrades_to_the_api_server_and_names_itself() {
-        let config = kube_config("slop", "s1", "e1", "CA");
+        let config = kube_config("slop", "s1", "e1", "CA", 600);
         assert_eq!(config["metadata"]["name"], "sloppod-kube-s1-e1");
         assert_eq!(config["spec"]["resources"][0]["name"], "sloppod-kube-s1-e1");
         let chain = &config["spec"]["resources"][0]["filter_chains"][0];
@@ -1359,6 +1396,36 @@ mod tests {
             host["routes"][0]["route"]["cluster"],
             "slop/sloppod-kube-s1-e1/sloppod-kube-s1-e1-upstream"
         );
+        // Streams (exec, port-forward, watches) end by the cap, so one opened under a grant since revoked doesn't
+        // outlive it for long; plain requests don't carry it.
+        let routes = host["routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 3);
+        for streaming in &routes[..2] {
+            assert_eq!(
+                streaming["route"]["max_stream_duration"]["max_stream_duration"],
+                "600s"
+            );
+            assert_eq!(streaming["route"]["cluster"], routes[2]["route"]["cluster"]);
+        }
+        assert_eq!(routes[1]["match"]["query_parameters"][0]["name"], "watch");
+        assert!(routes[2]["route"].get("max_stream_duration").is_none());
+        assert_eq!(routes[2]["match"]["prefix"], "/");
+        let paths = regex::Regex::new(STREAMING_PATHS).unwrap();
+        for path in [
+            "/api/v1/namespaces/a/pods/p/exec",
+            "/api/v1/namespaces/a/pods/p/attach",
+            "/api/v1/namespaces/a/pods/p/portforward",
+            "/api/v1/namespaces/a/services/s/proxy/x/y",
+            "/api/v1/nodes/n/proxy",
+        ] {
+            assert!(paths.is_match(path), "{path}");
+        }
+        for path in [
+            "/api/v1/namespaces/a/pods/p",
+            "/api/v1/namespaces/a/pods/p/log",
+        ] {
+            assert!(!paths.is_match(path), "{path}");
+        }
         let extensions = &host["typed_per_filter_config"]["envoy.filters.http.ext_authz"]["check_settings"]
             ["context_extensions"];
         assert_eq!(extensions, &json!({"session": "s1", "kube": "true"}));
@@ -1381,7 +1448,7 @@ mod tests {
                 .len(),
             1
         );
-        let config = kube_config("slop", "s1", "e1", "CA");
+        let config = kube_config("slop", "s1", "e1", "CA", 600);
         let upstream = &config["spec"]["resources"][1];
         assert_eq!(upstream["name"], "sloppod-kube-s1-e1-upstream");
         assert_eq!(upstream["type"], "ORIGINAL_DST");

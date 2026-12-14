@@ -245,48 +245,37 @@ kube_denied='~/kubectl -n kube-system get pods --request-timeout=5s 2>&1; echo "
 session_until "$kube_denied" "Forbidden|none of this session's Kubernetes grants" 1 || fail "the other namespace wasn't refused"
 ! grep -q 'coredns' <<<"$out" || fail "the grant reached a namespace it doesn't name"
 
-step "revoking one kube grant stops its open streams and leaves the other's access"
+step "revoking one kube grant ends its open streams within the stream cap and leaves the other's access"
 ctl wait "$id" --timeout 120
 kube_read=$(post "sessions/$id/grants" '{"capability": "kube", "params": {"level": "read", "namespaces": ["e2e-kube"]}}' |
   jq -r '.grants[] | select(.capability == "kube" and .params.level == "read") | .id')
 [[ -n $kube_read ]] || fail "the read grant wasn't made"
-# A watch, an exec that prints every second and a port-forward, each its own stream through the kube listener, left
-# open in the background. Losing access stops them (ADR 11): they stall rather than fail, and the listener written
-# for the grant left has a new name, so none of them goes on through it.
-kube_streams='cd ~; setsid nohup ./kubectl -n e2e-kube get pods -w >kube-get.log 2>&1 &
-setsid nohup ./kubectl -n e2e-kube exec e2e-target -- sh -c "while :; do echo e2e-tick; sleep 1; done" >kube-exec.log 2>&1 &
+# An exec that prints every second and a port-forward, streams only the write grant allows, left open in the
+# background. Revoking the grant refuses new requests at once, and the streams already open end within the stream cap
+# (`kube.maxStreamSeconds`, 90 s in dev/values.yaml): deleting the listener doesn't end them, since Envoy keeps the
+# connections it accepted. Reopened, they're refused.
+kube_streams='cd ~; setsid nohup ./kubectl -n e2e-kube exec e2e-target -- sh -c "while :; do echo e2e-tick; sleep 1; done" >kube-exec.log 2>&1 &
 setsid nohup ./kubectl -n e2e-kube port-forward pod/e2e-target 18999:8080 >kube-forward.log 2>&1 &
 sleep 4; a=$(grep -c e2e-tick kube-exec.log); sleep 2; b=$(grep -c e2e-tick kube-exec.log); [ "$b" -gt "$a" ] && echo exec-"ticking"
 curl -sS --max-time 5 localhost:18999; echo'
 session_until "$kube_streams" 'e2e-pong' 1 && grep -q 'exec-ticking' <<<"$out" ||
   fail "the exec didn't print, or nothing came through the port-forward"
-# The watch delivers a change while the grant holds, so its staying put after the revocation means something.
-kube_watched='cd ~; echo "watch-lines=$(wc -l <kube-get.log)"'
-session_until "$kube_watched" 'watch-lines=[0-9]' 1 || fail "the watch's output couldn't be read"
-before=$(grep -o 'watch-lines=[0-9]*' <<<"$out" | tail -1 | cut -d= -f2)
-kn label pod e2e-target e2e-live=1 --overwrite >/dev/null
-session_until "cd ~; [ \$(wc -l <kube-get.log) -gt $before ] && echo watch-\"grew\"" 'watch-grew' 5 ||
-  fail "a change to the pod didn't reach the open watch"
 curl -fsS -X DELETE "$api/sessions/$id/grants/$kube" >/dev/null
 kube_stalled='cd ~; a=$(grep -c e2e-tick kube-exec.log); sleep 3; b=$(grep -c e2e-tick kube-exec.log); [ "$a" = "$b" ] && echo exec-"stalled"
-curl -sS --max-time 3 localhost:18999 >/dev/null 2>&1 || echo forward-"stopped"; echo "watch-lines=$(wc -l <kube-get.log)"'
+curl -sS --max-time 3 localhost:18999 >/dev/null 2>&1 || echo forward-"stopped"'
 kube_debug() {
   echo "kube listeners now:"; k get ciliumenvoyconfigs -l sloppod.dev/kube=true -o name
   echo "the session's policy's kube rules:"
   k get ciliumnetworkpolicy "sloppod-session-$id" -o json | jq -c '.spec.egress[] | select(.toEntities) | .toPorts[0].listener'
 }
-session_until "$kube_stalled" 'exec-stalled' 10 && grep -q 'forward-stopped' <<<"$out" ||
-  { echo "$out"; kube_debug; fail "the exec or the port-forward went on after the grant was revoked"; }
-watched=$(grep -o 'watch-lines=[0-9]*' <<<"$out" | tail -1)
-[[ -n $watched ]] || fail "the watch's output couldn't be read"
+deadline=$((SECONDS + 180))
+until session_until "$kube_stalled" 'exec-stalled' 1 && grep -q 'forward-stopped' <<<"$out"; do
+  ((SECONDS < deadline)) ||
+    { echo "$out"; kube_debug; fail "the exec or the port-forward outlived the stream cap after the grant was revoked"; }
+done
 session_until "$kube_get" 'pod/e2e-target' 10 || fail "the read grant left didn't reach its namespace"
-# Once the listener is written again for the read grant, nothing opened before comes back: a change to the pod
-# doesn't reach the watch, the exec stays quiet, and the forwarded port stays dead.
-kn label pod e2e-target e2e-revoked=1 --overwrite >/dev/null
-sleep 3
-session_until "$kube_stalled" 'exec-stalled' 1 && grep -q 'forward-stopped' <<<"$out" &&
-  grep -Eq "${watched}([^0-9]|\$)" <<<"$out" ||
-  fail "a stream opened under the revoked grant came back with the read grant's listener"
+session_until "$kube_stalled" 'exec-stalled' 1 && grep -q 'forward-stopped' <<<"$out" ||
+  fail "a stream opened under the revoked grant came back"
 kube_exec_after='~/kubectl -n e2e-kube exec e2e-target --request-timeout=10s -- true >/dev/null 2>&1; echo " exec=$?"'
 session_until "$kube_exec_after" 'exec=[0-9]' 1
 ! grep -q 'exec=0' <<<"$out" || fail "exec outlived the write grant revoked"
