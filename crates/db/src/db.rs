@@ -129,15 +129,17 @@ mod migration_tests {
         let drop = Regex::new(r"\bdrop\s+(column\s+)?(?:if\s+exists\s+)?([a-z_]+)").unwrap();
         let retype = Regex::new(r"\balter\s+(?:column\s+)?\S+\s+(?:set\s+data\s+)?type\b").unwrap();
         // A unique index on a table the same migration creates is part of the new shape; on an existing table it
-        // refuses writes the previous release makes, like a constraint.
+        // refuses writes the previous release makes, like a constraint. Only an unconditional `create table` makes one:
+        // `if not exists` may find the table there already.
         let create_table =
-            Regex::new(r#"\bcreate\s+table\s+(?:if\s+not\s+exists\s+)?([a-z_."]+)"#).unwrap();
+            Regex::new(r#"\bcreate\s+table\s+(if\s+not\s+exists\s+)?([a-z_."]+)"#).unwrap();
         let unique_index =
             Regex::new(r#"\bcreate\s+unique\s+index\b[^;]*?\son\s+(?:only\s+)?([a-z_."]+)"#)
                 .unwrap();
         let created: Vec<&str> = create_table
             .captures_iter(&sql)
-            .map(|c| c.get(1).unwrap().as_str())
+            .filter(|c| c.get(1).is_none())
+            .map(|c| c.get(2).unwrap().as_str())
             .collect();
         if unique_index
             .captures_iter(&sql)
@@ -237,6 +239,8 @@ mod migration_tests {
             "create unique index if not exists session_grants_one_host on session_grants (session_id, (params->>'host'))\n    where capability = 'host';",
             "create unique index concurrently t_a on only t (lower(a));",
             "create table u (a text); create unique index t_a on t (a);",
+            // The table may be there already.
+            "create table if not exists t (a text);\ncreate unique index t_a on t (a) where a is not null;",
         ] {
             assert!(!contractions(sql).is_empty(), "{sql}");
         }
@@ -250,7 +254,6 @@ mod migration_tests {
             "insert into t (a) values ('-- drop table t; rename');",
             "-- this doesn't drop column a or rename anything\nalter table t add column c int;",
             "create table t (a text); create unique index t_a on t (a);",
-            "create table if not exists t (a text);\ncreate unique index t_a on t (a) where a is not null;",
         ] {
             assert!(contractions(sql).is_empty(), "{sql}");
         }
@@ -318,6 +321,16 @@ mod migration_tests {
         });
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(!migrating.is_finished(), "it waits while the lock is held");
+        // Each try gives up after 100 ms, so nothing has queued on a lock for long: a migrator that waited on the table
+        // would have been for the whole 500 ms, holding every later query behind it.
+        let queued: i64 = sqlx::query_scalar(
+            "select count(*) from pg_stat_activity where datname = current_database() \
+             and wait_event_type = 'Lock' and now() - query_start > interval '300 milliseconds'",
+        )
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+        assert_eq!(queued, 0, "a migration waited on its lock past its timeout");
         holder.rollback().await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), migrating)
             .await
