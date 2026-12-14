@@ -55,6 +55,18 @@ pub async fn bindings(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<KubeBindin
     .await
 }
 
+/// Which of the session's ServiceAccounts it has now, as the time its oldest binding was recorded: a new one is made only
+/// once every binding has gone, so each replica's cached tokens can tell an account deleted and made again.
+pub async fn identity(
+    db: &PgPool,
+    session: Uuid,
+) -> sqlx::Result<Option<chrono::DateTime<chrono::Utc>>> {
+    sqlx::query_scalar("select min(created_at) from kube_bindings where session_id = $1")
+        .bind(session)
+        .fetch_one(db)
+        .await
+}
+
 pub async fn state(db: &PgPool, session: Uuid) -> sqlx::Result<KubeState> {
     let mut tx = db.begin().await?;
     sqlx::query("set transaction isolation level repeatable read read only")

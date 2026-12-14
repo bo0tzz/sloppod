@@ -149,7 +149,16 @@ pub async fn decide(
         tracing::info!(session = %session.id, method, path, status = refusal.status, "kube request refused");
         return deny(refusal, Verdict::Deny);
     }
-    let token = match state.kube_access.token(&session.id.to_string()).await {
+    // Which of the session's ServiceAccounts is live now, so a token cached for one deleted since isn't used.
+    let identity = sloppod_db::kube::identity(&state.db, session.id)
+        .await
+        .ok()
+        .flatten();
+    let token = match state
+        .kube_access
+        .token(&session.id.to_string(), identity)
+        .await
+    {
         Ok(token) => token,
         Err(e) => {
             tracing::error!(session = %session.id, error = %format!("{e:#}"), "minting a token for a session's Kubernetes access");
@@ -181,10 +190,14 @@ mod tests {
     use uuid::Uuid;
 
     fn access() -> std::sync::Arc<KubeAccess> {
+        access_in(&["app"])
+    }
+
+    fn access_in(namespaces: &[&str]) -> std::sync::Arc<KubeAccess> {
         let access = KubeAccess::new(
             Settings {
                 levels: vec![("read".into(), "r".into()), ("write".into(), "w".into())],
-                namespaces: vec!["app".into()],
+                namespaces: namespaces.iter().map(|ns| ns.to_string()).collect(),
                 ..Default::default()
             },
             None,
@@ -204,7 +217,7 @@ mod tests {
         let Some(Ok(rules)) = access.level(level) else {
             panic!()
         };
-        let mut params = json!({"level": level, "cluster_role": level, "rules_hash": rules.hash, "namespaces": ["app"]});
+        let mut params = json!({"level": level, "cluster_role": access.settings.cluster_role(level), "rules_hash": rules.hash, "namespaces": ["app"]});
         if let Some(extra) = extra.as_object() {
             for (k, v) in extra {
                 params[k] = v.clone();
@@ -372,6 +385,23 @@ mod tests {
         access.set_level("read", Some(&json!({"rules": [{"apiGroups": [""], "resources": ["pods", "secrets"], "verbs": ["get"]}]})));
         assert_eq!(
             check(&state, &access, "GET", "/api/v1/namespaces/app/pods")
+                .unwrap_err()
+                .status,
+            503
+        );
+    }
+
+    #[test]
+    fn a_namespace_the_deployment_stopped_offering_suspends_its_grants() {
+        let read = grant(&access(), "read", json!({}));
+        let state = KubeState {
+            bindings: vec![bound(&read)],
+            grants: vec![read],
+            teardown: false,
+        };
+        let withdrawn = access_in(&["other"]);
+        assert_eq!(
+            check(&state, &withdrawn, "GET", "/api/v1/namespaces/app/pods")
                 .unwrap_err()
                 .status,
             503

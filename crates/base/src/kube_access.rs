@@ -538,7 +538,11 @@ pub struct KubeAccess {
     levels: RwLock<BTreeMap<String, Result<LevelRules, String>>>,
     client: Option<kube::Client>,
     /// Each session's token for its ServiceAccount, and when to mint another: two minutes before it runs out.
-    tokens: std::sync::Mutex<BTreeMap<String, (String, std::time::Instant)>>,
+    /// By session and which ServiceAccount of its, the time its oldest binding was recorded: a token of one deleted since is
+    /// no good, whichever replica deleted it.
+    tokens: std::sync::Mutex<
+        BTreeMap<(String, Option<chrono::DateTime<chrono::Utc>>), (String, std::time::Instant)>,
+    >,
     /// Counts the changes to levels' rules, for the bindings to follow.
     changes: tokio::sync::watch::Sender<u64>,
 }
@@ -628,9 +632,21 @@ impl KubeAccess {
     }
 
     /// Whether `level`'s rules as they are now are the ones `params` were approved under.
+    /// and whether the deployment still offers what they reach: the level as the same ClusterRole, `cluster` scope, and
+    /// the namespaces where they're listed outright (a selector's are read when a grant is checked, not here).
     pub fn as_approved(&self, params: &Value) -> bool {
         let level = params["level"].as_str().unwrap_or_default();
-        matches!(self.level(level), Some(Ok(rules)) if Some(rules.hash.as_str()) == params["rules_hash"].as_str())
+        let rules_held = matches!(self.level(level), Some(Ok(rules)) if Some(rules.hash.as_str()) == params["rules_hash"].as_str());
+        let role_held = self.settings.cluster_role(level) == params["cluster_role"].as_str();
+        let cluster_held = params["cluster"] != true || self.settings.cluster;
+        let namespaces_held = self.settings.namespace_selector.is_some()
+            || params["namespaces"].as_array().is_none_or(|listed| {
+                listed.iter().all(|ns| {
+                    ns.as_str()
+                        .is_some_and(|ns| self.settings.namespaces.iter().any(|n| n == ns))
+                })
+            });
+        rules_held && role_held && cluster_held && namespaces_held
     }
 
     /// The `kube` grant `params` ask for, checked and as it's stored (ADR 2): `{level, namespaces: [...]}` or `{level,
@@ -1010,10 +1026,16 @@ impl KubeAccess {
     }
 
     /// A token for `session`'s ServiceAccount, from TokenRequest with the API server's default audience, valid for 10
-    /// minutes and cached until two minutes before it runs out. Only the authorizer uses it, on the way out.
-    pub async fn token(&self, session: &str) -> anyhow::Result<String> {
+    /// minutes and cached until two minutes before it runs out, for the account `identity` names. Only the authorizer
+    /// uses it, on the way out.
+    pub async fn token(
+        &self,
+        session: &str,
+        identity: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> anyhow::Result<String> {
         let now = std::time::Instant::now();
-        if let Some((token, until)) = self.tokens.lock().expect("tokens lock").get(session)
+        let key = (session.to_owned(), identity);
+        if let Some((token, until)) = self.tokens.lock().expect("tokens lock").get(&key)
             && *until > now
         {
             return Ok(token.clone());
@@ -1043,16 +1065,18 @@ impl KubeAccess {
             .map(|status| status.token)
             .ok_or_else(|| anyhow::anyhow!("TokenRequest answered without a token"))?;
         let until = now + std::time::Duration::from_secs(TOKEN_SECONDS as u64) - TOKEN_MARGIN;
-        self.tokens
-            .lock()
-            .expect("tokens lock")
-            .insert(session.to_owned(), (token.clone(), until));
+        let mut tokens = self.tokens.lock().expect("tokens lock");
+        tokens.retain(|(held, _), _| held != session);
+        tokens.insert(key, (token.clone(), until));
         Ok(token)
     }
 
     /// Forgets a session's cached token, once its ServiceAccount is gone.
     pub fn forget_token(&self, session: &str) {
-        self.tokens.lock().expect("tokens lock").remove(session);
+        self.tokens
+            .lock()
+            .expect("tokens lock")
+            .retain(|(held, _), _| held != session);
     }
 }
 

@@ -438,6 +438,14 @@ async fn main() -> anyhow::Result<()> {
     if state.kube_access.settings.enabled() {
         sloppod_lifecycle::kube::follow_levels(&state);
         sloppod_lifecycle::kube::reconcile_all(&state).await;
+    } else if let Ok(left) = sloppod_db::kube::sessions(&state.db).await
+        && !left.is_empty()
+    {
+        // Turned off with access left: the chart took back what the runtime would remove it with (docs/deploy.md).
+        tracing::warn!(
+            sessions = left.len(),
+            "Kubernetes access is off, but sessions still have kube grants or bindings: revoke them with it on first"
+        );
     }
     {
         let state = state.clone();

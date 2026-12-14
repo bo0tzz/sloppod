@@ -251,11 +251,13 @@ ctl wait "$id" --timeout 120
 kube_read=$(post "sessions/$id/grants" '{"capability": "kube", "params": {"level": "read", "namespaces": ["e2e-kube"]}}' |
   jq -r '.grants[] | select(.capability == "kube" and .params.level == "read") | .id')
 [[ -n $kube_read ]] || fail "the read grant wasn't made"
-kube_watch='setsid nohup ~/kubectl -n e2e-kube get pods -w >~/kube-watch.log 2>&1 & echo $! >~/kube-watch.pid; sleep 5; kill -0 "$(cat ~/kube-watch.pid)" && echo watch-"open"'
-session_until "$kube_watch" 'watch-open' 1 || fail "the watch didn't stay open"
+# A watch, an exec and a port-forward, each its own stream through the kube listener, left open in the background.
+kube_streams='for s in "get pods -w" "exec e2e-target -- sleep 3600" "port-forward pod/e2e-target 18999:80"; do n=${s%% *}; setsid nohup ~/kubectl -n e2e-kube $s >~/kube-$n.log 2>&1 & echo $! >~/kube-$n.pid; done; sleep 5; for n in get exec port-forward; do kill -0 "$(cat ~/kube-$n.pid)" && echo "$n"-"open"; done'
+session_until "$kube_streams" 'port-forward-open' 1 && grep -q 'get-open' <<<"$out" && grep -q 'exec-open' <<<"$out" ||
+  fail "the watch, exec and port-forward didn't stay open"
 curl -fsS -X DELETE "$api/sessions/$id/grants/$kube" >/dev/null
-kube_watching='kill -0 "$(cat ~/kube-watch.pid)" 2>/dev/null && echo watch-"open" || echo watch-"ended"'
-session_until "$kube_watching" 'watch-ended' 10 || fail "the watch outlived the grant revoked"
+kube_streams_left='left=0; for n in get exec port-forward; do kill -0 "$(cat ~/kube-$n.pid)" 2>/dev/null && { echo "$n"-"open"; left=1; }; done; [ $left = 0 ] && echo all-"ended"'
+session_until "$kube_streams_left" 'all-ended' 10 || fail "a stream outlived the grant revoked"
 session_until "$kube_get" 'pod/e2e-target' 10 || fail "the read grant left didn't reach its namespace"
 kube_exec_after='~/kubectl -n e2e-kube exec e2e-target --request-timeout=10s -- true >/dev/null 2>&1; echo " exec=$?"'
 session_until "$kube_exec_after" 'exec=[0-9]' 1
@@ -266,8 +268,9 @@ ctl wait "$id" --timeout 120
 curl -fsS -X DELETE "$api/sessions/$id/grants/$kube_read" >/dev/null
 session_until "$kube_get" 'exit=[0-9]' 1
 ! grep -q 'pod/e2e-target' <<<"$out" && ! grep -q 'exit=0' <<<"$out" || fail "the revoked grant still reached the API"
-until_ok "! kn get rolebinding -l sloppod.dev/session=$id -o name | grep -q ." 60 || fail "the binding outlived the grant"
-until_ok "! k get serviceaccount sloppod-session-$id >/dev/null 2>&1" 60 || fail "the session's ServiceAccount outlived its last grant"
+# Each list has to succeed and come back empty: an error isn't proof that they're gone.
+until_ok "left=\$(kn get rolebinding -l sloppod.dev/session=$id -o name) && [[ -z \$left ]]" 60 || fail "the binding outlived the grant"
+until_ok "left=\$(k get serviceaccount sloppod-session-$id --ignore-not-found -o name) && [[ -z \$left ]]" 60 || fail "the session's ServiceAccount outlived its last grant"
 kn delete pod e2e-target --ignore-not-found --wait=false >/dev/null
 
 step "a proposal is made and decided"

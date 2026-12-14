@@ -68,6 +68,14 @@ pub async fn reconcile(
     id: Uuid,
     session: Option<&db::SessionRow>,
 ) -> anyhow::Result<Reconciled> {
+    // Turned off, the chart takes back what the runtime would change RBAC with, so it leaves what's there to the
+    // operator (docs/deploy.md): with no kube listener, nothing reaches the API through it.
+    if !state.kube_access.settings.enabled() {
+        return Ok(Reconciled {
+            live: false,
+            cut: false,
+        });
+    }
     let id_text = id.to_string();
     let grants = match session {
         Some(session) if session.deleted_at.is_none() => {

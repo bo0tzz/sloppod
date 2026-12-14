@@ -601,6 +601,13 @@ That keeps it to the list even if it's compromised.
 While a session holds a live grant, Cilium redirects its connections to the API server (`kube-apiserver`, ports 443 and 6443) to its kube listener, and the authorizer allows a request only when one of its grants covers it, putting a short-lived token for its ServiceAccount in place of the placeholder its kubeconfig holds.
 Revoking a grant, or its expiry, deletes the listener first, which ends open watches, `exec` and port-forwards, then the bindings; meanwhile the authorizer refuses all of the session's requests.
 Every session finds `~/.kube/config` written for it, with a placeholder token, and while it holds a grant, kubectl in mise's global config for `mise install`.
+A sub-session never inherits its parent's grants of `kube`: it asks for its own.
+Narrowing a grant isn't offered; revoke it and grant the narrower one.
+
+Take scope away in stages.
+A grant whose level now binds a different ClusterRole, or whose namespace is no longer listed (with `namespaces`), or that is at cluster scope once `cluster` is off, stops counting at once, and the authorizer refuses the session's requests until its bindings are gone.
+The runtime deletes those bindings with the RBAC the chart gives it for that scope, so revoke the grants (or let them run out) and wait for their RoleBindings and ClusterRoleBindings (labelled `sloppod.dev/grant`) to go before you remove a namespace, turn `cluster` off, or turn `kube` off altogether.
+With `kube` off, the runtime no longer touches RBAC: it logs a warning at startup if sessions still hold grants or bindings, and what's left (labelled `sloppod.dev/session`) is yours to delete.
 
 ## Work graphs' Inbox
 
