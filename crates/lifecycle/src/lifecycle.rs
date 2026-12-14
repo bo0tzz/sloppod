@@ -355,9 +355,11 @@ async fn apply_egress_as(state: &AppState, id: Uuid, strict: bool) -> anyhow::Re
             // access lost tears its kube listener down before they go.
             // One that fails (a binding the runtime may no longer delete, say) leaves the session with no redirect to the
             // API server, and the rest of its egress is applied all the same; it's tried again.
+            // Its retries keep their backoff until the whole apply works, not just the reconcile.
+            let mut reconciled = false;
             let kube = match crate::kube::reconcile(state, id, session.as_ref()).await {
                 Ok(kube) => {
-                    crate::kube::reconciled(id);
+                    reconciled = true;
                     kube
                 }
                 Err(e) if strict => return Err(e),
@@ -388,6 +390,9 @@ async fn apply_egress_as(state: &AppState, id: Uuid, strict: bool) -> anyhow::Re
             if kube.cut {
                 // Its kube listener is written again for the grants left, if any are, or isn't needed.
                 crate::kube::finish(state, id).await?;
+            }
+            if reconciled {
+                crate::kube::reconciled(id);
             }
             Ok::<_, anyhow::Error>((applied, kube.revoked))
         })
