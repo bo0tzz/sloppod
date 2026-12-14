@@ -165,9 +165,6 @@ pub struct Credentials {
     db: PgPool,
     vault: Vault,
     github: Mutex<HashMap<Uuid, Arc<GitHubApp>>>,
-    /// The account last attached to each session's requests, by session and kind: what a quota report or a failed
-    /// turn is about, whichever account would be chosen now (#252). Lost on a restart, when the choice stands in.
-    attached: std::sync::Mutex<HashMap<(String, String), Uuid>>,
     /// When this replica last started reading each `github-user` token's reach again for a miss, whether or not it
     /// succeeded: a refused token or GitHub being down records no `checked_at`, and concurrent misses would each read it.
     reach_tries: std::sync::Mutex<HashMap<Uuid, DateTime<Utc>>>,
@@ -322,7 +319,6 @@ impl Credentials {
             db,
             vault,
             github: Mutex::default(),
-            attached: Default::default(),
             reach_tries: Default::default(),
             github_api: sloppod_github::API.to_owned(),
             // The refresh runs while a session's request waits on the authorizer, which Envoy gives 10 s.
@@ -674,26 +670,42 @@ impl Credentials {
         Ok(Some((row, secret)))
     }
 
-    /// [`Self::account`], for a request it's attached to: kept as the account the session last used.
+    /// [`Self::account`], for a request it's attached to: kept as the account the session last used, where every
+    /// replica reads it, since the authorizer that attaches it runs on whichever replica Envoy picked, not
+    /// necessarily the session's owner (ADR 38). The row is only written when the account changes.
     pub async fn attach(&self, session: &SessionContext, kind: &str) -> sqlx::Result<Account> {
         let account = self.account(session, kind).await?;
         if let Account::Found(row) = &account {
-            self.attached
-                .lock()
-                .unwrap()
-                .insert((session.session_id.clone(), kind.to_owned()), row.id);
+            sqlx::query(
+                // Checked before the insert, so attaching the same account again neither writes nor locks the row.
+                "insert into session_attached_accounts (session_id, kind, credential_id)
+                 select $1, $2, $3 where not exists (
+                     select 1 from session_attached_accounts
+                     where session_id = $1 and kind = $2 and credential_id = $3
+                 )
+                 on conflict (session_id, kind) do update
+                 set credential_id = excluded.credential_id, attached_at = now()",
+            )
+            .bind(&session.session_id)
+            .bind(kind)
+            .bind(row.id)
+            .execute(&self.db)
+            .await?;
         }
         Ok(account)
     }
 
-    /// The id of the account last attached to a session's requests for a kind. Read when something about those
-    /// requests arrives (a quota report), before anything waits: a fallback meanwhile attaches another (#252).
-    pub fn attached(&self, session_id: &str, kind: &str) -> Option<Uuid> {
-        self.attached
-            .lock()
-            .unwrap()
-            .get(&(session_id.to_owned(), kind.to_owned()))
-            .copied()
+    /// The id of the account last attached to a session's requests for a kind, on any replica. Read when something
+    /// about those requests arrives (a quota report), before anything waits: a fallback meanwhile attaches another
+    /// (#252).
+    pub async fn attached(&self, session_id: &str, kind: &str) -> sqlx::Result<Option<Uuid>> {
+        sqlx::query_scalar(
+            "select credential_id from session_attached_accounts where session_id = $1 and kind = $2",
+        )
+        .bind(session_id)
+        .bind(kind)
+        .fetch_optional(&self.db)
+        .await
     }
 
     /// The account a session last used for a kind: the one last attached to its requests, if it's still there,
@@ -703,7 +715,7 @@ impl Credentials {
         session: &SessionContext,
         kind: &str,
     ) -> sqlx::Result<Option<CredentialRow>> {
-        let attached = self.attached(&session.session_id, kind);
+        let attached = self.attached(&session.session_id, kind).await?;
         self.used_as_of(session, kind, attached).await
     }
 
@@ -1535,7 +1547,7 @@ mod tests {
         };
         credentials.attach(&session, CLAUDE).await.unwrap();
         // Work's report arrives; before it's handled, Work's turn fails and the session falls back to Personal.
-        let arrived = credentials.attached("s", CLAUDE);
+        let arrived = credentials.attached("s", CLAUDE).await.unwrap();
         crate::quota::mark_limited(&db, work.id, Utc::now())
             .await
             .unwrap();
@@ -1550,6 +1562,58 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(name(reported).as_deref(), Some("Work"));
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn an_account_attached_on_one_replica_is_the_one_another_reads(db: PgPool) {
+        // The authorizer that attaches runs on whichever replica Envoy picked; the session's owner reads (ADR 38).
+        let (authorizer, owner) = (credentials(db.clone()).await, credentials(db.clone()).await);
+        let work = add(&owner, "dev", claude("Work")).await;
+        let personal = add(&owner, "dev", claude("Personal")).await;
+        let session = SessionContext {
+            session_id: "s".into(),
+            owner: "dev".into(),
+            grants: vec![Grant::new(
+                "model",
+                json!({"credentials": [work.id.to_string(), personal.id.to_string()]}),
+            )],
+            role: SessionRole::Work,
+        };
+        let name = |row: Option<CredentialRow>| row.map(|r| r.name);
+        owner.attach(&session, CLAUDE).await.unwrap();
+        crate::quota::mark_limited(&db, work.id, Utc::now())
+            .await
+            .unwrap();
+        authorizer.attach(&session, CLAUDE).await.unwrap();
+        let attached_at = || async {
+            sqlx::query_scalar::<_, DateTime<Utc>>(
+                "select attached_at from session_attached_accounts where session_id = 's'",
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        };
+        let first = attached_at().await;
+        authorizer.attach(&session, CLAUDE).await.unwrap();
+        assert_eq!(
+            attached_at().await,
+            first,
+            "the same account again isn't written"
+        );
+        // Work's limit is lifted, so it would be chosen now, but Personal is the one the session's requests last used.
+        sqlx::query("delete from credential_quotas")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            name(owner.used(&session, CLAUDE).await.unwrap()).as_deref(),
+            Some("Personal")
+        );
+        owner.attach(&session, CLAUDE).await.unwrap();
+        assert_eq!(
+            name(authorizer.used(&session, CLAUDE).await.unwrap()).as_deref(),
+            Some("Work")
+        );
     }
     async fn defaults(credentials: &Credentials) -> Vec<String> {
         let rows = credentials.list("dev").await.unwrap();

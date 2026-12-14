@@ -340,12 +340,16 @@ async fn main() -> anyhow::Result<()> {
     }));
     let usage = state.clone();
     state.hub.set_usage_seen(Arc::new(move |id, update| {
-        // Which account the report is about, and when it came, are taken as it arrives.
+        // When the report came is taken as it arrives, and which account it's about before anything else waits.
         let (state, at) = (usage.clone(), chrono::Utc::now());
-        let attached = state
-            .credentials
-            .attached(&id.to_string(), credentials::CLAUDE);
         Box::pin(async move {
+            let attached = match state.credentials.attached(&id.to_string(), credentials::CLAUDE).await {
+                Ok(attached) => attached,
+                Err(e) => {
+                    tracing::warn!(session = %id, error = %e, "reading the account a usage report is about");
+                    None
+                }
+            };
             link::keep_context(&state.db, &state.hub, id, &update, at).await;
             quota::seen(&state, id, update, at, attached).await
         })
