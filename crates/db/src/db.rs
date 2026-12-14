@@ -4443,6 +4443,21 @@ pub async fn insert_highlight(
     .await
 }
 
+/// One of a session's highlights.
+pub async fn get_highlight(
+    db: &PgPool,
+    session: Uuid,
+    id: Uuid,
+) -> sqlx::Result<Option<HighlightRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {HIGHLIGHT_COLUMNS} from highlights where session_id = $1 and id = $2"
+    )))
+    .bind(session)
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
 /// A session's highlights, oldest first: the open ones and the ones marked seen.
 pub async fn list_highlights(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<HighlightRow>> {
     sqlx::query_as(AssertSqlSafe(format!(

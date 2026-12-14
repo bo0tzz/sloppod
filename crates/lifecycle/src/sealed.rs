@@ -3,6 +3,7 @@
 
 use sloppod_contracts::sealer::{SealingKeys, SecretField};
 use sloppod_db::secrets::{self, SecretRequestRow};
+use sloppod_session::handle::Call;
 use uuid::Uuid;
 
 use crate::{AppState, db};
@@ -15,9 +16,22 @@ fn checkout_dir(session: &db::SessionRow, repo: &str) -> String {
     }
 }
 
-/// Asks the session's pod to write the sealed files it hasn't yet; says whether a pod was there to ask. One that
-/// links later is asked then, once its agent is up.
+/// Asks the session's pod to write the sealed files it hasn't yet, through its agent wherever that's linked: here, or
+/// at the replica that owns the session ([`Call::DeliverSealed`], ADR 38). Says whether a pod was there to ask; one
+/// that links later is asked then, once its agent is up.
 pub async fn deliver(state: &AppState, session: Uuid) -> bool {
+    match state.hub.at_owner(session, || Call::DeliverSealed).await {
+        Ok(Some(asked)) => asked.as_bool().unwrap_or(false),
+        Ok(None) => deliver_here(state, session).await,
+        Err(e) => {
+            tracing::warn!(%session, error = %e, "asking the session's owner to deliver its sealed files");
+            false
+        }
+    }
+}
+
+/// [`deliver`] through the agent linked here, if it is.
+pub async fn deliver_here(state: &AppState, session: Uuid) -> bool {
     let Some(agent) = state.hub.agent(session).await else {
         return false;
     };

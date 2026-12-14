@@ -98,7 +98,26 @@ pub enum Call {
         env: Vec<(String, String)>,
         input: String,
         timeout_secs: u64,
+        /// Whether it's a judgement in the utility session, which counts as using it; an older sender's always is.
+        #[serde(default = "judgement")]
+        judgement: bool,
     },
+    /// What the session's owner does after its grants changed where that needs the session's agent or its UIs (the
+    /// runtime's `lifecycle::follow_grants`): who its commits are by, its kubeconfig, a launch retried, an out-of-date
+    /// agent restarted, its UIs told.
+    FollowGrants,
+    /// Has the session's pod write the sealed files it hasn't yet (ADR 36): `true` if its agent was there to ask.
+    DeliverSealed,
+    /// [`Hub::move_limit`].
+    MoveLimit {
+        until: chrono::DateTime<chrono::Utc>,
+    },
+    /// [`Hub::drop_limit`].
+    DropLimit,
+}
+
+fn judgement() -> bool {
+    true
 }
 
 /// How a notice is told ([`Call::Tell`]).
@@ -368,6 +387,61 @@ impl Hub {
         Err(moved())
     }
 
+    /// [`Hub::forward`] for what needs the session's agent or its UIs and nothing else: it goes to another replica that
+    /// owns the session, but claims nothing when nobody does, since a session with no owner has no agent linked
+    /// anywhere. `None` when the call is for this replica to run.
+    pub async fn at_owner(
+        self: &Arc<Self>,
+        id: Uuid,
+        call: impl Fn() -> Call,
+    ) -> Result<Option<Value>, RpcError> {
+        let forwarded = FORWARDED.try_with(|s| *s == id).unwrap_or(false);
+        for _ in 0..TRIES {
+            let Some((peer, peers)) = self.followed_at(id).await? else {
+                return Ok(None);
+            };
+            if forwarded {
+                return Err(moved());
+            }
+            match peers.call(peer, id, call()).await {
+                Err(e) if e.is_moved() => continue,
+                answer => return answer.map(Some),
+            }
+        }
+        Err(moved())
+    }
+
+    /// Runs `command` in session `id`'s pod apart from its agent ([`crate::agent::AgentConn::run`]), through the agent
+    /// wherever it's linked: here, or at the replica that owns the session ([`Call::Run`]). `None` when the agent isn't
+    /// linked anywhere; `Err` says why it failed.
+    pub async fn run_in_pod(
+        self: &Arc<Self>,
+        id: Uuid,
+        command: Vec<String>,
+        env: Vec<(String, String)>,
+        input: String,
+        timeout: Duration,
+    ) -> Option<Result<String, String>> {
+        let call = || Call::Run {
+            command: command.clone(),
+            env: env.clone(),
+            input: input.clone(),
+            timeout_secs: timeout.as_secs(),
+            judgement: false,
+        };
+        Some(match self.at_owner(id, call).await {
+            Ok(Some(ran)) => serde_json::from_value(ran).unwrap_or_else(|e| Err(e.to_string())),
+            Ok(None) => {
+                self.agent(id)
+                    .await?
+                    .run(command, env, input, timeout)
+                    .await
+            }
+            Err(e) if e.is_no_agent() => return None,
+            Err(e) => Err(e.message),
+        })
+    }
+
     /// Where a UI on this replica follows session `id`'s updates (ADR 38, "/acp"): here if this replica owns it or
     /// nobody does, through a subscription to this hub the caller takes first; at its owner if that's another replica,
     /// over the peer link. Following claims nothing.
@@ -470,7 +544,8 @@ impl Hub {
     }
 
     /// Runs one of the hub's own calls forwarded here for session `id` ([`Hub::forwarded`]); the runtime serves the
-    /// others ([`Call::Acp`], [`Call::Park`], [`Call::Wake`] and [`Call::OpenStream`]) itself.
+    /// others ([`Call::Acp`], [`Call::Park`], [`Call::Wake`], [`Call::OpenStream`], [`Call::FollowGrants`] and
+    /// [`Call::DeliverSealed`]) itself.
     pub async fn serve(self: &Arc<Self>, id: Uuid, call: Call) -> Result<Value, RpcError> {
         self.forwarded(id, || async move {
             Ok(match call {
@@ -534,11 +609,20 @@ impl Hub {
                         .map_err(question_failed)?;
                     Value::Null
                 }
+                Call::MoveLimit { until } => {
+                    self.move_limit(id, until).await;
+                    Value::Null
+                }
+                Call::DropLimit => {
+                    self.drop_limit(id).await;
+                    Value::Null
+                }
                 Call::Run {
                     command,
                     env,
                     input,
                     timeout_secs,
+                    judgement: _,
                 } => {
                     let agent = self.agent(id).await.ok_or_else(no_agent)?;
                     let ran = agent
@@ -552,7 +636,9 @@ impl Hub {
                 Call::Acp { .. }
                 | Call::Park { .. }
                 | Call::Wake { .. }
-                | Call::OpenStream { .. } => {
+                | Call::OpenStream { .. }
+                | Call::FollowGrants
+                | Call::DeliverSealed => {
                     return Err(RpcError::of(
                         ErrorKind::Invalid,
                         "the hub doesn't serve this call by itself",
