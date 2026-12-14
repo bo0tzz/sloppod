@@ -140,8 +140,8 @@ pub async fn start_session(
         new.requested_at.unwrap_or_else(chrono::Utc::now),
     );
     let started = record_and_place(state, id, new).await;
-    if started.is_err() {
-        state.traces.start_ended(id, "failed");
+    if let Err(e) = &started {
+        state.traces.start_failed(id, e);
     }
     started
 }
@@ -1477,51 +1477,67 @@ async fn wake_as(
     let woken = state
         .hub
         .wake_if_checked(session.id, may, check, || async {
-            tracing::info!(session = %session.id, why, "waking a parked session");
-            state.traces.start_requested(session.id, why, requested);
-            // Under the session's transition lock, which deleting parks it under too.
-            let current = db::get_session(&state.db, session.id)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("the session is gone"))?;
-            if current.deleted_at.is_some() {
-                anyhow::bail!("the session is deleted; restore it from Settings first");
+            let placed = async {
+                tracing::info!(session = %session.id, why, "waking a parked session");
+                state.traces.start_requested(session.id, why, requested);
+                // Under the session's transition lock, which deleting parks it under too.
+                let current = db::get_session(&state.db, session.id)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("the session is gone"))?;
+                if current.deleted_at.is_some() {
+                    anyhow::bail!("the session is deleted; restore it from Settings first");
+                }
+                // An archived session is resumed: placed afresh, once what archiving removed is gone, its repositories
+                // cloned at their session branches and its transcript restored from the runtime's copy (ADR 1). One whose
+                // archiving didn't finish is archived first. Either can fail, leaving it archived for another try.
+                if current.archive_started_at.is_some() {
+                    finish_archive(&*state.placement, &state.db, session.id, |archived| {
+                        release_archived(state, archived)
+                    })
+                    .await?;
+                }
+                if current.archived_at.is_some() || current.archive_started_at.is_some() {
+                    await_removed(&*state.placement, session.id, REMOVAL_MAY_TAKE).await?;
+                }
+                // Woken by the owner, a held session is theirs again; a run that wakes one has taken it over first.
+                if !news {
+                    sloppod_db::autopilot::release_held(&state.db, session.id).await?;
+                }
+                db::set_woken_for_news(&state.db, session.id, news).await?;
+                // Woken for news, it parks again for its open waits once it has dealt with it (#72).
+                if news {
+                    sloppod_db::waits::set_parks(&state.db, session.id, true).await?;
+                }
+                db::end_archive_quiet(&state.db, session.id).await?;
+                // Woken, it has more to do, and declares itself done again once it has: told so with what reaches it next.
+                if db::set_finished(&state.db, session.id, None).await? {
+                    state.hub.note_finish_taken_back(session.id).await;
+                }
+                place(state, &current, why).await?;
+                db::set_unarchived(&state.db, session.id).await?;
+                state
+                    .events
+                    .emit(session.id, crate::events::woken(why, news));
+                Ok::<_, anyhow::Error>(())
             }
-            // An archived session is resumed: placed afresh, once what archiving removed is gone, its repositories
-            // cloned at their session branches and its transcript restored from the runtime's copy (ADR 1). One whose
-            // archiving didn't finish is archived first. Either can fail, leaving it archived for another try.
-            if current.archive_started_at.is_some() {
-                finish_archive(&*state.placement, &state.db, session.id, |archived| {
-                    release_archived(state, archived)
-                })
-                .await?;
+            .await;
+            // Shown on the session, which stays parked, until a start gets its agent up: a wake for news that keeps
+            // failing gives up in time (the hub's `wake_for_news`), and nothing else would say it can't wake. Kept
+            // under the transition, so a later wake whose agent comes up clears it after, not before.
+            if let Err(e) = &placed {
+                crate::link::agent_failed(
+                    state,
+                    session.id,
+                    "The session couldn't wake",
+                    &format!("Waking it failed: {e:#}"),
+                )
+                .await;
             }
-            if current.archived_at.is_some() || current.archive_started_at.is_some() {
-                await_removed(&*state.placement, session.id, REMOVAL_MAY_TAKE).await?;
-            }
-            // Woken by the owner, a held session is theirs again; a run that wakes one has taken it over first.
-            if !news {
-                sloppod_db::autopilot::release_held(&state.db, session.id).await?;
-            }
-            db::set_woken_for_news(&state.db, session.id, news).await?;
-            // Woken for news, it parks again for its open waits once it has dealt with it (#72).
-            if news {
-                sloppod_db::waits::set_parks(&state.db, session.id, true).await?;
-            }
-            db::end_archive_quiet(&state.db, session.id).await?;
-            // Woken, it has more to do, and declares itself done again once it has: told so with what reaches it next.
-            if db::set_finished(&state.db, session.id, None).await? {
-                state.hub.note_finish_taken_back(session.id).await;
-            }
-            place(state, &current, why).await?;
-            db::set_unarchived(&state.db, session.id).await?;
-            state
-                .events
-                .emit(session.id, crate::events::woken(why, news));
-            Ok(())
+            placed
         })
         .await;
     if let Err(e) = woken {
-        state.traces.start_ended(session.id, "failed");
+        state.traces.start_failed(session.id, &e);
         // Parked again, a held session's wake for its own work isn't one the controller should leave up.
         let run = noted.lock().unwrap().take();
         if let Some(run) = run

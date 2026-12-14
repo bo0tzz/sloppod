@@ -82,7 +82,7 @@ impl Traces {
         };
         let earlier = inner.starts.lock().unwrap().insert(session, pending);
         if let Some(earlier) = earlier {
-            self.write_start(session, earlier, "placed_again", Utc::now());
+            self.write_start(session, earlier, "placed_again", None, Utc::now());
         }
     }
 
@@ -137,8 +137,18 @@ impl Traces {
     }
 
     /// Ends `session`'s start, if one is under way, as `how`: `ready` for an agent with nothing to run, or how its
-    /// pod went before it was (`parked`, `stopped`), or `failed` when starting or waking it failed.
+    /// pod went before it was (`parked`, `stopped`); a start that failed is [`Traces::start_failed`].
     pub fn start_ended(&self, session: Uuid, how: &'static str) {
+        self.end_start(session, how, None);
+    }
+
+    /// Ends `session`'s start, if one is under way, as `failed`: starting or waking it failed with `error`, which the
+    /// span carries as its status.
+    pub fn start_failed(&self, session: Uuid, error: impl std::fmt::Display) {
+        self.end_start(session, "failed", Some(format!("{error:#}")));
+    }
+
+    fn end_start(&self, session: Uuid, how: &'static str, error: Option<String>) {
         let Some(inner) = &self.0 else {
             return;
         };
@@ -149,7 +159,7 @@ impl Traces {
             } else {
                 None
             };
-            self.write_start(session, pending, how, end.unwrap_or_else(Utc::now));
+            self.write_start(session, pending, how, error, end.unwrap_or_else(Utc::now));
         }
     }
 
@@ -177,11 +187,18 @@ impl Traces {
         if let Some(mut pending) = pending {
             let now = Utc::now();
             pending.reached.insert(Stage::TurnStarted, now);
-            self.write_start(session, pending, "turn", now);
+            self.write_start(session, pending, "turn", None, now);
         }
     }
 
-    fn write_start(&self, session: Uuid, pending: Pending, how: &'static str, end: DateTime<Utc>) {
+    fn write_start(
+        &self,
+        session: Uuid,
+        pending: Pending,
+        how: &'static str,
+        error: Option<String>,
+        end: DateTime<Utc>,
+    ) {
         let context = fresh_context();
         let Some(parent) = traceparent_of(&context) else {
             return;
@@ -216,6 +233,7 @@ impl Traces {
                 },
             )
             .attribute("sloppod.start.end", how);
+        span.error = error;
         span.context = Some(context);
         self.finished_about(session, span);
     }
@@ -389,6 +407,31 @@ mod tests {
                 .contains(&KeyValue::new("sloppod.start.end", "ready"))
         );
         assert_eq!(stages, [pair("agent_ready", "runtime")]);
+    }
+
+    /// A start that failed says why as its status, so a trace shows what keeps a session from starting.
+    #[tokio::test]
+    async fn a_failed_start_carries_its_error() {
+        let (traces, exporter) = Traces::in_memory();
+        let session = Uuid::now_v7();
+        traces.start_requested(session, "news it has to act on", Utc::now());
+        traces.start_failed(
+            session,
+            anyhow::anyhow!("volumeClaimTemplates is immutable").context("placing the session"),
+        );
+
+        let (start, _) = written(&exporter).await;
+        assert!(
+            start
+                .attributes
+                .contains(&KeyValue::new("sloppod.start.end", "failed"))
+        );
+        assert_eq!(
+            start.status,
+            opentelemetry::trace::Status::error(
+                "placing the session: volumeClaimTemplates is immutable"
+            )
+        );
     }
 
     #[tokio::test]
