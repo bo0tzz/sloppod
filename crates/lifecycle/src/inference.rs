@@ -237,13 +237,18 @@ pub async fn check_turn_end(state: &AppState, id: Uuid) {
         state.events.emit(id, judged(None, false));
         return;
     };
+    if let Some(checks) = verdict["checks"].as_str() {
+        tracing::debug!(session = %id, checks, "turn-end checks");
+    }
     if verdict["ok"] != false {
         state.events.emit(id, judged(Some(true), false));
         return;
     }
-    let reason = verdict["reason"].as_str().unwrap_or(
-        "Your last message says you're starting something, but nothing of yours is running.",
-    );
+    let Some(reason) = notice(&verdict) else {
+        tracing::warn!(session = %id, reason = %verdict["reason"], "turn-end judgement failed: its reason isn't a sentence to the agent");
+        state.events.emit(id, judged(None, false));
+        return;
+    };
     // Marked first, so the notice's own turn can't end unmarked; unmarked if the session moved on and it isn't sent.
     state.inference.nudged.lock().unwrap().insert(id);
     let sent = state
@@ -254,6 +259,31 @@ pub async fn check_turn_end(state: &AppState, id: Uuid) {
         state.inference.nudged.lock().unwrap().remove(&id);
     }
     state.events.emit(id, judged(Some(false), sent));
+}
+
+/// The longest `reason` taken for the one sentence to the agent the prompts ask for.
+const REASON_CHARS: usize = 400;
+
+/// What a failed turn's notice says: its `reason`, if that's the one short sentence to the agent the prompts ask for.
+/// A judge that gave its verdict first has reasoned on inside `reason`, even to the opposite verdict ("Both checks
+/// pass, so the answer should be ok: true.", session `cd6467b8`), so anything longer, over several sentences or lines,
+/// or that talks of the verdict, counts as no judgement.
+fn notice(verdict: &Value) -> Option<&str> {
+    let reason = verdict["reason"].as_str()?.trim();
+    let sentences = [". ", "? ", "! "]
+        .iter()
+        .map(|end| reason.matches(end).count())
+        .sum::<usize>();
+    let lower = reason.to_lowercase();
+    let verdict_talk = ["ok: true", "ok: false", "\"ok\"", "`ok`"]
+        .iter()
+        .any(|v| lower.contains(v));
+    let fits = !reason.is_empty()
+        && reason.chars().count() <= REASON_CHARS
+        && !reason.contains('\n')
+        && sentences <= 2
+        && !verdict_talk;
+    fits.then_some(reason)
 }
 
 /// Whether the turn that answered a notice left commands running, from the session's turns (`turn_state`) as that turn
@@ -919,6 +949,28 @@ mod tests {
         );
         assert_eq!(after(150 * 60), "in about 3 hours");
         assert_eq!(after(3 * 86_400 + 600), "in about 3 days");
+    }
+
+    #[test]
+    fn a_reason_that_isnt_a_sentence_to_the_agent_sends_nothing() {
+        let reason = |reason: Value| notice(&json!({"ok": false, "reason": reason})).map(str::to_owned);
+        let sentence = "You said you'd run the database tests next; start them now, or say plainly that you're stopping and why.";
+        assert_eq!(reason(json!(sentence)).as_deref(), Some(sentence));
+        let two = "The user asked whether you looked for other duplicates. Write the answer in full after your last tool call.";
+        assert_eq!(reason(json!(two)).as_deref(), Some(two));
+        // What session cd6467b8 was sent.
+        let reasoning = "The agent's last message says it has already done the wider sweep, which is past tense and \
+            fine, but its earlier message said it would do a wider sweep now, and that is not a fault since the result \
+            is reported. Rechecking the first criterion: the final message reports finished work, which passes. Both \
+            checks pass, so the answer should be ok: true.";
+        assert_eq!(reason(json!(reasoning)), None);
+        assert_eq!(reason(json!("First check passes. Second fails. So it fails. Tell it to answer.")), None);
+        assert_eq!(reason(json!("Start the build now, since the first check fails, so ok: false.")), None);
+        assert_eq!(reason(json!("Name the question.\nThen answer it.")), None);
+        assert_eq!(reason(json!("x".repeat(REASON_CHARS + 1))), None);
+        assert_eq!(reason(json!("  ")), None);
+        assert_eq!(reason(json!(null)), None);
+        assert_eq!(notice(&json!({"ok": false})), None);
     }
 
     #[test]
