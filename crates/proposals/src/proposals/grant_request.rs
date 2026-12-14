@@ -452,14 +452,16 @@ impl ProposalKind for GrantRequest {
                     if at <= Utc::now() {
                         return Err(Error::new("`expires_at` is in the past"));
                     }
+                    let mut at = at;
                     if payload["capability"] == capability::KUBE {
-                        kube_access::bounded_expiry(
+                        at = kube_access::bounded_expiry(
                             &payload["params"],
                             Some(at),
                             self.kube.settings.max_write_hours,
                             Utc::now(),
                         )
-                        .map_err(Error::new)?;
+                        .map_err(Error::new)?
+                        .unwrap_or(at);
                     }
                     edited["expires_at"] = json!(at.to_rfc3339());
                 }
@@ -509,7 +511,7 @@ impl ProposalKind for GrantRequest {
             return Ok(granted(made, expires_at(payload)));
         }
         let capability = payload["capability"].as_str().unwrap_or_default();
-        let expires_at = expires_at(payload);
+        let mut expires_at = expires_at(payload);
         if expires_at.is_some_and(|at| at <= Utc::now()) {
             return Err(Error::new("it was to run out before it was approved"));
         }
@@ -564,7 +566,8 @@ impl ProposalKind for GrantRequest {
                      the namespaces it covers); the session can ask again",
                 ));
             }
-            kube_access::bounded_expiry(
+            // Stored as capped.
+            expires_at = kube_access::bounded_expiry(
                 now,
                 expires_at,
                 self.kube.settings.max_write_hours,

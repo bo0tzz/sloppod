@@ -725,17 +725,21 @@ async fn change_grant(
             "expires_at is in the past; revoke the grant instead",
         ));
     }
-    // Kubernetes access that writes is extended a few hours at a time, never made standing (ADR 2).
+    // Kubernetes access that writes is extended a few hours at a time, never made standing (ADR 2), and stored as
+    // capped.
+    let mut expires_at = body.expires_at;
     if grant.capability == sloppod_contracts::capability::KUBE
         && let Some(asked) = body.expires_at
     {
-        sloppod_base::kube_access::bounded_expiry(
-            &grant.params,
-            asked,
-            state.kube_access.settings.max_write_hours,
-            chrono::Utc::now(),
-        )
-        .map_err(bad_request)?;
+        expires_at = Some(
+            sloppod_base::kube_access::bounded_expiry(
+                &grant.params,
+                asked,
+                state.kube_access.settings.max_write_hours,
+                chrono::Utc::now(),
+            )
+            .map_err(bad_request)?,
+        );
         if asked.is_none() && grant.params["writes"] != false {
             return Err(bad_request(
                 "Kubernetes access that writes always runs out; extend it with a later expires_at",
@@ -770,7 +774,7 @@ async fn change_grant(
         }
         None => narrower.clone(),
     };
-    db::change_grant(&state.db, id, grant_id, params.as_ref(), body.expires_at).await?;
+    db::change_grant(&state.db, id, grant_id, params.as_ref(), expires_at).await?;
     let mut changes = Vec::new();
     if let Some(params) = narrower {
         let narrowed = Grant {
@@ -782,7 +786,7 @@ async fn change_grant(
             crate::grants::describe(&narrowed)
         ));
     }
-    if let Some(expires_at) = body.expires_at {
+    if let Some(expires_at) = expires_at {
         changes.push(match expires_at {
             Some(at) => format!("now runs out at {}", at.to_rfc3339()),
             None => "no longer runs out".to_owned(),
