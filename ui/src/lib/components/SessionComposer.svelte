@@ -9,7 +9,11 @@
   import { loadDraft, saveDraft, type Outgoing } from '#lib/drafts.ts';
   import { Attachments } from '#lib/attachments.svelte.ts';
   import AttachmentList from './AttachmentList.svelte';
-  import ImagePicker from './ImagePicker.svelte';
+  import FilePicker from './FilePicker.svelte';
+  import FileChip from './FileChip.svelte';
+  import { asUpload, linkedFile, MAX_FILES } from '#lib/files.ts';
+  import type { ContentBlock } from '#lib/acp/types.ts';
+  import { MAX_IMAGES } from '#lib/images.ts';
   import Composer from './Composer.svelte';
 
   let { view, onSend }: { view: SessionView; /** Called when a message is sent, so the chat can scroll to it (#48). */ onSend?: () => void } = $props();
@@ -20,7 +24,10 @@
   $effect(() => saveDraft(view.id, text));
   let textarea = $state<HTMLTextAreaElement | null>(null);
   // Not kept across a reload: they're only in the box until sent.
-  const attachments = new Attachments();
+  const attachments = new Attachments(
+    (file, onProgress, signal) => api.uploadFile(view.id, file, onProgress, signal),
+    () => view.imagesSupported,
+  );
 
   const phase = $derived(view.session?.phase);
   // While the agent is starting or coming back, the runtime queues prompts and runs them as one turn.
@@ -60,11 +67,11 @@
       : null,
   );
   const canSend = $derived(
-    // An edit (#47) is text alone: the box holds the message's text, and the draft's images wait for after it.
+    // An edit (#47) is text alone: the box holds the message's text, and the draft's attachments wait for after it.
     !blockedReason &&
       (view.editing
         ? text.trim().length > 0
-        : attachments.attaching === 0 && (text.trim().length > 0 || attachments.images.length > 0)),
+        : attachments.ready && (text.trim().length > 0 || !attachments.empty)),
   );
 
   const model = $derived(phase === 'stopped' ? undefined : view.model);
@@ -119,10 +126,23 @@
     }
   }
 
+  /** Whether what a message carries fits in the box beside what's there; says so if not. */
+  function fits(message: Outgoing) {
+    const images = attachments.images.length + (message.images?.length ?? 0);
+    const files = attachments.files.length + (message.files?.length ?? 0);
+    if (images <= MAX_IMAGES && files <= MAX_FILES) return true;
+    toastManager.warning({
+      title: "It doesn't fit in the box",
+      description: `A message carries up to ${MAX_IMAGES} images and ${MAX_FILES} files: send or remove some of what's there first.`,
+    });
+    return false;
+  }
+
   /** Puts a message back in the box, after any draft there, e.g. one that didn't arrive. */
   function putBack(message: Outgoing) {
+    if (!fits(message)) return;
     if (message.text) text = text.trim() ? `${text.trimEnd()}\n\n${message.text}` : message.text;
-    attachments.images = [...attachments.images, ...(message.images ?? [])];
+    attachments.putBack(message);
     dismiss(message.id);
     textarea?.focus();
   }
@@ -133,13 +153,14 @@
 
   /** What a message says, for the one-line lists of messages waiting or not delivered. */
   function outline(message: Outgoing) {
-    const count = message.images?.length ?? 0;
-    const pictures = count === 1 ? 'an image' : `${count} images`;
-    if (!count) return message.text;
-    return message.text ? `${message.text} (with ${pictures})` : `(${pictures})`;
+    const count = (things: unknown[] | undefined, one: string, many: string) =>
+      !things?.length ? [] : [things.length === 1 ? one : `${things.length} ${many}`];
+    const carried = [...count(message.images, 'an image', 'images'), ...count(message.files, 'a file', 'files')].join(' and ');
+    if (!carried) return message.text;
+    return message.text ? `${message.text} (with ${carried})` : `(${carried})`;
   }
 
-  function addImages(files: File[]) {
+  function addFiles(files: File[]) {
     attachments.add(files);
     textarea?.focus();
   }
@@ -196,14 +217,21 @@
     if (view.editing) return sendEdit(view.editing.messageId);
     const written = text.trim();
     const attached = attachments.images;
-    const embedded = attached.length || !view.imagesSupported ? [] : await attachments.embedLink(written);
+    const files = attachments.uploads;
+    const embedded =
+      attached.length || files.length || !view.imagesSupported ? [] : await attachments.embedLink(written);
     const content = embedded.length ? '' : written;
     const sent = embedded.length ? embedded : attached;
     // What was written or added while a link was fetched stays in the box.
     if (text.trim() === written) text = '';
-    attachments.images = attachments.images.filter((image) => !attached.includes(image));
+    attachments.sent({ images: attached, files });
     const id = crypto.randomUUID();
-    const message: Outgoing = { id, text: content, ...(sent.length ? { images: sent } : {}) };
+    const message: Outgoing = {
+      id,
+      text: content,
+      ...(sent.length ? { images: sent } : {}),
+      ...(files.length ? { files: $state.snapshot(files) } : {}),
+    };
     onSend?.();
     if (view.connection !== 'open') {
       view.sendWhenConnected(message);
@@ -221,9 +249,14 @@
         if (error instanceof ConnectionClosedError) return;
         // The agent's link dropped (a restart) with the message in hand: the runtime keeps it for the agent's return.
         if (error instanceof RpcError && error.code === UNAVAILABLE && view.received(id)) return;
-        if (!view.received(id) && !text && attachments.images.length === 0) {
-          text = content;
-          attachments.images = sent;
+        if (!view.received(id)) {
+          // Back in the box if that's empty; otherwise listed as not arrived, to put back once there's room.
+          if (!text && attachments.empty) {
+            text = content;
+            attachments.putBack({ images: sent, files });
+          } else {
+            view.undelivered.push(message);
+          }
         }
         toastManager.danger({ title: "Couldn't send the prompt", description: errorMessage(error) });
       },
@@ -242,19 +275,30 @@
     }
   }
 
-  // The box only holds text, so editing a message with anything else in it would lose that.
-  const editable = (message: QueuedMessage) => message.prompt.every((block) => block.type === 'text');
+  // The box holds text and uploaded files, so editing a message with anything else in it (images) would lose that.
+  const editable = (message: QueuedMessage) =>
+    message.prompt.every((block) => block.type === 'text' || linkedFile(block) !== null);
+
+  /** A queued message as it goes back in the box. */
+  const backInBox = (id: string, prompt: ContentBlock[]): Outgoing => {
+    const files = prompt.flatMap((block) => {
+      const file = linkedFile(block);
+      return file ? [asUpload(file)] : [];
+    });
+    return { id, text: queuedText({ id, prompt }), ...(files.length ? { files } : {}) };
+  };
 
   /** Takes a queued message out of the queue; with `edit`, into the box, after any draft there. */
   async function unqueue(message: QueuedMessage, edit: boolean) {
+    if (edit && !fits(backInBox(message.id, message.prompt))) return;
     removingId = message.id;
     try {
       const prompt = await view.removeQueued(message.id);
-      if (edit) putBack({ id: message.id, text: queuedText({ id: message.id, prompt }) });
+      if (edit) putBack(backInBox(message.id, prompt));
     } catch (error) {
       // It may have been taken out before the connection dropped: rather than lose it, it's in the box, and if it
       // wasn't taken out it shows in the queue again once the session reloads.
-      if (edit && error instanceof ConnectionClosedError) putBack({ id: message.id, text: queuedText(message) });
+      if (edit && error instanceof ConnectionClosedError) putBack(backInBox(message.id, message.prompt));
       else toastManager.danger({ title: "Couldn't take the message back", description: errorMessage(error) });
     } finally {
       removingId = null;
@@ -343,7 +387,7 @@
       {#each view.steering as message (message.id)}
         <li class="bg-light-100 flex items-center gap-2 rounded-xl px-3 py-1.5 text-sm" data-testid="steering-message">
           <span class="text-muted shrink-0 text-xs">Steered in, waiting for the agent</span>
-          <span class="min-w-0 grow truncate" title={queuedText(message)}>{queuedText(message) || 'An image'}</span>
+          {@render queuedContent(message)}
         </li>
       {/each}
     </ul>
@@ -356,7 +400,7 @@
       {#each view.queue as message (message.id)}
         <li class="bg-light-100 flex items-center gap-2 rounded-xl px-3 py-1.5 text-sm" data-testid="queued-message">
           <span class="text-muted shrink-0 text-xs">Queued</span>
-          <span class="min-w-0 grow truncate" title={queuedText(message)}>{queuedText(message)}</span>
+          {@render queuedContent(message)}
           {#if view.steeringSupported && !message.edits}
             <Button
               size="tiny"
@@ -425,13 +469,13 @@
   {canSend}
   onSend={send}
   onRecall={editLastQueued}
-  onFiles={view.imagesSupported && !view.editing ? addImages : undefined}
-  attachments={!view.editing && (attachments.images.length > 0 || attachments.attaching > 0) ? attachmentList : undefined}
+  onFiles={view.editing ? undefined : addFiles}
+  attachments={!view.editing && !attachments.empty ? attachmentList : undefined}
   notice={blockedReason || queuedHint || contextHint ? notice : undefined}
 >
   {#snippet leading()}
-    {#if view.imagesSupported && !view.editing}
-      <ImagePicker {attachments} onPicked={() => textarea?.focus()} />
+    {#if !view.editing}
+      <FilePicker {attachments} onPicked={() => textarea?.focus()} />
     {/if}
     {#if model?.type === 'select' && modelOptions.length > 0}
       <div class="w-40 shrink-0 sm:w-48" data-testid="model-select">
@@ -465,4 +509,17 @@
 
 {#snippet attachmentList()}
   <AttachmentList {attachments} />
+{/snippet}
+
+{#snippet queuedContent(message: QueuedMessage)}
+  {@const said = queuedText(message)}
+  {@const files = message.prompt.flatMap((block) => linkedFile(block) ?? [])}
+  <span class="flex min-w-0 grow flex-wrap items-center gap-1">
+    {#if said || files.length === 0}
+      <span class="min-w-0 truncate" title={said}>{said || 'An image'}</span>
+    {/if}
+    {#each files as file, index (index)}
+      <FileChip name={file.name} mimeType={file.mimeType} size={file.size} title={file.path} />
+    {/each}
+  </span>
 {/snippet}

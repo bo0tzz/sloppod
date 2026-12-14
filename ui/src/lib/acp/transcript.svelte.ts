@@ -1,5 +1,6 @@
 import { SvelteMap } from "svelte/reactivity";
 import { imageBlockSrc } from "../images.ts";
+import { linkedFile, type LinkedFile } from "../files.ts";
 import type {
   ContentBlock,
   ContentChunk,
@@ -16,7 +17,9 @@ import type {
 export type MessagePart =
   | { type: "text"; text: string }
   | { type: "image"; src: string }
-  | { type: "link"; uri: string; name: string };
+  | { type: "link"; uri: string; name: string }
+  /** A file the user uploaded for the message to link to: shown as a chip, not a link, since it's in the pod. */
+  | ({ type: "file" } & LinkedFile);
 
 export type MessageItem = {
   type: "user" | "agent" | "thought";
@@ -131,8 +134,10 @@ function blockToPart(block: ContentBlock): MessagePart | null {
         ? { type: "image", src }
         : { type: "link", uri: block.uri ?? "", name: block.uri ?? "image" };
     }
-    case "resource_link":
-      return { type: "link", uri: block.uri, name: block.title ?? block.name };
+    case "resource_link": {
+      const file = linkedFile(block);
+      return file ? { type: "file", ...file } : { type: "link", uri: block.uri, name: block.title ?? block.name };
+    }
     case "resource":
       return block.resource.text === undefined
         ? { type: "link", uri: block.resource.uri, name: block.resource.uri }
@@ -148,6 +153,7 @@ export function messageMarkdown(message: MessageItem): string {
     .flatMap((part) => {
       if (part.type === "text") return [part.text];
       if (part.type === "link") return [`[${part.name}](${part.uri})`];
+      if (part.type === "file") return [`[${part.name}](file://${part.path})`];
       return [];
     })
     .join("\n\n");

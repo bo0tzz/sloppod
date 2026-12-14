@@ -34,9 +34,9 @@
     onSend: () => void;
     /** Up arrow in the empty box, if given. */
     onRecall?: () => void;
-    /** Image files pasted or dropped on the box, if it takes them. */
+    /** Files pasted or dropped on the box, if it takes them. */
     onFiles?: (files: File[]) => void;
-    /** Shown above the box, e.g. images to send with the text. */
+    /** Shown above the box, e.g. files to send with the text. */
     attachments?: Snippet;
     /** Shown on its own line above the controls, on every screen size. */
     notice?: Snippet;
@@ -62,9 +62,9 @@
     ref.focus();
   }
 
-  const images = (data: DataTransfer | null) => [...(data?.files ?? [])].filter((file) => file.type.startsWith('image/'));
+  const filesOf = (data: DataTransfer | null) => [...(data?.files ?? [])];
 
-  // Pasted text still goes in the box; only image files are taken from the clipboard. A pasted link to a work item (or
+  // Pasted text still goes in the box; files are taken from the clipboard. A pasted link to a work item (or
   // its id) becomes a link with its title once that's found, so the agent is told both.
   function onPaste(event: ClipboardEvent) {
     const raw = (event.clipboardData?.getData('text/plain') ?? '').replace(/\r\n?/g, '\n');
@@ -83,7 +83,7 @@
         }),
       );
     }
-    const files = images(event.clipboardData);
+    const files = filesOf(event.clipboardData);
     if (!onFiles || files.length === 0) return;
     if (!event.clipboardData?.getData('text/plain')) event.preventDefault();
     onFiles(files);
@@ -94,7 +94,7 @@
   }
 
   function onDrop(event: DragEvent) {
-    const files = images(event.dataTransfer);
+    const files = filesOf(event.dataTransfer);
     if (!onFiles || files.length === 0) return;
     event.preventDefault();
     onFiles(files);
