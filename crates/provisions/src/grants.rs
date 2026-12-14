@@ -182,7 +182,8 @@ pub async fn to_give(
             ))));
         }
     } else if capability == capability::KUBE {
-        // A session holds as many as it needs, at different levels or in different places, but not the same one twice.
+        // A session holds as many as it needs, at different levels or in different places, but not the same one twice;
+        // one suspended since its level changed is asked for again.
         let same = |g: &Grant| {
             ["level", "namespaces", "cluster", "rules"]
                 .iter()
@@ -191,7 +192,7 @@ pub async fn to_give(
         if session
             .grants
             .iter()
-            .any(|g| g.capability == capability::KUBE && same(g))
+            .any(|g| g.capability == capability::KUBE && same(g) && kube.as_approved(&g.params))
         {
             return Ok(Err(Refusal::Held(
                 "the session already has that Kubernetes access".into(),

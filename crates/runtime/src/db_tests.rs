@@ -2441,3 +2441,58 @@ async fn a_session_asks_for_a_host_for_itself_or_all_its_owners_sessions(db: PgP
             .unwrap()
     );
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn kube_access_at_cluster_scope_is_granted_as_approved_and_asked_again_once_its_level_changes(
+    db: PgPool,
+) {
+    use sloppod_base::kube_access::{KubeAccess, Settings};
+    use sloppod_contracts::ProposalKind;
+
+    let access = KubeAccess::new(
+        Settings {
+            levels: vec![("write".into(), "w".into())],
+            namespaces: vec!["a".into(), "b".into()],
+            cluster: true,
+            max_write_hours: 8,
+            ..Default::default()
+        },
+        None,
+    );
+    let rules =
+        json!({"rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "delete"]}]});
+    access.set_level("write", Some(&rules));
+    let kind =
+        crate::proposals::GrantRequest::new(db.clone(), grant_credentials(&db).await, Vec::new())
+            .with_kube(access.clone());
+    let id = session(&db, "dev").await;
+    let context = || async { db::get_session(&db, id).await.unwrap().unwrap().context() };
+    let ask = || async {
+        kind.prepare(
+            &context().await,
+            json!({"capability": "kube", "reason": "r", "params": {"level": "write", "cluster": true}}),
+        )
+        .await
+    };
+
+    // A level that writes at cluster scope is bound in each grantable namespace, and approved as that.
+    let payload = ask().await.unwrap();
+    assert_eq!(payload["params"]["namespaces"], json!(["a", "b"]));
+    assert!(!payload["expires_at"].is_null());
+    let done = kind
+        .execute(&context().await, Uuid::now_v7(), &payload)
+        .await
+        .unwrap();
+    assert_eq!(done["grants_changed"], true, "{done}");
+
+    // Held while as approved; once its level's rules change it's suspended, and the same access can be asked again.
+    assert!(ask().await.is_err());
+    access.set_level(
+        "write",
+        Some(&json!({"rules": [{"apiGroups": [""], "resources": ["pods", "secrets"], "verbs": ["get", "delete"]}]})),
+    );
+    let again = ask().await.unwrap();
+    kind.execute(&context().await, Uuid::now_v7(), &again)
+        .await
+        .unwrap();
+}

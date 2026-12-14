@@ -140,8 +140,8 @@ pub async fn in_teardown(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
 /// The sessions with anything of `kube` to reconcile: a live grant, a recorded binding or a teardown under way.
 pub async fn sessions(db: &PgPool) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(
-        "select session_id from session_grants where capability = 'kube' \
-         union select session_id from kube_bindings union select session_id from kube_teardowns",
+        "select g.session_id from session_grants g join sessions s on s.id = g.session_id \
+         where g.capability = 'kube' and s.deleted_at is null union select session_id from kube_bindings union select session_id from kube_teardowns",
     )
     .fetch_all(db)
     .await

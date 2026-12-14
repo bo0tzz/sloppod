@@ -1334,6 +1334,17 @@ async fn list_grants_text(state: &AppState, session: Uuid) -> Result<String, Str
                 }
             };
             let mut grants = grant_lines(&row.to_api().grants);
+            for grant in &row.context().grants {
+                if grant.capability == sloppod_contracts::capability::KUBE
+                    && !state.kube_access.as_approved(&grant.params)
+                {
+                    grants.push(format!(
+                        "- Suspended: the Kubernetes access at level {} gives nothing now, since its level's rules changed \
+                         after it was approved. Ask for it again with `request_grant` if it's still needed.",
+                        grant.param("level").unwrap_or_default()
+                    ));
+                }
+            }
             if !owner_hosts.is_empty() {
                 grants.push(format!(
                     "- The user lets all their sessions reach these hosts directly, as with `host`: {}.",

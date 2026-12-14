@@ -340,27 +340,36 @@ pub fn owner_hosts_changed(state: &AppState, owner: &str) {
 /// the write's turn comes (ADR 11). Says whether it did: a session that isn't acting gets none. Run when its pod is
 /// placed, and again when its grants or its owner's hosts change or the user sends it a link to a new host.
 pub async fn apply_egress(state: &AppState, id: Uuid) -> anyhow::Result<bool> {
-    let applied = state
+    state
         .hub
-        .apply_egress(id, &*state.enforcer, |session| async move {
-            // Its RBAC bindings first, under the same lock: access lost tears its kube listener down before they go.
-            let kube = crate::kube::reconcile(state, id).await?;
-            let linked = db::linked_hosts(&state.db, id).await?;
-            let context = session.context();
-            let direct = direct_hosts(state, &context).await?;
-            let mut spec =
-                egress_spec(&session, state.policies.hosts_for(&context), direct, linked);
-            spec.kube = kube.live;
-            Ok(spec)
+        .with_egress(id, |session| async move {
+            // Its RBAC bindings follow its grants whether it's acting or not, under the same lock as its egress:
+            // access lost tears its kube listener down before they go.
+            let kube = crate::kube::reconcile(state, id, session.as_ref()).await?;
+            let applied = match session {
+                Some(session) if session.not_acting().is_none() => {
+                    let linked = db::linked_hosts(&state.db, id).await?;
+                    let context = session.context();
+                    let direct = direct_hosts(state, &context).await?;
+                    let mut spec =
+                        egress_spec(&session, state.policies.hosts_for(&context), direct, linked);
+                    spec.kube = kube.live;
+                    state
+                        .enforcer
+                        .apply(&spec)
+                        .await
+                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                    true
+                }
+                _ => false,
+            };
+            if kube.cut {
+                // Its kube listener is written again for the grants left, if any are, or isn't needed.
+                crate::kube::finish(state, id).await?;
+            }
+            Ok(applied)
         })
-        .await?;
-    if applied {
-        // Its kube listener is written again for the grants left, if any are.
-        crate::kube::finish(state, id).await?;
-    } else {
-        crate::kube::reconcile_idle(state, id).await?;
-    }
-    Ok(applied)
+        .await
 }
 
 /// After a session's grants changed (`what`, for the agent): its egress policy follows them, its agent and UIs are
@@ -659,7 +668,13 @@ pub async fn purge_deleted(state: &AppState) {
         |session, _| async move {
             // Left begun when cleanup fails, so the next sweep tries again.
             let purged = match remove_session(state, &session).await {
-                Ok(true) => match delete_shown(state, session.id).await {
+                // A deleted session wants no Kubernetes access: its bindings and identity go before it's purged.
+                Ok(true) => match async {
+                    apply_egress(state, session.id).await?;
+                    delete_shown(state, session.id).await
+                }
+                .await
+                {
                     Ok(()) => db::finish_purge(&state.db, session.id)
                         .await
                         .map_err(Into::into),

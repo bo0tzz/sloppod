@@ -240,9 +240,30 @@ echo "$out" | tail -3
 ! grep -q 'coredns' <<<"$out" || fail "the grant reached a namespace it doesn't name"
 grep -Eq "Forbidden|none of this session's Kubernetes grants" <<<"$out" || fail "the other namespace wasn't refused"
 
-step "revoking the kube grant cuts its access and deletes its bindings"
+step "revoking one kube grant ends its open streams and leaves the other's access"
+# ADR 11: deleting the kube listener is what stops a watch already open, and it's written again for the grant left.
+ctl wait "$id" --timeout 120
+kube_read=$(post "sessions/$id/grants" '{"capability": "kube", "params": {"level": "read", "namespaces": ["e2e-kube"]}}' |
+  jq -r '.grants[] | select(.capability == "kube" and .params.level == "read") | .id')
+[[ -n $kube_read ]] || fail "the read grant wasn't made"
+kube_watch='setsid nohup ~/kubectl -n e2e-kube get pods -w >~/kube-watch.log 2>&1 & echo $! >~/kube-watch.pid; sleep 5; kill -0 "$(cat ~/kube-watch.pid)" && echo watch-"open"'
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'watch {result}' "$(bash_tool "$kube_watch")")" --allow)
+echo "$out" | tail -3
+grep -q 'watch-open' <<<"$out" || fail "the watch didn't stay open"
 ctl wait "$id" --timeout 120
 curl -fsS -X DELETE "$api/sessions/$id/grants/$kube" >/dev/null
+kube_left='for i in $(seq 60); do kill -0 "$(cat ~/kube-watch.pid)" 2>/dev/null || { echo watch-"ended"; break; }; sleep 1; done
+for i in $(seq 20); do ~/kubectl -n e2e-kube get pod e2e-target -o name --request-timeout=10s 2>/dev/null && break; sleep 3; done
+~/kubectl -n e2e-kube exec e2e-target -- true >/dev/null 2>&1; echo " exec=$?"'
+out=$(timeout 400 "$ctlbin" prompt "$id" "$(script 'left {result}' "$(bash_tool "$kube_left")")" --allow)
+echo "$out" | tail -3
+grep -q 'watch-ended' <<<"$out" || fail "the watch outlived the grant revoked"
+grep -q 'pod/e2e-target' <<<"$out" || fail "the read grant left didn't reach its namespace"
+grep -q 'exec=0' <<<"$out" && fail "exec outlived the write grant revoked"
+
+step "revoking the last kube grant cuts its access and deletes its bindings"
+ctl wait "$id" --timeout 120
+curl -fsS -X DELETE "$api/sessions/$id/grants/$kube_read" >/dev/null
 kube_after='~/kubectl -n e2e-kube get pod e2e-target -o name --request-timeout=10s 2>&1; echo " exit=$?"'
 out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'revoked {result}' "$(bash_tool "$kube_after")")" --allow)
 echo "$out" | tail -3

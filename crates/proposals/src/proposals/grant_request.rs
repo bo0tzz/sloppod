@@ -533,7 +533,15 @@ impl ProposalKind for GrantRequest {
             }));
         }
         // Checked again: the session may have been granted it meanwhile, or the definition removed.
-        let mut giving = self.giving(session, capability, &payload["params"]).await?;
+        let mut asked_scope = payload["params"].clone();
+        if capability == capability::KUBE && asked_scope["cluster"] == true {
+            // Checked from the scope asked for: the namespaces a write level at `cluster` scope is bound in are
+            // derived, and compared below.
+            if let Some(params) = asked_scope.as_object_mut() {
+                params.remove("namespaces");
+            }
+        }
+        let mut giving = self.giving(session, capability, &asked_scope).await?;
         if capability == capability::KUBE {
             // What's granted is what was approved: when its level's rules or the namespaces it covers changed, the
             // session asks again.

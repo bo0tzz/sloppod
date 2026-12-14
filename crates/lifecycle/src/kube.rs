@@ -58,52 +58,72 @@ pub struct Reconciled {
     pub cut: bool,
 }
 
-/// Brings a session's ServiceAccount and bindings in line with its live grants. Run under its egress lock, before its
-/// egress is applied. Bindings that no longer hold are deleted after its kube listener, with a teardown recorded until
-/// [`finish`] clears it. Errors leave the records as they are, for the next try: the authorizer only refuses more.
-pub async fn reconcile(state: &AppState, id: Uuid) -> anyhow::Result<Reconciled> {
-    let session = id.to_string();
-    let grants = records::live_grants(&state.db, id).await?;
+/// Brings a session's ServiceAccount and bindings in line with its live grants: those of `session` as read under its
+/// egress lock, which this runs under, before its egress is applied. A session that's gone or deleted wants none.
+/// Bindings that no longer hold are deleted after its kube listener, with a teardown recorded until [`finish`] clears
+/// it. Errors leave the records as they are, for the next try: the authorizer only refuses more. A session that has
+/// never had Kubernetes access costs two reads and no API calls.
+pub async fn reconcile(
+    state: &AppState,
+    id: Uuid,
+    session: Option<&db::SessionRow>,
+) -> anyhow::Result<Reconciled> {
+    let id_text = id.to_string();
+    let grants = match session {
+        Some(session) if session.deleted_at.is_none() => {
+            records::live_grants(&state.db, id).await?
+        }
+        _ => Vec::new(),
+    };
     let wanted = desired(&state.kube_access, &grants);
     let recorded = records::bindings(&state.db, id).await?;
+    let tearing = records::in_teardown(&state.db, id).await?;
+    if wanted.is_empty() && recorded.is_empty() && !tearing {
+        return Ok(Reconciled {
+            live: false,
+            cut: false,
+        });
+    }
     let stale: Vec<&KubeBinding> = recorded
         .iter()
         .filter(|b| !wanted.iter().any(|(w, _)| w == *b))
         .collect();
-    let tearing = records::in_teardown(&state.db, id).await?;
     let cut = !stale.is_empty() || tearing;
     if cut {
         records::start_teardown(&state.db, id).await?;
         // The listener first: deleting it is what stops a watch, exec or port-forward that's open.
         state
             .enforcer
-            .cut_kube(&session)
+            .cut_kube(&id_text)
             .await
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         for binding in &stale {
             delete_binding(state, binding).await?;
+        }
+        if wanted.is_empty() {
+            // Before its last binding's record goes, so a failure here is tried again.
+            let api: Api<ServiceAccount> =
+                Api::namespaced(state.kube.clone(), &state.config.namespace);
+            gone(
+                api.delete(&service_account(&id_text), &DeleteParams::default())
+                    .await,
+            )?;
+            state.kube_access.forget_token(&id_text);
+        }
+        for binding in &stale {
             records::forget_binding(&state.db, binding).await?;
         }
     }
-    let new: Vec<&(KubeBinding, String)> = wanted
-        .iter()
-        .filter(|(w, _)| !recorded.contains(w))
-        .collect();
-    if !new.is_empty() {
-        ensure_service_account(state, &session).await?;
+    if !wanted.is_empty() {
+        ensure_service_account(state, &id_text).await?;
     }
-    for (binding, role) in new {
-        // Recorded before it's asked for: one whose creation didn't come back counts as made.
-        records::record_binding(&state.db, id, binding).await?;
-        create_binding(state, &session, binding, role).await?;
-    }
-    if wanted.is_empty() {
-        let api: Api<ServiceAccount> = Api::namespaced(state.kube.clone(), &state.config.namespace);
-        gone(
-            api.delete(&service_account(&session), &DeleteParams::default())
-                .await,
-        )?;
-        state.kube_access.forget_token(&session);
+    // Every binding wanted, not only new ones: one recorded whose creation failed, or never went out, is made now.
+    for (binding, role) in &wanted {
+        if !recorded.contains(binding) {
+            // Recorded before it's asked for: one whose creation didn't come back counts as made, for the authorizer.
+            records::record_binding(&state.db, id, binding).await?;
+        }
+        create_binding(state, &id_text, binding, role).await?;
     }
     Ok(Reconciled {
         live: !wanted.is_empty(),
@@ -115,13 +135,6 @@ pub async fn reconcile(state: &AppState, id: Uuid) -> anyhow::Result<Reconciled>
 pub async fn finish(state: &AppState, id: Uuid) -> anyhow::Result<()> {
     records::end_teardown(&state.db, id).await?;
     Ok(())
-}
-
-/// For a session whose egress isn't applied now (parked, stopped): its bindings follow its grants all the same, and
-/// with no listener to write again, a teardown ends once they do.
-pub async fn reconcile_idle(state: &AppState, id: Uuid) -> anyhow::Result<()> {
-    reconcile(state, id).await?;
-    finish(state, id).await
 }
 
 async fn ensure_service_account(state: &AppState, session: &str) -> anyhow::Result<()> {
@@ -214,35 +227,18 @@ fn gone<T>(result: kube::Result<T>) -> anyhow::Result<()> {
     }
 }
 
-/// At startup, and whenever a level's rules change: every session with anything of `kube` is reconciled, through its
-/// egress where it's acting.
+/// At startup, and whenever a level's rules change: every session with anything of `kube` is reconciled under its
+/// egress lock, with its egress applied again where it's acting, tried until that works.
 pub async fn reconcile_all(state: &AppState) {
     match records::sessions(&state.db).await {
         Ok(ids) => {
             for id in ids {
-                follow(state, id).await;
+                crate::lifecycle::reapply_egress(state, id);
             }
         }
         Err(e) => {
             tracing::warn!(error = %e, "listing the sessions with Kubernetes access to reconcile")
         }
-    }
-}
-
-/// Reconciles one session: through its egress if it's acting, on its own otherwise.
-pub async fn follow(state: &AppState, id: Uuid) {
-    let acting = match db::get_session(&state.db, id).await {
-        Ok(Some(session)) => session.not_acting().is_none(),
-        Ok(None) => false,
-        Err(e) => {
-            tracing::warn!(session = %id, error = %e, "reading a session to reconcile its Kubernetes access");
-            return;
-        }
-    };
-    if acting {
-        crate::lifecycle::reapply_egress(state, id);
-    } else if let Err(e) = reconcile_idle(state, id).await {
-        tracing::warn!(session = %id, error = %e, "reconciling a parked session's Kubernetes access");
     }
 }
 

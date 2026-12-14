@@ -6350,6 +6350,18 @@ impl Hub {
         }
     }
 
+    /// Runs `run` with the session as it is now, read under its egress lock, held until `run` ends: for work that
+    /// writes to its egress only sometimes, such as its Kubernetes access, which follows its grants whether it's acting
+    /// or not.
+    pub async fn with_egress<T, F, Fut>(&self, id: Uuid, run: F) -> anyhow::Result<T>
+    where
+        F: FnOnce(Option<SessionRow>) -> Fut,
+        Fut: Future<Output = anyhow::Result<T>>,
+    {
+        let (_egress, session) = self.store.lock_egress(id).await?;
+        run(session).await
+    }
+
     /// Applies the egress `spec` makes of the session as it is now, read under its egress lock: writes to a session's
     /// egress land one at a time, each with what it read, so the last to land reflects the current grants and phase.
     /// A session that isn't acting gets none, and `false` says so; waking applies its egress again.
