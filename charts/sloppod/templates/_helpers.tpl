@@ -47,3 +47,18 @@ own when it's unset. An empty list turns it off.
 {{- define "sloppod.authzName" -}}
 {{- printf "%s-authz" (include "sloppod.fullname" . | trunc 57 | trimSuffix "-") -}}
 {{- end -}}
+
+{{/* Whether sessions may be granted Kubernetes access (ADR 2): somewhere to grant it. */}}
+{{- define "sloppod.kubeEnabled" -}}
+{{- if or .Values.kube.namespaces .Values.kube.namespaceSelector .Values.kube.cluster -}}true{{- end -}}
+{{- end -}}
+
+{{/* The kube levels, as a JSON list of {name, clusterRole}: kube.levels, or the chart's own read, write and admin. */}}
+{{- define "sloppod.kubeLevels" -}}
+{{- if .Values.kube.levels -}}
+{{- .Values.kube.levels | toJson -}}
+{{- else -}}
+{{- $fullname := include "sloppod.fullname" . -}}
+{{- list (dict "name" "read" "clusterRole" (printf "%s-kube-read" $fullname)) (dict "name" "write" "clusterRole" (printf "%s-kube-write" $fullname)) (dict "name" "admin" "clusterRole" (printf "%s-kube-admin" $fullname)) | toJson -}}
+{{- end -}}
+{{- end -}}

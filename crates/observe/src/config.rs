@@ -273,6 +273,27 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_TOOLHIVE_NAMESPACES", value_delimiter = ',')]
     pub toolhive_namespaces: Vec<String>,
 
+    /// The `kube` capability's levels (ADR 2, 2026-12-10), each `name=ClusterRole`, separated by commas, in the order
+    /// offered. Unset or empty, sessions aren't offered Kubernetes access.
+    #[arg(long, env = "SLOPPOD_KUBE_LEVELS", value_delimiter = ',')]
+    pub kube_levels: Vec<String>,
+
+    /// The namespaces a `kube` grant may name, separated by commas.
+    #[arg(long, env = "SLOPPOD_KUBE_NAMESPACES", value_delimiter = ',')]
+    pub kube_namespaces: Vec<String>,
+
+    /// Also the namespaces whose labels match this selector.
+    #[arg(long, env = "SLOPPOD_KUBE_NAMESPACE_SELECTOR")]
+    pub kube_namespace_selector: Option<String>,
+
+    /// Whether a `kube` grant may be at `cluster` scope.
+    #[arg(long, env = "SLOPPOD_KUBE_CLUSTER")]
+    pub kube_cluster: bool,
+
+    /// The longest a `kube` grant that writes may run for, in hours, before its owner extends it.
+    #[arg(long, env = "SLOPPOD_KUBE_MAX_WRITE_HOURS", default_value_t = 8)]
+    pub kube_max_write_hours: u32,
+
     /// Issue labels the work graphs' sweep leaves alone (#611), separated by commas, e.g. `wontfix`: an open issue with
     /// one of them gets no item in the Inbox. Unset or empty, none.
     #[arg(long, env = "SLOPPOD_WORK_SKIP_LABELS", value_delimiter = ',')]
@@ -555,6 +576,29 @@ impl Config {
     }
 
     /// The namespaces ToolHive operator resources are watched in, without blanks.
+    /// The `kube` levels, as (name, ClusterRole), in the order given; an entry without `=` names a ClusterRole of its
+    /// own name.
+    pub fn kube_levels(&self) -> Vec<(String, String)> {
+        self.kube_levels
+            .iter()
+            .map(|level| level.trim())
+            .filter(|level| !level.is_empty())
+            .map(|level| match level.split_once('=') {
+                Some((name, role)) => (name.trim().to_owned(), role.trim().to_owned()),
+                None => (level.to_owned(), level.to_owned()),
+            })
+            .collect()
+    }
+
+    /// The namespaces a `kube` grant may name, listed.
+    pub fn kube_namespaces(&self) -> Vec<String> {
+        self.kube_namespaces
+            .iter()
+            .map(|ns| ns.trim().to_owned())
+            .filter(|ns| !ns.is_empty())
+            .collect()
+    }
+
     pub fn toolhive_namespaces(&self) -> Vec<String> {
         self.toolhive_namespaces
             .iter()

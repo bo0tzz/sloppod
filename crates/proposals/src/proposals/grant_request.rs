@@ -17,6 +17,7 @@ use crate::credentials::Credentials;
 use crate::db;
 use crate::github::names::{pull_ref, pull_url};
 use crate::grants::{self, Giving, Refusal};
+use sloppod_base::kube_access::{self, KubeAccess};
 
 pub const GRANT_REQUEST: &str = "sloppod.grant.request";
 
@@ -25,6 +26,8 @@ pub struct GrantRequest {
     credentials: Arc<Credentials>,
     /// The hosts a request policy handles, which no `host` grant reaches directly.
     reserved: Vec<String>,
+    /// The `kube` capability's levels and namespaces.
+    kube: Arc<KubeAccess>,
 }
 
 impl GrantRequest {
@@ -33,7 +36,14 @@ impl GrantRequest {
             db,
             credentials,
             reserved,
+            kube: KubeAccess::new(Default::default(), None),
         }
+    }
+
+    /// With the deployment's `kube` capability, which is off without it.
+    pub fn with_kube(mut self, kube: Arc<KubeAccess>) -> Self {
+        self.kube = kube;
+        self
     }
 
     /// The grant a request asks for, checked against the session as it is now.
@@ -51,6 +61,7 @@ impl GrantRequest {
             params,
             None,
             &self.reserved,
+            &self.kube,
         )
         .await
         .map_err(err)?
@@ -204,12 +215,28 @@ impl ProposalKind for GrantRequest {
     /// A branch, and with it the right to push to it or rewrite it, is granted by a person only (ADR 2, 2026-12-09),
     /// whatever standing approval there is.
     fn standing_approves(&self, payload: &Value) -> bool {
-        payload["capability"] != capability::BRANCH
+        match payload["capability"].as_str() {
+            Some(capability::BRANCH) => false,
+            // Kubernetes access that writes, or crosses one of sloppod's sensitive namespaces, is approved one grant at
+            // a time, by a person who sees what it would get around (ADR 2, 2026-12-10).
+            Some(capability::KUBE) => !kube_access::one_at_a_time(&payload["params"]),
+            _ => true,
+        }
     }
 
     fn summary(&self, payload: &Value) -> String {
         let capability = payload["capability"].as_str().unwrap_or_default();
         let params = &payload["params"];
+        if capability == capability::KUBE {
+            let until = match expires_at(payload) {
+                Some(at) => format!(" until {}", at.format("%Y-%m-%d %H:%M UTC")),
+                None => String::new(),
+            };
+            return format!(
+                "the grant of {capability}{until}: {}",
+                kube_access::describe(params)
+            );
+        }
         if capability == capability::HOST {
             let to = if payload[SCOPE] == OWNER_SCOPE {
                 "all the user's sessions"
@@ -274,7 +301,7 @@ impl ProposalKind for GrantRequest {
                     "capability": {"type": "string", "description": "The capability's name, as `list_grants` gives it"},
                     "params": {
                         "type": "object",
-                        "description": "What the capability needs: for `work`, `{\"graph\": id, \"level\": \"read\" | \"track\" | \"plan\"}`; for `host`, `{\"host\": name}`; for `branch`, `{\"repo\", \"branch\"}` or `{\"repo\", \"pull\": N}` for an open pull request's head, with `\"force\": true` only to rewrite its history",
+                        "description": "What the capability needs: for `work`, `{\"graph\": id, \"level\": \"read\" | \"track\" | \"plan\"}`; for `host`, `{\"host\": name}`; for `branch`, `{\"repo\", \"branch\"}` or `{\"repo\", \"pull\": N}` for an open pull request's head, with `\"force\": true` only to rewrite its history; for `kube`, as `list_grants` says",
                     },
                     "reason": {"type": "string", "description": "What you need it for, shown to the reviewer"},
                     "expires_in": {
@@ -365,6 +392,17 @@ impl ProposalKind for GrantRequest {
                 }
             },
         };
+        let expires_at = if wanted == capability::KUBE {
+            kube_access::bounded_expiry(
+                &giving.grant.params,
+                expires_at,
+                self.kube.settings.max_write_hours,
+                Utc::now(),
+            )
+            .map_err(Error::new)?
+        } else {
+            expires_at
+        };
         let mut payload = json!({
             "capability": giving.grant.capability,
             "params": giving.grant.params,
@@ -397,13 +435,31 @@ impl ProposalKind for GrantRequest {
         };
         for (name, value) in fields {
             match (name.as_str(), value) {
-                ("expires_at", Value::Null) => edited["expires_at"] = Value::Null,
+                ("expires_at", Value::Null) => {
+                    if payload["capability"] == capability::KUBE
+                        && payload["params"]["writes"] != false
+                    {
+                        return Err(Error::new(
+                            "Kubernetes access that writes always runs out; give it an `expires_at`",
+                        ));
+                    }
+                    edited["expires_at"] = Value::Null
+                }
                 ("expires_at", Value::String(at)) => {
                     let at: DateTime<Utc> = at.parse().map_err(|_| {
                         Error::new("`expires_at` is an RFC 3339 time, or null for none")
                     })?;
                     if at <= Utc::now() {
                         return Err(Error::new("`expires_at` is in the past"));
+                    }
+                    if payload["capability"] == capability::KUBE {
+                        kube_access::bounded_expiry(
+                            &payload["params"],
+                            Some(at),
+                            self.kube.settings.max_write_hours,
+                            Utc::now(),
+                        )
+                        .map_err(Error::new)?;
                     }
                     edited["expires_at"] = json!(at.to_rfc3339());
                 }
@@ -478,6 +534,36 @@ impl ProposalKind for GrantRequest {
         }
         // Checked again: the session may have been granted it meanwhile, or the definition removed.
         let mut giving = self.giving(session, capability, &payload["params"]).await?;
+        if capability == capability::KUBE {
+            // What's granted is what was approved: when its level's rules or the namespaces it covers changed, the
+            // session asks again.
+            let (asked, now) = (&payload["params"], &giving.grant.params);
+            if [
+                "level",
+                "cluster_role",
+                "rules_hash",
+                "namespaces",
+                "cluster",
+                "rules",
+                "writes",
+                "warnings",
+            ]
+            .iter()
+            .any(|key| asked.get(*key) != now.get(*key))
+            {
+                return Err(Error::new(
+                    "what this Kubernetes access would allow changed since it was asked for (its level's rules, or \
+                     the namespaces it covers); the session can ask again",
+                ));
+            }
+            kube_access::bounded_expiry(
+                now,
+                expires_at,
+                self.kube.settings.max_write_hours,
+                Utc::now(),
+            )
+            .map_err(Error::new)?;
+        }
         giving.grant.params[PROPOSAL] = json!(marker);
         let id: Uuid = session.session_id.parse().map_err(err)?;
         if capability == capability::BRANCH {

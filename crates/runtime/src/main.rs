@@ -156,11 +156,31 @@ async fn main() -> anyhow::Result<()> {
         )),
     );
 
+    let kube_access = sloppod_base::kube_access::KubeAccess::new(
+        sloppod_base::kube_access::Settings {
+            levels: config.kube_levels(),
+            namespaces: config.kube_namespaces(),
+            namespace_selector: config
+                .kube_namespace_selector
+                .clone()
+                .filter(|s| !s.trim().is_empty()),
+            cluster: config.kube_cluster,
+            max_write_hours: config.kube_max_write_hours,
+            sensitive: sloppod_base::kube_access::Sensitive {
+                sloppod: config.namespace.clone(),
+                mcp: toolhive_namespaces.clone(),
+                litellm: litellm_namespaces.clone(),
+            },
+        },
+        Some(kube.clone()),
+    );
+    sloppod_base::kube_access::watch_levels(&kube_access, &kube);
     let proposals = proposals::builtin(
         &db,
         &credentials,
         &pushes,
         crate::grants::reserved_hosts(policies.hosts(), &config.cluster_domain),
+        kube_access.clone(),
     );
 
     let mut agents = adapter::Agents::default();
@@ -280,6 +300,7 @@ async fn main() -> anyhow::Result<()> {
         connections: Default::default(),
         blobs,
         dialbacks: Default::default(),
+        kube_access,
     }));
     // What's queued for a parked session's absent agent wakes the session: a message, or news it has to act on.
     let waker = state.clone();

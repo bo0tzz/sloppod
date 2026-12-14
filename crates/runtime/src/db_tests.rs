@@ -1814,6 +1814,7 @@ async fn list_grants_says_what_a_session_could_ask_for(db: PgPool) {
         &db,
         &credentials,
         &["crates.io".into(), "registry.npmjs.org".into()],
+        &sloppod_base::kube_access::KubeAccess::new(Default::default(), None),
         &context,
     )
     .await

@@ -34,7 +34,13 @@ pub(crate) async fn builtin_proposals() -> ProposalKinds {
     );
     let pushes: std::sync::Arc<dyn crate::github::PushLog> =
         std::sync::Arc::new(crate::github::LocalPushes::default());
-    crate::proposals::builtin(&db, &credentials, &pushes, Vec::new())
+    crate::proposals::builtin(
+        &db,
+        &credentials,
+        &pushes,
+        Vec::new(),
+        sloppod_base::kube_access::KubeAccess::new(Default::default(), None),
+    )
 }
 
 #[cfg(test)]

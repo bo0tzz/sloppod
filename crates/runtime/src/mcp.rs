@@ -1317,6 +1317,7 @@ async fn list_grants_text(state: &AppState, session: Uuid) -> Result<String, Str
                     &state.db,
                     &state.credentials,
                     &state.config.direct_hosts,
+                    &state.kube_access,
                     &row.context(),
                 )
                 .await

@@ -104,6 +104,8 @@ pub struct Inner {
     pub blobs: Arc<dyn BlobStore>,
     /// Streams asked of session pods (ADR 34), awaiting their dial-backs.
     pub dialbacks: streams::Dialbacks<axum::extract::ws::WebSocket>,
+    /// The `kube` capability: its levels as their ClusterRoles are now, and where it may be granted (ADR 2).
+    pub kube_access: Arc<sloppod_base::kube_access::KubeAccess>,
 }
 
 #[derive(Clone)]

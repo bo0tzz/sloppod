@@ -59,6 +59,9 @@ pub enum Part {
     Spawn,
     /// Searching and reading the owner's other sessions' histories, on the repositories the session holds (#506).
     History,
+    /// The Kubernetes API through a listener of the session's own, with a token attached outside the pod (ADR 11,
+    /// 2026-12-10).
+    Kube,
 }
 
 /// Whose models a model part reaches.
@@ -201,6 +204,16 @@ pub const BUILTINS: &[Builtin] = &[
         always_inherited: false,
         needs: None,
         parts: &[Part::Work],
+    },
+    Builtin {
+        name: capability::KUBE,
+        // Asked for with `request_grant` or given from the grants list, with its level and scope; never in a starting
+        // set (ADR 2, 2026-12-10).
+        grantable: true,
+        start: Start::Not,
+        always_inherited: false,
+        needs: None,
+        parts: &[Part::Kube],
     },
 ];
 
@@ -367,6 +380,7 @@ pub fn describe(grant: &Grant) -> String {
                 _ => "read it",
             }
         ),
+        capability::KUBE => crate::kube_access::describe(&grant.params),
         // A capability the owner defined says what it is itself.
         other => match grant.param("description") {
             Some(description) => description.to_owned(),

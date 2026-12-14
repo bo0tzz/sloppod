@@ -270,6 +270,10 @@ pub mod capability {
     /// One host the session reaches directly, as it does the deployment's package hosts (ADR 11, 2026-12-10):
     /// `{host}`.
     pub const HOST: &str = "host";
+    /// The Kubernetes API through the session's kube listener (ADR 2 and 11, 2026-12-10): `{level, namespaces}` or
+    /// `{level, cluster: true}`, optionally `rules`, with what the runtime recorded when it checked the grant
+    /// (`cluster_role`, `rules_hash`, `writes`, `warnings`).
+    pub const KUBE: &str = "kube";
 }
 
 /// Whether two names are the same GitHub repository: GitHub's names are case-insensitive. Every comparison of
