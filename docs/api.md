@@ -1072,9 +1072,11 @@ type WorkEvent = {
 **Costs** ([ADR 37](adr/0037-cost-estimates.md), [#565](https://github.com/bo0tzz/sloppod/issues/565)).
 A done item costs what the sessions ever linked to it spent, by Claude Code's cost counter in dollars at API prices: links removed since (an item handed back) included, each session split evenly between the items it was ever linked to, and with the sub-sessions under it that aren't linked to items of their own.
 The runtime reads what each of those sessions spent from `telemetry.metricsQuery` once it has been parked or stopped for 10 minutes, and again after it's woken and goes quiet again, and keeps it; reading costs makes no query.
-A done item has a cost only while every one of its sessions is parked or stopped and has been read whole since it last acted (a session woken again holds it back until it has been read again): one that ran on Codex, or started before the metrics store's data does, leaves it without one.
+A done item gets its cost once every one of its sessions is parked or stopped and has been read whole since it last acted: one that ran on Codex, or started before the metrics store's data does, leaves it without one.
+While one of them is woken again, the item keeps the cost it had when they were last all read whole, until it has been read again.
 An open or active item's estimate is the geometric mean of two: the graph's, the median cost of the costed items under its nearest ancestor with at least 3 of them, or else of all the graph's; and a model's, corrected.
 The model's is a judgement (ADR 26) on Sonnet, on the graph owner's account: it reads the item and up to 18 costed items with their costs (up to 10 under the same ancestor closest to it, in meaning by the deployment's embeddings endpoint where it has one and every candidate is embedded, or else by TF-IDF over title and description; and up to 8 others across the range of costs) and answers in dollars.
+The anchors' costs are given to two significant figures, so a few cents more from a woken session doesn't change what an item would be asked.
 It's kept with a hash of what it was asked, and asked again only when that changes, at most once an hour.
 One replica at a time asks and embeds (a lock across replicas, held for each minute's pass), up to 3 questions a minute, counted from the items asked about in the last minute by the database's clock: best-effort, since a deleted item stops counting.
 When asking fails, the item has no model's estimate until it's asked again.
