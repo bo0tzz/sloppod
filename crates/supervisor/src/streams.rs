@@ -324,10 +324,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_port_with_nothing_listening_or_the_local_proxy_is_refused() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let e = port_stream(port).await.err().unwrap();
+        // A freed port can be taken by a test running alongside before it's dialled, so a port that
+        // answers is passed over for another freed one.
+        let mut refused = None;
+        for _ in 0..20 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener);
+            if let Err(e) = port_stream(port).await {
+                refused = Some(e);
+                break;
+            }
+        }
+        let e = refused.expect("every freed port was taken");
         assert!(e.contains("nothing is listening"), "{e}");
 
         let proxy = local_proxy_port().unwrap();
