@@ -863,6 +863,15 @@ pub mod api {
         pub utilization: Option<f64>,
         pub resets_at: Option<String>,
         pub status: QuotaStatus,
+        /// When the window started: its reset less its length, unless it started over before its reset.
+        #[serde(default)]
+        pub started_at: Option<String>,
+        /// How much of it would be used at its reset at the pace since it started: over 1 when it runs out before.
+        #[serde(default)]
+        pub projected: Option<f64>,
+        /// When it runs out at that pace, if that's before its reset.
+        #[serde(default)]
+        pub runs_out_at: Option<String>,
     }
 
     /// What sessions on endpoint models have spent, as the endpoints last said (#461): every key's, and their sum.
