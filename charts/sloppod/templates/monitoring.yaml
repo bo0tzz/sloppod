@@ -94,7 +94,7 @@ spec:
         - alert: SloppodSpendingWithoutCommits
           expr: |-
             label_move(
-              sum by (sloppod.session.id, sloppod.session.owner) (increase(claude_code.cost.usage{sloppod.session.kind=~"work|sub-session"}[{{ .idleSpend.window }}])) >= {{ .idleSpend.dollars }}
+              sum by (sloppod.session.id, sloppod.session.owner) (increase(claude_code.cost.usage{sloppod.session.kind=~"work|sub-session", sloppod.model!~"endpoint:.*"}[{{ .idleSpend.window }}])) >= {{ .idleSpend.dollars }}
                 unless on (sloppod.session.id) sum by (sloppod.session.id) (increase(claude_code.commit.count[{{ .idleSpend.window }}])) > 0,
               "sloppod.session.id", "session", "sloppod.session.owner", "owner"
             )

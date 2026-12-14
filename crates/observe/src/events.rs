@@ -1,7 +1,7 @@
 //! What only sloppod knows, as it happens (#487): turn-end judgements, proposals and their reviews, pull requests'
 //! checks and merges, sub-sessions' reports, and sessions parking, waking, restarting, waiting for room and growing
 //! their volumes, autopilot's pacing at each pass, and accounts' quota windows starting over and their limits starting
-//! and ending, requests from sessions the authorizer refused, and the runtime starting. Each is an OTel log event to where the deployment collects
+//! and ending, requests from sessions the authorizer refused, sessions' calls to sloppod's own tools, and the runtime starting. Each is an OTel log event to where the deployment collects
 //! logs, carrying the attributes of the session it's about (the same keys its agent's telemetry has), and a count in `sloppod.events` to where it collects
 //! metrics, by the event's name and its few-valued attributes. Postgres keeps proposals, reviews and transcripts
 //! already, so nothing here is stored twice.
@@ -357,6 +357,16 @@ pub fn egress_denied(host: &str, method: &str, path: &str, status: u16, reason: 
         .detail("sloppod.egress.reason", reason.trim().to_owned())
 }
 
+/// A call to one of sloppod's own MCP tools, `took` to answer: `ok`; `error` when the tool answered with an error (a
+/// refusal, a bad argument or a failure, which it doesn't tell apart); `unlisted` for a tool the session hasn't; or
+/// `no_session` when the session couldn't be read. Only the tool's name is kept, none of its arguments or answer.
+pub fn tool_called(tool: &str, outcome: &'static str, took: Duration) -> Event {
+    Event::new("sloppod.tool.called")
+        .label("sloppod.tool.name", tool.to_owned())
+        .label("sloppod.tool.outcome", outcome)
+        .took(chrono::Duration::from_std(took).unwrap_or_default())
+}
+
 /// Where events go: nowhere when the deployment collects neither logs nor metrics. Cheap to clone.
 #[derive(Clone, Default)]
 pub struct Events(Option<Arc<Sink>>);
@@ -637,6 +647,70 @@ mod tests {
         assert_eq!(judged.0["sloppod.prompt.judge"], "1a1a");
     }
 
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn a_tool_call_is_counted_by_tool_and_outcome_with_how_long_it_took(db: PgPool) {
+        let (session, _) = session_on_an_item(&db).await;
+        let metrics = InMemoryMetricExporter::default();
+        let meter_provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(metrics.clone()).build())
+            .build();
+        let events = Events::with(db, Arc::default(), None, Some(meter_provider.clone()));
+
+        for (tool, outcome) in [
+            ("set_status", "ok"),
+            ("set_status", "ok"),
+            ("ask_user", "error"),
+        ] {
+            events
+                .record(
+                    session,
+                    tool_called(tool, outcome, Duration::from_millis(1500)),
+                )
+                .await;
+        }
+        meter_provider.force_flush().unwrap();
+
+        let mut calls: Vec<(String, String, String, u64)> = counted(&metrics)
+            .into_iter()
+            .map(|(attributes, count)| {
+                assert_eq!(attributes["event.name"], "sloppod.tool.called");
+                (
+                    attributes["sloppod.agent"].clone(),
+                    attributes["sloppod.tool.name"].clone(),
+                    attributes["sloppod.tool.outcome"].clone(),
+                    count,
+                )
+            })
+            .collect();
+        calls.sort();
+        assert_eq!(
+            calls,
+            [
+                ("claude-code", "ask_user", "error", 1),
+                ("claude-code", "set_status", "ok", 2),
+            ]
+            .map(|(a, t, o, n)| (a.to_owned(), t.to_owned(), o.to_owned(), n))
+        );
+
+        let mut durations = Vec::new();
+        for resource in metrics.get_finished_metrics().unwrap() {
+            for scope in resource.scope_metrics() {
+                for metric in scope
+                    .metrics()
+                    .filter(|m| m.name() == "sloppod.event.duration")
+                {
+                    let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data()
+                    else {
+                        panic!("sloppod.event.duration isn't a histogram");
+                    };
+                    durations.extend(histogram.data_points().map(|p| (p.count(), p.sum())));
+                }
+            }
+        }
+        durations.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(durations, [(1, 1.5), (2, 3.0)]);
+    }
+
     #[test]
     fn a_runtime_start_carries_its_version_and_texts_and_a_denial_keeps_its_path_off_the_count() {
         let texts = Texts {
@@ -838,6 +912,7 @@ pub mod test_util {
             volume_grown(1, 2),
             fell_back("claude", id, id),
             egress_denied("example.com", "GET", "/x", 403, "no grant"),
+            tool_called("set_status", "ok", std::time::Duration::from_millis(40)),
         ] {
             events.record(session, event).await;
         }
