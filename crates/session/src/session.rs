@@ -6967,7 +6967,15 @@ impl Hub {
         let _transition = live.transition.lock().await;
         let (lock, row) = self.store.lock_egress(id).await?;
         match row {
-            Some(row) if holds(&row) => f(row, HeldEgress { id, _lock: lock }).await.map(Some),
+            Some(row) if holds(&row) => f(
+                row,
+                HeldEgress {
+                    id,
+                    _lock: StdMutex::new(lock),
+                },
+            )
+            .await
+            .map(Some),
             _ => Ok(None),
         }
     }
@@ -7099,7 +7107,8 @@ impl Hub {
 /// ([`Hub::while_so_held`]); it writes the session's egress through this.
 pub struct HeldEgress {
     id: Uuid,
-    _lock: crate::store::EgressLock,
+    // In a mutex only to be `Sync`, so a future that borrows it can be sent.
+    _lock: StdMutex<crate::store::EgressLock>,
 }
 
 impl HeldEgress {
