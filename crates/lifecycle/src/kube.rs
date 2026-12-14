@@ -307,7 +307,8 @@ mod tests {
         let access = KubeAccess::new(
             Settings {
                 levels: vec![("read".into(), "r".into())],
-                namespaces: vec!["a".into()],
+                namespaces: vec!["a".into(), "b".into()],
+                cluster: true,
                 ..Default::default()
             },
             None,

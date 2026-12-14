@@ -533,6 +533,9 @@ impl Settings {
 
 /// The capability's state in the runtime: its settings, and each level's ClusterRole as last read, which a watch keeps
 /// up to date.
+/// A cached token's session, and which of its ServiceAccounts it's for.
+type TokenKey = (String, Option<chrono::DateTime<chrono::Utc>>);
+
 pub struct KubeAccess {
     pub settings: Settings,
     levels: RwLock<BTreeMap<String, Result<LevelRules, String>>>,
@@ -540,9 +543,7 @@ pub struct KubeAccess {
     /// Each session's token for its ServiceAccount, and when to mint another: two minutes before it runs out.
     /// By session and which ServiceAccount of its, the time its oldest binding was recorded: a token of one deleted since is
     /// no good, whichever replica deleted it.
-    tokens: std::sync::Mutex<
-        BTreeMap<(String, Option<chrono::DateTime<chrono::Utc>>), (String, std::time::Instant)>,
-    >,
+    tokens: std::sync::Mutex<BTreeMap<TokenKey, (String, std::time::Instant)>>,
     /// Counts the changes to levels' rules, for the bindings to follow.
     changes: tokio::sync::watch::Sender<u64>,
 }
