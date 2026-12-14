@@ -256,8 +256,8 @@ pub mod capability {
     pub const WORK: &str = "work";
     /// An Anthropic-compatible endpoint a session's model is on (#461): `{credentials}`, the endpoint credential.
     pub const ENDPOINT: &str = "endpoint";
-    /// Starting sub-sessions of its own (ADR 27, #495). Every top-level session has it; a sub-session only when its
-    /// parent allowed it.
+    /// Starting sub-sessions of its own (ADR 27, #495). A top-level session has it when its owner turned it on; a
+    /// sub-session only when its parent allowed it.
     pub const SUBSESSIONS: &str = "subsessions";
     /// Searching and reading the histories of the owner's other sessions (ADR 2, #506), on the repositories the
     /// reading session itself holds. A session's own history needs no grant. Work sessions have it by default; a
