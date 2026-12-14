@@ -95,32 +95,36 @@ impl Reconciled {
     }
 }
 
-/// The sessions whose reconcile failed: how long the next try waits, and whether it's set.
+/// The sessions whose reconcile failed: how long the next try waits, and the try that's set, if one is. A timer whose
+/// try is no longer the one set (a reconcile worked meanwhile, and another failed) does nothing.
 static RETRYING: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<Uuid, (std::time::Duration, bool)>>,
+    std::sync::Mutex<std::collections::HashMap<Uuid, (std::time::Duration, Option<u64>)>>,
 > = std::sync::LazyLock::new(Default::default);
+static RETRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Tries a session's egress again, Kubernetes access and all, after one whose reconcile failed: once at a time per
 /// session, each try waiting longer, up to five minutes.
 pub fn retry(state: &AppState, id: Uuid) {
-    let wait = {
+    let (wait, this) = {
         let mut retrying = RETRYING.lock().expect("the kube retries");
         let (next, set) = retrying
             .entry(id)
-            .or_insert((std::time::Duration::from_secs(5), false));
-        if *set {
+            .or_insert((std::time::Duration::from_secs(5), None));
+        if set.is_some() {
             return;
         }
-        *set = true;
+        let this = RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *set = Some(this);
         let wait = *next;
         *next = (*next * 2).min(std::time::Duration::from_secs(300));
-        wait
+        (wait, this)
     };
     let state = state.clone();
     tokio::spawn(async move {
         tokio::time::sleep(wait).await;
-        if let Some((_, set)) = RETRYING.lock().expect("the kube retries").get_mut(&id) {
-            *set = false;
+        match RETRYING.lock().expect("the kube retries").get_mut(&id) {
+            Some((_, set)) if *set == Some(this) => *set = None,
+            _ => return,
         }
         if let Err(e) = crate::lifecycle::apply_egress(&state, id).await {
             tracing::warn!(session = %id, error = %e, "applying egress again after a failed Kubernetes reconcile");

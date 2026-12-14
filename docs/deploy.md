@@ -251,7 +251,8 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   The previous release still has the renamed definitions.
   A grant of the new built-in `branch` finds no definition of that name there (not tried).
   `20261214100311_kube_builtin` does the same for `kube`: an owner's own capability named `kube` becomes `kube-<the start of its id>`, with its grants, grant requests, their standing approvals and autopilot's starting grants, and leftover standing approvals and grants of `kube` that no definition owns are deleted.
-  `20261214115102_kube_approvals_any_case` deletes the standing approvals of requests for `Kube`, `KUBE` or any other case of it that the first one left, since approvals match without regard to case; the owner approves their renamed capability again.
+  `20261214115102_kube_approvals_any_case` deletes every standing approval of requests for `kube` in any case, since approvals match without regard to case: those `Kube` or `KUBE` left by the first, and those an owner made for the built-in `kube` on a release that ran #898 without it.
+  The owner approves again what they still want approved.
   A rollback keeps the new names, which the previous release reads as the owner's own capabilities, and the deleted rows stay gone.
   A grant of the built-in `kube` finds no definition of that name there: its RoleBindings stay until the release is rolled forward again, but its session loses the API server once the previous release rewrites its policy without the redirect (not tried).
 - **Rows the newer release wrote.**
