@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-/// The versions of the peer link this build speaks, oldest first.
+/// The versions of the peer link this build speaks, oldest first: for a change to its frames. A new `Call` needs none,
+/// since an owner on an older release refuses it as a call it doesn't know (`docs/deploy.md`, "What a roll leaves
+/// between releases").
 pub const VERSIONS: &[u32] = &[1];
 
 /// The name each replica's peer certificate is for, and the dialling replica checks: the replicas reach each other by

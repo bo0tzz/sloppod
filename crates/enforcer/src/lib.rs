@@ -61,7 +61,8 @@ pub struct Cilium {
     runtime_port: u16,
     cluster_domain: String,
     ca: Arc<Ca>,
-    /// The cluster's CA, which each kube listener's upstream checks the API server against: set by `install_kube`.
+    /// The cluster's CA, which each kube listener's upstream checks the API server against: set at startup, on
+    /// every replica, by `set_kube_ca`.
     kube_ca: std::sync::RwLock<String>,
     /// The longest a stream to the API server stays open, in seconds.
     kube_max_stream: std::sync::atomic::AtomicU32,

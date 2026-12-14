@@ -23,8 +23,48 @@ pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
         .max_connections(16)
         .connect(url)
         .await?;
-    MIGRATOR.run(&pool).await?;
+    migrate(&pool, MIGRATION_LOCK_TIMEOUT).await?;
     Ok(pool)
+}
+
+/// How long a migration's statement waits for a lock. During a roll the previous release still serves on this
+/// database (ADR 38), and a statement queued for a table's lock, like `alter table`'s, holds every later query on that
+/// table behind it, so a migration waiting on a long transaction would stall the serving replica's queries.
+const MIGRATION_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Runs [`MIGRATOR`], trying again while a statement gives up on its lock: each try's transaction rolls back and lets
+/// the queries behind it through. The other replicas starting wait the same way on the migrator's advisory lock. Each
+/// try has a connection of its own, closed after it, since a failed run can leave the advisory lock held on it.
+async fn migrate(pool: &PgPool, lock_timeout: std::time::Duration) -> anyhow::Result<()> {
+    use sqlx::Connection;
+    loop {
+        let mut conn = sqlx::PgConnection::connect_with(&pool.connect_options()).await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "set lock_timeout = {}",
+            lock_timeout.as_millis()
+        )))
+        .execute(&mut conn)
+        .await?;
+        // `run_direct` is `run` without the `Acquire` bound, which isn't general enough for a future that's spawned.
+        let result = MIGRATOR.run_direct(None, &mut conn, false).await;
+        let _ = conn.close().await;
+        match result {
+            Err(e) if gave_up_on_a_lock(&e) => {
+                tracing::warn!(error = %e, "a migration waited too long for a lock; trying again");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            result => return Ok(result?),
+        }
+    }
+}
+
+fn gave_up_on_a_lock(e: &sqlx::migrate::MigrateError) -> bool {
+    use sqlx::migrate::MigrateError;
+    let (MigrateError::Execute(e) | MigrateError::ExecuteMigration(e, _)) = e else {
+        return false;
+    };
+    // lock_not_available
+    e.as_database_error().and_then(|d| d.code()).as_deref() == Some("55P03")
 }
 
 #[cfg(test)]
@@ -88,6 +128,23 @@ mod migration_tests {
         // `drop` in `alter table`, with what it drops. Dropping a constraint, a default or NOT NULL only loosens.
         let drop = Regex::new(r"\bdrop\s+(column\s+)?(?:if\s+exists\s+)?([a-z_]+)").unwrap();
         let retype = Regex::new(r"\balter\s+(?:column\s+)?\S+\s+(?:set\s+data\s+)?type\b").unwrap();
+        // A unique index on a table the same migration creates is part of the new shape; on an existing table it
+        // refuses writes the previous release makes, like a constraint.
+        let create_table =
+            Regex::new(r#"\bcreate\s+table\s+(?:if\s+not\s+exists\s+)?([a-z_."]+)"#).unwrap();
+        let unique_index =
+            Regex::new(r#"\bcreate\s+unique\s+index\b[^;]*?\son\s+(?:only\s+)?([a-z_."]+)"#)
+                .unwrap();
+        let created: Vec<&str> = create_table
+            .captures_iter(&sql)
+            .map(|c| c.get(1).unwrap().as_str())
+            .collect();
+        if unique_index
+            .captures_iter(&sql)
+            .any(|c| !created.contains(&c.get(1).unwrap().as_str()))
+        {
+            note("adds a unique index to an existing table");
+        }
         for statement in sql.split(';') {
             if drop_table.is_match(statement) {
                 note("drops a table");
@@ -176,6 +233,10 @@ mod migration_tests {
             "alter table t drop constraint t_a, drop if exists b;",
             "alter table t alter column a type bigint;",
             "alter table t alter a set data type bigint;",
+            // #812's, on `session_grants`, which was there before it.
+            "create unique index if not exists session_grants_one_host on session_grants (session_id, (params->>'host'))\n    where capability = 'host';",
+            "create unique index concurrently t_a on only t (lower(a));",
+            "create table u (a text); create unique index t_a on t (a);",
         ] {
             assert!(!contractions(sql).is_empty(), "{sql}");
         }
@@ -188,6 +249,8 @@ mod migration_tests {
             "alter table t add column kind text not null default 'rename';",
             "insert into t (a) values ('-- drop table t; rename');",
             "-- this doesn't drop column a or rename anything\nalter table t add column c int;",
+            "create table t (a text); create unique index t_a on t (a);",
+            "create table if not exists t (a text);\ncreate unique index t_a on t (a) where a is not null;",
         ] {
             assert!(contractions(sql).is_empty(), "{sql}");
         }
@@ -238,6 +301,29 @@ mod migration_tests {
         .await
         .unwrap();
         MIGRATOR.run(&db).await.expect("starts on the newer schema");
+    }
+
+    /// A migration that can't get its lock gives up and tries again, rather than queueing every query behind it while
+    /// the previous release serves.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_migration_gives_up_on_a_lock_and_tries_again(db: sqlx::PgPool) {
+        let mut holder = db.begin().await.unwrap();
+        sqlx::query("lock table _sqlx_migrations in access exclusive mode")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let migrating = tokio::spawn({
+            let db = db.clone();
+            async move { super::migrate(&db, std::time::Duration::from_millis(100)).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!migrating.is_finished(), "it waits while the lock is held");
+        holder.rollback().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), migrating)
+            .await
+            .expect("it gets the lock once it's free")
+            .unwrap()
+            .unwrap();
     }
 
     /// The migration that made `branch` a built-in renames an owner's own `branch` to a name that's free for them, and
@@ -1091,7 +1177,8 @@ pub async fn claim_purges(
 /// Records that a purge removed everything of the session, its volume's disk use with it, in one update (#455).
 pub async fn finish_purge(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
     sqlx::query(
-        "update sessions set purged_at = now(), disk_used = null, disk_size = null, disk_seen_at = null where id = $1",
+        "with attached as (delete from session_attached_accounts where session_id = $1::text) \
+         update sessions set purged_at = now(), disk_used = null, disk_size = null, disk_seen_at = null where id = $1",
     )
         .bind(id)
         .execute(db)
