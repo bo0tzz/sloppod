@@ -1316,7 +1316,7 @@ async fn list_grants_text(state: &AppState, session: Uuid) -> Result<String, Str
                 _ => crate::grants::requestable_lines(
                     &state.db,
                     &state.credentials,
-                    &state.config.direct_hosts,
+                    &sloppod_observe::config::PACKAGE_HOSTS,
                     &state.kube_access,
                     &row.context(),
                 )

@@ -3,7 +3,14 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-const DEFAULT_DIRECT_HOSTS: &str = "static.rust-lang.org,sh.rustup.rs,index.crates.io,static.crates.io,crates.io,\
+/// The hosts a session holding `packages` reaches directly, without the authorizer (ADR 11): language package
+/// registries and toolchain downloads, GitHub's release and raw hosts, and the public container and chart registries
+/// with the hosts their downloads redirect to. A `*` matches within one DNS label, and a leading `**.` any number of
+/// labels. Hosts beyond these are the users' own, kept in the database (#95).
+pub static PACKAGE_HOSTS: std::sync::LazyLock<Vec<String>> =
+    std::sync::LazyLock::new(|| PACKAGE_HOSTS_LIST.split(',').map(str::to_owned).collect());
+
+const PACKAGE_HOSTS_LIST: &str = "static.rust-lang.org,sh.rustup.rs,index.crates.io,static.crates.io,crates.io,\
 objects.githubusercontent.com,release-assets.githubusercontent.com,raw.githubusercontent.com,codeload.github.com,\
 registry.npmjs.org,nodejs.org,pypi.org,files.pythonhosted.org,mise.jdx.dev,mise-versions.jdx.dev,\
 dl.k8s.io,get.helm.sh,proxy.golang.org,sum.golang.org,storage.googleapis.com,dl.google.com,go.dev,golang.org,\
@@ -329,10 +336,6 @@ pub struct Config {
     /// The version this runtime was released as, e.g. `0.1.2`, or `0.1.2-main.153` for a build of main.
     #[arg(long, env = "SLOPPOD_VERSION")]
     pub version: Option<String>,
-
-    /// Hosts sessions may reach directly, without the authorizer (package registries).
-    #[arg(long, env = "SLOPPOD_DIRECT_HOSTS", value_delimiter = ',', default_value = DEFAULT_DIRECT_HOSTS)]
-    pub direct_hosts: Vec<String>,
 
     #[arg(long, env = "SLOPPOD_UI_DIR", default_value = "/usr/share/sloppod/ui")]
     pub ui_dir: PathBuf,

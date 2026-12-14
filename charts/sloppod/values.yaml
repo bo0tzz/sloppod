@@ -59,13 +59,6 @@ session:
   # it has to exist already. All sessions share the one class, so none preempts another, which room-making relies on.
   # Running session pods keep the class they were placed with: park live sessions before changing it (docs/deploy.md).
   priorityClassName: ""
-  # Hosts sessions may reach without the authorizer, e.g. package registries. Empty keeps the built-in list
-  # (`DEFAULT_DIRECT_HOSTS` in crates/observe/src/config.rs): language package registries and toolchain downloads,
-  # GitHub's release and raw hosts, and the public container and chart registries (ghcr.io, registry.k8s.io, gcr.io,
-  # quay.io, Docker Hub, public ECR, factory.talos.dev, artifacthub.io) with the hosts their downloads redirect to.
-  # A `*` matches within one DNS label, e.g. `productionresultssa*.blob.core.windows.net`, and a leading `**.` any
-  # number of labels.
-  directHosts: []
 
 # Postgres connection URI, from an existing Secret (e.g. CloudNativePG's `<cluster>-app`, key `uri`).
 database:

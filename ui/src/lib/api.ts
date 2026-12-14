@@ -340,7 +340,12 @@ export type NewSession = {
   work_item?: string;
   /** Images sent with the first message; with any, `prompt` may be empty. */
   images?: Attachment[];
+  /** Files uploaded for the first message (`api.uploadFile` without a session), by id; with any, `prompt` may be empty. */
+  uploads?: string[];
 };
+
+/** A file uploaded for a message to link to, and where it will be in the session's pod. */
+export type Upload = { id: string; name: string; path: string; mimeType: string; size: number };
 
 /** One grant of a starting set: a built-in offered, `repo` with its repository, or one of the user's own capabilities by name. */
 export type StartingGrant = {
@@ -873,7 +878,7 @@ export type OwnerHost = {
   added_at: string;
 };
 
-/** The hosts sessions reach directly besides their own `host` grants: the deployment's package hosts, which sessions
+/** The hosts sessions reach directly besides their own `host` grants: the built-in package hosts, which sessions
  * with `packages` reach, and the user's own, which all their sessions reach. */
 export type DirectHosts = { packages: string[]; own: OwnerHost[] };
 
@@ -1175,6 +1180,41 @@ async function imageLink(url: string): Promise<Blob | null> {
   return response.blob();
 }
 
+/**
+ * Uploads a file to a session, or for the first message of one about to start (`session` null). Through
+ * XMLHttpRequest, since fetch doesn't report how much of a body is sent.
+ */
+function uploadFile(
+  session: string | null,
+  file: File,
+  onProgress?: (sent: number) => void,
+  signal?: AbortSignal,
+): Promise<Upload> {
+  const path = session ? `/sessions/${encodeURIComponent(session)}/uploads` : '/uploads';
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open('POST', `/api/v1${path}?name=${encodeURIComponent(file.name)}`);
+    request.setRequestHeader('content-type', file.type || 'application/octet-stream');
+    request.upload.onprogress = (event) => onProgress?.(event.loaded);
+    request.onerror = () => reject(new Error("the upload didn't get through"));
+    request.onabort = () => reject(new Error('the upload was cancelled'));
+    signal?.addEventListener('abort', () => request.abort(), { once: true });
+    request.onload = () => {
+      if (request.status >= 200 && request.status < 300) {
+        try {
+          resolve(JSON.parse(request.responseText) as Upload);
+        } catch {
+          reject(new Error("the runtime's answer wasn't an upload"));
+        }
+        return;
+      }
+      const response = new Response(request.responseText, { status: request.status, statusText: request.statusText });
+      failure(response).then(reject, reject);
+    };
+    request.send(file);
+  });
+}
+
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   const response = await fetch(`/api/v1${path}`, {
     method,
@@ -1193,6 +1233,7 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 
 export const api = {
   imageLink,
+  uploadFile,
   listSessions: () => call<Session[]>('GET', '/sessions'),
   /** The user is here now; says when their visit before this one ended. */
   seen: () => call<{ last_visit: string | null }>('POST', '/me/seen', {}),

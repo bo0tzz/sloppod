@@ -287,7 +287,7 @@ pub fn egress_spec(
     }
 }
 
-/// The hosts a session reaches directly, as they are now (ADR 11): the deployment's package hosts with `packages`,
+/// The hosts a session reaches directly, as they are now (ADR 11): the built-in package hosts with `packages`,
 /// the hosts its owner lets all their sessions reach, and its own `host` grants'. What its pod's egress allows, and
 /// what its checks reach as the pod would.
 pub async fn direct_hosts(
@@ -301,7 +301,7 @@ pub async fn direct_hosts(
         .collect();
     Ok(crate::grants::direct_hosts(
         session,
-        &state.config.direct_hosts,
+        &sloppod_observe::config::PACKAGE_HOSTS,
         &owner,
         &reserved_hosts(state),
     ))

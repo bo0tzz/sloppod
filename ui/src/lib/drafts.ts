@@ -5,11 +5,12 @@
  * helps: when it's full, denied or missing, everything works as before, without surviving a reload.
  */
 
+import type { Upload } from './api.ts';
 import type { Attachment } from './images.ts';
 import { readStored as read, writeStored as write } from './storage.ts';
 
-/** A message the user sent: its id, its text and any images. */
-export type Outgoing = { id: string; text: string; images?: Attachment[] };
+/** A message the user sent: its id, its text, any images, and any files uploaded for it to link to. */
+export type Outgoing = { id: string; text: string; images?: Attachment[]; files?: Upload[] };
 
 const draftKey = (session: string) => `sloppod.draft.${session}`;
 const unconfirmedKey = (session: string) => `sloppod.unconfirmed.${session}`;

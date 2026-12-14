@@ -126,10 +126,6 @@ spec:
             - name: SLOPPOD_SESSION_PRIORITY_CLASS
               value: {{ . | quote }}
             {{- end }}
-            {{- with .Values.session.directHosts }}
-            - name: SLOPPOD_DIRECT_HOSTS
-              value: {{ join "," . | quote }}
-            {{- end }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:

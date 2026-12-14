@@ -526,7 +526,7 @@ fn is_reserved(reserved: &[String], host: &str) -> bool {
     })
 }
 
-/// The hosts a session reaches directly (ADR 11): the deployment's package hosts (`deployment`) when it holds a
+/// The hosts a session reaches directly (ADR 11): the built-in package hosts (`deployment`) when it holds a
 /// grant with an egress part (`packages`), its owner's hosts for all their sessions (`owner`), and the host of each
 /// of its `host` grants. None a request policy handles (`reserved`) is among them, whatever was stored: those go
 /// through the authorizer.
