@@ -284,6 +284,7 @@ pub fn egress_spec(
         linked_hosts,
         kube: false,
         kube_epoch: String::new(),
+        web_read: crate::capabilities::holds(&session.context(), &crate::capabilities::Part::Web),
     }
 }
 

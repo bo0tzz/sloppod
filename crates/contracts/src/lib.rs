@@ -246,6 +246,9 @@ pub mod capability {
     pub const GITHUB: &str = "github";
     /// Package registries and tool downloads, reached directly.
     pub const PACKAGES: &str = "packages";
+    /// Reading the web (ADR 11): `GET` and `HEAD` to any public host through the session's listener, with no
+    /// credential of sloppod's.
+    pub const WEB_READ: &str = "web:read";
     /// Long-term memory (memini).
     pub const MEMORY: &str = "memory";
     /// Library documentation through a docs MCP server (Context7).
@@ -823,6 +826,10 @@ pub struct EgressSpec {
     /// before can't carry on through the listener written for what it has now.
     #[serde(default)]
     pub kube_epoch: String,
+    /// The session holds `web:read` (ADR 11): it may look up any name, and every address outside the cluster on
+    /// ports 443 and 80 goes through its listener.
+    #[serde(default)]
+    pub web_read: bool,
 }
 
 /// Applies egress to the data plane, e.g. Cilium (ADR 11).

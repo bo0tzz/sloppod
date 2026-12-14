@@ -4571,6 +4571,7 @@ fn egress_spec(row: &SessionRow) -> sloppod_contracts::EgressSpec {
         linked_hosts: Vec::new(),
         kube: false,
         kube_epoch: String::new(),
+        web_read: false,
     }
 }
 

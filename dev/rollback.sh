@@ -226,6 +226,8 @@ if [[ -z $to ]]; then
   # A new session may hold it already.
   get "sessions/$id" | jq -e '[.grants[].capability] | index("github")' >/dev/null ||
     post "sessions/$id/grants" '{"capability": "github"}' >/dev/null
+  get "sessions/$id" | jq -e '[.grants[].capability] | index("packages")' >/dev/null ||
+    post "sessions/$id/grants" '{"capability": "packages"}' >/dev/null
   curl_github='host=github.com; curl -sS -X POST -w " status=%{http_code}" --retry 10 --retry-delay 3 --retry-all-errors --max-time 15 "https://$host/e2e/repo"; echo " exit=$?"'
   egress() {
     "$ctlbin" wait "$id" --timeout 300 || return
@@ -234,6 +236,17 @@ if [[ -z $to ]]; then
     # The github policy's refusal, not the generic one a listener that names no session gets.
     grep -q 'status=403' <<<"$out" && grep -q 'POST /e2e/repo on github.com is refused' <<<"$out"
   }
+  # A direct host (`packages`) through the supervisor's HTTPS proxy: after the rollback the earlier release sends its 443
+  # straight to the registry, which the newer supervisor must still reach in TLS, never in plain.
+  # The session's pod isn't restarted by the rollback, so it still runs the newer image.
+  curl_direct='echo "proxy=$HTTPS_PROXY"; host=registry.npmjs.org; curl -sS -o /dev/null -w "status=%{http_code}" --retry 5 --retry-delay 3 --retry-all-errors --max-time 15 "https://$host/"; echo " exit=$?"'
+  direct() {
+    "$ctlbin" wait "$id" --timeout 300 || return
+    out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'direct {result}' "$(bash_tool "$curl_direct")")" --allow) || return
+    echo "$out" | tail -3
+    # The newer supervisor's proxy, in the pod the newer release started: an earlier image sets no HTTPS_PROXY.
+    grep -q 'proxy=http://127.0.0.1:7812' <<<"$out" && grep -q 'status=200' <<<"$out"
+  }
   answers() {
     "$ctlbin" wait "$id" --timeout 300 || return
     out=$(timeout 600 "$ctlbin" prompt "$id" "$(script "$1 {prompts}")" --allow) || return
@@ -241,6 +254,7 @@ if [[ -z $to ]]; then
     grep -Eq "$1 [0-9]+" <<<"$out"
   }
   egress || fail "the authorizer didn't decide the session's request on the newer release"
+  direct || fail "a direct host didn't answer on the newer release"
 fi
 
 if [[ ${SLOPPOD_ROLLBACK_FORGET_MIGRATIONS:-} == 1 ]]; then
@@ -277,6 +291,9 @@ if [[ -n $id ]]; then
 
   step "and its egress is answered by the authorizer"
   egress || fail "the authorizer didn't decide the session's request after the rollback"
+
+  step "and a direct host still answers, in TLS"
+  direct || fail "a direct host didn't answer after the rollback"
 fi
 
 step "roll forward again"

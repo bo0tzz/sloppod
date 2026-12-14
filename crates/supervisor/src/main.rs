@@ -2,6 +2,7 @@
 //! agent's ACP stdio over the link.
 
 mod checkouts;
+mod connect;
 mod endpoints;
 mod git_identity;
 mod guard;
@@ -66,6 +67,10 @@ struct Args {
     /// Exit successfully only if the runtime was heard from recently; for the liveness probe.
     #[arg(long)]
     check: bool,
+
+    /// The pod's HTTPS proxy and its CA (ADR 11), made at startup.
+    #[arg(skip)]
+    connect: connect::Started,
 }
 
 enum Ending {
@@ -191,6 +196,7 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+    args.connect = connect::start().await;
     let mut terminate = signal(SignalKind::terminate())?;
     keep_linked(&args, &mut terminate).await
 }
@@ -1333,10 +1339,17 @@ async fn prepare(
 
     write_runtime_info(args, launch.runtime_build.as_deref());
 
-    if let Some(ca) = &launch.ca_pem {
+    // The runtime's CA, for its listener, and the pod's, for the HTTPS proxy.
+    args.connect.trust(launch.ca_pem.as_deref());
+    let cas: Vec<&str> = [launch.ca_pem.as_deref(), args.connect.ca_pem.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    if !cas.is_empty() {
         let dir = args.workdir.join(".sloppod");
         let ca_file = dir.join("ca.crt");
         let bundle_file = dir.join("ca-bundle.crt");
+        let ca = cas.join("\n");
         write_file(&ca_file, ca.as_bytes())?;
         let mut bundle = std::fs::read(SYSTEM_BUNDLE).unwrap_or_default();
         bundle.push(b'\n');
@@ -1350,6 +1363,8 @@ async fn prepare(
             "GIT_SSL_CAINFO",
             "REQUESTS_CA_BUNDLE",
             "CARGO_HTTP_CAINFO",
+            "PIP_CERT",
+            "npm_config_cafile",
         ] {
             env.push((var.into(), bundle.clone()));
         }
@@ -1363,6 +1378,9 @@ async fn prepare(
         && let Err(e) = kube::write_in_cluster(Path::new(kube::IN_CLUSTER), ca, namespace)
     {
         tracing::warn!(error = %e, "writing the in-cluster Kubernetes files");
+    }
+    if args.connect.proxied {
+        env.extend(connect::proxy_env());
     }
     env.extend(launch.env.iter().cloned());
 
@@ -2994,6 +3012,7 @@ mod redirect_tests {
             workdir: std::env::temp_dir(),
             check: false,
             runtime: linked::Runtime::new(service),
+            connect: connect::Started::default(),
         }
     }
 

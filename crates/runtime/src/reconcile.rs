@@ -479,6 +479,7 @@ mod tests {
                         linked_hosts: Vec::new(),
                         kube: false,
                         kube_epoch: String::new(),
+                        web_read: false,
                     })
                 })
                 .await

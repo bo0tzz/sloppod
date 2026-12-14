@@ -20,6 +20,9 @@ use crate::tls::Ca;
 /// The shared CiliumEnvoyConfig: the upstream and authorizer clusters, and the listeners' certificate.
 const SHARED: &str = "sloppod-egress";
 const CERT: &str = "sloppod-egress-cert";
+/// The shared clusters requests go on to their original destination by: over TLS, and as they came (port 80).
+const UPSTREAM: &str = "sloppod-upstream";
+const PLAIN_UPSTREAM: &str = "sloppod-upstream-plain";
 
 /// The status Envoy refuses a request with when it couldn't ask the authorizer, before its listener rewrites that to a
 /// 503 that says so. The authorizer never decides with it, so the rewrite can't catch one of its own refusals.
@@ -62,6 +65,8 @@ pub struct Cilium {
     kube_ca: std::sync::RwLock<String>,
     /// The longest a stream to the API server stays open, in seconds.
     kube_max_stream: std::sync::atomic::AtomicU32,
+    /// The names the shared certificate covers, once this replica has written or read it.
+    shared_names: std::sync::RwLock<Vec<String>>,
 }
 
 fn api(client: &kube::Client, namespace: &str, kind: &str, plural: &str) -> Api<DynamicObject> {
@@ -101,6 +106,7 @@ impl Cilium {
             ca,
             kube_ca: Default::default(),
             kube_max_stream: std::sync::atomic::AtomicU32::new(600),
+            shared_names: Default::default(),
         }
     }
 
@@ -111,14 +117,15 @@ impl Cilium {
     /// The write is conditional on the config being as it was read just before (ADR 38): created only if it isn't
     /// there, replaced only at the version read. Says `false`, writing nothing, when another write came in between, so
     /// a write that lingered on the API server can't land over a newer one.
-    pub async fn install_listener(
-        &self,
-        hosts: &[String],
-        authz: &Authz,
-        trusted_ca: &str,
-    ) -> anyhow::Result<bool> {
+    /// The certificate covers the hosts [`Cilium::share`] was given.
+    pub async fn install_listener(&self, authz: &Authz, trusted_ca: &str) -> anyhow::Result<bool> {
         let current = self.envoy_configs.get_opt(SHARED).await?;
-        let (cert, key) = self.ca.issue(hosts)?;
+        let names = self.shared_names.read().expect("the shared names").clone();
+        anyhow::ensure!(
+            !names.is_empty(),
+            "the shared certificate's hosts weren't set"
+        );
+        let (cert, key) = self.ca.issue(&names)?;
         let mut config = shared_config(&self.namespace, &cert, &key, authz, trusted_ca);
         let written = match current.and_then(|c| c.metadata.resource_version) {
             Some(version) => {
@@ -147,6 +154,22 @@ impl Cilium {
         }
     }
 
+    /// Sets what the shared certificate covers, on every replica alike, before the listener is written or a session's
+    /// egress applied: `hosts`, the request policies', and `direct`, the built-in package hosts, as far as a
+    /// certificate can name them ([`cert_name`]).
+    pub fn share(&self, hosts: &[String], direct: &[String]) {
+        *self.shared_names.write().expect("the shared names") =
+            cert_names(hosts.iter().chain(direct));
+    }
+
+    /// Whether the shared certificate covers every one of `hosts`.
+    fn shared_covers(&self, hosts: &[String]) -> bool {
+        let names = self.shared_names.read().expect("the shared names");
+        hosts
+            .iter()
+            .all(|host| cert_name(host).is_none_or(|name| names.contains(&name)))
+    }
+
     /// Whether the shared config is there, as another replica wrote it.
     pub async fn has_listener(&self) -> anyhow::Result<bool> {
         Ok(self.envoy_configs.get_opt(SHARED).await?.is_some())
@@ -165,10 +188,25 @@ fn authz_service(namespace: &str) -> Value {
 }
 
 /// The HTTP side of a session's listener: paths normalised, every request authorized by the runtime with the
-/// session named in `context_extensions`, then sent on to its original destination.
-fn connection_manager(namespace: &str, session_id: &str) -> Value {
+/// session named in `context_extensions`, then sent on to its original destination. A `plain` one is plain HTTP on
+/// port 80, sent on as it came: nothing ties its `Host` to where it goes, so its `context_extensions` say so, and the
+/// authorizer gives it only `web:read`'s rule.
+fn connection_manager(namespace: &str, session_id: &str, plain: bool) -> Value {
     let mut authz_check_service = authz_service(namespace);
     authz_check_service["timeout"] = json!("10s");
+    let (route_name, upstream, extensions) = if plain {
+        (
+            format!("{}-plain", listener_name(session_id)),
+            PLAIN_UPSTREAM,
+            json!({"session": session_id, "plain": "true"}),
+        )
+    } else {
+        (
+            listener_name(session_id),
+            UPSTREAM,
+            json!({"session": session_id}),
+        )
+    };
     json!({
         "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
         "stat_prefix": listener_name(session_id),
@@ -194,20 +232,20 @@ fn connection_manager(namespace: &str, session_id: &str) -> Value {
             },
         }],
         "route_config": {
-            "name": listener_name(session_id),
+            "name": route_name,
             "virtual_hosts": [{
                 "name": "all",
                 "domains": ["*"],
                 "routes": [{
                     "match": {"prefix": "/"},
-                    "route": {"cluster": shared(namespace, "sloppod-upstream"), "timeout": "0s"},
+                    "route": {"cluster": shared(namespace, upstream), "timeout": "0s"},
                 }],
                 // Which session this is: the listener is the session's own, chosen by Cilium from the session's
                 // policy, so the pod can't pick another.
                 "typed_per_filter_config": {
                     "envoy.filters.http.ext_authz": {
                         "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute",
-                        "check_settings": {"context_extensions": {"session": session_id}},
+                        "check_settings": {"context_extensions": extensions},
                     },
                 },
             }],
@@ -256,22 +294,39 @@ fn connection_manager(namespace: &str, session_id: &str) -> Value {
     })
 }
 
-/// A CiliumEnvoyConfig with one listener, `session_id`'s, labelled `labels`: plain HTTP, or terminating TLS with
-/// `transport_socket`.
-fn listener_config(
-    namespace: &str,
-    session_id: &str,
-    labels: Value,
-    transport_socket: Option<Value>,
-) -> Value {
+/// A filter chain of `manager`: plain HTTP, or terminating TLS with `transport_socket`, for the connections `matching`
+/// (all, without it).
+fn chain(manager: Value, transport_socket: Option<Value>, matching: Option<Value>) -> Value {
     let mut chain = json!({
         "filters": [{
             "name": "envoy.filters.network.http_connection_manager",
-            "typed_config": connection_manager(namespace, session_id),
+            "typed_config": manager,
         }],
     });
     if let Some(socket) = transport_socket {
         chain["transport_socket"] = socket;
+    }
+    if let Some(matching) = matching {
+        chain["filter_chain_match"] = matching;
+    }
+    chain
+}
+
+/// A CiliumEnvoyConfig with one listener, `session_id`'s, labelled `labels`, with `chains`, told apart by
+/// `listener_filters`.
+fn listener_config(
+    session_id: &str,
+    labels: Value,
+    chains: Vec<Value>,
+    listener_filters: Option<Value>,
+) -> Value {
+    let mut listener = json!({
+        "@type": "type.googleapis.com/envoy.config.listener.v3.Listener",
+        "name": listener_name(session_id),
+        "filter_chains": chains,
+    });
+    if let Some(filters) = listener_filters {
+        listener["listener_filters"] = filters;
     }
     json!({
         "apiVersion": "cilium.io/v2",
@@ -282,17 +337,19 @@ fn listener_config(
             // Upstream connections come from Envoy itself, as in the ADR 11 spike.
             "annotations": {"cec.cilium.io/use-original-source-address": "false"},
         },
-        "spec": {"resources": [{
-            "@type": "type.googleapis.com/envoy.config.listener.v3.Listener",
-            "name": listener_name(session_id),
-            "filter_chains": [chain],
-        }]},
+        "spec": {"resources": [listener]},
     })
 }
 
-/// A session's CiliumEnvoyConfig: one listener, terminating TLS with the shared certificate, or with `own`, a
-/// certificate of the session's own as (cert, key) PEM, for a session the shared one doesn't cover all the hosts of:
-/// those of links the user sent it (#507).
+/// A session's CiliumEnvoyConfig: one listener, with a chain for each way a session's connections arrive (ADR 11,
+/// 2026-12-05), told apart by the TLS inspector:
+/// - plain HTTP to port 443, which nothing of the pod's sends (the supervisor's proxy speaks TLS to the listener): sent on
+///   over TLS to the original destination, which has to prove it's the request's host before the request leaves;
+/// - plain HTTP to port 80: sent on as it came, and marked `plain` for the authorizer;
+/// - TLS to 443, from clients that ignore the proxy (matched on the port too: Envoy picks by port before transport, so
+///   a chain without one is never tried for 443): terminated with the shared certificate, or with `own`, a certificate of
+///   the session's own as (cert, key) PEM, for a session the shared one doesn't cover all the hosts of (links the
+///   user sent it, #507, or direct hosts of its own), then sent on as the first.
 fn session_config(namespace: &str, session_id: &str, own: Option<(String, String)>) -> Value {
     let certificate = match &own {
         Some(_) => format!("{namespace}/{}/{CERT}", listener_name(session_id)),
@@ -308,11 +365,37 @@ fn session_config(namespace: &str, session_id: &str, own: Option<(String, String
             },
         },
     });
+    let plain_to =
+        |port: u16| json!({"destination_port": port, "transport_protocol": "raw_buffer"});
+    let chains = vec![
+        chain(
+            connection_manager(namespace, session_id, false),
+            None,
+            Some(plain_to(443)),
+        ),
+        chain(
+            connection_manager(namespace, session_id, true),
+            None,
+            Some(plain_to(80)),
+        ),
+        chain(
+            connection_manager(namespace, session_id, false),
+            Some(tls),
+            Some(json!({"destination_port": 443, "transport_protocol": "tls"})),
+        ),
+    ];
+    // Cilium appends its own `cilium.bpf_metadata` after these.
+    let inspector = json!([{
+        "name": "envoy.filters.listener.tls_inspector",
+        "typed_config": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector",
+        },
+    }]);
     let mut config = listener_config(
-        namespace,
         session_id,
         json!({"sloppod.dev/session": session_id}),
-        Some(tls),
+        chains,
+        Some(inspector),
     );
     if let Some((cert, key)) = own {
         config["spec"]["resources"]
@@ -368,7 +451,7 @@ fn shared_config(namespace: &str, cert: &str, key: &str, authz: &Authz, trusted_
             certificate_secret(cert, key),
             {
                 "@type": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
-                "name": "sloppod-upstream",
+                "name": UPSTREAM,
                 "type": "ORIGINAL_DST",
                 "connect_timeout": "10s",
                 "lb_policy": "CLUSTER_PROVIDED",
@@ -387,6 +470,19 @@ fn shared_config(namespace: &str, cert: &str, key: &str, authz: &Authz, trusted_
                         // One context serves every upstream, and its session cache isn't keyed by SNI: a resumed
                         // session can carry another host's certificate, which then fails the SAN check.
                         "max_session_keys": 0,
+                    },
+                },
+            },
+            {
+                "@type": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+                "name": PLAIN_UPSTREAM,
+                "type": "ORIGINAL_DST",
+                "connect_timeout": "10s",
+                "lb_policy": "CLUSTER_PROVIDED",
+                "typed_extension_protocol_options": {
+                    "envoy.extensions.upstreams.http.v3.HttpProtocolOptions": {
+                        "@type": "type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions",
+                        "explicit_http_config": {"http_protocol_options": {}},
                     },
                 },
             },
@@ -412,6 +508,28 @@ pub fn policy_name(session_id: &str) -> String {
     format!("sloppod-session-{session_id}")
 }
 
+/// The name a certificate covers `host` by, if one can: the host itself, or for a pattern, the wildcard of the domain
+/// its first label's `*` is in (`productionresultssa*.blob.core.windows.net` and `**.github.io` by
+/// `*.blob.core.windows.net` and `*.github.io`). That's wider than the pattern, but the certificate decides nothing:
+/// the authorizer does. A certificate can't name the names deeper than one label under `**.`, nor a pattern with a
+/// `*` further in.
+pub fn cert_name(host: &str) -> Option<String> {
+    let host = host.to_ascii_lowercase();
+    let (first, parent) = host.split_once('.')?;
+    if !first.contains('*') {
+        return (!parent.contains('*')).then_some(host);
+    }
+    (!parent.contains('*') && parent.contains('.')).then(|| format!("*.{parent}"))
+}
+
+/// The names a certificate covers `hosts` by, each once.
+fn cert_names<'a>(hosts: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let mut names: Vec<String> = hosts.filter_map(|h| cert_name(h)).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// A Cilium `toFQDNs` selector; hosts with a `*` are patterns.
 fn fqdn_selector(host: &str) -> Value {
     if host.contains('*') {
@@ -421,10 +539,55 @@ fn fqdn_selector(host: &str) -> Value {
     }
 }
 
-/// Names a session may look up: the hosts it may reach, and in-cluster names, which cluster DNS answers itself. The
+/// A session's egress rules but its link to the runtime (ADR 11): DNS for the names it may look up; port 443 of every
+/// host it reaches redirected to its listener, direct hosts too, since the pod's proxy sends them plain HTTP; port 80
+/// of its direct hosts straight out; and with `web:read`, any name looked up and every address outside the cluster on
+/// ports 443 and 80 through its listener, port 80 of the direct hosts included. `world` rather than `toFQDNs` `*`, so
+/// resolved addresses don't each become an identity.
+fn egress_rules(egress: &EgressSpec, cluster_domain: &str) -> Vec<Value> {
+    let fqdns = |hosts: &[String]| hosts.iter().map(|h| fqdn_selector(h)).collect::<Vec<_>>();
+    let port = |port: &str| json!({"port": port, "protocol": "TCP"});
+    let redirected =
+        |ports: Vec<Value>| json!([{"ports": ports, "listener": redirect(&egress.session_id)}]);
+    let mut rules = vec![
+        json!({
+            "toEndpoints": [{"matchLabels": {"k8s:io.kubernetes.pod.namespace": "kube-system", "k8s-app": "kube-dns"}}],
+            "toPorts": [{"ports": [{"port": "53", "protocol": "ANY"}], "rules": {"dns": dns_rules(egress, cluster_domain)}}],
+        }),
+        json!({
+            "toFQDNs": fqdns(&[
+                egress.intercepted_hosts.as_slice(),
+                &egress.direct_hosts,
+                &egress.linked_hosts,
+            ].concat()),
+            "toPorts": redirected(vec![port("443")]),
+        }),
+    ];
+    if egress.kube {
+        rules.push(kube_rule(&egress.session_id, &egress.kube_epoch));
+    }
+    if egress.web_read {
+        rules.push(json!({
+            "toEntities": ["world"],
+            "toPorts": redirected(vec![port("443"), port("80")]),
+        }));
+    } else if !egress.direct_hosts.is_empty() {
+        rules.push(json!({
+            "toFQDNs": fqdns(&egress.direct_hosts),
+            "toPorts": [{"ports": [port("80")]}],
+        }));
+    }
+    rules
+}
+
+/// Names a session may look up: the hosts it may reach, and in-cluster names, which cluster DNS answers itself, or with
+/// `web:read` any name. The
 /// latter cover the runtime's Service and the resolver's search-list expansions (`github.com.<ns>.svc.cluster.local`),
 /// which have to come back NXDOMAIN rather than refused, or resolvers give up before trying the name as given.
 fn dns_rules(egress: &EgressSpec, cluster_domain: &str) -> Vec<Value> {
+    if egress.web_read {
+        return vec![json!({"matchPattern": "*"})];
+    }
     egress
         .intercepted_hosts
         .iter()
@@ -525,7 +688,13 @@ pub const CANARY_ADDRESS: &str = "192.0.2.1";
 
 /// The canary's listener: a session's, on plain HTTP, so the test needs no CA.
 fn canary_config(namespace: &str) -> Value {
-    listener_config(namespace, CANARY, json!({CANARY_LABEL: "true"}), None)
+    let manager = connection_manager(namespace, CANARY, false);
+    listener_config(
+        CANARY,
+        json!({CANARY_LABEL: "true"}),
+        vec![chain(manager, None, None)],
+        None,
+    )
 }
 
 /// The canary's policy: a session's, whose only way out is port 80 of [`CANARY_ADDRESS`], redirected to its listener.
@@ -591,12 +760,19 @@ impl Enforcer for Cilium {
     }
 
     async fn apply(&self, egress: &EgressSpec) -> Result<()> {
-        // The shared certificate covers every policy's hosts, but not those of links the user sent (#507).
-        let own = if egress.linked_hosts.is_empty() {
+        // The shared certificate covers the policies' hosts and the deployment's direct hosts, but not those of links
+        // the user sent (#507), nor a session's own direct hosts.
+        let hosts = [
+            egress.intercepted_hosts.as_slice(),
+            &egress.direct_hosts,
+            &egress.linked_hosts,
+        ]
+        .concat();
+        let own = if self.shared_covers(&hosts) {
             None
         } else {
-            let hosts = [egress.intercepted_hosts.as_slice(), &egress.linked_hosts].concat();
-            Some(self.ca.issue(&hosts).map_err(err)?)
+            let names = cert_names(hosts.iter());
+            Some(self.ca.issue(&names).map_err(err)?)
         };
         let id = &egress.session_id;
         let config = session_config(&self.namespace, id, own);
@@ -618,16 +794,11 @@ impl Enforcer for Cilium {
             let max_stream = self
                 .kube_max_stream
                 .load(std::sync::atomic::Ordering::Relaxed);
-            let mut config = kube_config(&self.namespace, id, &egress.kube_epoch, &ca, max_stream);
-            if let Some(uid) = owner {
-                config["metadata"]["ownerReferences"] = json!([{
-                    "apiVersion": "cilium.io/v2",
-                    "kind": "CiliumNetworkPolicy",
-                    "name": policy_name(id),
-                    "uid": uid,
-                }]);
+            let config = kube_config(&self.namespace, id, &egress.kube_epoch, &ca, max_stream);
+            match owner {
+                Some(uid) => owned_by_policy(config, id, uid),
+                None => config,
             }
-            config
         };
         if egress.kube {
             self.envoy_configs
@@ -639,30 +810,8 @@ impl Enforcer for Cilium {
                 .await
                 .map_err(err)?;
         }
-        let fqdns = |hosts: &[String]| hosts.iter().map(|h| fqdn_selector(h)).collect::<Vec<_>>();
-        let mut rules = vec![
-            json!({
-                "toEndpoints": [{"matchLabels": {"k8s:io.kubernetes.pod.namespace": "kube-system", "k8s-app": "kube-dns"}}],
-                "toPorts": [{"ports": [{"port": "53", "protocol": "ANY"}], "rules": {"dns": dns_rules(egress, &self.cluster_domain)}}],
-            }),
-            runtime_rule(&self.runtime_labels, self.runtime_port),
-            json!({
-                "toFQDNs": fqdns(&[egress.intercepted_hosts.as_slice(), &egress.linked_hosts].concat()),
-                "toPorts": [{
-                    "ports": [{"port": "443", "protocol": "TCP"}],
-                    "listener": redirect(&egress.session_id),
-                }],
-            }),
-        ];
-        if egress.kube {
-            rules.push(kube_rule(id, &egress.kube_epoch));
-        }
-        if !egress.direct_hosts.is_empty() {
-            rules.push(json!({
-                "toFQDNs": fqdns(&egress.direct_hosts),
-                "toPorts": [{"ports": [{"port": "443", "protocol": "TCP"}, {"port": "80", "protocol": "TCP"}]}],
-            }));
-        }
+        let mut rules = vec![runtime_rule(&self.runtime_labels, self.runtime_port)];
+        rules.extend(egress_rules(egress, &self.cluster_domain));
         let applied = self
             .patch_policy(id, session_policy(id, &egress.pod_labels, "egress", rules))
             .await?;
@@ -876,7 +1025,7 @@ fn kube_connection_manager(
     name: &str,
     max_stream: u32,
 ) -> Value {
-    let mut manager = connection_manager(namespace, session_id);
+    let mut manager = connection_manager(namespace, session_id, false);
     manager["stat_prefix"] = json!(name);
     manager["stream_idle_timeout"] = json!("3600s");
     manager["upgrade_configs"] =
@@ -1111,9 +1260,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn resolves_only_reachable_and_cluster_names() {
-        let egress = EgressSpec {
+    fn spec(web_read: bool) -> EgressSpec {
+        EgressSpec {
             session_id: "s".into(),
             pod_labels: Default::default(),
             intercepted_hosts: vec!["api.anthropic.com".into()],
@@ -1121,9 +1269,14 @@ mod tests {
             linked_hosts: vec!["example.com".into()],
             kube: false,
             kube_epoch: String::new(),
-        };
+            web_read,
+        }
+    }
+
+    #[test]
+    fn resolves_only_reachable_and_cluster_names() {
         assert_eq!(
-            dns_rules(&egress, "cluster.local"),
+            dns_rules(&spec(false), "cluster.local"),
             vec![
                 json!({"matchName": "api.anthropic.com"}),
                 json!({"matchName": "crates.io"}),
@@ -1131,60 +1284,171 @@ mod tests {
                 json!({"matchPattern": "**.cluster.local"}),
             ]
         );
+        // With web:read, any name.
+        assert_eq!(
+            dns_rules(&spec(true), "cluster.local"),
+            vec![json!({"matchPattern": "*"})]
+        );
+    }
+
+    /// Port 443 of every host goes through the listener, direct hosts too: the pod's proxy sends them plain HTTP.
+    /// Port 80 of direct hosts goes straight out, unless `web:read` sends all of port 80 through the listener.
+    #[test]
+    fn every_host_s_port_443_goes_through_the_listener() {
+        let listener = json!({
+            "envoyConfig": {"kind": "CiliumEnvoyConfig", "name": "sloppod-egress-s"},
+            "name": "sloppod-egress-s",
+        });
+        let tcp = |port: &str| json!({"port": port, "protocol": "TCP"});
+        let rules = egress_rules(&spec(false), "cluster.local");
+        assert_eq!(rules.len(), 3);
+        assert_eq!(
+            rules[1],
+            json!({
+                "toFQDNs": [
+                    {"matchName": "api.anthropic.com"},
+                    {"matchName": "crates.io"},
+                    {"matchName": "example.com"},
+                ],
+                "toPorts": [{"ports": [tcp("443")], "listener": listener}],
+            })
+        );
+        assert_eq!(
+            rules[2],
+            json!({"toFQDNs": [{"matchName": "crates.io"}], "toPorts": [{"ports": [tcp("80")]}]})
+        );
+        let rules = egress_rules(&spec(true), "cluster.local");
+        assert_eq!(rules.len(), 3);
+        assert_eq!(
+            rules[2],
+            json!({
+                "toEntities": ["world"],
+                "toPorts": [{"ports": [tcp("443"), tcp("80")], "listener": listener}],
+            })
+        );
+        assert!(!rules.iter().any(|rule| {
+            rule.get("listener").is_none()
+                && rule["toPorts"][0]["ports"]
+                    .as_array()
+                    .is_some_and(|ports| ports.contains(&tcp("80")))
+                && rule.get("toFQDNs").is_some()
+        }));
+    }
+
+    #[test]
+    fn a_certificate_names_a_pattern_by_its_parent_s_wildcard() {
+        assert_eq!(cert_name("Crates.io").as_deref(), Some("crates.io"));
+        assert_eq!(
+            cert_name("productionresultssa*.blob.core.windows.net").as_deref(),
+            Some("*.blob.core.windows.net")
+        );
+        assert_eq!(cert_name("**.github.io").as_deref(), Some("*.github.io"));
+        assert_eq!(cert_name("*.io"), None);
+        assert_eq!(cert_name("a.*.example.com"), None);
+        assert_eq!(
+            cert_names(["b.io".to_owned(), "a.io".to_owned(), "B.io".to_owned()].iter()),
+            ["a.io", "b.io"]
+        );
+    }
+
+    fn manager(config: &Value, chain: usize) -> &Value {
+        &config["spec"]["resources"][0]["filter_chains"][chain]["filters"][0]["typed_config"]
+    }
+
+    fn extensions(manager: &Value) -> &Value {
+        &manager["route_config"]["virtual_hosts"][0]["typed_per_filter_config"]["envoy.filters.http.ext_authz"]
+            ["check_settings"]["context_extensions"]
     }
 
     #[test]
     fn a_session_listener_names_its_session_and_uses_the_shared_parts() {
         let config = session_config("slop", "s1", None);
         assert_eq!(config["metadata"]["name"], "sloppod-egress-s1");
-        let chain = &config["spec"]["resources"][0]["filter_chains"][0];
+        let listener = &config["spec"]["resources"][0];
         assert_eq!(
-            chain["transport_socket"]["typed_config"]["common_tls_context"]["tls_certificate_sds_secret_configs"]
+            listener["listener_filters"][0]["name"],
+            "envoy.filters.listener.tls_inspector"
+        );
+        let chains = listener["filter_chains"].as_array().unwrap();
+        assert_eq!(chains.len(), 3);
+        // Plain HTTP from the pod's proxy on 443, sent on over TLS; plain HTTP on 80, sent on as it came and marked;
+        // and TLS from clients that ignore the proxy.
+        assert_eq!(
+            chains[0]["filter_chain_match"],
+            json!({"destination_port": 443, "transport_protocol": "raw_buffer"})
+        );
+        assert!(chains[0].get("transport_socket").is_none());
+        assert_eq!(
+            chains[1]["filter_chain_match"],
+            json!({"destination_port": 80, "transport_protocol": "raw_buffer"})
+        );
+        assert!(chains[1].get("transport_socket").is_none());
+        assert_eq!(
+            chains[2]["filter_chain_match"],
+            json!({"destination_port": 443, "transport_protocol": "tls"})
+        );
+        assert_eq!(
+            chains[2]["transport_socket"]["typed_config"]["common_tls_context"]["tls_certificate_sds_secret_configs"]
                 [0]["name"],
             "slop/sloppod-egress/sloppod-egress-cert"
         );
-        let manager = &chain["filters"][0]["typed_config"];
-        assert_eq!(manager["normalize_path"], true);
-        assert_eq!(manager["merge_slashes"], true);
-        let host = &manager["route_config"]["virtual_hosts"][0];
-        assert_eq!(
-            host["routes"][0]["route"]["cluster"],
-            "slop/sloppod-egress/sloppod-upstream"
+        for (chain, upstream, marked) in [
+            (
+                0,
+                "slop/sloppod-egress/sloppod-upstream",
+                json!({"session": "s1"}),
+            ),
+            (
+                1,
+                "slop/sloppod-egress/sloppod-upstream-plain",
+                json!({"session": "s1", "plain": "true"}),
+            ),
+            (
+                2,
+                "slop/sloppod-egress/sloppod-upstream",
+                json!({"session": "s1"}),
+            ),
+        ] {
+            let manager = manager(&config, chain);
+            assert_eq!(manager["normalize_path"], true);
+            assert_eq!(manager["merge_slashes"], true);
+            assert_eq!(
+                manager["route_config"]["virtual_hosts"][0]["routes"][0]["route"]["cluster"],
+                upstream
+            );
+            assert_eq!(extensions(manager), &marked);
+            assert_eq!(
+                manager["http_filters"][0]["typed_config"]["grpc_service"]["envoy_grpc"]["cluster_name"],
+                "slop/sloppod-egress/sloppod-authz"
+            );
+            let logger = &manager["access_log"][0]["typed_config"]["common_config"];
+            assert_eq!(
+                logger["grpc_service"]["envoy_grpc"],
+                json!({"cluster_name": "slop/sloppod-egress/sloppod-authz", "authority": "sloppod-authz"})
+            );
+            assert_eq!(logger["log_name"], "sloppod-egress");
+        }
+        assert_ne!(
+            manager(&config, 0)["route_config"]["name"],
+            manager(&config, 1)["route_config"]["name"]
         );
-        assert_eq!(
-            host["typed_per_filter_config"]["envoy.filters.http.ext_authz"]["check_settings"]["context_extensions"]
-                ["session"],
-            "s1"
-        );
-        assert_eq!(
-            manager["http_filters"][0]["typed_config"]["grpc_service"]["envoy_grpc"]["cluster_name"],
-            "slop/sloppod-egress/sloppod-authz"
-        );
-        let logger = &manager["access_log"][0]["typed_config"]["common_config"];
-        assert_eq!(
-            logger["grpc_service"]["envoy_grpc"],
-            json!({"cluster_name": "slop/sloppod-egress/sloppod-authz", "authority": "sloppod-authz"})
-        );
-        assert_eq!(logger["log_name"], "sloppod-egress");
     }
 
-    /// The canary's listener is a session's, but for TLS: what breaks between Envoy and the authorizer breaks for both.
+    /// The canary's listener is a session's plain chain from the pod's proxy: what breaks between Envoy and the
+    /// authorizer breaks for both.
     #[test]
     fn the_canary_listener_is_a_session_s_on_plain_http() {
         let canary = canary_config("slop");
-        let mut session = session_config("slop", CANARY, None);
-        let chain = &mut session["spec"]["resources"][0]["filter_chains"][0];
-        assert!(chain["transport_socket"].is_object());
-        chain.as_object_mut().unwrap().remove("transport_socket");
-        session["metadata"]["labels"] = json!({CANARY_LABEL: "true"});
-        assert_eq!(canary, session);
-        let manager =
-            &canary["spec"]["resources"][0]["filter_chains"][0]["filters"][0]["typed_config"];
+        let session = session_config("slop", CANARY, None);
+        let chain = &canary["spec"]["resources"][0]["filter_chains"][0];
+        assert!(chain.get("transport_socket").is_none());
+        assert!(chain.get("filter_chain_match").is_none());
         assert_eq!(
-            manager["route_config"]["virtual_hosts"][0]["typed_per_filter_config"]["envoy.filters.http.ext_authz"]
-                ["check_settings"]["context_extensions"]["session"],
-            "canary"
+            chain["filters"],
+            session["spec"]["resources"][0]["filter_chains"][0]["filters"]
         );
+        assert_eq!(canary["metadata"]["labels"], json!({CANARY_LABEL: "true"}));
+        assert_eq!(extensions(manager(&canary, 0))["session"], "canary");
     }
 
     /// Only the canary's own pods are selected, and only port 80 of an unrouted address goes out, through its listener.
@@ -1250,7 +1514,7 @@ mod tests {
         let config = session_config("slop", "s1", Some(("cert".into(), "key".into())));
         let resources = config["spec"]["resources"].as_array().unwrap();
         assert_eq!(
-            resources[0]["filter_chains"][0]["transport_socket"]["typed_config"]["common_tls_context"]
+            resources[0]["filter_chains"][2]["transport_socket"]["typed_config"]["common_tls_context"]
                 ["tls_certificate_sds_secret_configs"][0]["name"],
             "slop/sloppod-egress-s1/sloppod-egress-cert"
         );
