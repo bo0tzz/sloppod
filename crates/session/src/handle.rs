@@ -543,10 +543,27 @@ impl Hub {
             .await
     }
 
+    /// Answers [`moved`] unless this replica holds session `id`, for a call forwarded here that only needs the session's
+    /// agent or its UIs ([`Hub::at_owner`]): one that finds the session's owner gone in the meantime mustn't claim it,
+    /// and the sender finds that nobody owns it.
+    pub async fn held_for_call(&self, id: Uuid) -> Result<(), RpcError> {
+        if self.holds(id).await {
+            Ok(())
+        } else {
+            Err(moved())
+        }
+    }
+
     /// Runs one of the hub's own calls forwarded here for session `id` ([`Hub::forwarded`]); the runtime serves the
     /// others ([`Call::Acp`], [`Call::Park`], [`Call::Wake`], [`Call::OpenStream`], [`Call::FollowGrants`] and
     /// [`Call::DeliverSealed`]) itself.
     pub async fn serve(self: &Arc<Self>, id: Uuid, call: Call) -> Result<Value, RpcError> {
+        if let Call::Run {
+            judgement: false, ..
+        } = &call
+        {
+            self.held_for_call(id).await?;
+        }
         self.forwarded(id, || async move {
             Ok(match call {
                 Call::Cancel { by } => {

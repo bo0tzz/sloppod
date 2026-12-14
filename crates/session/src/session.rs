@@ -2596,7 +2596,12 @@ impl Hub {
             changed
         };
         for id in changed {
-            self.broadcast_session(id).await;
+            // Only the owner stores the session's live fields: another replica's entry has none to store.
+            if self.owns(id).await {
+                self.broadcast_session(id).await;
+            } else {
+                self.broadcast_row(id).await;
+            }
         }
     }
 
@@ -2606,6 +2611,11 @@ impl Hub {
         if let Stored::Due(_) = self.store_live(id).await {
             return;
         }
+        self.broadcast_row(id).await;
+    }
+
+    /// [`Hub::broadcast_session`] without storing this hub's live fields of the session.
+    async fn broadcast_row(&self, id: Uuid) {
         self.touch(id);
         if let Ok(Some(row)) = self.store.get_session(id).await {
             self.broadcast(

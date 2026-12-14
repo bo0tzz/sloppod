@@ -157,6 +157,7 @@ async fn serve_call(state: &AppState, session: Uuid, call: Call) -> Result<Value
                 .await
         }
         Call::FollowGrants => {
+            state.hub.held_for_call(session).await?;
             state
                 .hub
                 .forwarded(session, || async {
@@ -166,6 +167,7 @@ async fn serve_call(state: &AppState, session: Uuid, call: Call) -> Result<Value
                 .await
         }
         Call::DeliverSealed => {
+            state.hub.held_for_call(session).await?;
             state
                 .hub
                 .forwarded(session, || async {

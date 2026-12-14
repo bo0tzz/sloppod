@@ -61,6 +61,7 @@ async fn replica(db: &PgPool, ca: &sloppod_enforcer::tls::Ca, ip: &str, port: u1
 async fn serve(hub: Arc<Hub>, session: Uuid, call: Call) -> Result<serde_json::Value, RpcError> {
     match call {
         Call::FollowGrants => {
+            hub.held_for_call(session).await?;
             hub.forwarded(session, || async {
                 if let Some(agent) = hub.agent(session).await {
                     agent.send_kube_config(None);
@@ -70,6 +71,7 @@ async fn serve(hub: Arc<Hub>, session: Uuid, call: Call) -> Result<serde_json::V
             .await
         }
         Call::DeliverSealed => {
+            hub.held_for_call(session).await?;
             hub.forwarded(session, || async {
                 let Some(agent) = hub.agent(session).await else {
                     return Ok(json!(false));
@@ -889,4 +891,28 @@ async fn a_usage_limit_moved_or_dropped_on_the_other_replica_is_the_owners(db: P
     b.hub.drop_limit(s).await;
     assert_eq!(a.hub.limited_until(s).await, None);
     assert_eq!(owner(&db, s).await, Some(a.id), "the owner stays the owner");
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn what_needs_the_agent_forwarded_to_a_replica_that_lost_the_session_claims_nothing(
+    db: PgPool,
+) {
+    let (_a, b, _) = two(&db).await;
+    // As if the owner it was sent to let the session go after the sender looked it up.
+    let s = sloppod_db::test_util::session(&db, "dev").await;
+    for call in [
+        Call::FollowGrants,
+        Call::DeliverSealed,
+        Call::Run {
+            command: vec!["sync".into()],
+            env: Vec::new(),
+            input: String::new(),
+            timeout_secs: 5,
+            judgement: false,
+        },
+    ] {
+        let answer = serve(b.hub.clone(), s, call).await.unwrap_err();
+        assert!(answer.is_moved(), "{answer:?}");
+    }
+    assert_eq!(owner(&db, s).await, None, "nobody owns it still");
 }

@@ -779,6 +779,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             crate::sealed::deliver_here(&state, session_id).await;
             // The grants may have changed while the link was down.
             send_git_identities(&state, &agent, session_id);
+            crate::kube::send_config(&state, session_id).await;
             (None, false)
         }
         None => {
