@@ -154,7 +154,7 @@
     {
       "type": "stat",
       "title": "Estimated cost",
-      "description": "Claude Code's own estimate of what its requests would cost at API prices, whether or not they ran on a subscription. Claude models only: Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (what LiteLLM says they spent shows on their sessions in the UI).",
+      "description": "Claude Code's own estimate of what its requests would cost at API prices, whether or not they ran on a subscription. Claude models only: Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (where the endpoint is LiteLLM, what it says they spent shows on their sessions in the UI).",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -315,7 +315,7 @@
     {
       "type": "stat",
       "title": "Cost per merged pull request",
-      "description": "All spend in the range, over the pull requests merged in it. Claude models only: Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (what LiteLLM says they spent shows on their sessions in the UI).",
+      "description": "All spend in the range, over the pull requests merged in it. Claude models only, spend and merges alike (a merge counts for the session that proposed it): Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (where the endpoint is LiteLLM, what it says they spent shows on their sessions in the UI).",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -326,7 +326,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum(sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\", sloppod.temporality=\"delta\"}[$__range])) / sum (increase(sloppod.events{event.name=\"sloppod.pull_request.merged\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\"}[$__range]))",
+          "expr": "sum(sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\", sloppod.temporality=\"delta\"}[$__range])) / sum (increase(sloppod.events{event.name=\"sloppod.pull_request.merged\", sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\"}[$__range]))",
           "refId": "A",
           "legendFormat": "__auto",
           "range": false,
@@ -370,7 +370,7 @@
     {
       "type": "timeseries",
       "title": "Cost by owner",
-      "description": "Claude models only: Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (what LiteLLM says they spent shows on their sessions in the UI).",
+      "description": "Claude models only: Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (where the endpoint is LiteLLM, what it says they spent shows on their sessions in the UI).",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -433,7 +433,7 @@
     {
       "type": "timeseries",
       "title": "Cost by model",
-      "description": "The model Claude Code names on each request, which includes the small model it uses for chores. Claude models only: Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (what LiteLLM says they spent shows on their sessions in the UI).",
+      "description": "The model Claude Code names on each request, which includes the small model it uses for chores. Claude models only: Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (where the endpoint is LiteLLM, what it says they spent shows on their sessions in the UI).",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -496,7 +496,7 @@
     {
       "type": "timeseries",
       "title": "Cost by session kind",
-      "description": "Claude models only: Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (what LiteLLM says they spent shows on their sessions in the UI).",
+      "description": "Claude models only: Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (where the endpoint is LiteLLM, what it says they spent shows on their sessions in the UI).",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -621,7 +621,7 @@
     {
       "type": "table",
       "title": "Sessions that spent most",
-      "description": "Claude models only: Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (what LiteLLM says they spent shows on their sessions in the UI).",
+      "description": "Claude models only: Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (where the endpoint is LiteLLM, what it says they spent shows on their sessions in the UI).",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
