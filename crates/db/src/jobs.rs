@@ -26,10 +26,12 @@ pub enum Job {
     ShownCopies,
     /// Moving transcript files' tails onto the blob store (`transcripts::sweep`).
     Transcripts,
+    /// Reading the owners' GitHub tokens' reach again (`Credentials::refresh_github_users`).
+    GithubTokens,
 }
 
 impl Job {
-    pub const ALL: [Job; 8] = [
+    pub const ALL: [Job; 9] = [
         Job::Listener,
         Job::Leftovers,
         Job::Room,
@@ -38,6 +40,7 @@ impl Job {
         Job::Gauges,
         Job::ShownCopies,
         Job::Transcripts,
+        Job::GithubTokens,
     ];
 
     /// The job's name in `job_leases`.
@@ -51,6 +54,7 @@ impl Job {
             Job::Gauges => "gauges",
             Job::ShownCopies => "shown_copies",
             Job::Transcripts => "transcripts",
+            Job::GithubTokens => "github_tokens",
         }
     }
 }

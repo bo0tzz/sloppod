@@ -459,6 +459,8 @@ Only fine-grained tokens (`github_pat_…`) are taken: a classic one (`ghp_…`)
 When one is added, the runtime asks GitHub whose it is (`GET /user`), when it expires (the `github-authentication-token-expiration` header; `expires_at` is `null` for one that doesn't), and which repositories it reaches (`GET /user/repos`, the first thousand, with `more_repositories` when there are more) and which of those it can push to (`permissions.push`, kept as `writable`; `/user/repos` reports the user's role, so where a fine-grained token narrows further than that, it's an upper bound — a repository not in it can't be pushed to either way), and keeps that as its config.
 A token GitHub refuses gets `400`.
 It asks again, keeping the answer on the same credential with when it asked (`checked_at`), on `POST /credentials/{id}/refresh` (`400` if GitHub refuses the token now, which leaves it as it was; `404` for one that isn't one of the user's GitHub tokens), and when a repository is granted with a token that doesn't reach it as last read, unless that was within the last minute ([ADR 29](adr/0029-grants-name-their-credential.md)'s 2026-12-10 note).
+Every token is also read again hourly, as one job across the replicas (`github_tokens`); a token GitHub refuses then, or one that can't be read, is logged and left as it was.
+GraphQL's narrow-token rule trusts a reach read within the last 90 minutes only, so GraphQL with a token whose reads keep failing reads as the App.
 The web UI asks for a refresh when a token is picked to add a repository with, so its picker offers a repository given to the token on GitHub since.
 Like the other secrets, the token stays in the runtime, sealed (ADR 21).
 

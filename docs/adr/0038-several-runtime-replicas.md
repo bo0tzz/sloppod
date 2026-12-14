@@ -205,6 +205,7 @@ Each loop falls into one of three classes:
   - `room::check`, which must count once. It picks the sessions to park to make room from the stored live fields, and parks each through `SessionHandle`, so the owner makes the quiet check;
   - announcing quota resets is not among them: see "2026-12-09: quota resets kept as rows" under More Information;
   - polling ChatGPT logins and LiteLLM spend;
+  - reading GitHub tokens' reach again, hourly ([ADR 29](0029-grants-name-their-credential.md), 2026-12-10);
   - the quota and autopilot gauges, so the series aren't doubled.
 - **`job_leases(name, replica_id, epoch)`** works like a session lease and lapses with its replica. A job run checks its lease's epoch where it records what it did, as claimed rows do.
 - **Jobs are shared out:** a replica takes a free job only while it holds no more jobs than any other live replica. So with three replicas and six jobs, each runs two. A draining replica releases its jobs first.
