@@ -937,7 +937,7 @@ type StandingApproval = {
 
 ### Hosts
 
-What sessions reach directly, without the authorizer and without credentials, on ports 443 and 80 ([ADR 11](adr/0011-enforcement-at-the-pod-boundary.md), 2026-12-10, #95): the deployment's package hosts (`SLOPPOD_DIRECT_HOSTS`, the chart's `session.directHosts`, or the built-in list without it) for a session holding `packages`; the user's own hosts, for all their sessions whatever they hold; and the host of each `host` grant a session holds.
+What sessions reach directly, without the authorizer and without credentials, on ports 443 and 80 ([ADR 11](adr/0011-enforcement-at-the-pod-boundary.md), 2026-12-10, #95): the built-in package hosts (`PACKAGE_HOSTS` in `crates/observe/src/config.rs`) for a session holding `packages`; the user's own hosts, for all their sessions whatever they hold; and the host of each `host` grant a session holds.
 A sub-session gets its parent's `host` grants only when the parent names `host` among the grants it passes on, since the child's copy outlives a revoke of the parent's.
 Every acting session of the user's has its egress applied again when their hosts change, so a host added reaches them at once and one removed is refused again at once, unless a session holds a `host` grant of it, which is revoked from its grants list like any other.
 A host is one name: lowercase letters, digits and dashes in at least two labels (stored lowercase, without a trailing dot), not a URL, port, pattern or address; not a name only a local network or the cluster answers (ending in `.local`, `.localhost`, `.internal`, `.svc`, `.home`, `.lan` or `.arpa`, or under the cluster's domain, `SLOPPOD_CLUSTER_DOMAIN`); and not one a request policy handles (GitHub's, the model APIs'), which is reached through its capability with its credentials.
@@ -945,7 +945,7 @@ Those are `400`.
 A host a policy handles is never applied as a direct one, whatever was stored.
 
 ```
-GET    /api/v1/hosts           -> {packages: string[], own: OwnerHost[]}   the deployment's package hosts, and the user's
+GET    /api/v1/hosts           -> {packages: string[], own: OwnerHost[]}   the built-in package hosts, and the user's
 POST   /api/v1/hosts           -> OwnerHost[] (201)    body: {host}; adds one for all the user's sessions; 409 if it's there
 DELETE /api/v1/hosts/{host}    -> 204                  removes one; 404 if it isn't the user's
 ```
@@ -2089,7 +2089,7 @@ The agent reaches them through its supervisor, which serves them on localhost an
   - `request_repository {repo, reason, branches?}` creates a `sloppod.repo.grant` proposal; a sub-session can't, as it works only where its parent can push, and is told to say in its report that it needs the repository.
     A refusal for a repository the session can't push to, and `list_grants`, point to this tool only where the session can use it.
   - `request_grant {capability, params?, reason, expires_in?}` creates a `sloppod.grant.request` proposal for a capability the session lacks, `expires_in` in hours; refused as that kind says.
-    `list_grants` lists, after what the session holds, what it could ask for this way: each requestable built-in it lacks (those needing a credential only when the user has one), with what it reaches (`packages`, its hosts, `SLOPPOD_DIRECT_HOSTS`), a `host` line with its params, each of the user's work graphs it doesn't hold at `plan`, with the params to give, a `branch` line with its params when the session can push to a repository, and the user's own capabilities it lacks.
+    `list_grants` lists, after what the session holds, what it could ask for this way: each requestable built-in it lacks (those needing a credential only when the user has one), with what it reaches (`packages`, its hosts, the built-in package hosts), a `host` line with its params, each of the user's work graphs it doesn't hold at `plan`, with the params to give, a `branch` line with its params when the session can push to a repository, and the user's own capabilities it lacks.
     Among what it holds, it lists the user's hosts for all their sessions (Hosts, above).
     A host that isn't granted fails at its DNS lookup, which can't say why, so a session's instructions say a host that doesn't resolve is blocked, and to ask for what reaches it with `list_grants` and `request_grant`.
   - `propose_skill {files?: {path, content, executable?}[], git?: {repo, path?, ref?}, reason}` creates a `sloppod.skill.save` proposal: a skill the session wrote, or a directory of a repository (one it pushed to its session branch, say), for the user to add to their skills or, by its name, to update one of theirs with.

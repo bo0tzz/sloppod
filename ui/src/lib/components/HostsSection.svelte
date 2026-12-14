@@ -6,7 +6,7 @@
   import { absoluteTime } from '#lib/format.ts';
 
   /** The hosts all the user's sessions reach directly (#95), added here or by approving a session's request for one;
-   * and, folded, the deployment's package hosts, which sessions with `packages` reach. */
+   * and, folded, the built-in package hosts, which sessions with `packages` reach. */
   let hosts = $state<DirectHosts | null>(null);
   let loadError = $state<string | null>(null);
   let actionError = $state<string | null>(null);

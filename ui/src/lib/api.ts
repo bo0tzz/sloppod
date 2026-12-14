@@ -878,7 +878,7 @@ export type OwnerHost = {
   added_at: string;
 };
 
-/** The hosts sessions reach directly besides their own `host` grants: the deployment's package hosts, which sessions
+/** The hosts sessions reach directly besides their own `host` grants: the built-in package hosts, which sessions
  * with `packages` reach, and the user's own, which all their sessions reach. */
 export type DirectHosts = { packages: string[]; own: OwnerHost[] };
 
