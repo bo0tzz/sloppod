@@ -237,14 +237,16 @@ reads="$web"'
 for url in "https://$host/" "http://$host/"; do
   curl -sS -o /dev/null -w "$url status=%{http_code}" --retry 10 --retry-delay 3 --retry-all-errors --max-time 15 "$url"; echo " exit=$?"
 done
-curl -sS -X POST -d x -w " post=%{http_code}" --max-time 15 "https://$host/"; echo
-curl -sS -X POST -d x -w " plainpost=%{http_code}" --max-time 15 "http://$host/"; echo'
+for url in "https://$host/" "http://$host/"; do
+  body=$(curl -sS -X POST -d x -w " status=%{http_code}" --max-time 15 "$url"); echo "post $url: $body" | tr "\n" " "; echo
+done'
 out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'web {result}' "$(bash_tool "$reads")")" --allow)
 echo "$out" | tail -8
 grep -q 'https://example.com/ status=200' <<<"$out" || fail "web:read didn't read a host over HTTPS"
 grep -q 'http://example.com/ status=200' <<<"$out" || fail "web:read didn't read a host over plain HTTP"
-grep -q 'post=403' <<<"$out" && grep -q 'plainpost=403' <<<"$out" && grep -q 'web:read is read only' <<<"$out" ||
-  fail "web:read let a POST through"
+for url in https://example.com/ http://example.com/; do
+  grep -q "post $url: .*web:read is read only.* status=403" <<<"$out" || fail "web:read let a POST to $url through"
+done
 
 step "web:read: a private address is refused"
 ctl wait "$id" --timeout 120

@@ -393,9 +393,30 @@ fn unavailable(message: impl Into<String>) -> Decision {
     }
 }
 
-/// What decides a request over TLS, where the upstream's handshake ties its `Host` to where it goes: a link the user
-/// sent, the policy behind a grant the session holds, then a direct host (any method, with no credential), then
-/// `web:read`'s rule. `Err` is our own failure, already decided.
+/// Whether `host` is one the session reaches directly: any method, with no credential and the agent's own headers.
+async fn reaches_directly(
+    state: &AppState,
+    session: &db::SessionRow,
+    context: &sloppod_contracts::SessionContext,
+    host: &str,
+) -> Result<bool, (Decision, Decided)> {
+    match crate::lifecycle::direct_hosts(state, context).await {
+        Ok(direct) => Ok(direct
+            .iter()
+            .any(|pattern| sent_links::host_matches(pattern, host))),
+        Err(e) => {
+            tracing::error!(session = %session.id, %host, error = %e, "reading the session's direct hosts");
+            Err((
+                unavailable("sloppod: couldn't read the session's hosts; try again.\n"),
+                Decided::new(Verdict::Error, "direct"),
+            ))
+        }
+    }
+}
+
+/// What decides a request over TLS, where the upstream's handshake ties its `Host` to where it goes: a direct host,
+/// a link the user sent, the policy behind a grant the session holds, then `web:read`'s rule. `Err` is our own
+/// failure, already decided.
 async fn decide_tls(
     state: &AppState,
     session: &db::SessionRow,
@@ -405,6 +426,11 @@ async fn decide_tls(
     web_read: bool,
 ) -> Result<(Decision, String), (Decision, Decided)> {
     let host = &request.host;
+    let policy = state.policies.for_host(host);
+    // A host the session reaches directly comes first: a link the user sent to it would take the agent's own headers.
+    if policy.is_none() && reaches_directly(state, session, context, host).await? {
+        return Ok((Decision::allow(), "direct".to_owned()));
+    }
     // A link the user sent is fetched as sent (#507), unless the session reaches its host through a policy anyway.
     let held = state.policies.hosts_for(context).contains(host);
     let links = if held {
@@ -431,7 +457,6 @@ async fn decide_tls(
     if let Some(decision) = sent_links::decide(&links, request, destination) {
         return Ok((decision, "link".to_owned()));
     }
-    let policy = state.policies.for_host(host);
     if let Some(policy) = policy.filter(|_| held) {
         let name = policy.manifest().name;
         return match policy.decide(context, request).await {
@@ -445,26 +470,8 @@ async fn decide_tls(
             }
         };
     }
-    if policy.is_none() {
-        let direct = match crate::lifecycle::direct_hosts(state, context).await {
-            Ok(direct) => direct,
-            Err(e) => {
-                tracing::error!(session = %session.id, %host, error = %e, "reading the session's direct hosts");
-                return Err((
-                    unavailable("sloppod: couldn't read the session's hosts; try again.\n"),
-                    Decided::new(Verdict::Error, "direct"),
-                ));
-            }
-        };
-        if direct
-            .iter()
-            .any(|pattern| sent_links::host_matches(pattern, host))
-        {
-            return Ok((Decision::allow(), "direct".to_owned()));
-        }
-        if web_read {
-            return Ok((read_only(request, destination), WEB_READ.to_owned()));
-        }
+    if policy.is_none() && web_read {
+        return Ok((read_only(request, destination), WEB_READ.to_owned()));
     }
     Ok(if !links.is_empty() {
         (sent_links::refusal(request), "link".to_owned())
