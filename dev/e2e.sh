@@ -270,8 +270,13 @@ session_until "cd ~; [ \$(wc -l <kube-get.log) -gt $before ] && echo watch-\"gre
 curl -fsS -X DELETE "$api/sessions/$id/grants/$kube" >/dev/null
 kube_stalled='cd ~; a=$(grep -c e2e-tick kube-exec.log); sleep 3; b=$(grep -c e2e-tick kube-exec.log); [ "$a" = "$b" ] && echo exec-"stalled"
 curl -sS --max-time 3 localhost:18999 >/dev/null 2>&1 || echo forward-"stopped"; echo "watch-lines=$(wc -l <kube-get.log)"'
+kube_debug() {
+  echo "kube listeners now:"; k get ciliumenvoyconfigs -l sloppod.dev/kube=true -o name
+  echo "the session's policy's kube rules:"
+  k get ciliumnetworkpolicy "sloppod-session-$id" -o json | jq -c '.spec.egress[] | select(.toEntities) | .toPorts[0].listener'
+}
 session_until "$kube_stalled" 'exec-stalled' 10 && grep -q 'forward-stopped' <<<"$out" ||
-  fail "the exec or the port-forward went on after the grant was revoked"
+  { echo "$out"; kube_debug; fail "the exec or the port-forward went on after the grant was revoked"; }
 watched=$(grep -o 'watch-lines=[0-9]*' <<<"$out" | tail -1)
 [[ -n $watched ]] || fail "the watch's output couldn't be read"
 session_until "$kube_get" 'pod/e2e-target' 10 || fail "the read grant left didn't reach its namespace"

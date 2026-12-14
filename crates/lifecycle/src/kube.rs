@@ -139,6 +139,7 @@ pub async fn reconcile(
         .collect();
     let cut = !stale.is_empty() || tearing;
     if cut {
+        tracing::info!(session = %id, stale = stale.len(), tearing, "cutting a session's Kubernetes access");
         records::start_teardown(&state.db, id).await?;
         records::next_listener(&state.db, id).await?;
         // The listener first: deleting it is what stops a watch, exec or port-forward that's open.
