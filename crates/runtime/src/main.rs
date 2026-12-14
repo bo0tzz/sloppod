@@ -561,10 +561,11 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(costs::run(state.clone()));
     tokio::spawn(autopilot::run_controller(state.clone()));
     tokio::spawn(history::backfill(state.db.clone()));
-    let embedding = state
-        .semantic
-        .clone()
-        .map(|semantic| tokio::spawn(semantic.run(state.db.clone(), state.replica)));
+    // Shared with the drain, which stops it before it frees the replica's claims.
+    let embedding =
+        Arc::new(tokio::sync::Mutex::new(state.semantic.clone().map(
+            |semantic| tokio::spawn(semantic.run(state.db.clone(), state.replica)),
+        )));
     metrics::start(&state, meters.clone());
     {
         let state = state.clone();
@@ -631,6 +632,7 @@ async fn main() -> anyhow::Result<()> {
         .route(webhooks::PATH, post(webhooks::receive))
         .route(oauth::CLIENT_PATH, get(oauth::client_document))
         .route("/healthz", get(|| async { "ok" }))
+        .route("/readyz", get(ready))
         .fallback_service(ui)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -708,15 +710,10 @@ async fn main() -> anyhow::Result<()> {
         result = previews => result?,
         result = authz => result??,
         () = peer_link => {}
-        stopped = stopping(&state) => runs_stopped = stopped,
+        stopped = stopping(&state, embedding.clone()) => runs_stopped = stopped,
     }
     // The heartbeat stops first, or it would write the row again after it was deleted.
-    // Embedding claims its rows without their locks, so it stops before its claims are freed, or another replica would
-    // embed them again beside it.
-    if let Some(embedding) = embedding {
-        embedding.abort();
-        let _ = embedding.await;
-    }
+    stop_embedding(&embedding).await;
     heartbeat.abort();
     let _ = heartbeat.await;
     if runs_stopped {
@@ -730,6 +727,15 @@ async fn main() -> anyhow::Result<()> {
     // After the model answers in flight have finished, so their spans go too.
     state.traces.shutdown().await;
     Ok(())
+}
+
+/// The readiness probe: failed once the replica drains (ADR 38, "Deploys"), so the Service sends it nothing new.
+async fn ready(state: axum::extract::State<AppState>) -> axum::http::StatusCode {
+    if state.hub.draining() {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        axum::http::StatusCode::OK
+    }
 }
 
 /// A session's request to its endpoint model, which comes to the runtime rather than through the egress authorizer, so
@@ -780,10 +786,22 @@ const LISTENER_WRITE: Duration = Duration::from_secs(30);
 /// How long writing the egress canary may hold up the start.
 const CANARY_WRITE: Duration = Duration::from_secs(10);
 
+/// The semantic embedding loop, while it runs.
+type Embedding = Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>;
+
+/// Stops the embedding loop and waits for it: it claims its rows without their locks, so it stops before its claims are
+/// freed, or another replica would embed them again beside it.
+async fn stop_embedding(embedding: &Embedding) {
+    if let Some(embedding) = embedding.lock().await.take() {
+        embedding.abort();
+        let _ = embedding.await;
+    }
+}
+
 /// Waits for the runtime to be told to stop, then lets model answers in flight finish (#461): a deploy would otherwise
 /// cut every one of them. The agents try a cut answer again, but that costs the tokens already spent on it. New ones
 /// are refused meanwhile, and the agents try those again against the next runtime.
-async fn stopping(state: &AppState) -> bool {
+async fn stopping(state: &AppState, embedding: Embedding) -> bool {
     let mut terminate = match tokio::signal::unix::signal(
         tokio::signal::unix::SignalKind::terminate(),
     ) {
@@ -797,20 +815,79 @@ async fn stopping(state: &AppState) -> bool {
         _ = terminate.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
-    // Alongside, so a slow database doesn't eat into the time model answers have to finish. Draining first, so the
-    // replica takes no job back; its job runs stop before their leases go, so the next holder's don't overlap them.
-    let (db, replica) = (state.db.clone(), state.replica);
+    // The drain (ADR 38, "Deploys"), alongside, so a slow database doesn't eat into the time model answers have to
+    // finish. Draining first, so the replica takes no job, row or session back, and fails its readiness; its job runs
+    // and claimed work stop before their leases and claims go, so the next holder's don't overlap them.
+    let held = state.clone();
     let handoff = tokio::spawn(async move {
-        replicas::drain(db.clone(), replica).await;
+        let (state, db, replica) = (&held, &held.db, held.replica);
+        replicas::start_draining(&state.hub).await;
+        let marked = replicas::drain(db.clone(), replica).await;
         // Before any lease goes: the replica that takes the gauges over reports them from then on.
         let gauges = metrics::stop_reporting(Duration::from_secs(5)).await;
-        // A run still going keeps its lease until the process is gone, as does a claim of the gauges' that didn't end.
-        let stopped = jobs::RUNS.stop(Duration::from_secs(20)).await && gauges;
+        // Embedding claims its rows without a worker's count, so it stops before its claims can go.
+        stop_embedding(&embedding).await;
+        let (runs, claimed) = tokio::join!(
+            jobs::RUNS.stop(Duration::from_secs(20)),
+            sloppod_db::claims::stop(replica, Duration::from_secs(20)),
+        );
+        // A run or a worker still going keeps its lease and claims until the process is gone, as does a claim of the
+        // gauges' that didn't end, so nothing taken over overlaps it.
+        let stopped = runs && claimed && gauges;
         if stopped {
-            jobs::release(&db, replica).await;
+            jobs::release(db, replica).await;
+            sloppod_db::claims::release_replica(db, replica).await;
         } else {
             tracing::warn!(
-                "job runs didn't finish in time; their leases lapse once the process is gone"
+                "job runs or claimed work didn't finish in time; their leases and claims lapse once the process is gone"
+            );
+        }
+        // Bounded, so the rest of the drain fits in the pod's grace period: sessions not handed off by then are kept,
+        // and their leases go as the replica deregisters.
+        // A replica whose row isn't marked draining hands nothing off: the replica a supervisor is sent to wouldn't know
+        // to wait for the lease, and would send it straight back. Its sessions stay until it exits, as with one replica.
+        let handed = if marked {
+            state
+                .hub
+                .hand_off_all(
+                    |at| {
+                        at.parse()
+                            .ok()
+                            .map(|ip: std::net::IpAddr| state.config.replica_url(ip))
+                    },
+                    tokio::time::Instant::now() + Duration::from_secs(20),
+                )
+                .await
+        } else {
+            tracing::warn!(
+                "this replica couldn't mark itself draining; its sessions stay until it exits"
+            );
+            session::HandOffs {
+                kept: state.hub.entries(),
+                ..Default::default()
+            }
+        };
+        tracing::info!(
+            handed = handed.handed,
+            released = handed.released,
+            kept = handed.kept,
+            "handed the replica's sessions off"
+        );
+        // Its UIs reconnect to another replica, and resume there.
+        state.hub.go_away();
+        // The redirects and closes are sent by each connection's own writer: the process waits for them, or a stop
+        // with nothing else to wait for would cut them off. Links the replica kept stay open until it exits.
+        let sent = tokio::time::timeout(Duration::from_secs(5), async {
+            while state.connections.acp.get() > 0 || state.connections.links.get() > handed.kept {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        if sent.is_err() {
+            tracing::warn!(
+                acp = state.connections.acp.get(),
+                links = state.connections.links.get(),
+                "connections still open after the drain; they're cut as the replica exits"
             );
         }
         stopped

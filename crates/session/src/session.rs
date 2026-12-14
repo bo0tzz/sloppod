@@ -419,6 +419,75 @@ impl Settling {
     }
 }
 
+/// What came of a draining replica handing off its sessions ([`Hub::hand_off_all`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HandOffs {
+    /// Sessions with a link, whose lease moved to another replica, and whose supervisor was sent there.
+    pub handed: usize,
+    /// Sessions without one, whose lease was released.
+    pub released: usize,
+    /// Sessions kept, with no other replica to take them, or after an error: their leases go as this replica
+    /// deregisters.
+    pub kept: usize,
+}
+
+/// A turn running on entry `Live`'s agent ([`Live::turning`]), until it's dropped.
+struct Turning(Arc<Live>);
+
+impl Turning {
+    fn new(live: Arc<Live>) -> Self {
+        live.turning
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(live)
+    }
+}
+
+impl Drop for Turning {
+    fn drop(&mut self) {
+        self.0
+            .turning
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Live {
+    /// Holds the entry's state until the sender it gives is used or dropped, as a slow operation on it would.
+    #[cfg(test)]
+    pub(crate) async fn hold_state(self: &Arc<Self>) -> tokio::sync::oneshot::Sender<()> {
+        let (locked_tx, locked) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let live = self.clone();
+        tokio::spawn(async move {
+            let _state = live.state.lock().await;
+            let _ = locked_tx.send(());
+            let _ = released.await;
+        });
+        let _ = locked.await;
+        release
+    }
+}
+
+/// Whether a claim takes a session over from another live replica that holds it ([`Hub::claim_lease`]).
+#[derive(Clone, Copy)]
+enum Taking {
+    No,
+    Any,
+    /// Only from one that gave no address to redirect to and isn't draining.
+    Unaddressed,
+}
+
+/// How far past the deadline a step of a hand-off under way may run ([`Hub::hand_off_all`]).
+const HAND_OFF_STEP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What came of handing one session off.
+enum HandOff {
+    Handed,
+    Released,
+    Kept,
+    /// This replica's entry held no lease of it, or no longer did.
+    Unheld,
+}
+
 /// This replica's lease on a session (ADR 38), as the hub's entry for it holds it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Lease {
@@ -709,6 +778,9 @@ pub struct Live {
     reports: Mutex<Reports>,
     /// Held while files a prompt links to are written to the pod, so two prompts linking one file write it once.
     delivering: Mutex<()>,
+    /// How many turns and steers run on the session's agent here ([`Turning`]), from sending (or adopting) each until
+    /// what its answer settles is stored: a hand-off waits for them before the lease moves.
+    turning: std::sync::atomic::AtomicUsize,
     /// Notified when something a steer waits for ends: a compaction, a tool call, a permission request, the turn.
     boundary: Notify,
     /// When the agent was last heard from, for telling it the time after a gap; `None` until this runtime knows.
@@ -1079,6 +1151,8 @@ struct Ownership {
     stepped_down: bool,
     /// How many times it stepped down: a claim that started before one installs nothing.
     generation: u64,
+    /// It's draining (ADR 38, "Deploys"): it claims nothing more while it hands off what it owns.
+    draining: bool,
 }
 
 pub struct Hub {
@@ -1123,6 +1197,8 @@ pub struct Hub {
     claims: broadcast::Sender<Uuid>,
     /// Each time this replica steps down ([`Hub::step_down`]): its UIs' connections close.
     step_downs: broadcast::Sender<()>,
+    /// Whether this replica, draining, has closed its UIs' connections and takes no more ([`Hub::go_away`]).
+    going_away: tokio::sync::watch::Sender<bool>,
     /// Where `touched` sessions go for the other replicas' UIs (ADR 38).
     fanout: StdMutex<Outbox>,
     /// Hold a turn just before it starts, and just before it's sent, until released; for tests of a link going
@@ -1131,6 +1207,9 @@ pub struct Hub {
     pub start_gate: Gate,
     #[cfg(test)]
     pub send_gate: Gate,
+    /// Holds a turn the agent has answered before it stores how it ended; for tests of a hand-off meanwhile.
+    #[cfg(test)]
+    pub answer_gate: Gate,
 }
 
 /// See `Hub::start_gate` and `Hub::send_gate`.
@@ -1236,6 +1315,7 @@ impl Hub {
             touched: broadcast::channel(256).0,
             claims: broadcast::channel(256).0,
             step_downs: broadcast::channel(1).0,
+            going_away: tokio::sync::watch::channel(false).0,
             fanout: StdMutex::default(),
             replica: StdMutex::default(),
             peers: StdMutex::default(),
@@ -1245,6 +1325,8 @@ impl Hub {
             start_gate: Gate::default(),
             #[cfg(test)]
             send_gate: Gate::default(),
+            #[cfg(test)]
+            answer_gate: Gate::default(),
         }
     }
 
@@ -1601,6 +1683,7 @@ impl Hub {
                     recording: Mutex::default(),
                     reports: Mutex::default(),
                     delivering: Mutex::default(),
+                    turning: Default::default(),
                     boundary: Notify::new(),
                     heard_at: StdMutex::default(),
                     heard_shown: StdMutex::default(),
@@ -1623,16 +1706,16 @@ impl Hub {
     /// hasn't yet; `None` for a hub that isn't one of the runtime's replicas (tests), whose writes aren't fenced. A
     /// session whose stored state its entry has yet to load ([`Hub::claim`]) is written only by the load.
     async fn fence(&self, id: Uuid, lease: &Mutex<Lease>) -> Result<Option<Fence>, Unfenced> {
-        self.fence_taking(id, lease, true).await
+        self.fence_taking(id, lease, Taking::Any).await
     }
 
-    /// [`Hub::fence`], taking the session over from another live replica that holds it if `take_over`, else failing
-    /// with [`OWNED_ELSEWHERE`](crate::handle::OWNED_ELSEWHERE).
+    /// [`Hub::fence`], taking the session over from another live replica that holds it as `take_over` allows, else
+    /// failing with [`OWNED_ELSEWHERE`](crate::handle::OWNED_ELSEWHERE).
     async fn fence_taking(
         &self,
         id: Uuid,
         lease: &Mutex<Lease>,
-        take_over: bool,
+        take_over: Taking,
     ) -> Result<Option<Fence>, Unfenced> {
         let Some(replica) = self.replica() else {
             return Ok(None);
@@ -1666,6 +1749,14 @@ impl Hub {
                 // Stepping down meanwhile suspended the entries' leases it could; this claim installs nothing, and the
                 // lease it took lapses or is claimed again at a newer epoch.
                 if self.owning().ok() != Some(before) {
+                    // One that started to drain meanwhile lets it go at once, or nobody else could claim the session
+                    // until it's gone: it hands off only the leases its entries hold.
+                    if self.draining() {
+                        let fence = Fence { replica, epoch };
+                        if let Err(e) = self.store.release_session(id, fence).await {
+                            tracing::warn!(session = %id, error = %e, "releasing a lease claimed as the replica started to drain");
+                        }
+                    }
                     return Err(Unfenced::Failed(stepped_down()));
                 }
                 *lease = Lease::Held(epoch);
@@ -1700,11 +1791,16 @@ impl Hub {
         Ok(())
     }
 
-    /// How many times this replica has stepped down, while it isn't stepped down now; an error while it is.
+    /// How many times this replica has stepped down, while it isn't stepped down now; an error while it is, or while it drains.
     fn owning(&self) -> sqlx::Result<u64> {
         let ownership = *self.ownership.lock().expect("hub lock");
         if ownership.stepped_down {
             return Err(stepped_down());
+        }
+        if ownership.draining {
+            return Err(sqlx::Error::Protocol(
+                "this runtime replica is draining, and takes no session on".into(),
+            ));
         }
         Ok(ownership.generation)
     }
@@ -1714,17 +1810,23 @@ impl Hub {
     /// otherwise (`take_over`) the session is taken over, as a supervisor that can't be redirected is owned where it
     /// links, and writes that reach a session outside [`Hub::handle`] are made where they're made. The one it took the
     /// session from finds its lease stale at its next write, and drops the session.
-    async fn claim_lease(&self, id: Uuid, replica: Uuid, take_over: bool) -> sqlx::Result<i64> {
+    async fn claim_lease(&self, id: Uuid, replica: Uuid, take_over: Taking) -> sqlx::Result<i64> {
         if let Some(epoch) = self.store.claim_session(id, replica).await? {
             return Ok(epoch);
         }
-        if !take_over {
+        let taken = match take_over {
+            Taking::No => None,
+            Taking::Any => Some(self.store.take_over_session(id, replica).await?),
+            Taking::Unaddressed => self
+                .store
+                .take_over_unaddressed_session(id, replica)
+                .await?
+                .map(Some),
+        };
+        let Some(taken) = taken else {
             return Err(sqlx::Error::Protocol(crate::handle::OWNED_ELSEWHERE.into()));
-        }
-        let epoch = self
-            .store
-            .take_over_session(id, replica)
-            .await?
+        };
+        let epoch = taken
             .ok_or_else(|| sqlx::Error::Protocol("this runtime replica counts as dead".into()))?;
         tracing::warn!(session = %id, epoch, "took the session over from another live runtime replica");
         Ok(epoch)
@@ -1794,14 +1896,28 @@ impl Hub {
     /// state since. Two claims load it once, and nothing else writes the session meanwhile. On an error the load is
     /// left for the next claim.
     pub async fn claim(self: &Arc<Self>, id: Uuid) -> sqlx::Result<()> {
-        self.claim_taking(id, true).await
+        self.claim_taking(id, Taking::Any).await
+    }
+
+    /// [`Hub::claim`] for a supervisor that follows redirects but whose session's owner gave no address to send it to:
+    /// takes the session over only while that owner still has none and isn't draining (ADR 38), else fails as
+    /// [`Hub::claim_unless_owned`] does.
+    pub async fn claim_from_unaddressed(self: &Arc<Self>, id: Uuid) -> sqlx::Result<()> {
+        self.claim_taking(id, Taking::Unaddressed).await
+    }
+
+    /// [`Hub::claim`] for a supervisor that follows redirects and found no other owner to be sent to: fails rather than
+    /// taking the session over from a replica that claimed it, or still holds it as it drains, meanwhile (ADR 38), so
+    /// its link is refused and it's routed again.
+    pub async fn claim_unless_owned(self: &Arc<Self>, id: Uuid) -> sqlx::Result<()> {
+        self.claim_taking(id, Taking::No).await
     }
 
     /// [`Hub::claim`] for a call that found no other owner ([`Hub::handle`]): fails with
     /// [`OWNED_ELSEWHERE`](crate::handle::OWNED_ELSEWHERE) rather than taking the session over from a replica that
     /// claimed it meanwhile.
     pub(crate) async fn claim_for_call(self: &Arc<Self>, id: Uuid) -> sqlx::Result<()> {
-        self.claim_taking(id, false).await
+        self.claim_taking(id, Taking::No).await
     }
 
     /// Whether this replica holds session `id`'s lease, as far as its entry knows (its writes find out if it's stale),
@@ -1854,7 +1970,7 @@ impl Hub {
         }
     }
 
-    async fn claim_taking(self: &Arc<Self>, id: Uuid, take_over: bool) -> sqlx::Result<()> {
+    async fn claim_taking(self: &Arc<Self>, id: Uuid, take_over: Taking) -> sqlx::Result<()> {
         let Some(me) = self.replica() else {
             return Ok(());
         };
@@ -1873,11 +1989,9 @@ impl Hub {
         // An entry that never held the session, of one another replica held last.
         let mut foreign = false;
         if !unloaded && *live.lease.lock().await == Lease::Unclaimed {
-            foreign = self
-                .store
-                .session_holder(id)
-                .await?
-                .is_some_and(|holder| holder != Some(me));
+            // Any row of who holds it says a replica claimed it before, so the session may have left something to load:
+            // one released, or one handed to this replica while a UI following it had made the entry (ADR 38).
+            foreign = self.store.session_holder(id).await?.is_some();
             if foreign {
                 self.unloaded.lock().expect("hub lock").insert(id);
                 unloaded = true;
@@ -2038,6 +2152,267 @@ impl Hub {
                 }
             }
         }
+    }
+
+    /// This replica starts to drain (ADR 38, "Deploys"): it claims no session from now on, so it takes none on while it
+    /// hands off those it owns ([`Hub::hand_off_all`]). Its entries' leases are kept until then.
+    pub fn drain(&self) {
+        self.ownership.lock().expect("hub lock").draining = true;
+    }
+
+    /// Whether this replica is draining ([`Hub::drain`]).
+    pub fn draining(&self) -> bool {
+        self.ownership.lock().expect("hub lock").draining
+    }
+
+    /// This replica, draining, closes its UIs' connections with "going away" and takes no more: they reconnect to
+    /// another replica and resume (ADR 38, "Deploys").
+    pub fn go_away(&self) {
+        self.going_away.send_replace(true);
+    }
+
+    /// Whether this replica has gone away ([`Hub::go_away`]), and when it does.
+    pub fn going_away(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.going_away.subscribe()
+    }
+
+    /// Hands each session this replica owns to another as it drains (ADR 38, "Deploys"), quiet ones first; one mid-turn
+    /// is handed off like the rest, since attaching takes a turn over. A session whose agent is up goes to the live
+    /// replica that isn't draining and owns the fewest: its supervisor is sent there (`Redirect`, built from the
+    /// replica's registered address by `address`), and once its link here has closed, with everything it sent before
+    /// recorded, its lease moves there in one statement. Its agent keeps running, and the other replica attaches as its
+    /// supervisor links there, waiting for the lease if it links first. A session with no link has no live state to
+    /// carry over: its lease is released, and whichever replica needs it next claims it (the sweep of sessions nobody
+    /// owns, or a call). With no other replica to take them, or once `until` has passed, sessions are kept, and their
+    /// leases go as this replica deregisters; one already being handed off is finished, which takes at most a few
+    /// seconds more.
+    pub async fn hand_off_all(
+        &self,
+        address: impl Fn(&str) -> Option<String>,
+        until: tokio::time::Instant,
+    ) -> HandOffs {
+        let mut done = HandOffs::default();
+        let Some(me) = self.replica() else {
+            return done;
+        };
+        let entries: Vec<(Uuid, Arc<Live>)> = self
+            .sessions
+            .lock()
+            .expect("hub lock")
+            .iter()
+            .map(|(id, live)| (*id, live.clone()))
+            .collect();
+        // Ordered by what can be read at once; one whose state is busy goes last, read then, so it holds up no other.
+        let mut ordered = Vec::with_capacity(entries.len());
+        let mut busy = Vec::new();
+        for (id, live) in entries {
+            let read = live
+                .state
+                .try_lock()
+                .map(|state| (state.agent.clone(), state.turn_running));
+            match read {
+                Ok((agent, running)) => ordered.push((running, id, live, Some(agent))),
+                Err(_) => busy.push((true, id, live, None)),
+            }
+        }
+        ordered.sort_by_key(|(running, ..)| *running);
+        ordered.extend(busy);
+        for (_, id, live, agent) in ordered {
+            if tokio::time::Instant::now() >= until {
+                done.kept += 1;
+                continue;
+            }
+            let agent = match agent {
+                Some(agent) => agent,
+                // One whose state is held past the deadline is kept, as it would be once that has passed.
+                None => match tokio::time::timeout_at(until, live.state.lock()).await {
+                    Ok(state) => state.agent.clone(),
+                    Err(_) => {
+                        done.kept += 1;
+                        continue;
+                    }
+                },
+            };
+            match self.hand_off(me, id, &live, agent, &address, until).await {
+                Ok(HandOff::Handed) => done.handed += 1,
+                Ok(HandOff::Released) => done.released += 1,
+                Ok(HandOff::Kept) => done.kept += 1,
+                Ok(HandOff::Unheld) => {}
+                Err(e) => {
+                    tracing::warn!(session = %id, error = %e, "handing the session off; its lease goes as this replica deregisters");
+                    done.kept += 1;
+                }
+            }
+        }
+        done
+    }
+
+    async fn hand_off(
+        &self,
+        me: Uuid,
+        id: Uuid,
+        live: &Arc<Live>,
+        agent: Option<Arc<AgentConn>>,
+        address: &impl Fn(&str) -> Option<String>,
+        until: tokio::time::Instant,
+    ) -> sqlx::Result<HandOff> {
+        let Ok(mut lease) = tokio::time::timeout_at(until, live.lease.lock()).await else {
+            return Ok(HandOff::Kept);
+        };
+        let Lease::Held(epoch) = *lease else {
+            return Ok(HandOff::Unheld);
+        };
+        let fence = Fence { replica: me, epoch };
+        let Some(agent) = agent else {
+            // Bounded, so a lock on its row held past the deadline holds up no other session's hand-off.
+            let Ok(released) =
+                tokio::time::timeout_at(until, self.store.release_session(id, fence)).await
+            else {
+                return Ok(HandOff::Kept);
+            };
+            let released = released?;
+            *lease = Lease::Lost;
+            drop(lease);
+            if released {
+                self.let_go(id, live);
+                return Ok(HandOff::Released);
+            }
+            self.lose(id, &live.lease);
+            return Ok(HandOff::Unheld);
+        };
+        // A supervisor still preparing the pod or its agent, or not yet sent `AgentReady` for it, would start the agent
+        // over on its next link; one too old to follow redirects doesn't follow one at all. Either keeps its link here
+        // until this replica exits, as with one replica.
+        if !agent.attachable() || !agent.follows_redirects() {
+            return Ok(HandOff::Kept);
+        }
+        let Ok(target) = tokio::time::timeout_at(until, self.store.fewest_owned(me)).await else {
+            return Ok(HandOff::Kept);
+        };
+        let Some((to, at)) = target? else {
+            return Ok(HandOff::Kept);
+        };
+        let Some(url) = address(&at) else {
+            tracing::warn!(session = %id, replica = %to, address = at, "the replica to hand the session to has no address to send its supervisor to");
+            return Ok(HandOff::Kept);
+        };
+        // Writes under the lease need it while the link ends.
+        drop(lease);
+        // What the supervisor sent before it read the redirect is recorded here, as its owner, before the lease moves: it
+        // reads no more of the agent until it links to the next owner. One that doesn't close the link in time loses it,
+        // as does one the redirect couldn't be sent on (its link was going already).
+        let over = |within| {
+            tokio::time::timeout(within, async {
+                while !agent.link_over() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+        };
+        let sent = agent.redirect(url.clone());
+        if !sent || over(std::time::Duration::from_secs(5)).await.is_err() {
+            if sent {
+                tracing::warn!(session = %id, "the supervisor didn't end its link after it was redirected; dropping it");
+                agent.drop_link();
+            }
+            // A message the link's handler is still handling may yet write: the lease stays until it's done, or until this
+            // replica exits.
+            if over(HAND_OFF_STEP).await.is_err() {
+                tracing::warn!(session = %id, "the link's handler is still busy; keeping the session");
+                return Ok(HandOff::Kept);
+            }
+        }
+        // A turn whose answer came before the link closed stores how it ended (and lets go of what it carried) under
+        // this lease; one still waiting fails with the link at once, and is the next owner's.
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while live.turning.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        // One still storing it would be run again by the next owner, whose supervisor no longer has it open: the session
+        // stays, and its lease goes as this replica deregisters.
+        // From here each step is bounded by the deadline, or a few seconds past it, so a hand-off under way finishes
+        // rather than stopping halfway, and the drain still fits in the pod's grace period.
+        let step = || until.max(tokio::time::Instant::now() + HAND_OFF_STEP);
+        if settled.is_err() {
+            tracing::warn!(session = %id, "a turn was still storing what its answer settled; keeping the session");
+            let _ = tokio::time::timeout_at(step(), self.detach(id, &agent)).await;
+            return Ok(HandOff::Kept);
+        }
+        let Ok(mut lease) = tokio::time::timeout_at(step(), live.lease.lock()).await else {
+            let _ = tokio::time::timeout_at(step(), self.detach(id, &agent)).await;
+            return Ok(HandOff::Kept);
+        };
+        let moved = if *lease == Lease::Held(epoch) {
+            match tokio::time::timeout_at(step(), self.store.hand_off_session(id, fence, to)).await
+            {
+                Ok(moved) => moved,
+                // Whether it committed isn't known: this replica writes nothing more of the session either way. If the
+                // lease stayed, it goes as this replica deregisters.
+                Err(_) => {
+                    tracing::warn!(session = %id, "moving the session's lease took too long; letting the session go");
+                    *lease = Lease::Lost;
+                    drop(lease);
+                    self.lose(id, &live.lease);
+                    return Ok(HandOff::Kept);
+                }
+            }
+        } else {
+            Ok(None)
+        };
+        let moved = match moved {
+            Ok(moved) => moved,
+            Err(e) => {
+                drop(lease);
+                let _ = tokio::time::timeout_at(step(), self.detach(id, &agent)).await;
+                return Err(e);
+            }
+        };
+        if moved.is_none() {
+            // Another replica claimed it since, or the one picked stopped taking sessions meanwhile: the link is gone
+            // either way, and its supervisor links again wherever it was sent.
+            let kept = *lease == Lease::Held(epoch)
+                && matches!(
+                    tokio::time::timeout_at(step(), self.store.current_session(id, fence)).await,
+                    Ok(Ok(true))
+                );
+            if kept {
+                drop(lease);
+                let _ = tokio::time::timeout_at(step(), self.detach(id, &agent)).await;
+                return Ok(HandOff::Kept);
+            }
+            *lease = Lease::Lost;
+            drop(lease);
+            self.lose(id, &live.lease);
+            return Ok(HandOff::Unheld);
+        }
+        *lease = Lease::Lost;
+        drop(lease);
+        self.let_go(id, live);
+        tracing::info!(session = %id, replica = %to, "handed the session off");
+        // The supervisor may have linked again since the sessions were ordered: the link it's on now is sent on too.
+        let current = match tokio::time::timeout_at(step(), live.state.lock()).await {
+            Ok(state) => state.agent.clone(),
+            Err(_) => None,
+        };
+        if let Some(current) = current.filter(|c| !Arc::ptr_eq(c, &agent)) {
+            current.redirect(url);
+            current.drop_link();
+        }
+        Ok(HandOff::Handed)
+    }
+
+    /// Drops entry `live` of session `id`, whose lease this replica let go of, as [`Hub::lose`] does: it writes nothing
+    /// more, and its UIs' streams end, so they follow the session to its next owner. Its link is left to the caller.
+    fn let_go(&self, id: Uuid, live: &Arc<Live>) {
+        {
+            let mut sessions = self.sessions.lock().expect("hub lock");
+            if sessions.get(&id).is_some_and(|l| Arc::ptr_eq(l, live)) {
+                sessions.remove(&id);
+            }
+        }
+        self.unloaded.lock().expect("hub lock").insert(id);
+        live.events.lock().expect("hub lock").take();
     }
 
     /// The sessions that changed, as they do, whoever owns them.
@@ -2692,10 +3067,13 @@ impl Hub {
                     turn = Some((request_id, reply));
                 } else if request["method"] == "_session/steering" {
                     let hub = self.clone();
+                    let turning = Turning::new(self.live(id));
                     tokio::spawn(async move {
-                        let answer = reply
-                            .await
-                            .unwrap_or_else(|_| Err(RpcError::disconnected()));
+                        let _turning = turning;
+                        // Unanswered, the link closed: it stays held, and the next link says whether the agent has it.
+                        let Ok(answer) = reply.await else {
+                            return;
+                        };
                         hub.steer_answered(id, request_id, answer).await;
                     });
                 }
@@ -2777,7 +3155,9 @@ impl Hub {
                     }
                 }
                 let (hub, agent) = (self.clone(), agent.clone());
+                let turning = Turning::new(self.live(id));
                 tokio::spawn(async move {
+                    let _turning = turning;
                     // Unanswered, the link closed: the turn goes on under the agent's next one, if any.
                     let Ok(result) = turn.await else {
                         return;
@@ -3429,6 +3809,15 @@ impl Hub {
     }
 
     pub async fn detach_agent(&self, id: Uuid, agent: &Arc<AgentConn>) {
+        // A link this hub redirected as it hands the session off ([`Hub::hand_off_all`]) is the next owner's to take
+        // over, turn and requests and all: the hand-off detaches it only if it keeps the session.
+        if agent.redirected() {
+            return;
+        }
+        self.detach(id, agent).await;
+    }
+
+    async fn detach(&self, id: Uuid, agent: &Arc<AgentConn>) {
         let resolved: Vec<(u64, Option<String>)> = {
             // A link this hub dropped finds no entry, and makes none: the session's next entry loads its state afresh.
             let Some(live) = self.existing(id) else {
@@ -4135,6 +4524,7 @@ impl Hub {
         held: Option<Uuid>,
         delivered: bool,
     ) -> Result<Value, RpcError> {
+        let _turning = Turning::new(self.live(id));
         // Taken for this turn, and put back if it turns out not to be sent: the agent hears them with whatever goes
         // after it instead (#462). Once it's sent, they're held with it (`hold_riding`).
         let senders = self.senders(id, held).await;
@@ -4200,6 +4590,8 @@ impl Hub {
             return Err(self.unsent(id, held).await);
         };
         let result = answer.await;
+        #[cfg(test)]
+        self.answer_gate.pass().await;
         let (end, forced) = self.turn_end_of(id, agent, request, &result).await;
         match &end {
             _ if matches!(&result, Err(e) if e.is_disconnected()) => {
@@ -5030,6 +5422,7 @@ impl Hub {
         held: Option<Uuid>,
         message: Option<Uuid>,
     ) -> Result<Value, RpcError> {
+        let _turning = Turning::new(self.live(id));
         // Taken once, and with every attempt from here on: a steer the agent turns into a prompt, or one that can't be
         // delivered at all, must not lose the notes that were meant to lead this message (#462).
         let mut riding = self.take_riding_notes(id).await;
@@ -5070,7 +5463,10 @@ impl Hub {
                 )
             };
             self.sent(id, held, request, false).await;
-            let result = match answer.await {
+            let answer = answer.await;
+            #[cfg(test)]
+            self.answer_gate.pass().await;
+            let result = match answer {
                 Ok(result) => result,
                 Err(e) => {
                     self.return_riding_notes(id, riding).await;

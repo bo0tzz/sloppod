@@ -300,6 +300,20 @@ On `SIGTERM` the runtime stops taking new model requests (they get `503` with `r
 An answer still streaming after that is cut.
 Claude Code tries a cut answer again at once, and a refused or unreachable request again with backoff for about three minutes (checked against Claude Code 2.1.310), so a turn carries on once the next runtime is up: what it loses is the tokens spent on the cut answer, which the endpoint bills again.
 With the chart's `Recreate` strategy the next runtime starts only after this one exits, so a deploy takes up to a minute longer while answers finish.
+
+**What else a stopping runtime does (ADR 38, "Deploys").**
+On `SIGTERM` a replica drains: its readiness probe (`/readyz`; liveness stays on `/healthz`) fails, and it marks itself `draining`, so it takes no session, job or row on.
+It stops its job runs and the background work it claimed rows for, and waits up to 20 seconds for them.
+Once they have all stopped, and its gauges' reporting with them, it lets their leases and claims go, so the other replicas take them over at once.
+If any is still going after the wait, it keeps every lease and claim and doesn't delete its replica row, so nothing taken over overlaps it: the other replicas take them over once its heartbeat lapses (20 seconds after it exits).
+It then hands each session it owns whose agent is up to the live replica that isn't draining and owns the fewest, quiet ones first, while its agent keeps running, mid-turn or not.
+Its supervisor is sent there first (`Redirect`): it stops reading the agent and ends the link, so what it sent before is recorded by the old owner, and what the agent says after waits for the new one.
+Once the link's handler has finished with it (or after 5 seconds, when the replica drops it; a handler still busy 2 seconds after that keeps the session), and a turn or steer answered on it has stored what that settled, the session's lease moves in one statement (a session where that takes over 3 seconds stays).
+The new owner's link waits up to 10 seconds for that lease rather than taking the session over, and is refused, to try again, if the old owner still has it by then.
+A session it owns with no link is released instead, and the replica that needs it next claims it.
+A session whose supervisor is still preparing its pod or agent, or whose agent the runtime is still initializing, would start the agent over on a redirect, so it stays, as do sessions not reached within 20 seconds: their leases go as the replica deregisters, and their supervisors reconnect through the Service to whichever replica claims them.
+Then it closes its UIs' `/acp` connections with "going away" (1001), and they reconnect to another replica.
+With no other replica to take them (one replica, or `Recreate`), its sessions with a link stay where they are until it exits, and their supervisors reconnect to the next runtime as before; those without one are released as above.
 Sessions on Claude or Codex aren't affected: they reach their providers through the egress listener, not the runtime.
 
 **Context windows.**
