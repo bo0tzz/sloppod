@@ -489,6 +489,8 @@ async fn what_claude_code_counted_on_an_endpoint_model_is_left_out(db: PgPool) {
         )
     };
     let base = query_api(vec![
+        // Another session's, from when the store's data starts.
+        cost(Uuid::now_v7(), &[(0, 0.5)]),
         cost(session, &[(70, 1.0)]),
         on_endpoint("sloppod.model", &[(80, 164.0)]),
         on_endpoint("sloppod_model", &[(90, 50.0)]),
