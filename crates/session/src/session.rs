@@ -629,6 +629,12 @@ impl LiveState {
         self.runs_on(agent) && !agent.is_closed()
     }
 
+    /// Whether a turn is sent on `agent`: one it ends on, and not redirected, which sends nothing more. A turn not sent
+    /// goes back to the queue, for the session's next owner (ADR 38).
+    fn sends_on(&self, agent: &Arc<AgentConn>) -> bool {
+        self.ends_on(agent) && !agent.redirected()
+    }
+
     /// Whether nothing starts a turn by itself: the session waits for its usage limit, or one is being worked out.
     fn held_for_limit(&self) -> bool {
         self.limited_until.is_some() || self.limit_pending.is_some()
@@ -4208,7 +4214,13 @@ impl Hub {
             "permission request answered"
         );
         match permission.asker {
-            Asker::Agent { request_id, agent } => agent.respond(request_id, result),
+            Asker::Agent { request_id, agent } => {
+                // Its supervisor still has the request waiting, and reports it to the next link, which asks again: the
+                // link went, or was redirected as this replica hands the session off.
+                if !agent.respond(request_id, result) {
+                    tracing::info!(session = %id, permission = pid, "the answer didn't reach the agent; it's asked again once the agent links");
+                }
+            }
             Asker::Tool { key, questions } => {
                 let answer = result.unwrap_or_else(|_| json!({"action": "cancel"}));
                 // The notice is kept until it reaches the agent, so the question can go once that's stored. If it
@@ -4591,7 +4603,7 @@ impl Hub {
             if held.is_some() && state.cancel_unsent == held {
                 state.cancel_unsent = None;
                 Err(true)
-            } else if state.ends_on(agent) {
+            } else if state.sends_on(agent) {
                 let mut params = json!({"sessionId": agent_session_id, "prompt": prompt});
                 // Where ACP reserves it, for an agent that puts its work under the runtime's trace.
                 if let Some(traceparent) = trace.send() {

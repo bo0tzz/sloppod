@@ -678,6 +678,125 @@ async fn a_draining_replicas_sessions_go_to_the_other_and_their_turns_carry_on(d
     }
 }
 
+/// What the old owner would send its supervisor after the `Redirect` is refused rather than dropped behind it (ADR 38):
+/// a message queued there that a turn ending then would send is kept, and the agent gets it from the next owner.
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_message_the_old_owner_would_send_after_the_redirect_reaches_the_agent_from_the_next(
+    db: PgPool,
+) {
+    use sloppod_protocol::link::{AgentReady, RunningAgent, ToSupervisor};
+    use sloppod_session::agent::from_agent;
+
+    let (a, b, c, s) = three(&db).await;
+    replicas::drain(&db, c.id).await.unwrap();
+    let (agent, mut to_a) = link();
+    a.hub.attach_agent(s, agent.clone()).await;
+    let ready = AgentReady {
+        agent_session_id: "agent-session".into(),
+        capabilities: json!({}),
+        mcp_servers: None,
+        missing: Vec::new(),
+    };
+    a.hub
+        .agent_ready(s, &agent, ready.agent_session_id.clone(), json!({}), None)
+        .await;
+    // Mid-turn, with a message waiting behind it.
+    let turn = {
+        let hub = a.hub.clone();
+        let params = json!({"sessionId": s, "prompt": [{"type": "text", "text": "First"}]});
+        tokio::spawn(async move { hub.prompt(s, params).await })
+    };
+    let request = sent(&mut to_a, |m| {
+        acp(m).filter(|m| m["method"] == "session/prompt")
+    })
+    .await;
+    let next = {
+        let hub = a.hub.clone();
+        let params = json!({"sessionId": s, "prompt": [{"type": "text", "text": "Behind it"}]});
+        tokio::spawn(async move { hub.prompt(s, params).await })
+    };
+    let kept = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !sloppod_db::db::queues(&db)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(id, queue)| *id == s && json!(queue).to_string().contains("Behind it"))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(kept.is_ok(), "the queued message is kept");
+
+    a.hub.drain();
+    replicas::drain(&db, a.id).await.unwrap();
+    let handing = {
+        let hub = a.hub.clone();
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+            hub.hand_off_all(|at| Some(format!("http://{at}:8081")), until)
+                .await
+        })
+    };
+    sent(&mut to_a, |m| {
+        matches!(m, ToSupervisor::Redirect { .. }).then_some(())
+    })
+    .await;
+    // The turn's answer was on the link before the supervisor read the redirect: the turn ends at `a`, and the message
+    // behind it would be sent next, behind the redirect.
+    let end = json!({"jsonrpc": "2.0", "id": request["id"], "result": {"stopReason": "end_turn"}});
+    from_agent(&a.hub, s, &agent, end).await;
+    turn.await.unwrap().unwrap();
+    // A UI's prompt reaching `a` now isn't taken: it drains, and the UI sends it again, to the next owner.
+    let params = json!({"sessionId": s, "prompt": [{"type": "text", "text": "Sent late"}]});
+    let refused = a.hub.prompt(s, params).await.unwrap_err();
+    assert!(
+        refused.message.contains("send it again"),
+        "{}",
+        refused.message
+    );
+    // The message behind the turn isn't sent behind the redirect: it's kept for the next owner, and its sender told so.
+    let unsent = tokio::time::timeout(std::time::Duration::from_secs(5), next)
+        .await
+        .expect("the message behind the turn waits on a link that sends nothing")
+        .unwrap()
+        .unwrap_err();
+    assert!(unsent.message.contains("kept"), "{}", unsent.message);
+    while let Ok(message) = to_a.try_recv() {
+        assert!(
+            acp(message).is_none(),
+            "nothing is sent to the agent after the redirect"
+        );
+    }
+
+    agent.close();
+    a.hub.detach_agent(s, &agent).await;
+    drop(sloppod_session::agent::LinkOver(agent.clone()));
+    let handed = handing.await.unwrap();
+    assert_eq!(handed.handed, 1);
+    assert_eq!(owner(&db, s).await, Some(b.id));
+
+    // The supervisor links to `b`, which sends the agent the message `a` kept.
+    let (agent, mut to_b) = link();
+    b.hub.claim(s).await.unwrap();
+    b.hub.attach_agent(s, agent.clone()).await;
+    b.hub
+        .adopt_agent(
+            s,
+            &agent,
+            RunningAgent {
+                ready,
+                open: Vec::new(),
+                waiting: Vec::new(),
+            },
+        )
+        .await;
+    sent(&mut to_b, |m| {
+        acp(m).filter(|m| m["method"] == "session/prompt" && m.to_string().contains("Behind it"))
+    })
+    .await;
+}
+
 /// A proposal changed on a replica that doesn't own its session, as one carried out there says what it waits on, reaches
 /// the UI following the session on its owner.
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]

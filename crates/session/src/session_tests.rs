@@ -8548,6 +8548,31 @@ async fn a_hand_off_keeps_a_session_whose_agent_is_still_starting() {
     ));
 }
 
+#[tokio::test]
+async fn nothing_is_sent_on_a_link_after_its_redirect() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let agent = AgentConn::new(tx);
+    agent.allow_redirect();
+    assert!(agent.redirect("http://b".into()));
+    assert!(agent.redirected());
+    assert!(matches!(rx.try_recv(), Ok(ToSupervisor::Redirect { .. })));
+    // Refused rather than queued behind the redirect, where the link's writer would drop it: a request is answered at
+    // once as on a link that went.
+    assert!(!agent.notify("session/cancel", json!({})));
+    let (_, answer) = agent.send_request("session/prompt", json!({}));
+    assert!(answer.await.unwrap_err().is_disconnected());
+    let ran = agent
+        .run(
+            vec!["true".into()],
+            Vec::new(),
+            String::new(),
+            Duration::from_secs(1),
+        )
+        .await;
+    assert!(ran.is_err());
+    assert!(rx.try_recv().is_err(), "nothing queued after the redirect");
+}
+
 /// An enforcer that records what each write did, in order, by any replica.
 #[derive(Default)]
 struct Recording(std::sync::Mutex<Vec<&'static str>>);

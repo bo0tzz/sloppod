@@ -89,9 +89,45 @@ struct SentIdentities {
     default: Option<Option<GitIdentity>>,
 }
 
+/// The link's channel to the supervisor, which takes nothing once the supervisor was sent a `Redirect` (ADR 38): the
+/// link's writer stops behind it, so what came after would be dropped unsent. Refused here instead, it's handled as on
+/// a link that went, and reaches the agent from the session's next owner.
+struct Gated {
+    tx: mpsc::UnboundedSender<ToSupervisor>,
+    redirected: Mutex<bool>,
+}
+
+/// The supervisor isn't reached on this link any more: it went, or was redirected.
+#[derive(Debug)]
+struct Unlinked;
+
+impl Gated {
+    fn send(&self, message: ToSupervisor) -> Result<(), Unlinked> {
+        let redirected = self.redirected.lock().expect("gate lock");
+        if *redirected {
+            return Err(Unlinked);
+        }
+        self.tx.send(message).map_err(|_| Unlinked)
+    }
+
+    /// Queues the `Redirect`, under the lock sends take, so each is queued before it or refused.
+    fn redirect(&self, address: String) -> bool {
+        let mut redirected = self.redirected.lock().expect("gate lock");
+        if self.tx.send(ToSupervisor::Redirect { address }).is_err() {
+            return false;
+        }
+        *redirected = true;
+        true
+    }
+
+    fn redirected(&self) -> bool {
+        *self.redirected.lock().expect("gate lock")
+    }
+}
+
 /// JSON-RPC to the agent, carried over the supervisor link.
 pub struct AgentConn {
-    tx: mpsc::UnboundedSender<ToSupervisor>,
+    tx: Gated,
     pending: Mutex<HashMap<i64, oneshot::Sender<Result<Value, RpcError>>>>,
     next_id: AtomicI64,
     /// Commands run in the pod (`ToSupervisor::Run`) waiting for their result.
@@ -129,8 +165,6 @@ pub struct AgentConn {
     writes: Mutex<HashMap<Uuid, oneshot::Sender<Result<String, String>>>>,
     /// The supervisor follows `Redirect` to the replica that owns the session (ADR 38); older ones don't.
     redirects: std::sync::atomic::AtomicBool,
-    /// The link was ended with a `Redirect`, which its writer sends before it closes.
-    redirected: std::sync::atomic::AtomicBool,
     /// Whether the link's handler has returned ([`LinkOver`]), so it handles nothing more of what the supervisor sent.
     over: std::sync::atomic::AtomicBool,
     /// The supervisor has its agent up (attached, or started), so what it's sent now isn't dropped while it prepares.
@@ -143,7 +177,10 @@ pub struct AgentConn {
 impl AgentConn {
     pub fn new(tx: mpsc::UnboundedSender<ToSupervisor>) -> Self {
         Self {
-            tx,
+            tx: Gated {
+                tx,
+                redirected: Mutex::new(false),
+            },
             pending: Mutex::default(),
             next_id: AtomicI64::new(1),
             runs: Mutex::default(),
@@ -166,20 +203,21 @@ impl AgentConn {
             up: std::sync::atomic::AtomicBool::new(false),
             attachable: std::sync::atomic::AtomicBool::new(false),
             redirects: std::sync::atomic::AtomicBool::new(false),
-            redirected: std::sync::atomic::AtomicBool::new(false),
             over: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    fn send_acp(&self, message: Value) {
-        let _ = self.tx.send(ToSupervisor::Acp { message });
+    /// Says whether it was sent: not on a link that went, or once the supervisor was redirected.
+    fn send_acp(&self, message: Value) -> bool {
+        self.tx.send(ToSupervisor::Acp { message }).is_ok()
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         self.send_request(method, params).1.await
     }
 
-    /// Sends a request and returns its id, which a supervisor reports while it's open, with its answer to come.
+    /// Sends a request and returns its id, which a supervisor reports while it's open, with its answer to come. One that
+    /// can't be sent is answered at once as disconnected.
     pub fn send_request(
         &self,
         method: &str,
@@ -188,21 +226,25 @@ impl AgentConn {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().expect("pending lock").insert(id, tx);
-        self.send_acp(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        if !self.send_acp(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})) {
+            self.pending.lock().expect("pending lock").remove(&id);
+        }
         let answer = async move { rx.await.unwrap_or_else(|_| Err(RpcError::disconnected())) };
         (id, answer)
     }
 
-    pub fn notify(&self, method: &str, params: Value) {
-        self.send_acp(json!({"jsonrpc": "2.0", "method": method, "params": params}));
+    /// Says whether it was sent.
+    pub fn notify(&self, method: &str, params: Value) -> bool {
+        self.send_acp(json!({"jsonrpc": "2.0", "method": method, "params": params}))
     }
 
-    pub fn respond(&self, id: Value, result: Result<Value, RpcError>) {
+    /// Says whether it was sent.
+    pub fn respond(&self, id: Value, result: Result<Value, RpcError>) -> bool {
         let message = match result {
             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
             Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
         };
-        self.send_acp(message);
+        self.send_acp(message)
     }
 
     pub fn sync_transcript(&self) {
@@ -646,26 +688,24 @@ impl AgentConn {
 
     /// Sends the supervisor to the replica at `address`, which is to own the session (ADR 38, "Deploys"). It stops
     /// reading its agent there and ends the link, so what it sent before reaches this replica first, and the rest the
-    /// next; the link closes once it has ([`AgentConn::is_closed`]). One that doesn't follow redirects only loses its
-    /// link, and links again wherever it lands. Says whether the supervisor was sent on.
+    /// next; the link closes once it has ([`AgentConn::is_closed`]). Nothing is sent on the link after it: what would be
+    /// is refused, as on a link that went, so it reaches the agent from the next owner, or its caller tries again. One
+    /// that doesn't follow redirects only loses its link, and links again wherever it lands. Says whether the
+    /// supervisor was sent on.
     pub fn redirect(&self, address: String) -> bool {
-        // Marked before it's sent: the link may end as soon as the supervisor reads it, and its handler is to find it
+        // Marked as it's queued: the link may end as soon as the supervisor reads it, and its handler is to find it
         // redirected then, not detach it as a link that went.
-        if self.redirects.load(Ordering::Relaxed) {
-            self.redirected.store(true, Ordering::SeqCst);
-            if self.tx.send(ToSupervisor::Redirect { address }).is_ok() {
-                return true;
-            }
-            self.redirected.store(false, Ordering::SeqCst);
+        if self.redirects.load(Ordering::Relaxed) && self.tx.redirect(address) {
+            return true;
         }
         self.drop_link();
         false
     }
 
     /// Whether the link was ended with a `Redirect` ([`AgentConn::redirect`]), which is to reach the supervisor before
-    /// the link closes.
+    /// the link closes. Nothing more is sent on it.
     pub fn redirected(&self) -> bool {
-        self.redirected.load(Ordering::SeqCst)
+        self.tx.redirected()
     }
 
     /// Whether the link's handler has finished with it ([`LinkOver`]): unlike [`AgentConn::is_closed`], which a dropped
