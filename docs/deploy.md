@@ -600,7 +600,7 @@ That keeps it to the list even if it's compromised.
 
 While a session holds a live grant, Cilium redirects its connections to the API server (`kube-apiserver`, ports 443 and 6443) to its kube listener, and the authorizer allows a request only when one of its grants covers it, putting a short-lived token for its ServiceAccount in place of the placeholder its kubeconfig holds.
 Revoking a grant, or its expiry, deletes the listener first, which ends open watches, `exec` and port-forwards, then the bindings; meanwhile the authorizer refuses all of the session's requests.
-The session finds `~/.kube/config` written for it, and kubectl in mise's global config for `mise install`.
+Every session finds `~/.kube/config` written for it, with a placeholder token, and while it holds a grant, kubectl in mise's global config for `mise install`.
 
 ## Work graphs' Inbox
 

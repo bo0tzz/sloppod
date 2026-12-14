@@ -72,7 +72,7 @@ pub fn write_kubeconfig(home: &Path, config: Option<&KubeConfig>, ca: &Path) -> 
             _ => {}
         },
     }
-    match config {
+    match config.filter(|c| c.live) {
         Some(_) => {
             std::fs::create_dir_all(fragment.parent().expect("a parent"))?;
             std::fs::write(&fragment, TOOL_FRAGMENT)?;
@@ -108,6 +108,7 @@ mod tests {
         let config = KubeConfig {
             server: "https://kubernetes.default.svc.cluster.local".into(),
             namespace: Some("app".into()),
+            live: true,
         };
         write_kubeconfig(&home, Some(&config), Path::new("/w/.sloppod/ca.crt")).unwrap();
         let written = std::fs::read_to_string(kubeconfig_path(&home)).unwrap();
@@ -120,6 +121,14 @@ mod tests {
                 .unwrap()
                 .contains("kubectl")
         );
+        // Without a grant the file stays, for one made through another replica, but kubectl doesn't come with it.
+        let idle = KubeConfig {
+            live: false,
+            ..config.clone()
+        };
+        write_kubeconfig(&home, Some(&idle), Path::new("/w/.sloppod/ca.crt")).unwrap();
+        assert!(kubeconfig_path(&home).exists());
+        assert!(!tool_fragment_path(&home).exists());
         write_kubeconfig(&home, None, Path::new("/ca")).unwrap();
         assert!(!kubeconfig_path(&home).exists());
         assert!(!tool_fragment_path(&home).exists());

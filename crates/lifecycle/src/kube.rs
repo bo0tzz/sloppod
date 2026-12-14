@@ -253,7 +253,7 @@ pub fn follow_levels(state: &AppState) {
     });
 }
 
-/// Where `~/.kube/config` points the session's kubectl while it holds Kubernetes access: the API server by the name
+/// Where `~/.kube/config` points the session's kubectl on a deployment that offers `kube`: the API server by the name
 /// the kube listener's certificate covers, in the first namespace of its grants.
 pub async fn config_for(state: &AppState, id: Uuid) -> Option<sloppod_protocol::link::KubeConfig> {
     if !state.kube_access.settings.enabled() {
@@ -266,13 +266,18 @@ pub async fn config_for(state: &AppState, id: Uuid) -> Option<sloppod_protocol::
             return None;
         }
     };
-    let first = grants.first()?;
+    // Written whether or not it holds a grant: it isn't a credential, and the server it names doesn't change, so a grant
+    // made through a replica its link isn't on works before the file is sent again.
     Some(sloppod_protocol::link::KubeConfig {
         server: format!(
             "https://kubernetes.default.svc.{}",
             state.config.cluster_domain
         ),
-        namespace: kube_access::bound_in(&first.params).and_then(|ns| ns.into_iter().next()),
+        namespace: grants
+            .first()
+            .and_then(|first| kube_access::bound_in(&first.params))
+            .and_then(|ns| ns.into_iter().next()),
+        live: !grants.is_empty(),
     })
 }
 

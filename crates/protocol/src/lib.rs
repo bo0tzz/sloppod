@@ -1304,6 +1304,10 @@ pub mod link {
         /// The context's namespace: the first of the session's grants'.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub namespace: Option<String>,
+        /// Whether the session holds a live grant now; the file is there on every deployment that offers `kube`, so a
+        /// grant made through another replica than the one its link is on finds it, but kubectl comes with a grant.
+        #[serde(default)]
+        pub live: bool,
     }
 
     /// Who the session's commits are by (ADR 29): `default` on every repository but those in `repos`, which the
