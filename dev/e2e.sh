@@ -139,7 +139,7 @@ graph=$(post work/graphs "$(jq -nc --arg n "e2e $(date +%s)" '{name: $n}')" | jq
 item=$(post "work/graphs/$graph/items" '{"title": "e2e item"}' | jq -r .id)
 # No packages: the egress step below grants them.
 id=$(post sessions "$(jq -nc --arg p "$(script 'p{prompts}ng')" --arg m "$model" --arg g "$graph" \
-  '{prompt: $p, title: "e2e", model: $m, grants: [{capability: "work", params: {graph: $g, level: "plan"}}]}')" | jq -r .id)
+  '{prompt: $p, title: "e2e", model: $m, grants: [{capability: "work", params: {graph: $g, level: "plan"}}, {capability: "subsessions"}]}')" | jq -r .id)
 echo "$id"
 until_ok "ctl log $id | grep -q p1ng" 600 || fail "the first message wasn't answered"
 ctl log "$id" | tail -3

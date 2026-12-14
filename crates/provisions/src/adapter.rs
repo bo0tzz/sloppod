@@ -36,8 +36,8 @@ const DISALLOWED_TOOLS: &[&str] = &[
 pub fn session_prompt(context: &AgentContext, subagents: bool, memory: bool) -> String {
     let role = &context.session.role;
     let acts = role.acts();
-    // Whether it may start sub-sessions of its own (#495): every top-level session may, a sub-session only when its
-    // parent allowed it.
+    // Whether it may start sub-sessions of its own (#495): a top-level session when its owner turned it on, a
+    // sub-session when its parent allowed it.
     let spawns = crate::capabilities::holds(&context.session, &crate::capabilities::Part::Spawn);
     let mut prompt =
         String::from("You are running in a sloppod session: a sandboxed Kubernetes pod.\n");
@@ -963,7 +963,7 @@ mod tests {
             session: SessionContext {
                 session_id: "s".into(),
                 owner: "dev".into(),
-                // A top-level session starts with the ability to spawn (#495).
+                // One the user let start sub-sessions (#495, ADR 27 2026-12-14).
                 grants: vec![sloppod_contracts::Grant::new(
                     capability::SUBSESSIONS,
                     json!({}),
@@ -1067,6 +1067,17 @@ mod tests {
             !session_prompt(&with_repo(context(), "rw"), false, false)
                 .contains("built-in subagents")
         );
+
+        // A session starts without the `subsessions` grant unless the user turned it on (ADR 27, 2026-12-14): it isn't
+        // pointed at sub-sessions, only at its built-in subagents.
+        let mut plain = with_repo(context(), "rw");
+        plain
+            .session
+            .grants
+            .retain(|g| g.capability != capability::SUBSESSIONS);
+        let plain = session_prompt(&plain, true, false);
+        assert!(plain.contains("# Delegating") && plain.contains("built-in subagents"));
+        assert!(!plain.contains("spawn_session") && !plain.contains("goes to a sub-session"));
 
         // A sub-session doesn't start its own unless its parent allowed it (#495): it asks the parent instead.
         let mut sub = with_repo(context(), "rw");
