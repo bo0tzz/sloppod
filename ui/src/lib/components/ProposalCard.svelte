@@ -112,7 +112,7 @@
       <span class="text-muted flex shrink-0 items-center gap-2 text-xs" data-testid="proposal-working">
         <LoadingSpinner size="small" />
         {#if until}
-          <time datetime={progress?.until} title="Gives up at {until.title}">Waiting, at most until {until.label}</time>
+          <time datetime={progress?.until} title="Gives up at about {until.title}">Waiting, until about {until.label}</time>
         {:else if progress}
           Waiting…
         {:else}

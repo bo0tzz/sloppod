@@ -4129,7 +4129,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, publicProposal(proposal));
     }
     if (url.pathname === '/_mock/proposal' && req.method === 'POST') {
-      // A proposal of a session in any state: { session, kind, status, payload, result?, error?, progress?, review?: {verdict, summary,
+      // A proposal of a session in any state: { session, kind, status, payload, result?, error?, review?: {verdict, summary,
       // head_sha?, findings?}, diff?, commits? }.
       const body = await readBody(req);
       const session = sessions.get(body.session ?? '');
@@ -4143,7 +4143,6 @@ const server = http.createServer(async (req, res) => {
         payload: body.payload,
         ...(body.result ? { result: body.result } : {}),
         ...(body.error ? { error: body.error } : {}),
-        ...(body.progress ? { progress: body.progress } : {}),
         created_at: now(),
         ...(decided ? { decided_at: now(), decided_by: 'dev' } : {}),
         ...(body.diff ? { diff: body.diff, commits: body.commits ?? [] } : {}),
@@ -4152,6 +4151,15 @@ const server = http.createServer(async (req, res) => {
       proposals.set(proposal.id, proposal);
       broadcastProposal(proposal);
       session.broadcast();
+      return json(res, 200, publicProposal(proposal));
+    }
+    if (url.pathname === '/_mock/progress' && req.method === 'POST') {
+      // What an approved proposal being carried out waits on, as the runtime tells it: { id, note, until? }.
+      const body = await readBody(req);
+      const proposal = proposals.get(body.id ?? '');
+      if (!proposal || proposal.status !== 'approved') return json(res, 409, { error: 'no approved proposal by that id' });
+      proposal.progress = { note: body.note, at: now(), ...(body.until ? { until: body.until } : {}) };
+      broadcastProposal(proposal);
       return json(res, 200, publicProposal(proposal));
     }
     if (url.pathname === '/_mock/carried' && req.method === 'POST') {

@@ -1301,6 +1301,7 @@ pub async fn report_progress(note: String, until: Option<chrono::DateTime<chrono
     };
     let progress = json!(sloppod_protocol::api::ProposalProgress {
         note,
+        at: Some(chrono::Utc::now().to_rfc3339()),
         until: until.map(|until| until.to_rfc3339()),
     });
     match executions::progress(&db, id, claim, Some(&progress)).await {

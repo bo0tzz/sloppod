@@ -931,7 +931,10 @@ pub mod api {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct ProposalProgress {
         pub note: String,
-        /// When it stops waiting at the latest (RFC 3339).
+        /// When it was said, which orders copies of a proposal still being carried out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub at: Option<String>,
+        /// About when it gives up waiting (RFC 3339): a look after it that still finds it held ends the wait.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub until: Option<String>,
     }

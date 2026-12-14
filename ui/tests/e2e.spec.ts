@@ -1100,13 +1100,16 @@ test('a proposal held off while it is carried out says why, and until when', asy
     kind: 'github.pr.merge',
     status: 'approved',
     payload: { repo: 'bo0tzz/sloppod', number: 7, title: 'Settle', head: 'sloppod/x', head_sha: 'abcdef1234', base: 'main' },
-    progress: { note, until },
   });
   await page.goto(`/sessions/${id}`);
   const card = page.getByTestId('proposal-card');
-  await expect(card.getByTestId('proposal-progress')).toHaveText(note);
   const working = card.getByTestId('proposal-working');
-  await expect(working).toContainText('Waiting, at most until');
+  await expect(working).toHaveText('Carrying it out…');
+
+  // Held off while the page is open: the update says why, and until about when.
+  await page.request.post('/_mock/progress', { data: { id: proposal.id, note, until } });
+  await expect(card.getByTestId('proposal-progress')).toHaveText(note);
+  await expect(working).toContainText('Waiting, until about');
   await expect(working.locator('time')).toHaveAttribute('datetime', until);
 
   // Carried out, it leaves the session's open proposals, and what it waited on with it.
