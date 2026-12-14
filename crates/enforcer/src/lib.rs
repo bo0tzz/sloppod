@@ -340,7 +340,8 @@ fn listener_config(
 /// - plain HTTP to port 443, from the pod's own proxy (the supervisor's), which terminated the pod's TLS: sent on
 ///   over TLS to the original destination, which has to prove it's the request's host before the request leaves;
 /// - plain HTTP to port 80: sent on as it came, and marked `plain` for the authorizer;
-/// - TLS, from clients that ignore the proxy: terminated with the shared certificate, or with `own`, a certificate of
+/// - TLS to 443, from clients that ignore the proxy (matched on the port too: Envoy picks by port before transport, so
+///   a chain without one is never tried for 443): terminated with the shared certificate, or with `own`, a certificate of
 ///   the session's own as (cert, key) PEM, for a session the shared one doesn't cover all the hosts of (links the
 ///   user sent it, #507, or direct hosts of its own), then sent on as the first.
 fn session_config(namespace: &str, session_id: &str, own: Option<(String, String)>) -> Value {
@@ -374,7 +375,7 @@ fn session_config(namespace: &str, session_id: &str, own: Option<(String, String
         chain(
             connection_manager(namespace, session_id, false),
             Some(tls),
-            Some(json!({"transport_protocol": "tls"})),
+            Some(json!({"destination_port": 443, "transport_protocol": "tls"})),
         ),
     ];
     // Cilium appends its own `cilium.bpf_metadata` after these.
@@ -1046,7 +1047,7 @@ mod tests {
         assert!(chains[1].get("transport_socket").is_none());
         assert_eq!(
             chains[2]["filter_chain_match"],
-            json!({"transport_protocol": "tls"})
+            json!({"destination_port": 443, "transport_protocol": "tls"})
         );
         assert_eq!(
             chains[2]["transport_socket"]["typed_config"]["common_tls_context"]["tls_certificate_sds_secret_configs"]

@@ -213,6 +213,12 @@ step "a direct host goes through the listener (ADR 11, 2026-12-05)"
 # plain chain: npm's fetch above was decided by the authorizer as a direct host's.
 logged='runtime_logs && grep "an egress request" <<<"$runtime_log" | grep "sloppod.egress.decided_by=direct" >/dev/null'
 until_ok "$logged" 60 || fail "npm's fetch wasn't decided as a direct host's through the listener"
+# And a client that ignores the proxy reaches it too, through the listener's TLS chain, with the runtime's certificate.
+ctl wait "$id" --timeout 120
+tls='host=registry.npmjs.org; curl -sS -o /dev/null --noproxy "*" -w "status=%{http_code}" --max-time 15 "https://$host/"; echo " exit=$?"'
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'tls {result}' "$(bash_tool "$tls")")" --allow)
+echo "$out" | tail -3
+grep -q 'status=200' <<<"$out" || fail "a direct TLS connection, past the pod's proxy, didn't reach a direct host"
 
 # The hosts are put together in the shell, as above, so none is a link the user sent.
 web='h=example; host=$h.com'

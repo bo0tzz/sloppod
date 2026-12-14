@@ -364,7 +364,6 @@ pub fn proxy_env() -> Vec<(String, String)> {
         "https_proxy",
         "npm_config_https_proxy",
         "YARN_HTTPS_PROXY",
-        "PIP_PROXY",
     ]
     .into_iter()
     .map(|var| (var.to_owned(), proxy.clone()))

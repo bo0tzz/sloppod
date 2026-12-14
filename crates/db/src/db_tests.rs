@@ -1233,7 +1233,12 @@ async fn web_read_runs_out_a_day_after_its_last_use(db: PgPool) {
         .await
         .unwrap();
     let api_grant = || async {
-        db::get_session(&db, id).await.unwrap().unwrap().to_api().grants
+        db::get_session(&db, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .to_api()
+            .grants
             .into_iter()
             .find(|g| g.capability == "web:read")
             .unwrap()
@@ -1243,7 +1248,9 @@ async fn web_read_runs_out_a_day_after_its_last_use(db: PgPool) {
     let expires = |g: &sloppod_protocol::api::Grant| {
         chrono::DateTime::parse_from_rfc3339(g.expires_at.as_deref().unwrap()).unwrap()
     };
-    assert!((expires(&given).timestamp() - (Utc::now() + Duration::days(1)).timestamp()).abs() < 60);
+    assert!(
+        (expires(&given).timestamp() - (Utc::now() + Duration::days(1)).timestamp()).abs() < 60
+    );
 
     // A use moves it a day on from now.
     sqlx::query("update session_grants set expires_at = now() + interval '1 hour' where id = $1")
@@ -1256,14 +1263,25 @@ async fn web_read_runs_out_a_day_after_its_last_use(db: PgPool) {
 
     // One set by hand is fixed, and doesn't move.
     let fixed = Utc::now() + Duration::hours(2);
-    assert!(db::change_grant(&db, id, grant, None, Some(Some(fixed))).await.unwrap());
+    assert!(
+        db::change_grant(&db, id, grant, None, Some(Some(fixed)))
+            .await
+            .unwrap()
+    );
     assert_eq!(api_grant().await.idle_for, None);
     assert_eq!(db::slide_grants(&db, id, "web:read").await.unwrap(), 0);
     assert_eq!(expires(&api_grant().await).timestamp(), fixed.timestamp());
 
     // Others given without an expiry don't run out.
-    db::grant(&db, id, &Grant::new("packages", json!({})), None).await.unwrap();
-    let packages = db::get_session(&db, id).await.unwrap().unwrap().to_api().grants
+    db::grant(&db, id, &Grant::new("packages", json!({})), None)
+        .await
+        .unwrap();
+    let packages = db::get_session(&db, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .to_api()
+        .grants
         .into_iter()
         .find(|g| g.capability == "packages")
         .unwrap();

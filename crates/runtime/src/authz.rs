@@ -529,9 +529,9 @@ fn used(state: &AppState, session: uuid::Uuid) {
     static LAST: std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<uuid::Uuid, Instant>>,
     > = std::sync::LazyLock::new(Default::default);
+    let now = Instant::now();
     {
         let mut last = LAST.lock().expect("web:read's last uses");
-        let now = Instant::now();
         if last
             .get(&session)
             .is_some_and(|at| now.duration_since(*at) < USED_EVERY)
@@ -545,6 +545,11 @@ fn used(state: &AppState, session: uuid::Uuid) {
     tokio::spawn(async move {
         if let Err(e) = db::slide_grants(&db, session, capability::WEB_READ).await {
             tracing::warn!(%session, error = %e, "moving web:read's expiry on");
+            // Free for the next request to try again, unless another has taken it since.
+            let mut last = LAST.lock().expect("web:read's last uses");
+            if last.get(&session) == Some(&now) {
+                last.remove(&session);
+            }
         }
     });
 }
