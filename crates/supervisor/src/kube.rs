@@ -29,8 +29,20 @@ pub fn tool_fragment_path(home: &Path) -> PathBuf {
         .join("sloppod-kube.toml")
 }
 
-const TOOL_FRAGMENT: &str =
-    "# Written by sloppod with the session's Kubernetes access.\n[tools]\nkubectl = \"latest\"\n";
+const FRAGMENT_MARKER: &str = "# Written by sloppod with the session's Kubernetes access.";
+const TOOL_FRAGMENT: &str = concat!(
+    "# Written by sloppod with the session's Kubernetes access.",
+    "\n[tools]\nkubectl = \"latest\"\n"
+);
+
+/// Whether the file at `path` is sloppod's to write or remove: missing, or starting with `marker`.
+fn ours(path: &Path, marker: &str) -> std::io::Result<bool> {
+    match std::fs::read_to_string(path) {
+        Ok(existing) => Ok(existing.starts_with(marker)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
+}
 
 /// A kubeconfig for `config`, trusting the CA at `ca`. Its strings are written as JSON strings, which YAML reads as
 /// strings whatever they hold: a namespace `true` or `123` stays one.
@@ -54,12 +66,7 @@ pub fn kubeconfig(config: &KubeConfig, ca: &Path) -> String {
 /// that isn't sloppod's is left alone.
 pub fn write_kubeconfig(home: &Path, config: Option<&KubeConfig>, ca: &Path) -> anyhow::Result<()> {
     let path = kubeconfig_path(home);
-    let ours = match std::fs::read_to_string(&path) {
-        Ok(existing) => existing.starts_with(MARKER),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(e) => return Err(e.into()),
-    };
-    if !ours {
+    if !ours(&path, MARKER)? {
         tracing::info!(path = %path.display(), "leaving a kubeconfig that isn't sloppod's");
         return Ok(());
     }
@@ -73,6 +80,10 @@ pub fn write_kubeconfig(home: &Path, config: Option<&KubeConfig>, ca: &Path) -> 
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         },
+    }
+    if !ours(&fragment, FRAGMENT_MARKER)? {
+        tracing::info!(path = %fragment.display(), "leaving a mise config that isn't sloppod's");
+        return Ok(());
     }
     match config.filter(|c| c.live) {
         Some(_) => {
@@ -102,6 +113,30 @@ pub fn write_in_cluster(dir: &Path, ca_pem: &str, namespace: Option<&str>) -> an
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mise_config_of_the_user_s_own_at_the_fragment_s_path_is_left_alone() {
+        assert!(TOOL_FRAGMENT.starts_with(FRAGMENT_MARKER));
+        let home = std::env::temp_dir().join(format!("kube-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let fragment = tool_fragment_path(&home);
+        std::fs::create_dir_all(fragment.parent().unwrap()).unwrap();
+        std::fs::write(&fragment, "[tools]\nhelm = \"3\"\n").unwrap();
+        let config = KubeConfig {
+            server: "https://kubernetes.default.svc.cluster.local".into(),
+            namespace: None,
+            live: true,
+        };
+        write_kubeconfig(&home, Some(&config), Path::new("/ca")).unwrap();
+        assert!(kubeconfig_path(&home).exists());
+        assert_eq!(
+            std::fs::read_to_string(&fragment).unwrap(),
+            "[tools]\nhelm = \"3\"\n"
+        );
+        write_kubeconfig(&home, None, Path::new("/ca")).unwrap();
+        assert!(fragment.exists());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
 
     #[test]
     fn a_namespace_that_looks_like_a_number_stays_a_string() {

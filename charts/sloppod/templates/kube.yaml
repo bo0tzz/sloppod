@@ -134,7 +134,7 @@ rules:
   {{- if .Values.kube.namespaceSelector }}
   - apiGroups: [""]
     resources: [namespaces]
-    verbs: [list]
+    verbs: [list, watch]
   {{- end }}
   {{- if $wide }}
   # Namespaces matched by a selector aren't known when the chart installs, so RoleBindings anywhere; the admission policy

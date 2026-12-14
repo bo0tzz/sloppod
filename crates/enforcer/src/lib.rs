@@ -672,10 +672,13 @@ impl Enforcer for Cilium {
             }
         }
         // After the policy stopped redirecting to them: the session's kube listeners but the one for what it holds now.
-        let keep = egress
-            .kube
-            .then(|| kube_listener_name(id, &egress.kube_epoch));
-        self.delete_kube_but(id, keep.as_deref()).await?;
+        // A session with no epoch has had none since its access was last cut, which deleted them: nothing to look for.
+        if egress.kube || !egress.kube_epoch.is_empty() {
+            let keep = egress
+                .kube
+                .then(|| kube_listener_name(id, &egress.kube_epoch));
+            self.delete_kube_but(id, keep.as_deref()).await?;
+        }
         Ok(())
     }
 

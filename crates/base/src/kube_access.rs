@@ -552,6 +552,8 @@ pub struct KubeAccess {
     /// The levels whose ClusterRoles the watch has read since the runtime started, there or not: one seen missing
     /// or unusable is changed for its grants, where one not yet read isn't.
     observed: RwLock<BTreeSet<String>>,
+    /// The namespaces the selector matches, as the watch last saw them; `None` until it has read them.
+    selected: RwLock<Option<BTreeSet<String>>>,
 }
 
 /// A `kube` grant checked: its params as they're stored, and whether it writes.
@@ -595,6 +597,7 @@ impl KubeAccess {
             changes: tokio::sync::watch::Sender::new(0),
             retired: Default::default(),
             observed: Default::default(),
+            selected: Default::default(),
         })
     }
 
@@ -659,7 +662,7 @@ impl KubeAccess {
     /// against a request is what was checked against the approval.
     pub fn approved_rules(&self, params: &Value) -> Option<LevelRules> {
         let level = params["level"].as_str().unwrap_or_default();
-        if !self.scope_held(params) || self.retired(params) {
+        if self.scope_held(params) != Some(true) || self.retired(params) {
             return None;
         }
         match self.level(level) {
@@ -685,7 +688,7 @@ impl KubeAccess {
         let hash = params["rules_hash"].as_str().unwrap_or_default();
         let seen_missing = self.observed.read().expect("observed lock").contains(level)
             && matches!(self.level(level), Some(Err(_)));
-        !self.scope_held(params)
+        self.scope_held(params) == Some(false)
             || self.retired(params)
             || seen_missing
             || matches!(self.level(level), Some(Ok(rules)) if rules.hash != hash)
@@ -710,22 +713,47 @@ impl KubeAccess {
     /// (and the authorizer, which goes by [`Self::approved_rules`], refuses their requests meanwhile).
     pub fn pending(&self, params: &Value) -> bool {
         let level = params["level"].as_str().unwrap_or_default();
-        self.settings.cluster_role(level).is_some()
-            && !self.observed.read().expect("observed lock").contains(level)
+        (self.settings.cluster_role(level).is_some()
+            && !self.observed.read().expect("observed lock").contains(level))
+            || self.scope_held(params).is_none()
     }
 
-    fn scope_held(&self, params: &Value) -> bool {
+    /// Whether the deployment still offers what `params` reach: the level as the same ClusterRole, `cluster` scope, and
+    /// each namespace, listed or matched by the selector now. Not known (`None`) while a namespace that isn't listed
+    /// waits on the selector's first read.
+    fn scope_held(&self, params: &Value) -> Option<bool> {
         let level = params["level"].as_str().unwrap_or_default();
         let role_held = self.settings.cluster_role(level) == params["cluster_role"].as_str();
         let cluster_held = params["cluster"] != true || self.settings.cluster;
-        let namespaces_held = self.settings.namespace_selector.is_some()
-            || params["namespaces"].as_array().is_none_or(|listed| {
-                listed.iter().all(|ns| {
-                    ns.as_str()
-                        .is_some_and(|ns| self.settings.namespaces.iter().any(|n| n == ns))
-                })
-            });
-        role_held && cluster_held && namespaces_held
+        if !(role_held && cluster_held) {
+            return Some(false);
+        }
+        let selected = self.selected.read().expect("selected lock");
+        let mut held = Some(true);
+        for ns in params["namespaces"].as_array().into_iter().flatten() {
+            let ns = ns.as_str().unwrap_or_default();
+            if self.settings.namespaces.iter().any(|n| n == ns) {
+                continue;
+            }
+            match (&self.settings.namespace_selector, selected.as_ref()) {
+                (Some(_), Some(matched)) if matched.contains(ns) => {}
+                (Some(_), None) => held = None,
+                _ => return Some(false),
+            }
+        }
+        held
+    }
+
+    /// Records the namespaces the selector matches now, as the watch saw them.
+    pub fn set_selected(&self, matched: BTreeSet<String>) {
+        let before = self
+            .selected
+            .write()
+            .expect("selected lock")
+            .replace(matched.clone());
+        if before.as_ref() != Some(&matched) {
+            self.changes.send_modify(|n| *n += 1);
+        }
     }
 
     /// The `kube` grant `params` ask for, checked and as it's stored (ADR 2): `{level, namespaces: [...]}` or `{level,
@@ -947,6 +975,53 @@ pub fn watch_levels(access: &Arc<KubeAccess>, client: &kube::Client) {
             }
         });
     }
+}
+
+/// Watches the namespaces `kube.namespaceSelector` matches, so a grant in one that stops matching stops counting and
+/// is revoked, as one in a namespace no longer listed is.
+pub fn watch_namespaces(access: &Arc<KubeAccess>, client: &kube::Client) {
+    use futures::StreamExt;
+    use k8s_openapi::api::core::v1::Namespace;
+    use kube::runtime::{WatchStreamExt, watcher};
+
+    let Some(selector) = access.settings.namespace_selector.clone() else {
+        return;
+    };
+    let api: kube::Api<Namespace> = kube::Api::all(client.clone());
+    let config = watcher::Config::default().labels(&selector);
+    let access = access.clone();
+    tokio::spawn(async move {
+        let stream = watcher(api, config).default_backoff();
+        futures::pin_mut!(stream);
+        let mut matched = BTreeSet::new();
+        // The list under way, which replaces what was matched once it's done.
+        let mut listing = BTreeSet::new();
+        while let Some(event) = stream.next().await {
+            let name = |ns: &Namespace| ns.metadata.name.clone().unwrap_or_default();
+            match event {
+                Ok(watcher::Event::Init) => listing.clear(),
+                Ok(watcher::Event::InitApply(ns)) => {
+                    listing.insert(name(&ns));
+                }
+                Ok(watcher::Event::InitDone) => {
+                    matched = std::mem::take(&mut listing);
+                    access.set_selected(matched.clone());
+                }
+                // One whose labels stop matching comes as a deletion.
+                Ok(watcher::Event::Apply(ns)) => {
+                    matched.insert(name(&ns));
+                    access.set_selected(matched.clone());
+                }
+                Ok(watcher::Event::Delete(ns)) => {
+                    matched.remove(&name(&ns));
+                    access.set_selected(matched.clone());
+                }
+                Err(e) => {
+                    tracing::warn!(selector, error = %e, "watching the kube namespace selector's namespaces")
+                }
+            }
+        }
+    });
 }
 
 /// When a `kube` grant may run until, given when it was asked to (ADR 2): one that writes runs out, within
@@ -1587,6 +1662,33 @@ mod tests {
             .await
             .unwrap();
         assert!(!access.changed(&again.grant.params) && access.as_approved(&again.grant.params));
+    }
+
+    #[test]
+    fn a_grant_in_a_namespace_the_selector_stops_matching_is_changed() {
+        let access = KubeAccess::new(
+            Settings {
+                levels: vec![("read".into(), "sloppod-kube-read".into())],
+                namespaces: vec!["app".into()],
+                namespace_selector: Some("team=a".into()),
+                ..Default::default()
+            },
+            None,
+        );
+        access.set_level("read", Some(&json!({"rules": []})));
+        let params = json!({"level": "read", "cluster_role": "sloppod-kube-read", "rules_hash": rules_hash(&[]), "namespaces": ["app", "x"]});
+        // Before the selector's first read: kept as it is, and refused.
+        assert!(
+            access.pending(&params) && !access.changed(&params) && !access.as_approved(&params)
+        );
+        let changes = access.subscribe();
+        access.set_selected(["x".to_owned()].into());
+        assert!(changes.has_changed().unwrap());
+        assert!(
+            !access.pending(&params) && !access.changed(&params) && access.as_approved(&params)
+        );
+        access.set_selected(BTreeSet::new());
+        assert!(access.changed(&params) && !access.as_approved(&params));
     }
 
     #[tokio::test]

@@ -593,7 +593,7 @@ Nothing is refused for where it points: `read` on sloppod's namespace, to troubl
 The chart gives the runtime:
 
 - `get`, `list`, `watch` and `bind` on the levels' ClusterRoles, by name;
-- create and delete on `rolebindings` in each listed namespace, or cluster-wide with a selector or cluster scope (with `list` on namespaces for a selector), and on `clusterrolebindings` with cluster scope;
+- create and delete on `rolebindings` in each listed namespace, or cluster-wide with a selector or cluster scope (with `list` and `watch` on namespaces for a selector), and on `clusterrolebindings` with cluster scope;
 - create and delete on `serviceaccounts`, and create on `serviceaccounts/token`, in its own namespace, where each session with a grant gets a ServiceAccount, `sloppod-session-<id>`.
 
 A ValidatingAdmissionPolicy (Kubernetes 1.30 or later) limits the bindings the runtime's ServiceAccount writes to the listed levels and the sessions' ServiceAccounts.
@@ -607,7 +607,7 @@ A sub-session never inherits its parent's grants of `kube`: it asks for its own.
 Narrowing a grant isn't offered; revoke it and grant the narrower one.
 
 Take scope away in stages.
-A grant whose level now binds a different ClusterRole, or whose namespace is no longer listed (with `namespaces`), or that is at cluster scope once `cluster` is off, stops counting at once and is revoked, and the authorizer refuses the session's requests until its bindings are gone.
+A grant whose level now binds a different ClusterRole, or whose namespace is no longer listed (with `namespaces`) or matched (the runtime watches the selector's namespaces), or that is at cluster scope once `cluster` is off, stops counting at once and is revoked, and the authorizer refuses the session's requests until its bindings are gone.
 The runtime deletes those bindings with the RBAC the chart gives it for that scope, so revoke the grants (or let them run out) and wait for their RoleBindings and ClusterRoleBindings (labelled `sloppod.dev/grant`) to go before you remove a namespace, turn `cluster` off, or turn `kube` off altogether.
 With `kube` off, the runtime no longer touches RBAC: it logs a warning at startup if sessions still hold grants or bindings, and what's left (labelled `sloppod.dev/session`) is yours to delete.
 
