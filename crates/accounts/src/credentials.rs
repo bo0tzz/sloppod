@@ -276,8 +276,16 @@ pub fn token_reaches(row: &CredentialRow, wanted: &str) -> Option<String> {
 /// How long after a `github-user` token's reach was read [`Credentials::reaching`] trusts it on a miss.
 pub const REACH_FRESH_FOR: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
 
+/// How often every `github-user` token's reach is read again ([`Credentials::refresh_github_users`]).
+pub const REACH_READ_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// How long after a `github-user` token's reach was read GraphQL's narrow-token rule (ADR 29) trusts it: one
+/// scheduled read's interval, with room for a run that comes late, so a token whose reads keep failing stops counting
+/// as narrow.
+pub const REACH_TRUSTED_FOR: chrono::TimeDelta = chrono::TimeDelta::minutes(90);
+
 /// When a `github-user` token's reach was last read from GitHub: when it was refreshed, or else added.
-fn reach_read_at(token: &CredentialRow) -> DateTime<Utc> {
+pub fn reach_read_at(token: &CredentialRow) -> DateTime<Utc> {
     token
         .config("checked_at")
         .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
@@ -1002,6 +1010,17 @@ impl Credentials {
         owner: &str,
         id: Uuid,
     ) -> anyhow::Result<Option<Result<CredentialRow, Invalid>>> {
+        self.refresh_github_user_under(owner, id, None).await
+    }
+
+    /// [`Credentials::refresh_github_user`]; under `lease`, it keeps what it read only while the replica still holds
+    /// the job, so a former holder can't write an older read over a newer holder's.
+    async fn refresh_github_user_under(
+        &self,
+        owner: &str,
+        id: Uuid,
+        lease: Option<&sloppod_db::jobs::Lease>,
+    ) -> anyhow::Result<Option<Result<CredentialRow, Invalid>>> {
         let Some(row) = self.github_user(owner, &id.to_string()).await? else {
             return Ok(None);
         };
@@ -1010,6 +1029,12 @@ impl Credentials {
             Ok(config) => config,
             Err(why) => return Ok(Some(Err(why))),
         };
+        let mut tx = self.db.begin().await?;
+        if let Some(lease) = lease
+            && !lease.fence(&mut tx).await?
+        {
+            return Ok(None);
+        }
         let row: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "update credentials set config = $3 where id = $1 and owner = $2 and kind = $4 returning {COLUMNS}"
         )))
@@ -1017,9 +1042,47 @@ impl Credentials {
         .bind(owner)
         .bind(&config)
         .bind(GITHUB_USER)
-        .fetch_optional(&self.db)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(row.map(Ok))
+    }
+
+    /// Reads every owner's GitHub tokens' reach again ([`Credentials::refresh_github_user`]), under the job's `lease`,
+    /// so GraphQL's narrow-token rule (ADR 29) has a recent reach to trust ([`REACH_TRUSTED_FOR`]). A token GitHub
+    /// refuses, or one that can't be read, is logged and left as it was, and so stops counting as narrow once that
+    /// passes. Says whether it could list them.
+    pub async fn refresh_github_users(&self, lease: &sloppod_db::jobs::Lease) -> bool {
+        let tokens = match self.of_kind(GITHUB_USER).await {
+            Ok(tokens) => tokens,
+            Err(e) => {
+                tracing::warn!(error = %e, "listing GitHub tokens to read their reach again");
+                return false;
+            }
+        };
+        for token in tokens {
+            match lease.check().await {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    tracing::warn!(error = %e, "checking the GitHub tokens job's lease");
+                    return false;
+                }
+            }
+            match self
+                .refresh_github_user_under(&token.owner, token.id, Some(lease))
+                .await
+            {
+                Ok(Some(Ok(_)) | None) => {}
+                Ok(Some(Err(why))) => {
+                    tracing::info!(owner = %token.owner, credential = %token.id, "GitHub refused a token on reading its reach again: {why}");
+                }
+                Err(e) => {
+                    tracing::warn!(owner = %token.owner, credential = %token.id, error = %e, "reading a token's reach again");
+                }
+            }
+        }
+        true
     }
 
     /// One of the owner's GitHub tokens, by id, with the repository it reaches that's `wanted`, if it does (see
@@ -1605,6 +1668,63 @@ mod tests {
             kept.config["repositories"],
             refreshed.config["repositories"]
         );
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn every_github_token_s_reach_is_read_again_under_the_job_s_lease(db: PgPool) {
+        use sloppod_db::jobs::{Job, Lease};
+        let api = sloppod_github::tests::user_github(3).await;
+        let credentials = credentials(db.clone()).await.with_github_api(Some(api));
+        let mut tokens = Vec::new();
+        for owner in ["dev", "other"] {
+            let token = credentials
+                .create(
+                    owner,
+                    NewCredential {
+                        kind: GITHUB_USER.into(),
+                        name: "mine".into(),
+                        config: Default::default(),
+                        secret: "github_pat_good".into(),
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            // As if it was read before octo/r1 and octo/r2 were added to it on GitHub.
+            sqlx::query(
+                "update credentials set config = config || '{\"repositories\": [\"octo/r0\"]}' \
+                 where id = $1",
+            )
+            .bind(token.id)
+            .execute(&db)
+            .await
+            .unwrap();
+            tokens.push(token);
+        }
+        // Revoked on GitHub since: left as it was, and the others are still read.
+        sqlx::query("update credentials set secret = $2 where id = $1")
+            .bind(tokens[0].id)
+            .bind(credentials.vault.encrypt(b"github_pat_revoked").unwrap())
+            .execute(&db)
+            .await
+            .unwrap();
+        let replica = Uuid::now_v7();
+        sloppod_db::replicas::register(&db, replica, None)
+            .await
+            .unwrap();
+        let lease = Lease::take(&db, replica, Job::GithubTokens).await.unwrap();
+
+        assert!(credentials.refresh_github_users(&lease).await);
+        let reach = async |token: &CredentialRow| {
+            let row = credentials
+                .get(&token.owner, token.id)
+                .await
+                .unwrap()
+                .unwrap();
+            row.config["repositories"].as_array().unwrap().len()
+        };
+        assert_eq!(reach(&tokens[0]).await, 1);
+        assert_eq!(reach(&tokens[1]).await, 3);
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
