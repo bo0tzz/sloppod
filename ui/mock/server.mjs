@@ -2092,7 +2092,7 @@ function modelOf(parent) {
   return model ? { model } : {};
 }
 
-function createSession({ prompt, repo, title, capabilities, parent, starting, images = [] }) {
+function createSession({ prompt, repo, title, capabilities, parent, starting, images = [], uploads = [] }) {
   const id = starting?.id ?? randomUUID();
   const created = now();
   // Absent, the repository is derived from the prompt; null means none. A starting set given as grants has its own.
@@ -2102,7 +2102,7 @@ function createSession({ prompt, repo, title, capabilities, parent, starting, im
   const chosen = (capability) => (capabilities ?? ['github', 'packages', 'history']).includes(capability) || (capability === 'github' && sessionRepo);
   const session = new MockSession({
     id,
-    title: title ?? (defaultTitle(prompt) || images[0]?.uri || 'Image'),
+    title: title ?? (defaultTitle(prompt) || images[0]?.uri || uploaded.get(uploads[0])?.upload.name || 'Image'),
     repo: sessionRepo,
     branch,
     grants: [
@@ -2140,7 +2140,12 @@ function createSession({ prompt, repo, title, capabilities, parent, starting, im
   });
   sessions.set(id, session);
   for (const grant of session.data.grants) if (grant.capability === 'repo') tagSessionRepo(session, grant.params.repo);
-  const blocks = images.map((image) => ({ type: 'image', ...image }));
+  // Like the runtime: the files uploaded for it become the session's, linked after its text and images.
+  for (const upload of uploads) uploaded.get(upload).session = id;
+  const blocks = [
+    ...images.map((image) => ({ type: 'image', ...image })),
+    ...uploads.map((upload) => uploadLink(uploaded.get(upload).upload)),
+  ];
   queuePrompt(session, prompt, undefined, undefined, undefined, blocks);
   return session;
 }
@@ -2166,7 +2171,7 @@ function startWaiting(session) {
   const next = waitingList(session).shift();
   if (!next) return;
   broadcastQueue(session);
-  runTurn(session, next.text, { messageId: next.id }).then(next.resolve, next.reject);
+  runTurn(session, next.text, { messageId: next.id, images: promptExtras(next.prompt ?? []) }).then(next.resolve, next.reject);
 }
 
 function queuePrompt(session, text, done = () => {}, fail = () => {}, messageId = undefined, images = []) {
@@ -2394,6 +2399,14 @@ function handleCall(conn, message) {
         conn.error(id, -32000, 'the runtime refused it');
         return;
       }
+      let prompt;
+      try {
+        prompt = resolveUploads(session.data.id, params.prompt ?? []);
+      } catch (error) {
+        conn.error(id, -32602, error.message);
+        return;
+      }
+      const extras = promptExtras(prompt);
       // A model picked that needs the agent started again is moved onto first (#461).
       if (session.data.pending_model) {
         session.data.model = session.data.pending_model;
@@ -2409,6 +2422,7 @@ function handleCall(conn, message) {
           (stopReason) => conn.respond(id, { stopReason }),
           (error) => conn.error(id, -32603, String(error)),
           messageId,
+          extras,
         );
         startAgent(session, DELAY * 8);
         return;
@@ -2417,6 +2431,7 @@ function handleCall(conn, message) {
         waitingList(session).push({
           id: messageId,
           text: promptText(params.prompt),
+          ...(extras.length ? { prompt } : {}),
           resolve: (stopReason) => conn.respond(id, { stopReason }),
           reject: (error) => conn.error(id, -32603, String(error)),
         });
@@ -2427,8 +2442,7 @@ function handleCall(conn, message) {
         conn.error(id, -32000, `The session is ${session.data.phase}`);
         return;
       }
-      const images = (params.prompt ?? []).filter((block) => block?.type === 'image');
-      runTurn(session, promptText(params.prompt), { messageId, images }).then(
+      runTurn(session, promptText(params.prompt), { messageId, images: extras }).then(
         (stopReason) => conn.respond(id, { stopReason }),
         (error) => 
           error === LINK_DROPPED
@@ -2502,20 +2516,20 @@ function handleCall(conn, message) {
       if (!message) return;
       if (session.turn) {
         const deliver = () => {
-          echoUser(session, message.text, { steering: true, messageId: message.id });
+          echoUser(session, message.text, { steering: true, messageId: message.id, images: promptExtras(message.prompt ?? []) });
           session.turn?.steers.push({ text: message.text });
           conn.respond(id, { outcome: 'injected' });
           message.resolve('end_turn');
         };
         // Like an agent too busy to take it: on its way, shown as steered in, until the test lets it through.
         if (session.holdSteers) {
-          steeringList(session).push({ id: message.id, text: message.text, deliver });
+          steeringList(session).push({ id: message.id, text: message.text, prompt: message.prompt, deliver });
           broadcastQueue(session);
           return;
         }
         deliver();
       } else {
-        runTurn(session, message.text).then(message.resolve, message.reject);
+        runTurn(session, message.text, { images: promptExtras(message.prompt ?? []) }).then(message.resolve, message.reject);
         conn.respond(id, { outcome: 'startedNewTurn' });
       }
       return;
@@ -2605,6 +2619,71 @@ async function readBody(req) {
   return JSON.parse(data);
 }
 
+/** Files uploaded for messages to link to, by id: `{ upload, session }`, `session` null until a new session takes it. */
+const uploaded = new Map();
+const MAX_UPLOAD_BYTES = 25 << 20;
+const MAX_UPLOADS_PER_MESSAGE = 10;
+/** Set by `/_mock/fail-next-upload`: the next upload fails. */
+let failNextUpload = false;
+
+/** Like the runtime: takes a file's bytes, refusing one over the cap as soon as the body passes it. */
+async function upload(req, res, url, session) {
+  const name = url.searchParams.get('name');
+  if (!name) return json(res, 400, { error: { code: 'invalid', message: 'a file needs a name' } });
+  if (failNextUpload) {
+    failNextUpload = false;
+    for await (const _ of req);
+    return json(res, 502, { error: { code: 'unavailable', message: 'the upload was cut off' } });
+  }
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_UPLOAD_BYTES) {
+      res.setHeader('connection', 'close');
+      return json(res, 413, { error: { code: 'invalid', message: 'a file can be at most 25 MB' } });
+    }
+  }
+  const id = randomUUID();
+  const safe = name.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 100) || 'file';
+  const file = {
+    id,
+    name,
+    path: `/workspace/home/uploads/${id}/${safe}`,
+    mimeType: req.headers['content-type'] || 'application/octet-stream',
+    size,
+  };
+  uploaded.set(id, { upload: file, session });
+  return json(res, 201, file);
+}
+
+const uploadLink = (file) => ({
+  type: 'resource_link',
+  uri: `file://${file.path}`,
+  name: file.name,
+  mimeType: file.mimeType,
+  size: file.size,
+  _meta: { sloppod: { upload: file.id } },
+});
+
+/** Like the runtime: a prompt's links to uploaded files become links to where each is in the pod, whatever else they
+ * said. Throws for more than ten, or an id that isn't a file uploaded to `session`. */
+function resolveUploads(session, prompt) {
+  const linking = (block) => block?.type === 'resource_link' && block._meta?.sloppod?.upload !== undefined;
+  if (prompt.filter(linking).length > MAX_UPLOADS_PER_MESSAGE) {
+    throw new Error(`a message links to at most ${MAX_UPLOADS_PER_MESSAGE} files`);
+  }
+  return prompt.map((block) => {
+    if (!linking(block)) return block;
+    const id = block._meta.sloppod.upload;
+    const kept = uploaded.get(id);
+    if (!kept || kept.session !== session) throw new Error(`${id} isn't a file uploaded to this session`);
+    return uploadLink(kept.upload);
+  });
+}
+
+/** What a prompt carries besides its text: its images and links, echoed after the text. */
+const promptExtras = (prompt) => prompt.filter((block) => block?.type === 'image' || block?.type === 'resource_link');
+
 const sortedSessions = () =>
   [...sessions.values()]
     .map((s) => s.data)
@@ -2614,6 +2693,13 @@ const sortedSessions = () =>
 async function handleApi(req, res, url) {
   const parts = url.pathname.replace(/^\/api\/v1\/?/, '').split('/').filter(Boolean);
   const method = req.method;
+
+  if (parts[0] === 'uploads' && parts.length === 1 && method === 'POST') return upload(req, res, url, null);
+  if (parts[0] === 'sessions' && parts[2] === 'uploads' && parts.length === 3 && method === 'POST') {
+    const session = sessions.get(parts[1]);
+    if (!session || session.data.deleted_at) return json(res, 404, { error: 'not found' });
+    return upload(req, res, url, session.data.id);
+  }
 
   if (parts[0] === 'repos' && parts.length === 1 && method === 'GET') return json(res, 200, availableRepos());
   if (parts[0] === 'me' && parts.length === 1 && method === 'GET') {
@@ -2759,9 +2845,15 @@ async function handleApi(req, res, url) {
     }
     if (parts.length === 1 && method === 'POST') {
       const body = await readBody(req);
-      if (typeof body.prompt !== 'string' || (!body.prompt.trim() && !body.images?.length)) {
+      if (typeof body.prompt !== 'string' || (!body.prompt.trim() && !body.images?.length && !body.uploads?.length)) {
         return json(res, 400, { error: 'prompt is required' });
       }
+      const uploads = body.uploads ?? [];
+      if (uploads.length > MAX_UPLOADS_PER_MESSAGE) {
+        return json(res, 400, { error: `a message links to at most ${MAX_UPLOADS_PER_MESSAGE} files` });
+      }
+      const notWaiting = uploads.find((upload) => !uploaded.has(upload) || uploaded.get(upload).session !== null);
+      if (notWaiting) return json(res, 400, { error: `${notWaiting} isn't a file waiting for a new session` });
       if (body.repo !== undefined && body.repo !== null && !availableRepos().includes(body.repo)) {
         return json(res, 400, { error: `unknown repository ${body.repo}` });
       }
@@ -4265,6 +4357,10 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/_mock/forget-timezone' && req.method === 'POST') {
       settings.timezone = null;
       return json(res, 200, {});
+    }
+    if (url.pathname === '/_mock/fail-next-upload' && req.method === 'POST') {
+      failNextUpload = true;
+      return json(res, 200, { failNextUpload });
     }
     if (url.pathname === '/_mock/fail-next-prompt' && req.method === 'POST') {
       failNextPrompt = true;
