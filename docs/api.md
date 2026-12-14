@@ -510,6 +510,13 @@ Every ChatGPT login's are read from ChatGPT every five minutes, as the Codex CLI
 Each report updates the windows it covers and keeps the others as they were; one that arrives after a newer one changes nothing the newer one said.
 A ChatGPT report that isn't as expected is logged and ignored.
 A quota reads as it stands now: a window whose reset has passed shows as unused, and a refusal ends at its `resets_at`; one reported without a reset reads as resetting 30 minutes after it was reported, when the account is tried again.
+A window started at its reset less its length (`five_hour`, `seven_day`, or the length ChatGPT's name says), unless the runtime saw it start over before its reset: a report whose utilization fell by half a percent or more before the reset it had said passed.
+Providers do that: Claude's weekly window has gone from 99% to nothing days before its `resets_at`, which stayed the same, and ChatGPT's has ended early with a new `resets_at` (docs/findings/2026-12-14-weekly-quota-projection.md).
+Such a window started when that report came, or, if its `resets_at` moved too, at its new reset less its length, if that's earlier; the start is kept while the reset stays.
+A reset that moves without the utilization falling (ChatGPT's moves by hours while a login is idle) keeps the window's use, so it's the same window, starting at its new reset less its length.
+`projected` is where the window is heading at its reset, at the pace it has been used since it started: its utilization times its length from that start to its reset, over the time since that start, a straight line as the Spend dashboard's week's pace draws.
+It's `null` in the window's first 28th (six hours of a week), once it's used up, and without a reset; above 1, `runs_out_at` says when that pace runs it out.
+Both are worked out when the quota is read or pushed, so between reports they're as of the last one.
 Only credentials with a report are listed.
 
 Changes are pushed rather than polled: every `/acp` connection of the owner, whatever session it has loaded or none, gets `_sloppod/quota` (below) when a quota changes: a report from Claude Code or ChatGPT, a turn hitting the limit, a reset passing (the runtime wakes at the earliest reset of any quota), or the credential being deleted.
@@ -537,6 +544,9 @@ type QuotaWindow = {
   utilization: number | null;  // the fraction used, usually 0 to 1
   resets_at: string | null;
   status: "allowed" | "warning" | "rejected";  // warning: past a threshold the provider set; rejected: at the limit
+  started_at: string | null;   // when the window started (above); its old reset, for one whose reset has passed
+  projected: number | null;    // its utilization at its reset at the pace since it started (above)
+  runs_out_at: string | null;  // when that pace runs it out, if before its reset
 };
 ```
 
