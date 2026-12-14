@@ -825,8 +825,23 @@ async fn run(
     let connected_at = Utc::now();
     let (mut sink, mut stream) = socket.split();
     let (out, mut rx) = mpsc::channel::<Value>(64);
-    let writer = tokio::spawn(async move {
-        while let Some(message) = rx.recv().await {
+    // A replica that drains closes the connection with "going away" (ADR 38, "Deploys"): the UI reconnects to another.
+    let (go_away, mut gone) = oneshot::channel::<()>();
+    let mut writer = tokio::spawn(async move {
+        loop {
+            let message = tokio::select! {
+                message = rx.recv() => message,
+                _ = &mut gone => {
+                    let _ = sink
+                        .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                            code: axum::extract::ws::close_code::AWAY,
+                            reason: "this runtime replica is stopping".into(),
+                        })))
+                        .await;
+                    break;
+                }
+            };
+            let Some(message) = message else { break };
             if sink
                 .send(Message::Text(message.to_string().into()))
                 .await
@@ -890,15 +905,20 @@ async fn run(
     // it's stepped down: they reconnect to another.
     let mut step_downs = conn.state.hub.step_downs();
     let stepped_down = conn.state.hub.stepped_down();
+    let mut going_away = conn.state.hub.going_away();
     let ended = loop {
         if stepped_down {
             break "stepped_down";
+        }
+        if *going_away.borrow() {
+            break "going_away";
         }
         let message = tokio::select! {
             message = stream.next() => message,
             _ = conn.drop_connection.notified() => break "fell_behind",
             _ = missed.recv() => break "missed_updates",
             _ = step_downs.recv() => break "stepped_down",
+            _ = going_away.wait_for(|away| *away) => break "going_away",
         };
         let message = match message {
             Some(Ok(message)) => message,
@@ -954,7 +974,17 @@ async fn run(
     quotas.abort();
     spend.abort();
     sessions.abort();
-    writer.abort();
+    if ended == "going_away" {
+        let _ = go_away.send(());
+        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut writer)
+            .await
+            .is_err()
+        {
+            writer.abort();
+        }
+    } else {
+        writer.abort();
+    }
     tracing::info!(connection = %conn.id, ended, "UI disconnected");
     conn.state
         .traces

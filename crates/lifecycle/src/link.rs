@@ -593,7 +593,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     let _open = state.connections.links.open();
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ToSupervisor>();
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         let mut ping = tokio::time::interval(Duration::from_secs(20));
         loop {
             tokio::select! {
@@ -601,6 +601,11 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                     let Some(message) = message else { break };
                     let Ok(text) = serde_json::to_string(&message) else { continue };
                     if sink.send(Message::Text(text.into())).await.is_err() { break; }
+                    // The last word on a link this replica hands off (ADR 38): the supervisor goes to the new owner.
+                    if matches!(message, ToSupervisor::Redirect { .. }) {
+                        let _ = sink.close().await;
+                        break;
+                    }
                 }
                 _ = ping.tick() => {
                     if sink.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
@@ -637,6 +642,33 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     }
     // A supervisor that follows redirects links where the session is owned (ADR 38); one that doesn't is linked here,
     // taking the session over.
+    // One sent here by a replica that drains may link before that replica has moved the session's lease here: it waits
+    // for the lease to move, a few seconds at most, rather than taking the session over.
+    // One whose owner is still handing it off when the wait ends is refused, and tries again: taking the session over
+    // then could run again what the owner has yet to store.
+    let handing_until = tokio::time::Instant::now() + HAND_OFF_WAIT;
+    while redirect && !state.hub.draining() {
+        let draining = tokio::time::timeout_at(
+            handing_until,
+            sloppod_db::owners::draining_elsewhere(&state.db, session_id, state.replica),
+        )
+        .await
+        .unwrap_or(Ok(true));
+        match draining {
+            Ok(true) if tokio::time::Instant::now() >= handing_until => {
+                tracing::info!(session = %session_id, "the session's owner is still handing it off; refusing the link");
+                writer.abort();
+                return;
+            }
+            Ok(true) => tokio::time::sleep(Duration::from_millis(50)).await,
+            Ok(false) => break,
+            Err(e) => {
+                tracing::warn!(session = %session_id, error = %e, "looking up the session's owner; closing the link");
+                writer.abort();
+                return;
+            }
+        }
+    }
     if redirect {
         match sloppod_db::owners::owned_elsewhere(&state.db, session_id, state.replica).await {
             Ok(Some(owner)) => match owner.parse() {
@@ -660,6 +692,13 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                 return;
             }
         }
+    }
+    // A replica that drains links nothing, not even a session it still owns, which it's about to hand off (ADR 38): the
+    // supervisor tries again, and is linked to, or sent to, the session's next owner.
+    if state.hub.draining() {
+        tracing::info!(session = %session_id, "refusing a supervisor's link while draining");
+        writer.abort();
+        return;
     }
     tracing::info!(session = %session_id, %version, attach = running.is_some(), "supervisor connected");
     // A pod is running: whatever it does from here, a report taken before it was the workspace as it was left
@@ -689,16 +728,41 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     if streams_to {
         agent.allow_streams_to();
     }
+    if redirect {
+        agent.allow_redirect();
+    }
     if uploads {
         agent.allow_uploads();
     }
-    // The session is owned where its supervisor links (ADR 38): no supervisor follows a redirect to another replica yet.
-    if let Err(e) = state.hub.claim(session_id).await {
+    // The session is owned where its supervisor links (ADR 38). One that follows redirects found no other owner above:
+    // it doesn't take the session over from one that claimed it since, or started handing it off, but tries again.
+    // One whose owner gave no address to be sent to is linked here, taking the session over, as before redirects.
+    let unaddressed = redirect
+        && sloppod_db::owners::owned_unaddressed(&state.db, session_id, state.replica)
+            .await
+            .unwrap_or(false);
+    let claimed = if !redirect {
+        state.hub.claim(session_id).await
+    } else if unaddressed {
+        state.hub.claim_from_unaddressed(session_id).await
+    } else {
+        state.hub.claim_unless_owned(session_id).await
+    };
+    if let Err(e) = claimed {
         tracing::warn!(session = %session_id, error = %e, "claiming the session for its supervisor's link; closing it");
         writer.abort();
         return;
     }
     state.hub.attach_agent(session_id, agent.clone()).await;
+    let _over = sloppod_session::agent::LinkOver(agent.clone());
+    // Linked as the replica started to drain: whether the hand-off found it or not, it's to link to the next owner
+    // instead, so a session it took as unlinked and released keeps no link here.
+    if state.hub.draining() {
+        agent.close();
+        state.hub.detach_agent(session_id, &agent).await;
+        writer.abort();
+        return;
+    }
     let restart_notice = state.hub.take_restart_notice(session_id).await;
 
     let (agent_launch, identities_owed) = match running {
@@ -711,6 +775,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             agent.started_as(&running.ready);
             state.hub.adopt_agent(session_id, &agent, running).await;
             agent.set_up();
+            agent.set_attachable();
             crate::sealed::deliver(&state, session_id).await;
             // The grants may have changed while the link was down.
             send_git_identities(&state, &agent, session_id);
@@ -1062,7 +1127,17 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     tracing::info!(session = %session_id, "supervisor disconnected");
     agent.close();
     state.hub.detach_agent(session_id, &agent).await;
-    writer.abort();
+    // A redirect is to reach the supervisor before the link closes; the writer ends once it has sent it.
+    if agent.redirected() {
+        if tokio::time::timeout(Duration::from_secs(5), &mut writer)
+            .await
+            .is_err()
+        {
+            writer.abort();
+        }
+    } else {
+        writer.abort();
+    }
 }
 
 /// The transcript files a retry is pending for after a storage error, so each has at most one (#350).
@@ -1486,6 +1561,10 @@ async fn set_mode(
 
 /// How long the link may be silent before it counts as dead; the supervisor pings every 20 s.
 const LINK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a supervisor that links while its session's owner drains waits for the lease to move to it (ADR 38,
+/// "Deploys"): past the five seconds the owner gives the old link to close, and the statement that moves the lease.
+const HAND_OFF_WAIT: Duration = Duration::from_secs(10);
 
 /// The supervisor's first message: its version, and the agent it kept running if there is one.
 async fn hello(stream: &mut futures::stream::SplitStream<WebSocket>) -> Option<FromSupervisor> {

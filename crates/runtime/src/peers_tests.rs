@@ -20,6 +20,8 @@ struct Replica {
     hub: Arc<Hub>,
     links: Arc<Links>,
     port: u16,
+    /// The test's turn among those running at once ([`three`]), held by its first replica.
+    _turn: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 async fn replica(db: &PgPool, ca: &sloppod_enforcer::tls::Ca, ip: &str, port: u16) -> Replica {
@@ -48,11 +50,15 @@ async fn replica(db: &PgPool, ca: &sloppod_enforcer::tls::Ca, ip: &str, port: u1
         hub,
         links,
         port,
+        _turn: None,
     }
 }
 
 /// A port free on both loopback addresses the two replicas serve on, as every replica serves the peer link on one port.
 async fn port() -> u16 {
+    // Tests run at once, and a port found free is free again for the next test until its replicas bind it: none is
+    // given out twice, or two tests' replicas would answer for each other.
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
     loop {
         let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = first.local_addr().unwrap().port();
@@ -60,7 +66,8 @@ async fn port() -> u16 {
         for ip in ["127.0.0.2", "127.0.0.3"] {
             free &= tokio::net::TcpListener::bind((ip, port)).await.is_ok();
         }
-        if free {
+        if free && !GIVEN.lock().unwrap().contains(&port) {
+            GIVEN.lock().unwrap().push(port);
             return port;
         }
     }
@@ -74,9 +81,15 @@ async fn two(db: &PgPool) -> (Replica, Replica, Uuid) {
 
 /// Replicas `a` (owning a session), `b` and `c`, and the session.
 async fn three(db: &PgPool) -> (Replica, Replica, Replica, Uuid) {
+    // Each test takes up to five of the twenty connections every `sqlx::test` in the process shares, and its replicas
+    // call each other while holding some: a few at a time, or tests running at once starve each other of them.
+    static TURNS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(3)));
+    let turn = TURNS.clone().acquire_owned().await.unwrap();
     let ca = sloppod_enforcer::tls::Ca::ephemeral().unwrap();
     let port = port().await;
-    let a = replica(db, &ca, "127.0.0.1", port).await;
+    let mut a = replica(db, &ca, "127.0.0.1", port).await;
+    a._turn = Some(turn);
     let b = replica(db, &ca, "127.0.0.2", port).await;
     let c = replica(db, &ca, "127.0.0.3", port).await;
     let s = sloppod_db::test_util::session(db, "dev").await;
@@ -231,16 +244,16 @@ async fn dies(db: &PgPool, r: &Replica) {
 }
 
 /// Has replica `from` announce its claims to the others over Postgres, and `to` hear them, as the runtime's fanout
-/// does.
-async fn announce_claims(db: &PgPool, from: &Replica, to: &Replica) {
+/// does, until what it gives back is dropped: its tasks hold connections, which the test's pool waits for as it closes.
+async fn announce_claims(db: &PgPool, from: &Replica, to: &Replica) -> Announcing {
     let (outbox, outgoing) = sloppod_db::fanout::Outbox::new();
     from.hub.set_fanout(outbox);
-    tokio::spawn(sloppod_db::fanout::send_out(db.clone(), from.id, outgoing));
+    let sending = tokio::spawn(sloppod_db::fanout::send_out(db.clone(), from.id, outgoing));
     let mut listener = sloppod_db::fanout::Listener::connect(db, to.id)
         .await
         .unwrap();
     let hub = to.hub.clone();
-    tokio::spawn(async move {
+    let hearing = tokio::spawn(async move {
         loop {
             if let sloppod_db::fanout::Heard::Signal(sloppod_db::fanout::Signal::Claimed {
                 session,
@@ -250,6 +263,18 @@ async fn announce_claims(db: &PgPool, from: &Replica, to: &Replica) {
             }
         }
     });
+    Announcing([sending, hearing])
+}
+
+/// [`announce_claims`]' tasks, stopped as it's dropped.
+struct Announcing([tokio::task::JoinHandle<()>; 2]);
+
+impl Drop for Announcing {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
 }
 
 /// A UI on replica `on` following session `s`: what it's sent, and its connection's end of it.
@@ -307,7 +332,7 @@ fn chunk_text(message: &serde_json::Value) -> Option<String> {
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
 async fn a_ui_on_another_replica_sees_a_turns_updates_in_order_across_an_owner_change(db: PgPool) {
     let (a, b, c, s) = three(&db).await;
-    announce_claims(&db, &c, &b).await;
+    let _announcing = announce_claims(&db, &c, &b).await;
     let (mut ui, _) = ui(&b, s).await;
     for text in ["1", "2", "3"] {
         a.hub.record(s, chunk(text)).await;
@@ -337,7 +362,7 @@ async fn a_ui_on_another_replica_sees_a_turns_updates_in_order_across_an_owner_c
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
 async fn a_ui_on_another_replica_gets_the_open_questions_again_from_the_new_owner(db: PgPool) {
     let (a, b, c, s) = three(&db).await;
-    announce_claims(&db, &c, &b).await;
+    let _announcing = announce_claims(&db, &c, &b).await;
     let (mut ui, outlet) = ui(&b, s).await;
     let questions = json!([{"question": "Which backoff?", "options": [{"label": "Exponential"}, {"label": "Fixed"}]}]);
     a.hub.ask(s, questions).await.unwrap();
@@ -373,7 +398,7 @@ async fn a_ui_on_another_replica_gets_the_open_questions_again_from_the_new_owne
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
 async fn a_ui_on_the_old_owner_follows_the_session_to_a_replica_that_took_it_over(db: PgPool) {
     let (a, b, _, s) = three(&db).await;
-    announce_claims(&db, &b, &a).await;
+    let _announcing = announce_claims(&db, &b, &a).await;
     let (mut ui, outlet) = ui(&a, s).await;
     a.hub.record(s, chunk("1")).await;
     assert_eq!(next(&mut ui, chunk_text).await, "1");
@@ -399,6 +424,229 @@ async fn a_ui_on_the_old_owner_follows_the_session_to_a_replica_that_took_it_ove
     assert_eq!(b.hub.open_questions(s).await, 0);
 }
 
+/// A supervisor's link to a replica, as the hub has it: the agent's connection, and what it's sent.
+fn link() -> (
+    Arc<sloppod_session::agent::AgentConn>,
+    tokio::sync::mpsc::UnboundedReceiver<sloppod_protocol::link::ToSupervisor>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let agent = Arc::new(sloppod_session::agent::AgentConn::new(tx));
+    agent.allow_redirect();
+    agent.set_up();
+    agent.set_attachable();
+    (agent, rx)
+}
+
+/// The next thing a supervisor is sent that `wanted` picks something from.
+async fn sent<T>(
+    to: &mut tokio::sync::mpsc::UnboundedReceiver<sloppod_protocol::link::ToSupervisor>,
+    wanted: impl Fn(sloppod_protocol::link::ToSupervisor) -> Option<T>,
+) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let message = to.recv().await.expect("the link closed");
+            if let Some(found) = wanted(message) {
+                return found;
+            }
+        }
+    })
+    .await
+    .expect("the supervisor was sent nothing it waited for")
+}
+
+fn acp(message: sloppod_protocol::link::ToSupervisor) -> Option<serde_json::Value> {
+    match message {
+        sloppod_protocol::link::ToSupervisor::Acp { message } => Some(message),
+        _ => None,
+    }
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_draining_replicas_sessions_go_to_the_other_and_their_turns_carry_on(db: PgPool) {
+    use sloppod_protocol::api::Phase;
+    use sloppod_protocol::link::{AgentReady, RunningAgent, ToSupervisor};
+    use sloppod_session::agent::from_agent;
+
+    let (a, b, c, s) = three(&db).await;
+    // `c` stops taking sessions too, so `b` is the one to hand them to.
+    replicas::drain(&db, c.id).await.unwrap();
+    // The session's agent is linked to `a`, its owner, and mid-turn.
+    let (agent, mut to_a) = link();
+    a.hub.attach_agent(s, agent.clone()).await;
+    let ready = AgentReady {
+        agent_session_id: "agent-session".into(),
+        capabilities: json!({}),
+        mcp_servers: None,
+        missing: Vec::new(),
+    };
+    a.hub
+        .agent_ready(s, &agent, ready.agent_session_id.clone(), json!({}), None)
+        .await;
+    let turn = {
+        let hub = a.hub.clone();
+        let params = json!({"sessionId": s, "prompt": [{"type": "text", "text": "Carry on"}]});
+        tokio::spawn(async move { hub.prompt(s, params).await })
+    };
+    let request = sent(&mut to_a, |m| {
+        acp(m).filter(|m| m["method"] == "session/prompt")
+    })
+    .await;
+    // A message waits behind the turn, kept in the store.
+    let next = {
+        let hub = a.hub.clone();
+        let params = json!({"sessionId": s, "prompt": [{"type": "text", "text": "Then this"}]});
+        tokio::spawn(async move { hub.prompt(s, params).await })
+    };
+    let kept = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !sloppod_db::db::queues(&db)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(id, queue)| *id == s && json!(queue).to_string().contains("Then this"))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(kept.is_ok(), "the queued message is kept");
+    // A UI on `b` follows the session already, so `b` has an entry for it that never held it.
+    let _following = b.hub.subscribe(s);
+    // Another it owns has no link: there's nothing live to hand over.
+    let unlinked = sloppod_db::test_util::session(&db, "dev").await;
+    a.hub.claim(unlinked).await.unwrap();
+    // It has a notice kept for its agent, and a UI on `b` follows it.
+    a.hub.notify_info(unlinked, "Kept at a".into()).await;
+    let _following_unlinked = b.hub.subscribe(unlinked);
+
+    a.hub.drain();
+    replicas::drain(&db, a.id).await.unwrap();
+    let handing = {
+        let hub = a.hub.clone();
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+            hub.hand_off_all(|at| Some(format!("http://{at}:8081")), until)
+                .await
+        })
+    };
+    // Its supervisor is sent to `b`. What it sent before it read that is recorded here, as the session's owner still,
+    // and its link here ends, as the supervisor ends it.
+    let address = sent(&mut to_a, |m| match m {
+        ToSupervisor::Redirect { address } => Some(address),
+        _ => None,
+    })
+    .await;
+    assert_eq!(address, "http://127.0.0.2:8081");
+    assert_eq!(
+        owner(&db, s).await,
+        Some(a.id),
+        "the lease waits for the link"
+    );
+    let update = json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": "agent-session", "update": chunk("Sent before")}});
+    from_agent(&a.hub, s, &agent, update).await;
+    agent.close();
+    a.hub.detach_agent(s, &agent).await;
+    drop(sloppod_session::agent::LinkOver(agent.clone()));
+    let handed = handing.await.unwrap();
+    assert_eq!(
+        handed,
+        sloppod_session::session::HandOffs {
+            handed: 1,
+            released: 1,
+            kept: 0
+        }
+    );
+    assert_eq!(owner(&db, s).await, Some(b.id));
+    assert_eq!(
+        owners::holder(&db, unlinked).await.unwrap(),
+        Some(None),
+        "released, for whoever needs it next"
+    );
+    // The UI's prompt on `a` is cut off with the link, as in a restart; the turn itself goes on in the agent.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), turn).await;
+    // `a` takes nothing back as it drains.
+    assert!(a.hub.claim(unlinked).await.is_err());
+    // `b` claims the released one and loads what it kept: its next write keeps the notice queued at `a`.
+    b.hub.claim(unlinked).await.unwrap();
+    b.hub.notify_info(unlinked, "Kept at b".into()).await;
+    let queue = sloppod_db::db::queues(&db)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(id, _)| *id == unlinked)
+        .map(|(_, queue)| json!(queue).to_string())
+        .unwrap_or_default();
+    assert!(
+        queue.contains("Kept at a") && queue.contains("Kept at b"),
+        "{queue}"
+    );
+
+    // The supervisor links to `b`, its agent still in the turn, and `b` attaches.
+    let (agent, mut to_b) = link();
+    b.hub.claim(s).await.unwrap();
+    b.hub.attach_agent(s, agent.clone()).await;
+    b.hub
+        .adopt_agent(
+            s,
+            &agent,
+            RunningAgent {
+                ready,
+                open: vec![request.clone()],
+                waiting: Vec::new(),
+            },
+        )
+        .await;
+    let update = json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": "agent-session", "update": chunk("Carried on")}});
+    from_agent(&b.hub, s, &agent, update).await;
+    let end = json!({"jsonrpc": "2.0", "id": request["id"], "result": {"stopReason": "end_turn"}});
+    from_agent(&b.hub, s, &agent, end).await;
+    // `b` loaded what the session kept as it claimed it, so the message queued at `a` runs next, at `b`.
+    let then = sent(&mut to_b, |m| {
+        acp(m).filter(|m| m["method"] == "session/prompt" && m.to_string().contains("Then this"))
+    })
+    .await;
+    let end = json!({"jsonrpc": "2.0", "id": then["id"], "result": {"stopReason": "end_turn"}});
+    from_agent(&b.hub, s, &agent, end).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), next).await;
+
+    // The turns end at `b`, which recorded what the agent said in them.
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let row = sloppod_db::db::get_session(&db, s).await.unwrap().unwrap();
+            if row.phase() == Phase::Idle {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the turn ended at its new owner");
+    assert!(
+        b.hub.owns(s).await && !a.hub.owns(s).await,
+        "owned by `b` alone"
+    );
+    // A write from `a` is refused: it holds the session no longer.
+    a.hub.record(s, chunk("stale")).await;
+    let last = sloppod_db::db::last_event(&db, s).await.unwrap();
+    let events = sloppod_db::db::events_after(&db, s, 0, last + 1, 1000)
+        .await
+        .unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|(_, _, payload)| payload.to_string().contains("stale"))
+    );
+    for (words, at) in [("Sent before", "`a`"), ("Carried on", "`b`")] {
+        assert!(
+            events
+                .iter()
+                .any(|(_, _, payload)| payload.to_string().contains(words)),
+            "the agent's words in the turn are recorded at {at}"
+        );
+    }
+}
+
 /// A proposal changed on a replica that doesn't own its session, as one carried out there says what it waits on, reaches
 /// the UI following the session on its owner.
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
@@ -406,12 +654,12 @@ async fn a_proposal_changed_on_another_replica_reaches_the_ui_on_the_owner(db: P
     let (a, b, s) = two(&db).await;
     let (outbox, outgoing) = sloppod_db::fanout::Outbox::new();
     b.hub.set_fanout(outbox);
-    tokio::spawn(sloppod_db::fanout::send_out(db.clone(), b.id, outgoing));
+    let sending = tokio::spawn(sloppod_db::fanout::send_out(db.clone(), b.id, outgoing));
     let mut listener = sloppod_db::fanout::Listener::connect(&db, a.id)
         .await
         .unwrap();
     let (hub, heard_by) = (a.hub.clone(), db.clone());
-    tokio::spawn(async move {
+    let hearing = tokio::spawn(async move {
         loop {
             if let sloppod_db::fanout::Heard::Signal(sloppod_db::fanout::Signal::Proposal { id }) =
                 listener.next().await
@@ -420,6 +668,8 @@ async fn a_proposal_changed_on_another_replica_reaches_the_ui_on_the_owner(db: P
             }
         }
     });
+    // Stopped as the test ends, so they hold none of the pool's connections past it.
+    let _tasks = Announcing([sending, hearing]);
     let (mut ui, _outlet) = ui(&a, s).await;
     let row = crate::db::insert_proposal(
         &db,

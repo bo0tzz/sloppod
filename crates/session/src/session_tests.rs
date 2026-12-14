@@ -8272,3 +8272,248 @@ async fn a_claim_whose_load_fails_lets_the_session_go() {
     assert!(a.claim_unowned(id).await.unwrap());
     assert!(a.owns(id).await);
 }
+
+#[tokio::test]
+async fn a_hand_off_waits_for_a_turn_answered_on_the_old_link_to_let_go_of_what_it_carried() {
+    let mut h = Harness::starting().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    h.hub.set_replica(a);
+    h.store.replicas.lock().unwrap().extend([a, b]);
+    h.agent.allow_redirect();
+    h.agent.set_up();
+    h.agent.set_attachable();
+    h.hub.claim(h.id).await.unwrap();
+    h.agent_ready().await;
+    let turn = h.prompt("Once only");
+    let request = h.next().await;
+    assert_eq!(prompt_text(&request), ["Once only"]);
+
+    h.hub.answer_gate.on.store(true, Ordering::SeqCst);
+    h.hub.drain();
+    let handing = {
+        let hub = h.hub.clone();
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + Duration::from_secs(20);
+            hub.hand_off_all(|_| Some("http://b".into()), until).await
+        })
+    };
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), h.to_agent.recv())
+            .await
+            .expect("the supervisor was sent no redirect")
+            .expect("the link closed");
+        if matches!(message, ToSupervisor::Redirect { .. }) {
+            break;
+        }
+    }
+    // The agent answered the turn just before the supervisor read the redirect, and the link closes straight after,
+    // before the turn has stored how it ended.
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    h.hub.answer_gate.reached.notified().await;
+    h.hub.answer_gate.on.store(false, Ordering::SeqCst);
+    h.drop_link().await;
+    drop(crate::agent::LinkOver(h.agent.clone()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!handing.is_finished(), "the hand-off waits for the turn");
+    assert_eq!(h.store.owners.lock().unwrap()[&h.id].0, Some(a));
+
+    h.hub.answer_gate.released.notify_one();
+    let handed = handing.await.unwrap();
+    assert_eq!(handed.handed, 1);
+    assert_eq!(h.store.owners.lock().unwrap()[&h.id].0, Some(b));
+    // Nothing is kept for the next owner to send the agent again: its supervisor has no request open for it.
+    assert!(kept_texts(&h).await.is_empty());
+    assert_eq!(turn.await.unwrap().unwrap()["stopReason"], "end_turn");
+}
+
+#[tokio::test]
+async fn a_hand_off_keeps_a_session_whose_answered_turn_is_slow_to_store_its_end() {
+    let mut h = Harness::starting().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    h.hub.set_replica(a);
+    h.store.replicas.lock().unwrap().extend([a, b]);
+    h.agent.allow_redirect();
+    h.agent.set_up();
+    h.agent.set_attachable();
+    h.hub.claim(h.id).await.unwrap();
+    h.agent_ready().await;
+    let turn = h.prompt("Once only");
+    let request = h.next().await;
+
+    h.hub.answer_gate.on.store(true, Ordering::SeqCst);
+    h.hub.drain();
+    let handing = {
+        let hub = h.hub.clone();
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + Duration::from_secs(20);
+            hub.hand_off_all(|_| Some("http://b".into()), until).await
+        })
+    };
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), h.to_agent.recv())
+            .await
+            .expect("the supervisor was sent no redirect")
+            .expect("the link closed");
+        if matches!(message, ToSupervisor::Redirect { .. }) {
+            break;
+        }
+    }
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    h.hub.answer_gate.reached.notified().await;
+    h.hub.answer_gate.on.store(false, Ordering::SeqCst);
+    h.drop_link().await;
+    drop(crate::agent::LinkOver(h.agent.clone()));
+    // The turn doesn't store its end in time: the session stays, under the lease it had.
+    let handed = handing.await.unwrap();
+    assert_eq!((handed.handed, handed.kept), (0, 1));
+    assert_eq!(h.store.owners.lock().unwrap()[&h.id].0, Some(a));
+    // And the turn lets go of what it carried under it once it does, leaving nothing to run again.
+    h.hub.answer_gate.released.notify_one();
+    assert_eq!(turn.await.unwrap().unwrap()["stopReason"], "end_turn");
+    assert!(kept_texts(&h).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_hand_off_waits_for_a_steer_answered_on_the_old_link_to_let_go_of_what_it_carried() {
+    let mut h = Harness::starting().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    h.hub.set_replica(a);
+    h.store.replicas.lock().unwrap().extend([a, b]);
+    h.agent.allow_redirect();
+    h.agent.set_up();
+    h.agent.set_attachable();
+    h.hub.claim(h.id).await.unwrap();
+    h.agent_ready().await;
+    let first = h.prompt("First");
+    let first_request = h.next().await;
+    let _second = h.prompt("Steered in");
+    let queued = wait_for_queue(&h, 1).await;
+    let (hub, id) = (h.hub.clone(), h.id);
+    let qid = queued[0].clone();
+    let _steer = tokio::spawn(async move { hub.steer_queued(id, json!({"id": qid})).await });
+    let steering = h.next().await;
+    assert_eq!(steering["method"], "_session/steering");
+    // The turn it was steered into ends first, so only the steer is left to settle.
+    h.respond(&first_request, json!({"stopReason": "end_turn"}))
+        .await;
+    first.await.unwrap().unwrap();
+
+    h.hub.answer_gate.on.store(true, Ordering::SeqCst);
+    h.hub.drain();
+    let handing = {
+        let hub = h.hub.clone();
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + Duration::from_secs(20);
+            hub.hand_off_all(|_| Some("http://b".into()), until).await
+        })
+    };
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), h.to_agent.recv())
+            .await
+            .expect("the supervisor was sent no redirect")
+            .expect("the link closed");
+        if matches!(message, ToSupervisor::Redirect { .. }) {
+            break;
+        }
+    }
+    // The agent took the steer just before the supervisor read the redirect, and the link closes straight after.
+    h.respond(&steering, json!({"outcome": "injected"})).await;
+    h.hub.answer_gate.reached.notified().await;
+    h.hub.answer_gate.on.store(false, Ordering::SeqCst);
+    h.drop_link().await;
+    drop(crate::agent::LinkOver(h.agent.clone()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!handing.is_finished(), "the hand-off waits for the steer");
+
+    h.hub.answer_gate.released.notify_one();
+    let handed = handing.await.unwrap();
+    assert_eq!(handed.handed, 1);
+    assert!(kept_texts(&h).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_session_whose_state_is_busy_holds_up_no_other_sessions_hand_off() {
+    let store = Arc::new(MemoryStore::default());
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    store.replicas.lock().unwrap().extend([a, b]);
+    let hub = replica_hub(&store, a);
+    let (busy, free) = (Uuid::new_v4(), Uuid::new_v4());
+    for id in [busy, free] {
+        store.add_session(SessionRow::for_test(id, "dev"));
+        hub.claim(id).await.unwrap();
+    }
+    // Something holds one session's state through the deadline.
+    let _held = hub.live(busy).hold_state().await;
+    hub.drain();
+    let until = tokio::time::Instant::now() + Duration::from_millis(300);
+    let handed = hub.hand_off_all(|_| Some("http://b".into()), until).await;
+    assert_eq!((handed.released, handed.kept), (1, 1));
+    assert_eq!(store.owners.lock().unwrap()[&free].0, None, "released");
+    assert_eq!(store.owners.lock().unwrap()[&busy].0, Some(a), "kept");
+}
+
+#[tokio::test]
+async fn a_hand_off_keeps_a_session_whose_old_link_is_still_busy() {
+    let h = Harness::starting().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    h.hub.set_replica(a);
+    h.store.replicas.lock().unwrap().extend([a, b]);
+    h.agent.allow_redirect();
+    h.agent.set_up();
+    h.agent.set_attachable();
+    h.hub.claim(h.id).await.unwrap();
+    h.agent_ready().await;
+    h.hub.drain();
+    // The old link's handler never finishes: it may be writing what the supervisor sent before the redirect.
+    let until = tokio::time::Instant::now() + Duration::from_secs(20);
+    let handed = h.hub.hand_off_all(|_| Some("http://b".into()), until).await;
+    assert_eq!((handed.handed, handed.kept), (0, 1));
+    assert!(h.agent.is_closed(), "the link is dropped");
+    assert_eq!(
+        h.store.owners.lock().unwrap()[&h.id].0,
+        Some(a),
+        "the lease stays"
+    );
+}
+
+#[tokio::test]
+async fn a_hand_off_keeps_a_session_whose_agent_is_still_starting() {
+    let mut h = Harness::starting().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    h.hub.set_replica(a);
+    h.store.replicas.lock().unwrap().extend([a, b]);
+    h.agent.allow_redirect();
+    // The supervisor started the agent, which the runtime is still initializing: it hasn't been sent `AgentReady`, so
+    // a redirected supervisor would start the agent over.
+    h.agent.set_up();
+    h.hub.claim(h.id).await.unwrap();
+    h.hub.drain();
+    let until = tokio::time::Instant::now() + Duration::from_secs(20);
+    let handed = h.hub.hand_off_all(|_| Some("http://b".into()), until).await;
+    assert_eq!((handed.handed, handed.kept), (0, 1));
+    while let Ok(sent) = h.to_agent.try_recv() {
+        assert!(
+            !matches!(sent, ToSupervisor::Redirect { .. }),
+            "no redirect"
+        );
+    }
+    assert!(!h.agent.is_closed(), "the link stays");
+
+    // Once `AgentReady` is queued, a redirect comes behind it.
+    h.agent.ready(AgentReady {
+        agent_session_id: "agent-session".into(),
+        capabilities: json!({}),
+        mcp_servers: None,
+        missing: Vec::new(),
+    });
+    assert!(h.agent.attachable());
+    assert!(h.agent.redirect("http://b".into()));
+    assert!(matches!(
+        h.to_agent.try_recv(),
+        Ok(ToSupervisor::AgentReady(_))
+    ));
+    assert!(matches!(
+        h.to_agent.try_recv(),
+        Ok(ToSupervisor::Redirect { .. })
+    ));
+}

@@ -127,8 +127,17 @@ pub struct AgentConn {
     uploads: std::sync::atomic::AtomicBool,
     /// Uploaded files sent to the supervisor (`ToSupervisor::Upload`), waiting to hear where they were written.
     writes: Mutex<HashMap<Uuid, oneshot::Sender<Result<String, String>>>>,
+    /// The supervisor follows `Redirect` to the replica that owns the session (ADR 38); older ones don't.
+    redirects: std::sync::atomic::AtomicBool,
+    /// The link was ended with a `Redirect`, which its writer sends before it closes.
+    redirected: std::sync::atomic::AtomicBool,
+    /// Whether the link's handler has returned ([`LinkOver`]), so it handles nothing more of what the supervisor sent.
+    over: std::sync::atomic::AtomicBool,
     /// The supervisor has its agent up (attached, or started), so what it's sent now isn't dropped while it prepares.
     up: std::sync::atomic::AtomicBool,
+    /// The supervisor was sent `AgentReady` on this link, or found its agent running ([`AgentConn::set_attachable`]):
+    /// one redirected now reconnects with the agent to attach to, rather than starting it over.
+    attachable: std::sync::atomic::AtomicBool,
 }
 
 impl AgentConn {
@@ -155,6 +164,10 @@ impl AgentConn {
             uploads: std::sync::atomic::AtomicBool::new(false),
             writes: Mutex::default(),
             up: std::sync::atomic::AtomicBool::new(false),
+            attachable: std::sync::atomic::AtomicBool::new(false),
+            redirects: std::sync::atomic::AtomicBool::new(false),
+            redirected: std::sync::atomic::AtomicBool::new(false),
+            over: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -219,6 +232,8 @@ impl AgentConn {
     pub fn ready(&self, ready: AgentReady) {
         self.started_as(&ready);
         let _ = self.tx.send(ToSupervisor::AgentReady(ready));
+        // After it's queued, so a `Redirect` sent once this holds comes behind it.
+        self.set_attachable();
     }
 
     pub fn allow_restart(&self) {
@@ -430,6 +445,23 @@ impl AgentConn {
         self.up.store(true, Ordering::SeqCst);
     }
 
+    /// Whether the supervisor has the agent up ([`AgentConn::set_up`]): one still preparing the pod or the agent doesn't
+    /// follow a `Redirect` yet.
+    pub fn is_up(&self) -> bool {
+        self.up.load(Ordering::SeqCst)
+    }
+
+    /// The supervisor's agent is one it attaches to on its next link: it found it running, or was sent `AgentReady`.
+    pub fn set_attachable(&self) {
+        self.attachable.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the supervisor would attach to its agent on its next link ([`AgentConn::set_attachable`]), so a
+    /// `Redirect` doesn't start it over.
+    pub fn attachable(&self) -> bool {
+        self.attachable.load(Ordering::SeqCst)
+    }
+
     /// Asks the supervisor to write a sealed file into a checkout (ADR 36), if it writes files and has its agent up;
     /// says whether it was asked. Its answer comes as `FileWritten`.
     pub fn write_file(&self, id: Uuid, dir: String, path: String, content: String) -> bool {
@@ -603,9 +635,58 @@ impl AgentConn {
         self.dropped.notify_one();
     }
 
+    pub fn allow_redirect(&self) {
+        self.redirects.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the supervisor follows a `Redirect` ([`AgentConn::redirect`]).
+    pub fn follows_redirects(&self) -> bool {
+        self.redirects.load(Ordering::Relaxed)
+    }
+
+    /// Sends the supervisor to the replica at `address`, which is to own the session (ADR 38, "Deploys"). It stops
+    /// reading its agent there and ends the link, so what it sent before reaches this replica first, and the rest the
+    /// next; the link closes once it has ([`AgentConn::is_closed`]). One that doesn't follow redirects only loses its
+    /// link, and links again wherever it lands. Says whether the supervisor was sent on.
+    pub fn redirect(&self, address: String) -> bool {
+        // Marked before it's sent: the link may end as soon as the supervisor reads it, and its handler is to find it
+        // redirected then, not detach it as a link that went.
+        if self.redirects.load(Ordering::Relaxed) {
+            self.redirected.store(true, Ordering::SeqCst);
+            if self.tx.send(ToSupervisor::Redirect { address }).is_ok() {
+                return true;
+            }
+            self.redirected.store(false, Ordering::SeqCst);
+        }
+        self.drop_link();
+        false
+    }
+
+    /// Whether the link was ended with a `Redirect` ([`AgentConn::redirect`]), which is to reach the supervisor before
+    /// the link closes.
+    pub fn redirected(&self) -> bool {
+        self.redirected.load(Ordering::SeqCst)
+    }
+
+    /// Whether the link's handler has finished with it ([`LinkOver`]): unlike [`AgentConn::is_closed`], which a dropped
+    /// link sets at once, nothing it was still handling of the supervisor's messages writes anything after this.
+    pub fn link_over(&self) -> bool {
+        self.over.load(Ordering::SeqCst)
+    }
+
     /// Returns once the runtime dropped the link ([`AgentConn::drop_link`]).
     pub async fn link_dropped(&self) {
         self.dropped.notified().await
+    }
+}
+
+/// Held by a link's handler from attaching its agent until it returns: marks the connection's link over
+/// ([`AgentConn::link_over`]) as it's dropped.
+pub struct LinkOver(pub Arc<AgentConn>);
+
+impl Drop for LinkOver {
+    fn drop(&mut self) {
+        self.0.over.store(true, Ordering::SeqCst);
     }
 }
 
