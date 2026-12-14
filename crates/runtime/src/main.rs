@@ -156,11 +156,32 @@ async fn main() -> anyhow::Result<()> {
         )),
     );
 
+    let kube_access = sloppod_base::kube_access::KubeAccess::new(
+        sloppod_base::kube_access::Settings {
+            levels: config.kube_levels(),
+            namespaces: config.kube_namespaces(),
+            namespace_selector: config
+                .kube_namespace_selector
+                .clone()
+                .filter(|s| !s.trim().is_empty()),
+            cluster: config.kube_cluster,
+            max_write_hours: config.kube_max_write_hours,
+            sensitive: sloppod_base::kube_access::Sensitive {
+                sloppod: config.namespace.clone(),
+                mcp: toolhive_namespaces.clone(),
+                litellm: litellm_namespaces.clone(),
+            },
+        },
+        Some(kube.clone()),
+    );
+    sloppod_base::kube_access::watch_levels(&kube_access, &kube);
+    sloppod_base::kube_access::watch_namespaces(&kube_access, &kube);
     let proposals = proposals::builtin(
         &db,
         &credentials,
         &pushes,
         crate::grants::reserved_hosts(policies.hosts(), &config.cluster_domain),
+        kube_access.clone(),
     );
 
     let mut agents = adapter::Agents::default();
@@ -186,6 +207,15 @@ async fn main() -> anyhow::Result<()> {
         &config.cluster_domain,
         ca.clone(),
     ));
+    cilium.set_kube_max_stream(config.kube_max_stream_seconds);
+    if kube_access.settings.enabled() {
+        // Every replica writes kube listeners, each with an upstream checked against the cluster's CA.
+        cilium.set_kube_ca(
+            &tokio::fs::read_to_string(CLUSTER_CA)
+                .await
+                .with_context(|| format!("reading the cluster's CA from {CLUSTER_CA}"))?,
+        );
+    }
     let cluster_ip: std::net::IpAddr = cluster_ip.parse()?;
     let authz = sloppod_enforcer::Authz {
         service: config.authz_service.clone(),
@@ -280,6 +310,7 @@ async fn main() -> anyhow::Result<()> {
         connections: Default::default(),
         blobs,
         dialbacks: Default::default(),
+        kube_access,
     }));
     // What's queued for a parked session's absent agent wakes the session: a message, or news it has to act on.
     // Before any session's egress is applied, or the listener written, on every replica alike.
@@ -417,6 +448,21 @@ async fn main() -> anyhow::Result<()> {
     }
 
     reconcile(&state).await;
+    // Each session's RBAC bindings follow its live grants, and every grant of a level whose rules changed is suspended
+    // (ADR 2, 11).
+    if state.kube_access.settings.enabled() {
+        sloppod_lifecycle::kube::follow_levels(&state);
+        let state = state.clone();
+        tokio::spawn(async move { sloppod_lifecycle::kube::reconcile_all(&state).await });
+    } else if let Ok(left) = sloppod_db::kube::sessions(&state.db).await
+        && !left.is_empty()
+    {
+        // Turned off with access left: the chart took back what the runtime would remove it with (docs/deploy.md).
+        tracing::warn!(
+            sessions = left.len(),
+            "Kubernetes access is off, but sessions still have kube grants or bindings: revoke them with it on first"
+        );
+    }
     {
         let state = state.clone();
         tokio::spawn(async move {
@@ -778,7 +824,26 @@ async fn install_listener(state: &AppState, lease: &jobs::Lease) -> anyhow::Resu
         Ok(Err(e)) => tracing::warn!(error = %format!("{e:#}"), "writing the egress canary"),
         Err(_) => tracing::warn!("writing the egress canary timed out"),
     }
+    if state.kube_access.settings.enabled() {
+        install_kube(state)
+            .await
+            .context("writing the kube listeners' shared config")?;
+    }
     Ok(true)
+}
+
+/// The cluster's CA, as the runtime's own pod has it.
+const CLUSTER_CA: &str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
+
+/// Writes the kube listeners' shared config (ADR 11, 2026-12-10): a certificate for the `kubernetes` Service's names
+/// and ClusterIP.
+async fn install_kube(state: &AppState) -> anyhow::Result<()> {
+    let cluster_ip = std::env::var("KUBERNETES_SERVICE_HOST").unwrap_or_default();
+    let hosts = sloppod_enforcer::kube_hosts(&cluster_ip, &state.config.cluster_domain);
+    tokio::time::timeout(LISTENER_WRITE, state.cilium.install_kube(&hosts))
+        .await
+        .context("writing it timed out")??;
+    Ok(())
 }
 
 /// How long writing the shared listener may hold its job's lease against a takeover.

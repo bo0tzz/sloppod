@@ -63,6 +63,7 @@ pub fn builtin(
     credentials: &Arc<crate::credentials::Credentials>,
     pushes: &Arc<dyn crate::github::PushLog>,
     reserved_hosts: Vec<String>,
+    kube: Arc<sloppod_base::kube_access::KubeAccess>,
 ) -> ProposalKinds {
     let mut proposals = ProposalKinds::default();
     proposals.register(Arc::new(PullRequest::new(credentials.clone())));
@@ -75,11 +76,9 @@ pub fn builtin(
     proposals.register(Arc::new(Report::new(db.clone(), credentials.clone())));
     proposals.register(Arc::new(RepoAccess::new(db.clone(), credentials.clone())));
     proposals.register(Arc::new(ActAsOwner::new(db.clone(), credentials.clone())));
-    proposals.register(Arc::new(GrantRequest::new(
-        db.clone(),
-        credentials.clone(),
-        reserved_hosts,
-    )));
+    proposals.register(Arc::new(
+        GrantRequest::new(db.clone(), credentials.clone(), reserved_hosts).with_kube(kube),
+    ));
     proposals.register(Arc::new(SessionTag::adding(db.clone())));
     proposals.register(Arc::new(SessionTag::removing(db.clone())));
     proposals.register(Arc::new(NewTag::new(db.clone())));

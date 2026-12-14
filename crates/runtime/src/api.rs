@@ -627,6 +627,7 @@ async fn add_grant(
         &body.params,
         defined,
         &lifecycle::reserved_hosts(&state),
+        &state.kube_access,
     )
     .await?
     {
@@ -645,6 +646,17 @@ async fn add_grant(
     if body.expires_at.is_some_and(|at| at <= chrono::Utc::now()) {
         return Err(bad_request("expires_at is in the past"));
     }
+    let expires_at = if grant.capability == sloppod_contracts::capability::KUBE {
+        sloppod_base::kube_access::bounded_expiry(
+            &grant.params,
+            body.expires_at,
+            state.kube_access.settings.max_write_hours,
+            chrono::Utc::now(),
+        )
+        .map_err(bad_request)?
+    } else {
+        body.expires_at
+    };
     if let Some(adoption) = &adoption {
         crate::definitions::add_adopted(&state.db, &user, std::slice::from_ref(adoption))
             .await?
@@ -654,7 +666,7 @@ async fn add_grant(
         let named = grant
             .param("repo")
             .is_some_and(|repo| session.context().names_branches(repo));
-        match db::grant_branch_once(&state.db, id, &grant, body.expires_at, named).await? {
+        match db::grant_branch_once(&state.db, id, &grant, expires_at, named).await? {
             db::BranchGranted::Granted => {}
             db::BranchGranted::Held => {
                 return Err(ApiError::conflict("the session already has that branch"));
@@ -666,11 +678,11 @@ async fn add_grant(
             }
         }
     } else if grant.capability == sloppod_contracts::capability::HOST {
-        if !db::grant_host(&state.db, id, &grant, body.expires_at).await? {
+        if !db::grant_host(&state.db, id, &grant, expires_at).await? {
             return Err(ApiError::conflict("the session already reaches that host"));
         }
     } else {
-        db::grant(&state.db, id, &grant, body.expires_at).await?;
+        db::grant(&state.db, id, &grant, expires_at).await?;
     }
     let what = format!(
         "the user granted this session {}",
@@ -712,6 +724,27 @@ async fn change_grant(
             "expires_at is in the past; revoke the grant instead",
         ));
     }
+    // Kubernetes access that writes is extended a few hours at a time, never made standing (ADR 2), and stored as
+    // capped.
+    let mut expires_at = body.expires_at;
+    if grant.capability == sloppod_contracts::capability::KUBE
+        && let Some(asked) = body.expires_at
+    {
+        expires_at = Some(
+            sloppod_base::kube_access::bounded_expiry(
+                &grant.params,
+                asked,
+                state.kube_access.settings.max_write_hours,
+                chrono::Utc::now(),
+            )
+            .map_err(bad_request)?,
+        );
+        if asked.is_none() && grant.params["writes"] != false {
+            return Err(bad_request(
+                "Kubernetes access that writes always runs out; extend it with a later expires_at",
+            ));
+        }
+    }
     let narrower = match body.narrow {
         true => Some(
             crate::grants::narrowed(&grant)
@@ -740,7 +773,7 @@ async fn change_grant(
         }
         None => narrower.clone(),
     };
-    db::change_grant(&state.db, id, grant_id, params.as_ref(), body.expires_at).await?;
+    db::change_grant(&state.db, id, grant_id, params.as_ref(), expires_at).await?;
     let mut changes = Vec::new();
     if let Some(params) = narrower {
         let narrowed = Grant {
@@ -752,7 +785,7 @@ async fn change_grant(
             crate::grants::describe(&narrowed)
         ));
     }
-    if let Some(expires_at) = body.expires_at {
+    if let Some(expires_at) = expires_at {
         changes.push(match expires_at {
             Some(at) => format!("now runs out at {}", at.to_rfc3339()),
             None => "no longer runs out".to_owned(),

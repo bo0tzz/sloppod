@@ -33,11 +33,13 @@
       description?: string;
       expires_at?: string | null;
       capability?: string;
-      params?: { host?: string };
+      params?: { host?: string; writes?: boolean };
     },
   );
   /** For a request for a `host`: whether it's for all the user's sessions rather than this one. */
   const hostRequest = $derived(grantRequest && payload.capability === 'host');
+  /** A `kube` grant that writes always runs out (ADR 2): its expiry can't be dropped. */
+  const expiryRequired = $derived(grantRequest && payload.capability === 'kube' && payload.params?.writes !== false);
   let everywhere = $state(false);
   /** For a grant request: whether it's granted for good, rather than until the expiry the session asked for. */
   let forGood = $state(false);
@@ -161,7 +163,11 @@
           For all your sessions, not just this one: listed under Hosts in Settings, and it doesn't run out
         </label>
       {/if}
-      {#if payload.expires_at && !everywhere}
+      {#if payload.expires_at && expiryRequired}
+        <p class="text-muted text-xs" data-testid="proposal-grant-expiry">
+          Runs out {new Date(payload.expires_at).toLocaleString()}: a Kubernetes grant that writes always does
+        </p>
+      {:else if payload.expires_at && !everywhere}
         <label class="text-muted flex items-center gap-2 text-xs" data-testid="proposal-grant-expiry">
           <input type="checkbox" bind:checked={forGood} />
           Without the expiry it asked for ({new Date(payload.expires_at).toLocaleString()})

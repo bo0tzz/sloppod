@@ -34,7 +34,13 @@ pub(crate) async fn builtin_proposals() -> ProposalKinds {
     );
     let pushes: std::sync::Arc<dyn crate::github::PushLog> =
         std::sync::Arc::new(crate::github::LocalPushes::default());
-    crate::proposals::builtin(&db, &credentials, &pushes, Vec::new())
+    crate::proposals::builtin(
+        &db,
+        &credentials,
+        &pushes,
+        Vec::new(),
+        sloppod_base::kube_access::KubeAccess::new(Default::default(), None),
+    )
 }
 
 #[cfg(test)]
@@ -100,7 +106,7 @@ mod tests {
     /// sloppod tools as the JSON they're listed in. A change that grows either past its figure raises the figure in
     /// the same change, so the growth is a decision in the diff; one that shrinks it well below lowers it.
     const PROMPT_BUDGET: usize = 17_658;
-    const TOOLS_BUDGET: usize = 56_229;
+    const TOOLS_BUDGET: usize = 56_264;
 
     #[tokio::test]
     async fn what_every_session_is_given_stays_within_its_budget() {

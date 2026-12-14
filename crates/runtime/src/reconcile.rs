@@ -477,6 +477,8 @@ mod tests {
                         intercepted_hosts: Vec::new(),
                         direct_hosts: Vec::new(),
                         linked_hosts: Vec::new(),
+                        kube: false,
+                        kube_epoch: String::new(),
                         web_read: false,
                     })
                 })

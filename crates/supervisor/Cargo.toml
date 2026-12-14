@@ -32,5 +32,8 @@ uuid.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[dev-dependencies]
+serde_norway.workspace = true
+
 [lints]
 workspace = true

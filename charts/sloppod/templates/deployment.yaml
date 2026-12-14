@@ -215,6 +215,24 @@ spec:
             - name: SLOPPOD_TOOLHIVE_NAMESPACES
               value: {{ join "," . | quote }}
             {{- end }}
+            {{- if include "sloppod.kubeEnabled" . }}
+            - name: SLOPPOD_KUBE_LEVELS
+              value: {{ $levels := list }}{{ range include "sloppod.kubeLevels" . | fromJsonArray }}{{ $levels = append $levels (printf "%s=%s" .name .clusterRole) }}{{ end }}{{ join "," $levels | quote }}
+            {{- with .Values.kube.namespaces }}
+            - name: SLOPPOD_KUBE_NAMESPACES
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with .Values.kube.namespaceSelector }}
+            - name: SLOPPOD_KUBE_NAMESPACE_SELECTOR
+              value: {{ . | quote }}
+            {{- end }}
+            - name: SLOPPOD_KUBE_CLUSTER
+              value: {{ .Values.kube.cluster | quote }}
+            - name: SLOPPOD_KUBE_MAX_WRITE_HOURS
+              value: {{ .Values.kube.maxWriteHours | quote }}
+            - name: SLOPPOD_KUBE_MAX_STREAM_SECONDS
+              value: {{ .Values.kube.maxStreamSeconds | quote }}
+            {{- end }}
             {{- with .Values.work.skipLabels }}
             - name: SLOPPOD_WORK_SKIP_LABELS
               value: {{ join "," . | quote }}

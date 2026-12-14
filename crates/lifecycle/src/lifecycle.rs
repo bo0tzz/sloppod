@@ -282,6 +282,8 @@ pub fn egress_spec(
         intercepted_hosts: intercepted,
         direct_hosts,
         linked_hosts,
+        kube: false,
+        kube_epoch: String::new(),
         web_read: crate::capabilities::holds(&session.context(), &crate::capabilities::Part::Web),
     }
 }
@@ -340,20 +342,46 @@ pub fn owner_hosts_changed(state: &AppState, owner: &str) {
 /// the write's turn comes (ADR 11). Says whether it did: a session that isn't acting gets none. Run when its pod is
 /// placed, and again when its grants or its owner's hosts change or the user sends it a link to a new host.
 pub async fn apply_egress(state: &AppState, id: Uuid) -> anyhow::Result<bool> {
-    state
+    let (applied, revoked) = state
         .hub
-        .apply_egress(id, &*state.enforcer, |session| async move {
-            let linked = db::linked_hosts(&state.db, id).await?;
-            let context = session.context();
-            let direct = direct_hosts(state, &context).await?;
-            Ok(egress_spec(
-                &session,
-                state.policies.hosts_for(&context),
-                direct,
-                linked,
-            ))
+        .with_egress(id, |session| async move {
+            // Its RBAC bindings follow its grants whether it's acting or not, under the same lock as its egress:
+            // access lost tears its kube listener down before they go.
+            let kube = crate::kube::reconcile(state, id, session.as_ref()).await?;
+            let applied = match session {
+                Some(session) if session.not_acting().is_none() => {
+                    let linked = db::linked_hosts(&state.db, id).await?;
+                    let context = session.context();
+                    let direct = direct_hosts(state, &context).await?;
+                    let mut spec =
+                        egress_spec(&session, state.policies.hosts_for(&context), direct, linked);
+                    spec.kube = kube.live;
+                    spec.kube_epoch = kube.epoch;
+                    state
+                        .enforcer
+                        .apply(&spec)
+                        .await
+                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                    true
+                }
+                _ => false,
+            };
+            if kube.cut {
+                // Its kube listener is written again for the grants left, if any are, or isn't needed.
+                crate::kube::finish(state, id).await?;
+            }
+            Ok::<_, anyhow::Error>((applied, kube.revoked))
         })
-        .await
+        .await?;
+    // Told once its lock is let go: following them takes the lock again.
+    for grant in revoked {
+        let what = format!(
+            "this session's grant was revoked, since the deployment changed what it allows; ask again if you still need it: {}",
+            crate::grants::describe(&grant)
+        );
+        grants_changed(state, id, &what).await;
+    }
+    Ok(applied)
 }
 
 /// After a session's grants changed (`what`, for the agent): its egress policy follows them, its agent and UIs are
@@ -372,6 +400,7 @@ pub async fn grants_changed(state: &AppState, id: Uuid, what: &str) {
 pub async fn follow_grants(state: &AppState, id: Uuid) {
     reapply_egress(state, id);
     crate::link::refresh_git_identities(state, id).await;
+    crate::kube::send_config(state, id).await;
     state.hub.retry_launch(id).await;
     state.tool_streams.tools_changed(state, id).await;
     restart_if_due(state, id).await;
@@ -651,7 +680,13 @@ pub async fn purge_deleted(state: &AppState) {
         |session, _| async move {
             // Left begun when cleanup fails, so the next sweep tries again.
             let purged = match remove_session(state, &session).await {
-                Ok(true) => match delete_shown(state, session.id).await {
+                // A deleted session wants no Kubernetes access: its bindings and identity go before it's purged.
+                Ok(true) => match async {
+                    apply_egress(state, session.id).await?;
+                    delete_shown(state, session.id).await
+                }
+                .await
+                {
                     Ok(()) => db::finish_purge(&state.db, session.id)
                         .await
                         .map_err(Into::into),

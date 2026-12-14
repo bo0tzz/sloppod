@@ -85,6 +85,11 @@ fn child_grants(
         {
             return keep.is_some_and(|keep| keep.iter().any(|k| k == capability));
         }
+        // Kubernetes access is approved for the session it was asked for, and the child's copy would outlive a revoke of
+        // the parent's: a child asks for its own (ADR 2, 2026-12-10).
+        if capability == capability::KUBE {
+            return false;
+        }
         crate::capabilities::always_inherited(capability)
             || keep.is_none_or(|keep| keep.iter().any(|k| k == capability))
     };
@@ -927,6 +932,31 @@ mod tests {
                 false
             )),
             ["model", "host"]
+        );
+    }
+
+    /// Kubernetes access is approved for one session: a child asks for its own, even when its parent names it.
+    #[test]
+    fn a_child_never_inherits_kubernetes_access() {
+        let parent = [
+            grant(capability::MODEL, json!({})),
+            grant(
+                capability::KUBE,
+                json!({"level": "write", "namespaces": ["app"]}),
+            ),
+        ];
+        let child = Uuid::new_v4();
+        let names =
+            |grants: Vec<Grant>| grants.into_iter().map(|g| g.capability).collect::<Vec<_>>();
+        assert_eq!(names(child_grants(&parent, None, child, false)), ["model"]);
+        assert_eq!(
+            names(child_grants(
+                &parent,
+                Some(&["kube".to_owned()]),
+                child,
+                false
+            )),
+            ["model"]
         );
     }
 

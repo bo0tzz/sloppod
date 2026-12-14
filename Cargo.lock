@@ -4205,6 +4205,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
+ "sha2 0.11.1",
  "sloppod-contracts",
  "sloppod-protocol",
  "sqlx",
@@ -4306,8 +4307,10 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "rcgen",
+ "regex",
  "serde_json",
  "sloppod-contracts",
+ "tokio",
  "uuid",
 ]
 
@@ -4617,6 +4620,7 @@ dependencies = [
  "rustix",
  "rustls",
  "serde_json",
+ "serde_norway",
  "sloppod-contracts",
  "sloppod-protocol",
  "tokio",

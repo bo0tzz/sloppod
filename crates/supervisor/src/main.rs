@@ -7,6 +7,7 @@ mod endpoints;
 mod git_identity;
 mod guard;
 mod input;
+mod kube;
 mod linked;
 mod proxy;
 mod retries;
@@ -604,6 +605,15 @@ async fn run(
                             commands_told = Some(lines);
                         }
                         Ok(ToSupervisor::ReportCheckouts) => report_checkouts(true),
+                        Ok(ToSupervisor::KubeConfig(config)) => {
+                            if let Err(e) = kube::write_kubeconfig(&home(args), config.as_ref(), &kube_ca(args)) {
+                                tracing::warn!(error = %e, "writing the kubeconfig");
+                            }
+                            let namespace = config.as_ref().and_then(|c| c.namespace.as_deref());
+                            if let Err(e) = kube::write_in_cluster_namespace(Path::new(kube::IN_CLUSTER), namespace) {
+                                tracing::warn!(error = %e, "writing the in-cluster namespace");
+                            }
+                        }
                         Ok(ToSupervisor::GitIdentities(identities)) => match &a.git_identities {
                             Some(keeper) => {
                                 keeper.set(identities);
@@ -1249,6 +1259,11 @@ fn link_gh_extensions(home: &Path, extensions: &[&str]) -> anyhow::Result<()> {
 }
 
 /// The agent's home, on the workspace volume.
+/// The runtime's CA as the pod has it, which the kubeconfig trusts for the kube listener.
+fn kube_ca(args: &Args) -> PathBuf {
+    args.workdir.join(".sloppod").join("ca.crt")
+}
+
 fn home(args: &Args) -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -1353,6 +1368,16 @@ async fn prepare(
         ] {
             env.push((var.into(), bundle.clone()));
         }
+    }
+    // Where kube clients reach the API server: through the session's kube listener, with no token in the pod.
+    let namespace = launch.kube.as_ref().and_then(|k| k.namespace.as_deref());
+    if let Err(e) = kube::write_kubeconfig(Path::new(&home), launch.kube.as_ref(), &kube_ca(args)) {
+        tracing::warn!(error = %e, "writing the kubeconfig");
+    }
+    if let Some(ca) = &launch.ca_pem
+        && let Err(e) = kube::write_in_cluster(Path::new(kube::IN_CLUSTER), ca, namespace)
+    {
+        tracing::warn!(error = %e, "writing the in-cluster Kubernetes files");
     }
     if args.connect.proxied {
         env.extend(connect::proxy_env());

@@ -12,6 +12,8 @@ use sloppod_protocol::tool_store;
 
 pub const WORKDIR: &str = "/workspace";
 pub const TOKEN_DIR: &str = "/var/run/secrets/sloppod";
+/// Where in-cluster Kubernetes clients look for their CA, token and namespace.
+pub const KUBE_IN_CLUSTER: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 
 /// The home directory in a session pod with its workspace at `workdir`: `HOME` for everything it runs.
 pub fn home_dir(workdir: &str) -> String {
@@ -164,15 +166,21 @@ fn sandbox(
     let mut mounts = vec![
         json!({"name": "workdir", "mountPath": WORKDIR}),
         json!({"name": "sloppod-token", "mountPath": TOKEN_DIR, "readOnly": true}),
+        // The in-cluster path, which the supervisor fills with the runtime's CA and a placeholder token for tools that
+        // only read it (ADR 11, 2026-12-10): neither is a credential, so every pod has it.
+        json!({"name": "kube-in-cluster", "mountPath": KUBE_IN_CLUSTER}),
     ];
-    let mut volumes = vec![json!({
-        "name": "sloppod-token",
-        "projected": {"sources": [{"serviceAccountToken": {
-            "audience": "sloppod",
-            "expirationSeconds": 3600,
-            "path": "token",
-        }}]},
-    })];
+    let mut volumes = vec![
+        json!({
+            "name": "sloppod-token",
+            "projected": {"sources": [{"serviceAccountToken": {
+                "audience": "sloppod",
+                "expirationSeconds": 3600,
+                "path": "token",
+            }}]},
+        }),
+        json!({"name": "kube-in-cluster", "emptyDir": {"sizeLimit": "1Mi"}}),
+    ];
     if let Some(claim) = store_claim {
         env.push(json!({"name": tool_store::SESSION_ENV, "value": tool_store::SESSION_MOUNT}));
         mounts.push(
@@ -674,6 +682,7 @@ mod tests {
             json!([
                 {"name": "workdir", "mountPath": WORKDIR},
                 {"name": "sloppod-token", "mountPath": TOKEN_DIR, "readOnly": true},
+                {"name": "kube-in-cluster", "mountPath": KUBE_IN_CLUSTER},
             ])
         );
     }

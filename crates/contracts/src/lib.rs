@@ -273,6 +273,10 @@ pub mod capability {
     /// One host the session reaches directly, as it does the deployment's package hosts (ADR 11, 2026-12-10):
     /// `{host}`.
     pub const HOST: &str = "host";
+    /// The Kubernetes API through the session's kube listener (ADR 2 and 11, 2026-12-10): `{level, namespaces}` or
+    /// `{level, cluster: true}`, optionally `rules`, with what the runtime recorded when it checked the grant
+    /// (`cluster_role`, `rules_hash`, `writes`, `warnings`).
+    pub const KUBE: &str = "kube";
 }
 
 /// Whether two names are the same GitHub repository: GitHub's names are case-insensitive. Every comparison of
@@ -829,6 +833,14 @@ pub struct EgressSpec {
     /// the listener's certificate has to cover them as well.
     #[serde(default)]
     pub linked_hosts: Vec<String>,
+    /// The session holds live Kubernetes access with its bindings made: its policy redirects the API server to a kube
+    /// listener of its own (ADR 11, 2026-12-10).
+    #[serde(default)]
+    pub kube: bool,
+    /// Which kube listener: its name changes with the session's Kubernetes access, so a stream opened under what it had
+    /// before can't carry on through the listener written for what it has now.
+    #[serde(default)]
+    pub kube_epoch: String,
     /// The session holds `web:read` (ADR 11): it may look up any name, and every address outside the cluster on
     /// ports 443 and 80 goes through its listener.
     #[serde(default)]
@@ -845,6 +857,11 @@ pub trait Enforcer: Send + Sync {
     /// `apply` restores it.
     async fn release(&self, session_id: &str, pod_labels: &BTreeMap<String, String>) -> Result<()>;
     async fn remove(&self, session_id: &str) -> Result<()>;
+    /// Deletes the session's kube listener, which stops every stream of its to the API server that's open (ADR 11,
+    /// 2026-12-10). The next [`apply`](Self::apply) writes it again if the session still holds Kubernetes access.
+    async fn cut_kube(&self, _session_id: &str) -> Result<()> {
+        Ok(())
+    }
     /// The sessions whose egress is in force as [`apply`](Self::apply) left it (not released, nothing of it
     /// missing), as the cluster says now: what reconciling compares with the sessions that should have it (#71).
     /// `None` by default, for an enforcer that can't tell, so nothing is applied again on its word.
