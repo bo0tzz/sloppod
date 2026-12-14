@@ -294,10 +294,19 @@ fn about_account(name: &'static str, owner: &str, id: Uuid, kind: &str, account:
         .label("sloppod.credential.name", account.to_owned())
 }
 
-/// One of an account's quota windows started over.
-pub fn quota_reset(owner: &str, id: Uuid, kind: &str, account: &str, window: &str) -> Event {
+/// One of an account's quota windows started over: `due` as its reset passed, or `early`, before it, as a report
+/// showed its use fall.
+pub fn quota_reset(
+    owner: &str,
+    id: Uuid,
+    kind: &str,
+    account: &str,
+    window: &str,
+    why: &'static str,
+) -> Event {
     about_account("sloppod.quota.reset", owner, id, kind, account)
         .label("sloppod.quota.window", window.to_owned())
+        .label("sloppod.quota.why", why)
 }
 
 /// The provider started (`limited`) or stopped refusing an account, as seen `why`: `reported` by a usage report,
@@ -920,7 +929,14 @@ pub mod test_util {
             events.emit_unattached(event);
         }
         events.emit_unattached(started);
-        events.emit_unattached(quota_reset("dev", id, "claude", "Work", "five_hour"));
+        events.emit_unattached(quota_reset(
+            "dev",
+            id,
+            "claude",
+            "Work",
+            "five_hour",
+            "early",
+        ));
         events.emit_unattached(quota_limited(
             "dev",
             id,

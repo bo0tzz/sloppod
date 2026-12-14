@@ -6715,6 +6715,45 @@ test('the sidebar shows every usage window of each account, by its name', async 
   }
 });
 
+test('a usage window shows where it is heading at its reset, as the runtime projects it', async ({ page }) => {
+  const at = (hours: number) => new Date(Date.now() + hours * 3600_000).toISOString();
+  const window = (name: string, utilization: number, projected: number | null, runs_out_at: string | null) => ({
+    window: name,
+    utilization,
+    resets_at: at(50),
+    status: 'allowed',
+    started_at: at(-118),
+    projected,
+    runs_out_at,
+  });
+  const quota = (kind: string, name: string, windows: ReturnType<typeof window>[]) => ({
+    credential_id: `${kind}-${name}`,
+    kind,
+    name,
+    limited: false,
+    resets_at: null,
+    windows,
+    observed_at: new Date().toISOString(),
+  });
+  await page.request.post('/_mock/quotas', {
+    data: [
+      quota('claude', 'work', [window('seven_day', 0.49, 0.7, null)]),
+      quota('chatgpt', 'reviews', [window('seven_day', 0.8, 1.14, at(22)), window('five_hour', 0.1, null, null)]),
+    ],
+  });
+  try {
+    await page.goto('/settings');
+    const meters = page.getByTestId('sidebar').getByTestId('quota');
+    await expect(meters.filter({ hasText: 'work' }).getByTestId('quota-projection')).toHaveText('On course for 70% at the reset');
+    // Only the window with a projection says so, running out a day and four hours early.
+    const reviews = meters.filter({ hasText: 'reviews' }).getByTestId('quota-projection');
+    await expect(reviews).toHaveCount(1);
+    await expect(reviews).toHaveText('Runs out ~1 d 4 h before the reset');
+  } finally {
+    await page.request.post('/_mock/quotas', { data: [] });
+  }
+});
+
 test.describe('on a Sunday evening in UTC', () => {
   test.use({ timezoneId: 'UTC' });
 

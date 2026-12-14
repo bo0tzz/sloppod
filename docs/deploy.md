@@ -819,6 +819,7 @@ Each account with usage limits (a Claude account, a ChatGPT login) whose quota h
 
 - `sloppod.quota.utilization`: how much of each window it has used, from 0 to 1, by `sloppod.quota.window` (`five_hour`, `seven_day`, or whatever else its provider reports), as its provider last said;
 - `sloppod.quota.resets_at`: when each window starts over, in seconds since the epoch;
+- `sloppod.quota.started_at`: when each window started, in seconds since the epoch: its reset less its length, unless the runtime saw it start over before its reset (`docs/api.md`, Quotas);
 - `sloppod.quota.limited`: `1` while its provider refuses it, `0` otherwise;
 - `sloppod.quota.sessions_in_turn`: how many sessions are in a turn on it;
 - `sloppod.autopilot.slots_taken`: while an autopilot run goes on it, how many sessions hold the run's slots.
@@ -895,13 +896,13 @@ Those that end something that took a while also record it in `sloppod.event.dura
 | `sloppod.session.unschedulable`: a pod the cluster can't place, once it's said so | `sloppod.room.short_of` (the resources, empty when it waits for something else), `.reason` |
 | `sloppod.session.volume_grown` | `sloppod.volume.from`, `.to` (bytes) |
 | `sloppod.quota.fell_back`: a session moved to another account because its own hit the usage limit | `sloppod.credential.kind`, `.from`, `.to` (the accounts' ids) |
-| `sloppod.quota.reset`: one of an account's quota windows started over, about the account rather than a session | `sloppod.credential.id`, `.kind`, `.owner`, `.name`, `sloppod.quota.window` (`five_hour`, `seven_day`, …) |
+| `sloppod.quota.reset`: one of an account's quota windows started over, about the account rather than a session | `sloppod.credential.id`, `.kind`, `.owner`, `.name`, `sloppod.quota.window` (`five_hour`, `seven_day`, …), `sloppod.quota.why` (`due` when its reset passed, `early` when a report showed its use fall before that) |
 | `sloppod.quota.limited`, `.unlimited`: the provider started or stopped refusing an account, about the account rather than a session | `sloppod.credential.id`, `.kind`, `.owner`, `.name`, `sloppod.quota.why` (`reported` by a usage report, `failed_turn` for a turn that failed on the limit, or `reset` when the limit's end passed), `.resets_at` |
 | `sloppod.runtime.started`: the runtime started, about no session; the dashboards mark it as a deploy | `sloppod.replica.id` (new at each start, so each start is counted on its own), `sloppod.version` (when the build has one), `sloppod.prompt.session`, `.tools`, `.judge`, `.review` (the hashes of the texts it gives agents) |
 | `sloppod.egress.denied`: a request from a session that the authorizer refused by its decision (a grant, a policy, a link the user sent); not one from a session that is stopped, parked or unknown, nor one answered 503 because the decision failed, nor one its policy refused as expected (Claude Code's own `GET /api/claude_code/settings` and `/policy_limits`, which ADR 11 tolerates and which only the authorizer's debug log records) | `sloppod.egress.host`, `.method`, `.status`, and on the event only `.path` and `.reason` (what the agent was told) |
 | `sloppod.tool.called`: a call to one of sloppod's own MCP tools (took: until it answered), with none of its arguments or answer | `sloppod.tool.name` (`other` for a name the session wasn't given), `.outcome` (`ok`; `error` when the tool answered with an error, which covers a refusal, a bad argument and a failure alike; `unlisted` for a tool the session hasn't; `no_session` when the session couldn't be read) |
 
-The quota events are seen where the runtime already looks: a limit starting or ending when a report of it is kept, and a reset when it passes, which the runtime wakes for to update the usage meters.
+The quota events are seen where the runtime already looks: a limit starting or ending when a report of it is kept, a reset when it passes, which the runtime wakes for to update the usage meters, and a window starting over before its reset when the report that shows it is kept.
 A reset that passes while the runtime is down isn't recorded, nor is one of a window no report has told the runtime of; a limit nobody said the end of ends, as far as the runtime knows, when it tries the account again ([#252](https://github.com/bo0tzz/sloppod/issues/252)).
 
 Postgres keeps proposals, reviews and sessions' searchable history already, and Postgres and the bucket the agents' raw transcripts; these aren't stored again.

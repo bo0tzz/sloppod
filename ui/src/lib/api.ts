@@ -1098,6 +1098,12 @@ export type QuotaWindow = {
   utilization: number | null;
   resets_at: string | null;
   status: QuotaStatus;
+  /** When the window started: its reset less its length, unless it started over before its reset. */
+  started_at?: string | null;
+  /** How much of it would be used at its reset at the pace since it started: over 1 when it runs out before. */
+  projected?: number | null;
+  /** When it runs out at that pace, if that's before its reset. */
+  runs_out_at?: string | null;
 };
 
 /** Defaults for new sessions. `models` is what the agent offered most recently; empty before the first session. */
