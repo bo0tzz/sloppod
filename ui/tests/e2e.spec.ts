@@ -10098,13 +10098,29 @@ test('grants a running session Kubernetes access, showing its warnings and bound
   await expect(page.getByRole('option', { name: 'Never' })).toHaveCount(0);
   await expect(page.getByRole('option', { name: 'In a day' })).toHaveCount(0);
   await page.getByRole('option', { name: 'In 8 hours' }).click();
+  // Refused as changed since its check, it's checked again before it can be granted.
+  let refused = false;
+  await page.route('**/api/v1/sessions/*/grants', async (route) => {
+    if (refused) return route.fallback();
+    refused = true;
+    await route.fulfill({
+      status: 409,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: { code: 'conflict', message: 'what this grant reaches changed since it was checked; check it again' } }),
+    });
+  });
+  const rechecking = page.waitForRequest((request) => request.url().endsWith('/kube/check'));
+  await add.getByRole('button', { name: 'Grant' }).click();
+  await expect(grants.getByText('changed since it was checked')).toBeVisible();
+  await rechecking;
+  await expect(check).toContainText('in app');
+  // The longest is left to the runtime, which bounds it by its own clock; what was checked goes with it.
   const granting = page.waitForRequest((request) => request.url().endsWith('/grants') && request.method() === 'POST');
   await add.getByRole('button', { name: 'Grant' }).click();
   const sent = (await granting).postDataJSON();
   expect(sent).toMatchObject({ capability: 'kube', params: { level: 'write', namespaces: ['app'] } });
-  const hours = (Date.parse(sent.expires_at) - Date.now()) / 3600_000;
-  expect(hours).toBeGreaterThan(7.9);
-  expect(hours).toBeLessThanOrEqual(8);
+  expect(sent.params.checked).toBeTruthy();
+  expect(sent.expires_at).toBeUndefined();
   const kube = grants.getByTestId('grant-kube');
   await expect(kube).toContainText('app');
   await expect(kube).toContainText('Runs out');
@@ -10128,4 +10144,21 @@ test('grants a running session Kubernetes access, showing its warnings and bound
   await add.getByRole('button', { name: 'Grant' }).click();
   await expect(grants.getByTestId('grant-kube')).toHaveCount(2);
   await expect(grants.getByTestId('grant-kube').nth(1)).toContainText('the cluster');
+});
+
+test('says when what Kubernetes access is offered could not be read, and reads it again', async ({ page }) => {
+  let failed = false;
+  await page.route('**/api/v1/kube', async (route) => {
+    if (failed) return route.fallback();
+    failed = true;
+    await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: { code: 'internal', message: 'an internal error' } }) });
+  });
+  await createSession(page, 'Fix the build in bo0tzz/sloppod');
+  const grants = await openGrants(page);
+  const add = grants.getByTestId('add-grant');
+  await expect(add.getByTestId('kube-offer-error')).toContainText('an internal error');
+  await add.getByTestId('kube-offer-error').getByRole('button', { name: 'Retry' }).click();
+  await expect(add.getByTestId('kube-offer-error')).toHaveCount(0);
+  await add.getByRole('combobox', { name: 'Grant' }).click();
+  await expect(page.getByRole('option', { name: 'kube', exact: true })).toBeVisible();
 });

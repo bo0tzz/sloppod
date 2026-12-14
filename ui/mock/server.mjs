@@ -520,6 +520,7 @@ function checkKube(params) {
   return {
     params: { level: level.name, cluster_role: level.cluster_role, writes: level.writes, warnings, sensitive, ...(cluster ? { cluster: true } : {}), ...(namespaces.length ? { namespaces } : {}) },
     description: `The Kubernetes API with the level ${level.name} (${level.cluster_role}) ${scope}, through kubectl.`,
+    checked: JSON.stringify([level.cluster_role, namespaces, cluster]),
     writes: level.writes,
     sensitive,
     warnings,
@@ -3186,6 +3187,9 @@ async function handleApi(req, res, url) {
       if (body.capability === 'kube') {
         const checked = checkKube(body.params);
         if (checked.error) return json(res, 400, { error: checked.error });
+        if (body.params.checked && body.params.checked !== checked.checked) {
+          return json(res, 409, { error: 'what this grant reaches changed since it was checked; check it again' });
+        }
         const latest = Date.now() + KUBE.max_write_hours * 3600_000;
         if (checked.writes && body.expires_at && Date.parse(body.expires_at) > latest + 60_000) {
           return json(res, 400, { error: `Kubernetes access that writes runs for at most ${KUBE.max_write_hours} hours at a time` });

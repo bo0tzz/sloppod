@@ -1061,9 +1061,10 @@ export type KubeOffer = {
   max_write_hours: number;
 };
 /** A `kube` grant's params: a level, and the namespaces it's in or `cluster: true`. */
-export type KubeParams = { level: string; namespaces?: string[]; cluster?: boolean };
+export type KubeParams = { level: string; namespaces?: string[]; cluster?: boolean; checked?: string };
 /** A `kube` grant checked but not made. */
-export type KubeCheck = { description: string; writes: boolean; sensitive: boolean; warnings: string[] };
+/** `checked` is what it was checked as: given with the grant, the runtime refuses it (409) if that changed since. */
+export type KubeCheck = { description: string; writes: boolean; sensitive: boolean; warnings: string[]; checked: string };
 export type AddOfferedServer = { reference: string; name: string; description: string; credential_id?: string };
 
 export type NewCredential = {

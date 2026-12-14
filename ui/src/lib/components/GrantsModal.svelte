@@ -41,6 +41,18 @@
   let credentialsLoaded = $state(false);
   /** What the deployment offers of `kube` (ADR 2); `null` where it doesn't, which leaves it out of the picker. */
   let kubeOffer = $state<KubeOffer | null>(null);
+  /** Bumped to check the grant again: after the runtime refused it as changed since its check. */
+  let kubeRecheck = $state(0);
+  /** Why reading the offer failed (listing a selector's namespaces can), till it's read again. */
+  let kubeOfferError = $state<string | null>(null);
+  const loadKubeOffer = () =>
+    api.getKubeOffer().then(
+      (offer) => {
+        kubeOffer = offer;
+        kubeOfferError = null;
+      },
+      (e) => (kubeOfferError = e instanceof Error ? e.message : String(e)),
+    );
   onMount(() => {
     Promise.all([api.listCapabilities(), api.listOfferedServers().catch(() => [])]).then(
       ([definitions, offered]) => {
@@ -49,10 +61,7 @@
       },
       () => {},
     );
-    api.getKubeOffer().then(
-      (offer) => (kubeOffer = offer),
-      () => {},
-    );
+    void loadKubeOffer();
     api.listWorkGraphs().then(
       (listed) => (graphs = listed),
       () => {},
@@ -115,6 +124,7 @@
   );
   $effect(() => {
     const params = capability === 'kube' ? kubeParams : null;
+    void kubeRecheck;
     kubeCheck = null;
     kubeRefusal = null;
     if (!params) return;
@@ -242,12 +252,16 @@
         ? { graph, level }
         : chosen === 'host'
           ? { host: host.trim() }
-          : chosen === 'kube' && kubeParams
-            ? kubeParams
+          : chosen === 'kube' && kubeParams && kubeCheck
+            ? { ...kubeParams, checked: kubeCheck.checked }
             : offer
               ? { offered: offer.reference }
               : undefined;
-    if (await act(() => api.grantSession(session.id, name, expiry(lasts) ?? undefined, params))) {
+    // The longest a `kube` grant that writes may run is left to the runtime, which bounds it by its own clock.
+    const expires = chosen === 'kube' && lasts === 'max' ? undefined : (expiry(lasts) ?? undefined);
+    if (!(await act(() => api.grantSession(session.id, name, expires, params)))) {
+      if (chosen === 'kube') kubeRecheck++;
+    } else {
       if (offer) {
         offers = offers.filter((o) => o !== offer);
         own = [...own, name];
@@ -365,6 +379,12 @@
               <Button size="tiny" shape="round" variant="ghost" leadingIcon={mdiSourceRepository} onclick={onAddRepo}>Add a repository…</Button>
             {/if}
           </div>
+          {#if kubeOfferError}
+            <div class="flex items-center gap-2" data-testid="kube-offer-error">
+              <Text color="danger" size="tiny">Couldn't read what Kubernetes access is offered: {kubeOfferError}</Text>
+              <Button size="tiny" variant="ghost" shape="round" onclick={() => void loadKubeOffer()}>Retry</Button>
+            </div>
+          {/if}
           {#if options.length > 0}
             <div class="flex flex-wrap items-end gap-2">
               <div class="min-w-40 grow">

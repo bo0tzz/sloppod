@@ -645,6 +645,16 @@ async fn add_grant(
         }
         Err(crate::grants::Refusal::Held(why)) => return Err(ApiError::conflict(why)),
     };
+    // A `kube` grant from the grants list names what its preview checked it as, so a level's rules or the namespaces
+    // changing since grant nothing the owner didn't see (ADR 2).
+    if grant.capability == sloppod_contracts::capability::KUBE
+        && let Some(seen) = body.params.get("checked").and_then(|c| c.as_str())
+        && seen != sloppod_base::kube_access::params_hash(&grant.params)
+    {
+        return Err(ApiError::conflict(
+            "what this grant reaches changed since it was checked; check it again",
+        ));
+    }
     if body.expires_at.is_some_and(|at| at <= chrono::Utc::now()) {
         return Err(bad_request("expires_at is in the past"));
     }

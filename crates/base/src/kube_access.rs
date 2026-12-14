@@ -1030,7 +1030,8 @@ impl KubeAccess {
 
     /// The `kube` grant `params` ask for, checked as [`Self::check`] does but not made: what it reaches in words
     /// (without its warnings, which come apart), whether it writes, and so has to run out within `max_write_hours`,
-    /// whether it crosses a sensitive namespace, and its warnings.
+    /// whether it crosses a sensitive namespace, and its warnings; and `checked`, the hash of what it was checked as
+    /// ([`params_hash`]), which granting it compares so the owner grants only what they saw.
     pub async fn preview(&self, params: &Value) -> Result<Value, String> {
         let checked = self.check(params).await?;
         let mut unwarned = checked.grant.params.clone();
@@ -1040,6 +1041,7 @@ impl KubeAccess {
             "writes": checked.writes,
             "sensitive": checked.sensitive,
             "warnings": checked.warnings,
+            "checked": params_hash(&checked.grant.params),
         }))
     }
 }
@@ -1699,6 +1701,21 @@ mod tests {
         assert!(!crossing["warnings"].as_array().unwrap().is_empty());
         assert!(!crossing["description"].as_str().unwrap().contains("Beware"));
         assert!(access.preview(&json!({"level": "read"})).await.is_err());
+        // What it was checked as follows the level's rules: once they change, so does it.
+        let checked = access
+            .check(&json!({"level": "read", "namespaces": ["app"]}))
+            .await
+            .unwrap();
+        assert_eq!(read["checked"], params_hash(&checked.grant.params));
+        access.set_level(
+            "read",
+            Some(&json!({"rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get"]}]})),
+        );
+        let again = access
+            .preview(&json!({"level": "read", "namespaces": ["app"]}))
+            .await
+            .unwrap();
+        assert_ne!(again["checked"], read["checked"]);
     }
 
     #[tokio::test]
