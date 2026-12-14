@@ -18,6 +18,10 @@ use serde_json::Value;
 
 /// How long a task is taken for running without word of its end.
 pub const FORGOTTEN_AFTER: Duration = Duration::from_secs(2 * 60 * 60);
+/// How long a task holds off parking the session, or replacing its pod, without word of its end: shorter than
+/// [`FORGOTTEN_AFTER`], so a task whose end went unheard keeps the pod up for less long, while one started in the
+/// last turn still holds off the parks that come after minutes of quiet.
+pub const HOLDS_PARK_FOR: Duration = Duration::from_secs(60 * 60);
 /// How many tasks are kept, the oldest dropped first.
 const KEPT: usize = 16;
 const TASK_STOP: &str = "TaskStop";
@@ -146,6 +150,15 @@ impl Background {
             .count()
     }
 
+    /// Whether a task in the agent's own process started within [`HOLDS_PARK_FOR`] of `now` is running, as far as
+    /// can be told.
+    pub fn holds_park(&self, now: Instant) -> bool {
+        self.running.iter().any(|task| {
+            task.kind == Kind::InProcess
+                && now.saturating_duration_since(task.since) < HOLDS_PARK_FOR
+        })
+    }
+
     fn ended(&mut self) {
         match self
             .running
@@ -236,6 +249,28 @@ mod tests {
         assert_eq!(background.in_process(now), 1);
         background.note(&notified(), now);
         assert_eq!(background.in_process(now), 0);
+    }
+
+    #[test]
+    fn a_task_holds_off_parking_for_less_than_it_is_kept() {
+        let now = Instant::now();
+        let mut background = Background::default();
+        assert!(!background.holds_park(now));
+        background.note(&call("s", "Bash", json!({"run_in_background": true})), now);
+        background.note(&done("s", "completed"), now);
+        assert!(!background.holds_park(now), "the supervisor counts a shell");
+        background.note(&call("w", "Workflow", json!({})), now);
+        background.note(&done("w", "completed"), now);
+        assert!(background.holds_park(now));
+        let later = now + HOLDS_PARK_FOR;
+        assert!(
+            !background.holds_park(later),
+            "its end may have gone unheard"
+        );
+        assert_eq!(background.in_process(later), 1, "still taken for running");
+        background.note(&notified(), now);
+        background.note(&notified(), now);
+        assert!(!background.holds_park(now));
     }
 
     #[test]
