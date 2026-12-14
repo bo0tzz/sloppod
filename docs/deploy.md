@@ -600,7 +600,8 @@ A ValidatingAdmissionPolicy (Kubernetes 1.30 or later) limits the bindings the r
 That keeps it to the list even if it's compromised.
 
 While a session holds a live grant, Cilium redirects its connections to the API server (`kube-apiserver`, ports 443 and 6443) to its kube listener, and the authorizer allows a request only when one of its grants covers it, putting a short-lived token for its ServiceAccount in place of the placeholder its kubeconfig holds.
-Revoking a grant, or its expiry, deletes the listener first, which stops open watches, `exec` and port-forwards (they stall rather than fail), then the bindings; meanwhile the authorizer refuses all of the session's requests.
+Revoking a grant, or its expiry, cuts the session's access in order: the policy stops redirecting to the API server, the listener is deleted two seconds later, which stops open watches, `exec` and port-forwards (they stall rather than fail), then the stale bindings go, and the policy redirects again to a new listener for the grants left.
+Access through those grants pauses for the cut, and the authorizer refuses all of the session's requests meanwhile.
 The listener written for the grants left has a name of its own (`sloppod-kube-<session>-<epoch>`, the epoch moving on with each cut), so nothing opened before goes on through it.
 Every session finds `~/.kube/config` written for it, with a placeholder token, and while it holds a grant, kubectl in mise's global config for `mise install`.
 A sub-session never inherits its parent's grants of `kube`: it asks for its own.
