@@ -893,10 +893,17 @@ async fn stopping(state: &AppState, embedding: Embedding) -> bool {
         let gauges = metrics::stop_reporting(Duration::from_secs(5)).await;
         // Embedding claims its rows without a worker's count, so it stops before its claims can go.
         stop_embedding(&embedding).await;
-        let (runs, claimed) = tokio::join!(
+        let (runs, claimed, pushes) = tokio::join!(
             jobs::RUNS.stop(Duration::from_secs(20)),
             sloppod_db::claims::stop(replica, Duration::from_secs(20)),
+            // Nothing resumes them elsewhere, so they're waited for alongside, though they hold no lease or claim.
+            rebases::settle(Duration::from_secs(20)),
         );
+        if !pushes {
+            tracing::warn!(
+                "rechecks or board updates after pushes didn't finish in time; they stop with the process"
+            );
+        }
         // A run or a worker still going keeps its lease and claims until the process is gone, as does a claim of the
         // gauges' that didn't end, so nothing taken over overlaps it.
         let stopped = runs && claimed && gauges;

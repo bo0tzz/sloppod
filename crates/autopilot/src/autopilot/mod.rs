@@ -1341,7 +1341,8 @@ async fn park_idle(state: &AppState, run: &Run) {
             return;
         }
     };
-    for id in idle {
+    // Every replica passes every run: each parks the sessions it owns (ADR 38).
+    for id in state.hub.owned(idle, |id| *id).await {
         let Ok(Some(session)) = db::get_session(&state.db, id).await else {
             continue;
         };
@@ -1694,6 +1695,7 @@ pub async fn pass(state: &AppState) {
             return;
         }
     };
+    pace::keep_going(&runs.iter().map(|r| r.id).collect::<Vec<_>>());
     for run in runs {
         let _run = match lock_run(&LOCKS, &state.db, run.id).await {
             Ok(held) => held,

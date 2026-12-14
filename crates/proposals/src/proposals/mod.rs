@@ -413,6 +413,17 @@ pub async fn follow_undecided(state: AppState) {
             _ = every.tick() => None,
             first = deliveries.first() => Some(deliveries.gather(first).await),
         };
+        // One replica reads GitHub for all of them (ADR 38); every one hears the deliveries, so the holder acts on them.
+        if sloppod_db::jobs::Lease::take(
+            &state.db,
+            state.replica,
+            sloppod_db::jobs::Job::UndecidedProposals,
+        )
+        .await
+        .is_none()
+        {
+            continue;
+        }
         let proposals = match db::undecided_proposals(&state.db).await {
             Ok(proposals) => proposals,
             Err(e) => {

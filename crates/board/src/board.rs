@@ -143,9 +143,11 @@ impl Source for GitHubApp {
 pub async fn run(state: AppState, mut pushes: mpsc::UnboundedReceiver<Pushed>) {
     while let Some(pushed) = pushes.recv().await {
         let state = state.clone();
+        let going = crate::rebases::after_push();
         let span = sloppod_github::acting_span(&pushed.session.to_string(), None);
         tokio::spawn(
             async move {
+                let _going = going;
                 if let Err(e) = after_push(&state, &pushed).await {
                     tracing::warn!(repo = %pushed.repo, branch = %pushed.branch, error = ?e, "updating the board after a push");
                 }

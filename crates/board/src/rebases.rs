@@ -171,6 +171,36 @@ pub trait Reapprove: Send + Sync {
     ) -> anyhow::Result<String>;
 }
 
+/// What runs after a push the authorizer let through, on the replica that let it through: its recheck here and the
+/// board's update (`board::run`). Neither is resumed elsewhere if the replica stops first, so a stopping replica waits
+/// for them ([`settle`]).
+static AFTER_PUSH: std::sync::LazyLock<tokio::sync::watch::Sender<usize>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(0));
+
+/// One piece of work after a push, going until it's dropped.
+pub struct AfterPush(());
+
+pub fn after_push() -> AfterPush {
+    AFTER_PUSH.send_modify(|going| *going += 1);
+    AfterPush(())
+}
+
+impl Drop for AfterPush {
+    fn drop(&mut self) {
+        AFTER_PUSH.send_modify(|going| *going -= 1);
+    }
+}
+
+/// Waits up to `within` for the work after pushes to finish, as the replica stops; says whether it did. Most finishes
+/// in seconds, once GitHub shows the push. Work still going then is cut off with the process: a recheck's pull requests
+/// keep auto-merge off until the branch's next push, and the board reads the branch at its next push.
+pub async fn settle(within: Duration) -> bool {
+    let mut going = AFTER_PUSH.subscribe();
+    tokio::time::timeout(within, going.wait_for(|going| *going == 0))
+        .await
+        .is_ok()
+}
+
 pub async fn run(
     state: AppState,
     mut rechecks: mpsc::UnboundedReceiver<Recheck>,
@@ -178,7 +208,9 @@ pub async fn run(
 ) {
     while let Some(recheck) = rechecks.recv().await {
         let (state, reapprove) = (state.clone(), reapprove.clone());
+        let going = after_push();
         tokio::spawn(async move {
+            let _going = going;
             let span = sloppod_github::acting_span(
                 &recheck.session.to_string(),
                 recheck.credential.as_deref(),

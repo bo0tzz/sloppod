@@ -43,6 +43,11 @@ pub struct Held {
 
 impl Locks {
     /// Waits for `key`'s lock, across replicas, and holds it.
+    ///
+    /// While another replica holds the key, this one waits with no connection: it tries the key on a connection of its
+    /// own, and if it's taken, closes that and lets go of its turn at [`CONNECTIONS`] before trying again. A waiter
+    /// that kept its connection would keep it from the holders here, and a holder that takes a second lock, as an
+    /// estimate pass does a judgement's, could then wait on waiters that wait on it.
     pub async fn lock(&self, db: &PgPool, key: &str) -> sqlx::Result<Held> {
         let local = {
             let mut held = self.local.lock().unwrap();
@@ -51,24 +56,38 @@ impl Locks {
             held.entry(key.to_owned()).or_default().clone()
         };
         let local = local.lock_owned().await;
-        let connection = self
-            .connections
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("the semaphore is never closed");
-        let mut conn = db.connect_options().connect().await?;
-        sqlx::query("select pg_advisory_lock(hashtextextended($1, 0))")
-            .bind(key)
-            .execute(&mut conn)
-            .await?;
-        Ok(Held {
-            _conn: conn,
-            _connection: connection,
-            _local: local,
-        })
+        let mut pause = RETRY_FIRST;
+        loop {
+            let connection = self
+                .connections
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("the semaphore is never closed");
+            let mut conn = db.connect_options().connect().await?;
+            let taken: bool =
+                sqlx::query_scalar("select pg_try_advisory_lock(hashtextextended($1, 0))")
+                    .bind(key)
+                    .fetch_one(&mut conn)
+                    .await?;
+            if taken {
+                return Ok(Held {
+                    _conn: conn,
+                    _connection: connection,
+                    _local: local,
+                });
+            }
+            drop(conn);
+            drop(connection);
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(RETRY_MOST);
+        }
     }
 }
+
+/// How long a waiter first waits before trying a key another replica holds again, doubling up to [`RETRY_MOST`].
+const RETRY_FIRST: std::time::Duration = std::time::Duration::from_millis(50);
+const RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[cfg(test)]
 mod tests {
@@ -132,5 +151,36 @@ mod tests {
             .expect("every holder got on with its work");
         let most = most.load(Ordering::SeqCst);
         assert!(most <= CONNECTIONS, "{most} lock connections at once");
+    }
+
+    /// Waiting on keys another replica holds takes none of this replica's lock connections, so a holder here can still
+    /// take another key, however many it waits on.
+    #[sqlx::test]
+    async fn waiting_on_keys_held_elsewhere_leaves_the_connections_to_holders(db: PgPool) {
+        let (a, b) = (Arc::new(Locks::default()), Locks::default());
+        let mut held = Vec::new();
+        for i in 0..CONNECTIONS {
+            held.push(b.lock(&db, &format!("key {i}")).await.unwrap());
+        }
+        let waiting: Vec<_> = (0..CONNECTIONS)
+            .map(|i| {
+                let (a, db) = (a.clone(), db.clone());
+                tokio::spawn(async move { a.lock(&db, &format!("key {i}")).await.map(drop) })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::timeout(Duration::from_secs(5), a.lock(&db, "free"))
+            .await
+            .expect("a holder here takes another key")
+            .unwrap();
+        assert!(waiting.iter().all(|w| !w.is_finished()));
+        drop(held);
+        for waiting in waiting {
+            tokio::time::timeout(Duration::from_secs(10), waiting)
+                .await
+                .expect("each gets its key once it's let go")
+                .unwrap()
+                .unwrap();
+        }
     }
 }
