@@ -3867,6 +3867,13 @@ impl Hub {
                     cancelled = true;
                 }
             }
+            // Noted under the lock whatever takes the queue holds, so the turn that takes this prompt links to its sender.
+            if let Some(from) = params["_meta"]["traceparent"]
+                .as_str()
+                .and_then(crate::traces::remote)
+            {
+                self.traces().prompted(id, from);
+            }
             let agent_up = state.agent.is_some() && state.agent_session_id.is_some();
             // While the session waits for its usage limit, messages queue as they do behind a turn.
             if agent_up && !state.turn_running && !state.held_for_limit() {

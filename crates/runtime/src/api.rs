@@ -861,6 +861,7 @@ fn image_blocks(images: &[PromptImage]) -> Result<Vec<serde_json::Value>, String
 async fn create_session(
     State(state): State<AppState>,
     User(user): User,
+    request: crate::traces::Request,
     Json(new): Json<NewSession>,
 ) -> ApiResult<impl IntoResponse> {
     let requested_at = chrono::Utc::now();
@@ -1007,7 +1008,8 @@ async fn create_session(
             workspace_copied_from: None,
             work_item: item.as_ref().map(|item| item.id),
             run: None,
-            started_from: None,
+            // Its turns link to the user's request that started it.
+            started_from: request.traceparent(),
             images: &images,
             uploads: &new.uploads,
             requested_at: Some(requested_at),
@@ -1920,6 +1922,7 @@ struct Approval {
 async fn approve(
     State(state): State<AppState>,
     User(user): User,
+    request: crate::traces::Request,
     Path(id): Path<Uuid>,
     Query(approval): Query<Approval>,
     body: Option<Json<serde_json::Value>>,
@@ -1937,7 +1940,7 @@ async fn approve(
         edits: body.map(|Json(edits)| edits).unwrap_or_default(),
         seen: approval.seen,
     };
-    match proposals::decide(&state, id, verdict, &user, &user).await {
+    match proposals::decide(&state, id, verdict, &user, &user, request.context()).await {
         Ok(Some(proposal)) => Ok(Json(state.proposals.summarized(proposal))),
         Ok(None) => Err(not_found()),
         Err(e) => Err(decide_error(e)),
@@ -1959,6 +1962,7 @@ async fn reject(
         },
         &user,
         &user,
+        None,
     )
     .await
     {

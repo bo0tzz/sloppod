@@ -286,6 +286,69 @@ async fn a_turn_yields_a_trace_with_its_prompt_and_its_proposals() {
     );
 }
 
+/// What the user's request sent the prompt from, with its span named as a UI or the API names it.
+fn prompt_from(id: Uuid, text: &str, traceparent: &str) -> Value {
+    json!({
+        "sessionId": id,
+        "prompt": [{"type": "text", "text": text}],
+        "_meta": {"traceparent": traceparent},
+    })
+}
+
+#[tokio::test]
+async fn a_turn_links_to_the_requests_that_sent_its_prompts() {
+    let mut h = Harness::ready().await;
+    let (traces, exporter) = crate::traces::Traces::in_memory();
+    h.hub.set_traces(traces.clone());
+    let first = "00-11111111111111111111111111111111-1111111111111111-01";
+    let (hub, id) = (h.hub.clone(), h.id);
+    let turn = tokio::spawn({
+        let hub = hub.clone();
+        async move { hub.prompt(id, prompt_from(id, "Fix it", first)).await }
+    });
+    let request = h.next().await;
+    // The agent gets the runtime's prompt span, not the user's.
+    assert_ne!(request["params"]["_meta"]["traceparent"], first);
+    // Two more, queued behind it, run together as the next turn.
+    let queued: Vec<_> = ["22", "33"]
+        .into_iter()
+        .map(|n| {
+            let traceparent = format!("00-{}-{}-01", n.repeat(16), n.repeat(8));
+            let hub = hub.clone();
+            tokio::spawn(async move { hub.prompt(id, prompt_from(id, n, &traceparent)).await })
+        })
+        .collect();
+    wait_for_queue(&h, 2).await;
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+    let next = h.next().await;
+    h.respond(&next, json!({"stopReason": "end_turn"})).await;
+    for queued in queued {
+        queued.await.unwrap().unwrap();
+    }
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let mut turns: Vec<_> = spans.iter().filter(|s| s.name == "sloppod.turn").collect();
+    turns.sort_by_key(|s| s.start_time);
+    let linked: Vec<Vec<String>> = turns
+        .iter()
+        .map(|turn| {
+            let mut traces: Vec<String> = turn
+                .links
+                .links
+                .iter()
+                .map(|link| link.span_context.trace_id().to_string())
+                .collect();
+            traces.sort();
+            traces
+        })
+        .collect();
+    assert_eq!(
+        linked,
+        [vec!["1".repeat(32)], vec!["2".repeat(32), "3".repeat(32)]]
+    );
+}
+
 #[tokio::test]
 async fn a_message_sent_during_a_turn_waits_and_runs_next() {
     let mut h = Harness::ready().await;

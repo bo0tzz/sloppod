@@ -784,6 +784,16 @@ Envoy spreads checks over the runtime's replicas, and only the one the session's
 Each proposal's review rounds are `sloppod.review_round` spans under its `sloppod.proposal`, written once the round has its verdict.
 A sub-session's turns, and a reviewer's, are traces of their own that link to the span they were started from.
 
+What users do is traced too.
+Each request to the API (`/api/v1/…`), to `/acp` and to the OAuth callback is a server span named by OTel's HTTP conventions, `<method> <route>`, with `http.request.method`, `http.route` (the route's template, such as `/api/v1/proposals/{id}/approve`, never the path itself), `http.response.status_code`, and `enduser.id`, the user, once the runtime knows who it is; a `5xx` is an error, with `error.type`.
+Nothing else of a request goes on its span: no query string, body, header, cookie or token.
+Probes, GitHub's webhook deliveries and the UI's own files aren't traced.
+A request with a W3C `traceparent` header joins that trace; one without starts its own.
+The web UI sends one on its calls, a fresh trace for each user action (sending a message, approving, answering), so one click's requests are found together; it exports no spans of its own.
+A UI's connection on `/acp` is a `sloppod.acp.connection` span, written once it closes, linking to the request that opened it, with `enduser.id`, `sloppod.acp.connection.id` and `sloppod.acp.end`, why it ended: `closed` by the UI, `error`, `fell_behind`, `missed_updates` (it reconnects to read everything again) or `stepped_down` (the replica was stopping).
+A turn links to what sent its prompts (`sloppod.link` `prompt`): the `traceparent` the UI gave in a prompt's `_meta`, or else its connection's span; a session the user started links each of its turns to the request that started it.
+Approving a proposal links the `sloppod.proposal.carry_out` span, which carries it out (opening the pull request, applying the work plan), to the approve request, since it outlives the request.
+
 What lasts longer than the runtime stays up between deploys is written as a span once it ends, from its start as the database has it, so a restart loses nothing and nothing is left half-open; until it ends, it isn't in the traces.
 Each is the root of a trace of its own:
 

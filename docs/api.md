@@ -10,6 +10,8 @@ Every request acts as that user, and users only see their own sessions, proposal
 ## REST
 
 All bodies are JSON.
+A request may carry a W3C `traceparent` header: when the runtime traces (`docs/deploy.md`, Telemetry), its span joins that trace.
+The web UI sends one on each call, a fresh trace for each user action.
 
 ### Errors
 
@@ -1676,6 +1678,8 @@ A WebSocket carrying [ACP](https://agentclientprotocol.com) JSON-RPC 2.0, one me
 The runtime is the agent from the UI's point of view.
 ACP `sessionId`s are runtime session IDs.
 Sessions are created through REST, not `session/new`.
+`session/prompt` and `_sloppod/edit_message` take a W3C `traceparent` in `_meta`, where ACP reserves it: the turn that takes the message links to that span (the web UI starts a trace for each message it sends), or to the connection's span without one.
+It isn't passed on to the agent, which gets the runtime's own.
 Like any write through the REST API, a browser can only open it from sloppod's own pages: a request whose `Origin` is neither the scheme and host it was made to (`X-Forwarded-Proto` and `X-Forwarded-Host`, or `http` and `Host`) nor one of `SLOPPOD_ALLOWED_ORIGINS` gets 403.
 Clients that send no `Origin`, like `sloppodctl`, are unaffected.
 A connection can be to any replica of the runtime ([ADR 38](adr/0038-several-runtime-replicas.md)).

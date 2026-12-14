@@ -1,4 +1,5 @@
 import type { Attachment } from './images.ts';
+import { callTraceparent, startAction } from './trace.ts';
 
 export type Phase = 'starting' | 'idle' | 'working' | 'waiting' | 'disconnected' | 'parked' | 'stopped';
 
@@ -1161,7 +1162,7 @@ async function failure(response: Response): Promise<ApiError> {
 async function imageLink(url: string): Promise<Blob | null> {
   const response = await fetch('/api/v1/image-link', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', traceparent: callTraceparent() },
     body: JSON.stringify({ url }),
   });
   if (!response.ok) {
@@ -1172,10 +1173,15 @@ async function imageLink(url: string): Promise<Blob | null> {
   return response.blob();
 }
 
-async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+/** `action`: the call is a user action of its own (approving, say), which starts a trace its follow-up calls share. */
+async function call<T>(method: string, path: string, body?: unknown, action = false): Promise<T> {
+  if (action) startAction();
   const response = await fetch(`/api/v1${path}`, {
     method,
-    headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+    headers: {
+      traceparent: callTraceparent(),
+      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+    },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!response.ok) throw await failure(response);
@@ -1193,7 +1199,7 @@ export const api = {
   getDashboard: (anchor: { since?: string; run?: string } = {}) =>
     call<Dashboard>('GET', `/dashboard${anchor.run ? `?run=${encodeURIComponent(anchor.run)}` : anchor.since ? `?since=${encodeURIComponent(anchor.since)}` : ''}`),
   getSession: (id: string) => call<Session>('GET', `/sessions/${encodeURIComponent(id)}`),
-  createSession: (body: NewSession) => call<Session>('POST', '/sessions', body),
+  createSession: (body: NewSession) => call<Session>('POST', '/sessions', body, true),
   /** With `workItem`, what's suggested follows that item too. */
   suggestSession: (prompt: string, workItem?: string) =>
     call<StartingSet>('POST', '/sessions/suggest', { prompt, ...(workItem ? { work_item: workItem } : {}) }),
@@ -1380,14 +1386,16 @@ export const api = {
       'POST',
       `/proposals/${encodeURIComponent(id)}/approve${seen ? `?seen=${encodeURIComponent(seen)}` : ''}`,
       edits,
+      true,
     ),
   rejectProposal: (id: string, reason?: string) =>
-    call<Proposal>('POST', `/proposals/${encodeURIComponent(id)}/reject`, reason ? { reason } : {}),
+    call<Proposal>('POST', `/proposals/${encodeURIComponent(id)}/reject`, reason ? { reason } : {}, true),
   requestChanges: (id: string, request: { note?: string; comments: LineComment[] }, seen?: string) =>
     call<Proposal>(
       'POST',
       `/proposals/${encodeURIComponent(id)}/request-changes${seen ? `?seen=${encodeURIComponent(seen)}` : ''}`,
       request,
+      true,
     ),
   listChangeRequests: (id: string) => call<ChangeRequest[]>('GET', `/proposals/${encodeURIComponent(id)}/change-requests`),
 };

@@ -17,13 +17,14 @@ use uuid::Uuid;
 use crate::link::RpcError;
 use crate::session::{Hub, Replay, UiEvent, event_time, session_update_at};
 use crate::users::User;
-use crate::{AppState, db, quota};
+use crate::{AppState, db, quota, traces};
 use sloppod_base::api_error::ErrorKind;
 use sloppod_session::handle::{Followed, Source};
 
 pub async fn handler(
     State(state): State<AppState>,
     User(user): User,
+    request: traces::Request,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -32,8 +33,9 @@ pub async fn handler(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_owned();
+    let opened = request.context();
     ws.max_message_size(64 << 20)
-        .on_upgrade(move |socket| run(state, user, agent, socket))
+        .on_upgrade(move |socket| run(state, user, agent, opened, socket))
 }
 
 /// One UI connection.
@@ -49,6 +51,9 @@ struct Conn {
     closed: std::sync::atomic::AtomicBool,
     /// Ends the connection: a UI that fell too far behind reconnects and replays rather than missing updates.
     drop_connection: tokio::sync::Notify,
+    /// The connection's span, as a traceparent, while the runtime traces: a prompt that says no span of its own
+    /// sent it links its turn to this one.
+    traceparent: Option<String>,
 }
 
 /// What a connection sends its UI, with the requests it has open on it.
@@ -431,6 +436,9 @@ impl Conn {
         }
         // Links to files uploaded to the session become the blocks the agent is sent, before anything keeps them.
         let mut params = params;
+        if matches!(method.as_str(), "session/prompt" | "_sloppod/edit_message") {
+            sent_from(&mut params, self.traceparent.as_deref());
+        }
         if let ("session/prompt" | "_session/steering" | "_sloppod/edit_message", Some(session)) =
             (method.as_str(), session)
             && let Some(blocks) = params["prompt"].as_array_mut()
@@ -610,6 +618,30 @@ const FOLLOW_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 /// How many recorded updates a UI gets at once: the latest when it loads a session, then each older page.
 const HISTORY_PAGE: i64 = 2000;
 
+/// Says which span sent a prompt, as `_meta.traceparent` where ACP reserves it, for the turn that takes it to link to:
+/// the UI's own (its user's action) when it gave a valid one, else the connection's, `connection`. It goes on to the
+/// session's owner with the prompt.
+fn sent_from(params: &mut Value, connection: Option<&str>) {
+    let Some(connection) = connection else {
+        return;
+    };
+    let given = params["_meta"]["traceparent"]
+        .as_str()
+        .and_then(traces::remote)
+        .is_some();
+    if given {
+        return;
+    }
+    if let Some(meta) = params.as_object_mut().and_then(|object| {
+        object
+            .entry("_meta")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+    }) {
+        meta.insert("traceparent".to_owned(), json!(connection));
+    }
+}
+
 /// A UI's requests that act on a session's live state, which run at the session's owner (ADR 38).
 const ACTS: &[&str] = &[
     "session/prompt",
@@ -760,8 +792,15 @@ async fn forward_sessions(conn: &Conn, mut changes: broadcast::Receiver<Uuid>) {
     }
 }
 
-async fn run(state: AppState, user: String, agent: String, socket: WebSocket) {
+async fn run(
+    state: AppState,
+    user: String,
+    agent: String,
+    opened: Option<opentelemetry::trace::SpanContext>,
+    socket: WebSocket,
+) {
     let _open = state.connections.acp.open();
+    let connected_at = Utc::now();
     let (mut sink, mut stream) = socket.split();
     let (out, mut rx) = mpsc::channel::<Value>(64);
     let writer = tokio::spawn(async move {
@@ -777,6 +816,11 @@ async fn run(state: AppState, user: String, agent: String, socket: WebSocket) {
     });
     let id = Uuid::new_v4();
     tracing::info!(connection = %id, %user, user_agent = %agent, "UI connected");
+    let traceparent = state
+        .traces
+        .on()
+        .then(|| traces::traceparent_of(&traces::acp_connection(id)))
+        .flatten();
     let conn = Arc::new(Conn {
         id,
         state,
@@ -785,6 +829,7 @@ async fn run(state: AppState, user: String, agent: String, socket: WebSocket) {
         loaded: Mutex::default(),
         closed: std::sync::atomic::AtomicBool::new(false),
         drop_connection: tokio::sync::Notify::new(),
+        traceparent,
     });
     // The owner's quota changes, whatever session the connection shows, or none: the usage meters follow them.
     let quotas = {
@@ -823,20 +868,24 @@ async fn run(state: AppState, user: String, agent: String, socket: WebSocket) {
     // it's stepped down: they reconnect to another.
     let mut step_downs = conn.state.hub.step_downs();
     let stepped_down = conn.state.hub.stepped_down();
-    loop {
+    let ended = loop {
         if stepped_down {
-            break;
+            break "stepped_down";
         }
         let message = tokio::select! {
             message = stream.next() => message,
-            _ = conn.drop_connection.notified() => break,
-            _ = missed.recv() => break,
-            _ = step_downs.recv() => break,
+            _ = conn.drop_connection.notified() => break "fell_behind",
+            _ = missed.recv() => break "missed_updates",
+            _ = step_downs.recv() => break "stepped_down",
         };
-        let Some(Ok(message)) = message else { break };
+        let message = match message {
+            Some(Ok(message)) => message,
+            Some(Err(_)) => break "error",
+            None => break "closed",
+        };
         let text = match message {
             Message::Text(text) => text,
-            Message::Close(_) => break,
+            Message::Close(_) => break "closed",
             _ => continue,
         };
         let Ok(message) = serde_json::from_str::<Value>(&text) else {
@@ -871,7 +920,7 @@ async fn run(state: AppState, user: String, agent: String, socket: WebSocket) {
             (None, Some(_)) => conn.handle_response(&message).await,
             (None, None) => {}
         }
-    }
+    };
     {
         // Under the lock, so a load still on its way follows nothing once it's done.
         let mut loaded = conn.loaded.lock().await;
@@ -884,7 +933,28 @@ async fn run(state: AppState, user: String, agent: String, socket: WebSocket) {
     spend.abort();
     sessions.abort();
     writer.abort();
-    tracing::info!(connection = %conn.id, "UI disconnected");
+    tracing::info!(connection = %conn.id, ended, "UI disconnected");
+    conn.state
+        .traces
+        .write(connection_span(&conn, connected_at, opened, ended));
+}
+
+/// The span of a UI's connection, written as it closes: from `connected_at` to now, linking to `opened`, the request
+/// that opened it, and with how it `ended`.
+fn connection_span(
+    conn: &Conn,
+    connected_at: DateTime<Utc>,
+    opened: Option<opentelemetry::trace::SpanContext>,
+    ended: &'static str,
+) -> traces::Written {
+    let mut span = traces::Written::new("sloppod.acp.connection", connected_at, Utc::now())
+        .attribute("enduser.id", conn.user.clone())
+        .attribute("sloppod.acp.connection.id", conn.id.to_string())
+        .attribute("sloppod.acp.end", ended);
+    span.context = Some(traces::acp_connection(conn.id));
+    span.kind = opentelemetry::trace::SpanKind::Server;
+    span.links.extend(opened);
+    span
 }
 
 #[cfg(test)]
@@ -892,6 +962,28 @@ mod tests {
     use super::*;
     use crate::store::SessionStore;
     use crate::store::memory::MemoryStore;
+
+    #[test]
+    fn a_prompt_says_the_users_span_or_else_the_connections() {
+        let connection = "00-11111111111111111111111111111111-1111111111111111-01";
+        let user = "00-22222222222222222222222222222222-2222222222222222-01";
+        let mut given =
+            json!({"prompt": [], "_meta": {"traceparent": user, "sloppod": {"messageId": "m"}}});
+        sent_from(&mut given, Some(connection));
+        assert_eq!(given["_meta"]["traceparent"], user);
+        for mut params in [
+            json!({"prompt": []}),
+            json!({"prompt": [], "_meta": {"traceparent": "not one", "sloppod": {"messageId": "m"}}}),
+        ] {
+            sent_from(&mut params, Some(connection));
+            assert_eq!(params["_meta"]["traceparent"], connection);
+        }
+        assert_eq!(given["_meta"]["sloppod"]["messageId"], "m");
+        // Without traces, the prompt goes on as the UI sent it.
+        let mut untraced = json!({"prompt": []});
+        sent_from(&mut untraced, None);
+        assert_eq!(untraced, json!({"prompt": []}));
+    }
 
     /// Records `count` updates in a session's log and gives back their sequence numbers.
     async fn record(store: &MemoryStore, session: Uuid, count: usize) -> Vec<i64> {

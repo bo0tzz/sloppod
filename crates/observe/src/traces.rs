@@ -17,6 +17,10 @@
 //! A run's span has a context worked out from its id, so the sessions it starts link to it before it's written.
 //!
 //! A session's start or wake is timed a stage at a time, and written once its first turn runs (`start`).
+//!
+//! What users do is traced too: each request to the API is a server span (`requests`), and a UI's connection on `/acp`
+//! is written once it closes, with a context worked out from its id. A turn links to the requests and connections
+//! that sent its prompts, and carrying out a proposal to the request that approved it.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -40,8 +44,10 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::texts::Texts;
 
+pub mod requests;
 mod start;
 
+pub use requests::Request;
 pub use start::Stage as StartStage;
 
 /// The runtime's tracer, or nothing when the deployment doesn't collect traces. Cheap to clone.
@@ -57,6 +63,8 @@ struct Inner {
     started_from: Mutex<HashMap<Uuid, SpanContext>>,
     /// Each session's start under way (`start`).
     starts: Mutex<HashMap<Uuid, start::Pending>>,
+    /// The spans that sent each session prompts its next turn hasn't taken yet: the turn links to them.
+    prompted: Mutex<HashMap<Uuid, Vec<SpanContext>>>,
     /// Where the attributes of the session a span is about are read from.
     sessions: OnceLock<(PgPool, Arc<Texts>)>,
 }
@@ -96,6 +104,9 @@ pub struct Written {
     pub parent: Option<String>,
     /// Its own context, when that was worked out before it was written ([`autopilot_run`]).
     pub context: Option<SpanContext>,
+    pub kind: SpanKind,
+    /// The spans it links to.
+    pub links: Vec<SpanContext>,
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
     pub attributes: Vec<KeyValue>,
@@ -109,6 +120,8 @@ impl Written {
             name,
             parent: None,
             context: None,
+            kind: SpanKind::Internal,
+            links: Vec::new(),
             start,
             end,
             attributes: Vec::new(),
@@ -126,6 +139,12 @@ impl Written {
 /// and it's written when the run stops.
 pub fn autopilot_run(run: Uuid) -> SpanContext {
     context_of(run)
+}
+
+/// The context of UI connection `id`'s span on `/acp`, worked out from its id: the turns its prompts start link to it
+/// while it's open, and it's written when it closes.
+pub fn acp_connection(id: Uuid) -> SpanContext {
+    context_of(id)
 }
 
 /// A span context whose ids are `id`'s bytes.
@@ -198,6 +217,7 @@ impl Traces {
             turns: Mutex::default(),
             started_from: Mutex::default(),
             starts: Mutex::default(),
+            prompted: Mutex::default(),
             sessions: OnceLock::new(),
         })))
     }
@@ -267,13 +287,20 @@ impl Traces {
         let Some(inner) = &self.0 else {
             return Turn::default();
         };
-        let links = inner
+        let mut links: Vec<Link> = inner
             .started_from
             .lock()
             .unwrap()
             .get(&session)
             .map(|from| vec![Link::with_context(from.clone())])
             .unwrap_or_default();
+        let prompted = inner.prompted.lock().unwrap().remove(&session);
+        links.extend(
+            prompted
+                .into_iter()
+                .flatten()
+                .map(|from| Link::new(from, vec![KeyValue::new("sloppod.link", "prompt")], 0)),
+        );
         let span = inner
             .tracer
             .span_builder("sloppod.turn")
@@ -287,6 +314,40 @@ impl Traces {
             turn: Some(Context::new().with_span(span)),
             prompt: None,
         }
+    }
+
+    /// That `from`, e.g. a user's request, sent `session` a prompt: the turn that takes it links to it. A turn takes
+    /// every prompt queued until it starts, so it links to each.
+    pub fn prompted(&self, session: Uuid, from: SpanContext) {
+        let Some(inner) = &self.0 else {
+            return;
+        };
+        let mut prompted = inner.prompted.lock().unwrap();
+        let waiting = prompted.entry(session).or_default();
+        // A prompt that never runs (taken back, say) waits for the next turn all the same; this bounds a pile of those.
+        if waiting.len() < PROMPTS_LINKED {
+            waiting.push(from);
+        }
+    }
+
+    /// The root of a trace of its own, linking to `links`: for work that outlives what started it.
+    pub fn linked(
+        &self,
+        name: &'static str,
+        links: impl IntoIterator<Item = SpanContext>,
+        attributes: Vec<KeyValue>,
+    ) -> Span {
+        let Some(inner) = &self.0 else {
+            return Span(None);
+        };
+        let span = inner
+            .tracer
+            .span_builder(name)
+            .with_kind(SpanKind::Internal)
+            .with_attributes(attributes)
+            .with_links(links.into_iter().map(Link::with_context).collect())
+            .start_with_context(&inner.tracer, &Context::new());
+        Span(Some(span))
     }
 
     /// A span for something `session`'s agent asked of the runtime: under its running turn's prompt, linking to
@@ -401,7 +462,8 @@ impl Traces {
         let mut written = inner
             .tracer
             .span_builder(span.name)
-            .with_kind(SpanKind::Internal)
+            .with_kind(span.kind)
+            .with_links(span.links.into_iter().map(Link::with_context).collect())
             .with_start_time(SystemTime::from(span.start))
             .with_attributes(span.attributes)
             .start_with_context(&inner.tracer, &parent);
@@ -476,6 +538,9 @@ impl Traces {
         }
     }
 }
+
+/// How many prompts' spans one turn links to at most.
+const PROMPTS_LINKED: usize = 32;
 
 /// A turn's trace, which ends when this is dropped.
 #[derive(Default)]
