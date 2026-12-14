@@ -549,6 +549,9 @@ pub struct KubeAccess {
     /// When each level's rules, by hash, were last seen to give way to others (or to the ClusterRole going): a grant
     /// checked under them before then is changed, even once they're back, until the runtime restarts.
     retired: std::sync::Mutex<BTreeMap<(String, String), chrono::DateTime<chrono::Utc>>>,
+    /// The levels whose ClusterRoles the watch has read since the runtime started, there or not: one seen missing
+    /// or unusable is changed for its grants, where one not yet read isn't.
+    observed: RwLock<BTreeSet<String>>,
 }
 
 /// A `kube` grant checked: its params as they're stored, and whether it writes.
@@ -591,6 +594,7 @@ impl KubeAccess {
             tokens: Default::default(),
             changes: tokio::sync::watch::Sender::new(0),
             retired: Default::default(),
+            observed: Default::default(),
         })
     }
 
@@ -613,6 +617,11 @@ impl KubeAccess {
             .write()
             .expect("levels lock")
             .insert(name.to_owned(), read.clone());
+        // After the level, so it never counts as seen missing on the placeholder it had before it was read.
+        self.observed
+            .write()
+            .expect("observed lock")
+            .insert(name.to_owned());
         let hash = |level: &Option<Result<LevelRules, String>>| match level {
             Some(Ok(rules)) => Some(rules.hash.clone()),
             _ => None,
@@ -648,7 +657,7 @@ impl KubeAccess {
     /// against a request is what was checked against the approval.
     pub fn approved_rules(&self, params: &Value) -> Option<LevelRules> {
         let level = params["level"].as_str().unwrap_or_default();
-        if !self.scope_held(params) {
+        if !self.scope_held(params) || self.retired(params) {
             return None;
         }
         match self.level(level) {
@@ -672,18 +681,26 @@ impl KubeAccess {
     pub fn changed(&self, params: &Value) -> bool {
         let level = params["level"].as_str().unwrap_or_default();
         let hash = params["rules_hash"].as_str().unwrap_or_default();
+        let seen_missing = self.observed.read().expect("observed lock").contains(level)
+            && matches!(self.level(level), Some(Err(_)));
+        !self.scope_held(params)
+            || self.retired(params)
+            || seen_missing
+            || matches!(self.level(level), Some(Ok(rules)) if rules.hash != hash)
+    }
+
+    /// Whether the rules `params` were checked under were seen to give way after they were checked.
+    fn retired(&self, params: &Value) -> bool {
+        let level = params["level"].as_str().unwrap_or_default();
+        let hash = params["rules_hash"].as_str().unwrap_or_default();
         let checked_at = params["checked_at"]
             .as_str()
             .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
-        let retired = self
-            .retired
+        self.retired
             .lock()
             .expect("retired lock")
             .get(&(level.to_owned(), hash.to_owned()))
-            .is_some_and(|at| checked_at.is_none_or(|checked| checked < *at));
-        !self.scope_held(params)
-            || retired
-            || matches!(self.level(level), Some(Ok(rules)) if rules.hash != hash)
+            .is_some_and(|at| checked_at.is_none_or(|checked| checked < *at))
     }
 
     fn scope_held(&self, params: &Value) -> bool {
@@ -1527,7 +1544,12 @@ mod tests {
         access.set_level("write", None);
         access.set_level("write", Some(&object));
         assert_eq!(access.level("write").unwrap().unwrap().hash, original.hash);
-        assert!(access.changed(&write.grant.params));
+        assert!(access.changed(&write.grant.params) && !access.as_approved(&write.grant.params));
+        // A level the first read finds missing is changed for the grants of it; one not yet read isn't.
+        let restarted = KubeAccess::new(access.settings.clone(), None);
+        assert!(!restarted.changed(&write.grant.params));
+        restarted.set_level("write", None);
+        assert!(restarted.changed(&write.grant.params));
         // Edited and put back before anything reconciled.
         let read = access
             .check(&json!({"level": "read", "namespaces": ["app"]}))
@@ -1540,7 +1562,8 @@ mod tests {
             Some(&json!({"rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get"]}]})),
         );
         access.set_level("read", Some(&before));
-        assert!(access.changed(&read.grant.params));
+        // Changed for the reconcile, and refused by the authorizer before the reconcile revokes it.
+        assert!(access.changed(&read.grant.params) && !access.as_approved(&read.grant.params));
         // Approved again under the rules that are back, it holds.
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         let again = access

@@ -32,19 +32,21 @@ pub fn tool_fragment_path(home: &Path) -> PathBuf {
 const TOOL_FRAGMENT: &str =
     "# Written by sloppod with the session's Kubernetes access.\n[tools]\nkubectl = \"latest\"\n";
 
-/// A kubeconfig for `config`, trusting the CA at `ca`.
+/// A kubeconfig for `config`, trusting the CA at `ca`. Its strings are written as JSON strings, which YAML reads as
+/// strings whatever they hold: a namespace `true` or `123` stays one.
 pub fn kubeconfig(config: &KubeConfig, ca: &Path) -> String {
+    let quote = |s: &str| serde_json::Value::from(s).to_string();
     let namespace = config
         .namespace
         .as_ref()
-        .map(|ns| format!("\n    namespace: {ns}"))
+        .map(|ns| format!("\n    namespace: {}", quote(ns)))
         .unwrap_or_default();
     format!(
         "{MARKER}\napiVersion: v1\nkind: Config\nclusters:\n- name: sloppod\n  cluster:\n    server: {}\n    \
          certificate-authority: {}\nusers:\n- name: sloppod\n  user:\n    token: {PLACEHOLDER}\ncontexts:\n- name: \
          sloppod\n  context:\n    cluster: sloppod\n    user: sloppod{namespace}\ncurrent-context: sloppod\n",
-        config.server,
-        ca.display(),
+        quote(&config.server),
+        quote(&ca.display().to_string()),
     )
 }
 
@@ -102,6 +104,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_namespace_that_looks_like_a_number_stays_a_string() {
+        for ns in ["123", "true", "null"] {
+            let config = KubeConfig {
+                server: "https://kubernetes.default.svc.cluster.local".into(),
+                namespace: Some(ns.into()),
+                live: true,
+            };
+            let parsed: serde_json::Value =
+                serde_norway::from_str(&kubeconfig(&config, Path::new("/w/ca.crt"))).unwrap();
+            assert_eq!(parsed["contexts"][0]["context"]["namespace"], ns);
+            assert_eq!(
+                parsed["clusters"][0]["cluster"]["certificate-authority"],
+                "/w/ca.crt"
+            );
+        }
+    }
+
+    #[test]
     fn writes_and_removes_only_its_own_kubeconfig() {
         let home = std::env::temp_dir().join(format!("kube-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
@@ -112,10 +132,10 @@ mod tests {
         };
         write_kubeconfig(&home, Some(&config), Path::new("/w/.sloppod/ca.crt")).unwrap();
         let written = std::fs::read_to_string(kubeconfig_path(&home)).unwrap();
-        assert!(written.contains("server: https://kubernetes.default.svc.cluster.local"));
-        assert!(written.contains("certificate-authority: /w/.sloppod/ca.crt"));
+        assert!(written.contains("server: \"https://kubernetes.default.svc.cluster.local\""));
+        assert!(written.contains("certificate-authority: \"/w/.sloppod/ca.crt\""));
         assert!(written.contains(&format!("token: {PLACEHOLDER}")));
-        assert!(written.contains("namespace: app"));
+        assert!(written.contains("namespace: \"app\""));
         assert!(
             std::fs::read_to_string(tool_fragment_path(&home))
                 .unwrap()
