@@ -474,6 +474,10 @@ pub enum Decision {
         /// Defaults to plain text; protocols like git need their own framing to show a message.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         content_type: Option<String>,
+        /// A refusal the agent is known to meet and get past, such as the Claude Code calls ADR 11 lists as
+        /// tolerated: it isn't reported as `sloppod.egress.denied`, so that event keeps to the refusals worth a look.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        expected: bool,
     },
 }
 
@@ -537,6 +541,17 @@ impl Decision {
             status: 403,
             message: message.into(),
             content_type: None,
+            expected: false,
+        }
+    }
+
+    /// [`Decision::deny`], for a refusal the agent is known to meet and get past.
+    pub fn deny_expected(message: impl Into<String>) -> Self {
+        Self::Deny {
+            status: 403,
+            message: message.into(),
+            content_type: None,
+            expected: true,
         }
     }
 }
@@ -1328,6 +1343,25 @@ mod role_tests {
         assert_eq!(SessionRole::Review.repo_next_step(), "");
         assert!(!SessionRole::Review.acts() && !SessionRole::Utility.acts());
         assert!(SessionRole::Work.acts() && SessionRole::SubSession { parent: "p".into() }.acts());
+    }
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::*;
+
+    #[test]
+    fn a_plugins_refusal_without_expected_is_one_worth_reporting() {
+        let plain: Decision =
+            serde_json::from_str(r#"{"decision": "deny", "status": 403, "message": "no"}"#)
+                .unwrap();
+        assert_eq!(plain, Decision::deny("no"));
+        assert!(!serde_json::to_string(&plain).unwrap().contains("expected"));
+        let expected = serde_json::to_string(&Decision::deny_expected("no")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Decision>(&expected).unwrap(),
+            Decision::deny_expected("no")
+        );
     }
 }
 

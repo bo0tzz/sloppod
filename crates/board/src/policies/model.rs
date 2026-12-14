@@ -10,6 +10,12 @@ use sloppod_base::capabilities::{Part, Provider, holds};
 
 const INFERENCE: &[&str] = &["/v1/messages", "/v1/messages/count_tokens"];
 
+/// Claude Code's own calls that go out even with nonessential traffic off, and that it gets past when refused (ADR 11).
+const TOLERATED: &[&str] = &[
+    "/api/claude_code/settings",
+    "/api/claude_code/policy_limits",
+];
+
 /// A model grant whose account was deleted: it isn't replaced by another behind the owner's back (ADR 29).
 const GONE: &str = "sloppod: the Claude account this session's model grant names was deleted; the user can switch the grant to another account in the session's grants list.\n";
 
@@ -28,6 +34,16 @@ pub(crate) fn is_inference(request: &HttpRequest) -> bool {
     request.method == "POST" && INFERENCE.contains(&request.path_only())
 }
 
+/// A refusal of `request`: one ADR 11 lists as tolerated is refused as expected, so it doesn't bury the refusals worth
+/// a look among `sloppod.egress.denied`.
+fn refuse(request: &HttpRequest, message: String) -> Decision {
+    if request.method == "GET" && TOLERATED.contains(&request.path_only()) {
+        Decision::deny_expected(message)
+    } else {
+        Decision::deny(message)
+    }
+}
+
 #[async_trait]
 impl RequestPolicy for ModelPolicy {
     fn manifest(&self) -> Manifest {
@@ -40,16 +56,20 @@ impl RequestPolicy for ModelPolicy {
 
     async fn decide(&self, session: &SessionContext, request: &HttpRequest) -> Result<Decision> {
         if !holds(session, &Part::Model(Provider::Anthropic)) {
-            return Ok(Decision::deny(
-                "sloppod: this session has no model access.\n",
+            return Ok(refuse(
+                request,
+                "sloppod: this session has no model access.\n".into(),
             ));
         }
         if !is_inference(request) {
-            return Ok(Decision::deny(format!(
-                "sloppod: sessions may only call the model API's inference endpoint (POST /v1/messages); {} {} was refused.\n",
-                request.method,
-                request.path_only()
-            )));
+            return Ok(refuse(
+                request,
+                format!(
+                    "sloppod: sessions may only call the model API's inference endpoint (POST /v1/messages); {} {} was refused.\n",
+                    request.method,
+                    request.path_only()
+                ),
+            ));
         }
         let account = match self
             .credentials
@@ -103,6 +123,45 @@ mod tests {
             ("GET", "/v1/messages"),
         ] {
             assert!(!is_inference(&request(method, path)), "{method} {path}");
+        }
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn refuses_the_calls_adr_11_tolerates_as_expected(db: sqlx::PgPool) {
+        use base64::Engine;
+        use sloppod_contracts::Grant;
+        let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        let credentials = Arc::new(
+            Credentials::new(db, sloppod_base::vault::Vault::from_base64(&key).unwrap())
+                .await
+                .unwrap(),
+        );
+        let policy = ModelPolicy::new(credentials);
+        let session = |grants| SessionContext {
+            session_id: "s".into(),
+            owner: "dev".into(),
+            grants,
+            role: Default::default(),
+        };
+        let with_model = session(vec![Grant::new("model", serde_json::json!({}))]);
+        let without = session(Vec::new());
+        for context in [&with_model, &without] {
+            for (method, path, expected) in [
+                ("GET", "/api/claude_code/settings", true),
+                ("GET", "/api/claude_code/policy_limits?x=1", true),
+                ("POST", "/api/claude_code/settings", false),
+                ("GET", "/api/claude_cli/bootstrap", false),
+                ("POST", "/api/event_logging/v2/batch", false),
+            ] {
+                let decision = policy
+                    .decide(context, &request(method, path))
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(decision, Decision::Deny { expected: e, .. } if e == expected),
+                    "{method} {path}: {decision:?}"
+                );
+            }
         }
     }
 
