@@ -435,10 +435,20 @@ impl Proxy {
         let name = ServerName::try_from(host.to_owned())
             .map_err(|_| refused(format!("{host:?} isn't a TLS server name.")))?;
         let stream = self.connect(host).await?;
+        // The plain connection goes to the address the listener answered on, not to a fresh lookup's.
+        let address = stream
+            .peer_addr()
+            .map_err(|e| refused(format!("couldn't connect to {host}: {e}")))?;
         let connector = tokio_rustls::TlsConnector::from(config);
         match tokio::time::timeout(UPSTREAM_TIMEOUT, connector.connect(name, stream)).await {
             Ok(Ok(tls)) => Ok(Upstreamed::Tls(Box::new(tls))),
-            Ok(Err(e)) if is_the_listener(&e) => Ok(Upstreamed::Plain(self.connect(host).await?)),
+            Ok(Err(e)) if is_the_listener(&e) => {
+                match tokio::time::timeout(UPSTREAM_TIMEOUT, TcpStream::connect(address)).await {
+                    Ok(Ok(stream)) => Ok(Upstreamed::Plain(stream)),
+                    Ok(Err(e)) => Err(refused(format!("couldn't connect to {host}: {e}"))),
+                    Err(_) => Err(refused(format!("connecting to {host} timed out."))),
+                }
+            }
             Ok(Err(e)) => Err(refused(format!("no trusted TLS to {host}: {e}"))),
             Err(_) => Err(refused(format!("TLS to {host} timed out."))),
         }

@@ -238,12 +238,14 @@ if [[ -z $to ]]; then
   }
   # A direct host (`packages`) through the supervisor's HTTPS proxy: after the rollback the earlier release sends its 443
   # straight to the registry, which the newer supervisor must still reach in TLS, never in plain.
-  curl_direct='host=registry.npmjs.org; curl -sS -o /dev/null -w "status=%{http_code}" --retry 5 --retry-delay 3 --retry-all-errors --max-time 15 "https://$host/"; echo " exit=$?"'
+  # The session's pod isn't restarted by the rollback, so it still runs the newer image.
+  curl_direct='echo "proxy=$HTTPS_PROXY"; host=registry.npmjs.org; curl -sS -o /dev/null -w "status=%{http_code}" --retry 5 --retry-delay 3 --retry-all-errors --max-time 15 "https://$host/"; echo " exit=$?"'
   direct() {
     "$ctlbin" wait "$id" --timeout 300 || return
     out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'direct {result}' "$(bash_tool "$curl_direct")")" --allow) || return
     echo "$out" | tail -3
-    grep -q 'status=200' <<<"$out"
+    # The newer supervisor's proxy, in the pod the newer release started: an earlier image sets no HTTPS_PROXY.
+    grep -q 'proxy=http://127.0.0.1:7812' <<<"$out" && grep -q 'status=200' <<<"$out"
   }
   answers() {
     "$ctlbin" wait "$id" --timeout 300 || return
