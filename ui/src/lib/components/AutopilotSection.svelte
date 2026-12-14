@@ -142,7 +142,7 @@
     if (s.woken) flags.push({ flag: 'woken', label: 'woken', help: 'Held from an earlier run, and woken by this one' });
     if (s.wrapped_up_at) flags.push({ flag: 'wrapped_up', label: 'wrapped up', help: `Handed its item back at ${clockTime(s.wrapped_up_at)}` });
     else if (s.told_to_wrap_up_at && s.current) flags.push({ flag: 'told_to_wrap_up', label: 'wrap-up told', help: `Told to wrap up at ${clockTime(s.told_to_wrap_up_at)}` });
-    if (run.stopped_at && s.current && !s.deleted) flags.push({ flag: 'held', label: 'held', help: 'Parked and held: only you or the next run wake it' });
+    if (run.stopped_at && s.current && !s.deleted) flags.push({ flag: 'held', label: 'held', help: 'Held to the run: news about its own work (its pull request or proposal) wakes it to deal with that; anything else waits for you or the next run' });
     if (!s.current) flags.push({ flag: 'not_current', label: 'not current', help: 'No longer the run’s: let go, settled, woken by you or taken over by a later run' });
     return flags;
   }

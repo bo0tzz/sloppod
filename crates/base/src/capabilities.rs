@@ -102,15 +102,6 @@ pub const BUILTINS: &[Builtin] = &[
         parts: &[Part::Mcp("https://mcp.context7.com/mcp")],
     },
     Builtin {
-        name: capability::SUBSESSIONS,
-        // Every top-level session has it; a sub-session only when its parent allowed it (#495).
-        grantable: true,
-        start: Start::Always,
-        always_inherited: false,
-        needs: None,
-        parts: &[Part::Spawn],
-    },
-    Builtin {
         name: capability::GITHUB,
         grantable: true,
         start: Start::Offered,
@@ -134,6 +125,16 @@ pub const BUILTINS: &[Builtin] = &[
         always_inherited: false,
         needs: None,
         parts: &[Part::History],
+    },
+    Builtin {
+        name: capability::SUBSESSIONS,
+        // Offered, but off unless the owner chooses it: starting sub-sessions is theirs to turn on for a session
+        // (ADR 27, 2026-12-14). A sub-session gets it only when its parent passes it on (#495).
+        grantable: true,
+        start: Start::Optional,
+        always_inherited: false,
+        needs: None,
+        parts: &[Part::Spawn],
     },
     Builtin {
         name: capability::CODEX,
@@ -409,17 +410,18 @@ mod tests {
         assert!(!holds(&session(&["model"]), &chatgpt));
         assert_eq!(mcp_url("docs"), Some("https://mcp.context7.com/mcp"));
         assert_eq!(mcp_url("github"), None);
-        assert_eq!(
-            always().collect::<Vec<_>>(),
-            ["model", "docs", "subsessions"]
-        );
-        // Every top-level session can start sub-sessions; a sub-session only when its parent allows it (#495).
+        assert_eq!(always().collect::<Vec<_>>(), ["model", "docs"]);
+        // Starting sub-sessions is offered but off unless chosen (ADR 27, 2026-12-14); a sub-session only gets it when
+        // its parent allows it (#495).
         assert!(has_part("subsessions", &Part::Spawn));
-        assert!(!always_inherited("subsessions"));
-        assert_eq!(offered(|_| false), ["github", "packages", "history"]);
+        assert!(!always_inherited("subsessions") && !on_by_default("subsessions"));
+        assert_eq!(
+            offered(|_| false),
+            ["github", "packages", "history", "subsessions"]
+        );
         assert_eq!(
             offered(|kind| kind == CHATGPT),
-            ["github", "packages", "history", "codex"]
+            ["github", "packages", "history", "subsessions", "codex"]
         );
         assert!(builtin("packages").unwrap().grantable);
         assert!(!builtin("repo").unwrap().grantable && !builtin("memory").unwrap().grantable);

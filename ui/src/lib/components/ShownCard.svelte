@@ -10,8 +10,8 @@
    * A file or port the agent showed with `show_user` (ADR 34). A raster image shows inline, from the runtime's route
    * for it, and opens full size on click; any other file is a card with its name, size and type. Both can be
    * downloaded, and with previews on (`onOpen`), open in the pane beside the chat. A port is a card that opens it there.
-   * While the session isn't running, what's served of a file is the copy kept from the last read, so the card says when
-   * that was. A retracted one stays, muted, with the agent's reason, and offers nothing to open.
+   * While the session isn't running, or the file is gone from its workspace, what's served of it is the copy kept from the
+   * last read, so the card says when that was. A retracted one stays, muted, with the agent's reason, and offers nothing to open.
    */
   let { shown, copy = false, onOpen }: { shown: Shown; copy?: boolean; onOpen?: (target: PaneTarget) => void } = $props();
 
@@ -55,7 +55,7 @@
     >
     {#if file}
       <span class="shrink-0" data-testid="shown-meta">{bytes(file.size)} · {file.content_type.split(';')[0]}</span>
-      {#if copy && !retracted}
+      {#if (copy || file.gone) && !retracted}
         <span class="shrink-0" title={file.read_at} data-testid="shown-as-of">as of {clockTime(file.read_at)}</span>
       {/if}
     {:else if port!.title}

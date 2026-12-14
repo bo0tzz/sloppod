@@ -2363,14 +2363,14 @@ mod tests {
 }
 
 #[cfg(test)]
-mod db_tests {
+pub(crate) mod db_tests {
     use sloppod_contracts::Grant;
     use sloppod_protocol::api::ReviewPolicy;
 
     use super::*;
     use crate::db::NewSessionRow;
 
-    async fn make(
+    pub(crate) async fn make(
         db: &PgPool,
         owner: &str,
         title: &str,
@@ -2408,7 +2408,7 @@ mod db_tests {
         Grant::new("history", json!({}))
     }
 
-    async fn say(db: &PgPool, session: &SessionRow, role: &str, text: &str) -> i64 {
+    pub(crate) async fn say(db: &PgPool, session: &SessionRow, role: &str, text: &str) -> i64 {
         let update = match role {
             "user" => {
                 json!({"sessionUpdate": "user_message_chunk", "messageId": "m", "content": {"type": "text", "text": text}})
@@ -3639,7 +3639,7 @@ mod db_tests {
     }
 
     /// Dates the event `seq` at `at`.
-    async fn date(db: &PgPool, seq: i64, at: &str) {
+    pub(crate) async fn date(db: &PgPool, seq: i64, at: &str) {
         sqlx::query("update session_events set created_at = $2::timestamptz where seq = $1")
             .bind(seq)
             .bind(at)

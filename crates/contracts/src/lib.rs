@@ -256,8 +256,8 @@ pub mod capability {
     pub const WORK: &str = "work";
     /// An Anthropic-compatible endpoint a session's model is on (#461): `{credentials}`, the endpoint credential.
     pub const ENDPOINT: &str = "endpoint";
-    /// Starting sub-sessions of its own (ADR 27, #495). Every top-level session has it; a sub-session only when its
-    /// parent allowed it.
+    /// Starting sub-sessions of its own (ADR 27, #495). A top-level session has it when its owner turned it on; a
+    /// sub-session only when its parent allowed it.
     pub const SUBSESSIONS: &str = "subsessions";
     /// Searching and reading the histories of the owner's other sessions (ADR 2, #506), on the repositories the
     /// reading session itself holds. A session's own history needs no grant. Work sessions have it by default; a
@@ -990,8 +990,8 @@ pub trait AgentAdapter: Send + Sync {
 pub enum MetricExport {
     Whole,
     /// A histogram's sum and count without its buckets, each of which a store keeps as a series of its own: an
-    /// explicit histogram keeps one bucket, `+Inf`, holding its count, and an exponential one none. Other metrics
-    /// whole.
+    /// explicit histogram keeps one bucket, `+Inf`, holding its count, and an exponential one becomes an explicit one
+    /// cut the same way. Other metrics whole.
     Totals,
     Dropped,
 }
@@ -1064,6 +1064,14 @@ pub struct Followed {
     pub held: Option<String>,
 }
 
+/// An undecided proposal prepared again on where what it pins is now (`ProposalKind::prepare_again`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Repinned {
+    Pinned(Value),
+    /// Why it can't be pinned as things are now, when that's for its author to fix, as `Followed::held`.
+    Held(String),
+}
+
 /// An outward action the agent can propose and a human approves (ADR 3).
 #[async_trait]
 pub trait ProposalKind: Send + Sync {
@@ -1074,6 +1082,11 @@ pub trait ProposalKind: Send + Sync {
     fn tool(&self) -> ToolSpec;
     /// Validates the agent's arguments and returns the payload a human reviews.
     async fn prepare(&self, session: &SessionContext, arguments: Value) -> Result<Value>;
+    /// Prepares an undecided proposal again from its payload, once what it pins moved (say, its author pushed). By
+    /// default `prepare`; a kind that can tell what its author has to fix from the same look says so with `Held`.
+    async fn prepare_again(&self, session: &SessionContext, payload: Value) -> Result<Repinned> {
+        Ok(Repinned::Pinned(self.prepare(session, payload).await?))
+    }
     /// What the agent should know about a proposal it just made, added to the tool's reply.
     fn proposed_note(&self, _payload: &Value) -> Option<String> {
         None

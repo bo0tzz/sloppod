@@ -545,10 +545,12 @@ pub struct LiveFields {
 }
 
 impl SessionRow {
-    /// Archived or being archived, so news doesn't wake it (ADR 25); [`archived_for_news`] reads the same from the
+    /// Archived, being archived or asked to be, so news doesn't wake it (ADR 25); [`archived_for_news`] reads the same from the
     /// database.
     pub fn archived_for_news(&self) -> bool {
-        self.archived_at.is_some() || self.archive_started_at.is_some()
+        self.archived_at.is_some()
+            || self.archive_started_at.is_some()
+            || self.archive_requested_at.is_some()
     }
 
     /// A fresh session as the tests need it.
@@ -1178,11 +1180,12 @@ pub async fn session_pull_watches(
         .await
 }
 
-/// Whether a session is archived or being archived, so news doesn't wake it (ADR 25): the test the runtime's wake for
+/// Whether a session is archived, being archived or asked to be, so news doesn't wake it (ADR 25): the test the runtime's wake for
 /// news makes (`lifecycle::wake_as`). False for one that doesn't exist.
 pub async fn archived_for_news(db: impl sqlx::PgExecutor<'_>, id: Uuid) -> sqlx::Result<bool> {
     Ok(sqlx::query_scalar(
-        "select archived_at is not null or archive_started_at is not null from sessions where id = $1",
+        "select archived_at is not null or archive_started_at is not null or archive_requested_at is not null \
+         from sessions where id = $1",
     )
     .bind(id)
     .fetch_optional(db)
@@ -2497,14 +2500,19 @@ pub async fn set_image_nudged(db: &PgPool, id: Uuid, image: &str) -> sqlx::Resul
         .map(|_| ())
 }
 
-/// Sets when the session, waiting for its usage limit, carries on; none when it isn't waiting.
+/// Sets when the session, waiting for its usage limit, carries on; none when it isn't waiting. A wait set or moved
+/// (e.g. by a quota update) for an autopilot run's digest session is recorded on its run in the same statement, so
+/// one moved to before the run's end is held at the end as any digest the reset carried on before it (ADR 32).
 pub async fn set_limited_until(
     db: &PgPool,
     id: Uuid,
     until: Option<DateTime<Utc>>,
 ) -> sqlx::Result<Option<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "update sessions set limited_until = $2 where id = $1 returning {SESSION_COLUMNS}"
+        "with digest as ( \
+           update autopilot_runs set digest_limited_until = $2 \
+           where digest_session = $1 and $2::timestamptz is not null) \
+         update sessions set limited_until = $2 where id = $1 returning {SESSION_COLUMNS}"
     )))
     .bind(id)
     .bind(until)
@@ -2934,6 +2942,8 @@ pub struct ProposalRow {
     pub decided_by: Option<String>,
     /// The session reviewing it, while it's in review (ADR 24).
     pub review_session_id: Option<Uuid>,
+    /// What carrying it out waits on, while it does.
+    pub progress: Option<Value>,
 }
 
 impl ProposalRow {
@@ -2953,6 +2963,10 @@ impl ProposalRow {
             review_session_id: self.review_session_id,
             summary: None,
             version: Some(proposal_version(&self.payload)),
+            progress: self
+                .progress
+                .clone()
+                .and_then(|progress| serde_json::from_value(progress).ok()),
         }
     }
 }
@@ -3075,7 +3089,7 @@ pub async fn matching_standing_approval(
     .await
 }
 
-pub(crate) const PROPOSAL_COLUMNS: &str = "id, session_id, kind, status, payload, result, error, reason, created_at, decided_at, decided_by, review_session_id";
+pub(crate) const PROPOSAL_COLUMNS: &str = "id, session_id, kind, status, payload, result, error, reason, created_at, decided_at, decided_by, review_session_id, progress";
 
 /// A new proposal, `pending` a human's review or `in_review` by a review session first (ADR 24).
 pub async fn insert_proposal(
@@ -3352,7 +3366,7 @@ pub async fn finish_proposal(
     error: Option<&str>,
 ) -> sqlx::Result<ProposalRow> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "update proposals set status = $2, result = $3, error = $4 where id = $1 returning {PROPOSAL_COLUMNS}"
+        "update proposals set status = $2, result = $3, error = $4, progress = null where id = $1 returning {PROPOSAL_COLUMNS}"
     )))
     .bind(id)
     .bind(status.as_str())

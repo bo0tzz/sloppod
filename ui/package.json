@@ -15,7 +15,7 @@
     "mock": "node mock/server.mjs",
     "sealers": "sealers/sops/build.sh static/sealers",
     "test:e2e": "npm run sealers && SLOPPOD_BUILD=e2e vite build && playwright test --project=e2e",
-    "test:e2e:firefox": "SLOPPOD_BUILD=e2e vite build && playwright test --project=firefox",
+    "test:e2e:firefox": "SLOPPOD_BUILD=e2e vite build && playwright test --project=firefox --project=firefox-pdf-off",
     "screenshots": "vite build && playwright test --project=screenshots",
     "icons": "node scripts/icons.mjs",
     "test:real": "vite build && playwright test -c playwright.real.config.ts"

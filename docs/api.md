@@ -10,6 +10,8 @@ Every request acts as that user, and users only see their own sessions, proposal
 ## REST
 
 All bodies are JSON.
+A request may carry a W3C `traceparent` header: when the runtime traces (`docs/deploy.md`, Telemetry), its span joins that trace.
+The web UI sends one on each call.
 
 ### Errors
 
@@ -38,8 +40,8 @@ An answer that doesn't come from the runtime (a proxy in front of it, say) may n
 
 ```
 GET    /api/v1/sessions             -> Session[]   (most recently active first)
-POST   /api/v1/sessions             -> Session     body: NewSession
-POST   /api/v1/sessions/suggest     -> StartingSet body: {prompt, work_item?}; the starting set suggested for a first message as it's written (#232): what's on by default, plus a repository the message names; with `work_item`, one of the user's items (ADR 30), it follows that item's title, description and the repositories of the issues and pull requests it links too (for an item that links none, its nearest ancestor's that does, or else the graph's, if all its items link the one repository)
+POST   /api/v1/sessions             -> Session     body: NewSession; 502 when it needs the GitHub App's repositories (a `repo` grant without `credential`, `repo` named, or neither `grants` nor `repo` given, so one is derived from the prompt) and listing them fails
+POST   /api/v1/sessions/suggest     -> StartingSet body: {prompt, work_item?}; the starting set suggested for a first message as it's written (#232): what's on by default, plus a repository the message names; with `work_item`, one of the user's items (ADR 30), it follows that item's title, description and the repositories of the issues and pull requests it links too (for an item that links none, its nearest ancestor's that does, or else the one most of the graph's items link, none on a tie); when listing the GitHub App's repositories fails, it suggests no repository and says why in `repos_error`
 GET    /api/v1/sessions/{id}        -> Session
 PATCH  /api/v1/sessions/{id}        -> Session     body: {title?: string, pinned?: boolean}; renames it (one line, 1 to 80 characters; the agent and its adapter don't rename it after this) or pins or unpins it (ADR 25); 400 for a title that isn't one
 DELETE /api/v1/sessions/{id}        -> 204         parks the session (cancelling its turn) and marks it deleted, and its sub-sessions at any depth with it, including any restored below one already deleted; restorable for 7 days, then purged with its pod, volume and keys
@@ -51,7 +53,7 @@ POST   /api/v1/sessions/{id}/previews -> {url: string}  body: {port: number, pat
 POST   /api/v1/sessions/{id}/restart -> Session  restarts the agent in its pod in the middle of its running turn, for one that has gone quiet (`heard_at`, below) and may not take a cancel either: the supervisor stops it and the next link launches it afresh, which loads the session again. The turn's messages go to it again, as after a runtime restart, since it may not have taken them, and it's told the user restarted it and to check what had finished and carry on. 409 when no turn is running, the agent isn't linked, its supervisor is too old to restart it in a turn (`restart_in_turn` in its hello, which pods started before 2026-12-10 lack: they restart the agent without looking for its commands, so they aren't asked until the pod is next recreated), or any of its commands run by the supervisor's count (or it hasn't given one), or the agent was heard from, or its turn started or carried on, within the last count's reach (`COMMANDS_EVERY` and 2 s), which may not have a command it started yet: the supervisor stops only the agent's own process, and a command left behind would go on beside the next agent. A 200 means the request went to the supervisor, which looks for the agent's commands itself as it gets it: if one runs by then, it keeps the agent and says so (`RestartRefused`, with the count), the runtime drops its notice for the next start, and the turn goes on with the UI showing the command. The runtime doesn't check that the turn is quiet; the UI offers it only then. The web UI offers it next to Stop where it says the agent has gone quiet
 DELETE /api/v1/previews/logins -> 204  ends all of the user's preview logins, and their tokens not yet used (Settings)
 POST   /api/v1/sessions/{id}/archive -> Session    parks it if it isn't (409 during a turn) and archives it once its pod is gone (ADR 25): its Sandbox and volume, keys and egress policy go, and its transcript, grants and proposals stay; `archiving` is true until then. Pinned or with work unpushed, it's archived all the same: the web UI warns first; no-op for one archived already
-POST   /api/v1/sessions/{id}/repos  -> Session     body: {repo: string, credential?: string, branches?: "session" | "named"}; grants write access to another repository and tells the agent (no-op if it has it); with `branches: "named"` the session names its own branches there, each granted by the user, and pushes no `sloppod/*` branch (ADR 2's 2026-12-10 note); with `credential`, one of the user's `github-user` tokens, the session acts on it with that token (see below)
+POST   /api/v1/sessions/{id}/repos  -> Session     body: {repo: string, credential?: string, branches?: "session" | "named"}; grants write access to another repository and tells the agent (no-op if it has it); with `branches: "named"` the session names its own branches there, each granted by the user, and pushes no `sloppod/*` branch (ADR 2's 2026-12-10 note); with `credential`, one of the user's `github-user` tokens, the session acts on it with that token (see below); 502 when listing the GitHub App's repositories fails, for a `repo` without `credential`
 POST   /api/v1/sessions/{id}/history/verify -> Session; the owner's word that a session from before migration 0048 (#506) held no repositories but the ones it names, which opens its history to the `history` tools of their other sessions; 409 if it wasn't waiting for it
 POST   /api/v1/sessions/{id}/grants -> Session (201) body: {capability, expires_at?, params?}; grants model, github, packages, docs, history, subsessions or codex, `work` with `params: {graph, level?}` (one of the user's work graphs, at `read`, `track` (the default) or `plan`; one grant per graph), `branch` with `params: {repo, branch, force?}` (a branch other than the session's own on a repository it can push to, which it may push from then on; with `force: true` it may also rewrite its history; one grant per branch, see the `sloppod.grant.request` kind), `host` with `params: {host}` (one host the session reaches directly, see Hosts below; one grant per host), or one of the user's own capabilities by name (below), or an offered server with `params: {offered}` (below); 409 if the session has it
 PATCH  /api/v1/sessions/{id}/grants/{grant} -> Session  body: {expires_at?: string | null, narrow?: true, credentials?: string[]}; changes when it runs out (null: never), narrows it (a repository it can push to becomes read only), or, for a `model` or `codex` grant, sets the accounts it acts with, in order (below)
@@ -74,7 +76,7 @@ POST   /api/v1/sessions/{id}/secret-requests/{request}/seal -> SecretRequest  bo
 POST   /api/v1/sessions/{id}/secret-requests/{request}/decline -> SecretRequest  body: {reason?: string}; the user declines it, and the agent hears why. 400 when it isn't open
 POST   /api/v1/sessions/{id}/uploads?name={name} -> Upload  ({id, name, path, mimeType, size}: the name it was sent with, for showing, and where it will be in the pod) body: the file's bytes, with its type as `Content-Type`; uploads a file for a message to link to (below). Only the session's owner, and not to a deleted session; 404 otherwise. 413 `{error: {code: "invalid", message: "a file can be at most 25 MB"}}` for a larger one, refused as soon as the body passes that. Its content waits in the blob store until the pod has it; a file no message links to within a day is forgotten
 POST   /api/v1/uploads?name={name}  -> Upload      the same, for the first message of a session the user is about to start (`NewSession.uploads`)
-GET    /api/v1/repos                -> string[]    repositories sessions can be granted, e.g. ["bo0tzz/sloppod"]
+GET    /api/v1/repos                -> string[]    repositories sessions can be granted, e.g. ["bo0tzz/sloppod"]; 502 when listing them from the GitHub App fails, rather than an empty list
 GET    /api/v1/me                   -> {user: string, version: string | null, build: string | null, previews: boolean}   previews: whether the deployment has a preview domain (below); version: the release, e.g. 0.1.2-main.153 (SLOPPOD_VERSION, the chart's version); build: the commit or tag it was built from (SLOPPOD_BUILD, which the image it runs was built with)
 GET    /api/v1/settings             -> Settings
 POST   /api/v1/image-link           -> the image's bytes, with its `Content-Type`   body: {url: string}; the runtime fetches an image at a link the user is sending as a prompt (#282), since the browser can't read one across origins: http(s), public addresses only (checked on every redirect, at most 3), no proxy, an `image/*` answer up to 20 MB within 15 seconds. `invalid` when what's there isn't an image, `forbidden` with the reason when the link is one the runtime won't fetch, `upstream` when the fetch fails
@@ -160,7 +162,7 @@ type NewSession = {
   repo?: string | null;  // "owner/name"; derived from the prompt when absent; null for none (e.g. a suggested one the user cleared)
   title?: string;        // kept as given; without one, the agent names the session (`name_session`, below)
   agent?: string;        // the agent to run: "claude-code" (the default) or "codex"
-  capabilities?: string[]; // what it starts with, from "github", "packages", "history" and, with a ChatGPT login, "codex"; all but "codex" when absent. Model access (the agent's own: "codex" for Codex) and "docs" always come, memory with the user's memini, and "github" with a repository. 400 for anything else
+  capabilities?: string[]; // what it starts with, from "github", "packages", "history", "subsessions" and, with a ChatGPT login, "codex"; all but "subsessions" and "codex" when absent (ADR 2, 2026-12-14). Model access (the agent's own: "codex" for Codex) and "docs" always come, memory with the user's memini, and "github" with a repository. 400 for anything else
   model?: string;        // instead of the user's default model
   grants?: StartingGrant[]; // the starting set as grants, instead of repo and capabilities (400 if both): see below
   work_item?: string;    // one of the user's work items (ADR 30) the session is for; needs grants (400 without). 400 if it isn't theirs, 409 unless it's open. A `work` grant of its graph is added at "track" if grants has none, and the session is linked to it ("completes") as it's created, which makes it active, so it's claimed before the agent is up
@@ -168,7 +170,7 @@ type NewSession = {
 
 // One grant of a starting set (ADR 2, ADR 29). "model" and "docs" always come, and "github" with a repository.
 type StartingGrant = {
-  capability: string;    // one of the built-ins offered (github, packages, codex with a ChatGPT login), "repo", "work", one of the user's own capabilities by name, or the name an offered server is granted as
+  capability: string;    // one of the built-ins offered (github, packages, history, subsessions, codex with a ChatGPT login), "repo", "work", one of the user's own capabilities by name, or the name an offered server is granted as
   params?: { repo?: string; graph?: string; level?: "read" | "track" | "plan"; offered?: string }; // for "repo": which repository; for "work": which of the user's work graphs, by id, and the level ("track" if absent); for an offered server, its reference (see Offered servers)
   credential?: string;   // for "repo" only: one of the user's github-user tokens that reaches it, to act as them there; else the GitHub App, which must reach it
 };
@@ -178,8 +180,9 @@ type StartingGrant = {
 type StartingSet = {
   repo: string | null;   // one the message names that the user's GitHub App reaches, as GitHub spells it, or failing that the work item's (below), or none
   repo_from: "message" | "work_item" | null; // which of them named it
-  capabilities: string[]; // all those on by default (not "codex")
+  capabilities: string[]; // all those on by default (not "subsessions" or "codex")
   offered: string[];     // the built-ins the user can choose from
+  repos_error?: string;  // why there's no repository: listing the GitHub App's repositories failed (it's left out otherwise); the UI says so, and a first send stops once
 };
 
 type Session = {
@@ -216,7 +219,7 @@ type Session = {
   pinned: boolean;        // whether the user pinned it (ADR 25): pinned sessions still park when idle, but are never archived by themselves; the web UI lists them first
   unpushed_work?: { path: string; head?: string; uncommitted: boolean; unpushed: number; branches?: string[]; stashes?: number }[]; // its checkouts with work only in its workspace, as its supervisor last said (ADR 25): `path` relative to the workspace, changes not `uncommitted`, `unpushed` commits of its HEAD on no remote, and, with a repository's main worktree only, `branches` not checked out in any worktree that have commits on no remote and its `stashes` (each absent when there's none); empty when there's none, absent when its supervisor hasn't said or its last report couldn't read every checkout and found none (see "Unpushed work" below)
   archived_at?: string;   // when it was archived (ADR 25), while it is: parked with its pod, volume, keys and policy gone. A UI shows it read-only; waking it, or a message, resumes it and clears this; news doesn't wake it, but waits for then
-  archiving: boolean;     // the owner asked for it to be archived (`POST /sessions/{id}/archive`), which happens once its pod is gone
+  archiving: boolean;     // the owner asked for it to be archived (`POST /sessions/{id}/archive`), which happens once its pod is gone; news doesn't wake it meanwhile, but waits, as for an archived one
   settled_at?: string;    // when it settled, while it's parked for that: every pull request it opened merged or closed, or it declared itself done (`finished`), and it went quiet (#509, see "News wakes a parked session" below). Any change of phase, waking included, clears it; the web UI lists such sessions under Done, unless something in one waits on the user or it has a reply they haven't read
   finished?: { at: string; summary: string }; // while its agent's declaration that it's done stands (`finish_session`, below): when, and the summary it gave, which the web UI shows under Done once it has settled; until then it marks the session Finished (in place of Idle or Parked) and lists an idle one under Finished, apart from other idle sessions. Anything that reaches the agent after it, or waking the session, clears it, and declaring it pushes the session to UIs (`_sloppod/session`)
   tags: { id: string; name: string }[]; // its tags (ADR 31), in the order they were added (see "Tags" below)
@@ -800,6 +803,8 @@ Each state is raised once: a session keeping changes local on purpose is asked a
 **News wakes a parked session** ([#539](https://github.com/bo0tzz/sloppod/issues/539)), so parking a session as soon as its pull request is up closes it out: it comes back only when there's something to do.
 Each notice either asks the agent to act or is information only.
 One that asks to act wakes a parked session (in the background; a deleted session isn't woken, nor a sub-session whose tree runs as many as ADR 27 allows, and one waiting for its usage limit is woken when that ends): a pull request's checks failing, a conflict with its base, new reviews or comments, a pull request closed without being merged or needing merging by hand, a proposal rejected, sent back by review, or failing when carried out, a question answered, a message or report from another session, a review round for a reviewer.
+A wake that fails, as placing the pod can for the moment, is tried again after 15 seconds, then twice as long each time up to 10 minutes, while such news still waits for an absent agent; each try checks again whether the session may wake (archived or asked to be, held after its autopilot run).
+News that comes while the session is being parked wakes it once it's parked.
 Information only is a pull request merged or its checks passing again, a proposal carried out, moved or passing review (or going to the user unreviewed), and grants changed, the user's or the runtime's: while the agent is up it's told as before, but while it isn't, or it's idle having declared itself done (`finish_session`), the notice is recorded and waits in the queue as a note riding along with whatever next reaches the agent, like the note about seen highlights, waking nothing.
 A restart wakes a parked session for its kept queue only if that holds a message, something on its way to the agent, or a notice that asks to act; one that holds only notices is woken as for news.
 A work session woken for news is noted as such (`woken_for_news`) until the user writes to it (`session/prompt`, `_session/steering`) or it's woken some other way, and is parked again once it has dealt with the news: idle for 5 minutes with nothing queued, no open request, none of its commands running, and nothing waiting on the user (no proposal pending, no open highlight or question).
@@ -850,6 +855,7 @@ type Proposal = {
   review_session_id?: string;                  // the session reviewing it, or that did
   version?: string;                            // a digest of `payload`; it changes as an undecided proposal follows its base or its branch. An approval that gives it as `seen` applies only to the proposal at that version (409 otherwise), and one of a pull request or stack has to give it (400 otherwise; `sloppodctl approve --seen`, with `sloppodctl proposals` listing versions), and every approval, given it or not, only to the payload it read (a rejection keeps whatever payload the proposal has by then): the web UI sends what it showed, and a standing approval what it matched
   summary?: string;                            // what it does, in a line: its kind's own summary, as notices give it; a UI shows it for kinds it doesn't render
+  progress?: { note: string; at?: string; until?: string }; // while it's `approved` and being carried out: what that waits on, when it said so, and about when it gives up (RFC 3339); gone once it's carried out or fails
 };
 
 type ChangeRequest = {
@@ -887,6 +893,9 @@ type ProposalDetail = Proposal & {
 ```
 
 Approving returns as soon as the decision is recorded, with status `approved`; the proposal is carried out in the background and its outcome (`executed` or `failed`) follows as a `_sloppod/proposal` update, and in `GET /api/v1/proposals/{id}`.
+While it's carried out, a kind that has to wait says what on and until about when, as the proposal's `progress`, sent as a `_sloppod/proposal` update too (by every replica, to the UIs that follow the session there).
+Of two copies of a proposal still `approved`, the one whose `progress.at` is later is the newer.
+Setting a pull request to merge (`github.pr.merge`) waits that way for a push to its head that may still be landing, looking again every 30 seconds for up to 15 minutes.
 Once carried out, its outcome is recorded even if the database is briefly away: the write is tried again, waiting up to a minute between tries, rather than the proposal being left `approved` and carried out again later.
 A proposal is carried out once however many runtime replicas there are ([ADR 38](adr/0038-several-runtime-replicas.md)): the replica carrying it out holds its advisory lock and a claim on it, and records the outcome only under that claim.
 One still `approved` that nobody is carrying out (never claimed, or claimed by a replica that died since) is carried out by whichever replica finds it first, at its start or within a minute.
@@ -1356,6 +1365,7 @@ A digest session that stopped at the account's usage limit isn't held, though, i
 Its first message lists the run's sessions with their items, summaries, pull requests (with their state) and failures, and asks for what the list on the run's view (Dashboard) can't say: pull requests that conflict or overlap, patterns across sessions, an order for the morning, and the graph changes it proposes (`propose_work_plan`, not edited directly), linking what it mentions, and to be done by the run's end, or, carried on past it by a usage limit's reset, to write the digest and finish then.
 It writes the digest with its own tool, `write_digest` (Markdown, up to 20,000 characters; again replaces it), which only a run's digest session has, and then calls `finish_session`.
 The run keeps the digest and when it was written, or why the session couldn't start (`digest_error`, not tried again; `digest_session` is then cleared).
+One held up by GitHub failing to list the GitHub App's repositories isn't recorded: `digest_session` is cleared and `digest_error` stays empty, and a later pass tries again while the digest is still due.
 
 **Suggesting a run.**
 Quota left in an account's week when it resets is lost, so the runtime suggests a run before it, which the web UI shows by the account's usage meter with a one-click start (`POST .../autopilot/runs` with the suggestion's `ends_at`) and a "Not now" that puts it off, in the browser, until that reset; it reads them when its connection comes up, a minute after a quota changes, and at `recheck_at`: the next time they change with no quota changing, when an account's weekly reset comes within the hours or a suggested run would be under 30 minutes.
@@ -1483,7 +1493,8 @@ What your sessions are doing on each repository ([ADR 33](adr/0033-coordination-
 A board has posts of four kinds, stored as rows (`board_posts`, migrations 0070 and 0071) and served grouped by session:
 
 - **Session started:** a work session about a repository (`Session.repo`) posts when it starts, with the work item it's started for; the item shown is the one it's linked to now in the work graph, so one it links itself to later shows, and one it hands back (unlinked, wrapped up) goes.
-- **Branch changes files:** the files a session branch (or `<session branch>-<name>`) changes against its base, from GitHub's comparison (at most 300, as GitHub lists them; both sides of a rename): the base is its open pull request's, or the default branch.
+- **Branch changes files:** the files a session branch (or `<session branch>-<name>`, or a branch granted to it) changes against its base, from GitHub's comparison (at most 300, as GitHub lists them; both sides of a rename): the base is its open pull request's, or the default branch.
+  For a granted branch others push too, such as an open pull request's head, whose pull request the board doesn't follow, each push looks that pull request up on GitHub (the one the grant names while it's still open from the branch, otherwise any open one from it) once the push has landed.
   Read once a push through the git proxy has landed on GitHub (up to two minutes after the authorizer let it through), when a pull request or stack is proposed from it (against the base it would merge into), and when the pull request watcher sees its pull request while its branch hasn't been read against that pull request's base (it's new, its base changed, or reading it failed, which the next poll tries again).
   A branch that changes nothing has no post until it changes something again; a deleted branch's goes once GitHub says it's gone.
 - **Pull request:** each pull request the runtime opened and watches, with its head branch, base and state, from the watcher's checks (above).
@@ -1671,6 +1682,8 @@ A WebSocket carrying [ACP](https://agentclientprotocol.com) JSON-RPC 2.0, one me
 The runtime is the agent from the UI's point of view.
 ACP `sessionId`s are runtime session IDs.
 Sessions are created through REST, not `session/new`.
+`session/prompt` and `_sloppod/edit_message` take a W3C `traceparent` in `_meta`, where ACP reserves it: the runtime writes a `sloppod.acp.prompt` span under it, which the turn that takes the message links to, or links that turn to the connection's span without one.
+It isn't passed on to the agent, which gets the runtime's own.
 Like any write through the REST API, a browser can only open it from sloppod's own pages: a request whose `Origin` is neither the scheme and host it was made to (`X-Forwarded-Proto` and `X-Forwarded-Host`, or `http` and `Host`) nor one of `SLOPPOD_ALLOWED_ORIGINS` gets 403.
 Clients that send no `Origin`, like `sloppodctl`, are unaffected.
 A connection can be to any replica of the runtime ([ADR 38](adr/0038-several-runtime-replicas.md)).
@@ -1839,12 +1852,13 @@ Showing the same path or port again afterwards makes a new record.
 
 ```
 ShownFile: {id, session_id, path: string /* relative to the workspace root */, name: string /* the path's last segment */, title?: string,
- size: number, content_type: string, read_at: string, kept: boolean, pane: boolean, created_at: string, retracted_at?: string, retraction_reason?: string}
+ size: number, content_type: string, read_at: string, kept: boolean, pane: boolean, gone: boolean, created_at: string, retracted_at?: string, retraction_reason?: string}
 ShownPort: {id, session_id, port: number, title?: string, created_at: string, retracted_at?: string, retraction_reason?: string}
 ```
 
 `content_type` is decided by the file's magic bytes for PNG, JPEG, GIF and WebP, and by its extension otherwise (`application/octet-stream` for anything unknown, and for a file named like an image that isn't one).
 `read_at` is when it was last read from the pod, `kept` whether a copy is kept, and `pane` whether the files host shows it (below) rather than sending it as an attachment, so whether it opens in the pane.
+`gone` says the last open found the file gone from the running pod and served its copy, as of `read_at`; the next read that finds it clears it.
 
 Reads are live but cached.
 Each time a shown file is opened, the runtime reads it from the pod while the pod is up, saying what copy it has (its size and mtime), so an unchanged file comes back as only that.
@@ -1870,11 +1884,12 @@ The UI draws each completed `show_user` call whose result names a record it has 
 A raster image shows inline from the first route and has a download; any other file is a card with its name (or `title`), size and type, and a download; a port is a card with its title or number.
 With previews on (`/me`'s `previews`) and the session not archived, a port, a file the files host shows that isn't a raster image (its Open; `pane`) and a raster image (clicking it, full size) open in the pane beside the chat; without previews, a raster image opens full size in a dialog and a port says it opens only with previews.
 The session header lists the ports shown and not retracted, to open again.
-While the session is parked, stopped or disconnected, the card says "as of <time>" (`read_at`).
+While the session is parked, stopped or disconnected, or the file is `gone`, the card says "as of <time>" (`read_at`).
+The card learns of `gone` only when the records are next fetched (a file loading in the pane, a `show_user` or `retract_shown` call): an image shown inline, or full size in the dialog, doesn't fetch them.
 A retracted one stays, muted, with `Retracted: <reason>` and nothing to open; a pane showing it closes.
 
 The pane is an iframe on the preview origin with `sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"`, `referrerpolicy="no-referrer"` and no `allow`.
-It has the title, "as of <time>" for a file served from its copy (the session parked, stopped or disconnected; its records are fetched again each time a file loads in the frame, so the time is that of the read that served it), reload, download for a file, open in new tab and close; opening it, reloading it, the session going up or down while it shows a file (so what's framed is live or the copy, as the line says; a port stays as it is) and open in new tab each mint a fresh login.
+It has the title, "as of <time>" for a file served from its copy (the session parked, stopped or disconnected, or the file `gone`; its records are fetched again each time a file loads in the frame, so the time is that of the read that served it, and a file framed from its copy because it was gone is loaded again once it's back), reload, download for a file, open in new tab and close; opening it, reloading it, the session going up or down while it shows a file (so what's framed is live or the copy, as the line says; a port stays as it is) and open in new tab each mint a fresh login.
 The new tab is opened at once on the click, cut off from the UI (`opener` cleared), and sent to its login once that's minted.
 On a screen at least 900 px wide it's a column beside the chat, widened or narrowed by dragging its edge (or its arrow keys) within the room beside the chat (480 px left for the chat, and the docked sidebar's), its width kept in `localStorage`; on a narrower one it covers the chat.
 Only Firefox's PDF viewer runs in the sandboxed frame (Chromium's refuses any sandboxed frame, whatever its flags), so a PDF is framed only in Firefox with its viewer on; any other browser gets a button to open it in a new tab instead.
@@ -2119,7 +2134,7 @@ The agent reaches them through its supervisor, which serves them on localhost an
     So is `branch`: the branches granted to the parent, such as someone else's pull request, reach a child only when the parent names `branch`.
     On a repository where the session names its own branches, none of the parent's branches reach the child, `branch` named or not: the child asks for its own with `request_grant`.
     Without it, the child is told to ask its parent with `message_session` if its work should be split; with it, to use it rarely, only when a split clearly pays for itself, and to name a `model`.
-    The tool is offered only to a session holding the grant, which every top-level session starts with and the user can grant or revoke like any other.
+    The tool is offered only to a session holding the grant, which a session starts without unless the user ticks it in the starting set (ADR 2, 2026-12-14); the user can grant or revoke it like any other, and the session can ask for it with `request_grant`.
     Its model is `model` if given, else the user's `sub_session_model` setting (above): by default the agent's cheaper model, Sonnet for Claude Code; the answer names it.
     `workspace` is `"copy"` or `"fresh"` ([#478](https://github.com/bo0tzz/sloppod/issues/478)): `copy` starts the child's volume as a clone of the parent's — its checkout, tools, dependencies and caches — which the parent's storage class has to support (docs/deploy.md), and by default a child working on the parent's repository gets one, while one working elsewhere starts fresh; the answer says which it got, including when a copy the parent asked for couldn't be made.
     Either way the copy carries nothing of the parent's: before its agent starts, the child's supervisor puts the checkout on the child's own branch from the parent's pushed head, without the parent's uncommitted or untracked files or its stashes, and clears what the parent left of its agent state, transcripts and keys; a running parent's workspace is flushed to disk before it's cloned, and a copy missing objects anyway is mended or cloned afresh (#512).
@@ -2177,6 +2192,8 @@ The agent reaches them through its supervisor, which serves them on localhost an
       CI builds pgvector into its test Postgres (`dev/pgvector.sh`) so the tests that need it run there.
       The runtime makes the `vector` extension and the `session_text_vectors` table itself at startup (`semantic::Semantic::start`), not in a migration, so a database without pgvector runs every migration; without the extension it logs that once and search stays text-only.
       A background worker (`Semantic::run`) embeds the user's and the agent's messages of 20 characters or more, their first 2,000 characters, newest first, 32 to a request with a pause between, once a message has gone a minute without growing (one still streaming in would be embedded at every chunk); a message that grew after it was embedded is embedded again.
+      Claude Code's usage-limit reply ("You've hit your session limit · resets 1pm (Europe/Amsterdam)") isn't embedded: the same few words in every session that hit a limit, it would sit near any short query and take a related match's place.
+      Vectors of those from before they were left out are forgotten when the runtime starts.
       Endpoint errors are retried with backoff from 5 seconds to 10 minutes; a refusal (a 400, 413 or 422, such as a message too long for the model; other errors, a wrong key or a missing model among them, take the backoff) has each message of the request tried alone, and one refused alone tried again with its first 500 characters, then left out until the runtime restarts, so it can't hold up the rest.
       Nothing waits on the worker.
       The vectors keep the role and time of their message, so a search's filters apply in pgvector's HNSW index scan (iterative, from pgvector 0.8), and the model's name: a change of model forgets the others' vectors, and a change of dimensions remakes the table, so everything is embedded again.

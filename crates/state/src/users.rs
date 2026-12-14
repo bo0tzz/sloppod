@@ -178,7 +178,11 @@ impl FromRequestParts<AppState> for User {
         {
             return Err(ApiError::forbidden("session pods can't use the API"));
         }
-        state.auth.user(&parts.headers, &state.db).await.map(User)
+        let user = state.auth.user(&parts.headers, &state.db).await?;
+        if let Some(request) = parts.extensions.get::<sloppod_observe::traces::Request>() {
+            request.set_user(&user);
+        }
+        Ok(User(user))
     }
 }
 

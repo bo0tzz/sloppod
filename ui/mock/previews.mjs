@@ -34,8 +34,9 @@ function paneType(type) {
 }
 
 /**
- * Starts the stand-in; resolves to its origin once it listens. `shown` is the mock's shown files and their bytes, by id.
- * @param {{ files: Map<string, any>, bytes: Map<string, Buffer> }} shown
+ * Starts the stand-in; resolves to its origin once it listens. `shown` is the mock's shown files and their bytes, by id,
+ * and those deleted from the workspace, which it serves from their copies as the runtime does, marking them `gone`.
+ * @param {{ files: Map<string, any>, bytes: Map<string, Buffer>, deleted: Set<string> }} shown
  */
 export function startPreviewHost(shown) {
   const server = http.createServer((req, res) => {
@@ -75,6 +76,7 @@ export function startPreviewHost(shown) {
       res.writeHead(410, headers);
       return res.end(`The agent took this file back: ${file.retraction_reason}`);
     }
+    file.gone = shown.deleted.has(id);
     const type = paneType(file.content_type);
     res.writeHead(200, {
       ...headers,

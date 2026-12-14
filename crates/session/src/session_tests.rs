@@ -286,6 +286,73 @@ async fn a_turn_yields_a_trace_with_its_prompt_and_its_proposals() {
     );
 }
 
+/// What the user's request sent the prompt from, with its span named as a UI or the API names it.
+fn prompt_from(id: Uuid, text: &str, traceparent: &str) -> Value {
+    json!({
+        "sessionId": id,
+        "prompt": [{"type": "text", "text": text}],
+        "_meta": {"traceparent": traceparent},
+    })
+}
+
+#[tokio::test]
+async fn a_turn_links_to_the_requests_that_sent_its_prompts() {
+    let mut h = Harness::ready().await;
+    let (traces, exporter) = crate::traces::Traces::in_memory();
+    h.hub.set_traces(traces.clone());
+    let first = "00-11111111111111111111111111111111-1111111111111111-01";
+    let (hub, id) = (h.hub.clone(), h.id);
+    let turn = tokio::spawn({
+        let hub = hub.clone();
+        async move { hub.prompt(id, prompt_from(id, "Fix it", first)).await }
+    });
+    let request = h.next().await;
+    // The agent gets the runtime's prompt span, not the user's.
+    assert_ne!(request["params"]["_meta"]["traceparent"], first);
+    // More, queued behind it, run together as the next turn; one taken back first runs in none.
+    let send = |n: &str| {
+        let traceparent = format!("00-{}-{}-01", n.repeat(16), n.repeat(8));
+        let (hub, n) = (hub.clone(), n.to_owned());
+        tokio::spawn(async move { hub.prompt(id, prompt_from(id, &n, &traceparent)).await })
+    };
+    let mut queued = vec![send("22")];
+    wait_for_queue(&h, 1).await;
+    let taken_back = send("44");
+    let ids = wait_for_queue(&h, 2).await;
+    hub.remove_queued(id, json!({"id": ids[1]})).await.unwrap();
+    taken_back.await.unwrap().unwrap();
+    queued.push(send("33"));
+    wait_for_queue(&h, 2).await;
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+    let next = h.next().await;
+    h.respond(&next, json!({"stopReason": "end_turn"})).await;
+    for queued in queued {
+        queued.await.unwrap().unwrap();
+    }
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let mut turns: Vec<_> = spans.iter().filter(|s| s.name == "sloppod.turn").collect();
+    turns.sort_by_key(|s| s.start_time);
+    let linked: Vec<Vec<String>> = turns
+        .iter()
+        .map(|turn| {
+            let mut traces: Vec<String> = turn
+                .links
+                .links
+                .iter()
+                .map(|link| link.span_context.trace_id().to_string())
+                .collect();
+            traces.sort();
+            traces
+        })
+        .collect();
+    assert_eq!(
+        linked,
+        [vec!["1".repeat(32)], vec!["2".repeat(32), "3".repeat(32)]]
+    );
+}
+
 #[tokio::test]
 async fn a_message_sent_during_a_turn_waits_and_runs_next() {
     let mut h = Harness::ready().await;
@@ -1985,6 +2052,57 @@ async fn a_failed_wake_leaves_the_session_parked_to_retry() {
         .unwrap();
 }
 
+/// A park asked for while a wake places the session waits for that, so what it does under the lock, such as asking for
+/// an archive (`lifecycle::park_to_archive`), lands after the wake rather than being undone by it; the same for what
+/// runs while it's parked.
+#[tokio::test]
+async fn a_park_during_a_wake_runs_after_it() {
+    let h = Harness::starting().await;
+    h.store.set_phase(h.id, Phase::Parked, None).await.unwrap();
+    let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let (placing, started) = tokio::sync::oneshot::channel::<()>();
+    let wake = {
+        let (hub, id, steps) = (h.hub.clone(), h.id, steps.clone());
+        tokio::spawn(async move {
+            hub.wake(id, || async move {
+                placing.send(()).unwrap();
+                released.await.unwrap();
+                steps.lock().unwrap().push("placed");
+                Ok(())
+            })
+            .await
+        })
+    };
+    started.await.unwrap();
+    let park = {
+        let (hub, id, steps) = (h.hub.clone(), h.id, steps.clone());
+        tokio::spawn(async move {
+            let suspended = steps.clone();
+            hub.park(id, || async move {
+                suspended.lock().unwrap().push("suspended");
+                Ok(())
+            })
+            .await?;
+            hub.while_parked(id, || async move {
+                steps.lock().unwrap().push("asked while parked");
+                Ok(())
+            })
+            .await
+            .map_err(crate::session::ParkError::from)
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(steps.lock().unwrap().is_empty());
+    release.send(()).unwrap();
+    wake.await.unwrap().unwrap();
+    park.await.unwrap().unwrap();
+    assert_eq!(
+        *steps.lock().unwrap(),
+        ["placed", "suspended", "asked while parked"]
+    );
+}
+
 #[tokio::test]
 async fn a_wake_during_parking_runs_after_it() {
     let h = Harness::ready().await;
@@ -2247,6 +2365,7 @@ fn batch(
         own_work: false,
         reply: Some(reply),
         edits: None,
+        trace: None,
         seq: 0,
     };
     (vec![queued], receiver)
@@ -4549,6 +4668,7 @@ async fn a_change_to_what_the_session_waits_on_is_told_to_its_owners_uis() {
         review_session_id: None,
         summary: None,
         version: None,
+        progress: None,
     };
     // Made, then decided: each moves the proposals the session waits on.
     h.hub.broadcast_proposal(&proposal);
@@ -5169,6 +5289,161 @@ async fn news_about_its_own_work_wakes_a_parked_session_as_such_also_after_a_res
     let mut woken = wakes(&hub);
     hub.restore_queues().await.unwrap();
     assert_eq!(woken.recv().await, Some((h.id, WakeFor::OwnWork)));
+}
+
+/// A waker that fails its first `fails` calls, and the times it was called at, with what for.
+fn failing_wakes(
+    hub: &Hub,
+    fails: usize,
+) -> mpsc::UnboundedReceiver<(tokio::time::Instant, WakeFor)> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let fails = Arc::new(std::sync::atomic::AtomicUsize::new(fails));
+    hub.set_waker(Arc::new(move |_, why| {
+        let _ = tx.send((tokio::time::Instant::now(), why));
+        let failed = fails
+            .try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |n| n.checked_sub(1),
+            )
+            .is_ok();
+        Box::pin(async move {
+            if failed {
+                anyhow::bail!("no room for its pod");
+            }
+            Ok(())
+        })
+    }));
+    rx
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wake_for_news_that_fails_is_tried_again_with_backoff_until_it_wakes() {
+    let h = Harness::starting().await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    let mut tried = failing_wakes(&h.hub, 3);
+    let start = tokio::time::Instant::now();
+    h.hub
+        .notify_own_work(h.id, "sloppod: o/r#7 conflicts with its base.".into())
+        .await;
+    assert_eq!(tried.recv().await, Some((start, WakeFor::OwnWork)));
+    // More news meanwhile tries once itself, and leaves the retrying to the wake already at it.
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    assert_eq!(tried.recv().await, Some((start, WakeFor::News)));
+    // Woken for the news that waits, its own work among it.
+    let again = start + Duration::from_secs(15);
+    assert_eq!(tried.recv().await, Some((again, WakeFor::OwnWork)));
+    let woke = again + Duration::from_secs(30);
+    assert_eq!(tried.recv().await, Some((woke, WakeFor::OwnWork)));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3600), tried.recv())
+            .await
+            .is_err(),
+        "woken: not tried again"
+    );
+}
+
+/// A waker that sends each call, with what it's for, and waits for the test to say how it went.
+type Answered = (WakeFor, tokio::sync::oneshot::Sender<anyhow::Result<()>>);
+
+fn answered_wakes(hub: &Hub) -> mpsc::UnboundedReceiver<Answered> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    hub.set_waker(Arc::new(move |_, why| {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let _ = tx.send((why, answer));
+        Box::pin(async move { answered.await.unwrap_or(Ok(())) })
+    }));
+    rx
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wake_that_fails_while_one_is_tried_again_is_looked_at_before_that_stops() {
+    let h = Harness::starting().await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    let mut tried = answered_wakes(&h.hub);
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    let (why, answer) = tried.recv().await.unwrap();
+    assert_eq!(why, WakeFor::News);
+    answer
+        .send(Err(anyhow::anyhow!("no room for its pod")))
+        .unwrap();
+    let (why, retried) = tried.recv().await.unwrap();
+    assert_eq!(why, WakeFor::News);
+    // While that's tried, news about its own work comes, and its wake fails.
+    h.hub
+        .notify_own_work(h.id, "sloppod: o/r#7 conflicts with its base.".into())
+        .await;
+    let (why, answer) = tried.recv().await.unwrap();
+    assert_eq!(why, WakeFor::OwnWork);
+    answer
+        .send(Err(anyhow::anyhow!("no room for its pod")))
+        .unwrap();
+    // The retry comes to nothing, as for a session held after its autopilot run, which other news doesn't wake.
+    retried.send(Ok(())).unwrap();
+    let (why, answer) = tried.recv().await.unwrap();
+    assert_eq!(
+        why,
+        WakeFor::OwnWork,
+        "tried again at once, for its own work"
+    );
+    answer.send(Ok(())).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3600), tried.recv())
+            .await
+            .is_err(),
+        "woken: not tried again"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_wake_for_news_is_not_tried_again_once_the_agent_is_back() {
+    let h = Harness::starting().await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    let mut tried = failing_wakes(&h.hub, usize::MAX);
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    assert_eq!(tried.recv().await.map(|(_, why)| why), Some(WakeFor::News));
+    // Something else woke it: its agent takes the news.
+    h.hub.attach_agent(h.id, h.agent.clone()).await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3600), tried.recv())
+            .await
+            .is_err(),
+        "its agent is back: not tried again"
+    );
+}
+
+#[tokio::test]
+async fn news_to_act_on_that_came_as_it_parked_wakes_it_once_parked() {
+    // Information only, waiting for the session's next turn, doesn't.
+    let h = Harness::starting().await;
+    let mut woken = wakes(&h.hub);
+    h.hub.notify_info(h.id, "sloppod: merged.".into()).await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), woken.recv())
+            .await
+            .is_err(),
+        "only information: nothing to wake it for"
+    );
+
+    // Told once parking has taken its agent, and before the parked phase is saved, the news finds the session neither
+    // up nor parked: the wake it asks for comes to nothing, as `lifecycle::wake_queued` reads the phase first.
+    let h = Harness::ready().await;
+    let mut woken = wakes(&h.hub);
+    *h.store.gate_phase.lock().unwrap() = Some(Phase::Parked);
+    let parking = tokio::spawn({
+        let hub = h.hub.clone();
+        let id = h.id;
+        async move { hub.park(id, || async { Ok(()) }).await }
+    });
+    h.store.phase_started.notified().await;
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    assert_eq!(woken.recv().await, Some((h.id, WakeFor::News)));
+    *h.store.gate_phase.lock().unwrap() = None;
+    h.store.phases_released.notify_one();
+    parking.await.unwrap().unwrap();
+    // Parked, it's woken for it again.
+    assert_eq!(woken.recv().await, Some((h.id, WakeFor::News)));
 }
 
 fn agent_update(update: Value) -> Value {

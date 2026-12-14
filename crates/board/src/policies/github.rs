@@ -17,7 +17,7 @@ use tracing::Instrument;
 
 use super::pack;
 use crate::rebases::{Recheck, Rechecks};
-use sloppod_github::names::may_push;
+use sloppod_github::names::{granted_branch, is_own_branch, may_push};
 use sloppod_github::{GitHubApp, PushLog, acting_span};
 
 /// GitHub: reads and session-branch pushes with the owner's GitHub App, through tokens scoped to the session's
@@ -341,6 +341,12 @@ impl GitHubPolicy {
                             credential: session.repo_credential(repo).map(str::to_owned),
                             session: session_id,
                             repo: repo.to_owned(),
+                            granted: (!is_own_branch(session, repo, &branch))
+                                .then(|| granted_branch(session, repo, &branch))
+                                .flatten()
+                                .map(|g| crate::board::Granted {
+                                    pull: g.params["pull"].as_u64(),
+                                }),
                             branch,
                             sha,
                         });
@@ -1297,10 +1303,13 @@ mod tests {
         use serde_json::json;
         use sloppod_contracts::{Grant, capability};
 
-        let (policy, fake, _) = reads_policy(db, Default::default(), &[]).await;
+        let (mut policy, fake, _) = reads_policy(db, Default::default(), &[]).await;
+        let (pushes, mut landed) = crate::board::Pushes::new();
+        policy.board = pushes;
         let (head, elsewhere) = ("1".repeat(40), "2".repeat(40));
         fake.add_commits(&[(&head, &[]), (&elsewhere, &[])]);
         let mut session = reading(&[]);
+        session.session_id = "1234abcd-0000-0000-0000-000000000000".into();
         session.grants.extend([
             Grant::new(
                 capability::REPO,
@@ -1391,13 +1400,25 @@ mod tests {
                 .await
                 .unwrap();
             match why {
-                None => assert!(
-                    matches!(decision, Decision::Allow { .. }),
-                    "{branch} {new}: {decision:?}"
-                ),
+                None => {
+                    assert!(
+                        matches!(decision, Decision::Allow { .. }),
+                        "{branch} {new}: {decision:?}"
+                    );
+                    // The board looks up the pull request of a branch others push too, not of the session's own.
+                    let pushed = landed.try_recv().unwrap();
+                    assert_eq!(pushed.branch, branch);
+                    let granted = match branch {
+                        "renovate/x" => Some(crate::board::Granted { pull: Some(640) }),
+                        "feat/y" => Some(crate::board::Granted { pull: None }),
+                        _ => None,
+                    };
+                    assert_eq!(pushed.granted, granted, "{branch}");
+                }
                 Some(why) => assert!(refused(&decision, why), "{branch} {new}: {decision:?}"),
             }
         }
+        assert!(landed.try_recv().is_err());
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]

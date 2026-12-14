@@ -1,4 +1,5 @@
 import type { Attachment } from './images.ts';
+import { newTraceparent } from './trace.ts';
 
 export type Phase = 'starting' | 'idle' | 'working' | 'waiting' | 'disconnected' | 'parked' | 'stopped';
 
@@ -210,6 +211,8 @@ export type ShownFile = {
   read_at: string;
   /** Whether a copy is kept for while the session is parked. */
   kept: boolean;
+  /** Whether the last open found it gone from the running pod and served its copy, as of `read_at`. */
+  gone: boolean;
   /** Whether the files host shows it (an image, SVG, HTML, PDF or text) rather than sending it as an attachment: only those open in the pane. */
   pane: boolean;
   created_at: string;
@@ -364,6 +367,8 @@ export type StartingSet = {
   capabilities: string[];
   /** The built-ins the user can choose from, those suggested among them. */
   offered: string[];
+  /** Why there's no repository: listing the GitHub App's repositories failed. */
+  repos_error?: string;
 };
 
 export type Grant = {
@@ -777,6 +782,8 @@ export type Proposal = {
   /** A digest of its payload, which changes as an undecided proposal follows its branch; an approval sends it back as
    * `seen`, so it applies only to the proposal as it was shown. */
   version?: string;
+  /** What carrying out an approved proposal waits on, while it does: when it said so, and about when it gives up. */
+  progress?: { note: string; at?: string; until?: string };
 };
 
 /** A proposal on the dashboard, with its latest review round's verdict (ADR 24), absent while the round runs. */
@@ -1162,7 +1169,7 @@ async function failure(response: Response): Promise<ApiError> {
 async function imageLink(url: string): Promise<Blob | null> {
   const response = await fetch('/api/v1/image-link', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', traceparent: newTraceparent() },
     body: JSON.stringify({ url }),
   });
   if (!response.ok) {
@@ -1211,7 +1218,10 @@ function uploadFile(
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   const response = await fetch(`/api/v1${path}`, {
     method,
-    headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+    headers: {
+      traceparent: newTraceparent(),
+      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+    },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!response.ok) throw await failure(response);
@@ -1453,9 +1463,15 @@ const proposalStage: Record<ProposalStatus, number> = {
   withdrawn: 2,
 };
 
+const progressAt = (proposal: Proposal) => (proposal.progress?.at ? Date.parse(proposal.progress.at) : 0);
+
 /** Keeps whichever copy of a proposal is further along, so a stale copy (e.g. a slow refetch) can't undo a decision. */
 export function newerProposal(current: Proposal | undefined, incoming: Proposal): Proposal {
   if (current && proposalStage[current.status] > proposalStage[incoming.status]) {
+    return current;
+  }
+  // Both still being carried out: the one that said last what it waits on is the newer.
+  if (current?.status === 'approved' && incoming.status === 'approved' && progressAt(current) > progressAt(incoming)) {
     return current;
   }
   return incoming;

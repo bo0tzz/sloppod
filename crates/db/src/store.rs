@@ -521,6 +521,11 @@ pub mod memory {
         pub fail_forgetting_questions: std::sync::atomic::AtomicBool,
         /// Makes saving this phase fail, as a lost database would.
         pub fail_phase: Mutex<Option<Phase>>,
+        /// Holds saving this phase, before it's written, until `phases_released`; says when one reaches it with
+        /// `phase_started`.
+        pub gate_phase: Mutex<Option<Phase>>,
+        pub phase_started: tokio::sync::Notify,
+        pub phases_released: tokio::sync::Notify,
         /// Makes keeping a session's queue fail, as a lost database would.
         pub fail_saving_queues: std::sync::atomic::AtomicBool,
         /// Makes reading whether a message was taken back fail, as a lost database would.
@@ -642,6 +647,11 @@ pub mod memory {
             phase: Phase,
             fence: Option<Fence>,
         ) -> sqlx::Result<Fenced<Option<SessionRow>>> {
+            let gated = *self.gate_phase.lock().unwrap() == Some(phase);
+            if gated {
+                self.phase_started.notify_one();
+                self.phases_released.notified().await;
+            }
             if *self.fail_phase.lock().unwrap() == Some(phase) {
                 return Err(sqlx::Error::PoolTimedOut);
             }

@@ -92,7 +92,7 @@ fn hash(texts: &[String]) -> String {
 }
 
 /// Sessions with stand-in values whose texts are hashed: a work session with every grant that adds to or words what
-/// it's told, a sub-session with none of them, one that may start its own, and a reviewer.
+/// it's told, one with none of them, a sub-session with none of them, one that may start its own, and a reviewer.
 pub fn sample_sessions() -> Vec<(SessionKind, SessionContext)> {
     let repo = |access: &str| {
         Grant::new(
@@ -125,6 +125,11 @@ pub fn sample_sessions() -> Vec<(SessionKind, SessionContext)> {
                     ),
                 ],
             ),
+        ),
+        // A work session as it starts by default, which doesn't start sub-sessions (ADR 27, 2026-12-14).
+        (
+            SessionKind::Work,
+            session(SessionRole::Work, vec![repo("rw")]),
         ),
         (
             SessionKind::Work,

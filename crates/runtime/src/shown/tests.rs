@@ -304,6 +304,8 @@ async fn while_the_pod_is_down_the_copy_is_served_as_of_its_read(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(&bytes[..], PNG);
+    // Served from its copy because the pod is down, which the UI knows of itself: it isn't gone.
+    assert!(!s.shown.list("dev", s.session.id).await.unwrap()[0].gone);
 
     // With its copy gone (a lifecycle rule, a lost bucket), there's nothing to serve until the session runs.
     s.blobs
@@ -319,6 +321,39 @@ async fn while_the_pod_is_down_the_copy_is_served_as_of_its_read(pool: PgPool) {
         e.message
     );
     assert!(!s.shown.list("dev", s.session.id).await.unwrap()[0].kept);
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_file_gone_from_a_running_pod_is_served_from_its_copy_and_listed_as_gone(pool: PgPool) {
+    let s = setup(&pool).await;
+    s.pods.write("work/out.png", PNG, 1);
+    let id = shown_id(&s.shown.show(&s.session, "out.png", None).await.unwrap());
+    let read_at = s.shown.list("dev", s.session.id).await.unwrap()[0]
+        .read_at
+        .clone();
+    assert!(!s.shown.list("dev", s.session.id).await.unwrap()[0].gone);
+
+    s.pods.files.lock().unwrap().remove("work/out.png");
+    let served = s
+        .shown
+        .open("dev", s.session.id, id, Serve::Inline)
+        .await
+        .unwrap();
+    assert_eq!(served.copy_of.expect("a copy").to_rfc3339(), read_at);
+    assert_eq!(body(served).await, PNG);
+    let listed = &s.shown.list("dev", s.session.id).await.unwrap()[0];
+    assert!(listed.gone);
+    assert_eq!(listed.read_at, read_at);
+
+    // Back in the workspace, the next read finds it.
+    s.pods.write("work/out.png", PNG, 2);
+    let served = s
+        .shown
+        .open("dev", s.session.id, id, Serve::Inline)
+        .await
+        .unwrap();
+    assert!(served.copy_of.is_none());
+    assert!(!s.shown.list("dev", s.session.id).await.unwrap()[0].gone);
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
