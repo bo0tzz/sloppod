@@ -172,11 +172,14 @@ spec:
       memory: 8Gi
 ```
 
-The chart no longer has `session.directHosts`, and the runtime no longer reads `SLOPPOD_DIRECT_HOSTS` (#343).
+The chart no longer has `session.directHosts`, and the runtime no longer reads `SLOPPOD_DIRECT_HOSTS` or takes `--direct-hosts` (#343): a runtime started with that argument exits as it starts, so remove it from a custom command line before upgrading.
 A session holding `packages` reaches the built-in package hosts (`PACKAGE_HOSTS` in `crates/observe/src/config.rs`).
-A deployment that added hosts there adds each under Settings instead, for all of a user's sessions, or lets a session ask for one with `request_grant` (`host`) when it finds it blocked ([ADR 11](adr/0011-enforcement-at-the-pod-boundary.md), 2026-12-10).
+The old setting replaced that list rather than adding to it.
+A deployment whose list left out built-in hosts finds sessions with `packages` reaching those hosts after the upgrade, and users' own hosts only add to it.
+To keep the narrower boundary, take `packages` from the sessions concerned before upgrading and give them the hosts they need one by one.
+A deployment that added hosts adds each under Settings instead, for all of a user's sessions, or lets a session ask for one with `request_grant` (`host`) when it finds it blocked ([ADR 11](adr/0011-enforcement-at-the-pod-boundary.md), 2026-12-10).
 Those are exact names: a pattern (`*`) belongs in the built-in list, through a pull request.
-Helm drops the value from an existing release without complaint, so nothing else needs changing.
+Helm drops the value from an existing release without complaint.
 
 The release name decides resource names.
 With release `sloppod`, the runtime Service is `sloppod`, port `http` (8080).
