@@ -69,7 +69,7 @@ spec:
         {{- $resets := printf `max by (%s) (sloppod.quota.resets_at{sloppod.quota.window="seven_day"})` $by }}
         {{- $resetsDayAgo := printf `max by (%s) (sloppod.quota.resets_at{sloppod.quota.window="seven_day"} offset 1d)` $by }}
         {{- $started := printf `(max by (%s) (sloppod.quota.started_at{sloppod.quota.window="seven_day"}) or %s - 604800)` $by $resets }}
-        {{- $weeksPace := printf `(%s * (%s - %s) / (time() - %s)) and on (%s) (time() - %s > 21600) and on (%s) (time() - %s < 0)` $used $resets $started $started $by $started $by $resets }}
+        {{- $weeksPace := printf `(%s * (%s - %s) / (time() - %s)) and on (%s) ((time() - %s) * 28 > %s - %s) and on (%s) (time() - %s < 0)` $used $resets $started $started $by $started $resets $started $by $resets }}
         {{- $daysRate := printf `(clamp_min(%s - (%s and on (%s) (abs(%s - %s) < 3600) and on (%s) (time() - %s > -518400) or %s * 0 and on (%s) (time() - %s <= -518400)), 0) / clamp_max((time() - %s + 604800), 86400) and on (%s) ((time() - %s > -601200) < 0))` $used $usedDayAgo $by $resetsDayAgo $resets $by $resets $used $by $resets $resets $by $resets }}
         {{- $daysPace := printf `%s + %s * (%s - time())` $used $daysRate $resets }}
         {{- $runsOut := printf `((time() + (1 - %s) / %s) < %s) * 1000` $used $daysRate $resets }}

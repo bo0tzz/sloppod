@@ -515,7 +515,7 @@ Providers do that: Claude's weekly window has gone from 99% to nothing days befo
 Such a window started when that report came, or, if its `resets_at` moved too, at its new reset less its length, if that's earlier; the start is kept while the reset stays.
 A reset that moves without the utilization falling (ChatGPT's moves by hours while a login is idle) keeps the window's use, so it's the same window, starting at its new reset less its length.
 `projected` is where the window is heading at its reset, at the pace it has been used since it started: its utilization times its length from that start to its reset, over the time since that start, a straight line as the Spend dashboard's week's pace draws.
-It's `null` in the window's first 28th (six hours of a week), once it's used up, and without a reset; above 1, `runs_out_at` says when that pace runs it out.
+It's `null` in the window's first 28th of the way from its start to its reset (six hours of a full week, as the Spend dashboard's week's pace and its alert wait too), once it's used up or the provider refuses it, and without a reset; above 1, `runs_out_at` says when that pace runs it out.
 Both are worked out when the quota is read or pushed, so between reports they're as of the last one.
 Only credentials with a report are listed.
 

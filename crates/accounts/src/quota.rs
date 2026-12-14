@@ -55,9 +55,9 @@ pub fn window_length(name: &str) -> Option<Duration> {
     let (n, unit) = name.split_once('_')?;
     let n: i64 = n.parse().ok()?;
     match unit {
-        "day" => Some(Duration::days(n)),
-        "hour" => Some(Duration::hours(n)),
-        "minute" => Some(Duration::minutes(n)),
+        "day" => Duration::try_days(n),
+        "hour" => Duration::try_hours(n),
+        "minute" => Duration::try_minutes(n),
         _ => None,
     }
 }
@@ -89,11 +89,13 @@ fn started(
     let before_reset = kept.window.resets_at.is_none_or(|reset| reset > at);
     let fell = matches!(
         (kept.window.utilization, now.utilization),
-        (Some(was), Some(is)) if was - is >= FALL
+        (Some(was), Some(is)) if was - is >= FALL - 1e-9
     );
     if fell && before_reset {
         let start = match (same_reset, now.resets_at, window_length(name)) {
-            (false, Some(reset), Some(length)) => (reset - length).min(at),
+            (false, Some(reset), Some(length)) => reset
+                .checked_sub_signed(length)
+                .map_or(at, |start| start.min(at)),
             _ => at,
         };
         return (Some(start), true);
@@ -133,7 +135,10 @@ pub fn project(
     }
     let at_reset = used * length / elapsed;
     let runs_out_at = (at_reset > 1.0)
-        .then(|| started_at + Duration::milliseconds((elapsed / used * 1000.0) as i64));
+        .then(|| {
+            started_at.checked_add_signed(Duration::milliseconds((elapsed / used * 1000.0) as i64))
+        })
+        .flatten();
     Some(Projection {
         at_reset,
         runs_out_at,
@@ -455,8 +460,10 @@ impl QuotaRow {
                     } else {
                         let started_at = kept
                             .started_at
-                            .or_else(|| Some(w.resets_at? - window_length(&window)?));
+                            .or_else(|| w.resets_at?.checked_sub_signed(window_length(&window)?));
                         let projection = match (w.utilization, started_at, w.resets_at) {
+                            // A window the provider refuses has run out, whatever its utilization says.
+                            _ if w.status == QuotaStatus::Rejected => None,
                             (Some(used), Some(start), Some(reset)) => {
                                 project(used, start, reset, now)
                             }
@@ -1352,6 +1359,43 @@ mod tests {
         // Run out already, or past its reset: nothing to project.
         assert_eq!(project(1.0, start, reset, start + Duration::days(2)), None);
         assert_eq!(project(0.5, start, reset, reset), None);
+    }
+
+    #[test]
+    fn a_fall_of_half_a_percent_starts_a_window_over_and_less_does_not() {
+        let reset = "2026-12-15T06:00:00Z";
+        let (state, _) = merge(empty(), &weekly("2026-12-10T13:00:00Z", 0.075, reset));
+        let (state, early) = merge(state, &weekly("2026-12-10T14:00:00Z", 0.071, reset));
+        assert!(early.is_empty());
+        let (_, early) = merge(state, &weekly("2026-12-10T15:00:00Z", 0.067, reset));
+        assert!(early.is_empty(), "from 7.1%");
+        let (state, _) = merge(empty(), &weekly("2026-12-10T13:00:00Z", 0.075, reset));
+        let (_, early) = merge(state, &weekly("2026-12-10T14:00:00Z", 0.07, reset));
+        assert_eq!(early, ["seven_day"]);
+    }
+
+    #[test]
+    fn a_window_the_provider_refuses_has_no_projection() {
+        let mut report = weekly("2026-12-11T06:00:00Z", 0.99, "2026-12-15T06:00:00Z");
+        report.windows.get_mut("seven_day").unwrap().status = QuotaStatus::Rejected;
+        let (state, _) = merge(empty(), &report);
+        let quota = QuotaRow {
+            credential_id: Uuid::nil(),
+            kind: CLAUDE.into(),
+            name: "work".into(),
+            limited: true,
+            resets_at: None,
+            windows: state.windows,
+            observed_at: state.observed_at,
+        }
+        .into_quota(at("2026-12-11T07:00:00Z"));
+        assert_eq!(quota.windows[0].projected, None);
+        assert_eq!(quota.windows[0].runs_out_at, None);
+    }
+
+    #[test]
+    fn a_window_length_out_of_range_is_unknown() {
+        assert_eq!(window_length("99999999999999999_day"), None);
     }
 
     #[test]
