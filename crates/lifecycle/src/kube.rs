@@ -282,17 +282,24 @@ fn gone<T>(result: kube::Result<T>) -> anyhow::Result<()> {
     }
 }
 
-/// At startup, and whenever a level's rules change: every session with anything of `kube` is reconciled under its
-/// egress lock, with its egress applied again where it's acting, tried until that works.
+/// At startup, and whenever a level's rules or the selector's namespaces change: every session with anything of `kube`
+/// is reconciled under its egress lock, with its egress applied again where it's acting, tried until that works. The
+/// listing is tried again too, backing off, so a database that's away for a moment doesn't leave a change unfollowed.
 pub async fn reconcile_all(state: &AppState) {
-    match records::sessions(&state.db).await {
-        Ok(ids) => {
-            for id in ids {
-                crate::lifecycle::reapply_egress(state, id);
+    let mut wait = std::time::Duration::from_secs(1);
+    loop {
+        match records::sessions(&state.db).await {
+            Ok(ids) => {
+                for id in ids {
+                    crate::lifecycle::reapply_egress(state, id);
+                }
+                return;
             }
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "listing the sessions with Kubernetes access to reconcile")
+            Err(e) => {
+                tracing::warn!(error = %e, "listing the sessions with Kubernetes access to reconcile; trying again");
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(std::time::Duration::from_secs(60));
+            }
         }
     }
 }

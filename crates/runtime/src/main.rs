@@ -446,7 +446,8 @@ async fn main() -> anyhow::Result<()> {
     // (ADR 2, 11).
     if state.kube_access.settings.enabled() {
         sloppod_lifecycle::kube::follow_levels(&state);
-        sloppod_lifecycle::kube::reconcile_all(&state).await;
+        let state = state.clone();
+        tokio::spawn(async move { sloppod_lifecycle::kube::reconcile_all(&state).await });
     } else if let Ok(left) = sloppod_db::kube::sessions(&state.db).await
         && !left.is_empty()
     {
