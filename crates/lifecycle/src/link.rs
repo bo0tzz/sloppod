@@ -1090,6 +1090,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                         &state.db,
                         state.placement.as_ref(),
                         github.as_deref(),
+                        state.config.tool_store_dir.as_deref(),
                         &request,
                     )
                     .await

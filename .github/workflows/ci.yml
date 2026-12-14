@@ -251,6 +251,9 @@ jobs:
           out=$(helm template charts/sloppod $base --set toolStore.enabled=true)
           grep -A3 'endpointSelector:' <<< "$out" | grep -q 'app.kubernetes.io/component: sloppod-tool-installer'
           grep -q 'except: \[0.0.0.0/8, 10.0.0.0/8' <<< "$out"
+          # The runtime mounts the store read-only, to answer for what it serves without the installer.
+          grep -A2 'mountPath: /var/lib/sloppod/tool-store' <<< "$out" | grep -q 'readOnly: true'
+          grep -A1 'name: SLOPPOD_TOOL_STORE_DIR' <<< "$out" | grep -q 'value: /var/lib/sloppod/tool-store'
       # The dashboards' JSON and the rules' names are checked by the runtime's tests (#563); this renders them.
       - name: The chart renders its dashboards and alert rules
         run: |
