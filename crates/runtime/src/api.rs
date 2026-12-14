@@ -120,7 +120,6 @@ pub fn routes() -> Router<AppState> {
         .route("/proposals/{id}/reviews", get(list_reviews))
         .route("/proposals/{id}/approve", post(approve))
         .route("/proposals/{id}/reject", post(reject))
-        .route("/proposals/{id}/request-changes", post(request_changes))
         .route("/proposals/{id}/change-requests", get(list_change_requests))
         .merge(crate::dashboard::routes())
         .merge(crate::work::api::routes())
@@ -1946,10 +1945,12 @@ async fn approve(
     }
 }
 
+/// `seen`: the `version` whose diff the decision's line comments are on, which they need.
 async fn reject(
     State(state): State<AppState>,
     User(user): User,
     Path(id): Path<Uuid>,
+    Query(approval): Query<Approval>,
     body: Option<Json<Decision>>,
 ) -> ApiResult<impl IntoResponse> {
     let decision = body.map(|Json(d)| d).unwrap_or_default();
@@ -1958,6 +1959,8 @@ async fn reject(
         id,
         Verdict::Reject {
             reason: decision.reason,
+            comments: decision.comments,
+            seen: approval.seen,
         },
         &user,
         &user,
@@ -1966,21 +1969,6 @@ async fn reject(
     .await
     {
         Ok(Some(proposal)) => Ok(Json(state.proposals.summarized(proposal))),
-        Ok(None) => Err(not_found()),
-        Err(e) => Err(decide_error(e)),
-    }
-}
-
-/// `seen`: the proposal's `version` the user commented on, so the comments' lines are its.
-async fn request_changes(
-    State(state): State<AppState>,
-    User(user): User,
-    Path(id): Path<Uuid>,
-    Query(approval): Query<Approval>,
-    Json(body): Json<serde_json::Value>,
-) -> ApiResult<impl IntoResponse> {
-    match reviews::request_changes(&state, id, &user, approval.seen.as_deref(), &body).await {
-        Ok(Some(proposal)) => Ok(Json(proposal)),
         Ok(None) => Err(not_found()),
         Err(e) => Err(decide_error(e)),
     }

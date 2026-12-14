@@ -793,23 +793,17 @@ pub fn changes_requested_notice(
     )
 }
 
-/// The most comments one request for changes takes.
+/// The most line comments one rejection takes.
 const MAX_COMMENTS: usize = 200;
 
-/// A user's note and line comments, checked, with an id for each comment (`c1`, `c2`, ...) the author's replies name.
-fn check_change_request(body: &Value) -> Result<(Option<String>, Value), String> {
+/// The user's line comments on a change they reject, checked, with an id for each (`c1`, `c2`, ...).
+pub(crate) fn check_comments(comments: &[Value]) -> Result<Vec<Value>, String> {
     let text = |value: &Value| {
         value
             .as_str()
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .map(str::to_owned)
-    };
-    let note = text(&body["note"]);
-    let comments = match &body["comments"] {
-        Value::Null => &Vec::new(),
-        Value::Array(comments) => comments,
-        _ => return Err("`comments` is a list".into()),
     };
     if comments.len() > MAX_COMMENTS {
         return Err(format!("at most {MAX_COMMENTS} comments at once"));
@@ -856,10 +850,7 @@ fn check_change_request(body: &Value) -> Result<(Option<String>, Value), String>
         }
         checked.push(checked_comment);
     }
-    if note.is_none() && checked.is_empty() {
-        return Err("say what to change: a `note`, or `comments` on lines".into());
-    }
-    Ok((note, Value::Array(checked)))
+    Ok(checked)
 }
 
 /// The user's line comments as the author reads them, in the shape of a review's findings.
@@ -898,19 +889,17 @@ fn comments_text(comments: &[Value]) -> String {
         .join("\n")
 }
 
-/// What the author is told when the user asks for changes to a proposal waiting for them (#52).
-pub fn user_changes_notice(
+/// What the author is told when the user rejects its proposal: their reason, and for a change, their comments on its
+/// lines and that it may propose the work again.
+pub fn rejection_notice(
     summary: &str,
-    id: Uuid,
-    note: Option<&str>,
+    reason: Option<&str>,
     comments: &[Value],
+    change: bool,
 ) -> String {
-    let mut notice = format!(
-        "sloppod: the user asks for changes to your proposal {id} ({summary}). It's held from them until you send it \
-         back."
-    );
-    if let Some(note) = note {
-        notice.push_str(&format!("\n\nTheir note:\n\n{note}"));
+    let mut notice = format!("sloppod: the user rejected your proposal ({summary}).");
+    if let Some(reason) = reason {
+        notice.push_str(&format!(" Their reason: {reason}"));
     }
     if !comments.is_empty() {
         notice.push_str(&format!(
@@ -918,89 +907,15 @@ pub fn user_changes_notice(
             comments_text(comments)
         ));
     }
-    notice.push_str(&format!(
-        "\n\nMeet them as you would a review's findings: change the code, narrow the change or what it claims, or, \
-         where you disagree, reply by comment id and say why. A suggested fix is what they'd write, for you to weigh. \
-         Then push what you changed, if anything, and call `request_review` with the proposal's id ({id}), an \
-         `update` if the title or description no longer fit, and your `replies`, which the user reads. Or withdraw \
-         it with `withdraw_proposal`."
-    ));
+    if change {
+        notice.push_str(
+            "\n\nIt's closed. If their reason says the change isn't wanted, leave it. Otherwise you may change the work \
+             and propose it again: meet each comment as you would a review's finding, by changing the code, narrowing \
+             the change or what it claims, or saying in the new proposal why it doesn't apply. A suggested fix is what \
+             they'd write, for you to weigh.",
+        );
+    }
     notice
-}
-
-/// Sends one of `owner`'s proposals that waits for them back to its author with their note and line comments (#52),
-/// if it's still the `version` (`seen`) they commented on.
-pub async fn request_changes(
-    state: &AppState,
-    id: Uuid,
-    owner: &str,
-    seen: Option<&str>,
-    body: &Value,
-) -> Result<Option<sloppod_protocol::api::Proposal>, proposals::DecideError> {
-    // The comments' lines are those of the version the user read, so they have to say which.
-    let Some(seen) = seen else {
-        return Err(proposals::DecideError::Invalid(
-            "give `seen`, the `version` whose diff the comments are on".into(),
-        ));
-    };
-    use proposals::DecideError;
-    let Some(row) = proposals::owned_proposal(state, id, owner).await? else {
-        return Ok(None);
-    };
-    let kind = state
-        .proposals
-        .get(&row.kind)
-        .ok_or_else(|| anyhow::anyhow!("no executor for {}", row.kind))?
-        .clone();
-    // A merge proposal is the runtime's, not its session's, so there's no author to send it back to.
-    if !proposals::follows_its_branch(state, &row) || row.kind == proposals::MERGE {
-        return Err(DecideError::Invalid(
-            "only a change, like a pull request or a stack, can have changes requested; reject this one with a reason"
-                .into(),
-        ));
-    }
-    if row.status != ProposalStatus::Pending {
-        return Err(DecideError::Decided);
-    }
-    if seen != db::proposal_version(&row.payload) {
-        return Err(DecideError::Moved);
-    }
-    let (note, comments) = check_change_request(body).map_err(DecideError::Invalid)?;
-    let Some((row, request)) = db::request_changes(
-        &state.db,
-        id,
-        &row.payload,
-        note.as_deref(),
-        &comments,
-        owner,
-    )
-    .await?
-    else {
-        return Err(match db::get_proposal(&state.db, id).await? {
-            Some(now) if now.status == ProposalStatus::Pending => DecideError::Moved,
-            _ => DecideError::Decided,
-        });
-    };
-    state.hub.broadcast_proposal(&row.to_api());
-    let comments = request
-        .comments
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    // News about its own work: it wakes a session held after its autopilot run too (ADR 32).
-    state
-        .hub
-        .notify_own_work(
-            row.session_id,
-            user_changes_notice(
-                &kind.summary(&row.payload),
-                row.id,
-                request.note.as_deref(),
-                comments,
-            ),
-        )
-        .await;
-    Ok(Some(state.proposals.summarized(row.to_api())))
 }
 
 /// Findings as the author and the reviewer read them in notices and prompts.
@@ -1973,71 +1888,55 @@ mod tests {
     }
 
     #[test]
-    fn a_users_request_for_changes_is_checked_and_its_comments_numbered() {
-        let (note, comments) = check_change_request(&json!({
-            "note": "  Tidy it  ",
-            "comments": [
-                {"path": "src/a.rs", "side": "new", "line": 3, "end_line": 5, "body": "Rename this", "suggestion": "let b = 1;\n"},
-                {"path": "src/b.rs", "side": "old", "line": 7, "end_line": 7, "body": "Keep this", "head": "sloppod/x-2"},
-                {"path": "src/c.rs", "line": 1, "body": "Why?", "suggestion": ""},
-            ],
-        }))
+    fn a_rejections_comments_are_checked_and_numbered() {
+        let comments = check_comments(&[
+            json!({"path": "src/a.rs", "side": "new", "line": 3, "end_line": 5, "body": "Rename this", "suggestion": "let b = 1;\n"}),
+            json!({"path": "src/b.rs", "side": "old", "line": 7, "end_line": 7, "body": "Keep this", "head": "sloppod/x-2"}),
+            json!({"path": "src/c.rs", "line": 1, "body": "Why?", "suggestion": ""}),
+        ])
         .unwrap();
-        assert_eq!(note.as_deref(), Some("Tidy it"));
         assert_eq!(
-            comments,
+            Value::Array(comments),
             json!([
                 {"id": "c1", "path": "src/a.rs", "side": "new", "line": 3, "end_line": 5, "body": "Rename this", "suggestion": "let b = 1;"},
                 {"id": "c2", "path": "src/b.rs", "side": "old", "line": 7, "body": "Keep this", "head": "sloppod/x-2"},
                 {"id": "c3", "path": "src/c.rs", "side": "new", "line": 1, "body": "Why?", "suggestion": ""},
             ])
         );
-        // A note alone will do.
-        assert!(check_change_request(&json!({"note": "No"})).is_ok());
+        assert!(check_comments(&[]).unwrap().is_empty());
         for bad in [
-            json!({}),
-            json!({"note": " ", "comments": []}),
-            json!({"comments": [{"path": "a", "line": 0, "body": "x"}]}),
-            json!({"comments": [{"path": "a", "line": 2, "end_line": 1, "body": "x"}]}),
-            json!({"comments": [{"path": "a", "line": 2, "side": "left", "body": "x"}]}),
-            json!({"comments": [{"path": "", "line": 2, "body": "x"}]}),
-            json!({"comments": [{"path": "a", "line": 2, "body": " "}]}),
-            json!({"comments": "x"}),
+            json!({"path": "a", "line": 0, "body": "x"}),
+            json!({"path": "a", "line": 2, "end_line": 1, "body": "x"}),
+            json!({"path": "a", "line": 2, "side": "left", "body": "x"}),
+            json!({"path": "", "line": 2, "body": "x"}),
+            json!({"path": "a", "line": 2, "body": " "}),
         ] {
-            assert!(check_change_request(&bad).is_err(), "{bad}");
+            assert!(check_comments(std::slice::from_ref(&bad)).is_err(), "{bad}");
         }
     }
 
     #[test]
-    fn the_author_reads_the_users_comments_at_their_lines() {
-        let (note, comments) = check_change_request(&json!({
-            "note": "Tidy it",
-            "comments": [
-                {"path": "src/a.rs", "line": 3, "end_line": 5, "body": "Rename this\nand that", "suggestion": "let b = 1;\nlet c = 2;"},
-                {"path": "src/b.rs", "side": "old", "line": 7, "body": "Keep this", "head": "sloppod/x-2"},
-            ],
-        }))
+    fn the_author_reads_a_rejections_reason_and_comments_at_their_lines() {
+        let comments = check_comments(&[
+            json!({"path": "src/a.rs", "line": 3, "end_line": 5, "body": "Rename this\nand that", "suggestion": "let b = 1;\nlet c = 2;"}),
+            json!({"path": "src/b.rs", "side": "old", "line": 7, "body": "Keep this", "head": "sloppod/x-2"}),
+        ])
         .unwrap();
-        let id = Uuid::nil();
-        let notice = user_changes_notice(
-            "pull request \"Fix it\"",
-            id,
-            note.as_deref(),
-            comments.as_array().unwrap(),
-        );
-        assert!(notice.starts_with(&format!(
-            "sloppod: the user asks for changes to your proposal {id} (pull request \"Fix it\")."
-        )));
-        assert!(notice.contains("Their note:\n\nTidy it"));
+        let notice = rejection_notice("pull request \"Fix it\"", Some("Tidy it"), &comments, true);
+        assert!(notice.starts_with(
+            "sloppod: the user rejected your proposal (pull request \"Fix it\"). Their reason: Tidy it"
+        ));
         assert!(notice.contains(
             "- [c1] src/a.rs:3-5:\n  Rename this\n  and that\n  Fix: replace those lines with\n  ```\n  let b = 1;\n  let c = 2;\n  ```\n\
              - [c2] src/b.rs:7 (removed lines) on `sloppod/x-2`:\n  Keep this"
         ));
-        assert!(notice.contains(&format!(
-            "call `request_review` with the proposal's id ({id})"
-        )));
-        // Without comments, no list.
-        assert!(!user_changes_notice("x", id, Some("No"), &[]).contains("comments on lines"));
+        assert!(notice.contains("you may change the work and propose it again"));
+        // Without comments, no list; a proposal that isn't a change isn't offered another go.
+        assert!(!rejection_notice("x", Some("No"), &[], true).contains("comments on lines"));
+        assert_eq!(
+            rejection_notice("issue \"x\"", None, &[], false),
+            "sloppod: the user rejected your proposal (issue \"x\")."
+        );
     }
 
     #[test]
