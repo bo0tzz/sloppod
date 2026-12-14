@@ -96,8 +96,9 @@ impl Reconciled {
 }
 
 /// The sessions whose reconcile failed: how long the next try waits, and whether it's set.
-static RETRYING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<Uuid, (std::time::Duration, bool)>>> =
-    std::sync::LazyLock::new(Default::default);
+static RETRYING: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<Uuid, (std::time::Duration, bool)>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// Tries a session's egress again, Kubernetes access and all, after one whose reconcile failed: once at a time per
 /// session, each try waiting longer, up to five minutes.
