@@ -59,6 +59,38 @@ spec:
           annotations:
             summary: >-
               {{`{{ $labels.owner }}`}}'s {{`{{ $labels.kind }}`}} account has used {{`{{ $value | humanizePercentage }}`}} of its {{`{{ $labels.window }}`}} window
+        {{- /* The Spend dashboard's expressions, built from the same parts: the week's and the day's pace of "Weekly quota at its
+          reset, projected" (A, B) and the run-out time of "Weekly window: on course to run out?" (E), without `$owner`.
+          docs/findings/2026-12-14-weekly-quota-projection.md replays them. Defaulted here too, for --reuse-values. */}}
+        {{- $before := (.weekRunningOut | default dict).before | default "24h" }}
+        {{- $by := "sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id" }}
+        {{- $used := printf `max by (%s) (sloppod.quota.utilization{sloppod.quota.window="seven_day"})` $by }}
+        {{- $usedDayAgo := printf `max by (%s) (sloppod.quota.utilization{sloppod.quota.window="seven_day"} offset 1d)` $by }}
+        {{- $resets := printf `max by (%s) (sloppod.quota.resets_at{sloppod.quota.window="seven_day"})` $by }}
+        {{- $resetsDayAgo := printf `max by (%s) (sloppod.quota.resets_at{sloppod.quota.window="seven_day"} offset 1d)` $by }}
+        {{- $weeksPace := printf `(%s * 604800 / (time() - %s + 604800)) and on (%s) ((time() - %s > -583200) < 0)` $used $resets $by $resets }}
+        {{- $daysRate := printf `(clamp_min(%s - (%s and on (%s) (abs(%s - %s) < 3600) and on (%s) (time() - %s > -518400) or %s * 0 and on (%s) (time() - %s <= -518400)), 0) / clamp_max((time() - %s + 604800), 86400) and on (%s) ((time() - %s > -601200) < 0))` $used $usedDayAgo $by $resetsDayAgo $resets $by $resets $used $by $resets $resets $by $resets }}
+        {{- $daysPace := printf `%s + %s * (%s - time())` $used $daysRate $resets }}
+        {{- $runsOut := printf `((time() + (1 - %s) / %s) < %s) * 1000` $used $daysRate $resets }}
+        {{- $paceOf := printf `%s and on (sloppod.credential.id) label_set(vector(1), "sloppod.credential.id", "%%s")` $daysPace }}
+        # Both paces above 1, and the day's pace running out at least `before` ahead of the reset. Under a day it would
+        # match weeks that ran out only hours early, which a burn run before the reset (ADR 32) does on purpose.
+        - alert: SloppodQuotaWeekRunningOut
+          expr: |-
+            label_move(
+              ({{ $resets }} * 1000 - {{ $runsOut }}) / 3600000
+                and on ({{ $by }}) (({{ $weeksPace }}) > 1)
+                and on ({{ $by }}) (({{ $daysPace }}) > 1),
+              "sloppod.credential.id", "account", "sloppod.credential.kind", "kind", "sloppod.credential.owner", "owner"
+            ) >= {{ $before }} / 1h
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: >-
+              {{`{{ $labels.owner }}`}}'s {{`{{ $labels.kind }}`}} account is on course to run out its weekly quota {{`{{ $value | printf "%.0f" }}`}} hours before it resets
+            description: >-
+              At the last day's pace it would be at {{ printf "{{ query (printf %s $labels.account) | first | value | humanizePercentage }}" (toJson $paceOf) }} of the week's quota at its reset.
         - alert: SloppodSpendingWithoutCommits
           expr: |-
             label_move(

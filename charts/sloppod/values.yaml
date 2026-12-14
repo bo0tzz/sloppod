@@ -266,6 +266,10 @@ telemetry:
     labels: {}
     # An account's quota window at least this used.
     quotaUsed: 0.9
+    # An account on course, at both the week's and the last day's pace, to run out its weekly quota at least `before` ahead of its
+    # reset, for an hour. Not under a day: weeks that ran out only hours early look like a burn run before the reset.
+    weekRunningOut:
+      before: 24h
     # A session spending at least `dollars` of Claude Code's estimated cost over `window` without a commit.
     idleSpend:
       window: 2h
