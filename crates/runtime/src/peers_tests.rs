@@ -731,3 +731,75 @@ async fn a_command_run_from_the_other_replica_runs_where_the_agent_is_linked(db:
     assert_eq!(ran, Ok("{\"done\": true}".into()));
     assert_eq!(owner(&db, s).await, Some(a.id), "the owner stays the owner");
 }
+
+/// What the session's owner stored of its live fields, and which replica stored them.
+async fn stored_live(db: &PgPool, s: Uuid) -> Option<(Option<Uuid>, serde_json::Value)> {
+    sqlx::query_as("select replica, fields from session_live where session_id = $1")
+        .bind(s)
+        .fetch_optional(db)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_highlight_marked_seen_on_the_other_replica_joins_the_owners_queue(db: PgPool) {
+    let (a, b, s) = two(&db).await;
+    assert!(a.hub.notify(s, "sloppod: news for the owner".into()).await);
+    let highlight = sloppod_db::db::insert_highlight(&db, s, "It's done").await.unwrap();
+    // As the REST handler marks it, on the replica the request landed on.
+    let marked = sloppod_db::db::mark_highlight_seen(&db, s, highlight.id)
+        .await
+        .unwrap();
+    b.hub.note_highlight_seen(s, &marked).await;
+
+    assert_eq!(owner(&db, s).await, Some(a.id), "the owner stays the owner");
+    let queue = sloppod_db::store::PgStore(db.clone())
+        .queue_of(s)
+        .await
+        .unwrap();
+    let text = serde_json::to_string(&queue).unwrap();
+    assert!(text.contains("news for the owner"), "{queue:?}");
+    assert!(text.contains("has seen your highlight"), "{queue:?}");
+    // The owner still holds it: its next write is kept.
+    assert!(a.hub.notify(s, "sloppod: more news".into()).await);
+    assert_eq!(owner(&db, s).await, Some(a.id));
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_session_broadcast_on_the_other_replica_leaves_the_owners_live_fields(db: PgPool) {
+    let (a, b, s) = two(&db).await;
+    assert!(a.hub.notify(s, "sloppod: news for the owner".into()).await);
+    a.hub.broadcast_session(s).await;
+    let (replica, fields) = stored_live(&db, s).await.expect("the owner stored them");
+    assert_eq!(replica, Some(a.id));
+    assert_eq!(fields["queued"], 1, "{fields}");
+
+    // A REST write on the other replica, which only read the session, tells its UIs of it.
+    b.hub.replay(s).await.unwrap();
+    b.hub.broadcast_session(s).await;
+    assert_eq!(stored_live(&db, s).await, Some((Some(a.id), fields.clone())));
+    // Nor does dropping its quiet entry clear what the owner stored.
+    b.hub.drop_quiet(std::time::Duration::ZERO);
+    b.hub.drop_quiet(std::time::Duration::ZERO);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(stored_live(&db, s).await, Some((Some(a.id), fields)));
+    assert_eq!(owner(&db, s).await, Some(a.id), "the owner stays the owner");
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_session_stopped_from_the_other_replica_is_stopped_at_its_owner(db: PgPool) {
+    let (a, b, s) = two(&db).await;
+    assert!(a.hub.notify(s, "sloppod: news for the owner".into()).await);
+    b.hub.stop(s).await.unwrap();
+    let row = sloppod_db::db::get_session(&db, s).await.unwrap().unwrap();
+    assert_eq!(row.phase, sloppod_protocol::api::Phase::Stopped);
+    assert!(
+        sloppod_db::store::PgStore(db.clone())
+            .queue_of(s)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(owner(&db, s).await, Some(a.id), "the owner stays the owner");
+    assert!(!b.hub.turn_running(s).await);
+}
