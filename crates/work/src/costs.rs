@@ -274,13 +274,9 @@ fn median(mut values: Vec<f64>) -> Option<f64> {
 /// started.
 type ModelRow = (Uuid, Option<f64>, Option<bool>, Option<f64>);
 
-/// A graph's [`Costs`], from its items and the spend read of the sessions linked to them.
-pub async fn load(db: &PgPool, graph: Uuid) -> sqlx::Result<Costs> {
-    let items: Vec<(Uuid, Option<Uuid>, String)> =
-        sqlx::query_as("select id, parent_id, state from work_items where graph_id = $1")
-            .bind(graph)
-            .fetch_all(db)
-            .await?;
+/// What each of a graph's items' sessions spent, as last read, and whether every one of them is settled and read
+/// whole since it last acted.
+async fn spent(db: &PgPool, graph: Uuid) -> sqlx::Result<HashMap<Uuid, (f64, bool)>> {
     // Each linked session's share of an item: what it and the sub-sessions under it that aren't linked to items of
     // their own spent, split between the items it was ever linked to, and whether all of that was read whole.
     let shares: Vec<(Uuid, f64, bool)> = sqlx::query_as(
@@ -313,12 +309,57 @@ pub async fn load(db: &PgPool, graph: Uuid) -> sqlx::Result<Costs> {
         entry.0 += dollars;
         entry.1 &= whole;
     }
+    Ok(spent)
+}
+
+/// Keeps what each done item of every graph costs while all its sessions are settled and read whole, for [`load`] to
+/// go by while one of them is woken again. The costs pass runs it each minute, once it has read what sessions spent.
+pub async fn settle(db: &PgPool) -> sqlx::Result<()> {
+    let graphs: Vec<Uuid> = sqlx::query_scalar(
+        "select distinct i.graph_id from work_items i join work_session_items w on w.item_id = i.id \
+         where i.state = 'done'",
+    )
+    .fetch_all(db)
+    .await?;
+    for graph in graphs {
+        let (items, usd): (Vec<Uuid>, Vec<f64>) = spent(db, graph)
+            .await?
+            .into_iter()
+            .filter(|(_, (_, whole))| *whole)
+            .map(|(item, (dollars, _))| (item, dollars))
+            .unzip();
+        sqlx::query(
+            "update work_item_costs c set settled_usd = s.usd \
+             from unnest($1::uuid[], $2::float8[]) as s (item_id, usd), work_items i \
+             where c.item_id = s.item_id and i.id = s.item_id and i.state = 'done' \
+               and c.settled_usd is distinct from s.usd",
+        )
+        .bind(items)
+        .bind(usd)
+        .execute(db)
+        .await?;
+    }
+    Ok(())
+}
+
+/// A graph's [`Costs`], from its items and the spend read of the sessions linked to them. A done item whose sessions
+/// aren't all settled and read whole has the cost it had when they last were ([`settle`]), or none if they never were.
+pub async fn load(db: &PgPool, graph: Uuid) -> sqlx::Result<Costs> {
+    let items: Vec<(Uuid, Option<Uuid>, String, Option<f64>)> = sqlx::query_as(
+        "select i.id, i.parent_id, i.state, c.settled_usd from work_items i \
+         left join work_item_costs c on c.item_id = i.id where i.graph_id = $1",
+    )
+    .bind(graph)
+    .fetch_all(db)
+    .await?;
+    let spent = spent(db, graph).await?;
     let actual = items
         .iter()
-        .filter(|(_, _, state)| state == "done")
-        .filter_map(|(id, _, _)| match spent.get(id) {
+        .filter(|(_, _, state, _)| state == "done")
+        .filter_map(|(id, _, _, settled)| match spent.get(id) {
             Some((dollars, true)) => Some((*id, *dollars)),
-            _ => None,
+            Some(_) => Some((*id, (*settled)?)),
+            None => None,
         })
         .collect();
     // The model's latest estimate of each item, whether it was made once the item was done, and the one the item had
@@ -349,7 +390,7 @@ pub async fn load(db: &PgPool, graph: Uuid) -> sqlx::Result<Costs> {
         }
     }
     Ok(Costs::new(
-        items.into_iter().map(|(id, parent, _)| (id, parent)),
+        items.into_iter().map(|(id, parent, _, _)| (id, parent)),
         actual,
     )
     .with_model(model, judged))
@@ -507,21 +548,36 @@ mod tests {
         assert_eq!(costs.actual(open), None);
         assert_eq!(costs.costed(), 3);
 
-        // Woken, and spending again: its items aren't costed until it's quiet and read again.
-        sqlx::query("update sessions set phase = 'idle', active_at = now() + interval '1 minute' where id = $1")
-            .bind(sub)
-            .execute(&db)
-            .await
-            .unwrap();
-        assert_eq!(load(&db, graph).await.unwrap().actual(handed_back), None);
+        // Woken, and spending again: its items keep what they cost when they were last settled, until it's quiet and
+        // read again; one never settled has none.
+        for item in [handed_back, shared, other, unread] {
+            sqlx::query("insert into work_item_costs (item_id) values ($1)")
+                .bind(item)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        settle(&db).await.unwrap();
+        let woken = async |session: Uuid| {
+            sqlx::query("update sessions set phase = 'idle', active_at = now() + interval '1 minute' where id = $1")
+                .bind(session)
+                .execute(&db)
+                .await
+                .unwrap();
+        };
+        woken(sub).await;
+        woken(partly).await;
+        settle(&db).await.unwrap();
+        let costs = load(&db, graph).await.unwrap();
+        assert_eq!(costs.actual(handed_back), Some(6.0));
+        assert_eq!(costs.actual(unread), None);
         sqlx::query("update sessions set phase = 'parked' where id = $1")
             .bind(sub)
             .execute(&db)
             .await
             .unwrap();
-        assert_eq!(load(&db, graph).await.unwrap().actual(handed_back), None);
         sqlx::query(
-            "update session_spend set read_to = now() + interval '2 minutes' where session_id = $1",
+            "update session_spend set dollars = 2.5, read_to = now() + interval '2 minutes' where session_id = $1",
         )
         .bind(sub)
         .execute(&db)
@@ -529,8 +585,15 @@ mod tests {
         .unwrap();
         assert_eq!(
             load(&db, graph).await.unwrap().actual(handed_back),
-            Some(6.0)
+            Some(7.5)
         );
+        // An item that's done no more has no cost, settled or not.
+        sqlx::query("update work_items set state = 'active' where id = $1")
+            .bind(handed_back)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(load(&db, graph).await.unwrap().actual(handed_back), None);
     }
 
     fn ids(n: usize) -> Vec<Uuid> {

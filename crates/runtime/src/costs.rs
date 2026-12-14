@@ -128,6 +128,7 @@ async fn estimate(state: AppState) {
                     break;
                 }
             };
+            tracing::info!(item = %ask.item, done = ask.done, hash = %ask.hash, "asking for an item's cost estimate");
             let reply = crate::inference::judge(
                 &state,
                 &ask.owner,
@@ -281,6 +282,7 @@ pub(crate) async fn pass(
         .execute(db)
         .await?;
     }
+    costs::settle(db).await?;
     for account in shown_accounts(db).await? {
         if let Err(e) = pace::fitted(query, account, now).await {
             tracing::warn!(error = ?e, %account, "fitting an account's window to what its sessions spend");

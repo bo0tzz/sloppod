@@ -717,10 +717,11 @@ impl<'a> Anchors<'a> {
             return String::new();
         };
         format!(
-            "- \"{}\" (in: {}): {} — cost ${cost:.2}\n",
+            "- \"{}\" (in: {}): {} — cost ${}\n",
             one_line(&item.title, 200),
             self.place(id),
             one_line(&item.description, ANCHOR_DESCRIPTION),
+            dollars(cost),
         )
     }
 
@@ -758,6 +759,26 @@ impl<'a> Anchors<'a> {
             truncate(item.description.trim(), ITEM_DESCRIPTION),
         ));
         prompt
+    }
+}
+
+/// A cost as an anchor shows it: to two significant figures, so the few cents a woken session spends doesn't change
+/// what an item would be asked, and so its hash. $247.55 shows as 250, $4.79 as 4.8, $0.374 as 0.37.
+fn dollars(cost: f64) -> String {
+    if !cost.is_finite() || cost <= 0.0 {
+        return "0".into();
+    }
+    let decimals = 1 - cost.log10().floor() as i32;
+    if decimals > 0 {
+        let rounded = format!("{cost:.*}", decimals as usize);
+        // Rounding up into the next power of ten, 9.96 to 10.0, keeps two figures: 10.
+        match rounded.parse::<f64>() {
+            Ok(r) if r >= 10f64.powi(2 - decimals) => format!("{r:.*}", decimals as usize - 1),
+            _ => rounded,
+        }
+    } else {
+        let unit = 10f64.powi(-decimals);
+        format!("{}", (cost / unit).round() * unit)
     }
 }
 
