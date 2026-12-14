@@ -10,6 +10,8 @@ Every request acts as that user, and users only see their own sessions, proposal
 ## REST
 
 All bodies are JSON.
+A request may carry a W3C `traceparent` header: when the runtime traces (`docs/deploy.md`, Telemetry), its span joins that trace.
+The web UI sends one on each call.
 
 ### Errors
 
@@ -1676,6 +1678,8 @@ A WebSocket carrying [ACP](https://agentclientprotocol.com) JSON-RPC 2.0, one me
 The runtime is the agent from the UI's point of view.
 ACP `sessionId`s are runtime session IDs.
 Sessions are created through REST, not `session/new`.
+`session/prompt` and `_sloppod/edit_message` take a W3C `traceparent` in `_meta`, where ACP reserves it: the runtime writes a `sloppod.acp.prompt` span under it, which the turn that takes the message links to, or links that turn to the connection's span without one.
+It isn't passed on to the agent, which gets the runtime's own.
 Like any write through the REST API, a browser can only open it from sloppod's own pages: a request whose `Origin` is neither the scheme and host it was made to (`X-Forwarded-Proto` and `X-Forwarded-Host`, or `http` and `Host`) nor one of `SLOPPOD_ALLOWED_ORIGINS` gets 403.
 Clients that send no `Origin`, like `sloppodctl`, are unaffected.
 A connection can be to any replica of the runtime ([ADR 38](adr/0038-several-runtime-replicas.md)).
@@ -2184,6 +2188,8 @@ The agent reaches them through its supervisor, which serves them on localhost an
       CI builds pgvector into its test Postgres (`dev/pgvector.sh`) so the tests that need it run there.
       The runtime makes the `vector` extension and the `session_text_vectors` table itself at startup (`semantic::Semantic::start`), not in a migration, so a database without pgvector runs every migration; without the extension it logs that once and search stays text-only.
       A background worker (`Semantic::run`) embeds the user's and the agent's messages of 20 characters or more, their first 2,000 characters, newest first, 32 to a request with a pause between, once a message has gone a minute without growing (one still streaming in would be embedded at every chunk); a message that grew after it was embedded is embedded again.
+      Claude Code's usage-limit reply ("You've hit your session limit · resets 1pm (Europe/Amsterdam)") isn't embedded: the same few words in every session that hit a limit, it would sit near any short query and take a related match's place.
+      Vectors of those from before they were left out are forgotten when the runtime starts.
       Endpoint errors are retried with backoff from 5 seconds to 10 minutes; a refusal (a 400, 413 or 422, such as a message too long for the model; other errors, a wrong key or a missing model among them, take the backoff) has each message of the request tried alone, and one refused alone tried again with its first 500 characters, then left out until the runtime restarts, so it can't hold up the rest.
       Nothing waits on the worker.
       The vectors keep the role and time of their message, so a search's filters apply in pgvector's HNSW index scan (iterative, from pgvector 0.8), and the model's name: a change of model forgets the others' vectors, and a change of dimensions remakes the table, so everything is embedded again.

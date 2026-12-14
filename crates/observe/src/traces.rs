@@ -17,6 +17,10 @@
 //! A run's span has a context worked out from its id, so the sessions it starts link to it before it's written.
 //!
 //! A session's start or wake is timed a stage at a time, and written once its first turn runs (`start`).
+//!
+//! What users do is traced too: each request to the API is a server span (`requests`), and a UI's connection on `/acp`
+//! is written once it closes, with a context worked out from its id. A turn links to the requests and connections
+//! that sent its prompts, and carrying out a proposal to the request that approved it.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -25,9 +29,10 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
 use opentelemetry::propagation::TextMapPropagator;
+pub use opentelemetry::trace::SpanContext;
 use opentelemetry::trace::{
-    Link, Span as _, SpanContext, SpanId, SpanKind, Status, TraceContextExt, TraceFlags, TraceId,
-    TraceState, Tracer as _, TracerProvider as _,
+    Link, Span as _, SpanId, SpanKind, Status, TraceContextExt, TraceFlags, TraceId, TraceState,
+    Tracer as _, TracerProvider as _,
 };
 use opentelemetry::{Context, KeyValue};
 use opentelemetry_otlp::WithExportConfig;
@@ -40,8 +45,10 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::texts::Texts;
 
+pub mod requests;
 mod start;
 
+pub use requests::Request;
 pub use start::Stage as StartStage;
 
 /// The runtime's tracer, or nothing when the deployment doesn't collect traces. Cheap to clone.
@@ -96,6 +103,9 @@ pub struct Written {
     pub parent: Option<String>,
     /// Its own context, when that was worked out before it was written ([`autopilot_run`]).
     pub context: Option<SpanContext>,
+    pub kind: SpanKind,
+    /// The spans it links to.
+    pub links: Vec<SpanContext>,
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
     pub attributes: Vec<KeyValue>,
@@ -109,6 +119,8 @@ impl Written {
             name,
             parent: None,
             context: None,
+            kind: SpanKind::Internal,
+            links: Vec::new(),
             start,
             end,
             attributes: Vec::new(),
@@ -126,6 +138,12 @@ impl Written {
 /// and it's written when the run stops.
 pub fn autopilot_run(run: Uuid) -> SpanContext {
     context_of(run)
+}
+
+/// The context of UI connection `id`'s span on `/acp`, worked out from its id: the turns its prompts start link to it
+/// while it's open, and it's written when it closes.
+pub fn acp_connection(id: Uuid) -> SpanContext {
+    context_of(id)
 }
 
 /// A span context whose ids are `id`'s bytes.
@@ -264,16 +282,27 @@ impl Traces {
 
     /// Starts a turn of `session`: its trace, until the returned turn is dropped.
     pub fn turn(&self, session: Uuid) -> Turn {
+        self.turn_from(session, Vec::new())
+    }
+
+    /// Starts a turn of `session` that takes the prompts `senders` sent: a user's requests, or their UIs' connections.
+    /// It links to each.
+    pub fn turn_from(&self, session: Uuid, senders: Vec<SpanContext>) -> Turn {
         let Some(inner) = &self.0 else {
             return Turn::default();
         };
-        let links = inner
+        let mut links: Vec<Link> = inner
             .started_from
             .lock()
             .unwrap()
             .get(&session)
             .map(|from| vec![Link::with_context(from.clone())])
             .unwrap_or_default();
+        links.extend(
+            senders
+                .into_iter()
+                .map(|from| Link::new(from, vec![KeyValue::new("sloppod.link", "prompt")], 0)),
+        );
         let span = inner
             .tracer
             .span_builder("sloppod.turn")
@@ -287,6 +316,51 @@ impl Traces {
             turn: Some(Context::new().with_span(span)),
             prompt: None,
         }
+    }
+
+    /// A span of the runtime's receiving something `parent` sent, e.g. a UI's message under the user's action, that
+    /// links to `links`.
+    pub fn received(
+        &self,
+        name: &'static str,
+        parent: &SpanContext,
+        links: impl IntoIterator<Item = SpanContext>,
+        attributes: Vec<KeyValue>,
+    ) -> Span {
+        let Some(inner) = &self.0 else {
+            return Span(None);
+        };
+        let span = inner
+            .tracer
+            .span_builder(name)
+            .with_kind(SpanKind::Server)
+            .with_attributes(attributes)
+            .with_links(links.into_iter().map(Link::with_context).collect())
+            .start_with_context(
+                &inner.tracer,
+                &Context::new().with_remote_span_context(parent.clone()),
+            );
+        Span(Some(span))
+    }
+
+    /// The root of a trace of its own, linking to `links`: for work that outlives what started it.
+    pub fn linked(
+        &self,
+        name: &'static str,
+        links: impl IntoIterator<Item = SpanContext>,
+        attributes: Vec<KeyValue>,
+    ) -> Span {
+        let Some(inner) = &self.0 else {
+            return Span(None);
+        };
+        let span = inner
+            .tracer
+            .span_builder(name)
+            .with_kind(SpanKind::Internal)
+            .with_attributes(attributes)
+            .with_links(links.into_iter().map(Link::with_context).collect())
+            .start_with_context(&inner.tracer, &Context::new());
+        Span(Some(span))
     }
 
     /// A span for something `session`'s agent asked of the runtime: under its running turn's prompt, linking to
@@ -401,7 +475,8 @@ impl Traces {
         let mut written = inner
             .tracer
             .span_builder(span.name)
-            .with_kind(SpanKind::Internal)
+            .with_kind(span.kind)
+            .with_links(span.links.into_iter().map(Link::with_context).collect())
             .with_start_time(SystemTime::from(span.start))
             .with_attributes(span.attributes)
             .start_with_context(&inner.tracer, &parent);

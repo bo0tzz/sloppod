@@ -82,6 +82,9 @@ pub struct Queued {
     /// steer takes its old place. Kept with the queue, and numbered afresh when a restart restores it; 0 for what's
     /// put at the front.
     pub seq: u64,
+    /// The span that sent it, as a traceparent: a user's request, or their UI's connection. The turn that takes it links
+    /// to it.
+    pub trace: Option<String>,
 }
 
 /// Whether the queue holds anything that asks for the agent: a note riding along with the next turn doesn't (#462),
@@ -107,7 +110,7 @@ fn has_queued(state: &LiveState, id: Uuid) -> bool {
 
 /// How a queued prompt is kept in the store.
 fn stored(q: &Queued) -> Value {
-    json!({"id": q.id, "blocks": q.blocks, "notice": q.notice, "rideAlong": q.ride_along, "ownWork": q.own_work, "edits": q.edits, "seq": q.seq})
+    json!({"id": q.id, "blocks": q.blocks, "notice": q.notice, "rideAlong": q.ride_along, "ownWork": q.own_work, "edits": q.edits, "seq": q.seq, "trace": q.trace})
 }
 
 /// A queued prompt from how it's kept in the store.
@@ -120,6 +123,7 @@ fn unstored(q: &Value) -> Queued {
         own_work: q["ownWork"] == true,
         reply: None,
         edits: q["edits"].as_str().and_then(|s| s.parse().ok()),
+        trace: q["trace"].as_str().map(str::to_owned),
         seq: q["seq"].as_u64().unwrap_or_default(),
     }
 }
@@ -148,6 +152,7 @@ fn notice_queued(text: &str) -> Queued {
         own_work: false,
         reply: None,
         edits: None,
+        trace: None,
         seq: 0,
     }
 }
@@ -288,6 +293,7 @@ fn hold_riding(state: &mut LiveState, key: Option<Uuid>, riding: &[Value]) {
         own_work: false,
         reply: None,
         edits: None,
+        trace: None,
         seq: 0,
     };
     held.stored.insert(0, stored(&notes));
@@ -1423,6 +1429,7 @@ impl Hub {
                 own_work: false,
                 reply: None,
                 edits: None,
+                trace: None,
                 seq: 0,
             },
         );
@@ -4212,6 +4219,10 @@ impl Hub {
             None => false,
         };
         let logged_as = message_id.unwrap_or_else(Uuid::new_v4);
+        let sender = params["_meta"]["traceparent"]
+            .as_str()
+            .filter(|traceparent| crate::traces::remote(traceparent).is_some())
+            .map(str::to_owned);
         let mut cancelled = false;
         let live = self.live(id);
         // Nor is one this replica can't keep: it stepped down, or another replica owns the session (ADR 38).
@@ -4268,6 +4279,7 @@ impl Hub {
                     own_work: false,
                     reply: None,
                     edits,
+                    trace: sender.clone(),
                     seq: 0,
                 };
                 let held = self.hold(id, &mut state, std::slice::from_ref(&turn)).await;
@@ -4284,6 +4296,7 @@ impl Hub {
                     own_work: false,
                     reply: Some(reply),
                     edits,
+                    trace: sender.clone(),
                     seq: 0,
                 });
                 self.save_queue(id, &state).await;
@@ -4344,6 +4357,25 @@ impl Hub {
     }
 
     /// Runs one turn; the caller has set `turn_running`. Messages queued behind it run as the next turn.
+    /// The spans that sent the messages batch `held` carries, which its turn links to.
+    async fn senders(&self, id: Uuid, held: Option<Uuid>) -> Vec<crate::traces::SpanContext> {
+        let Some(held) = held else {
+            return Vec::new();
+        };
+        if !self.traces().on() {
+            return Vec::new();
+        }
+        let live = self.live(id);
+        let state = live.state.lock().await;
+        state
+            .in_flight
+            .iter()
+            .filter(|h| h.key == held)
+            .flat_map(|h| h.stored.iter())
+            .filter_map(|q| q["trace"].as_str().and_then(crate::traces::remote))
+            .collect()
+    }
+
     async fn run_turn(
         self: &Arc<Self>,
         id: Uuid,
@@ -4410,7 +4442,8 @@ impl Hub {
         let _turning = Turning::new(self.live(id));
         // Taken for this turn, and put back if it turns out not to be sent: the agent hears them with whatever goes
         // after it instead (#462). Once it's sent, they're held with it (`hold_riding`).
-        let mut trace = self.traces().turn(id);
+        let senders = self.senders(id, held).await;
+        let mut trace = self.traces().turn_from(id, senders);
         let mut riding = self.take_riding_notes(id).await;
         riding.extend(self.unfinish(id).await);
         let mut prompt = self.with_time(id, blocks, notice, riding.clone()).await;
@@ -5285,6 +5318,7 @@ impl Hub {
                 own_work: false,
                 reply: None,
                 edits: None,
+                trace: None,
                 seq: 0,
             }),
         }
@@ -5383,6 +5417,7 @@ impl Hub {
                     own_work: false,
                     reply: None,
                     edits: None,
+                    trace: None,
                     seq: 0,
                 }];
                 tokio::spawn(self.clone().run_queued(id, agent, None, queued, held));
@@ -5438,6 +5473,7 @@ impl Hub {
                     own_work: false,
                     reply: None,
                     edits: None,
+                    trace: None,
                     seq: 0,
                 });
                 self.save_queue(id, &state).await;
@@ -5460,6 +5496,7 @@ impl Hub {
                 own_work: false,
                 reply: None,
                 edits: None,
+                trace: None,
                 seq: 0,
             };
             self.hold_steer(id, &mut state, &steer).await
