@@ -200,7 +200,7 @@
     {
       "type": "table",
       "title": "Spend by work item",
-      "description": "Every session and sub-session's spend, by the work items it was linked to when its agent started (separated by |). An item linked later in a session misses that session's spend before then.",
+      "description": "Every session and sub-session's spend, by the work items it was linked to when its agent started (separated by |). An item linked later in a session misses that session's spend before then. Claude models only: Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (what LiteLLM says they spent shows on their sessions in the UI).",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -211,7 +211,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum by (sloppod.work_items) (sum_over_time(claude_code.cost.usage{sloppod.work_items!=\"\", sloppod.session.owner=~\"$owner\", sloppod.temporality=\"delta\"}[$__range]))",
+          "expr": "sum by (sloppod.work_items) (sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.work_items!=\"\", sloppod.session.owner=~\"$owner\", sloppod.temporality=\"delta\"}[$__range]))",
           "refId": "A",
           "legendFormat": "__auto",
           "range": false,
@@ -401,7 +401,7 @@
     {
       "type": "stat",
       "title": "Cost of $item",
-      "description": "Every session and sub-session that was linked to the item when its agent started. Set the item above.",
+      "description": "Every session and sub-session that was linked to the item when its agent started. Set the item above. Claude models only: Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (what LiteLLM says they spent shows on their sessions in the UI).",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -412,7 +412,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum(sum_over_time(claude_code.cost.usage{sloppod.work_items=~\".*$item.*\", sloppod.temporality=\"delta\"}[$__range]))",
+          "expr": "sum(sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.work_items=~\".*$item.*\", sloppod.temporality=\"delta\"}[$__range]))",
           "refId": "A",
           "legendFormat": "__auto",
           "range": false,
@@ -562,6 +562,7 @@
     {
       "type": "timeseries",
       "title": "$item by session",
+      "description": "Claude models only: Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (what LiteLLM says they spent shows on their sessions in the UI).",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -573,7 +574,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum by (sloppod.session.id, sloppod.session.kind) (sum_over_time(claude_code.cost.usage{sloppod.work_items=~\".*$item.*\", sloppod.temporality=\"delta\"}[$__interval]))",
+          "expr": "sum by (sloppod.session.id, sloppod.session.kind) (sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.work_items=~\".*$item.*\", sloppod.temporality=\"delta\"}[$__interval]))",
           "refId": "A",
           "legendFormat": "{{sloppod.session.kind}} {{sloppod.session.id}}",
           "range": true,
@@ -729,7 +730,7 @@
     {
       "type": "table",
       "title": "By model and session kind",
-      "description": "Each session's spend and outcomes by the model it was started on: a merge counts for the session that proposed the pull request, a sub-session's report for the sub-session.",
+      "description": "Each session's spend and outcomes by the model it was started on: a merge counts for the session that proposed the pull request, a sub-session's report for the sub-session. Spend counts Claude models only: Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (what LiteLLM says they spent shows on their sessions in the UI).",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -740,7 +741,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum by (sloppod.model, sloppod.session.kind) (sum_over_time(claude_code.cost.usage{sloppod.session.owner=~\"$owner\", sloppod.temporality=\"delta\"}[$__range]))",
+          "expr": "sum by (sloppod.model, sloppod.session.kind) (sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.temporality=\"delta\"}[$__range]))",
           "refId": "A",
           "legendFormat": "__auto",
           "range": false,
@@ -764,7 +765,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum by (sloppod.model, sloppod.session.kind) (sum_over_time(claude_code.cost.usage{sloppod.session.owner=~\"$owner\", sloppod.temporality=\"delta\"}[$__range])) / sum by (sloppod.model, sloppod.session.kind) (increase(sloppod.events{event.name=\"sloppod.pull_request.merged\", sloppod.session.owner=~\"$owner\"}[$__range]))",
+          "expr": "sum by (sloppod.model, sloppod.session.kind) (sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.temporality=\"delta\"}[$__range])) / sum by (sloppod.model, sloppod.session.kind) (increase(sloppod.events{event.name=\"sloppod.pull_request.merged\", sloppod.session.owner=~\"$owner\"}[$__range]))",
           "refId": "C",
           "legendFormat": "__auto",
           "range": false,

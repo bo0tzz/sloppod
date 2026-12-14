@@ -270,7 +270,8 @@ telemetry:
     # reset, for an hour. Not under a day: weeks that ran out only hours early look like a burn run before the reset.
     weekRunningOut:
       before: 24h
-    # A session spending at least `dollars` of Claude Code's estimated cost over `window` without a commit.
+    # A session on a Claude model spending at least `dollars` of Claude Code's estimated cost over `window` without a commit
+    # (endpoint models are left out: Claude Code prices them at Anthropic's rates).
     idleSpend:
       window: 2h
       dollars: 5

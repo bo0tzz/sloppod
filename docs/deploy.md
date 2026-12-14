@@ -875,6 +875,7 @@ Each export, about once a minute, is labelled with the items linked to the sessi
 The Spend by work item panel counts each export once under its whole label, so a session linked to several items counts under all of them together (`a|b`), not under each, and one whose links changed over the range counts under each label it had; the panels for one selected item match any label containing it.
 Work items' costs (ADR 37) don't depend on the labels: they count each linked session's whole spend, from before its link too, split evenly between the items it was ever linked to.
 Cost is Claude Code's own estimate at API prices, sessions on a subscription included; Codex reports none.
+Claude Code prices every model at Anthropic's rates, endpoint models too, so the dashboards and the alert below count it for Claude models only (`sloppod.model!~"endpoint:.*"`); what LiteLLM says an endpoint session spent shows on the session in the UI.
 
 The queries are MetricsQL on the names as sent (`sloppod.events{event.name="…"}`, `claude_code.cost.usage`), which is how VictoriaMetrics keeps OTLP metrics unless it's told otherwise: leave `-opentelemetry.usePrometheusNaming` and `-usePromCompatibleNaming` off.
 Claude Code exports its counters as deltas (`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`, its default), which VictoriaMetrics (v1.132 or later) keeps as they come, so the dashboards add them up with `sum_over_time` over `sloppod.temporality="delta"`; don't turn on deduplication or downsampling for them, which loses points.
@@ -890,7 +891,7 @@ Their labels have plain names (`owner`, `session`, `window`), not the series' do
 | --- | --- | --- |
 | `SloppodQuotaNearlyUsed` | an account's window is at least this used, for 5 minutes | `alerts.quotaUsed` (0.9) |
 | `SloppodQuotaWeekRunningOut` | for an hour, an account is on course to use up its weekly window at least this long before it resets, at both paces of the Spend dashboard's "Weekly quota at its reset, projected" (each above 1), going by when the day's pace runs out; it says how many hours early and where the day's pace ends the week | `alerts.weekRunningOut.before` (24h) |
-| `SloppodSpendingWithoutCommits` | a work session or sub-session spent at least this much of Claude Code's estimated cost over the window without a commit | `alerts.idleSpend.dollars` (5), `.window` (2h) |
+| `SloppodSpendingWithoutCommits` | a work session or sub-session on a Claude model spent at least this much of Claude Code's estimated cost over the window without a commit | `alerts.idleSpend.dollars` (5), `.window` (2h) |
 | `SloppodPodUnschedulable` | a session's pod has been unschedulable this long, from kube-state-metrics | `alerts.unschedulableFor` (15m) |
 | `SloppodAuthorizerSilent` | a turn started (`sloppod.turns.last_started_at`) more than 5 seconds after the last request out the runtime saw (`sloppod.egress.last_seen_at`), on any replica, and none has been seen since, for this long | `alerts.authorizer.silentFor` (5m) |
 | `SloppodAuthorizerUnreachable` | off by default: Envoy failed to ask the authorizer more than this many times in 5 minutes, from its `envoy_http_ext_authz_error`; needs Cilium's Envoy metrics scraped | `alerts.authorizer.envoyErrors.enabled`, `.above` (5) |
