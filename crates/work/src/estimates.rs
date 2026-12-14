@@ -638,7 +638,15 @@ impl<'a> Anchors<'a> {
     /// The item's anchors, with their costs: those chosen for their text, then those for scale.
     pub fn anchors(&self, item: Uuid) -> (Vec<Anchor>, Vec<Anchor>) {
         let ancestor = self.costs.by_neighbours(item).and_then(|e| e.ancestor);
-        let mut similar = self.costs.costed_under(ancestor, item);
+        // By their costs as shown, so a few cents more that doesn't change what's shown changes neither their bins nor
+        // their order.
+        let shown = |anchors: Vec<Anchor>| -> Vec<Anchor> {
+            anchors
+                .into_iter()
+                .map(|(id, cost)| (id, significant(cost)))
+                .collect()
+        };
+        let mut similar = shown(self.costs.costed_under(ancestor, item));
         // By meaning where every candidate is embedded, so they're all ranked the same way; else by their words.
         let closeness: Option<Vec<f64>> = similar
             .iter()
@@ -663,7 +671,7 @@ impl<'a> Anchors<'a> {
             .collect();
         let chosen: HashSet<Uuid> = similar.iter().map(|(id, _)| *id).collect();
         let mut bins: Vec<Vec<(Uuid, f64)>> = vec![Vec::new(); BINS as usize];
-        for (id, cost) in self.costs.costed_under(None, item) {
+        for (id, cost) in shown(self.costs.costed_under(None, item)) {
             if !chosen.contains(&id) {
                 bins[bin(cost)].push((id, cost));
             }
@@ -779,6 +787,20 @@ fn dollars(cost: f64) -> String {
     } else {
         let unit = 10f64.powi(-decimals);
         format!("{}", (cost / unit).round() * unit)
+    }
+}
+
+/// A cost rounded to two significant figures, as [`dollars`] shows it.
+fn significant(cost: f64) -> f64 {
+    if !cost.is_finite() || cost <= 0.0 {
+        return 0.0;
+    }
+    let decimals = 1 - cost.log10().floor() as i32;
+    let scale = 10f64.powi(decimals.abs());
+    if decimals > 0 {
+        (cost * scale).round() / scale
+    } else {
+        (cost / scale).round() * scale
     }
 }
 

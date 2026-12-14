@@ -568,6 +568,35 @@ async fn a_woken_session_of_a_done_item_leaves_other_items_prompts_alone(db: PgP
 }
 
 #[test]
+fn costs_that_change_within_what_they_show_leave_the_prompt_alone() {
+    // Two anchors close to the item that both show as $5.0, and one elsewhere at the edge of a bin, among others
+    // across the range of costs.
+    let item = Uuid::now_v7();
+    let (a, b, edge) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let mut items = vec![
+        plain(item, None, "Export spend per session", ""),
+        plain(a, None, "Export spend per session", "first"),
+        plain(b, None, "Export spend per session", "second"),
+        plain(edge, None, "Elsewhere", ""),
+    ];
+    let mut actual = HashMap::from([(a, 5.01), (b, 5.02), (edge, 7.99)]);
+    for n in 0..25 {
+        let id = Uuid::now_v7();
+        items.push(plain(id, None, "Elsewhere", &format!("other {n}")));
+        actual.insert(id, 0.3 * 1.5f64.powi(n));
+    }
+    let prompt = |actual: &HashMap<Uuid, f64>| {
+        let costs = Costs::new(items.iter().map(|i| (i.id, i.parent_id)), actual.clone());
+        Anchors::new(&costs, &items).prompt(&items[0])
+    };
+    let before = prompt(&actual);
+    assert!(before.contains("first — cost $5.0\n") && before.contains("second — cost $5.0\n"));
+    actual.insert(a, 5.03);
+    actual.insert(edge, 8.01);
+    assert_eq!(prompt(&actual), before);
+}
+
+#[test]
 fn anchors_costs_are_shown_to_two_significant_figures() {
     for (cost, shown) in [
         (247.55, "250"),
