@@ -677,6 +677,7 @@ impl SessionRow {
                     id: row["id"].as_str().and_then(|id| id.parse().ok()),
                     created_at: row["created_at"].as_str().map(str::to_owned),
                     expires_at: row["expires_at"].as_str().map(str::to_owned),
+                    idle_for: row["idle_for"].as_i64(),
                 })
                 .collect(),
             phase: self.phase,
@@ -784,7 +785,8 @@ impl SessionRow {
 pub(crate) const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, tools_problem, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, finished_at, finish_summary, pinned, checkouts, checkouts_complete, checkouts_final, archived_at, archive_requested_at, archive_started_at, reply_seq, status, status_at, plan, condition_wakes, \
      (select count(*) from session_waits w where w.session_id = sessions.id and w.ended_at is null) as open_waits, \
      coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'capability', g.capability, 'params', g.params, \
-     'created_at', g.created_at, 'expires_at', g.expires_at) order by g.created_at) \
+     'created_at', g.created_at, 'expires_at', g.expires_at, \
+     'idle_for', extract(epoch from g.idle_for)::bigint) order by g.created_at) \
      from session_grants g where g.session_id = sessions.id and (g.expires_at is null or g.expires_at > now())), \
      '[]'::jsonb) as grants, \
      exists(select 1 from history_unverified h where h.session_id = sessions.id) as history_unverified, \
@@ -3546,14 +3548,21 @@ async fn insert_grant(
     grant: &Grant,
     expires_at: Option<&str>,
 ) -> sqlx::Result<Uuid> {
+    // One given without an expiry that runs out once it's idle (`web:read`) gets one now, which each use moves on.
+    let idle = expires_at
+        .is_none()
+        .then(|| crate::capabilities::idle_expiry(&grant.capability))
+        .flatten()
+        .map(|idle| idle.num_seconds());
     sqlx::query_scalar(
-        "insert into session_grants (session_id, capability, params, expires_at) \
+        "insert into session_grants (session_id, capability, params, expires_at, idle_for) \
          select $1, $2, case when $5::text is null or $3 ? 'credentials' then $3 \
            else $3 || coalesce((select jsonb_build_object('credentials', \
                jsonb_agg(c.id::text order by c.is_default desc, c.created_at)) \
              from credentials c join sessions s on s.owner = c.owner where s.id = $1 and c.kind = $5 \
              having count(*) > 0), '{}') end, \
-           $4::timestamptz \
+           coalesce($4::timestamptz, now() + $6::bigint * interval '1 second'), \
+           $6::bigint * interval '1 second' \
          returning id",
     )
     .bind(session)
@@ -3561,6 +3570,7 @@ async fn insert_grant(
     .bind(&grant.params)
     .bind(expires_at)
     .bind(crate::capabilities::account_kind(&grant.capability))
+    .bind(idle)
     .fetch_one(db)
     .await
 }
@@ -3602,7 +3612,7 @@ pub async fn change_grant(
     }
     if let Some(expires_at) = expires_at {
         found |= sqlx::query(
-            "update session_grants set expires_at = $3 where id = $2 and session_id = $1",
+            "update session_grants set expires_at = $3, idle_for = null where id = $2 and session_id = $1",
         )
         .bind(session)
         .bind(id)
@@ -3614,6 +3624,20 @@ pub async fn change_grant(
     }
     tx.commit().await?;
     Ok(found)
+}
+
+/// Moves the expiry of a session's live grants of `capability` that run out once idle to that long from now: it used
+/// them just now.
+pub async fn slide_grants(db: &PgPool, session: Uuid, capability: &str) -> sqlx::Result<u64> {
+    Ok(sqlx::query(
+        "update session_grants set expires_at = now() + idle_for \
+         where session_id = $1 and capability = $2 and idle_for is not null and expires_at > now()",
+    )
+    .bind(session)
+    .bind(capability)
+    .execute(db)
+    .await?
+    .rows_affected())
 }
 
 /// Revokes one of a session's grants; returns what it was.

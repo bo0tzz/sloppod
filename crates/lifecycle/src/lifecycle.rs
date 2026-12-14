@@ -282,6 +282,7 @@ pub fn egress_spec(
         intercepted_hosts: intercepted,
         direct_hosts,
         linked_hosts,
+        web_read: crate::capabilities::holds(&session.context(), &crate::capabilities::Part::Web),
     }
 }
 
