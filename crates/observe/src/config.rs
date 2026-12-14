@@ -301,9 +301,10 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_KUBE_MAX_WRITE_HOURS", default_value_t = 8)]
     pub kube_max_write_hours: u32,
 
-    /// The longest a stream to the API server may stay open, in seconds: an `exec`, `attach`, port-forward, proxy or watch.
-    /// One under a grant that's since been revoked ends by then, and one reopened is checked again.
-    #[arg(long, env = "SLOPPOD_KUBE_MAX_STREAM_SECONDS", default_value_t = 600)]
+    /// The longest a stream to the API server may stay open, in seconds: an `exec`, `attach`, port-forward, proxy,
+    /// watch or followed log. One under a grant that's since been revoked ends by then, and one reopened is checked again.
+    /// At least 1: Envoy reads 0 as no limit.
+    #[arg(long, env = "SLOPPOD_KUBE_MAX_STREAM_SECONDS", default_value_t = 600, value_parser = clap::value_parser!(u32).range(1..))]
     pub kube_max_stream_seconds: u32,
 
     /// Issue labels the work graphs' sweep leaves alone (#611), separated by commas, e.g. `wontfix`: an open issue with
@@ -802,6 +803,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_kube_stream_lifetime_is_at_least_a_second() {
+        use clap::{CommandFactory, error::ErrorKind};
+        // Values are checked as they're parsed, before the arguments other settings require.
+        let kind = |v: &str| {
+            super::Config::command()
+                .disable_version_flag(true)
+                .try_get_matches_from(["sloppod", "--kube-max-stream-seconds", v])
+                .err()
+                .map(|e| e.kind())
+        };
+        assert_eq!(
+            kind("0"),
+            Some(ErrorKind::ValueValidation),
+            "Envoy reads 0 as no limit"
+        );
+        assert_ne!(kind("1"), Some(ErrorKind::ValueValidation));
+    }
     #[test]
     fn an_empty_build_is_no_build() {
         use super::build_name;

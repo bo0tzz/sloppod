@@ -586,7 +586,7 @@ kube:
   namespaces: [app-staging, app]   # or namespaceSelector: sloppod.dev/grantable=true
   cluster: false                   # whether a grant may be at cluster scope
   maxWriteHours: 8                 # the longest a grant that writes runs before its owner extends it
-  maxStreamSeconds: 600            # the longest an exec, attach, port-forward, proxy or watch stays open
+  maxStreamSeconds: 600            # the longest an exec, attach, port-forward, proxy, watch or followed log stays open (at least 1)
   levels: []                       # empty: the chart's read, write and admin
 ```
 
@@ -627,7 +627,7 @@ While a session holds a live grant, Cilium redirects its connections to the API 
 Revoking a grant, or its expiry, refuses the session's new requests under it at once, and cuts its access in order: the policy stops redirecting to the API server, the listener is deleted two seconds later, then the stale bindings go, and the policy redirects again to a new listener for the grants left.
 Access through those grants pauses for the cut, and the authorizer refuses all of the session's requests meanwhile.
 The listener written for the grants left has a name of its own (`sloppod-kube-<session>-<epoch>`, the epoch moving on with each cut).
-An `exec`, `attach`, port-forward, proxy or watch already open isn't ended by the cut: Envoy keeps the connections a listener accepted when the listener goes.
+An `exec`, `attach`, port-forward, proxy, watch or followed log (`kubectl logs -f`) already open isn't ended by the cut: Envoy keeps the connections a listener accepted when the listener goes.
 Each ends within `kube.maxStreamSeconds` (10 minutes by default) of when it opened, and opened again it's checked against the grants left; kubectl opens a watch again by itself.
 Every session finds `~/.kube/config` written for it, with a placeholder token, and while it holds a grant, kubectl in mise's global config for `mise install`.
 A sub-session never inherits its parent's grants of `kube`: it asks for its own.

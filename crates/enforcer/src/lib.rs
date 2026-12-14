@@ -888,6 +888,7 @@ fn kube_connection_manager(
     host["routes"] = json!([
         {"match": {"safe_regex": {"regex": STREAMING_PATHS}}, "route": streaming},
         {"match": {"prefix": "/", "query_parameters": [{"name": "watch", "present_match": true}]}, "route": streaming},
+        {"match": {"prefix": "/", "query_parameters": [{"name": "follow", "present_match": true}]}, "route": streaming},
         any,
     ]);
     host["typed_per_filter_config"]["envoy.filters.http.ext_authz"]["check_settings"]["context_extensions"]
@@ -1396,20 +1397,21 @@ mod tests {
             host["routes"][0]["route"]["cluster"],
             "slop/sloppod-kube-s1-e1/sloppod-kube-s1-e1-upstream"
         );
-        // Streams (exec, port-forward, watches) end by the cap, so one opened under a grant since revoked doesn't
+        // Streams (exec, port-forward, watches, followed logs) end by the cap, so one opened under a grant since revoked doesn't
         // outlive it for long; plain requests don't carry it.
         let routes = host["routes"].as_array().unwrap();
-        assert_eq!(routes.len(), 3);
-        for streaming in &routes[..2] {
+        assert_eq!(routes.len(), 4);
+        for streaming in &routes[..3] {
             assert_eq!(
                 streaming["route"]["max_stream_duration"]["max_stream_duration"],
                 "600s"
             );
-            assert_eq!(streaming["route"]["cluster"], routes[2]["route"]["cluster"]);
+            assert_eq!(streaming["route"]["cluster"], routes[3]["route"]["cluster"]);
         }
         assert_eq!(routes[1]["match"]["query_parameters"][0]["name"], "watch");
-        assert!(routes[2]["route"].get("max_stream_duration").is_none());
-        assert_eq!(routes[2]["match"]["prefix"], "/");
+        assert_eq!(routes[2]["match"]["query_parameters"][0]["name"], "follow");
+        assert!(routes[3]["route"].get("max_stream_duration").is_none());
+        assert_eq!(routes[3]["match"]["prefix"], "/");
         let paths = regex::Regex::new(STREAMING_PATHS).unwrap();
         for path in [
             "/api/v1/namespaces/a/pods/p/exec",
