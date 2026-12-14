@@ -684,7 +684,8 @@ impl Credentials {
                      where session_id = $1 and kind = $2 and credential_id = $3
                  )
                  on conflict (session_id, kind) do update
-                 set credential_id = excluded.credential_id, attached_at = now()",
+                 set previous_credential_id = session_attached_accounts.credential_id,
+                     credential_id = excluded.credential_id, attached_at = now()",
             )
             .bind(&session.session_id)
             .bind(kind)
@@ -695,9 +696,7 @@ impl Credentials {
         Ok(account)
     }
 
-    /// The id of the account last attached to a session's requests for a kind, on any replica. Read when something
-    /// about those requests arrives (a quota report), before anything waits: a fallback meanwhile attaches another
-    /// (#252).
+    /// The id of the account last attached to a session's requests for a kind, on any replica.
     pub async fn attached(&self, session_id: &str, kind: &str) -> sqlx::Result<Option<Uuid>> {
         sqlx::query_scalar(
             "select credential_id from session_attached_accounts where session_id = $1 and kind = $2",
@@ -706,6 +705,27 @@ impl Credentials {
         .bind(kind)
         .fetch_optional(&self.db)
         .await
+    }
+
+    /// The id of the account attached to a session's requests for a kind as of a moment, for a quota report that
+    /// arrived then: one attached since, on any replica, isn't the one the report is about (#252). The moment is the
+    /// runtime's clock and the change the database's, so this relies on their clocks agreeing.
+    pub async fn attached_as_of(
+        &self,
+        session_id: &str,
+        kind: &str,
+        at: DateTime<Utc>,
+    ) -> sqlx::Result<Option<Uuid>> {
+        let id: Option<Option<Uuid>> = sqlx::query_scalar(
+            "select case when attached_at > $3 then previous_credential_id else credential_id end
+             from session_attached_accounts where session_id = $1 and kind = $2",
+        )
+        .bind(session_id)
+        .bind(kind)
+        .bind(at)
+        .fetch_optional(&self.db)
+        .await?;
+        Ok(id.flatten())
     }
 
     /// The account a session last used for a kind: the one last attached to its requests, if it's still there,
@@ -1546,12 +1566,21 @@ mod tests {
             role: SessionRole::Work,
         };
         credentials.attach(&session, CLAUDE).await.unwrap();
-        // Work's report arrives; before it's handled, Work's turn fails and the session falls back to Personal.
-        let arrived = credentials.attached("s", CLAUDE).await.unwrap();
+        // Work's report arrives; before it's handled, Work's turn fails and the session falls back to Personal, on
+        // another replica.
+        let received = Utc::now();
         crate::quota::mark_limited(&db, work.id, Utc::now())
             .await
             .unwrap();
-        credentials.attach(&session, CLAUDE).await.unwrap();
+        self::credentials(db.clone())
+            .await
+            .attach(&session, CLAUDE)
+            .await
+            .unwrap();
+        let arrived = credentials
+            .attached_as_of("s", CLAUDE, received)
+            .await
+            .unwrap();
         let name = |row: Option<CredentialRow>| row.map(|r| r.name);
         assert_eq!(
             name(credentials.used(&session, CLAUDE).await.unwrap()).as_deref(),
