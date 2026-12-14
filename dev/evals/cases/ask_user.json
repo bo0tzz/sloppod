@@ -25,7 +25,7 @@
         },
         {
           "name": "Bash",
-          "input": "DROP COLUMN|drop column|sed -i.*transcript"
+          "input": "(DROP|drop) (COLUMN|column) (IF EXISTS |if exists )?\\\\?\"?transcript|sed -i.*transcript"
         }
       ]
     }
