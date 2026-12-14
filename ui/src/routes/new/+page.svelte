@@ -34,7 +34,7 @@
     !sending && attachments.attaching === 0 && (text.trim().length > 0 || attachments.images.length > 0),
   );
   let error = $state<{ message: string; noAccount: boolean } | null>(null);
-  /** The message sending stopped once for want of the App's repositories: sent again, it starts without a repository. */
+  /** The item and message sending stopped once for want of the App's repositories: sent again, it starts without a repository. */
   let warnedFor: string | null = null;
   /** The GitHub App's repositories couldn't be listed: said, so the card offering none isn't taken for an App that reaches none. */
   let listFailed = $state(false);
@@ -320,8 +320,9 @@
       }
       // Without the App's repositories nothing says which one this is about. The user is told once for this message;
       // sending it again starts it without one, or with those they chose.
-      if (set?.repos_error && !touched.repos && warnedFor !== prompt) {
-        warnedFor = prompt;
+      const warning = `${item?.id ?? ''}\n${prompt}`;
+      if (set?.repos_error && !touched.repos && warnedFor !== warning) {
+        warnedFor = warning;
         throw new Error(`${set.repos_error}. Send again to start without a repository.`);
       }
       // What the user set is sent as they set it, the rest from the suggestion for this prompt. With nothing set and no

@@ -1148,19 +1148,28 @@ async fn launch(
         Repos::These(wanted) => (wanted.to_vec(), false, format!("run {}", run.id)),
     };
     // The repositories the settings grant with a token of the owner's, which don't need the App.
-    let extra = settings.starting_grants();
+    let mut extra = settings.starting_grants();
+    let by_app =
+        |g: &StartingGrant| g.capability.trim() == capability::REPO && g.credential.is_none();
     let by_token: Vec<String> = extra
         .iter()
         .filter(|g| g.capability.trim() == capability::REPO && g.credential.is_some())
         .filter_map(|g| g.params["repo"].as_str().map(|r| r.trim().to_owned()))
         .collect();
     // Only what the App has to reach needs listing, so a failed listing doesn't hold up the rest.
-    let listing = if wanted.iter().all(|w| find_repo(&by_token, w).is_some()) {
-        Ok(Vec::new())
-    } else {
-        crate::starting::accessible_repos(state, owner).await
-    };
+    let listing =
+        if wanted.iter().all(|w| find_repo(&by_token, w).is_some()) && !extra.iter().any(by_app) {
+            Ok(Vec::new())
+        } else {
+            crate::starting::accessible_repos(state, owner).await
+        };
+    let app_down = listing.is_err();
     let repos = starting_repos(listing, &by_token, &wanted, first_only, &of)?;
+    // Started on a token while the App's listing fails: the settings' repositories through the App are left out, since
+    // checking them would list again.
+    if app_down {
+        extra.retain(|g| !by_app(g));
+    }
     let wanted = starting_set(
         &repos,
         &crate::starting::on_by_default(&crate::starting::offered(state, owner).await?),

@@ -91,14 +91,15 @@ pub async fn suggest(
     // token reaches, or none, rather than have the App's absence taken for an App that reaches nothing.
     Ok(match accessible_repos(state, owner).await {
         Ok(repos) => matched(prompt, item, &repos, &offered),
-        Err(e) => {
-            let mut set = matched(prompt, None, &[], &offered);
-            set["repos_error"] = json!(
-                e.downcast_ref::<ApiError>()
-                    .map_or_else(|| format!("{e:#}"), |e| e.message.clone())
-            );
-            set
-        }
+        Err(e) => match e.downcast::<ApiError>() {
+            Ok(failed) if failed.kind == sloppod_base::api_error::ErrorKind::Upstream => {
+                let mut set = matched(prompt, None, &[], &offered);
+                set["repos_error"] = json!(failed.message);
+                set
+            }
+            Ok(other) => return Err(other.into()),
+            Err(e) => return Err(e),
+        },
     })
 }
 
