@@ -10,6 +10,8 @@ Every request acts as that user, and users only see their own sessions, proposal
 ## REST
 
 All bodies are JSON.
+A request may carry a W3C `traceparent` header: when the runtime traces (`docs/deploy.md`, Telemetry), its span joins that trace.
+The web UI sends one on each call.
 
 ### Errors
 
@@ -216,7 +218,7 @@ type Session = {
   pinned: boolean;        // whether the user pinned it (ADR 25): pinned sessions still park when idle, but are never archived by themselves; the web UI lists them first
   unpushed_work?: { path: string; head?: string; uncommitted: boolean; unpushed: number; branches?: string[]; stashes?: number }[]; // its checkouts with work only in its workspace, as its supervisor last said (ADR 25): `path` relative to the workspace, changes not `uncommitted`, `unpushed` commits of its HEAD on no remote, and, with a repository's main worktree only, `branches` not checked out in any worktree that have commits on no remote and its `stashes` (each absent when there's none); empty when there's none, absent when its supervisor hasn't said or its last report couldn't read every checkout and found none (see "Unpushed work" below)
   archived_at?: string;   // when it was archived (ADR 25), while it is: parked with its pod, volume, keys and policy gone. A UI shows it read-only; waking it, or a message, resumes it and clears this; news doesn't wake it, but waits for then
-  archiving: boolean;     // the owner asked for it to be archived (`POST /sessions/{id}/archive`), which happens once its pod is gone
+  archiving: boolean;     // the owner asked for it to be archived (`POST /sessions/{id}/archive`), which happens once its pod is gone; news doesn't wake it meanwhile, but waits, as for an archived one
   settled_at?: string;    // when it settled, while it's parked for that: every pull request it opened merged or closed, or it declared itself done (`finished`), and it went quiet (#509, see "News wakes a parked session" below). Any change of phase, waking included, clears it; the web UI lists such sessions under Done, unless something in one waits on the user or it has a reply they haven't read
   finished?: { at: string; summary: string }; // while its agent's declaration that it's done stands (`finish_session`, below): when, and the summary it gave, which the web UI shows under Done once it has settled; until then it marks the session Finished (in place of Idle or Parked) and lists an idle one under Finished, apart from other idle sessions. Anything that reaches the agent after it, or waking the session, clears it, and declaring it pushes the session to UIs (`_sloppod/session`)
   tags: { id: string; name: string }[]; // its tags (ADR 31), in the order they were added (see "Tags" below)
@@ -800,6 +802,8 @@ Each state is raised once: a session keeping changes local on purpose is asked a
 **News wakes a parked session** ([#539](https://github.com/bo0tzz/sloppod/issues/539)), so parking a session as soon as its pull request is up closes it out: it comes back only when there's something to do.
 Each notice either asks the agent to act or is information only.
 One that asks to act wakes a parked session (in the background; a deleted session isn't woken, nor a sub-session whose tree runs as many as ADR 27 allows, and one waiting for its usage limit is woken when that ends): a pull request's checks failing, a conflict with its base, new reviews or comments, a pull request closed without being merged or needing merging by hand, a proposal rejected, sent back by review, or failing when carried out, a question answered, a message or report from another session, a review round for a reviewer.
+A wake that fails, as placing the pod can for the moment, is tried again after 15 seconds, then twice as long each time up to 10 minutes, while such news still waits for an absent agent; each try checks again whether the session may wake (archived or asked to be, held after its autopilot run).
+News that comes while the session is being parked wakes it once it's parked.
 Information only is a pull request merged or its checks passing again, a proposal carried out, moved or passing review (or going to the user unreviewed), and grants changed, the user's or the runtime's: while the agent is up it's told as before, but while it isn't, or it's idle having declared itself done (`finish_session`), the notice is recorded and waits in the queue as a note riding along with whatever next reaches the agent, like the note about seen highlights, waking nothing.
 A restart wakes a parked session for its kept queue only if that holds a message, something on its way to the agent, or a notice that asks to act; one that holds only notices is woken as for news.
 A work session woken for news is noted as such (`woken_for_news`) until the user writes to it (`session/prompt`, `_session/steering`) or it's woken some other way, and is parked again once it has dealt with the news: idle for 5 minutes with nothing queued, no open request, none of its commands running, and nothing waiting on the user (no proposal pending, no open highlight or question).
@@ -1676,6 +1680,8 @@ A WebSocket carrying [ACP](https://agentclientprotocol.com) JSON-RPC 2.0, one me
 The runtime is the agent from the UI's point of view.
 ACP `sessionId`s are runtime session IDs.
 Sessions are created through REST, not `session/new`.
+`session/prompt` and `_sloppod/edit_message` take a W3C `traceparent` in `_meta`, where ACP reserves it: the runtime writes a `sloppod.acp.prompt` span under it, which the turn that takes the message links to, or links that turn to the connection's span without one.
+It isn't passed on to the agent, which gets the runtime's own.
 Like any write through the REST API, a browser can only open it from sloppod's own pages: a request whose `Origin` is neither the scheme and host it was made to (`X-Forwarded-Proto` and `X-Forwarded-Host`, or `http` and `Host`) nor one of `SLOPPOD_ALLOWED_ORIGINS` gets 403.
 Clients that send no `Origin`, like `sloppodctl`, are unaffected.
 A connection can be to any replica of the runtime ([ADR 38](adr/0038-several-runtime-replicas.md)).
@@ -2184,6 +2190,8 @@ The agent reaches them through its supervisor, which serves them on localhost an
       CI builds pgvector into its test Postgres (`dev/pgvector.sh`) so the tests that need it run there.
       The runtime makes the `vector` extension and the `session_text_vectors` table itself at startup (`semantic::Semantic::start`), not in a migration, so a database without pgvector runs every migration; without the extension it logs that once and search stays text-only.
       A background worker (`Semantic::run`) embeds the user's and the agent's messages of 20 characters or more, their first 2,000 characters, newest first, 32 to a request with a pause between, once a message has gone a minute without growing (one still streaming in would be embedded at every chunk); a message that grew after it was embedded is embedded again.
+      Claude Code's usage-limit reply ("You've hit your session limit · resets 1pm (Europe/Amsterdam)") isn't embedded: the same few words in every session that hit a limit, it would sit near any short query and take a related match's place.
+      Vectors of those from before they were left out are forgotten when the runtime starts.
       Endpoint errors are retried with backoff from 5 seconds to 10 minutes; a refusal (a 400, 413 or 422, such as a message too long for the model; other errors, a wrong key or a missing model among them, take the backoff) has each message of the request tried alone, and one refused alone tried again with its first 500 characters, then left out until the runtime restarts, so it can't hold up the rest.
       Nothing waits on the worker.
       The vectors keep the role and time of their message, so a search's filters apply in pgvector's HNSW index scan (iterative, from pgvector 0.8), and the model's name: a change of model forgets the others' vectors, and a change of dimensions remakes the table, so everything is embedded again.
