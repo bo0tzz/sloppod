@@ -682,6 +682,7 @@ mod tests {
             json!([
                 {"name": "workdir", "mountPath": WORKDIR},
                 {"name": "sloppod-token", "mountPath": TOKEN_DIR, "readOnly": true},
+                {"name": "kube-in-cluster", "mountPath": KUBE_IN_CLUSTER},
             ])
         );
     }
