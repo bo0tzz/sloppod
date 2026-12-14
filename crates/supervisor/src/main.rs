@@ -5,6 +5,7 @@ mod checkouts;
 mod endpoints;
 mod git_identity;
 mod guard;
+mod input;
 mod linked;
 mod proxy;
 mod retries;
@@ -32,7 +33,7 @@ use sloppod_protocol::link::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::TcpStream;
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdout, Command};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -108,7 +109,7 @@ fn check() -> anyhow::Result<()> {
 /// The agent runs until it exits or the pod is terminated, across links (ADR 17).
 struct Agent {
     child: Child,
-    stdin: ChildStdin,
+    stdin: input::Input,
     stdout: Lines<BufReader<ChildStdout>>,
     transcript_dir: String,
     /// Set once the runtime has the agent's session up; until then a new runtime launches afresh.
@@ -536,6 +537,7 @@ async fn run(
                 }
                 Ok(None) | Err(_) => break Event::AgentExited,
             },
+            () = a.stdin.closed() => break Event::AgentExited,
             message = stream.next() => {
                 deadline.as_mut().reset(tokio::time::Instant::now() + LINK_TIMEOUT);
                 heartbeat();
@@ -544,8 +546,7 @@ async fn run(
                         Ok(ToSupervisor::Acp { message }) => {
                             let mut line = serde_json::to_vec(&message)?;
                             line.push(b'\n');
-                            // The agent's stdin only fails when the agent has gone.
-                            if a.stdin.write_all(&line).await.is_err() || a.stdin.flush().await.is_err() {
+                            if !a.stdin.write(line) {
                                 break Event::AgentExited;
                             }
                             track(&mut a.open, &mut a.waiting, &message);
@@ -906,7 +907,7 @@ async fn launch_agent(
         }
     };
     retries.succeeded();
-    let stdin = child.stdin.take().context("agent stdin")?;
+    let stdin = input::Input::new(child.stdin.take().context("agent stdin")?);
     let stdout = BufReader::new(child.stdout.take().context("agent stdout")?).lines();
     stages.done("spawn");
     let started = FromSupervisor::AgentStarted {
@@ -2973,7 +2974,12 @@ mod redirect_tests {
 
     /// An agent that outlived an earlier link, for the runtime to attach to.
     fn running_agent() -> Agent {
-        let mut child = Command::new("cat")
+        agent(Command::new("cat"))
+    }
+
+    /// An agent running `command`, with its stdin and stdout piped.
+    fn agent(mut command: Command) -> Agent {
+        let mut child = command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true)
@@ -2982,7 +2988,7 @@ mod redirect_tests {
         let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         Agent {
             child,
-            stdin,
+            stdin: input::Input::new(stdin),
             stdout: BufReader::new(stdout).lines(),
             transcript_dir: std::env::temp_dir().display().to_string(),
             ready: None,
@@ -3096,6 +3102,47 @@ mod redirect_tests {
         }
         linking.abort();
         assert_eq!(args.runtime.url(), service);
+        std::fs::remove_file(&args.token_file).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restart_stops_an_agent_that_stopped_reading_its_stdin() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let service = format!("http://{}", listener.local_addr().unwrap());
+        // The runtime attaches, sends the agent far more than its stdin's pipe holds, then restarts it.
+        let served = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            while !matches!(socket.next().await, Some(Ok(Message::Text(_)))) {}
+            let attach = ToSupervisor::Attach {
+                runtime_build: None,
+                address: None,
+            };
+            let big = "x".repeat(64 * 1024);
+            let prompts = (0..32).map(|id| ToSupervisor::Acp {
+                message: serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": {"text": big}}),
+            });
+            for message in std::iter::once(attach)
+                .chain(prompts)
+                .chain([ToSupervisor::Restart])
+            {
+                let text = serde_json::to_string(&message).unwrap();
+                socket.send(Message::Text(text.into())).await.unwrap();
+            }
+            while socket.next().await.is_some() {}
+        });
+        let args = args(&service);
+        let mut stalled = Command::new("sleep");
+        stalled.arg("600");
+        let (mut redirects, mut agent) = (linked::Redirects::default(), Some(agent(stalled)));
+
+        let ended = link(&args, args.runtime.service(), &mut redirects, &mut agent).await;
+        assert!(matches!(ended, Ok(Ending::Reconnect)));
+        assert!(agent.is_none(), "the agent was stopped");
+        tokio::time::timeout(Duration::from_secs(10), served)
+            .await
+            .expect("the link was closed")
+            .unwrap();
         std::fs::remove_file(&args.token_file).unwrap();
     }
 }
