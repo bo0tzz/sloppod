@@ -983,13 +983,16 @@ async fn reconcile(state: &AppState) {
         Ok(parked) => {
             for session in parked {
                 // The fence it puts back is the parked session's policy again, which the storage sweep removes once its
-                // pod is confirmed gone (#455), so it's no longer released.
-                let fenced = match state.hub.release_egress(session.id, &*state.enforcer).await {
-                    Ok(()) => db::set_released(&state.db, session.id, false)
-                        .await
-                        .map_err(Into::into),
-                    Err(e) => Err(e),
-                };
+                // pod is confirmed gone (#455), so it's no longer released. Only while it's still parked: in a rolling
+                // deploy the other replica may be waking it.
+                let fenced = state
+                    .hub
+                    .while_parked_held(session.id, |_, egress| async move {
+                        egress.release(&*state.enforcer).await?;
+                        db::set_released(&state.db, session.id, false).await?;
+                        Ok(())
+                    })
+                    .await;
                 if let Err(e) = fenced {
                     tracing::warn!(session = %session.id, error = %e, "releasing a parked session's egress");
                 }

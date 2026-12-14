@@ -8547,3 +8547,175 @@ async fn a_hand_off_keeps_a_session_whose_agent_is_still_starting() {
         Ok(ToSupervisor::Redirect { .. })
     ));
 }
+
+/// An enforcer that records what each write did, in order, by any replica.
+#[derive(Default)]
+struct Recording(std::sync::Mutex<Vec<&'static str>>);
+
+#[async_trait::async_trait]
+impl sloppod_contracts::Enforcer for Recording {
+    fn manifest(&self) -> sloppod_contracts::Manifest {
+        sloppod_contracts::Manifest::builtin("recording")
+    }
+
+    async fn apply(&self, _: &sloppod_contracts::EgressSpec) -> sloppod_contracts::Result<()> {
+        self.0.lock().unwrap().push("apply");
+        Ok(())
+    }
+
+    async fn release(
+        &self,
+        _: &str,
+        _: &std::collections::BTreeMap<String, String>,
+    ) -> sloppod_contracts::Result<()> {
+        self.0.lock().unwrap().push("release");
+        Ok(())
+    }
+
+    async fn remove(&self, _: &str) -> sloppod_contracts::Result<()> {
+        self.0.lock().unwrap().push("remove");
+        Ok(())
+    }
+}
+
+/// Two replicas' hubs on one database, each with its own transition locks, and a parked session.
+async fn two_replicas(db: &sqlx::PgPool) -> (Arc<Hub>, Arc<Hub>, Uuid) {
+    let id = sloppod_db::test_util::session(db, "dev").await;
+    sloppod_db::db::set_phase(db, id, Phase::Parked)
+        .await
+        .unwrap();
+    let hub = || Arc::new(Hub::new(Arc::new(sloppod_db::store::PgStore(db.clone()))));
+    (hub(), hub(), id)
+}
+
+/// Wakes the session on `hub`, placing it as the runtime does: its egress applied, then its pod.
+fn wake_applying(hub: &Arc<Hub>, enforcer: &Arc<Recording>, id: Uuid) -> JoinHandle<()> {
+    let (hub, enforcer) = (hub.clone(), enforcer.clone());
+    tokio::spawn(async move {
+        let placing = hub.clone();
+        hub.wake(id, || async move {
+            let spec = |row: SessionRow| async move { Ok(egress_spec(&row)) };
+            assert!(placing.apply_egress(id, &*enforcer, spec).await?);
+            Ok(())
+        })
+        .await
+        .unwrap()
+    })
+}
+
+/// Waits, up to a few seconds, until a connection to the test's database waits for an advisory lock.
+async fn waiting_for_a_lock(db: &sqlx::PgPool) {
+    let waiting = async {
+        loop {
+            let (n,): (i64,) = sqlx::query_as(
+                "select count(*) from pg_locks where locktype = 'advisory' and not granted \
+                 and database = (select oid from pg_database where datname = current_database())",
+            )
+            .fetch_one(db)
+            .await
+            .unwrap();
+            if n > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("nothing waited for the egress lock");
+}
+
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn a_wake_on_another_replica_decides_on_what_a_sweep_left(db: sqlx::PgPool) {
+    let (waking, sweeping, id) = two_replicas(&db).await;
+    let (read, go_on) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let archive = tokio::spawn({
+        let (db, read, go_on) = (db.clone(), read.clone(), go_on.clone());
+        async move {
+            sweeping
+                .while_parked_held(id, |_, _egress| async move {
+                    read.notify_one();
+                    go_on.notified().await;
+                    sloppod_db::db::set_archived(&db, id).await?;
+                    Ok(())
+                })
+                .await
+                .unwrap()
+        }
+    });
+    read.notified().await;
+
+    // A wake that only an unarchived session may have, as a preview's does, asked for while it's being archived.
+    let woken = tokio::spawn({
+        let hub = waking.clone();
+        async move {
+            hub.wake_if(
+                id,
+                |row| row.archived_at.is_none(),
+                || async { panic!("an archived session was placed") },
+            )
+            .await
+            .unwrap()
+        }
+    });
+    waiting_for_a_lock(&db).await;
+    go_on.notify_one();
+    assert_eq!(archive.await.unwrap(), Some(()));
+    woken.await.unwrap();
+    let row = sloppod_db::db::get_session(&db, id).await.unwrap().unwrap();
+    assert_eq!(row.phase(), Phase::Parked);
+}
+
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn a_sweep_on_another_replica_cant_undo_a_wake(db: sqlx::PgPool) {
+    let (waking, sweeping, id) = two_replicas(&db).await;
+    let enforcer = Arc::new(Recording::default());
+    let (read, go_on) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+
+    // The sweep reads the session as parked, and its removal comes only once the wake has had every chance to start.
+    let sweep = tokio::spawn({
+        let (enforcer, read, go_on) = (enforcer.clone(), read.clone(), go_on.clone());
+        async move {
+            sweeping
+                .while_parked_held(id, |_, egress| async move {
+                    read.notify_one();
+                    go_on.notified().await;
+                    egress.remove(&*enforcer).await
+                })
+                .await
+                .unwrap()
+        }
+    });
+    read.notified().await;
+    let woken = wake_applying(&waking, &enforcer, id);
+    waiting_for_a_lock(&db).await;
+    assert!(!woken.is_finished(), "the wake waits for the sweep");
+    // Before it leaves parked, not only before its apply: a sweep's other removals, such as archiving's, can't land
+    // on a session already being placed.
+    let row = sloppod_db::db::get_session(&db, id).await.unwrap().unwrap();
+    assert_eq!(row.phase(), Phase::Parked);
+    go_on.notify_one();
+    assert_eq!(sweep.await.unwrap(), Some(()));
+    woken.await.unwrap();
+
+    assert_eq!(*enforcer.0.lock().unwrap(), ["remove", "apply"]);
+    let row = sloppod_db::db::get_session(&db, id).await.unwrap().unwrap();
+    assert_eq!(row.phase(), Phase::Starting);
+
+    // A sweep after the wake finds it isn't parked any more, and leaves its egress alone.
+    let late = waking
+        .while_parked_held(id, |_, egress| {
+            let enforcer = enforcer.clone();
+            async move { egress.remove(&*enforcer).await }
+        })
+        .await
+        .unwrap();
+    assert_eq!(late, None);
+    assert_eq!(*enforcer.0.lock().unwrap(), ["remove", "apply"]);
+}

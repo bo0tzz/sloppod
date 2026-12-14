@@ -197,6 +197,41 @@ mod tests {
         crate::test_util::session(db, "dev").await
     }
 
+    /// Standing approvals of requests for `kube` in any case go with the upgrade: approvals match without regard to
+    /// case, so one left would approve the built-in's requests unseen.
+    #[sqlx::test(migrations = false)]
+    async fn standing_approvals_of_kube_in_any_case_go(db: PgPool) {
+        use sqlx::migrate::Migrate;
+        const ANY_CASE: i64 = 20261214130346;
+        let mut conn = db.acquire().await.unwrap();
+        conn.ensure_migrations_table("_sqlx_migrations")
+            .await
+            .unwrap();
+        for migration in crate::MIGRATOR
+            .iter()
+            .filter(|m| m.version < ANY_CASE && m.migration_type.is_up_migration())
+        {
+            conn.apply("_sqlx_migrations", migration).await.unwrap();
+        }
+        drop(conn);
+        for target in ["kube", "Kube", "KUBE", "kube-1a2b3c4d", "github"] {
+            sqlx::query(
+                "insert into standing_approvals (id, owner, kind, target) values ($1, 'dev', 'sloppod.grant.request', $2)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(target)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        crate::MIGRATOR.run(&db).await.unwrap();
+        let left: Vec<String> =
+            sqlx::query_scalar("select target from standing_approvals order by target")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(left, ["github", "kube-1a2b3c4d"]);
+    }
     #[sqlx::test(migrator = "crate::MIGRATOR")]
     async fn records_bindings_and_teardowns(db: PgPool) {
         let id = session(&db).await;
