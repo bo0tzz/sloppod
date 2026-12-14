@@ -2586,9 +2586,9 @@ impl Hub {
     }
 
     /// Records why each session pod the cluster can't place can't be placed, replacing what was recorded, and tells
-    /// the UIs of the sessions whose reason changed. Returns the sessions that weren't recorded before.
-    pub async fn set_unschedulable(&self, now: HashMap<Uuid, String>) -> Vec<Uuid> {
-        let (changed, added): (Vec<Uuid>, Vec<Uuid>) = {
+    /// the UIs of the sessions whose reason changed.
+    pub async fn set_unschedulable(&self, now: HashMap<Uuid, String>) {
+        let changed: Vec<Uuid> = {
             let mut known = self.unschedulable.lock().expect("hub lock");
             let changed = known
                 .keys()
@@ -2598,18 +2598,17 @@ impl Hub {
                 .collect::<std::collections::HashSet<_>>()
                 .into_iter()
                 .collect();
-            let added = now
-                .keys()
-                .filter(|id| !known.contains_key(id))
-                .copied()
-                .collect();
             *known = now;
-            (changed, added)
+            changed
         };
         for id in changed {
-            self.broadcast_session(id).await;
+            // Only the owner stores the session's live fields: another replica's entry has none to store.
+            if self.owns(id).await {
+                self.broadcast_session(id).await;
+            } else {
+                self.broadcast_row(id).await;
+            }
         }
-        added
     }
 
     /// Tells the session's UIs and its owner's of it as it is now. When its live fields changed but can't be stored yet,
@@ -2618,6 +2617,11 @@ impl Hub {
         if let Stored::Due(_) = self.store_live(id).await {
             return;
         }
+        self.broadcast_row(id).await;
+    }
+
+    /// [`Hub::broadcast_session`] without storing this hub's live fields of the session.
+    async fn broadcast_row(&self, id: Uuid) {
         self.touch(id);
         if let Ok(Some(row)) = self.store.get_session(id).await {
             self.broadcast(
@@ -2667,7 +2671,21 @@ impl Hub {
     /// Tells the UIs that a highlight was made or marked seen (#439), and the owner's, that what the session waits on
     /// changed.
     pub fn broadcast_highlight(&self, highlight: &sloppod_protocol::api::Highlight) {
+        self.fanout.lock().unwrap().send(Signal::Highlight {
+            session: highlight.session_id,
+            id: highlight.id,
+        });
         self.touch(highlight.session_id);
+        self.highlight_here(highlight);
+    }
+
+    /// Tells the UIs here that a highlight changed, as another replica said it did.
+    pub fn highlight_elsewhere(&self, highlight: &sloppod_protocol::api::Highlight) {
+        self.touched_elsewhere(highlight.session_id);
+        self.highlight_here(highlight);
+    }
+
+    fn highlight_here(&self, highlight: &sloppod_protocol::api::Highlight) {
         self.broadcast(
             highlight.session_id,
             UiEvent::Notification {
@@ -2680,7 +2698,21 @@ impl Hub {
     /// Tells the UIs that a secret request was made, sealed, declined, withdrawn or delivered (ADR 36), and the
     /// owner's, that what the session waits on changed.
     pub fn broadcast_secret_request(&self, request: &sloppod_protocol::api::SecretRequest) {
+        self.fanout.lock().unwrap().send(Signal::SecretRequest {
+            session: request.session_id,
+            id: request.id,
+        });
         self.touch(request.session_id);
+        self.secret_request_here(request);
+    }
+
+    /// Tells the UIs here that a secret request changed, as another replica said it did.
+    pub fn secret_request_elsewhere(&self, request: &sloppod_protocol::api::SecretRequest) {
+        self.touched_elsewhere(request.session_id);
+        self.secret_request_here(request);
+    }
+
+    fn secret_request_here(&self, request: &sloppod_protocol::api::SecretRequest) {
         self.broadcast(
             request.session_id,
             UiEvent::Notification {
@@ -6388,6 +6420,17 @@ impl Hub {
     /// Moves a session's wait for its usage limit to end at `until`, e.g. now that its credential isn't limited any
     /// more; a session that isn't waiting is left alone.
     pub async fn move_limit(self: &Arc<Self>, id: Uuid, until: DateTime<Utc>) {
+        match self
+            .forward(id, || crate::handle::Call::MoveLimit { until })
+            .await
+        {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "moving a usage limit at the session's owner");
+                return;
+            }
+        }
         {
             let live = self.live(id);
             let mut state = live.state.lock().await;
@@ -6402,7 +6445,15 @@ impl Hub {
 
     /// Drops a session's wait for its usage limit, so the reset doesn't carry it on: e.g. one held after its autopilot
     /// run (ADR 32). What was queued stays queued for its next wake.
-    pub async fn drop_limit(&self, id: Uuid) {
+    pub async fn drop_limit(self: &Arc<Self>, id: Uuid) {
+        match self.forward(id, || crate::handle::Call::DropLimit).await {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "dropping a usage limit at the session's owner");
+                return;
+            }
+        }
         let live = self.live(id);
         let mut state = live.state.lock().await;
         if state.limited_until.take().is_some() {

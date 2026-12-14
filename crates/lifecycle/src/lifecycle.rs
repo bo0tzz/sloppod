@@ -423,10 +423,22 @@ pub async fn grants_changed(state: &AppState, id: Uuid, what: &str) {
 /// own `request_grant`.
 pub async fn follow_grants(state: &AppState, id: Uuid) {
     reapply_egress(state, id);
+    state.tool_streams.tools_changed(state, id).await;
+    // The rest needs the session's agent, or tells the UIs following it, which are wherever its owner is (ADR 38).
+    match state.hub.at_owner(id, || Call::FollowGrants).await {
+        Ok(Some(_)) => {}
+        Ok(None) => follow_grants_here(state, id).await,
+        Err(e) => {
+            tracing::warn!(session = %id, error = %e, "telling the session's owner its grants changed; its link reconnecting catches up")
+        }
+    }
+}
+
+/// What [`follow_grants`] has the session's owner do ([`Call::FollowGrants`]).
+pub async fn follow_grants_here(state: &AppState, id: Uuid) {
     crate::link::refresh_git_identities(state, id).await;
     crate::kube::send_config(state, id).await;
     state.hub.retry_launch(id).await;
-    state.tool_streams.tools_changed(state, id).await;
     restart_if_due(state, id).await;
     state.hub.broadcast_session(id).await;
 }
@@ -611,16 +623,15 @@ async fn flush_before_copy(state: &AppState, child: Uuid, parent: Uuid) {
             tracing::warn!(session = %child, error = %e, "reading the volume of a copied workspace");
         }
     }
-    let Some(agent) = state.hub.agent(parent).await else {
-        return;
-    };
     let command = ["sync", "-f", WORKDIR].map(str::to_owned).to_vec();
-    match agent
-        .run(command, Vec::new(), String::new(), FLUSH_TIMEOUT)
-        .await
-    {
-        Ok(_) => tracing::info!(session = %child, %parent, "flushed the workspace to copy"),
-        Err(e) => {
+    let flushed = state
+        .hub
+        .run_in_pod(parent, command, Vec::new(), String::new(), FLUSH_TIMEOUT)
+        .await;
+    match flushed {
+        None => {}
+        Some(Ok(_)) => tracing::info!(session = %child, %parent, "flushed the workspace to copy"),
+        Some(Err(e)) => {
             tracing::warn!(session = %child, %parent, error = %e, "flushing the workspace to copy")
         }
     }

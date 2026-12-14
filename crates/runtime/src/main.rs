@@ -538,11 +538,25 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                every.tick().await;
+                room::say_why(&state).await;
+            }
+        });
+    }
+    let told = room::Told::default();
     jobs::every(
         &state,
         jobs::Job::Room,
         Duration::from_secs(30),
-        |state, lease| async move { room::check(&state, &lease).await },
+        move |state, lease| {
+            let told = told.clone();
+            async move { room::check(&state, &lease, &told).await }
+        },
     );
     jobs::every(
         &state,

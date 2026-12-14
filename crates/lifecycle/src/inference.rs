@@ -133,6 +133,7 @@ async fn run_at_owner(
                 env: env.clone(),
                 input: prompt.to_owned(),
                 timeout_secs: RUN_TIMEOUT.as_secs(),
+                judgement: true,
             })
             .await;
         match forwarded {

@@ -776,9 +776,10 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             state.hub.adopt_agent(session_id, &agent, running).await;
             agent.set_up();
             agent.set_attachable();
-            crate::sealed::deliver(&state, session_id).await;
+            crate::sealed::deliver_here(&state, session_id).await;
             // The grants may have changed while the link was down.
             send_git_identities(&state, &agent, session_id);
+            crate::kube::send_config(&state, session_id).await;
             (None, false)
         }
         None => {
@@ -893,7 +894,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                 state.traces.prepared(session_id, &stages);
                 agent.started_without(missing);
                 agent.set_up();
-                crate::sealed::deliver(&state, session_id).await;
+                crate::sealed::deliver_here(&state, session_id).await;
                 // Not before: the supervisor doesn't hear them while it prepares the pod.
                 if identities_owed {
                     send_git_identities(&state, &agent, session_id);

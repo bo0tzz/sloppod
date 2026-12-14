@@ -92,7 +92,7 @@ pub type Serve = Arc<
 >;
 
 /// Runs calls forwarded here as the runtime does: a UI's requests as `/acp` runs them, parking and waking as the
-/// lifecycle does, and the rest in the hub.
+/// lifecycle does, what follows a grant change or a sealed secret where that needs the agent, and the rest in the hub.
 pub fn serve_state(state: AppState) -> Serve {
     Arc::new(move |session, call| {
         let state = state.clone();
@@ -156,8 +156,31 @@ async fn serve_call(state: &AppState, session: Uuid, call: Call) -> Result<Value
                 })
                 .await
         }
+        Call::FollowGrants => {
+            state.hub.held_for_call(session).await?;
+            state
+                .hub
+                .forwarded(session, || async {
+                    crate::lifecycle::follow_grants_here(state, session).await;
+                    Ok(Value::Null)
+                })
+                .await
+        }
+        Call::DeliverSealed => {
+            state.hub.held_for_call(session).await?;
+            state
+                .hub
+                .forwarded(session, || async {
+                    Ok(Value::Bool(
+                        sloppod_lifecycle::sealed::deliver_here(state, session).await,
+                    ))
+                })
+                .await
+        }
         // A judgement asked on another replica (ADR 26): the utility session was used, for the owner's idle park.
-        call @ Call::Run { .. } => {
+        call @ Call::Run {
+            judgement: true, ..
+        } => {
             state.inference.used(session);
             let ran = state.hub.serve(session, call).await;
             state.inference.used(session);
