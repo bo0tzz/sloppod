@@ -736,8 +736,17 @@ pub struct Live {
     stored: Mutex<StoredLive>,
     /// When the pod's container last ended, as the agent was last told of it ([`Hub::first_told_of_container_end`]).
     container_end_told: StdMutex<Option<DateTime<Utc>>>,
-    /// A wake for news that failed is being tried again ([`Hub::wake_for_news`]), so another failure leaves it to that.
-    news_retry: std::sync::atomic::AtomicBool,
+    /// Whether a wake for news that failed is being tried again.
+    news_retry: StdMutex<NewsRetry>,
+}
+
+/// A session's retrying of a wake for news that failed ([`Hub::wake_for_news`]).
+#[derive(Default)]
+struct NewsRetry {
+    /// A wake is being tried again, so another that fails leaves it to that.
+    running: bool,
+    /// Another wake failed while it tried, so it looks at what's queued again before it stops.
+    failed: bool,
 }
 
 /// A session's workspace-volume reports (#479): one at a time, in the order they came in. Two a session's supervisor
@@ -1505,19 +1514,28 @@ impl Hub {
             };
             tracing::warn!(session = %id, error = %e, "waking a session for news; it stays queued, and is tried again");
             let live = || hub.upgrade().and_then(|hub| hub.existing(id));
-            if live().is_none_or(|live| {
-                live.news_retry
-                    .swap(true, std::sync::atomic::Ordering::AcqRel)
-            }) {
-                return;
-            }
-            let mut wait = NEWS_RETRY_FIRST;
-            loop {
-                tokio::time::sleep(wait).await;
-                wait = (wait * 2).min(NEWS_RETRY_MOST);
+            {
                 let Some(entry) = live() else {
                     return;
                 };
+                let mut retry = entry.news_retry.lock().expect("hub lock");
+                if retry.running {
+                    retry.failed = true;
+                    return;
+                }
+                retry.running = true;
+            }
+            let mut wait = NEWS_RETRY_FIRST;
+            let mut pause = true;
+            loop {
+                if pause {
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(NEWS_RETRY_MOST);
+                }
+                let Some(entry) = live() else {
+                    return;
+                };
+                entry.news_retry.lock().expect("hub lock").failed = false;
                 let why = {
                     let state = entry.state.lock().await;
                     let absent = !state.stopped && state.agent.is_none() && !state.held_for_limit();
@@ -1530,14 +1548,21 @@ impl Hub {
                     }),
                     None => Ok(()),
                 };
-                if woke.is_ok() {
-                    if let Some(entry) = live() {
-                        entry
-                            .news_retry
-                            .store(false, std::sync::atomic::Ordering::Release);
-                    }
-                    return;
+                if woke.is_err() {
+                    pause = true;
+                    continue;
                 }
+                let Some(entry) = live() else {
+                    return;
+                };
+                let mut retry = entry.news_retry.lock().expect("hub lock");
+                // Another wake failed meanwhile, for news this one may not have woken it for: look again now.
+                if std::mem::take(&mut retry.failed) {
+                    pause = false;
+                    continue;
+                }
+                retry.running = false;
+                return;
             }
         });
     }

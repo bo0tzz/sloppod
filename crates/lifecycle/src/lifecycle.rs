@@ -1303,18 +1303,16 @@ async fn wake_as(
     }
     let news = matches!(by, By::News | By::OwnWork);
     let requested = chrono::Utc::now();
-    // An archived one is resumed by the owner or a message, not by news (ADR 25); the news waits for then. A preview
-    // wakes none whose archiving was even asked for: archiving ends its logins. Decided
-    // on the row under the transition lock, so an archive that begins after `session` was read holds it back too.
+    // An archived one, or one whose archiving was even asked for, is resumed by the owner or a message, not by news or a
+    // preview (ADR 25): the news waits for then, and archiving ends a preview's logins. Decided on the row under the
+    // transition lock, so an archive that begins after `session` was read holds it back too.
     let woke = std::sync::atomic::AtomicBool::new(false);
     let may = |current: &db::SessionRow| {
         let archived = current.archived_for_news();
         let may = match by {
             By::Hand => true,
             By::News | By::OwnWork => !archived,
-            By::Preview => {
-                !archived && current.archive_requested_at.is_none() && current.deleted_at.is_none()
-            }
+            By::Preview => !archived && current.deleted_at.is_none(),
         };
         if !may {
             tracing::info!(session = %current.id, why, "not waking an archived session");
@@ -3099,5 +3097,18 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(first_wakes, 5);
+    }
+
+    /// News doesn't wake a session its owner asked to have archived (ADR 25), which the archive asks for before it
+    /// parks the session, so news waiting for its agent doesn't wake it once it's parked, which would clear the request.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn news_doesnt_wake_a_session_its_owner_asked_to_archive(db: sqlx::PgPool) {
+        let id = sloppod_db::test_util::session(&db, "dev").await;
+        let row = async || crate::db::get_session(&db, id).await.unwrap().unwrap();
+        assert!(!crate::db::archived_for_news(&db, id).await.unwrap());
+        assert!(!row().await.archived_for_news());
+        crate::db::request_archive(&db, id).await.unwrap();
+        assert!(crate::db::archived_for_news(&db, id).await.unwrap());
+        assert!(row().await.archived_for_news());
     }
 }

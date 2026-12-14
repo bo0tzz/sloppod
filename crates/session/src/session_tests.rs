@@ -5292,6 +5292,58 @@ async fn a_wake_for_news_that_fails_is_tried_again_with_backoff_until_it_wakes()
     );
 }
 
+/// A waker that sends each call, with what it's for, and waits for the test to say how it went.
+type Answered = (WakeFor, tokio::sync::oneshot::Sender<anyhow::Result<()>>);
+
+fn answered_wakes(hub: &Hub) -> mpsc::UnboundedReceiver<Answered> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    hub.set_waker(Arc::new(move |_, why| {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let _ = tx.send((why, answer));
+        Box::pin(async move { answered.await.unwrap_or(Ok(())) })
+    }));
+    rx
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wake_that_fails_while_one_is_tried_again_is_looked_at_before_that_stops() {
+    let h = Harness::starting().await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    let mut tried = answered_wakes(&h.hub);
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    let (why, answer) = tried.recv().await.unwrap();
+    assert_eq!(why, WakeFor::News);
+    answer
+        .send(Err(anyhow::anyhow!("no room for its pod")))
+        .unwrap();
+    let (why, retried) = tried.recv().await.unwrap();
+    assert_eq!(why, WakeFor::News);
+    // While that's tried, news about its own work comes, and its wake fails.
+    h.hub
+        .notify_own_work(h.id, "sloppod: o/r#7 conflicts with its base.".into())
+        .await;
+    let (why, answer) = tried.recv().await.unwrap();
+    assert_eq!(why, WakeFor::OwnWork);
+    answer
+        .send(Err(anyhow::anyhow!("no room for its pod")))
+        .unwrap();
+    // The retry comes to nothing, as for a session held after its autopilot run, which other news doesn't wake.
+    retried.send(Ok(())).unwrap();
+    let (why, answer) = tried.recv().await.unwrap();
+    assert_eq!(
+        why,
+        WakeFor::OwnWork,
+        "tried again at once, for its own work"
+    );
+    answer.send(Ok(())).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3600), tried.recv())
+            .await
+            .is_err(),
+        "woken: not tried again"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_failed_wake_for_news_is_not_tried_again_once_the_agent_is_back() {
     let h = Harness::starting().await;
@@ -5323,12 +5375,23 @@ async fn news_to_act_on_that_came_as_it_parked_wakes_it_once_parked() {
         "only information: nothing to wake it for"
     );
 
-    // Its agent's start not finished, the news waits for it; the session isn't parked yet, so that wake does nothing.
-    let h = Harness::starting().await;
+    // Told once parking has taken its agent, and before the parked phase is saved, the news finds the session neither
+    // up nor parked: the wake it asks for comes to nothing, as `lifecycle::wake_queued` reads the phase first.
+    let h = Harness::ready().await;
     let mut woken = wakes(&h.hub);
+    *h.store.gate_phase.lock().unwrap() = Some(Phase::Parked);
+    let parking = tokio::spawn({
+        let hub = h.hub.clone();
+        let id = h.id;
+        async move { hub.park(id, || async { Ok(()) }).await }
+    });
+    h.store.phase_started.notified().await;
     h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
     assert_eq!(woken.recv().await, Some((h.id, WakeFor::News)));
-    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    *h.store.gate_phase.lock().unwrap() = None;
+    h.store.phases_released.notify_one();
+    parking.await.unwrap().unwrap();
+    // Parked, it's woken for it again.
     assert_eq!(woken.recv().await, Some((h.id, WakeFor::News)));
 }
 

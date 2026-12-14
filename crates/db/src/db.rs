@@ -545,10 +545,12 @@ pub struct LiveFields {
 }
 
 impl SessionRow {
-    /// Archived or being archived, so news doesn't wake it (ADR 25); [`archived_for_news`] reads the same from the
+    /// Archived, being archived or asked to be, so news doesn't wake it (ADR 25); [`archived_for_news`] reads the same from the
     /// database.
     pub fn archived_for_news(&self) -> bool {
-        self.archived_at.is_some() || self.archive_started_at.is_some()
+        self.archived_at.is_some()
+            || self.archive_started_at.is_some()
+            || self.archive_requested_at.is_some()
     }
 
     /// A fresh session as the tests need it.
@@ -1178,11 +1180,12 @@ pub async fn session_pull_watches(
         .await
 }
 
-/// Whether a session is archived or being archived, so news doesn't wake it (ADR 25): the test the runtime's wake for
+/// Whether a session is archived, being archived or asked to be, so news doesn't wake it (ADR 25): the test the runtime's wake for
 /// news makes (`lifecycle::wake_as`). False for one that doesn't exist.
 pub async fn archived_for_news(db: impl sqlx::PgExecutor<'_>, id: Uuid) -> sqlx::Result<bool> {
     Ok(sqlx::query_scalar(
-        "select archived_at is not null or archive_started_at is not null from sessions where id = $1",
+        "select archived_at is not null or archive_started_at is not null or archive_requested_at is not null \
+         from sessions where id = $1",
     )
     .bind(id)
     .fetch_optional(db)

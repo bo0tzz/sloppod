@@ -1273,10 +1273,12 @@ async fn archive_session(
         ));
     }
     if session.archived_at.is_none() {
-        lifecycle::park(&state, &session, "archive")
-            .await
-            .map_err(park_error)?;
+        // Asked for before it's parked, so news waiting for its agent doesn't wake it once it is.
         db::request_archive(&state.db, id).await?;
+        if let Err(e) = lifecycle::park(&state, &session, "archive").await {
+            db::set_unarchived(&state.db, id).await?;
+            return Err(park_error(e));
+        }
         crate::waits::end_all(&state, id, "archived", "the user archived the session").await;
     }
     let session = db::get_session(&state.db, id)
