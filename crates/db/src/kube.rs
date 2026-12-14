@@ -202,7 +202,7 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn standing_approvals_of_kube_in_any_case_go(db: PgPool) {
         use sqlx::migrate::Migrate;
-        const ANY_CASE: i64 = 20261214115102;
+        const ANY_CASE: i64 = 20261214130346;
         let mut conn = db.acquire().await.unwrap();
         conn.ensure_migrations_table("_sqlx_migrations")
             .await

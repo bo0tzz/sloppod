@@ -251,7 +251,7 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   The previous release still has the renamed definitions.
   A grant of the new built-in `branch` finds no definition of that name there (not tried).
   `20261214100311_kube_builtin` does the same for `kube`: an owner's own capability named `kube` becomes `kube-<the start of its id>`, with its grants, grant requests, their standing approvals and autopilot's starting grants, and leftover standing approvals and grants of `kube` that no definition owns are deleted.
-  `20261214115102_kube_approvals_any_case` deletes every standing approval of requests for `kube` in any case, since approvals match without regard to case: those `Kube` or `KUBE` left by the first, and those an owner made for the built-in `kube` on a release that ran #898 without it.
+  `20261214130346_kube_approvals_any_case` deletes every standing approval of requests for `kube` in any case, since approvals match without regard to case: those `Kube` or `KUBE` left by the first, and those an owner made for the built-in `kube` on a release that ran #898 without it.
   The owner approves again what they still want approved.
   A rollback keeps the new names, which the previous release reads as the owner's own capabilities, and the deleted rows stay gone.
   A grant of the built-in `kube` finds no definition of that name there: its RoleBindings stay until the release is rolled forward again, but its session loses the API server once the previous release rewrites its policy without the redirect (not tried).
@@ -799,6 +799,7 @@ Graph autopilot ([#543](https://github.com/bo0tzz/sloppod/issues/543)) reads the
 A run on a Claude account can't start without one, and starts nothing new while it fails (`docs/api.md`, Autopilot).
 It also reads a week of them to estimate what a run it suggests before an account's weekly reset could spend; without a query API it suggests none.
 Work items' costs and estimates ([ADR 37](adr/0037-cost-estimates.md)) come from the same counter: the runtime reads what each session linked to an item spent once it has gone quiet, a few sessions a minute, and keeps it, so it no longer depends on the store's retention; without a query API there are none.
+After the upgrade to the release that leaves endpoint models out, the runtime reads every session again from its start, a few a minute, into a table of its own (`session_costs`; the release before keeps `session_spend`, so a rollback and its return don't mix the two): until its sessions are read, an item shows no cost, and a session whose start the store no longer has leaves its items uncosted.
 A session that started before the store's earliest data, or within 30 minutes of it, leaves its items without a cost.
 The runtime reads the gauges back by name either as exported (`sloppod.quota.utilization`, label `sloppod.credential.id`) or as converted to Prometheus' naming (`sloppod_quota_utilization_ratio`, `sloppod_credential_id`, as VictoriaMetrics' `-opentelemetry.usePrometheusNaming` has it), so either setting works.
 
@@ -963,6 +964,7 @@ The Spend by work item panel counts each export once under its whole label, so a
 Work items' costs (ADR 37) don't depend on the labels: they count each linked session's whole spend, from before its link too, split evenly between the items it was ever linked to.
 Cost is Claude Code's own estimate at API prices, sessions on a subscription included; Codex reports none.
 Claude Code prices every model at Anthropic's rates, endpoint models too, so the dashboards and the alert below count it for Claude models only (`sloppod.model!~"endpoint:.*"`); where the endpoint is LiteLLM, what it says an endpoint session spent shows on the session in the UI.
+Work items' costs (`docs/api.md`, "Work") leave the same series out and take what LiteLLM recorded for an endpoint session instead.
 
 The queries are MetricsQL on the names as sent (`sloppod.events{event.name="…"}`, `claude_code.cost.usage`), which is how VictoriaMetrics keeps OTLP metrics unless it's told otherwise: leave `-opentelemetry.usePrometheusNaming` and `-usePromCompatibleNaming` off.
 Claude Code exports its counters as deltas (`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`, its default), which VictoriaMetrics (v1.132 or later) keeps as they come, so the dashboards add them up with `sum_over_time` over `sloppod.temporality="delta"`; don't turn on deduplication or downsampling for them, which loses points.

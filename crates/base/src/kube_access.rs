@@ -598,7 +598,8 @@ pub struct Checked {
 
 impl Checked {
     /// Whether a person has to approve this grant on its own (ADR 2): it writes outside a namespace the runtime made
-    /// for the session (none yet), or crosses a sensitive namespace. No standing approval covers it, and it runs out.
+    /// for the session (none yet), crosses a sensitive namespace, or has warnings. No standing approval covers it; one
+    /// that writes must also run out.
     pub fn one_at_a_time(&self) -> bool {
         self.writes || self.sensitive || !self.warnings.is_empty()
     }
