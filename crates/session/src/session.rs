@@ -479,6 +479,10 @@ enum Taking {
 /// How far past the deadline a step of a hand-off under way may run ([`Hub::hand_off_all`]).
 const HAND_OFF_STEP: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long a call that needs the agent waits for a hand-off under way to finish ([`Hub::wait_out_redirect`]): the
+/// link's end, its turns settling, and the steps after.
+const REDIRECT_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
+
 /// What came of handing one session off.
 enum HandOff {
     Handed,
@@ -627,6 +631,12 @@ impl LiveState {
     /// the hub hears it's gone. A closed link's turns didn't end; their answers were dropped.
     fn ends_on(&self, agent: &Arc<AgentConn>) -> bool {
         self.runs_on(agent) && !agent.is_closed()
+    }
+
+    /// Whether a turn is sent on `agent`: one it ends on, and not redirected, which sends nothing more. A turn not sent
+    /// goes back to the queue, for the session's next owner (ADR 38).
+    fn sends_on(&self, agent: &Arc<AgentConn>) -> bool {
+        self.ends_on(agent) && !agent.redirected()
     }
 
     /// Whether nothing starts a turn by itself: the session waits for its usage limit, or one is being worked out.
@@ -2421,6 +2431,31 @@ impl Hub {
         live.events.lock().expect("hub lock").take();
     }
 
+    /// Waits out session `id`'s hand-off if its agent here was redirected ([`Hub::hand_off_all`]), which takes a few
+    /// seconds at most: the link sends nothing more, so a call that needs the agent finds the session's next owner
+    /// once it's over, rather than being dropped here. At once for any other session.
+    pub async fn wait_out_redirect(&self, id: Uuid) {
+        let Some(live) = self.existing(id) else {
+            return;
+        };
+        let redirected = live
+            .state
+            .lock()
+            .await
+            .agent
+            .as_ref()
+            .is_some_and(|a| a.redirected());
+        if !redirected {
+            return;
+        }
+        let _ = tokio::time::timeout(REDIRECT_WAIT, async {
+            while self.holds(id).await {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    }
+
     /// The sessions that changed, as they do, whoever owns them.
     pub fn changed_sessions(&self) -> broadcast::Receiver<Uuid> {
         self.touched.subscribe()
@@ -4208,7 +4243,13 @@ impl Hub {
             "permission request answered"
         );
         match permission.asker {
-            Asker::Agent { request_id, agent } => agent.respond(request_id, result),
+            Asker::Agent { request_id, agent } => {
+                // Its supervisor still has the request waiting, and reports it to the next link, which asks again: the
+                // link went, or was redirected as this replica hands the session off.
+                if !agent.respond(request_id, result) {
+                    tracing::info!(session = %id, permission = pid, "the answer didn't reach the agent; it's asked again once the agent links");
+                }
+            }
             Asker::Tool { key, questions } => {
                 let answer = result.unwrap_or_else(|_| json!({"action": "cancel"}));
                 // The notice is kept until it reaches the agent, so the question can go once that's stored. If it
@@ -4591,7 +4632,7 @@ impl Hub {
             if held.is_some() && state.cancel_unsent == held {
                 state.cancel_unsent = None;
                 Err(true)
-            } else if state.ends_on(agent) {
+            } else if state.sends_on(agent) {
                 let mut params = json!({"sessionId": agent_session_id, "prompt": prompt});
                 // Where ACP reserves it, for an agent that puts its work under the runtime's trace.
                 if let Some(traceparent) = trace.send() {
@@ -5757,7 +5798,9 @@ impl Hub {
 
     /// Cancels the running turn; `by` says who did, for the log.
     pub async fn cancel(self: &Arc<Self>, id: Uuid, by: &str) {
-        // A cancel that can't reach the session's owner is made here, where it does nothing worse than nothing.
+        // A cancel that can't reach the session's owner is made here, where it does nothing worse than nothing. One made
+        // as this replica hands the session off goes to the next owner once it has.
+        self.wait_out_redirect(id).await;
         match self
             .forward(id, || crate::handle::Call::Cancel { by: by.to_owned() })
             .await
