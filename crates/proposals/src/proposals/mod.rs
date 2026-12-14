@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use sloppod_contracts::{
-    Error, Followed, ProposalKind, RepoGrant, Result, SessionContext, operation,
+    Error, Followed, ProposalKind, Repinned, RepoGrant, Result, SessionContext, operation,
 };
 use sloppod_protocol::api::{Proposal, ProposalStatus, ReviewPolicy};
 use tracing::Instrument;
@@ -342,7 +342,8 @@ pub async fn moved_during_round(
 
 /// A proposal of a branch, prepared again on where its branch is now once its author pushed to it: approved as it was,
 /// it would fail to open. Asked of one that's pending, and of one in review as its verdict comes in; one with changes
-/// requested is left to its author's `request_review`, which pins it again anyway.
+/// requested is left to its author's `request_review`, which pins it again anyway. One that can't be pinned as its
+/// branches are now, for its author to fix (`Repinned::Held`), comes back held, on its old pins.
 pub async fn pushed_to(
     kind: &dyn ProposalKind,
     session: &SessionContext,
@@ -354,7 +355,26 @@ pub async fn pushed_to(
     if !acts_as_proposed(kind, session, payload) {
         return Ok(None);
     }
-    let prepared = prepared(kind, session, payload.clone()).await?;
+    let span = crate::github::acting_span(&session.session_id, None);
+    let prepared = match kind
+        .prepare_again(session, payload.clone())
+        .instrument(span)
+        .await?
+    {
+        Repinned::Pinned(prepared) => acting_as(kind, session, prepared),
+        Repinned::Held(why) => {
+            return Ok(Some((
+                payload.clone(),
+                Followed {
+                    payload: payload.clone(),
+                    note: why.clone(),
+                    same_change: false,
+                    conflict: None,
+                    held: Some(why),
+                },
+            )));
+        }
+    };
     if prepared == *payload {
         return Ok(None);
     }
@@ -3106,6 +3126,16 @@ mod tests {
         async fn prepare(&self, _: &SessionContext, arguments: Value) -> Result<Value> {
             Ok(json!({"title": arguments["title"], "head_sha": *self.tip.lock().unwrap()}))
         }
+        async fn prepare_again(
+            &self,
+            session: &SessionContext,
+            payload: Value,
+        ) -> Result<Repinned> {
+            if *self.tip.lock().unwrap() == "emptied" {
+                return Ok(Repinned::Held("`sloppod/a` has nothing left".into()));
+            }
+            Ok(Repinned::Pinned(self.prepare(session, payload).await?))
+        }
         async fn detail(&self, _: &SessionContext, _: &Value) -> Result<Value> {
             Ok(json!({}))
         }
@@ -3178,5 +3208,28 @@ mod tests {
                 .is_none(),
             "what isn't outward is carried out once reviewed, not shown to anyone"
         );
+    }
+
+    #[tokio::test]
+    async fn a_proposal_that_cannot_be_pinned_again_is_held_on_what_it_was() {
+        let kind = OnBranch {
+            tip: std::sync::Mutex::new("emptied"),
+            outward: true,
+        };
+        let session = session(&[]);
+        let proposed = json!({"title": "Fix", "head_sha": "aaaaaaaaaa"});
+        let (payload, followed) = pushed_to(&kind, &session, &proposed)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload, proposed);
+        assert_eq!(
+            followed.held.as_deref(),
+            Some("`sloppod/a` has nothing left")
+        );
+        assert!(matches!(
+            moved_during_round(&kind, &session, &proposed).await.unwrap(),
+            MovedDuringRound::Moved(why) if why == "`sloppod/a` has nothing left"
+        ));
     }
 }
