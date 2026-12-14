@@ -433,6 +433,12 @@ async fn main() -> anyhow::Result<()> {
     }
 
     reconcile(&state).await;
+    // Each session's RBAC bindings follow its live grants, and every grant of a level whose rules changed is suspended
+    // (ADR 2, 11).
+    if state.kube_access.settings.enabled() {
+        sloppod_lifecycle::kube::follow_levels(&state);
+        sloppod_lifecycle::kube::reconcile_all(&state).await;
+    }
     {
         let state = state.clone();
         tokio::spawn(async move {
@@ -776,7 +782,27 @@ async fn install_listener(state: &AppState, lease: &jobs::Lease) -> anyhow::Resu
         Ok(Err(e)) => tracing::warn!(error = %format!("{e:#}"), "writing the egress canary"),
         Err(_) => tracing::warn!("writing the egress canary timed out"),
     }
+    if state.kube_access.settings.enabled() {
+        install_kube(state)
+            .await
+            .context("writing the kube listeners' shared config")?;
+    }
     Ok(true)
+}
+
+/// Writes the kube listeners' shared config (ADR 11, 2026-12-10): a certificate for the `kubernetes` Service's names
+/// and ClusterIP, and the API server's upstream, checked against the cluster's CA as the runtime's own pod has it.
+async fn install_kube(state: &AppState) -> anyhow::Result<()> {
+    const CLUSTER_CA: &str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
+    let ca = tokio::fs::read_to_string(CLUSTER_CA)
+        .await
+        .with_context(|| format!("reading the cluster's CA from {CLUSTER_CA}"))?;
+    let cluster_ip = std::env::var("KUBERNETES_SERVICE_HOST").unwrap_or_default();
+    let hosts = sloppod_enforcer::kube_hosts(&cluster_ip, &state.config.cluster_domain);
+    tokio::time::timeout(LISTENER_WRITE, state.cilium.install_kube(&hosts, &ca))
+        .await
+        .context("writing it timed out")??;
+    Ok(())
 }
 
 /// How long writing the shared listener may hold its job's lease against a takeover.

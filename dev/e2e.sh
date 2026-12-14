@@ -207,6 +207,50 @@ if grep -q "reading the listeners' access log" <<<"$runtime_log"; then
   fail "the runtime couldn't read the listeners' access log"
 fi
 
+step "a kube grant reaches its namespace and runs exec there, but not another namespace"
+# dev/values.yaml offers `e2e-kube` (deploy.sh makes it) at the chart's levels. The session image has no kubectl, so
+# the session is given this one; it finds the API server through the kubeconfig its supervisor writes, or the in-cluster
+# files every session pod has (the agent's link may be on the other replica, which sends the kubeconfig as it relaunches).
+kn() { kubectl --context "$ctx" -n e2e-kube "$@"; }
+kn delete pod e2e-target --ignore-not-found --wait >/dev/null
+kn run e2e-target --image=ghcr.io/bo0tzz/sloppod-session:dev --image-pull-policy=Never --restart=Never \
+  --command -- sleep infinity >/dev/null
+kn wait pod/e2e-target --for=condition=Ready --timeout=120s >/dev/null
+pod=$(k get pod -l "sloppod.dev/session=$id" -o jsonpath='{.items[0].metadata.name}')
+k exec -i "$pod" -- sh -c 'cat > "$HOME/kubectl" && chmod +x "$HOME/kubectl"' <"$(command -v kubectl)"
+ctl wait "$id" --timeout 120
+kube=$(post "sessions/$id/grants" '{"capability": "kube", "params": {"level": "write", "namespaces": ["e2e-kube"]}}' |
+  jq -r '.grants[] | select(.capability == "kube") | .id')
+[[ -n $kube ]] || fail "the kube grant wasn't made"
+until_ok "kn get rolebinding -l sloppod.dev/session=$id -o name | grep -q ." 60 || fail "the grant wasn't bound"
+# The listener comes with the session's egress, a moment after the grant.
+kube_get='for i in $(seq 20); do ~/kubectl -n e2e-kube get pod e2e-target -o name --request-timeout=10s && break; sleep 3; done'
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'kube {result}' "$(bash_tool "$kube_get")")" --allow)
+echo "$out" | tail -3
+grep -q 'pod/e2e-target' <<<"$out" || fail "the grant didn't reach its namespace"
+ctl wait "$id" --timeout 120
+kube_exec='~/kubectl -n e2e-kube exec e2e-target -- sh -c "echo e2e-exec-\$((40 + 2))" 2>&1'
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'exec {result}' "$(bash_tool "$kube_exec")")" --allow)
+echo "$out" | tail -3
+grep -q 'e2e-exec-42' <<<"$out" || fail "exec under the write grant didn't run"
+ctl wait "$id" --timeout 120
+kube_denied='~/kubectl -n kube-system get pods --request-timeout=10s 2>&1; echo " exit=$?"'
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'denied {result}' "$(bash_tool "$kube_denied")")" --allow)
+echo "$out" | tail -3
+! grep -q 'coredns' <<<"$out" || fail "the grant reached a namespace it doesn't name"
+grep -Eq "Forbidden|none of this session's Kubernetes grants" <<<"$out" || fail "the other namespace wasn't refused"
+
+step "revoking the kube grant cuts its access and deletes its bindings"
+ctl wait "$id" --timeout 120
+curl -fsS -X DELETE "$api/sessions/$id/grants/$kube" >/dev/null
+kube_after='~/kubectl -n e2e-kube get pod e2e-target -o name --request-timeout=10s 2>&1; echo " exit=$?"'
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'revoked {result}' "$(bash_tool "$kube_after")")" --allow)
+echo "$out" | tail -3
+! grep -q 'pod/e2e-target' <<<"$out" && ! grep -q 'exit=0' <<<"$out" || fail "the revoked grant still reached the API"
+until_ok "! kn get rolebinding -l sloppod.dev/session=$id -o name | grep -q ." 60 || fail "the binding outlived the grant"
+until_ok "! k get serviceaccount sloppod-session-$id >/dev/null 2>&1" 60 || fail "the session's ServiceAccount outlived its last grant"
+kn delete pod e2e-target --ignore-not-found --wait=false >/dev/null
+
 step "a proposal is made and decided"
 ctl wait "$id" --timeout 120
 tools=$(jq -nc --arg item "$item" '[["propose_work_plan", {changes: [{item: $item, action: "drop"}], reason: "e2e"}]]')

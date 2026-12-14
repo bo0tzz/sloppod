@@ -13,6 +13,7 @@ use crate::{AppState, db, events, sent_links};
 
 mod access_log;
 mod ext_authz;
+mod kube;
 pub mod telemetry;
 
 use access_log::{
@@ -214,6 +215,18 @@ impl Authorizer {
             .iter()
             .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
             .collect();
+        // The session's kube listener, which names itself so: the API server, with the session's own token.
+        if kube_listener(&check) {
+            let (decision, verdict) =
+                kube::decide(&self.state, &session, &http.method, &http.path, &headers).await;
+            return Checked {
+                response: respond(decision),
+                decided: Decided::new(verdict, "kube"),
+                session: Some(session_id),
+                of: Some(of(&session)),
+                host,
+            };
+        }
         let body_truncated = headers
             .get("x-envoy-auth-partial-body")
             .is_some_and(|v| v == "true");
@@ -232,20 +245,7 @@ impl Authorizer {
         };
         let (decision, decided) =
             decide_by(&self.state, &session, &request, destination(&check)).await;
-        let response = match decision {
-            Decision::Allow {
-                set_headers,
-                remove_headers,
-            } => {
-                let (set_headers, remove_headers) = header_ops(set_headers, remove_headers);
-                allow(set_headers, remove_headers)
-            }
-            Decision::Deny {
-                status,
-                message,
-                content_type,
-            } => deny_with(status, &message, content_type.as_deref()),
-        };
+        let response = respond(decision);
         Checked {
             response,
             decided,
@@ -256,6 +256,33 @@ impl Authorizer {
     }
 }
 
+/// The answer Envoy gets for a decision.
+fn respond(decision: Decision) -> CheckResponse {
+    match decision {
+        Decision::Allow {
+            set_headers,
+            remove_headers,
+        } => {
+            let (set_headers, remove_headers) = header_ops(set_headers, remove_headers);
+            allow(set_headers, remove_headers)
+        }
+        Decision::Deny {
+            status,
+            message,
+            content_type,
+        } => deny_with(status, &message, content_type.as_deref()),
+    }
+}
+
+/// Whether `check` came through a session's kube listener, which says so itself (Cilium picks it from the session's
+/// own policy, so the pod can't).
+fn kube_listener(check: &CheckRequest) -> bool {
+    check
+        .attributes
+        .as_ref()
+        .and_then(|a| a.context_extensions.get("kube"))
+        .is_some_and(|kube| kube == "true")
+}
 /// The session `check`'s listener names.
 fn named_session(check: &CheckRequest) -> Option<&str> {
     check

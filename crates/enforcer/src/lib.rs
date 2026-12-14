@@ -607,6 +607,28 @@ impl Enforcer for Cilium {
         };
         // The listener first, so the policy that redirects to it never points at nothing.
         self.patch_listener(id, &listener(owner.as_deref())).await?;
+        let kube = |owner: Option<&str>| {
+            let mut config = kube_config(&self.namespace, id);
+            if let Some(uid) = owner {
+                config["metadata"]["ownerReferences"] = json!([{
+                    "apiVersion": "cilium.io/v2",
+                    "kind": "CiliumNetworkPolicy",
+                    "name": policy_name(id),
+                    "uid": uid,
+                }]);
+            }
+            config
+        };
+        if egress.kube {
+            self.envoy_configs
+                .patch(
+                    &kube_listener_name(id),
+                    &PatchParams::apply("sloppod").force(),
+                    &Patch::Apply(&kube(owner.as_deref())),
+                )
+                .await
+                .map_err(err)?;
+        }
         let fqdns = |hosts: &[String]| hosts.iter().map(|h| fqdn_selector(h)).collect::<Vec<_>>();
         let mut rules = vec![
             json!({
@@ -622,6 +644,9 @@ impl Enforcer for Cilium {
                 }],
             }),
         ];
+        if egress.kube {
+            rules.push(kube_rule(id));
+        }
         if !egress.direct_hosts.is_empty() {
             rules.push(json!({
                 "toFQDNs": fqdns(&egress.direct_hosts),
@@ -635,6 +660,20 @@ impl Enforcer for Cilium {
         if applied.is_some() && applied != owner {
             self.patch_listener(id, &listener(applied.as_deref()))
                 .await?;
+            if egress.kube {
+                self.envoy_configs
+                    .patch(
+                        &kube_listener_name(id),
+                        &PatchParams::apply("sloppod").force(),
+                        &Patch::Apply(&kube(applied.as_deref())),
+                    )
+                    .await
+                    .map_err(err)?;
+            }
+        }
+        // After the policy stopped redirecting to it.
+        if !egress.kube {
+            self.delete_kube(id).await?;
         }
         Ok(())
     }
@@ -649,6 +688,7 @@ impl Enforcer for Cilium {
             self.runtime_port,
         );
         self.patch_policy(session_id, fence).await?;
+        self.delete_kube(session_id).await?;
         gone_or_deleted(
             self.envoy_configs
                 .delete(&listener_name(session_id), &DeleteParams::default())
@@ -663,11 +703,16 @@ impl Enforcer for Cilium {
                 .delete(&policy_name(session_id), &DeleteParams::default())
                 .await,
         )?;
+        self.delete_kube(session_id).await?;
         gone_or_deleted(
             self.envoy_configs
                 .delete(&listener_name(session_id), &DeleteParams::default())
                 .await,
         )
+    }
+
+    async fn cut_kube(&self, session_id: &str) -> Result<()> {
+        self.delete_kube(session_id).await
     }
 
     async fn in_force(&self) -> Result<Option<Vec<String>>> {
@@ -735,6 +780,179 @@ impl Enforcer for Cilium {
     }
 }
 
+/// The kube listener's shared parts (ADR 11, 2026-12-10): its certificate, for the `kubernetes` Service's names and
+/// ClusterIP, and the upstream cluster that re-originates TLS to the API server, checked against the cluster's CA. In
+/// a CiliumEnvoyConfig of their own, so the web listener's shared config is left as it is.
+const KUBE_SHARED: &str = "sloppod-kube";
+const KUBE_CERT: &str = "sloppod-kube-cert";
+const KUBE_UPSTREAM: &str = "sloppod-kube-upstream";
+
+/// The name the API server's certificate is checked for, and the SNI it's sent.
+const KUBE_SERVER_NAME: &str = "kubernetes.default.svc";
+
+/// The API server's ports a session's policy redirects to its kube listener: the `kubernetes` Service's, and the
+/// endpoints' on most clusters. A connection to a node's own address lands on the listener too.
+const KUBE_PORTS: [&str; 2] = ["443", "6443"];
+
+/// A session's kube listener, and the CiliumEnvoyConfig it's alone in.
+pub fn kube_listener_name(session_id: &str) -> String {
+    format!("sloppod-kube-{session_id}")
+}
+
+/// The names (and address) the kube listener's certificate covers: how a client in the pod reaches the API server.
+pub fn kube_hosts(cluster_ip: &str, cluster_domain: &str) -> Vec<String> {
+    let mut hosts: Vec<String> = ["kubernetes", "kubernetes.default", KUBE_SERVER_NAME]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    hosts.push(format!("{KUBE_SERVER_NAME}.{cluster_domain}"));
+    if !cluster_ip.is_empty() {
+        hosts.push(cluster_ip.to_owned());
+    }
+    hosts
+}
+
+/// The kube listener's connection manager: a session's, but carrying `exec`'s and `port-forward`'s upgrades, idle for
+/// up to an hour (past the API server's own watch timeout, so it's what ends a watch), with no request body for the
+/// authorizer, to the API server's upstream, and naming the session's kube listener to the authorizer.
+fn kube_connection_manager(namespace: &str, session_id: &str) -> Value {
+    let mut manager = connection_manager(namespace, session_id);
+    manager["stat_prefix"] = json!(kube_listener_name(session_id));
+    manager["stream_idle_timeout"] = json!("3600s");
+    manager["upgrade_configs"] =
+        json!([{"upgrade_type": "websocket"}, {"upgrade_type": "spdy/3.1"}]);
+    manager["route_config"]["name"] = json!(kube_listener_name(session_id));
+    let host = &mut manager["route_config"]["virtual_hosts"][0];
+    host["routes"][0]["route"]["cluster"] =
+        json!(format!("{namespace}/{KUBE_SHARED}/{KUBE_UPSTREAM}"));
+    host["typed_per_filter_config"]["envoy.filters.http.ext_authz"]["check_settings"]["context_extensions"]
+        ["kube"] = json!("true");
+    if let Some(filter) = manager["http_filters"][0]["typed_config"].as_object_mut() {
+        filter.remove("with_request_body");
+    }
+    manager
+}
+
+/// A session's kube listener, in a CiliumEnvoyConfig of its own: deleting it stops the session's open streams to the
+/// API server without touching its web listener (ADR 11).
+fn kube_config(namespace: &str, session_id: &str) -> Value {
+    json!({
+        "apiVersion": "cilium.io/v2",
+        "kind": "CiliumEnvoyConfig",
+        "metadata": {
+            "name": kube_listener_name(session_id),
+            "labels": {"sloppod.dev/session": session_id, "sloppod.dev/kube": "true"},
+            "annotations": {"cec.cilium.io/use-original-source-address": "false"},
+        },
+        "spec": {"resources": [{
+            "@type": "type.googleapis.com/envoy.config.listener.v3.Listener",
+            "name": kube_listener_name(session_id),
+            "filter_chains": [{
+                "filters": [{
+                    "name": "envoy.filters.network.http_connection_manager",
+                    "typed_config": kube_connection_manager(namespace, session_id),
+                }],
+                "transport_socket": {
+                    "name": "envoy.transport_sockets.tls",
+                    "typed_config": {
+                        "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext",
+                        "common_tls_context": {
+                            "alpn_protocols": ["http/1.1"],
+                            "tls_certificate_sds_secret_configs": [{"name": format!("{namespace}/{KUBE_SHARED}/{KUBE_CERT}")}],
+                        },
+                    },
+                },
+            }],
+        }]},
+    })
+}
+
+/// The kube listeners' shared config: their certificate (cert, key PEM) and the API server's upstream, trusted by
+/// `cluster_ca` (PEM).
+fn kube_shared_config(cert: &str, key: &str, cluster_ca: &str) -> Value {
+    let mut secret = certificate_secret(cert, key);
+    secret["name"] = json!(KUBE_CERT);
+    json!({
+        "apiVersion": "cilium.io/v2",
+        "kind": "CiliumEnvoyConfig",
+        "metadata": {
+            "name": KUBE_SHARED,
+            "annotations": {"cec.cilium.io/use-original-source-address": "false"},
+        },
+        "spec": {"resources": [
+            secret,
+            {
+                "@type": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+                "name": KUBE_UPSTREAM,
+                "type": "ORIGINAL_DST",
+                "connect_timeout": "10s",
+                "lb_policy": "CLUSTER_PROVIDED",
+                "typed_extension_protocol_options": {
+                    "envoy.extensions.upstreams.http.v3.HttpProtocolOptions": {
+                        "@type": "type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions",
+                        "explicit_http_config": {"http_protocol_options": {}},
+                    },
+                },
+                "transport_socket": {
+                    "name": "envoy.transport_sockets.tls",
+                    "typed_config": {
+                        "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
+                        "sni": KUBE_SERVER_NAME,
+                        "common_tls_context": {"validation_context": {
+                            "trusted_ca": {"inline_string": cluster_ca},
+                            "match_typed_subject_alt_names": [
+                                {"san_type": "DNS", "matcher": {"exact": KUBE_SERVER_NAME}},
+                            ],
+                        }},
+                    },
+                },
+            },
+        ]},
+    })
+}
+
+/// A session's policy rule sending the API server to its kube listener.
+fn kube_rule(session_id: &str) -> Value {
+    let ports: Vec<Value> = KUBE_PORTS
+        .iter()
+        .map(|port| json!({"port": port, "protocol": "TCP"}))
+        .collect();
+    json!({
+        "toEntities": ["kube-apiserver"],
+        "toPorts": [{
+            "ports": ports,
+            "listener": {
+                "envoyConfig": {"kind": "CiliumEnvoyConfig", "name": kube_listener_name(session_id)},
+                "name": kube_listener_name(session_id),
+            },
+        }],
+    })
+}
+
+impl Cilium {
+    /// Writes the kube listeners' shared config, with a certificate for `hosts` ([`kube_hosts`]) and the API server
+    /// trusted by `cluster_ca`.
+    pub async fn install_kube(&self, hosts: &[String], cluster_ca: &str) -> anyhow::Result<()> {
+        let (cert, key) = self.ca.issue(hosts)?;
+        self.envoy_configs
+            .patch(
+                KUBE_SHARED,
+                &PatchParams::apply("sloppod").force(),
+                &Patch::Apply(&kube_shared_config(&cert, &key, cluster_ca)),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn delete_kube(&self, session_id: &str) -> Result<()> {
+        gone_or_deleted(
+            self.envoy_configs
+                .delete(&kube_listener_name(session_id), &DeleteParams::default())
+                .await,
+        )
+    }
+}
+
 /// Whether a session's policy is the one `apply` makes, not a release's fence, and isn't being deleted. Fences made
 /// before they let the link through denied all egress (`egressDeny`) instead of carrying the label.
 fn enforces(policy: &DynamicObject) -> bool {
@@ -778,6 +996,7 @@ mod tests {
             intercepted_hosts: vec!["api.anthropic.com".into()],
             direct_hosts: vec!["crates.io".into()],
             linked_hosts: vec!["example.com".into()],
+            kube: false,
         };
         assert_eq!(
             dns_rules(&egress, "cluster.local"),
@@ -1037,6 +1256,70 @@ mod tests {
         assert_eq!(
             upstream["transport_socket"]["typed_config"]["max_session_keys"],
             0
+        );
+    }
+
+    #[test]
+    fn a_kube_listener_carries_upgrades_to_the_api_server_and_names_itself() {
+        let config = kube_config("slop", "s1");
+        assert_eq!(config["metadata"]["name"], "sloppod-kube-s1");
+        let chain = &config["spec"]["resources"][0]["filter_chains"][0];
+        assert_eq!(
+            chain["transport_socket"]["typed_config"]["common_tls_context"]["tls_certificate_sds_secret_configs"]
+                [0]["name"],
+            "slop/sloppod-kube/sloppod-kube-cert"
+        );
+        let manager = &chain["filters"][0]["typed_config"];
+        assert_eq!(
+            manager["upgrade_configs"],
+            json!([{"upgrade_type": "websocket"}, {"upgrade_type": "spdy/3.1"}])
+        );
+        assert_eq!(manager["stream_idle_timeout"], "3600s");
+        let host = &manager["route_config"]["virtual_hosts"][0];
+        assert_eq!(
+            host["routes"][0]["route"]["cluster"],
+            "slop/sloppod-kube/sloppod-kube-upstream"
+        );
+        let extensions = &host["typed_per_filter_config"]["envoy.filters.http.ext_authz"]["check_settings"]
+            ["context_extensions"];
+        assert_eq!(extensions, &json!({"session": "s1", "kube": "true"}));
+        let authz = &manager["http_filters"][0]["typed_config"];
+        assert!(authz.get("with_request_body").is_none());
+        assert_eq!(authz["failure_mode_allow"], false);
+        // The web listener is as it was.
+        let web = session_config("slop", "s1", None);
+        let web_manager =
+            &web["spec"]["resources"][0]["filter_chains"][0]["filters"][0]["typed_config"];
+        assert!(web_manager.get("upgrade_configs").is_none());
+    }
+
+    #[test]
+    fn the_api_server_is_checked_against_the_cluster_s_ca_and_redirected_on_both_ports() {
+        let shared = kube_shared_config("cert", "key", "CA");
+        let upstream = &shared["spec"]["resources"][1];
+        assert_eq!(upstream["type"], "ORIGINAL_DST");
+        let tls = &upstream["transport_socket"]["typed_config"];
+        assert_eq!(tls["sni"], "kubernetes.default.svc");
+        assert_eq!(
+            tls["common_tls_context"]["validation_context"]["trusted_ca"]["inline_string"],
+            "CA"
+        );
+        let rule = kube_rule("s1");
+        assert_eq!(rule["toEntities"], json!(["kube-apiserver"]));
+        assert_eq!(
+            rule["toPorts"][0]["ports"],
+            json!([{"port": "443", "protocol": "TCP"}, {"port": "6443", "protocol": "TCP"}])
+        );
+        assert_eq!(rule["toPorts"][0]["listener"]["name"], "sloppod-kube-s1");
+        assert_eq!(
+            kube_hosts("10.96.0.1", "cluster.local"),
+            vec![
+                "kubernetes",
+                "kubernetes.default",
+                "kubernetes.default.svc",
+                "kubernetes.default.svc.cluster.local",
+                "10.96.0.1"
+            ]
         );
     }
 }

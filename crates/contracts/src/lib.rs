@@ -815,6 +815,10 @@ pub struct EgressSpec {
     /// the listener's certificate has to cover them as well.
     #[serde(default)]
     pub linked_hosts: Vec<String>,
+    /// The session holds live Kubernetes access with its bindings made: its policy redirects the API server to a kube
+    /// listener of its own (ADR 11, 2026-12-10).
+    #[serde(default)]
+    pub kube: bool,
 }
 
 /// Applies egress to the data plane, e.g. Cilium (ADR 11).
@@ -827,6 +831,11 @@ pub trait Enforcer: Send + Sync {
     /// `apply` restores it.
     async fn release(&self, session_id: &str, pod_labels: &BTreeMap<String, String>) -> Result<()>;
     async fn remove(&self, session_id: &str) -> Result<()>;
+    /// Deletes the session's kube listener, which stops every stream of its to the API server that's open (ADR 11,
+    /// 2026-12-10). The next [`apply`](Self::apply) writes it again if the session still holds Kubernetes access.
+    async fn cut_kube(&self, _session_id: &str) -> Result<()> {
+        Ok(())
+    }
     /// The sessions whose egress is in force as [`apply`](Self::apply) left it (not released, nothing of it
     /// missing), as the cluster says now: what reconciling compares with the sessions that should have it (#71).
     /// `None` by default, for an enforcer that can't tell, so nothing is applied again on its word.

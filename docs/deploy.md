@@ -553,6 +553,55 @@ toolStore:
 The chart then makes both claims and grants the runtime `get`, `list`, `create` and `delete` on Jobs and `get` on `pods/log` in its namespace, where it reads each installer's answer.
 If the namespace has default-deny policies, allow the installer's pods (`app.kubernetes.io/component: sloppod-tool-installer`) egress to the internet over HTTPS: GitHub, the tools' download hosts (e.g. `nodejs.org`, `static.rust-lang.org`) and mise's aqua registry.
 
+## Kubernetes access (optional)
+
+The `kube` grant ([ADR 2](adr/0002-capabilities.md) and [ADR 11](adr/0011-enforcement-at-the-pod-boundary.md), 2026-12-10) lets a session use the API server of the cluster sloppod runs in, through a listener of its own, with no token in its pod.
+It's off by default, and on once the chart names namespaces a grant may reach, or offers cluster scope:
+
+```yaml
+kube:
+  namespaces: [app-staging, app]   # or namespaceSelector: sloppod.dev/grantable=true
+  cluster: false                   # whether a grant may be at cluster scope
+  maxWriteHours: 8                 # the longest a grant that writes runs before its owner extends it
+  levels: []                       # empty: the chart's read, write and admin
+```
+
+A grant names a level and a scope: `read` on `app-staging` for 2 hours, say.
+Each level is a ClusterRole.
+The chart ships three of its own, `<release>-kube-read`, `-write` and `-admin`, with `view`'s, `edit`'s and `admin`'s rules for Kubernetes' built-in API groups written out.
+`read` leaves out Secrets, `exec` and proxying.
+To grant rights to CRDs (Flux's, say), list levels of your own, each a name and a ClusterRole:
+
+```yaml
+kube:
+  levels:
+    - {name: read, clusterRole: sloppod-kube-read}
+    - {name: flux-reconcile, clusterRole: my-flux-reconcile}
+```
+
+A level can't be an aggregated ClusterRole (one with an `aggregationRule`), since its rules change whenever something installs: the runtime refuses one.
+The runtime reads whether a level writes from its rules: any verb but `get`, `list` and `watch`, and any verb on `pods/exec`, `pods/attach`, `pods/portforward` or a `proxy` subresource.
+It watches the levels' ClusterRoles, and editing one suspends the live grants of it, which takes their access away until they're approved again.
+A level that writes, granted at cluster scope, is bound as a RoleBinding in each grantable namespace, never cluster-wide.
+
+A grant that writes, or that crosses a sensitive namespace, is approved one at a time: no standing approval covers it, and a grant that writes must expire within `maxWriteHours`.
+The sensitive namespaces are sloppod's own (the runtime's and the sessions'), the LiteLLM operator's (`litellm.namespaces`) and the ToolHive servers' (`toolhive.namespaces`).
+A grant reaching one with rights that get around sloppod shows what they are, such as "can read sloppod's database password and master key" for Secrets in sloppod's namespace, and what a write there leaves behind once the grant ends.
+Nothing is refused for where it points: `read` on sloppod's namespace, to troubleshoot it, carries no warning.
+
+The chart gives the runtime:
+
+- `get`, `list`, `watch` and `bind` on the levels' ClusterRoles, by name;
+- create and delete on `rolebindings` in each listed namespace, or cluster-wide with a selector or cluster scope (with `list` on namespaces for a selector), and on `clusterrolebindings` with cluster scope;
+- create and delete on `serviceaccounts`, and create on `serviceaccounts/token`, in its own namespace, where each session with a grant gets a ServiceAccount, `sloppod-session-<id>`.
+
+A ValidatingAdmissionPolicy (Kubernetes 1.30 or later) limits the bindings the runtime's ServiceAccount writes to the listed levels and the sessions' ServiceAccounts.
+That keeps it to the list even if it's compromised.
+
+While a session holds a live grant, Cilium redirects its connections to the API server (`kube-apiserver`, ports 443 and 6443) to its kube listener, and the authorizer allows a request only when one of its grants covers it, putting a short-lived token for its ServiceAccount in place of the placeholder its kubeconfig holds.
+Revoking a grant, or its expiry, deletes the listener first, which ends open watches, `exec` and port-forwards, then the bindings; meanwhile the authorizer refuses all of the session's requests.
+The session finds `~/.kube/config` written for it, and kubectl in mise's global config for `mise install`.
+
 ## Work graphs' Inbox
 
 Every few minutes, and as GitHub's `issues` deliveries tell of a change, the runtime sweeps the repositories each work graph's items link issues or pull requests of, as the owner's GitHub App ([#611](https://github.com/bo0tzz/sloppod/issues/611), [ADR 30](adr/0030-work-items.md)).

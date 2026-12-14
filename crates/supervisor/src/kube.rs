@@ -1,0 +1,141 @@
+//! Where the session's Kubernetes clients reach the API server (ADR 11 and 17, 2026-12-10): `~/.kube/config` while it
+//! holds a `kube` grant, and the in-cluster path in every pod, for tools that only read that. Neither is a credential:
+//! the token is a placeholder its kube listener replaces, and the CA is the runtime's, which the pod trusts already.
+
+use std::path::{Path, PathBuf};
+
+use sloppod_protocol::link::KubeConfig;
+
+/// The token every file holds; the kube listener puts the session's own in its place, outside the pod.
+pub const PLACEHOLDER: &str = "sloppod-placeholder-the-listener-replaces";
+
+/// Where in-cluster clients look, an `emptyDir` the pod mounts for the supervisor to fill.
+pub const IN_CLUSTER: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
+
+/// The first line of a kubeconfig the supervisor wrote, by which it knows one it may replace or remove.
+const MARKER: &str =
+    "# Written by sloppod: the session's Kubernetes access through its kube listener.";
+
+pub fn kubeconfig_path(home: &Path) -> PathBuf {
+    home.join(".kube").join("config")
+}
+
+/// The tool fragment that comes with the capability (ADR 12): kubectl in mise's global config, which `mise install`
+/// installs (through the tool store where there is one). A suggestion, not a gate: the access works with any client.
+pub fn tool_fragment_path(home: &Path) -> PathBuf {
+    home.join(".config")
+        .join("mise")
+        .join("conf.d")
+        .join("sloppod-kube.toml")
+}
+
+const TOOL_FRAGMENT: &str =
+    "# Written by sloppod with the session's Kubernetes access.\n[tools]\nkubectl = \"latest\"\n";
+
+/// A kubeconfig for `config`, trusting the CA at `ca`.
+pub fn kubeconfig(config: &KubeConfig, ca: &Path) -> String {
+    let namespace = config
+        .namespace
+        .as_ref()
+        .map(|ns| format!("\n    namespace: {ns}"))
+        .unwrap_or_default();
+    format!(
+        "{MARKER}\napiVersion: v1\nkind: Config\nclusters:\n- name: sloppod\n  cluster:\n    server: {}\n    \
+         certificate-authority: {}\nusers:\n- name: sloppod\n  user:\n    token: {PLACEHOLDER}\ncontexts:\n- name: \
+         sloppod\n  context:\n    cluster: sloppod\n    user: sloppod{namespace}\ncurrent-context: sloppod\n",
+        config.server,
+        ca.display(),
+    )
+}
+
+/// Writes `~/.kube/config` for `config`, or removes the one sloppod wrote when the session has no access now. A file
+/// that isn't sloppod's is left alone.
+pub fn write_kubeconfig(home: &Path, config: Option<&KubeConfig>, ca: &Path) -> anyhow::Result<()> {
+    let path = kubeconfig_path(home);
+    let ours = match std::fs::read_to_string(&path) {
+        Ok(existing) => existing.starts_with(MARKER),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e.into()),
+    };
+    if !ours {
+        tracing::info!(path = %path.display(), "leaving a kubeconfig that isn't sloppod's");
+        return Ok(());
+    }
+    let fragment = tool_fragment_path(home);
+    match config {
+        Some(config) => {
+            std::fs::create_dir_all(path.parent().expect("a parent"))?;
+            std::fs::write(&path, kubeconfig(config, ca))?;
+        }
+        None => match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        },
+    }
+    match config {
+        Some(_) => {
+            std::fs::create_dir_all(fragment.parent().expect("a parent"))?;
+            std::fs::write(&fragment, TOOL_FRAGMENT)?;
+        }
+        None => match std::fs::remove_file(&fragment) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        },
+    }
+    Ok(())
+}
+
+/// Fills the in-cluster path, where the pod mounts it: the runtime's CA as `ca.crt`, the placeholder as `token`, and
+/// the namespace.
+pub fn write_in_cluster(dir: &Path, ca_pem: &str, namespace: Option<&str>) -> anyhow::Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    std::fs::write(dir.join("ca.crt"), ca_pem)?;
+    std::fs::write(dir.join("token"), PLACEHOLDER)?;
+    std::fs::write(dir.join("namespace"), namespace.unwrap_or("default"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_and_removes_only_its_own_kubeconfig() {
+        let home = std::env::temp_dir().join(format!("kube-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let config = KubeConfig {
+            server: "https://kubernetes.default.svc.cluster.local".into(),
+            namespace: Some("app".into()),
+        };
+        write_kubeconfig(&home, Some(&config), Path::new("/w/.sloppod/ca.crt")).unwrap();
+        let written = std::fs::read_to_string(kubeconfig_path(&home)).unwrap();
+        assert!(written.contains("server: https://kubernetes.default.svc.cluster.local"));
+        assert!(written.contains("certificate-authority: /w/.sloppod/ca.crt"));
+        assert!(written.contains(&format!("token: {PLACEHOLDER}")));
+        assert!(written.contains("namespace: app"));
+        assert!(
+            std::fs::read_to_string(tool_fragment_path(&home))
+                .unwrap()
+                .contains("kubectl")
+        );
+        write_kubeconfig(&home, None, Path::new("/ca")).unwrap();
+        assert!(!kubeconfig_path(&home).exists());
+        assert!(!tool_fragment_path(&home).exists());
+        std::fs::write(kubeconfig_path(&home), "apiVersion: v1\n").unwrap();
+        write_kubeconfig(&home, Some(&config), Path::new("/ca")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(kubeconfig_path(&home)).unwrap(),
+            "apiVersion: v1\n"
+        );
+        let dir = home.join("sa");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_in_cluster(&dir, "CA", None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("token")).unwrap(),
+            PLACEHOLDER
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+}

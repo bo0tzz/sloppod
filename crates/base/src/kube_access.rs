@@ -537,6 +537,10 @@ pub struct KubeAccess {
     pub settings: Settings,
     levels: RwLock<BTreeMap<String, Result<LevelRules, String>>>,
     client: Option<kube::Client>,
+    /// Each session's token for its ServiceAccount, and when to mint another: two minutes before it runs out.
+    tokens: std::sync::Mutex<BTreeMap<String, (String, std::time::Instant)>>,
+    /// Counts the changes to levels' rules, for the bindings to follow.
+    changes: tokio::sync::watch::Sender<u64>,
 }
 
 /// A `kube` grant checked: its params as they're stored, and whether it writes.
@@ -576,6 +580,8 @@ impl KubeAccess {
             settings,
             levels: RwLock::new(levels),
             client,
+            tokens: Default::default(),
+            changes: tokio::sync::watch::Sender::new(0),
         })
     }
 
@@ -593,10 +599,18 @@ impl KubeAccess {
         if let Err(why) = &read {
             tracing::warn!(level = name, "the kube level can't be granted: {why}");
         }
-        self.levels
+        let before = self
+            .levels
             .write()
             .expect("levels lock")
-            .insert(name.to_owned(), read);
+            .insert(name.to_owned(), read.clone());
+        let hash = |level: &Option<Result<LevelRules, String>>| match level {
+            Some(Ok(rules)) => Some(rules.hash.clone()),
+            _ => None,
+        };
+        if hash(&before) != hash(&Some(read)) {
+            self.changes.send_modify(|n| *n += 1);
+        }
     }
 
     /// The namespaces that may be granted now: those listed, and those the selector matches.
@@ -919,7 +933,7 @@ pub fn describe(params: &Value) -> String {
     };
     format!(
         "The Kubernetes API with the level {level} ({}) {scope}{only}, through kubectl (`~/.kube/config`) or any client \
-         that reads it; no token enters the pod.{warnings}",
+         that reads it (mise installs kubectl with `mise install`); no token enters the pod.{warnings}",
         params["cluster_role"].as_str().unwrap_or("?"),
     )
 }
@@ -952,6 +966,94 @@ pub fn rule_words(rule: &Rule) -> String {
         rule.verbs.join("`, `"),
         rule.resources.join("`, `")
     )
+}
+
+/// The ServiceAccount a session's `kube` grants act as, in sloppod's own namespace (ADR 11). The pod never runs as it.
+pub fn service_account(session: &str) -> String {
+    format!("sloppod-session-{session}")
+}
+
+/// The name of every binding made for a grant: its RoleBindings in each namespace, or its ClusterRoleBinding.
+pub fn binding_name(grant: &uuid::Uuid) -> String {
+    format!("sloppod-kube-{grant}")
+}
+
+/// A hash of what a grant was approved as, which its bindings are recorded with: narrowed, or approved again under
+/// other rules, it's another grant to them.
+pub fn params_hash(params: &Value) -> String {
+    let approved: BTreeMap<&str, &Value> = [
+        "level",
+        "cluster_role",
+        "rules_hash",
+        "namespaces",
+        "cluster",
+        "rules",
+    ]
+    .into_iter()
+    .filter_map(|key| params.get(key).map(|value| (key, value)))
+    .collect();
+    let canonical = serde_json::to_vec(&approved).expect("params serialize");
+    Sha256::digest(&canonical)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// How long a token for a session's ServiceAccount is asked for, and how long before it runs out another is minted.
+const TOKEN_SECONDS: i64 = 600;
+const TOKEN_MARGIN: std::time::Duration = std::time::Duration::from_secs(120);
+
+impl KubeAccess {
+    /// Told each time a level's rules change, for the bindings and listeners to follow.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    /// A token for `session`'s ServiceAccount, from TokenRequest with the API server's default audience, valid for 10
+    /// minutes and cached until two minutes before it runs out. Only the authorizer uses it, on the way out.
+    pub async fn token(&self, session: &str) -> anyhow::Result<String> {
+        let now = std::time::Instant::now();
+        if let Some((token, until)) = self.tokens.lock().expect("tokens lock").get(session)
+            && *until > now
+        {
+            return Ok(token.clone());
+        }
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no Kubernetes client"))?;
+        let api: kube::Api<k8s_openapi::api::core::v1::ServiceAccount> =
+            kube::Api::namespaced(client.clone(), &self.settings.sensitive.sloppod);
+        let request = k8s_openapi::api::authentication::v1::TokenRequest {
+            spec: k8s_openapi::api::authentication::v1::TokenRequestSpec {
+                expiration_seconds: Some(TOKEN_SECONDS),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let made = api
+            .create_token_request(
+                &service_account(session),
+                &kube::api::PostParams::default(),
+                &request,
+            )
+            .await?;
+        let token = made
+            .status
+            .map(|status| status.token)
+            .ok_or_else(|| anyhow::anyhow!("TokenRequest answered without a token"))?;
+        let until = now + std::time::Duration::from_secs(TOKEN_SECONDS as u64) - TOKEN_MARGIN;
+        self.tokens
+            .lock()
+            .expect("tokens lock")
+            .insert(session.to_owned(), (token.clone(), until));
+        Ok(token)
+    }
+
+    /// Forgets a session's cached token, once its ServiceAccount is gone.
+    pub fn forget_token(&self, session: &str) {
+        self.tokens.lock().expect("tokens lock").remove(session);
+    }
 }
 
 #[cfg(test)]

@@ -301,6 +301,11 @@ impl AgentConn {
         let _ = self.tx.send(ToSupervisor::ReportCheckouts);
     }
 
+    /// Where the session's kubectl reaches the API server now (`KubeConfig`); older supervisors ignore it.
+    pub fn send_kube_config(&self, config: Option<sloppod_protocol::link::KubeConfig>) {
+        let _ = self.tx.send(ToSupervisor::KubeConfig(config));
+    }
+
     /// Which of `servers` the agent's session wasn't started with, so a restart brings them; none while its servers
     /// aren't known (an older supervisor's agent).
     pub fn new_servers(&self, servers: &[String]) -> Vec<String> {
