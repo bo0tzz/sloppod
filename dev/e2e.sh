@@ -254,9 +254,10 @@ kube_read=$(post "sessions/$id/grants" '{"capability": "kube", "params": {"level
 # open in the background. Losing access stops them (ADR 11): they stall rather than fail, and the listener written
 # for the grant left has a new name, so none of them goes on through it.
 kube_streams='cd ~; setsid nohup ./kubectl -n e2e-kube get pods -w >kube-get.log 2>&1 &
-setsid nohup ./kubectl -n e2e-kube exec e2e-target -- sh -c "while :; do date +%s; sleep 1; done" >kube-exec.log 2>&1 &
+setsid nohup ./kubectl -n e2e-kube exec e2e-target -- sh -c "while :; do echo e2e-tick; sleep 1; done" >kube-exec.log 2>&1 &
 setsid nohup ./kubectl -n e2e-kube port-forward pod/e2e-target 18999:8080 >kube-forward.log 2>&1 &
-sleep 5; [ -s kube-exec.log ] && echo exec-"ticking"; curl -sS --max-time 5 localhost:18999; echo'
+sleep 4; a=$(grep -c e2e-tick kube-exec.log); sleep 2; b=$(grep -c e2e-tick kube-exec.log); [ "$b" -gt "$a" ] && echo exec-"ticking"
+curl -sS --max-time 5 localhost:18999; echo'
 session_until "$kube_streams" 'e2e-pong' 1 && grep -q 'exec-ticking' <<<"$out" ||
   fail "the exec didn't print, or nothing came through the port-forward"
 # The watch delivers a change while the grant holds, so its staying put after the revocation means something.
@@ -267,7 +268,7 @@ kn label pod e2e-target e2e-live=1 --overwrite >/dev/null
 session_until "cd ~; [ \$(wc -l <kube-get.log) -gt $before ] && echo watch-\"grew\"" 'watch-grew' 5 ||
   fail "a change to the pod didn't reach the open watch"
 curl -fsS -X DELETE "$api/sessions/$id/grants/$kube" >/dev/null
-kube_stalled='cd ~; a=$(wc -l <kube-exec.log); sleep 3; b=$(wc -l <kube-exec.log); [ "$a" = "$b" ] && echo exec-"stalled"
+kube_stalled='cd ~; a=$(grep -c e2e-tick kube-exec.log); sleep 3; b=$(grep -c e2e-tick kube-exec.log); [ "$a" = "$b" ] && echo exec-"stalled"
 curl -sS --max-time 3 localhost:18999 >/dev/null 2>&1 || echo forward-"stopped"; echo "watch-lines=$(wc -l <kube-get.log)"'
 session_until "$kube_stalled" 'exec-stalled' 10 && grep -q 'forward-stopped' <<<"$out" ||
   fail "the exec or the port-forward went on after the grant was revoked"
