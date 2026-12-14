@@ -172,6 +172,8 @@ step "install $from"
 # The tool store's volumes, as deploy.sh makes them.
 docker exec "$name-control-plane" sh -c 'mkdir -p /var/local/sloppod/tool-store /var/local/sloppod/tool-store-cache && chown 1000:1000 /var/local/sloppod/tool-store /var/local/sloppod/tool-store-cache'
 kubectl --context "$ctx" apply -f "$here/tool-store.yaml"
+# The namespace dev/values.yaml offers to `kube` grants, as deploy.sh makes it: the chart binds the runtime a Role in it.
+kubectl --context "$ctx" create namespace e2e-kube --dry-run=client -o yaml | kubectl --context "$ctx" apply -f - >/dev/null
 install_commit "$from"
 [[ $(h history sloppod -o json | jq length) == 1 ]] || fail "the install isn't the release's first revision"
 services_before=$(services)
