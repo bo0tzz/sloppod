@@ -46,8 +46,18 @@ pub async fn heartbeat(db: PgPool, id: Uuid, address: Option<IpAddr>, hub: Arc<H
         let attempt = tokio::time::timeout(replicas::HEARTBEAT_EVERY, async {
             match replicas::heartbeat(&db, id).await {
                 Ok(true) => {
+                    // Apart from the heartbeat, so a slow database doesn't hold up the next one.
                     if RELINK.load(std::sync::atomic::Ordering::SeqCst) {
-                        relink(&db, id, &hub).await;
+                        let (db, hub) = (db.clone(), hub.clone());
+                        tokio::spawn(async move {
+                            let bounded = tokio::time::timeout(
+                                replicas::HEARTBEAT_EVERY,
+                                relink(&db, id, &hub),
+                            );
+                            if bounded.await.is_err() {
+                                tracing::warn!(replica = %id, "marking the runtime replica as accepting links again timed out");
+                            }
+                        });
                     }
                     Ok(())
                 }
