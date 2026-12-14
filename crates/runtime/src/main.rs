@@ -207,6 +207,14 @@ async fn main() -> anyhow::Result<()> {
         &config.cluster_domain,
         ca.clone(),
     ));
+    if kube_access.settings.enabled() {
+        // Every replica writes kube listeners, each with an upstream checked against the cluster's CA.
+        cilium.set_kube_ca(
+            &tokio::fs::read_to_string(CLUSTER_CA)
+                .await
+                .with_context(|| format!("reading the cluster's CA from {CLUSTER_CA}"))?,
+        );
+    }
     let cluster_ip: std::net::IpAddr = cluster_ip.parse()?;
     let authz = sloppod_enforcer::Authz {
         service: config.authz_service.clone(),
@@ -805,16 +813,15 @@ async fn install_listener(state: &AppState, lease: &jobs::Lease) -> anyhow::Resu
     Ok(true)
 }
 
+/// The cluster's CA, as the runtime's own pod has it.
+const CLUSTER_CA: &str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
+
 /// Writes the kube listeners' shared config (ADR 11, 2026-12-10): a certificate for the `kubernetes` Service's names
-/// and ClusterIP, and the API server's upstream, checked against the cluster's CA as the runtime's own pod has it.
+/// and ClusterIP.
 async fn install_kube(state: &AppState) -> anyhow::Result<()> {
-    const CLUSTER_CA: &str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
-    let ca = tokio::fs::read_to_string(CLUSTER_CA)
-        .await
-        .with_context(|| format!("reading the cluster's CA from {CLUSTER_CA}"))?;
     let cluster_ip = std::env::var("KUBERNETES_SERVICE_HOST").unwrap_or_default();
     let hosts = sloppod_enforcer::kube_hosts(&cluster_ip, &state.config.cluster_domain);
-    tokio::time::timeout(LISTENER_WRITE, state.cilium.install_kube(&hosts, &ca))
+    tokio::time::timeout(LISTENER_WRITE, state.cilium.install_kube(&hosts))
         .await
         .context("writing it timed out")??;
     Ok(())

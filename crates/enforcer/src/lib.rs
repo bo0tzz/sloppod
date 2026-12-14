@@ -58,6 +58,8 @@ pub struct Cilium {
     runtime_port: u16,
     cluster_domain: String,
     ca: Arc<Ca>,
+    /// The cluster's CA, which each kube listener's upstream checks the API server against: set by `install_kube`.
+    kube_ca: std::sync::RwLock<String>,
 }
 
 fn api(client: &kube::Client, namespace: &str, kind: &str, plural: &str) -> Api<DynamicObject> {
@@ -95,6 +97,7 @@ impl Cilium {
             runtime_port,
             cluster_domain: cluster_domain.to_owned(),
             ca,
+            kube_ca: Default::default(),
         }
     }
 
@@ -608,7 +611,8 @@ impl Enforcer for Cilium {
         // The listener first, so the policy that redirects to it never points at nothing.
         self.patch_listener(id, &listener(owner.as_deref())).await?;
         let kube = |owner: Option<&str>| {
-            let mut config = kube_config(&self.namespace, id, &egress.kube_epoch);
+            let ca = self.kube_ca.read().expect("kube CA lock").clone();
+            let mut config = kube_config(&self.namespace, id, &egress.kube_epoch, &ca);
             if let Some(uid) = owner {
                 config["metadata"]["ownerReferences"] = json!([{
                     "apiVersion": "cilium.io/v2",
@@ -814,12 +818,10 @@ impl Enforcer for Cilium {
     }
 }
 
-/// The kube listener's shared parts (ADR 11, 2026-12-10): its certificate, for the `kubernetes` Service's names and
-/// ClusterIP, and the upstream cluster that re-originates TLS to the API server, checked against the cluster's CA. In
-/// a CiliumEnvoyConfig of their own, so the web listener's shared config is left as it is.
+/// The kube listeners' shared part (ADR 11, 2026-12-10): their certificate, for the `kubernetes` Service's names and
+/// ClusterIP, in a CiliumEnvoyConfig of its own, so the web listener's shared config is left as it is.
 const KUBE_SHARED: &str = "sloppod-kube";
 const KUBE_CERT: &str = "sloppod-kube-cert";
-const KUBE_UPSTREAM: &str = "sloppod-kube-upstream";
 
 /// The name the API server's certificate is checked for, and the SNI it's sent.
 const KUBE_SERVER_NAME: &str = "kubernetes.default.svc";
@@ -861,8 +863,7 @@ fn kube_connection_manager(namespace: &str, session_id: &str, name: &str) -> Val
         json!([{"upgrade_type": "websocket"}, {"upgrade_type": "spdy/3.1"}]);
     manager["route_config"]["name"] = json!(name);
     let host = &mut manager["route_config"]["virtual_hosts"][0];
-    host["routes"][0]["route"]["cluster"] =
-        json!(format!("{namespace}/{KUBE_SHARED}/{KUBE_UPSTREAM}"));
+    host["routes"][0]["route"]["cluster"] = json!(format!("{namespace}/{name}/{name}-upstream"));
     host["typed_per_filter_config"]["envoy.filters.http.ext_authz"]["check_settings"]["context_extensions"]
         ["kube"] = json!("true");
     if let Some(filter) = manager["http_filters"][0]["typed_config"].as_object_mut() {
@@ -871,10 +872,13 @@ fn kube_connection_manager(namespace: &str, session_id: &str, name: &str) -> Val
     manager
 }
 
-/// A session's kube listener, in a CiliumEnvoyConfig of its own: deleting it stops the session's open streams to the
-/// API server without touching its web listener (ADR 11).
-fn kube_config(namespace: &str, session_id: &str, epoch: &str) -> Value {
+/// A session's kube listener and its upstream, which re-originates TLS to the API server checked against `cluster_ca`,
+/// in a CiliumEnvoyConfig of their own. Deleting it stops the session's open streams to the API server without
+/// touching its web listener (ADR 11): Envoy drains a listener taken away, leaving the connections it accepted open,
+/// but closes the connections of a cluster taken away, which is what ends them (CI on #898).
+fn kube_config(namespace: &str, session_id: &str, epoch: &str, cluster_ca: &str) -> Value {
     let name = kube_listener_name(session_id, epoch);
+    let upstream = format!("{name}-upstream");
     json!({
         "apiVersion": "cilium.io/v2",
         "kind": "CiliumEnvoyConfig",
@@ -902,13 +906,12 @@ fn kube_config(namespace: &str, session_id: &str, epoch: &str) -> Value {
                     },
                 },
             }],
-        }]},
+        }, kube_upstream(&upstream, cluster_ca)]},
     })
 }
 
-/// The kube listeners' shared config: their certificate (cert, key PEM) and the API server's upstream, trusted by
-/// `cluster_ca` (PEM).
-fn kube_shared_config(cert: &str, key: &str, cluster_ca: &str) -> Value {
+/// The kube listeners' shared config: their certificate (cert, key PEM).
+fn kube_shared_config(cert: &str, key: &str) -> Value {
     let mut secret = certificate_secret(cert, key);
     secret["name"] = json!(KUBE_CERT);
     json!({
@@ -918,11 +921,16 @@ fn kube_shared_config(cert: &str, key: &str, cluster_ca: &str) -> Value {
             "name": KUBE_SHARED,
             "annotations": {"cec.cilium.io/use-original-source-address": "false"},
         },
-        "spec": {"resources": [
-            secret,
+        "spec": {"resources": [secret]},
+    })
+}
+
+/// A kube listener's upstream, `name`: the API server, with TLS re-originated and checked against `cluster_ca` (PEM).
+fn kube_upstream(name: &str, cluster_ca: &str) -> Value {
+    json!(
             {
                 "@type": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
-                "name": KUBE_UPSTREAM,
+                "name": name,
                 "type": "ORIGINAL_DST",
                 "connect_timeout": "10s",
                 "lb_policy": "CLUSTER_PROVIDED",
@@ -945,9 +953,8 @@ fn kube_shared_config(cert: &str, key: &str, cluster_ca: &str) -> Value {
                         }},
                     },
                 },
-            },
-        ]},
-    })
+            }
+    )
 }
 
 /// A session's policy rule sending the API server to its kube listener.
@@ -980,15 +987,19 @@ fn is_kube_rule(rule: &Value) -> bool {
 }
 
 impl Cilium {
-    /// Writes the kube listeners' shared config, with a certificate for `hosts` ([`kube_hosts`]) and the API server
-    /// trusted by `cluster_ca`.
-    pub async fn install_kube(&self, hosts: &[String], cluster_ca: &str) -> anyhow::Result<()> {
+    /// Sets the cluster's CA, which each kube listener's upstream checks the API server against.
+    pub fn set_kube_ca(&self, cluster_ca: &str) {
+        *self.kube_ca.write().expect("kube CA lock") = cluster_ca.to_owned();
+    }
+
+    /// Writes the kube listeners' shared config, with a certificate for `hosts` ([`kube_hosts`]).
+    pub async fn install_kube(&self, hosts: &[String]) -> anyhow::Result<()> {
         let (cert, key) = self.ca.issue(hosts)?;
         self.envoy_configs
             .patch(
                 KUBE_SHARED,
                 &PatchParams::apply("sloppod").force(),
-                &Patch::Apply(&kube_shared_config(&cert, &key, cluster_ca)),
+                &Patch::Apply(&kube_shared_config(&cert, &key)),
             )
             .await?;
         Ok(())
@@ -1328,7 +1339,7 @@ mod tests {
 
     #[test]
     fn a_kube_listener_carries_upgrades_to_the_api_server_and_names_itself() {
-        let config = kube_config("slop", "s1", "e1");
+        let config = kube_config("slop", "s1", "e1", "CA");
         assert_eq!(config["metadata"]["name"], "sloppod-kube-s1-e1");
         assert_eq!(config["spec"]["resources"][0]["name"], "sloppod-kube-s1-e1");
         let chain = &config["spec"]["resources"][0]["filter_chains"][0];
@@ -1346,7 +1357,7 @@ mod tests {
         let host = &manager["route_config"]["virtual_hosts"][0];
         assert_eq!(
             host["routes"][0]["route"]["cluster"],
-            "slop/sloppod-kube/sloppod-kube-upstream"
+            "slop/sloppod-kube-s1-e1/sloppod-kube-s1-e1-upstream"
         );
         let extensions = &host["typed_per_filter_config"]["envoy.filters.http.ext_authz"]["check_settings"]
             ["context_extensions"];
@@ -1363,8 +1374,16 @@ mod tests {
 
     #[test]
     fn the_api_server_is_checked_against_the_cluster_s_ca_and_redirected_on_both_ports() {
-        let shared = kube_shared_config("cert", "key", "CA");
-        let upstream = &shared["spec"]["resources"][1];
+        assert_eq!(
+            kube_shared_config("cert", "key")["spec"]["resources"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let config = kube_config("slop", "s1", "e1", "CA");
+        let upstream = &config["spec"]["resources"][1];
+        assert_eq!(upstream["name"], "sloppod-kube-s1-e1-upstream");
         assert_eq!(upstream["type"], "ORIGINAL_DST");
         let tls = &upstream["transport_socket"]["typed_config"];
         assert_eq!(tls["sni"], "kubernetes.default.svc");
