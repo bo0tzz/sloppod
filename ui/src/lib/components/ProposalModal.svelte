@@ -197,11 +197,6 @@
       // What's shown is the new payload at once; its diff follows with the detail.
       detail = null;
       resetForm();
-      // A rejection of a change carries comments on the lines it had, so one being written isn't sent on the new diff.
-      if (rejecting && (pr || stack)) {
-        rejecting = false;
-        actionError = 'Its branch moved while you were rejecting it: look at the new diff, then reject again.';
-      }
     }
     void load();
   });
@@ -283,7 +278,23 @@
     }
   }
 
+  /** The change's version a rejection being written was opened on: its comments are on that version's lines. */
+  let rejectingOn = '';
+  const MOVED = 'Its branch moved while you were rejecting it: look at the new diff, then reject again.';
+  // A newer version, from the list or the detail, closes the form rather than sending it on a diff the user didn't see.
+  $effect(() => {
+    if (rejecting && commentsOn !== rejectingOn) {
+      rejecting = false;
+      actionError = MOVED;
+    }
+  });
+
   async function reject() {
+    if (commentsOn !== rejectingOn) {
+      rejecting = false;
+      actionError = MOVED;
+      return;
+    }
     busy = 'reject';
     actionError = null;
     try {
@@ -343,6 +354,7 @@
   }
 
   function startRejecting() {
+    rejectingOn = commentsOn;
     rejecting = true;
     void tick().then(() => document.querySelector<HTMLTextAreaElement>('textarea[name="reason"]')?.focus());
   }

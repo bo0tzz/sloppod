@@ -405,6 +405,10 @@ else
   get "proposals/$pr" | jq -e '.diff | contains("+++ b/e2e.txt")' >/dev/null || fail "the pull request's diff isn't there"
   version=$(get "proposals/$pr" | jq -r .version)
   rejected=$(jq -nc '{reason: "e2e: tidy it", comments: [{path: "e2e.txt", side: "new", line: 1, end_line: 2, body: "e2e: say hello", suggestion: "hello"}]}')
+  status_of() { curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d "$2" "$api/$1"; }
+  [[ $(status_of "proposals/$pr/reject" "$rejected") == 400 ]] || fail "comments without seen weren't refused"
+  [[ $(status_of "proposals/$pr/reject?seen=stale" "$rejected") == 409 ]] || fail "comments on a stale version weren't refused"
+  get "proposals/$pr" | jq -e '.status == "pending"' >/dev/null || fail "a refused rejection decided the pull request"
   post "proposals/$pr/reject?seen=$version" "$rejected" | jq -e '.status == "rejected"' >/dev/null ||
     fail "rejecting with comments didn't reject the pull request"
   until_ok "ctl log $id | grep -q 'the user rejected your proposal'" 120 || fail "the session wasn't told"
