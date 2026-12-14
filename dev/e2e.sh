@@ -257,13 +257,14 @@ grep -q 'https://10.255.255.1/ status=403' <<<"$out" && grep -q 'http://10.255.2
   grep -q "isn't a public address" <<<"$out" || fail "web:read reached a private address"
 
 step "web:read: a connection to an address that isn't its host's fails before the request leaves"
-# Straight to example.com's address on 443 naming npm (a direct host) or GitHub (a policy's host): over TLS, past the
+# Straight to another host's address on 443 naming npm (a direct host) or GitHub (a policy's host): over TLS, past the
 # proxy, and as plain HTTP, as the pod's proxy would send it. The upstream's handshake has to prove it's the host, which
-# example.com can't, so Envoy answers itself (503) and nothing reaches it.
+# the other can't, so Envoy answers itself (503) and nothing reaches it. npm's decoy is github.com, not example.com:
+# both of those are on Cloudflare, whose every edge serves npm with its certificate.
 ctl wait "$id" --timeout 120
 post "sessions/$id/grants" '{"capability": "github"}' >/dev/null
-forged="$web"'; ip=$(getent ahostsv4 "$host" | awk "NR==1 {print \$1}"); echo "ip=$ip"
-for name in registry.npmjs.org api.github.com; do
+forged='for pair in registry.npmjs.org=github.com api.github.com=example.com; do
+  name=${pair%=*}; ip=$(getent ahostsv4 "${pair#*=}" | awk "NR==1 {print \$1}"); echo "$name at ${pair#*=} ip=$ip"
   curl -sS -o /dev/null --noproxy "*" --resolve "$name:443:$ip" -w " tls-$name=%{http_code}" --max-time 15 "https://$name/"; echo
   curl -sS -o /dev/null --noproxy "*" -H "Host: $name" -w " plain-$name=%{http_code}" --max-time 15 "http://$ip:443/"; echo
 done'
