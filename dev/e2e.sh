@@ -547,9 +547,9 @@ out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'checking: {result}' "$tools"
 echo "$out" | tail -3
 denied=$(wait_id "$out")
 [[ -n $denied ]] || fail "wait_for didn't set a wait with a check"
-grep -q 'its first run, just now, failed: GET https://example.com/ was refused (403): sloppod: no request policy for example.com' <<<"$out" ||
+grep -q 'its first run, just now, failed: GET https://example.com/ was refused (403): sloppod: this session holds no grant that reaches example.com' <<<"$out" ||
   fail "the check's request to a host outside its grants wasn't refused"
-get "sessions/$id/waits" | jq -e --arg w "$denied" '.[] | select(.id == $w) | .check.failures == 1 and (.check.runs[0].error | test("no request policy"))' >/dev/null ||
+get "sessions/$id/waits" | jq -e --arg w "$denied" '.[] | select(.id == $w) | .check.failures == 1 and (.check.runs[0].error | test("holds no grant that reaches example.com"))' >/dev/null ||
   fail "the failed run wasn't kept on the wait"
 out=$(timeout 600 "$ctlbin" prompt "$id" "$(script 'stopped: {result}' "$(jq -nc --arg w "$denied" '[["stop_waiting", {id: $w}]]')")" --allow)
 [[ $(open_waits) == 0 ]] || fail "stop_waiting left the wait open"

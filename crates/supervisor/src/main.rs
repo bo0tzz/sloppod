@@ -1325,6 +1325,7 @@ async fn prepare(
     write_runtime_info(args, launch.runtime_build.as_deref());
 
     // The runtime's CA, for its listener, and the pod's, for the HTTPS proxy.
+    args.connect.trust(launch.ca_pem.as_deref());
     let cas: Vec<&str> = [launch.ca_pem.as_deref(), args.connect.ca_pem.as_deref()]
         .into_iter()
         .flatten()

@@ -307,7 +307,7 @@ pub fn describe(grant: &Grant) -> String {
             .into(),
         capability::WEB_READ => "Any public website or API, read only: `GET` and `HEAD` without a body, on ports 443 \
                    and 80, with no credential of sloppod's (your own headers pass). HTTPS goes through the pod's proxy \
-                   (`HTTPS_PROXY`). Runs out a day after it was last used."
+                   (`HTTPS_PROXY`). Given without an expiry, runs out a day after it was last used."
             .into(),
         capability::CODEX => "Codex's API on chatgpt.com, with the first of the owner's ChatGPT logins this grant names.".into(),
         capability::ENDPOINT => "The inference API of the owner's model endpoint this grant names, which the session's model is on, through the runtime with its key; it follows the model.".into(),

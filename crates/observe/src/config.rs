@@ -305,7 +305,7 @@ pub struct Config {
     pub version: Option<String>,
 
     /// Hosts sessions with `packages` reach with any method and no credential (package registries): on 443 through their
-    /// listener, on 80 directly.
+    /// listener, on 80 directly unless the session holds `web:read`, which sends 80 through the listener under its rule.
     #[arg(long, env = "SLOPPOD_DIRECT_HOSTS", value_delimiter = ',', default_value = DEFAULT_DIRECT_HOSTS)]
     pub direct_hosts: Vec<String>,
 

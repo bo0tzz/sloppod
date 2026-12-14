@@ -1,20 +1,31 @@
 //! The pod's HTTPS proxy (ADR 11, "the supervisor terminates the pod's TLS"): the agent's clients send `CONNECT` here,
-//! and it completes their handshake with a certificate for the host from a CA only this pod trusts, then copies the
-//! plain bytes to the host's port 443, where the pod's network sends them through the session's listener to be decided
+//! and it completes their handshake with a certificate for the host from a CA only this pod trusts, then sends their
+//! requests on to the host's port 443, where the pod's network sends them through the session's listener to be decided
 //! on and encrypted again. Every `CONNECT` is treated the same: what the session may reach is decided by the network
 //! and the authorizer, not here.
+//!
+//! It speaks TLS there first, and plain HTTP only once the peer has shown a certificate from the runtime's CA that
+//! doesn't name the host: the session's listener, which has no certificate for a host on no list, and sends the plain
+//! request on encrypted. Anything else that won't complete the handshake gets nothing in plain: after a rollback
+//! (ADR 38) the release before writes listeners that take only TLS, and sends direct hosts' 443 around them, straight
+//! to their servers.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
 };
-use rustls::ServerConfig;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{WebPkiServerVerifier, verify_server_cert_signed_by_trust_anchor};
+use rustls::crypto::WebPkiSupportedAlgorithms;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::server::ParsedCertificate;
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -23,6 +34,9 @@ pub const LOCAL_CONNECT: &str = "127.0.0.1:7812";
 const HEAD_LIMIT: u64 = 8 * 1024;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const SYSTEM_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
+/// The verifier's error for the listener's certificate for another host, the one failure plain HTTP may follow.
+const THE_LISTENER: &str = "sloppod: the session's listener, with no certificate for this host";
 
 /// What the agent's environment needs from the proxy started at startup.
 #[derive(Clone, Default)]
@@ -31,6 +45,15 @@ pub struct Started {
     pub ca_pem: Option<String>,
     /// Whether the proxy is listening, so the agent may be pointed at it.
     pub proxied: bool,
+    /// What the proxy trusts of the hosts it speaks TLS to.
+    pub upstream: Upstream,
+}
+
+impl Started {
+    /// Trusts the runtime's CA, which signs its listener's certificates, besides the system's roots.
+    pub fn trust(&self, runtime_ca: Option<&str>) {
+        self.upstream.trust(runtime_ca);
+    }
 }
 
 /// Makes the pod's CA and serves the proxy on [`LOCAL_CONNECT`]. Neither is needed for the session to run, so a
@@ -44,6 +67,7 @@ pub async fn start() -> Started {
         }
     };
     let ca_pem = Some(ca.cert_pem.clone());
+    let upstream = Upstream::default();
     let listener = match TcpListener::bind(LOCAL_CONNECT).await {
         Ok(listener) => listener,
         Err(e) => {
@@ -51,6 +75,7 @@ pub async fn start() -> Started {
             return Started {
                 ca_pem,
                 proxied: false,
+                upstream,
             };
         }
     };
@@ -59,12 +84,131 @@ pub async fn start() -> Started {
         Proxy {
             ca,
             upstream_port: 443,
+            upstream: upstream.clone(),
         },
     ));
     Started {
         ca_pem,
         proxied: true,
+        upstream,
     }
+}
+
+/// The TLS client config for the proxy's side of the listener: the system's roots and the runtime's CA, telling the
+/// listener's certificate for another host apart ([`THE_LISTENER`]). `None` until it has roots to check against.
+#[derive(Clone, Default)]
+pub struct Upstream(Arc<RwLock<Option<Arc<ClientConfig>>>>);
+
+impl Upstream {
+    fn trust(&self, runtime_ca: Option<&str>) {
+        let config = client_config(runtime_ca);
+        if let Err(e) = &config {
+            tracing::error!(error = %format!("{e:#}"), "the HTTPS proxy's roots; it will refuse every CONNECT");
+        }
+        *self.0.write().expect("the upstream config") = config.ok();
+    }
+
+    fn config(&self) -> Option<Arc<ClientConfig>> {
+        self.0.read().expect("the upstream config").clone()
+    }
+}
+
+fn roots(pem: &[u8]) -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    for der in CertificateDer::pem_slice_iter(pem).flatten() {
+        let _ = roots.add(der);
+    }
+    roots
+}
+
+fn client_config(runtime_ca: Option<&str>) -> anyhow::Result<Arc<ClientConfig>> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let runtime = roots(runtime_ca.unwrap_or_default().as_bytes());
+    let mut all = roots(&std::fs::read(SYSTEM_BUNDLE).unwrap_or_default());
+    all.roots.extend(runtime.roots.iter().cloned());
+    let verifier = Verifier {
+        inner: WebPkiServerVerifier::builder_with_provider(Arc::new(all), provider.clone())
+            .build()?,
+        runtime,
+        algorithms: provider.signature_verification_algorithms,
+    };
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
+/// The web PKI's verifier, failing with [`THE_LISTENER`] where it refuses a certificate the runtime's CA signed.
+#[derive(Debug)]
+struct Verifier {
+    inner: Arc<WebPkiServerVerifier>,
+    runtime: RootCertStore,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for Verifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        self.inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+            .map_err(|e| {
+                let listener = !self.runtime.is_empty()
+                    && ParsedCertificate::try_from(end_entity)
+                        .and_then(|cert| {
+                            verify_server_cert_signed_by_trust_anchor(
+                                &cert,
+                                &self.runtime,
+                                intermediates,
+                                now,
+                                self.algorithms.all,
+                            )
+                        })
+                        .is_ok();
+                if listener {
+                    rustls::Error::General(THE_LISTENER.into())
+                } else {
+                    e
+                }
+            })
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// Whether a failed handshake failed on [`THE_LISTENER`].
+fn is_the_listener(e: &std::io::Error) -> bool {
+    e.get_ref()
+        .and_then(|e| e.downcast_ref::<rustls::Error>())
+        .is_some_and(|e| matches!(e, rustls::Error::General(m) if m == THE_LISTENER))
 }
 
 /// The pod-local CA. Its key is never written anywhere.
@@ -138,6 +282,7 @@ impl Ca {
 pub struct Proxy {
     pub ca: Arc<Ca>,
     pub upstream_port: u16,
+    pub upstream: Upstream,
 }
 
 pub async fn serve(listener: TcpListener, proxy: Proxy) {
@@ -157,6 +302,11 @@ pub async fn serve(listener: TcpListener, proxy: Proxy) {
             }
         });
     }
+}
+
+enum Upstreamed {
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Plain(TcpStream),
 }
 
 /// A request this proxy doesn't serve, and the answer it gets.
@@ -240,7 +390,7 @@ impl Proxy {
             Ok(host) => host,
             Err(refusal) => return Ok(refusal.send(&mut client).await?),
         };
-        let mut upstream = match self.connect(&host).await {
+        let upstream = match self.upstream_for(&host).await {
             Ok(upstream) => upstream,
             Err(refusal) => return Ok(refusal.send(&mut client).await?),
         };
@@ -262,8 +412,36 @@ impl Proxy {
             tokio_rustls::TlsAcceptor::from(config).accept(client),
         )
         .await??;
-        tokio::io::copy_bidirectional(&mut tls, &mut upstream).await?;
+        match upstream {
+            Upstreamed::Tls(mut upstream) => {
+                tokio::io::copy_bidirectional(&mut tls, &mut *upstream).await?
+            }
+            Upstreamed::Plain(mut upstream) => {
+                tokio::io::copy_bidirectional(&mut tls, &mut upstream).await?
+            }
+        };
         Ok(())
+    }
+
+    /// A connection to `host`'s port 443 in TLS, or in plain HTTP where the peer is the session's listener with no
+    /// certificate for `host` ([`THE_LISTENER`]); any other failed handshake is refused, so nothing leaves in plain.
+    async fn upstream_for(&self, host: &str) -> Result<Upstreamed, Refusal> {
+        let refused = |why: String| Refusal::new("502 Bad Gateway", format!("sloppod: {why}"));
+        let Some(config) = self.upstream.config() else {
+            return Err(refused(
+                "the HTTPS proxy has no roots to check hosts against yet.".into(),
+            ));
+        };
+        let name = ServerName::try_from(host.to_owned())
+            .map_err(|_| refused(format!("{host:?} isn't a TLS server name.")))?;
+        let stream = self.connect(host).await?;
+        let connector = tokio_rustls::TlsConnector::from(config);
+        match tokio::time::timeout(UPSTREAM_TIMEOUT, connector.connect(name, stream)).await {
+            Ok(Ok(tls)) => Ok(Upstreamed::Tls(Box::new(tls))),
+            Ok(Err(e)) if is_the_listener(&e) => Ok(Upstreamed::Plain(self.connect(host).await?)),
+            Ok(Err(e)) => Err(refused(format!("no trusted TLS to {host}: {e}"))),
+            Err(_) => Err(refused(format!("TLS to {host} timed out."))),
+        }
     }
 
     async fn connect(&self, host: &str) -> Result<TcpStream, Refusal> {
@@ -452,8 +630,11 @@ mod tests {
         assert_eq!(rest, "hello");
     }
 
-    async fn proxy_to(upstream_port: u16) -> (String, Arc<Ca>) {
+    /// The proxy, sending on to `upstream_port`, trusting `listener_ca` as the runtime's CA.
+    async fn proxy_to(upstream_port: u16, listener_ca: Option<&Ca>) -> (String, Arc<Ca>) {
         let ca = Arc::new(Ca::new().unwrap());
+        let upstream = Upstream::default();
+        upstream.trust(listener_ca.map(|ca| ca.cert_pem.as_str()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         tokio::spawn(serve(
@@ -461,6 +642,7 @@ mod tests {
             Proxy {
                 ca: ca.clone(),
                 upstream_port,
+                upstream,
             },
         ));
         (address, ca)
@@ -477,7 +659,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_what_it_does_not_serve() {
-        let (proxy, _) = proxy_to(1).await;
+        let (proxy, _) = proxy_to(1, None).await;
         let answer = ask(
             &proxy,
             "GET http://example.com/ HTTP/1.1\r\nHost: x\r\n\r\n",
@@ -491,7 +673,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_name_that_does_not_resolve_is_named() {
-        let (proxy, _) = proxy_to(1).await;
+        let (proxy, _) = proxy_to(1, None).await;
         let answer = ask(
             &proxy,
             "CONNECT nowhere.invalid:443 HTTP/1.1\r\nHost: nowhere.invalid:443\r\n\r\n",
@@ -504,27 +686,13 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn terminates_tls_and_passes_plain_bytes_upstream() {
-        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = upstream.local_addr().unwrap().port();
-        let request = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
-        let reply = "HTTP/1.1 204 No Content\r\n\r\n";
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = upstream.accept().await.unwrap();
-            let mut got = vec![0; request.len()];
-            stream.read_exact(&mut got).await.unwrap();
-            stream.write_all(reply.as_bytes()).await.unwrap();
-            String::from_utf8(got).unwrap()
-        });
-        let (proxy, ca) = proxy_to(port).await;
-
+    /// CONNECTs to `localhost` through the proxy and completes the handshake, trusting the pod's CA.
+    async fn through(proxy: &str, ca: &Ca) -> tokio_rustls::client::TlsStream<TcpStream> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = rustls::RootCertStore::empty();
-        let ca_der = rustls::pki_types::pem::PemObject::from_pem_slice(ca.cert_pem.as_bytes())
-            .map(|der: CertificateDer<'static>| der)
+        roots
+            .add(CertificateDer::from_pem_slice(ca.cert_pem.as_bytes()).unwrap())
             .unwrap();
-        roots.add(ca_der).unwrap();
         let mut config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -532,7 +700,7 @@ mod tests {
             .with_no_client_auth();
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
-        let mut stream = TcpStream::connect(&proxy).await.unwrap();
+        let mut stream = TcpStream::connect(proxy).await.unwrap();
         stream
             .write_all(b"CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n")
             .await
@@ -542,18 +710,96 @@ mod tests {
         stream.read_exact(&mut established).await.unwrap();
         assert_eq!(established, expected);
 
-        let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
-            .connect(
-                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
-                stream,
-            )
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(ServerName::try_from("localhost").unwrap(), stream)
             .await
             .unwrap();
         assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
-        tls.write_all(request.as_bytes()).await.unwrap();
-        let mut answer = vec![0; reply.len()];
-        tls.read_exact(&mut answer).await.unwrap();
-        assert_eq!(String::from_utf8(answer).unwrap(), reply);
-        assert_eq!(server.await.unwrap(), request);
+        tls
+    }
+
+    const REQUEST: &str = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    const REPLY: &str = "HTTP/1.1 204 No Content\r\n\r\n";
+
+    /// Reads [`REQUEST`] from `stream` and answers [`REPLY`].
+    async fn answer(mut stream: impl AsyncReadExt + AsyncWriteExt + Unpin) -> String {
+        let mut got = vec![0; REQUEST.len()];
+        stream.read_exact(&mut got).await.unwrap();
+        stream.write_all(REPLY.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        String::from_utf8(got).unwrap()
+    }
+
+    async fn ask_through(proxy: &str, ca: &Ca) -> String {
+        let mut tls = through(proxy, ca).await;
+        tls.write_all(REQUEST.as_bytes()).await.unwrap();
+        let mut reply = vec![0; REPLY.len()];
+        tls.read_exact(&mut reply).await.unwrap();
+        String::from_utf8(reply).unwrap()
+    }
+
+    #[tokio::test]
+    async fn speaks_tls_to_a_listener_whose_certificate_covers_the_host() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let listener_ca = Ca::new().unwrap();
+        let config = listener_ca.server_config("localhost").unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = upstream.accept().await.unwrap();
+            let tls = tokio_rustls::TlsAcceptor::from(config)
+                .accept(stream)
+                .await
+                .unwrap();
+            answer(tls).await
+        });
+        let (proxy, ca) = proxy_to(port, Some(&listener_ca)).await;
+
+        assert_eq!(ask_through(&proxy, &ca).await, REPLY);
+        assert_eq!(server.await.unwrap(), REQUEST);
+    }
+
+    #[tokio::test]
+    async fn speaks_plain_http_to_a_listener_with_no_certificate_for_the_host() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let listener_ca = Ca::new().unwrap();
+        let config = listener_ca.server_config("elsewhere.example").unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = upstream.accept().await.unwrap();
+            let tls = tokio_rustls::TlsAcceptor::from(config).accept(stream).await;
+            assert!(tls.is_err());
+            let (stream, _) = upstream.accept().await.unwrap();
+            answer(stream).await
+        });
+        let (proxy, ca) = proxy_to(port, Some(&listener_ca)).await;
+
+        assert_eq!(ask_through(&proxy, &ca).await, REPLY);
+        assert_eq!(server.await.unwrap(), REQUEST);
+    }
+
+    #[tokio::test]
+    async fn sends_nothing_plain_to_a_host_it_cannot_trust() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        // Not the runtime's CA: a host's own server with a certificate no root vouches for.
+        let config = Ca::new().unwrap().server_config("localhost").unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = upstream.accept().await.unwrap();
+            let tls = tokio_rustls::TlsAcceptor::from(config).accept(stream).await;
+            assert!(tls.is_err());
+            tokio::time::timeout(Duration::from_secs(1), upstream.accept())
+                .await
+                .is_err()
+        });
+        let (proxy, _) = proxy_to(port, Some(&Ca::new().unwrap())).await;
+
+        let answer = ask(
+            &proxy,
+            "CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n",
+        )
+        .await;
+        assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
+        assert!(answer.contains("no trusted TLS to localhost"), "{answer}");
+        assert!(server.await.unwrap(), "a second connection was made");
     }
 }
