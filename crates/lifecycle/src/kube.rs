@@ -91,6 +91,21 @@ pub async fn reconcile(
         }
         _ => Vec::new(),
     };
+    // Until the watch has read a grant's level (as the runtime starts), nothing is cut or revoked: its bindings and
+    // listener stay as they are, so streams open under a grant that still stands go on. The first read reconciles it.
+    let now = chrono::Utc::now();
+    if grants
+        .iter()
+        .any(|g| g.expires_at.is_none_or(|at| at > now) && state.kube_access.pending(&g.params))
+    {
+        let recorded = records::bindings(&state.db, id).await?;
+        return Ok(Reconciled {
+            live: !recorded.is_empty(),
+            cut: false,
+            epoch: records::listener(&state.db, id).await?.to_string(),
+            revoked: Vec::new(),
+        });
+    }
     // A grant whose level's rules or scope are known to have changed is revoked rather than left suspended, so putting
     // them back doesn't bring it back without another approval (ADR 2).
     let mut revoked = Vec::new();

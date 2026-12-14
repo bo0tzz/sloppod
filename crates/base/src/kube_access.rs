@@ -618,7 +618,8 @@ impl KubeAccess {
             .expect("levels lock")
             .insert(name.to_owned(), read.clone());
         // After the level, so it never counts as seen missing on the placeholder it had before it was read.
-        self.observed
+        let first = self
+            .observed
             .write()
             .expect("observed lock")
             .insert(name.to_owned());
@@ -626,7 +627,8 @@ impl KubeAccess {
             Some(Ok(rules)) => Some(rules.hash.clone()),
             _ => None,
         };
-        if hash(&before) != hash(&Some(read)) {
+        // A first read counts as a change even when it finds the level missing: the grants of it are changed now.
+        if first || hash(&before) != hash(&Some(read)) {
             if let Some(old) = hash(&before) {
                 self.retired
                     .lock()
@@ -701,6 +703,15 @@ impl KubeAccess {
             .expect("retired lock")
             .get(&(level.to_owned(), hash.to_owned()))
             .is_some_and(|at| checked_at.is_none_or(|checked| checked < *at))
+    }
+
+    /// Whether `params`' level is one the deployment lists that the watch hasn't read since the runtime started:
+    /// until it has, whether the grants of it still stand isn't known, so the bindings they hold are left as they are
+    /// (and the authorizer, which goes by [`Self::approved_rules`], refuses their requests meanwhile).
+    pub fn pending(&self, params: &Value) -> bool {
+        let level = params["level"].as_str().unwrap_or_default();
+        self.settings.cluster_role(level).is_some()
+            && !self.observed.read().expect("observed lock").contains(level)
     }
 
     fn scope_held(&self, params: &Value) -> bool {
@@ -1547,9 +1558,14 @@ mod tests {
         assert!(access.changed(&write.grant.params) && !access.as_approved(&write.grant.params));
         // A level the first read finds missing is changed for the grants of it; one not yet read isn't.
         let restarted = KubeAccess::new(access.settings.clone(), None);
-        assert!(!restarted.changed(&write.grant.params));
+        // Not yet read, it binds what it bound and is refused meanwhile; read missing, it's changed, and the bindings
+        // are told.
+        assert!(restarted.pending(&write.grant.params) && !restarted.changed(&write.grant.params));
+        assert!(!restarted.as_approved(&write.grant.params));
+        let changes = restarted.subscribe();
         restarted.set_level("write", None);
-        assert!(restarted.changed(&write.grant.params));
+        assert!(changes.has_changed().unwrap());
+        assert!(!restarted.pending(&write.grant.params) && restarted.changed(&write.grant.params));
         // Edited and put back before anything reconciled.
         let read = access
             .check(&json!({"level": "read", "namespaces": ["app"]}))
