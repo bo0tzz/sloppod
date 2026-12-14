@@ -26,6 +26,9 @@ helm upgrade --install cilium cilium --repo https://helm.cilium.io --version 1.2
 
 k apply --server-side -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.14/sandbox.yaml
 k create namespace sloppod --dry-run=client -o yaml | k apply -f -
+# The namespace dev/values.yaml offers to `kube` grants, which the chart binds the runtime a Role in: made here too, since
+# dev/rollback.sh installs an earlier commit's chart without deploy.sh.
+k create namespace e2e-kube --dry-run=client -o yaml | k apply -f -
 k apply -n sloppod -f "$here/postgres.yaml"
 k apply -n sloppod -f "$here/blobs.yaml"
 k -n sloppod get secret sloppod-master-key >/dev/null 2>&1 ||
