@@ -893,6 +893,7 @@ The Spend by work item panel counts each export once under its whole label, so a
 Work items' costs (ADR 37) don't depend on the labels: they count each linked session's whole spend, from before its link too, split evenly between the items it was ever linked to.
 Cost is Claude Code's own estimate at API prices, sessions on a subscription included; Codex reports none.
 Claude Code prices every model at Anthropic's rates, endpoint models too, so the dashboards and the alert below count it for Claude models only (`sloppod.model!~"endpoint:.*"`); where the endpoint is LiteLLM, what it says an endpoint session spent shows on the session in the UI.
+Work items' costs (`docs/api.md`, "Work") leave the same series out and take what LiteLLM recorded for an endpoint session instead.
 
 The queries are MetricsQL on the names as sent (`sloppod.events{event.name="…"}`, `claude_code.cost.usage`), which is how VictoriaMetrics keeps OTLP metrics unless it's told otherwise: leave `-opentelemetry.usePrometheusNaming` and `-usePromCompatibleNaming` off.
 Claude Code exports its counters as deltas (`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`, its default), which VictoriaMetrics (v1.132 or later) keeps as they come, so the dashboards add them up with `sum_over_time` over `sloppod.temporality="delta"`; don't turn on deduplication or downsampling for them, which loses points.

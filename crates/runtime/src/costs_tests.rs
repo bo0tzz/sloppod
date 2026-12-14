@@ -473,3 +473,27 @@ async fn a_session_is_read_from_its_own_series_alone(db: PgPool) {
         }));
     }
 }
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn what_claude_code_counted_on_an_endpoint_model_is_left_out(db: PgPool) {
+    let graph = crate::work::create_graph(&db, "dev", "costs")
+        .await
+        .unwrap()
+        .id;
+    let session = linked_session(&db, item(&db, graph, "moved").await, 60, 100).await;
+    // Its exports at Anthropic's rates while it was on an endpoint's model, under either spelling of the label.
+    let on_endpoint = |model_label: &str, readings: &[(i64, f64)]| {
+        series(
+            json!({"__name__": "claude_code.cost.usage", "sloppod.temporality": "delta", "sloppod.session.id": session.to_string(), model_label: "endpoint:litellm/deepseek"}),
+            readings,
+        )
+    };
+    let base = query_api(vec![
+        cost(session, &[(70, 1.0)]),
+        on_endpoint("sloppod.model", &[(80, 164.0)]),
+        on_endpoint("sloppod_model", &[(90, 50.0)]),
+    ])
+    .await;
+    read_all(&db, &base, 200).await;
+    assert_eq!(spend(&db, session).await, Some((1.0, true)));
+}

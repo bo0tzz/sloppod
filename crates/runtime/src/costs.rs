@@ -263,6 +263,9 @@ pub(crate) async fn pass(
                 .spent(Some(session), from, end)
                 .await?
                 .iter()
+                // What it spent on an endpoint model is what the endpoint recorded (`endpoint_spend`), which
+                // `sloppod_work::costs` adds in.
+                .filter(|series| !series.endpoint)
                 .map(|series| series.total())
                 .sum();
             (dollars, whole)

@@ -704,6 +704,7 @@ mod tests {
         let spent = |session, steps: &[(i64, f64)]| Spent {
             session: Some(session),
             account: Some(account),
+            endpoint: false,
             steps: readings(steps),
         };
         let usage = Usage {
@@ -748,6 +749,7 @@ mod tests {
         usage.spent.push(Spent {
             session: Some(finished),
             account: Some(Uuid::now_v7()),
+            endpoint: false,
             steps: readings(&[(10, 4.0)]),
         });
         let need = rates(
