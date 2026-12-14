@@ -2936,6 +2936,8 @@ pub struct ProposalRow {
     pub decided_by: Option<String>,
     /// The session reviewing it, while it's in review (ADR 24).
     pub review_session_id: Option<Uuid>,
+    /// What carrying it out waits on, while it does.
+    pub progress: Option<Value>,
 }
 
 impl ProposalRow {
@@ -2955,6 +2957,10 @@ impl ProposalRow {
             review_session_id: self.review_session_id,
             summary: None,
             version: Some(proposal_version(&self.payload)),
+            progress: self
+                .progress
+                .clone()
+                .and_then(|progress| serde_json::from_value(progress).ok()),
         }
     }
 }
@@ -3077,7 +3083,7 @@ pub async fn matching_standing_approval(
     .await
 }
 
-pub(crate) const PROPOSAL_COLUMNS: &str = "id, session_id, kind, status, payload, result, error, reason, created_at, decided_at, decided_by, review_session_id";
+pub(crate) const PROPOSAL_COLUMNS: &str = "id, session_id, kind, status, payload, result, error, reason, created_at, decided_at, decided_by, review_session_id, progress";
 
 /// A new proposal, `pending` a human's review or `in_review` by a review session first (ADR 24).
 pub async fn insert_proposal(
@@ -3354,7 +3360,7 @@ pub async fn finish_proposal(
     error: Option<&str>,
 ) -> sqlx::Result<ProposalRow> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "update proposals set status = $2, result = $3, error = $4 where id = $1 returning {PROPOSAL_COLUMNS}"
+        "update proposals set status = $2, result = $3, error = $4, progress = null where id = $1 returning {PROPOSAL_COLUMNS}"
     )))
     .bind(id)
     .bind(status.as_str())

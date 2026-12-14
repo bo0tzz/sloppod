@@ -4160,6 +4160,25 @@ const server = http.createServer(async (req, res) => {
       session.broadcast();
       return json(res, 200, publicProposal(proposal));
     }
+    if (url.pathname === '/_mock/progress' && req.method === 'POST') {
+      // What an approved proposal being carried out waits on, as the runtime tells it: { id, note, until? }.
+      const body = await readBody(req);
+      const proposal = proposals.get(body.id ?? '');
+      if (!proposal || proposal.status !== 'approved') return json(res, 409, { error: 'no approved proposal by that id' });
+      proposal.progress = { note: body.note, at: now(), ...(body.until ? { until: body.until } : {}) };
+      broadcastProposal(proposal);
+      return json(res, 200, publicProposal(proposal));
+    }
+    if (url.pathname === '/_mock/carried' && req.method === 'POST') {
+      // An approved proposal carried out, as the runtime tells it: { id, status, result?, error? }; what it waited on goes.
+      const body = await readBody(req);
+      const proposal = proposals.get(body.id ?? '');
+      if (!proposal || proposal.status !== 'approved') return json(res, 409, { error: 'no approved proposal by that id' });
+      Object.assign(proposal, { status: body.status, result: body.result, error: body.error });
+      delete proposal.progress;
+      broadcastProposal(proposal);
+      return json(res, 200, publicProposal(proposal));
+    }
     if (url.pathname === '/_mock/wrap-up' && req.method === 'POST') {
       // A session wraps its item up, as `update_work`'s `wrap_up` does: { item, session, note, branch? }.
       const body = await readBody(req);

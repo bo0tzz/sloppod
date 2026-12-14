@@ -1742,6 +1742,7 @@ mod tests {
             review_session_id: None,
             summary: Some("Open a pull request on o/r".into()),
             version: None,
+            progress: None,
         };
         assert_eq!(
             proposal_text(&proposal),
