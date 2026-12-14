@@ -1022,6 +1022,39 @@ impl Credentials {
         Ok(row.map(Ok))
     }
 
+    /// Reads every owner's GitHub tokens' reach again ([`Credentials::refresh_github_user`]), under the job's `lease`,
+    /// so GraphQL's narrow-token rule (ADR 29) trusts a reach at most one run old. A token GitHub refuses, or one that
+    /// can't be read, is logged and left as it was. Says whether it could list them.
+    pub async fn refresh_github_users(&self, lease: &sloppod_db::jobs::Lease) -> bool {
+        let tokens = match self.of_kind(GITHUB_USER).await {
+            Ok(tokens) => tokens,
+            Err(e) => {
+                tracing::warn!(error = %e, "listing GitHub tokens to read their reach again");
+                return false;
+            }
+        };
+        for token in tokens {
+            match lease.check().await {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    tracing::warn!(error = %e, "checking the GitHub tokens job's lease");
+                    return false;
+                }
+            }
+            match self.refresh_github_user(&token.owner, token.id).await {
+                Ok(Some(Ok(_)) | None) => {}
+                Ok(Some(Err(why))) => {
+                    tracing::info!(owner = %token.owner, credential = %token.id, "GitHub refused a token on reading its reach again: {why}");
+                }
+                Err(e) => {
+                    tracing::warn!(owner = %token.owner, credential = %token.id, error = %e, "reading a token's reach again");
+                }
+            }
+        }
+        true
+    }
+
     /// One of the owner's GitHub tokens, by id, with the repository it reaches that's `wanted`, if it does (see
     /// [`Credentials::reaching`]).
     pub async fn github_user_reaching(
@@ -1605,6 +1638,63 @@ mod tests {
             kept.config["repositories"],
             refreshed.config["repositories"]
         );
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn every_github_token_s_reach_is_read_again_under_the_job_s_lease(db: PgPool) {
+        use sloppod_db::jobs::{Job, Lease};
+        let api = sloppod_github::tests::user_github(3).await;
+        let credentials = credentials(db.clone()).await.with_github_api(Some(api));
+        let mut tokens = Vec::new();
+        for owner in ["dev", "other"] {
+            let token = credentials
+                .create(
+                    owner,
+                    NewCredential {
+                        kind: GITHUB_USER.into(),
+                        name: "mine".into(),
+                        config: Default::default(),
+                        secret: "github_pat_good".into(),
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            // As if it was read before octo/r1 and octo/r2 were added to it on GitHub.
+            sqlx::query(
+                "update credentials set config = config || '{\"repositories\": [\"octo/r0\"]}' \
+                 where id = $1",
+            )
+            .bind(token.id)
+            .execute(&db)
+            .await
+            .unwrap();
+            tokens.push(token);
+        }
+        // Revoked on GitHub since: left as it was, and the others are still read.
+        sqlx::query("update credentials set secret = $2 where id = $1")
+            .bind(tokens[0].id)
+            .bind(credentials.vault.encrypt(b"github_pat_revoked").unwrap())
+            .execute(&db)
+            .await
+            .unwrap();
+        let replica = Uuid::now_v7();
+        sloppod_db::replicas::register(&db, replica, None)
+            .await
+            .unwrap();
+        let lease = Lease::take(&db, replica, Job::GithubTokens).await.unwrap();
+
+        assert!(credentials.refresh_github_users(&lease).await);
+        let reach = async |token: &CredentialRow| {
+            let row = credentials
+                .get(&token.owner, token.id)
+                .await
+                .unwrap()
+                .unwrap();
+            row.config["repositories"].as_array().unwrap().len()
+        };
+        assert_eq!(reach(&tokens[0]).await, 1);
+        assert_eq!(reach(&tokens[1]).await, 3);
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
