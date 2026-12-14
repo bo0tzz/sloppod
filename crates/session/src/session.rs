@@ -2519,6 +2519,8 @@ impl Hub {
         }
         self.unloaded.lock().expect("hub lock").insert(id);
         live.events.lock().expect("hub lock").take();
+        // The agent's work from here is the next owner's to see.
+        self.traces().agent_idle(id, "handed_off", None);
     }
 
     /// The sessions that changed, as they do, whoever owns them.

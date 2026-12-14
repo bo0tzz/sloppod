@@ -4561,6 +4561,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "opentelemetry",
+ "opentelemetry_sdk",
  "serde",
  "serde_json",
  "sloppod-accounts",

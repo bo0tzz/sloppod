@@ -32,6 +32,7 @@ sloppod-db = { workspace = true, features = ["test-util"] }
 sloppod-observe = { workspace = true, features = ["test-util"] }
 async-trait.workspace = true
 opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

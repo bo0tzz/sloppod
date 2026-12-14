@@ -936,8 +936,9 @@ A turn its agent was still running when the runtime restarted, handed the sessio
 
 The agent also works with no turn of the runtime's running: Claude Code starts on its own when a background task it ran ends, say.
 Each such stretch is a `sloppod.agent.background` span, a trace of its own, from the first update of the agent's that shows work (a message, a thought, a tool call, a plan, a compaction) to the result that ends it.
-It has the session's attributes, `sloppod.agent.background.end`, how it ended (`ended` with the agent's result, `turn` as a turn started, `disconnected` when the agent's link went, `parked`, or `stopped` with the session or the runtime), and `sloppod.agent.background.origin`, what Claude Code says started it, when it says (`task-notification`, or `task-notification/<subkind>` for one that delivers a prompt such as a scheduled one).
-It links to the session's last turn on this replica and to each of the agent's traces it saw meanwhile, so the agent's own `claude_code.interaction` joins it.
+It has the session's attributes, `sloppod.agent.background.end`, how it ended (`ended` with the agent's result, `turn` as a turn started, `disconnected` when the agent's link went, `handed_off` to another replica, `parked`, or `stopped` with the session or the runtime), and `sloppod.agent.background.origin`, what Claude Code says started it, when it says (`task-notification`, or `task-notification/<subkind>` for one that delivers a prompt such as a scheduled one).
+One still open when the runtime stops is written `stopped` with only `sloppod.session.id`, as reading the rest takes a query it has no time for.
+It links to the session's last turn on this replica, and to each of the agent's traces it saw on the agent's requests to the runtime meanwhile; an interaction that asks nothing of the runtime is found by `sloppod.session.id` and time.
 
 What users do is traced too.
 Each request to the API (`/api/v1/…`), to `/acp` and to the OAuth callback is a server span named by OTel's HTTP conventions, `<method> <route>`, with `http.request.method`, `http.route` (the route's template, such as `/api/v1/proposals/{id}/approve`, never the path itself), `http.response.status_code`, and `enduser.id`, the user, once the runtime knows who it is; a `5xx` is an error, with `error.type`.
