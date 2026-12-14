@@ -1007,6 +1007,331 @@
     },
     {
       "type": "timeseries",
+      "title": "Weekly quota at its reset, projected",
+      "description": "How much of the weekly (seven_day) window each account would have used when it starts over, if it kept on as it has: at this week's pace (its use since the window started, over the time since; read only from six hours in) and at the last day's pace (its rise over the last 24 hours, or since the window started if that's less). Above 100% it runs out before it resets. The day's pace follows a burst or an autopilot run at once and swings with day and night; the week's is steadier but slow to see a change.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "(max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.utilization{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) * 604800 / (time() - max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) + 604800)) and on (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (time() - max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) > -583200)",
+          "refId": "A",
+          "legendFormat": "{{sloppod.credential.owner}} {{sloppod.credential.kind}} {{sloppod.credential.id}} at this week's pace",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.utilization{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) + (clamp_min(max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.utilization{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) - (max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.utilization{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"} offset 1d) and on (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (time() - max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) > -518400) or max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.utilization{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) * 0), 0) / clamp((time() - max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) + 604800), 3600, 86400)) * (max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) - time())",
+          "refId": "B",
+          "legendFormat": "{{sloppod.credential.owner}} {{sloppod.credential.kind}} {{sloppod.credential.id}} at the last day's pace",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 17,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 47
+      }
+    },
+    {
+      "type": "table",
+      "title": "Weekly window: on course to run out?",
+      "description": "Each account's weekly (seven_day) window now: how much is used, when it starts over, how much it would have used by then at this week's pace and at the last day's (see the panel beside), and, when the last day's pace runs it out before then, when it would.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.utilization{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"})",
+          "refId": "A",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) * 1000",
+          "refId": "B",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "(max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.utilization{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) * 604800 / (time() - max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) + 604800)) and on (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (time() - max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) > -583200)",
+          "refId": "C",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.utilization{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) + (clamp_min(max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.utilization{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) - (max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.utilization{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"} offset 1d) and on (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (time() - max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) > -518400) or max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.utilization{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) * 0), 0) / clamp((time() - max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) + 604800), 3600, 86400)) * (max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) - time())",
+          "refId": "D",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "((time() + (1 - max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.utilization{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"})) / (clamp_min(max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.utilization{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) - (max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.utilization{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"} offset 1d) and on (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (time() - max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) > -518400) or max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.utilization{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) * 0), 0) / clamp((time() - max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"}) + 604800), 3600, 86400))) < max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"seven_day\", sloppod.credential.owner=~\"$owner\"})) * 1000",
+          "refId": "E",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "Value #A": "Used",
+              "Value #B": "Starts over",
+              "Value #C": "At reset, week's pace",
+              "Value #D": "At reset, day's pace",
+              "Value #E": "Runs out, day's pace",
+              "sloppod.credential.owner": "Owner",
+              "sloppod.credential.kind": "Kind",
+              "sloppod.credential.id": "Account"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Used"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "At reset, week's pace"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "At reset, day's pace"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "At reset, week's pace"
+            },
+            "properties": [
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 0.9
+                    },
+                    {
+                      "color": "red",
+                      "value": 1
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "At reset, day's pace"
+            },
+            "properties": [
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 0.9
+                    },
+                    {
+                      "color": "red",
+                      "value": 1
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Starts over"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "dateTimeAsIso"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Runs out, day's pace"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "dateTimeAsIso"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "id": 18,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 47
+      }
+    },
+    {
+      "type": "timeseries",
       "title": "Autopilot: sessions and target",
       "description": "Each autopilot run's target, the sessions its five-hour window has room for, by its last pass, next to the sessions holding its account's slots.",
       "datasource": {
@@ -1077,7 +1402,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 47
+        "y": 55
       }
     },
     {
@@ -1164,7 +1489,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 47
+        "y": 55
       }
     }
   ]
