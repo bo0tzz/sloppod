@@ -9667,6 +9667,10 @@ test('comments on lines of a pull request go to its agent with the rejection (#5
   const [proposal] = (await (await page.request.get(`/api/v1/proposals?session=${id}`)).json()) as Proposal[];
   expect(proposal.status).toBe('rejected');
   expect(proposal.reason).toBe('Tidy it before it goes out.');
+  // The comments are kept with it, to read however the notice fares.
+  const [kept] = await (await page.request.get(`/api/v1/proposals/${proposal.id}/change-requests`)).json();
+  expect(kept.note).toBe('Tidy it before it goes out.');
+  expect(kept.comments.map((c: { id: string }) => c.id)).toEqual(['c1', 'c2']);
   const notice = page.getByTestId('system-notice').filter({ hasText: 'Your proposal was rejected: Tidy it before it goes out.' });
   await expect(notice).toBeVisible();
   await expect(notice).toContainText('[c1] ui/src/lib/acp/connection.ts:1: Say the unit in the name');

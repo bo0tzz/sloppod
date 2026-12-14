@@ -281,16 +281,17 @@
   /** The change's version a rejection being written was opened on: its comments are on that version's lines. */
   let rejectingOn = '';
   const MOVED = 'Its branch moved while you were rejecting it: look at the new diff, then reject again.';
-  // A newer version, from the list or the detail, closes the form rather than sending it on a diff the user didn't see.
+  // A newer version while it still waits, from the list or the detail, closes the form rather than sending it on a diff
+  // the user didn't see; once decided, the footer offers no decision anyway.
   $effect(() => {
-    if (rejecting && commentsOn !== rejectingOn) {
+    if (rejecting && pending && commentsOn !== rejectingOn) {
       rejecting = false;
       actionError = MOVED;
     }
   });
 
   async function reject() {
-    if (commentsOn !== rejectingOn) {
+    if (pending && commentsOn !== rejectingOn) {
       rejecting = false;
       actionError = MOVED;
       return;

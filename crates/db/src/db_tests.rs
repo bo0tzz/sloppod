@@ -4014,6 +4014,49 @@ async fn a_request_for_changes_holds_only_the_version_the_user_saw(db: PgPool) {
 /// After a rollback, the previous release reads rows a newer one wrote (docs/deploy.md, "Rolling back"): a session of a
 /// kind, review policy or phase it doesn't know is left out of the lists, rather than failing them for every other
 /// session, or being read as a phase the runtime would act on (`starting` places its pod).
+/// A rejection with line comments holds only to the version the user saw, and keeps its comments with the proposal.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_rejection_with_comments_keeps_them_and_holds_to_the_version_seen(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let seen = json!({"head_sha": "a"});
+    let comments = json!([{"id": "c1", "path": "a.rs", "side": "new", "line": 1, "body": "x"}]);
+    let id = db::insert_proposal(&db, s, "github.pr.create", ProposalStatus::Pending, &seen)
+        .await
+        .unwrap()
+        .id;
+    let moved = json!({"head_sha": "b"});
+    assert!(
+        db::reject_with_comments(&db, id, &moved, Some("no"), &comments, "dev")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(db::change_requests(&db, id).await.unwrap().is_empty());
+
+    let row = db::reject_with_comments(&db, id, &seen, Some("no"), &comments, "dev")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, ProposalStatus::Rejected);
+    assert_eq!(row.reason.as_deref(), Some("no"));
+    let kept = db::change_requests(&db, id).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].version, db::proposal_version(&seen));
+    assert_eq!(
+        (kept[0].note.as_deref(), &kept[0].comments),
+        (Some("no"), &comments)
+    );
+    assert!(kept[0].answered_at.is_some(), "nothing waits on it");
+    assert!(db::open_change_request(&db, id).await.unwrap().is_none());
+    // Not twice: it isn't pending any more.
+    assert!(
+        db::reject_with_comments(&db, id, &seen, None, &comments, "dev")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn lists_skip_a_session_a_newer_release_wrote(db: PgPool) {
     let known = session(&db, "dev").await;

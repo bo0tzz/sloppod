@@ -765,9 +765,10 @@ A round that stalls doesn't keep the proposal in review: a reviewer that ends it
 With comments, `seen` is required: the rejection applies only to the proposal at that `version`, since the lines are that version's (400 without it, 409 once it moved).
 Comments are 400 for any other kind, a merge proposal included, and when they don't check.
 The proposal is `rejected` as any other, and the agent is told the reason and each comment at its lines, numbered `c1`, `c2`, … (`- [c1] src/a.rs:3-5: …`, a suggestion as `Fix:`), as a review's findings are, and that it may change the work and propose it again, or leave it if the reason says the change isn't wanted.
+The comments are kept with the proposal in the same write as the rejection, as a request for changes already answered (its `note` the reason), so they can be read whatever becomes of the notice.
 Rejection was once separate from requesting changes, which held the proposal in `changes_requested` for its agent to answer with `request_review`; the two are one now, and `POST /api/v1/proposals/{id}/request-changes` is gone.
 A proposal still held for such a request when the runtime was upgraded is answered as before: its agent's `request_review` re-pins it to its branch's new head, reviews what changed if it was reviewed and its owner's ChatGPT login is still there, and otherwise sends it straight back to `pending`, keeping the replies with the request.
-`GET /api/v1/proposals/{id}/change-requests` lists a proposal's earlier requests, first to last.
+`GET /api/v1/proposals/{id}/change-requests` lists a proposal's earlier requests and the comments a rejection carried, first to last.
 The web UI's proposal modal has a **+** beside each line of a pull request's or stack's diff: a click comments on that line, and a drag across the buttons or a shift-click a range; a comment can carry a suggested change, starting from the lines' text.
 Comments are kept as drafts in the browser for the proposal at its `version`, so a push that moves the lines drops them, and **Reject**, which counts them, sends them with its reason.
 The modal shows the last review round's findings at their lines when that round reviewed the commit shown, and the user's earlier requests for changes, with the agent's replies, above the change.
@@ -830,7 +831,7 @@ GET  /api/v1/proposals/{id}                          -> ProposalDetail
 GET  /api/v1/proposals/{id}/reviews                  -> Review[]   its review rounds, first to last
 POST /api/v1/proposals/{id}/approve?seen=<version>   -> Proposal   body: {} or edits, per kind (below); 400 for edits that don't apply, 409 once decided, or when `seen` is given and the proposal isn't at that `version` any more; a pull request or stack (which follows its branch while it waits) needs `seen`, 400 without
 POST /api/v1/proposals/{id}/reject?seen=<version>    -> Proposal   body: {reason?: string, comments?}; 409 once decided; comments only on a pull request or stack, with `seen` (Rejecting with comments on lines, above)
-GET  /api/v1/proposals/{id}/change-requests          -> ChangeRequest[]   the user's requests for changes, first to last
+GET  /api/v1/proposals/{id}/change-requests          -> ChangeRequest[]   the user's requests for changes and rejections' comments, first to last
 ```
 
 ```ts

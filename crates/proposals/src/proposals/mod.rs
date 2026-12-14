@@ -1152,17 +1152,33 @@ pub async fn decide(
             }
         }
     };
-    let Some(row) = db::decide_proposal_as_seen(
-        &state.db,
-        id,
-        was,
-        status,
-        payload.as_ref(),
-        reason.as_deref(),
-        decided_by,
-    )
-    .await?
-    else {
+    let decided = match was {
+        // Kept with the rejection, so they're there to read however the notice fares.
+        Some(seen) if !rejected_comments.is_empty() => {
+            db::reject_with_comments(
+                &state.db,
+                id,
+                seen,
+                reason.as_deref(),
+                &Value::Array(rejected_comments.clone()),
+                decided_by,
+            )
+            .await?
+        }
+        _ => {
+            db::decide_proposal_as_seen(
+                &state.db,
+                id,
+                was,
+                status,
+                payload.as_ref(),
+                reason.as_deref(),
+                decided_by,
+            )
+            .await?
+        }
+    };
+    let Some(row) = decided else {
         let now = db::get_proposal(&state.db, id).await?;
         return Err(match now {
             Some(now) if now.status == ProposalStatus::Pending => DecideError::Moved,

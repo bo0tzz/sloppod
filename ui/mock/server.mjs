@@ -3184,6 +3184,20 @@ async function handleApi(req, res, url) {
         proposal.status = 'rejected';
         proposal.decided_at = now();
         if (body.reason) proposal.reason = body.reason;
+        if (comments.length > 0) {
+          // Kept with it as a request already answered, as the runtime keeps them.
+          const requests = changeRequests.get(proposal.id) ?? [];
+          requests.push({
+            id: randomUUID(),
+            version: proposal.version ?? '',
+            ...(body.reason ? { note: body.reason } : {}),
+            comments,
+            requested_by: 'dev',
+            created_at: now(),
+            answered_at: now(),
+          });
+          changeRequests.set(proposal.id, requests);
+        }
         const listed = comments
           .map((c) => `- [${c.id}] ${c.path}:${c.line}${c.end_line ? `-${c.end_line}` : ''}${c.side === 'old' ? ' (removed lines)' : ''}${c.head ? ` on ${c.head}` : ''}: ${c.body}`)
           .join('\n');
