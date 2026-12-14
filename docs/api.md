@@ -850,6 +850,7 @@ type Proposal = {
   review_session_id?: string;                  // the session reviewing it, or that did
   version?: string;                            // a digest of `payload`; it changes as an undecided proposal follows its base or its branch. An approval that gives it as `seen` applies only to the proposal at that version (409 otherwise), and one of a pull request or stack has to give it (400 otherwise; `sloppodctl approve --seen`, with `sloppodctl proposals` listing versions), and every approval, given it or not, only to the payload it read (a rejection keeps whatever payload the proposal has by then): the web UI sends what it showed, and a standing approval what it matched
   summary?: string;                            // what it does, in a line: its kind's own summary, as notices give it; a UI shows it for kinds it doesn't render
+  progress?: { note: string; until?: string }; // while it's `approved` and being carried out: what that waits on, and when it gives up at the latest (RFC 3339); gone once it's carried out or fails
 };
 
 type ChangeRequest = {
@@ -887,6 +888,8 @@ type ProposalDetail = Proposal & {
 ```
 
 Approving returns as soon as the decision is recorded, with status `approved`; the proposal is carried out in the background and its outcome (`executed` or `failed`) follows as a `_sloppod/proposal` update, and in `GET /api/v1/proposals/{id}`.
+While it's carried out, a kind that has to wait says what on and until when, as the proposal's `progress`, sent as a `_sloppod/proposal` update too.
+Setting a pull request to merge (`github.pr.merge`) waits that way for a push to its head that may still be landing, looking again every 30 seconds for up to 15 minutes.
 Once carried out, its outcome is recorded even if the database is briefly away: the write is tried again, waiting up to a minute between tries, rather than the proposal being left `approved` and carried out again later.
 A proposal is carried out once however many runtime replicas there are ([ADR 38](adr/0038-several-runtime-replicas.md)): the replica carrying it out holds its advisory lock and a claim on it, and records the outcome only under that claim.
 One still `approved` that nobody is carrying out (never claimed, or claimed by a replica that died since) is carried out by whichever replica finds it first, at its start or within a minute.

@@ -922,6 +922,18 @@ pub mod api {
         /// `seen` applies only if the proposal is still what the user saw.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub version: Option<String>,
+        /// What carrying out an approved proposal waits on, while it does; gone once it's carried out or failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub progress: Option<ProposalProgress>,
+    }
+
+    /// What carrying out a proposal waits on.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ProposalProgress {
+        pub note: String,
+        /// When it stops waiting at the latest (RFC 3339).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub until: Option<String>,
     }
 
     /// One round of a proposal's review by another model (ADR 24).

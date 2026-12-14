@@ -4129,7 +4129,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, publicProposal(proposal));
     }
     if (url.pathname === '/_mock/proposal' && req.method === 'POST') {
-      // A proposal of a session in any state: { session, kind, status, payload, result?, error?, review?: {verdict, summary,
+      // A proposal of a session in any state: { session, kind, status, payload, result?, error?, progress?, review?: {verdict, summary,
       // head_sha?, findings?}, diff?, commits? }.
       const body = await readBody(req);
       const session = sessions.get(body.session ?? '');
@@ -4143,6 +4143,7 @@ const server = http.createServer(async (req, res) => {
         payload: body.payload,
         ...(body.result ? { result: body.result } : {}),
         ...(body.error ? { error: body.error } : {}),
+        ...(body.progress ? { progress: body.progress } : {}),
         created_at: now(),
         ...(decided ? { decided_at: now(), decided_by: 'dev' } : {}),
         ...(body.diff ? { diff: body.diff, commits: body.commits ?? [] } : {}),
@@ -4151,6 +4152,16 @@ const server = http.createServer(async (req, res) => {
       proposals.set(proposal.id, proposal);
       broadcastProposal(proposal);
       session.broadcast();
+      return json(res, 200, publicProposal(proposal));
+    }
+    if (url.pathname === '/_mock/carried' && req.method === 'POST') {
+      // An approved proposal carried out, as the runtime tells it: { id, status, result?, error? }; what it waited on goes.
+      const body = await readBody(req);
+      const proposal = proposals.get(body.id ?? '');
+      if (!proposal || proposal.status !== 'approved') return json(res, 409, { error: 'no approved proposal by that id' });
+      Object.assign(proposal, { status: body.status, result: body.result, error: body.error });
+      delete proposal.progress;
+      broadcastProposal(proposal);
       return json(res, 200, publicProposal(proposal));
     }
     if (url.pathname === '/_mock/wrap-up' && req.method === 'POST') {

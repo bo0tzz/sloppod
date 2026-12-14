@@ -774,6 +774,8 @@ export type Proposal = {
   /** A digest of its payload, which changes as an undecided proposal follows its branch; an approval sends it back as
    * `seen`, so it applies only to the proposal as it was shown. */
   version?: string;
+  /** What carrying out an approved proposal waits on, while it does, and when it gives up at the latest. */
+  progress?: { note: string; until?: string };
 };
 
 /** A proposal on the dashboard, with its latest review round's verdict (ADR 24), absent while the round runs. */
