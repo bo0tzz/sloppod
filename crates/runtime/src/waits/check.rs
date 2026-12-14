@@ -649,6 +649,7 @@ impl Egress for SessionEgress {
                     status: 503,
                     message: "sloppod: couldn't load the session.\n".into(),
                     content_type: None,
+                    expected: false,
                 };
             }
         };
