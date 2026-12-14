@@ -197,6 +197,11 @@
       // What's shown is the new payload at once; its diff follows with the detail.
       detail = null;
       resetForm();
+      // A rejection of a change carries comments on the lines it had, so one being written isn't sent on the new diff.
+      if (rejecting && (pr || stack)) {
+        rejecting = false;
+        actionError = 'Its branch moved while you were rejecting it: look at the new diff, then reject again.';
+      }
     }
     void load();
   });
@@ -653,7 +658,7 @@
               {#if drafted === 0}
                 No comments on lines: add some with the + beside a line.
               {:else}
-                {drafted} {drafted === 1 ? 'comment' : 'comments'} on lines go with it.
+                {drafted === 1 ? '1 comment on lines goes' : `${drafted} comments on lines go`} with it.
               {/if}
             </Text>
           {/if}

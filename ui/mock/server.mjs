@@ -4149,6 +4149,16 @@ const server = http.createServer(async (req, res) => {
       session.broadcast();
       return json(res, 200, publicProposal(proposal));
     }
+    if (url.pathname === '/_mock/proposal-moved' && req.method === 'POST') {
+      // An undecided change follows a push to its branch: { proposal }, with a new head and version.
+      const body = await readBody(req);
+      const proposal = proposals.get(body.proposal ?? '');
+      if (!proposal) return json(res, 404, { error: 'proposal not found' });
+      proposal.payload = { ...proposal.payload, head_sha: sha() };
+      proposal.version = sha();
+      broadcastProposal(proposal);
+      return json(res, 200, publicProposal(proposal));
+    }
     if (url.pathname === '/_mock/wrap-up' && req.method === 'POST') {
       // A session wraps its item up, as `update_work`'s `wrap_up` does: { item, session, note, branch? }.
       const body = await readBody(req);

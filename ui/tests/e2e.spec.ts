@@ -9694,6 +9694,28 @@ test("a stack's line comments name their layer, and removed lines are on the old
   await expect(page.getByTestId('system-notice')).toContainText(`[c1] ui/src/lib/acp/connection.ts:1 (removed lines) on ${branch}: Keep the old name as an alias`);
 });
 
+test("a rejection being written of a change whose branch moves isn't sent on the new diff (#52)", async ({ page }) => {
+  const id = await createSession(page, 'Propose a PR for sloppod');
+  await finishTurn(page);
+  const detail = page.getByTestId('proposal-detail');
+  await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
+  const code = detail.getByTestId('diff').filter({ hasText: 'ui/src/lib/acp/connection.ts' });
+  await code.getByRole('button', { name: 'Comment on line 1', exact: true }).click();
+  const composer = detail.getByTestId('comment-composer');
+  await composer.getByRole('textbox', { name: 'Comment' }).fill('Say what the unit is');
+  await composer.getByRole('button', { name: 'Add comment' }).click();
+  await page.getByRole('button', { name: 'Reject (1)…' }).click();
+  await expect(page.getByTestId('reject-comments-count')).toHaveText('1 comment on lines goes with it.');
+
+  const [proposal] = (await (await page.request.get(`/api/v1/proposals?session=${id}`)).json()) as Proposal[];
+  expect((await page.request.post('/_mock/proposal-moved', { data: { proposal: proposal.id } })).status()).toBe(200);
+  await expect(page.getByText('Its branch moved while you were rejecting it')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Reject', exact: true })).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Reject…' })).toBeVisible();
+  const [still] = (await (await page.request.get(`/api/v1/proposals?session=${id}`)).json()) as Proposal[];
+  expect(still.status).toBe('pending');
+});
+
 test("the reviewer's findings on the version shown are at their lines in the diff (#52)", async ({ page }) => {
   const id = await quietSession(page, 'findings at their lines');
   const diff = 'diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,3 @@\n fn a() {}\n+fn b() { a() }\n fn c() {}\n';
