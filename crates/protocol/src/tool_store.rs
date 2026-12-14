@@ -8,11 +8,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The backends whose tools the store takes: they lock a URL and checksum per platform from a source the session
-/// doesn't choose (packslip also the signer the project committed to), or (rust) a version rustup checks against its
-/// channel manifest. Others keep installing into the session's own volume: `http:` and `s3:` (the session gives the
-/// source), `conda:` (its dependencies are locked outside the tool's entry), `vfox:` and asdf plugins (plugin code runs
-/// to install), and `npm:`, `pypi:`, `cargo:`, `go:` and the like (they lock only a version or a dependency graph).
-pub const BACKENDS: &[&str] = &["aqua", "github", "gitlab", "forgejo", "packslip", "core"];
+/// doesn't choose (packslip also the signer the project committed to, and only for projects on GitHub: see
+/// [`PACKSLIP`]), or (rust) a version rustup checks against its channel manifest. Others keep installing into the
+/// session's own volume: `gitlab:` and `forgejo:` (a release's links can point anywhere, and locking fetches them),
+/// `http:` and `s3:` (the session gives the source), `conda:` (its dependencies are locked outside the tool's entry),
+/// `vfox:` and asdf plugins (plugin code runs to install), and `npm:`, `pypi:`, `cargo:`, `go:` and the like (they lock
+/// only a version or a dependency graph).
+pub const BACKENDS: &[&str] = &["aqua", "github", "packslip", "core"];
+
+/// The packslip projects the store takes: a packslip project names the host mise fetches its release list from, and
+/// on GitHub everything locking fetches is GitHub's.
+pub const PACKSLIP: &str = "packslip:github.com/";
 
 /// Rust's backend: its lock entry is only a version, and the installer also adds the components and targets the
 /// session's `rust-toolchain.toml` lists.
@@ -287,9 +293,24 @@ pub fn backend_kind(name: &str) -> Option<&str> {
 /// (`github:cli/cli[bin=gh]`) isn't taken: options don't change the store's path.
 pub fn supported_backend(backend: &str) -> bool {
     backend_kind(backend).is_some_and(|kind| BACKENDS.contains(&kind))
+        && (backend_kind(backend) != Some("packslip") || backend.starts_with(PACKSLIP))
         && backend
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "-_./:@".contains(c))
+}
+
+/// Why the installer won't download what its own lock names for `entry`, if it won't: a packslip's artifact URL is
+/// the publisher's to choose, so it has to be one of the project's own GitHub release downloads.
+pub fn download_out_of_reach(entry: &LockEntry) -> Option<String> {
+    let project = entry.backend.strip_prefix(PACKSLIP)?;
+    let prefix = format!("https://github.com/{project}/releases/download/");
+    let url = entry.url.as_deref().unwrap_or_default();
+    let in_reach = url
+        .get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(&prefix));
+    (!in_reach).then(|| {
+        format!("its packslip downloads it from {url}, not from the project's own GitHub releases ({prefix}...)")
+    })
 }
 
 /// Whether a version is one the installer passes to mise as it is: an exact version, not a prefix, path or reference.
@@ -452,17 +473,42 @@ repository_ids = { repository = "474521466" }
     }
 
     #[test]
+    fn a_packslip_downloads_only_from_its_projects_github_releases() {
+        let entries = lock_entries(LOCK, "linux-x64").unwrap();
+        let helmfile = entries["helmfile"][0].entry().unwrap();
+        assert_eq!(download_out_of_reach(&helmfile), None);
+        for url in [
+            "https://example.com/helmfile",
+            "http://github.com/helmfile/helmfile/releases/download/v1.9.0/x",
+            "https://github.com/someone/else/releases/download/v1.9.0/x",
+            "https://github.com/helmfile/helmfile.evil.example/x",
+            "https://github.com.evil.example/helmfile/helmfile/releases/download/v1/x",
+        ] {
+            let mut moved = helmfile.clone();
+            moved.url = Some(url.into());
+            assert!(download_out_of_reach(&moved).is_some(), "{url}");
+        }
+        let mut cased = helmfile.clone();
+        cased.url = Some("https://github.com/Helmfile/Helmfile/releases/download/v1.9.0/x".into());
+        assert_eq!(download_out_of_reach(&cased), None);
+        let jq = entries["jq"][0].entry().unwrap();
+        assert_eq!(download_out_of_reach(&jq), None, "only packslip's");
+    }
+
+    #[test]
     fn only_the_stores_backends_and_plain_versions_are_taken() {
         assert!(supported_backend("aqua:jqlang/jq"));
         assert!(supported_backend("github:cli/cli"));
         assert!(supported_backend("core:node"));
         assert!(supported_backend("packslip:github.com/helmfile/helmfile"));
-        assert!(supported_backend("gitlab:gitlab-org/cli"));
-        assert!(supported_backend("forgejo:codeberg.org/forgejo/forgejo"));
         for backend in [
             "npm:prettier",
             "cargo:ripgrep",
             "http:tool",
+            "gitlab:gitlab-org/cli",
+            "forgejo:forgejo/forgejo",
+            "packslip:example.com/tool",
+            "packslip:gitlab.com/group/tool",
             "s3:tool",
             "conda:python",
             "vfox:version-fox/vfox-nodejs",

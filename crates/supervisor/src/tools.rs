@@ -78,6 +78,9 @@ pub fn env(home: &Path) -> Vec<(String, String)> {
             rustup_home(home).display().to_string(),
         ),
         ("CARGO_HOME".into(), cargo_home(home).display().to_string()),
+        // The installer doesn't fetch packslip tools' skills, and a mise that would counts the store's copies as
+        // incomplete and installs them into the session's own volume again.
+        ("MISE_SKILLS_FETCH".into(), "0".into()),
     ]
 }
 
@@ -470,6 +473,7 @@ mod tests {
         assert_eq!(env["RUSTUP_HOME"], "/workspace/home/.rustup");
         // Where the installer's was, so the store's `rust/<version>` links point into it.
         assert_eq!(env["CARGO_HOME"], "/workspace/home/.cargo");
+        assert_eq!(env["MISE_SKILLS_FETCH"], "0");
     }
 
     /// A store's tool directory as mise leaves it: versions, aliases to them and its backend file.

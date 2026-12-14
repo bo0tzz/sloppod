@@ -209,11 +209,8 @@ fn mise_env(work: &Path, locked: bool) -> Vec<(String, String)> {
     if locked {
         env.push(("MISE_LOCKED".into(), "1".into()));
         env.push(("MISE_LOCKED_VERIFY_PROVENANCE".into(), "1".into()));
-        // A packslip tool fetches the skills it declares at install, each pinned by the signed packslip (a digest or
-        // a commit). Without them a session's mise counts the store's copy as incomplete and installs it into its own
-        // volume again. A skill that only comes from running code is left out.
-        env.push(("MISE_SKILLS_FETCH".into(), "1".into()));
-        env.push(("MISE_PACKSLIP_EXEC".into(), "0".into()));
+        // A packslip's skills can come from any URL its publisher signed, which the installer doesn't fetch.
+        env.push(("MISE_SKILLS_FETCH".into(), "0".into()));
     }
     env
 }
@@ -370,7 +367,7 @@ fn cached(wanted: &Wanted, platform: &str, store: &Store) -> Option<toml::Table>
     }
     let record: serde_json::Value =
         serde_json::from_slice(&std::fs::read(store.record(&entry)).ok()?).ok()?;
-    if record != json!({"url": entry.url, "checksum": entry.checksum})
+    if record != install_record(&entry)
         || !tool_store::disagreements(&entry, &wanted.entry).is_empty()
     {
         return None;
@@ -501,8 +498,12 @@ async fn install_one(
         ));
     }
 
+    if let Some(why) = tool_store::download_out_of_reach(&mine) {
+        return Err((Refusal::Unsupported, why));
+    }
+
     let record_path = store.record(&mine);
-    let record = json!({"url": mine.url, "checksum": mine.checksum});
+    let record = install_record(&mine);
     let result = match std::fs::read(&record_path) {
         Ok(found) => {
             let found: serde_json::Value = serde_json::from_slice(&found).unwrap_or_default();
@@ -573,6 +574,20 @@ async fn install_one(
             .map_err(|e| (Refusal::Failed, e))?;
     }
     Ok(result)
+}
+
+/// What the installer records of a store entry it installed: where from, and for a packslip who signed it, so one
+/// re-signed under the same version and download isn't served from the store unchecked. Other backends' records stay
+/// as they were.
+fn install_record(entry: &LockEntry) -> serde_json::Value {
+    let mut record = json!({"url": entry.url, "checksum": entry.checksum});
+    if let Some(signer) = &entry.signer {
+        record["signer"] = json!(signer);
+    }
+    if let Some(id) = &entry.repository_id {
+        record["repository_id"] = json!(id);
+    }
+    record
 }
 
 fn write_record(path: &Path, record: &serde_json::Value) -> Result<(), String> {
@@ -713,7 +728,7 @@ mod tests {
                 Some("install") => {
                     assert!(env.contains(&("MISE_LOCKED".into(), "1".into())));
                     assert!(env.contains(&("MISE_LOCKED_VERIFY_PROVENANCE".into(), "1".into())));
-                    assert!(env.contains(&("MISE_PACKSLIP_EXEC".into(), "0".into())));
+                    assert!(env.contains(&("MISE_SKILLS_FETCH".into(), "0".into())));
                     let config = std::fs::read_to_string(dir.join("mise.toml")).unwrap();
                     if self.failing.iter().any(|b| config.contains(b.as_str())) {
                         return Err("download failed".into());
@@ -751,7 +766,7 @@ backend = "packslip:github.com/helmfile/helmfile"
 
 [tools."packslip:github.com/helmfile/helmfile"."platforms.linux-x64"]
 checksum = "sha256:ddd"
-url = "https://example.com/helmfile"
+url = "https://github.com/helmfile/helmfile/releases/download/v1.9.0/helmfile.tar.gz"
 signer = "sigstore-oidc:https://github.com/helmfile/helmfile/.github/workflows/releaser.yaml"
 repository_ids = { repository = "474521466" }
 
@@ -843,7 +858,7 @@ backend = "core:rust"
             "helmfile",
             "packslip:github.com/helmfile/helmfile",
             "1.9.0",
-            Some("https://example.com/helmfile"),
+            Some("https://github.com/helmfile/helmfile/releases/download/v1.9.0/helmfile.tar.gz"),
             Some("sha256:ddd"),
         );
         wanted.entry.signer = Some(
@@ -875,6 +890,41 @@ backend = "core:rust"
                 && lock.contains("474521466"),
             "{lock}"
         );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_packslip_download_outside_its_projects_releases() {
+        let store = store();
+        let lock = OWN.replace(
+            "https://github.com/helmfile/helmfile/releases/download/v1.9.0/helmfile.tar.gz",
+            "http://10.0.0.1/helmfile",
+        );
+        let fake = Fake::new(&lock);
+        let mut wanted = helmfile();
+        wanted.entry.url = Some("http://10.0.0.1/helmfile".into());
+        let out = install(&job(vec![wanted]), &store, &fake, "linux-x64").await;
+        assert_eq!(reason(&out[0]), Refusal::Unsupported);
+        assert_eq!(
+            fake.ran(),
+            ["mise lock --platform linux-x64"],
+            "nothing installed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_packslip_resigned_under_the_same_download_isnt_served_from_the_store() {
+        let store = store();
+        install(&job(vec![helmfile()]), &store, &Fake::new(OWN), "linux-x64").await;
+        let resigned = OWN.replace("releaser.yaml", "other.yaml");
+        let mut wanted = helmfile();
+        wanted.entry.signer = Some(
+            "sigstore-oidc:https://github.com/helmfile/helmfile/.github/workflows/other.yaml"
+                .into(),
+        );
+        let fake = Fake::new(&resigned);
+        let out = install(&job(vec![wanted]), &store, &fake, "linux-x64").await;
+        assert_eq!(reason(&out[0]), Refusal::StoreDiffers);
+        assert_eq!(fake.ran(), ["mise lock --platform linux-x64"]);
     }
 
     #[tokio::test]
