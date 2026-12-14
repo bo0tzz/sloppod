@@ -2497,14 +2497,19 @@ pub async fn set_image_nudged(db: &PgPool, id: Uuid, image: &str) -> sqlx::Resul
         .map(|_| ())
 }
 
-/// Sets when the session, waiting for its usage limit, carries on; none when it isn't waiting.
+/// Sets when the session, waiting for its usage limit, carries on; none when it isn't waiting. A wait set or moved
+/// (e.g. by a quota update) for an autopilot run's digest session is recorded on its run in the same statement, so
+/// one moved to before the run's end is held at the end as any digest the reset carried on before it (ADR 32).
 pub async fn set_limited_until(
     db: &PgPool,
     id: Uuid,
     until: Option<DateTime<Utc>>,
 ) -> sqlx::Result<Option<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "update sessions set limited_until = $2 where id = $1 returning {SESSION_COLUMNS}"
+        "with digest as ( \
+           update autopilot_runs set digest_limited_until = $2 \
+           where digest_session = $1 and $2::timestamptz is not null) \
+         update sessions set limited_until = $2 where id = $1 returning {SESSION_COLUMNS}"
     )))
     .bind(id)
     .bind(until)
