@@ -41,12 +41,15 @@ async fn costed(db: &PgPool, item: Uuid, dollars: f64) {
     .execute(db)
     .await
     .unwrap();
-    sqlx::query("insert into session_spend (session_id, dollars, read_to, whole) values ($1, $2, now(), true)")
-        .bind(session)
-        .bind(dollars)
-        .execute(db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "insert into session_spend (session_id, dollars, read_to, whole, endpoint_locations) \
+         values ($1, $2, now(), true, '{}')",
+    )
+    .bind(session)
+    .bind(dollars)
+    .execute(db)
+    .await
+    .unwrap();
     sqlx::query("update work_items set state = 'done' where id = $1")
         .bind(item)
         .execute(db)
