@@ -1084,6 +1084,9 @@ pub enum ParkError {
     InTurn,
     #[error("the session is stopped")]
     Stopped,
+    /// It woke before what was to be done while it's parked was done, such as asking for its archive.
+    #[error("the session woke before its archive was asked for; try again")]
+    Woke,
     #[error(transparent)]
     Failed(#[from] anyhow::Error),
 }
@@ -6576,7 +6579,26 @@ impl Hub {
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<()>>,
     {
-        self.park_if(id, false, suspend).await.map(|_| ())
+        self.park_if(id, false, suspend, || async { Ok(()) })
+            .await
+            .map(|_| ())
+    }
+
+    /// Parks a session like [`Hub::park`], or runs `parked` under the same transition lock if it's parked already: so
+    /// what `parked` does lands before a wake that comes meanwhile, as what `suspend` does when it parks the session.
+    pub async fn park_else<F, Fut, G, GFut>(
+        self: &Arc<Self>,
+        id: Uuid,
+        suspend: F,
+        parked: G,
+    ) -> Result<(), ParkError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<()>>,
+        G: FnOnce() -> GFut,
+        GFut: Future<Output = anyhow::Result<()>>,
+    {
+        self.park_if(id, false, suspend, parked).await.map(|_| ())
     }
 
     /// Parks a session like [`Hub::park`], but only if it's idle with nothing going on: no turn, nothing queued, no
@@ -6593,18 +6615,21 @@ impl Hub {
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<()>>,
     {
-        self.park_if(id, true, suspend).await
+        self.park_if(id, true, suspend, || async { Ok(()) }).await
     }
 
-    async fn park_if<F, Fut>(
+    async fn park_if<F, Fut, G, GFut>(
         self: &Arc<Self>,
         id: Uuid,
         quiet: bool,
         suspend: F,
+        parked: G,
     ) -> Result<bool, ParkError>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<()>>,
+        G: FnOnce() -> GFut,
+        GFut: Future<Output = anyhow::Result<()>>,
     {
         let live = self.live(id);
         let _transition = live.transition.lock().await;
@@ -6615,7 +6640,10 @@ impl Hub {
             .map_err(anyhow::Error::from)?
         {
             Some(row) if row.phase() == Phase::Stopped => return Err(ParkError::Stopped),
-            Some(row) if row.phase() == Phase::Parked => return Ok(!quiet),
+            Some(row) if row.phase() == Phase::Parked => {
+                parked().await?;
+                return Ok(!quiet);
+            }
             Some(row) if quiet && row.phase() != Phase::Idle => return Ok(false),
             Some(_) => {}
             None => return Err(ParkError::Stopped),

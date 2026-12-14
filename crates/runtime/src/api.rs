@@ -148,7 +148,9 @@ fn decide_error(e: DecideError) -> ApiError {
 /// A session that's in a turn or deleted can't be parked: a conflict, not a failure.
 fn park_error(e: ParkError) -> ApiError {
     match e {
-        ParkError::InTurn | ParkError::Stopped => ApiError::conflict(e.to_string()),
+        ParkError::InTurn | ParkError::Stopped | ParkError::Woke => {
+            ApiError::conflict(e.to_string())
+        }
         ParkError::Failed(e) => e.into(),
     }
 }
@@ -2065,6 +2067,7 @@ mod tests {
     fn parking_conflicts_are_409s() {
         assert_eq!(park_error(ParkError::InTurn).kind, ErrorKind::Conflict);
         assert_eq!(park_error(ParkError::Stopped).kind, ErrorKind::Conflict);
+        assert_eq!(park_error(ParkError::Woke).kind, ErrorKind::Conflict);
         assert_eq!(
             park_error(ParkError::Failed(anyhow::anyhow!("no"))).kind,
             ErrorKind::Internal

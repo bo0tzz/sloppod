@@ -2103,6 +2103,54 @@ async fn a_park_during_a_wake_runs_after_it() {
     );
 }
 
+/// Parking a session that's parked already runs what's to be done then under the same lock, not a second one: a wake
+/// that comes meanwhile, as news can, waits for it, and so finds the archive asked for (`lifecycle::park_to_archive`).
+#[tokio::test]
+async fn parking_a_parked_session_runs_its_else_before_a_wake() {
+    let h = Harness::starting().await;
+    h.store.set_phase(h.id, Phase::Parked, None).await.unwrap();
+    let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let (asking, started) = tokio::sync::oneshot::channel::<()>();
+    let park = {
+        let (hub, id, steps) = (h.hub.clone(), h.id, steps.clone());
+        tokio::spawn(async move {
+            let suspended = steps.clone();
+            hub.park_else(
+                id,
+                || async move {
+                    suspended.lock().unwrap().push("suspended");
+                    Ok(())
+                },
+                || async move {
+                    asking.send(()).unwrap();
+                    released.await.unwrap();
+                    steps.lock().unwrap().push("asked");
+                    Ok(())
+                },
+            )
+            .await
+        })
+    };
+    started.await.unwrap();
+    let wake = {
+        let (hub, id, steps) = (h.hub.clone(), h.id, steps.clone());
+        tokio::spawn(async move {
+            hub.wake(id, || async move {
+                steps.lock().unwrap().push("placed");
+                Ok(())
+            })
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(steps.lock().unwrap().is_empty());
+    release.send(()).unwrap();
+    park.await.unwrap().unwrap();
+    wake.await.unwrap().unwrap();
+    assert_eq!(*steps.lock().unwrap(), ["asked", "placed"]);
+}
+
 #[tokio::test]
 async fn a_wake_during_parking_runs_after_it() {
     let h = Harness::ready().await;

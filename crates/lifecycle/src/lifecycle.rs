@@ -783,35 +783,68 @@ pub async fn park_quiet(
 }
 
 /// Parks a session its owner archives (ADR 25), and asks for its archive under its transition lock: as it parks it, or
-/// once it's parked if it was. So a wake already placing it finishes first, rather than clearing the request after,
-/// and news waiting for its agent, which wakes it once parked, finds the archive asked for. At the session's owner,
-/// if that's another replica (ADR 38); one too old to ask for it there parks it, and it's asked for here.
+/// under the same lock if it was parked already. So a wake already placing it finishes first, rather than clearing
+/// the request after, and news waiting for its agent, which wakes it once parked, finds the archive asked for. At the
+/// session's owner, if that's another replica (ADR 38); one too old to ask for it there parks it, and it's asked for
+/// here. One that woke before its archive was asked for is [`ParkError::Woke`]: not archived, so not a success.
 pub async fn park_to_archive(state: &AppState, session: &db::SessionRow) -> Result<(), ParkError> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let id = session.id;
+    let asked = AtomicBool::new(false);
     if park_at_owner(state, id, "archive", false, true)
         .await?
         .is_none()
     {
         state
             .hub
-            .park(id, || async {
-                suspend(state, id, "archive").await?;
-                // Asked for again below if this fails: failing here would give the parked session its agent back.
-                if let Err(e) = db::request_archive(&state.db, id).await {
-                    tracing::warn!(session = %id, error = %e, "asking for a session's archive as it parks");
-                }
-                Ok(())
-            })
+            .park_else(
+                id,
+                || async {
+                    suspend(state, id, "archive").await?;
+                    // Asked for again below if this fails: failing here would give the parked session its agent back.
+                    match db::request_archive(&state.db, id).await {
+                        Ok(()) => asked.store(true, Ordering::Relaxed),
+                        Err(e) => tracing::warn!(
+                            session = %id, error = %e, "asking for a session's archive as it parks"
+                        ),
+                    }
+                    Ok(())
+                },
+                || async {
+                    db::request_archive(&state.db, id).await?;
+                    asked.store(true, Ordering::Relaxed);
+                    Ok(())
+                },
+            )
             .await?;
     }
-    state
+    if asked.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let requested = state
         .hub
         .while_parked(id, || async {
             db::request_archive(&state.db, id).await?;
             Ok(())
         })
         .await?;
-    Ok(())
+    if requested.is_some() {
+        return Ok(());
+    }
+    // Not parked any more: the owner may have asked for it before it woke, and it may have been archived since.
+    match db::get_session(&state.db, id)
+        .await
+        .map_err(anyhow::Error::from)?
+    {
+        Some(row)
+            if row.archive_requested_at.is_some()
+                || row.archive_started_at.is_some()
+                || row.archived_at.is_some() =>
+        {
+            Ok(())
+        }
+        _ => Err(ParkError::Woke),
+    }
 }
 
 /// Parks session `id` at its owner if that's another replica, saying whether it parked it; `None` when it's for this
@@ -840,6 +873,7 @@ pub fn park_error_to_rpc(e: ParkError) -> RpcError {
     let (kind, why) = match &e {
         ParkError::InTurn => (ErrorKind::Conflict, "in_turn"),
         ParkError::Stopped => (ErrorKind::Conflict, "stopped"),
+        ParkError::Woke => (ErrorKind::Conflict, "woke"),
         ParkError::Failed(_) => (ErrorKind::Unavailable, "failed"),
     };
     let mut rpc = RpcError::of(kind, format!("{e:#}"));
@@ -852,6 +886,7 @@ fn park_error_from_rpc(e: RpcError) -> ParkError {
     match e.data.as_ref().and_then(|d| d["park"].as_str()) {
         Some("in_turn") => ParkError::InTurn,
         Some("stopped") => ParkError::Stopped,
+        Some("woke") => ParkError::Woke,
         _ => ParkError::Failed(anyhow::anyhow!(e.message)),
     }
 }

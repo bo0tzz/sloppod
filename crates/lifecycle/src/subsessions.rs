@@ -538,6 +538,7 @@ pub async fn park(state: &AppState, parent: Uuid, arguments: &Value) -> Result<S
             Err("it's in a turn; message it to wrap up, or try again once it's idle".into())
         }
         Err(ParkError::Stopped) => Err("that session is stopped".into()),
+        Err(e @ ParkError::Woke) => Err(e.to_string()),
         Err(ParkError::Failed(e)) => Err(failure_message(e)),
     }
 }
