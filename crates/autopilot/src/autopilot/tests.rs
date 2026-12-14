@@ -351,31 +351,48 @@ fn a_failed_listing_of_the_apps_repositories_starts_no_session() {
     let wanted = ["o/a".to_owned(), "o/b".to_owned()];
     let listing = || Ok(vec!["O/B".to_owned(), "o/a".to_owned()]);
     // A listing that fails is an error, which `launch` returns before it starts anything; the next pass tries again.
-    let failed = starting_repos(Err(anyhow::anyhow!("403")), &wanted, true, "item x");
+    let failed = starting_repos(Err(anyhow::anyhow!("403")), &[], &wanted, true, "item x");
     assert!(failed.is_err());
     // An item's first that's reachable, as GitHub spells it; a digest's every one.
     assert_eq!(
-        starting_repos(listing(), &wanted, true, "item x").unwrap(),
+        starting_repos(listing(), &[], &wanted, true, "item x").unwrap(),
         ["o/a"]
     );
     assert_eq!(
-        starting_repos(listing(), &wanted[1..], true, "item x").unwrap(),
+        starting_repos(listing(), &[], &wanted[1..], true, "item x").unwrap(),
         ["O/B"]
     );
     assert_eq!(
-        starting_repos(listing(), &wanted, false, "run x").unwrap(),
+        starting_repos(listing(), &[], &wanted, false, "run x").unwrap(),
         ["o/a", "O/B"]
     );
     // Reaching none of them, or wanting none, starts without one (ADR 1).
     assert!(
-        starting_repos(Ok(vec!["o/c".into()]), &wanted, true, "item x")
+        starting_repos(Ok(vec!["o/c".into()]), &[], &wanted, true, "item x")
             .unwrap()
             .is_empty()
     );
     assert!(
-        starting_repos(listing(), &[], true, "item x")
+        starting_repos(listing(), &[], &[], true, "item x")
             .unwrap()
             .is_empty()
+    );
+    // A repository the settings grant with a token is had without the App: a failed listing starts with it.
+    let by_token = ["O/B".to_owned()];
+    assert_eq!(
+        starting_repos(
+            Err(anyhow::anyhow!("403")),
+            &by_token,
+            &wanted,
+            true,
+            "item x"
+        )
+        .unwrap(),
+        ["O/B"]
+    );
+    assert_eq!(
+        starting_repos(Ok(vec![]), &by_token, &wanted, true, "item x").unwrap(),
+        ["O/B"]
     );
 }
 

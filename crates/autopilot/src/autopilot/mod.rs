@@ -1147,17 +1147,24 @@ async fn launch(
         }
         Repos::These(wanted) => (wanted.to_vec(), false, format!("run {}", run.id)),
     };
-    // Nothing to look for needs no listing, so a failed one doesn't hold up a session without a repository.
-    let listing = if wanted.is_empty() {
+    // The repositories the settings grant with a token of the owner's, which don't need the App.
+    let extra = settings.starting_grants();
+    let by_token: Vec<String> = extra
+        .iter()
+        .filter(|g| g.capability == capability::REPO && g.credential.is_some())
+        .filter_map(|g| g.params["repo"].as_str().map(str::to_owned))
+        .collect();
+    // Only what the App has to reach needs listing, so a failed listing doesn't hold up the rest.
+    let listing = if wanted.iter().all(|w| find_repo(&by_token, w).is_some()) {
         Ok(Vec::new())
     } else {
         crate::starting::accessible_repos(state, owner).await
     };
-    let repos = starting_repos(listing, &wanted, first_only, &of)?;
+    let repos = starting_repos(listing, &by_token, &wanted, first_only, &of)?;
     let wanted = starting_set(
         &repos,
         &crate::starting::on_by_default(&crate::starting::offered(state, owner).await?),
-        &settings.starting_grants(),
+        &extra,
         run.graph_id,
         new.level,
     );
@@ -1212,19 +1219,30 @@ async fn launch(
     Ok(id)
 }
 
-/// The repositories a session [`launch`] starts for `of` starts with: those of `wanted` the GitHub App's `listing` has,
-/// or only the first of them with `first_only`. A failed listing starts nothing, so the next pass tries again rather
-/// than start the session without its repository; wanting some and reaching none starts it without, and says so.
+/// The repositories a session [`launch`] starts for `of` starts with: those of `wanted` the settings grant with a token
+/// (`by_token`) or the GitHub App's `listing` has, or only the first of them with `first_only`. A failed listing starts
+/// nothing, unless a token reaches one of them, so the next pass tries again rather than start the session without its
+/// repository; wanting some and reaching none starts it without, and says so.
 fn starting_repos(
     listing: anyhow::Result<Vec<String>>,
+    by_token: &[String],
     wanted: &[String],
     first_only: bool,
     of: &str,
 ) -> anyhow::Result<Vec<String>> {
-    let accessible = listing?;
-    let mut repos = wanted
-        .iter()
-        .filter_map(|wanted| find_repo(&accessible, wanted).cloned());
+    let accessible = match listing {
+        Ok(accessible) => accessible,
+        Err(e) if wanted.iter().any(|w| find_repo(by_token, w).is_some()) => {
+            tracing::warn!(of, error = %format!("{e:#}"), "an autopilot session starts with only the repositories tokens reach");
+            Vec::new()
+        }
+        Err(e) => return Err(e),
+    };
+    let mut repos = wanted.iter().filter_map(|wanted| {
+        find_repo(&accessible, wanted)
+            .or_else(|| find_repo(by_token, wanted))
+            .cloned()
+    });
     let repos: Vec<String> = if first_only {
         repos.next().into_iter().collect()
     } else {
@@ -1234,7 +1252,7 @@ fn starting_repos(
         tracing::warn!(
             of,
             wanted = %wanted.join(", "),
-            "an autopilot session starts without a repository: the GitHub App reaches none it wants"
+            "an autopilot session starts without a repository: neither the GitHub App nor a token reaches any it wants"
         );
     }
     Ok(repos)
