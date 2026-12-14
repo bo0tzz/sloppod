@@ -439,21 +439,20 @@ pub fn kept_lock(
     Some(lock.to_owned())
 }
 
-/// The components and targets the installer has recorded adding to the store's rust `version`.
-pub fn rust_extras(store: &Path, version: &str) -> (BTreeSet<String>, BTreeSet<String>) {
-    let found: Value = std::fs::read(rust_extras_path(store, version))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    let names = |key: &str| {
-        found[key]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|n| n.as_str().map(str::to_owned))
+/// The components and targets the installer has recorded adding to the store's rust `version`; `None` where it has
+/// recorded none, as for a toolchain it hasn't finished (it writes the record last) or installed before it kept one.
+pub fn rust_extras(store: &Path, version: &str) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+    let found: Value =
+        serde_json::from_slice(&std::fs::read(rust_extras_path(store, version)).ok()?).ok()?;
+    let names = |key: &str| -> Option<BTreeSet<String>> {
+        found
+            .get(key)?
+            .as_array()?
+            .iter()
+            .map(|n| n.as_str().map(str::to_owned))
             .collect()
     };
-    (names("components"), names("targets"))
+    Some((names("components")?, names("targets")?))
 }
 
 /// Which of `job`'s tools the store serves as it is, without the installer, by index: those [`kept_lock`] passes and,
@@ -464,11 +463,11 @@ pub fn served_from_store(store: &Path, job: &InstallJob, now: SystemTime) -> Vec
         .enumerate()
         .filter(|(_, w)| kept_lock(store, &w.entry, &job.platform, now).is_some())
         .filter(|(_, w)| {
-            w.entry.backend != RUST || {
-                let (components, targets) = rust_extras(store, &w.entry.version);
-                job.rust_components.iter().all(|c| components.contains(c))
-                    && job.rust_targets.iter().all(|t| targets.contains(t))
-            }
+            w.entry.backend != RUST
+                || rust_extras(store, &w.entry.version).is_some_and(|(components, targets)| {
+                    job.rust_components.iter().all(|c| components.contains(c))
+                        && job.rust_targets.iter().all(|t| targets.contains(t))
+                })
         })
         .map(|(i, _)| i)
         .collect()

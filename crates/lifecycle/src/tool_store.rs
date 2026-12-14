@@ -330,6 +330,35 @@ async fn installer_token(app: Option<&GitHubApp>) -> Option<String> {
     }
 }
 
+/// How long reading the store for what it serves may take before the installer gets every tool.
+const STORE_BUDGET: Duration = Duration::from_secs(5);
+/// Reads of the store at once: a stalled volume holds no more of the blocking pool than this.
+static STORE_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// [`tool_store::served_from_store`], off the async workers, since the store is a network volume that can stall;
+/// nothing when it takes longer than [`STORE_BUDGET`] or can't be read.
+async fn served(store: &Path, job: &InstallJob) -> Vec<usize> {
+    let (store, job_copy) = (store.to_owned(), job.clone());
+    let read = async {
+        // The permit goes with the read, so one still stalled after the budget keeps holding it.
+        let permit = STORE_READS.acquire().await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            tool_store::served_from_store(&store, &job_copy, SystemTime::now())
+        })
+        .await
+        .ok()
+    };
+    match tokio::time::timeout(STORE_BUDGET, read).await {
+        Ok(Some(served)) => served,
+        Ok(None) => Vec::new(),
+        Err(_) => {
+            tracing::warn!("reading the tool store took too long; the installer gets every tool");
+            Vec::new()
+        }
+    }
+}
+
 /// Answers a session's request: what came of each tool it names. A tool the store at `store` (the runtime's read-only
 /// mount of it, where it has one) serves as it is, from the installer's own kept lock, is answered without the
 /// installer; the installer runs only for the rest. `github` is the session owner's GitHub App, if they have one, whose
@@ -347,7 +376,7 @@ pub async fn install(
         refused: mut outcomes,
     } = plan(request)?;
     if let Some(store) = store {
-        let served = tool_store::served_from_store(store, &job, SystemTime::now());
+        let served = served(store, &job).await;
         let (in_store, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut job.tools)
             .into_iter()
             .enumerate()
@@ -1006,5 +1035,31 @@ rust = "1.90.0"
             [("jq", ToolResult::InStore), ("rust", ToolResult::InStore)]
         );
         assert_eq!(installer.tokens.lock().unwrap().len(), before + 1);
+    }
+
+    #[sqlx::test]
+    async fn rust_is_served_as_it_is_only_with_its_toolchain_recorded(db: PgPool) {
+        let (store, installer) = (temp_store(), installer());
+        keep(&store, "rust", &rust_entry(), Duration::from_secs(60));
+        let req = request("[tools]\nrust = \"1.90.0\"\n");
+        // No components or targets asked for, but nothing recorded of the toolchain: the installer runs.
+        let outcomes = install(&Locks::default(), &db, &installer, None, Some(&store), &req)
+            .await
+            .unwrap();
+        assert_eq!(results(&outcomes), [("rust", ToolResult::Installed)]);
+        assert_eq!(installer.tokens.lock().unwrap().len(), 1);
+
+        let extras = tool_store::rust_extras_path(&store, "1.90.0");
+        std::fs::create_dir_all(extras.parent().unwrap()).unwrap();
+        std::fs::write(
+            &extras,
+            serde_json::json!({"components": [], "targets": []}).to_string(),
+        )
+        .unwrap();
+        let outcomes = install(&Locks::default(), &db, &installer, None, Some(&store), &req)
+            .await
+            .unwrap();
+        assert_eq!(results(&outcomes), [("rust", ToolResult::InStore)]);
+        assert_eq!(installer.tokens.lock().unwrap().len(), 1);
     }
 }

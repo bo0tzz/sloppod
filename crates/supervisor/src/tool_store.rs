@@ -561,8 +561,13 @@ async fn rust_extras(
         args.extend(names.iter().map(String::as_str));
         runner.run(&store.work, &kept, &args, &[]).await?;
     }
-    // What the toolchain has now, so the runtime can serve a request that asks for no more without an installer.
-    let (mut components, mut targets) = tool_store::rust_extras(&store.installs, version);
+    // What the toolchain has now, so the runtime can serve a request that asks for no more without an installer; only
+    // once the rustup binary sessions link to is in the store.
+    if !kept.exists() {
+        return Ok(());
+    }
+    let (mut components, mut targets) =
+        tool_store::rust_extras(&store.installs, version).unwrap_or_default();
     components.extend(job.rust_components.iter().cloned());
     targets.extend(job.rust_targets.iter().cloned());
     if let Err(e) = write_record(
@@ -1118,7 +1123,7 @@ backend = "core:rust"
             )]
         );
         // What the toolchain has is recorded, for the runtime to serve it without an installer.
-        let (components, targets) = tool_store::rust_extras(&store.installs, "1.90.0");
+        let (components, targets) = tool_store::rust_extras(&store.installs, "1.90.0").unwrap();
         assert_eq!(
             components.into_iter().collect::<Vec<_>>(),
             ["clippy", "rust-analyzer", "rust-src"]
