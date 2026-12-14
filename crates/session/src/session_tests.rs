@@ -17,7 +17,7 @@ use crate::agent::{AgentConn, RpcError, from_agent};
 use crate::db::SessionRow;
 use crate::limits;
 use crate::session::{
-    CONTAINER_END_NEWS_FOR, Hub, NEWS_RETRY_SAME, TurnEnd, UiEvent, WakeFor, event_time,
+    CONTAINER_END_NEWS_FOR, Hub, NEWS_RETRY_SAME_FOR, TurnEnd, UiEvent, WakeFor, event_time,
 };
 use crate::store::SessionStore;
 use crate::store::memory::MemoryStore;
@@ -5409,20 +5409,36 @@ fn answered_wakes(hub: &Hub) -> mpsc::UnboundedReceiver<Answered> {
     rx
 }
 
-/// A wake for news that keeps failing the same way, such as a placement the cluster refuses, stops being tried after
-/// a few tries rather than every few minutes for good; one whose failure changes is still tried.
+/// Answers each wake tried with `error(n)` (`n` counting from 0) until one is tried at or past `until`, which is left
+/// unanswered and returned with when it came.
+async fn fail_wakes_until(
+    tried: &mut mpsc::UnboundedReceiver<Answered>,
+    until: tokio::time::Instant,
+    error: impl Fn(usize) -> String,
+) -> (tokio::time::Instant, Answered) {
+    for n in 0.. {
+        let wake = tried.recv().await.unwrap();
+        let at = tokio::time::Instant::now();
+        if at >= until {
+            return (at, wake);
+        }
+        wake.1.send(Err(anyhow::anyhow!(error(n)))).unwrap();
+    }
+    unreachable!()
+}
+
+/// A wake for news that keeps failing the same way, such as a placement the cluster refuses, stops being tried once it
+/// has for an hour, rather than every 10 minutes for good.
 #[tokio::test(start_paused = true)]
-async fn a_wake_for_news_that_keeps_failing_the_same_way_stops_being_tried() {
+async fn a_wake_for_news_that_fails_the_same_way_for_an_hour_stops_being_tried() {
     let h = Harness::starting().await;
     h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
     let mut tried = answered_wakes(&h.hub);
+    let start = tokio::time::Instant::now();
     h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
-    for _ in 0..NEWS_RETRY_SAME {
-        let (_, answer) = tried.recv().await.unwrap();
-        answer
-            .send(Err(anyhow::anyhow!("volumeClaimTemplates is immutable")))
-            .unwrap();
-    }
+    let immutable = |_| "volumeClaimTemplates is immutable".to_owned();
+    let (_, (_, last)) = fail_wakes_until(&mut tried, start + NEWS_RETRY_SAME_FOR, immutable).await;
+    last.send(Err(anyhow::anyhow!(immutable(0)))).unwrap();
     assert!(
         tokio::time::timeout(Duration::from_secs(24 * 3600), tried.recv())
             .await
@@ -5430,18 +5446,80 @@ async fn a_wake_for_news_that_keeps_failing_the_same_way_stops_being_tried() {
         "given up: not tried again"
     );
 
-    // News that comes later tries again, and failures that differ don't count as the same.
+    // News that comes later tries again.
     h.hub
         .notify(h.id, "sloppod: it conflicts again.".into())
         .await;
-    for n in 0..NEWS_RETRY_SAME * 2 {
-        let (_, answer) = tried.recv().await.unwrap();
-        answer
-            .send(Err(anyhow::anyhow!("no room for its pod ({})", n % 2)))
-            .unwrap();
-    }
     let (_, answer) = tried.recv().await.unwrap();
     answer.send(Ok(())).unwrap();
+}
+
+/// The controls: a wake that fails the same way many times within the hour, as through an outage of the cluster's API,
+/// is still tried, and wakes once that's over; so is one whose failure keeps changing, past the hour.
+#[tokio::test(start_paused = true)]
+async fn a_wake_for_news_that_fails_alike_for_less_than_an_hour_or_otherwise_is_still_tried() {
+    let h = Harness::starting().await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    let mut tried = answered_wakes(&h.hub);
+    let start = tokio::time::Instant::now();
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    let outage = |_| "503 Service Unavailable".to_owned();
+    // Eight tries, the first seven failed, by 45 minutes in.
+    let (_, (_, answer)) =
+        fail_wakes_until(&mut tried, start + Duration::from_secs(45 * 60), outage).await;
+    answer.send(Ok(())).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3600), tried.recv())
+            .await
+            .is_err(),
+        "woken: not tried again"
+    );
+
+    let start = tokio::time::Instant::now();
+    h.hub
+        .notify(h.id, "sloppod: it conflicts again.".into())
+        .await;
+    let (_, (_, answer)) = fail_wakes_until(&mut tried, start + 2 * NEWS_RETRY_SAME_FOR, |n| {
+        format!("no room for its pod ({})", n % 2)
+    })
+    .await;
+    answer.send(Ok(())).unwrap();
+}
+
+/// News to act on whose own wake fails while the last try before giving up runs is tried for, not left with what
+/// that try gave up on.
+#[tokio::test(start_paused = true)]
+async fn a_wake_that_fails_during_the_last_try_is_tried_before_giving_up() {
+    let h = Harness::starting().await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    let mut tried = answered_wakes(&h.hub);
+    let start = tokio::time::Instant::now();
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    let immutable = |_| "volumeClaimTemplates is immutable".to_owned();
+    let (_, (_, last)) = fail_wakes_until(&mut tried, start + NEWS_RETRY_SAME_FOR, immutable).await;
+    h.hub
+        .notify_own_work(h.id, "sloppod: o/r#7 conflicts with its base.".into())
+        .await;
+    let (why, answer) = tried.recv().await.unwrap();
+    assert_eq!(why, WakeFor::OwnWork);
+    answer
+        .send(Err(anyhow::anyhow!("no room for its pod")))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    last.send(Err(anyhow::anyhow!(immutable(0)))).unwrap();
+    let (why, answer) = tried.recv().await.unwrap();
+    assert_eq!(
+        why,
+        WakeFor::OwnWork,
+        "tried again at once, for its own work"
+    );
+    answer.send(Ok(())).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3600), tried.recv())
+            .await
+            .is_err(),
+        "woken: not tried again"
+    );
 }
 
 #[tokio::test(start_paused = true)]

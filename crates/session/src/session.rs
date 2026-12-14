@@ -110,10 +110,10 @@ fn news_waiting(queue: &[Queued]) -> Option<WakeFor> {
 /// How long a wake for news that failed waits before it's tried again, doubling up to [`NEWS_RETRY_MOST`].
 const NEWS_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(15);
 const NEWS_RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-/// How many wakes for news in a row may fail the same way before the hub stops trying: one that fails alike each time,
-/// such as a placement the cluster refuses, won't mend by itself, and the failed wake shows on the session meanwhile.
-/// News that arrives later tries again.
-pub(crate) const NEWS_RETRY_SAME: u32 = 5;
+/// How long wakes for news may keep failing the same way before the hub stops trying: long enough to ride out an outage
+/// of the cluster's API, while one that fails alike for an hour, such as a placement the cluster refuses, isn't retried
+/// for good. The failed wake shows on the session meanwhile, and news that arrives later, or a restart, tries again.
+pub(crate) const NEWS_RETRY_SAME_FOR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// How many messages wait behind the running turn, as `_sloppod/queue` lists them.
 fn waiting_behind(queue: &[Queued]) -> usize {
@@ -1615,7 +1615,7 @@ impl Hub {
     /// Wakes the session, in the background, if it's parked, for news queued for it (#539). A wake that fails, as
     /// placing its pod can for the moment, is tried again with backoff while news it has to act on waits for an absent
     /// agent; the waker asks each time whether the session may still wake (its hold, its archive). Retrying stops
-    /// once [`NEWS_RETRY_SAME`] tries in a row have failed the same way.
+    /// once tries have failed the same way for [`NEWS_RETRY_SAME_FOR`].
     fn wake_for_news(self: &Arc<Self>, id: Uuid, why: WakeFor) {
         let Some(waker) = self.waker.lock().unwrap().clone() else {
             return;
@@ -1640,8 +1640,8 @@ impl Hub {
             }
             let mut wait = NEWS_RETRY_FIRST;
             let mut pause = true;
-            // The failure the last try ended in, and how many tries in a row have failed that way.
-            let mut failure = (format!("{e:#}"), 1);
+            // The failure the last try ended in, and since when tries have failed that way.
+            let mut failure = (format!("{e:#}"), tokio::time::Instant::now());
             loop {
                 if pause {
                     tokio::time::sleep(wait).await;
@@ -1665,16 +1665,22 @@ impl Hub {
                 };
                 if let Err(e) = &woke {
                     let now = format!("{e:#}");
-                    failure = if failure.0 == now {
-                        (now, failure.1 + 1)
-                    } else {
-                        (now, 1)
-                    };
-                    if failure.1 >= NEWS_RETRY_SAME {
-                        tracing::warn!(session = %id, error = %e, tries = failure.1, "giving up waking a session for news: it fails the same way each time");
-                        if let Some(entry) = live() {
-                            *entry.news_retry.lock().expect("hub lock") = NewsRetry::default();
+                    if failure.0 != now {
+                        failure = (now, tokio::time::Instant::now());
+                    }
+                    if failure.1.elapsed() >= NEWS_RETRY_SAME_FOR {
+                        let Some(entry) = live() else {
+                            return;
+                        };
+                        let mut retry = entry.news_retry.lock().expect("hub lock");
+                        // A newer wake failed meanwhile, maybe otherwise and for other news: that one is tried.
+                        if std::mem::take(&mut retry.failed) {
+                            failure.1 = tokio::time::Instant::now();
+                            pause = false;
+                            continue;
                         }
+                        tracing::warn!(session = %id, error = %e, "giving up waking a session for news: it has failed the same way for an hour");
+                        retry.running = false;
                         return;
                     }
                     pause = true;
