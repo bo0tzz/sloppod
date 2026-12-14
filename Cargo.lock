@@ -4309,6 +4309,7 @@ dependencies = [
  "rcgen",
  "serde_json",
  "sloppod-contracts",
+ "tokio",
  "uuid",
 ]
 
