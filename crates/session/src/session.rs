@@ -6473,7 +6473,9 @@ impl Hub {
     }
 
     /// Parks a session like [`Hub::park`], but only if it's idle with nothing going on: no turn, nothing queued, no
-    /// open request, and its supervisor says none of the agent's commands are running. Checked under its transition
+    /// open request, its supervisor says none of the agent's commands are running, and no task in the agent's own
+    /// process (a Workflow, a background Agent) started within [`HOLDS_PARK_FOR`](crate::background::HOLDS_PARK_FOR) is running as far as its updates
+    /// tell. Checked under its transition
     /// lock; says whether it parked it.
     pub async fn park_quiet<F, Fut>(
         self: &Arc<Self>,
@@ -6522,7 +6524,8 @@ impl Hub {
             }
             let busy = asks_for_agent(&state.queue)
                 || !state.permissions.is_empty()
-                || live.running_commands().is_none_or(|running| running > 0);
+                || live.running_commands().is_none_or(|running| running > 0)
+                || state.background.holds_park(Instant::now());
             if quiet && busy {
                 return Ok(false);
             }
@@ -6560,7 +6563,7 @@ impl Hub {
 
     /// Replaces a quiet session's pod (#28), and says whether it did. Under the session's transition lock, and only
     /// if it's idle with nothing going on (no turn, nothing queued, no open request, none of the agent's commands
-    /// known to be running), its agent stops getting work: what comes in meanwhile waits for the agent in the new
+    /// known to be running, no recent task in the agent's own process, as for [`Hub::park_quiet`]), its agent stops getting work: what comes in meanwhile waits for the agent in the new
     /// pod. Then `replace` ends the pod. If that fails, the agent is given back.
     pub async fn replace_pod<F, Fut>(self: &Arc<Self>, id: Uuid, replace: F) -> anyhow::Result<bool>
     where
@@ -6756,7 +6759,8 @@ impl Hub {
             let busy = state.turn_running
                 || asks_for_agent(&state.queue)
                 || !state.permissions.is_empty()
-                || live.running_commands().is_some_and(|running| running > 0);
+                || live.running_commands().is_some_and(|running| running > 0)
+                || state.background.holds_park(Instant::now());
             let unsettled = settled
                 && (live.running_commands() != Some(0)
                     || state
@@ -6815,7 +6819,8 @@ impl Hub {
                 let busy = state.turn_running
                     || asks_for_agent(&state.queue)
                     || !state.permissions.is_empty()
-                    || live.running_commands().is_some_and(|running| running > 0);
+                    || live.running_commands().is_some_and(|running| running > 0)
+                    || state.background.holds_park(Instant::now());
                 if busy || state.agent_session_id.is_none() {
                     return Ok(false);
                 }

@@ -5812,6 +5812,35 @@ async fn a_background_workflow_outlives_its_turn_until_its_notice() {
 }
 
 #[tokio::test]
+async fn a_background_workflow_holds_off_a_quiet_park_until_its_notice() {
+    let mut h = Harness::ready().await;
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    let update = |update: Value| json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "agent-session", "update": update}});
+    let turn = h.prompt("Run the reviews");
+    let turn_request = h.next().await;
+    let call = update(json!({
+        "sessionUpdate": "tool_call", "toolCallId": "w1", "status": "completed", "rawInput": {"script": "..."},
+        "_meta": {"claudeCode": {"toolName": "Workflow"}},
+    }));
+    from_agent(&h.hub, h.id, &h.agent, call).await;
+    h.respond(&turn_request, json!({"stopReason": "end_turn"}))
+        .await;
+    turn.await.unwrap().unwrap();
+
+    let busy = || async { panic!("parked mid-workflow") };
+    assert!(!h.hub.park_quiet(h.id, busy).await.unwrap());
+    assert!(!h.hub.replace_pod(h.id, busy).await.unwrap());
+    assert!(!h.hub.switch_provider(h.id, busy, busy, busy).await.unwrap());
+
+    let notified = update(json!({
+        "sessionUpdate": "usage_update", "used": 1000, "size": 200000,
+        "_meta": {"_claude/origin": {"kind": "task-notification"}},
+    }));
+    from_agent(&h.hub, h.id, &h.agent, notified).await;
+    assert!(h.hub.park_quiet(h.id, || async { Ok(()) }).await.unwrap());
+}
+
+#[tokio::test]
 async fn a_new_agent_link_forgets_background_tasks() {
     let mut h = Harness::ready().await;
     let turn = h.prompt("Run the reviews");
