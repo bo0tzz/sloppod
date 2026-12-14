@@ -210,6 +210,8 @@ export type ShownFile = {
   read_at: string;
   /** Whether a copy is kept for while the session is parked. */
   kept: boolean;
+  /** Whether the last open found it gone from the running pod and served its copy, as of `read_at`. */
+  gone: boolean;
   /** Whether the files host shows it (an image, SVG, HTML, PDF or text) rather than sending it as an attachment: only those open in the pane. */
   pane: boolean;
   created_at: string;
@@ -772,6 +774,8 @@ export type Proposal = {
   /** A digest of its payload, which changes as an undecided proposal follows its branch; an approval sends it back as
    * `seen`, so it applies only to the proposal as it was shown. */
   version?: string;
+  /** What carrying out an approved proposal waits on, while it does: when it said so, and about when it gives up. */
+  progress?: { note: string; at?: string; until?: string };
 };
 
 /** A proposal on the dashboard, with its latest review round's verdict (ADR 24), absent while the round runs. */
@@ -1412,9 +1416,15 @@ const proposalStage: Record<ProposalStatus, number> = {
   withdrawn: 2,
 };
 
+const progressAt = (proposal: Proposal) => (proposal.progress?.at ? Date.parse(proposal.progress.at) : 0);
+
 /** Keeps whichever copy of a proposal is further along, so a stale copy (e.g. a slow refetch) can't undo a decision. */
 export function newerProposal(current: Proposal | undefined, incoming: Proposal): Proposal {
   if (current && proposalStage[current.status] > proposalStage[incoming.status]) {
+    return current;
+  }
+  // Both still being carried out: the one that said last what it waits on is the newer.
+  if (current?.status === 'approved' && incoming.status === 'approved' && progressAt(current) > progressAt(incoming)) {
     return current;
   }
   return incoming;

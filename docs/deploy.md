@@ -27,7 +27,7 @@ Each image records what it was built from, and the runtime reports it: a page's 
   Session policies let that ICMP in.
   Without it, a connection to a host the session can resolve but not reach on that port, or to a bare IP, hangs until the client times out.
   Blocked names already fail fast, because they don't resolve.
-- **agent-sandbox v1.0.8:** `https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.8/sandbox.yaml`.
+- **agent-sandbox v1.0.14:** `https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.14/sandbox.yaml`.
   Only the core `Sandbox` CRD and controller are needed.
 - **Postgres**, e.g. a CloudNativePG `Cluster`.
   The chart reads a connection URI from a Secret, such as CNPG's `<cluster>-app` Secret, key `uri`.

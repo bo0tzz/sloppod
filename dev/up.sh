@@ -20,11 +20,11 @@ fi
 # drop every Cilium L7 redirect (ADR 11). Nodes must have it at 0.
 docker exec "$name-control-plane" sysctl -qw net.ipv4.conf.all.src_valid_mark=0
 
-helm upgrade --install cilium cilium --repo https://helm.cilium.io --version 1.20.4 \
+helm upgrade --install cilium cilium --repo https://helm.cilium.io --version 1.20.5 \
   --kube-context "$ctx" -n kube-system -f "$here/cilium-values.yaml" --set k8sServiceHost="$name-control-plane" \
   --wait --timeout 10m
 
-k apply --server-side -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.8/sandbox.yaml
+k apply --server-side -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.14/sandbox.yaml
 k create namespace sloppod --dry-run=client -o yaml | k apply -f -
 k apply -n sloppod -f "$here/postgres.yaml"
 k apply -n sloppod -f "$here/blobs.yaml"

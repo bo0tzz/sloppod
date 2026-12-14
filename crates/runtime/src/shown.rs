@@ -437,7 +437,7 @@ impl Shown {
                         Unread::Failed(why) => ApiError::not_found(why),
                     });
                 };
-                records::opened(&self.db, id).await?;
+                records::opened(&self.db, id, matches!(unread, Unread::Failed(_))).await?;
                 Served {
                     content_type: record.content_type.clone(),
                     copy_of: Some(record.read_at),
@@ -650,6 +650,7 @@ pub fn to_api(record: &ShownFile) -> api::ShownFile {
         created_at: record.created_at.to_rfc3339(),
         retracted_at: record.retracted_at.map(|t| t.to_rfc3339()),
         retraction_reason: record.retraction_reason.clone(),
+        gone: record.gone_at.is_some(),
     }
 }
 

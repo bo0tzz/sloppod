@@ -547,9 +547,10 @@ mod tests {
 
         let mut carried = None;
         for _ in 0..100 {
-            carried = super::super::execute_claimed(&db, alive, id, &issues)
-                .await
-                .unwrap();
+            carried =
+                super::super::execute_claimed(&db, alive, id, &issues, super::super::untold())
+                    .await
+                    .unwrap();
             if carried.is_some() {
                 break;
             }

@@ -793,7 +793,7 @@ Its pod has to be gone first, and it's decided again on the session as it is the
 The check runs every minute.
 The web UI lists archived sessions under **Archived**, folded, and shows an archived session read-only, with a Resume button in place of the composer; a parked one with work not pushed says "unpushed work" in the list.
 
-**Unpushed work** ([ADR 25](adr/0025-session-lifecycle.md)): a session's supervisor reports the state of its checkouts (each repository directly under the workspace and its worktrees) every 5 minutes, as its pod stops, and when a work session's turn ends, and the runtime keeps it as the session's `unpushed_work`.
+**Unpushed work** ([ADR 25](adr/0025-session-lifecycle.md)): a session's supervisor reports the state of its checkouts (each repository directly under the workspace, under `/workspace/repos/<owner>/<name>` or directly under `/workspace/work`, and their worktrees; clones elsewhere, such as in `tmp`, aren't counted) every 5 minutes, as its pod stops, and when a work session's turn ends, and the runtime keeps it as the session's `unpushed_work`.
 When a turn ends with work there (changes not committed, commits on no remote, a local branch not checked out with commits on no remote, or a stash) and the session is still idle, the agent is told at once, while the prompt cache is still warm, to push what's worth keeping, naming each checkout and what's in it.
 Each state is raised once: a session keeping changes local on purpose is asked again only when a checkout moves to another commit, its counts change, or the branches it names change.
 
@@ -850,6 +850,7 @@ type Proposal = {
   review_session_id?: string;                  // the session reviewing it, or that did
   version?: string;                            // a digest of `payload`; it changes as an undecided proposal follows its base or its branch. An approval that gives it as `seen` applies only to the proposal at that version (409 otherwise), and one of a pull request or stack has to give it (400 otherwise; `sloppodctl approve --seen`, with `sloppodctl proposals` listing versions), and every approval, given it or not, only to the payload it read (a rejection keeps whatever payload the proposal has by then): the web UI sends what it showed, and a standing approval what it matched
   summary?: string;                            // what it does, in a line: its kind's own summary, as notices give it; a UI shows it for kinds it doesn't render
+  progress?: { note: string; at?: string; until?: string }; // while it's `approved` and being carried out: what that waits on, when it said so, and about when it gives up (RFC 3339); gone once it's carried out or fails
 };
 
 type ChangeRequest = {
@@ -887,6 +888,9 @@ type ProposalDetail = Proposal & {
 ```
 
 Approving returns as soon as the decision is recorded, with status `approved`; the proposal is carried out in the background and its outcome (`executed` or `failed`) follows as a `_sloppod/proposal` update, and in `GET /api/v1/proposals/{id}`.
+While it's carried out, a kind that has to wait says what on and until about when, as the proposal's `progress`, sent as a `_sloppod/proposal` update too (by every replica, to the UIs that follow the session there).
+Of two copies of a proposal still `approved`, the one whose `progress.at` is later is the newer.
+Setting a pull request to merge (`github.pr.merge`) waits that way for a push to its head that may still be landing, looking again every 30 seconds for up to 15 minutes.
 Once carried out, its outcome is recorded even if the database is briefly away: the write is tried again, waiting up to a minute between tries, rather than the proposal being left `approved` and carried out again later.
 A proposal is carried out once however many runtime replicas there are ([ADR 38](adr/0038-several-runtime-replicas.md)): the replica carrying it out holds its advisory lock and a claim on it, and records the outcome only under that claim.
 One still `approved` that nobody is carrying out (never claimed, or claimed by a replica that died since) is carried out by whichever replica finds it first, at its start or within a minute.
@@ -1483,7 +1487,8 @@ What your sessions are doing on each repository ([ADR 33](adr/0033-coordination-
 A board has posts of four kinds, stored as rows (`board_posts`, migrations 0070 and 0071) and served grouped by session:
 
 - **Session started:** a work session about a repository (`Session.repo`) posts when it starts, with the work item it's started for; the item shown is the one it's linked to now in the work graph, so one it links itself to later shows, and one it hands back (unlinked, wrapped up) goes.
-- **Branch changes files:** the files a session branch (or `<session branch>-<name>`) changes against its base, from GitHub's comparison (at most 300, as GitHub lists them; both sides of a rename): the base is its open pull request's, or the default branch.
+- **Branch changes files:** the files a session branch (or `<session branch>-<name>`, or a branch granted to it) changes against its base, from GitHub's comparison (at most 300, as GitHub lists them; both sides of a rename): the base is its open pull request's, or the default branch.
+  For a granted branch others push too, such as an open pull request's head, whose pull request the board doesn't follow, each push looks that pull request up on GitHub (the one the grant names while it's still open from the branch, otherwise any open one from it) once the push has landed.
   Read once a push through the git proxy has landed on GitHub (up to two minutes after the authorizer let it through), when a pull request or stack is proposed from it (against the base it would merge into), and when the pull request watcher sees its pull request while its branch hasn't been read against that pull request's base (it's new, its base changed, or reading it failed, which the next poll tries again).
   A branch that changes nothing has no post until it changes something again; a deleted branch's goes once GitHub says it's gone.
 - **Pull request:** each pull request the runtime opened and watches, with its head branch, base and state, from the watcher's checks (above).
@@ -1839,12 +1844,13 @@ Showing the same path or port again afterwards makes a new record.
 
 ```
 ShownFile: {id, session_id, path: string /* relative to the workspace root */, name: string /* the path's last segment */, title?: string,
- size: number, content_type: string, read_at: string, kept: boolean, pane: boolean, created_at: string, retracted_at?: string, retraction_reason?: string}
+ size: number, content_type: string, read_at: string, kept: boolean, pane: boolean, gone: boolean, created_at: string, retracted_at?: string, retraction_reason?: string}
 ShownPort: {id, session_id, port: number, title?: string, created_at: string, retracted_at?: string, retraction_reason?: string}
 ```
 
 `content_type` is decided by the file's magic bytes for PNG, JPEG, GIF and WebP, and by its extension otherwise (`application/octet-stream` for anything unknown, and for a file named like an image that isn't one).
 `read_at` is when it was last read from the pod, `kept` whether a copy is kept, and `pane` whether the files host shows it (below) rather than sending it as an attachment, so whether it opens in the pane.
+`gone` says the last open found the file gone from the running pod and served its copy, as of `read_at`; the next read that finds it clears it.
 
 Reads are live but cached.
 Each time a shown file is opened, the runtime reads it from the pod while the pod is up, saying what copy it has (its size and mtime), so an unchanged file comes back as only that.
@@ -1870,11 +1876,12 @@ The UI draws each completed `show_user` call whose result names a record it has 
 A raster image shows inline from the first route and has a download; any other file is a card with its name (or `title`), size and type, and a download; a port is a card with its title or number.
 With previews on (`/me`'s `previews`) and the session not archived, a port, a file the files host shows that isn't a raster image (its Open; `pane`) and a raster image (clicking it, full size) open in the pane beside the chat; without previews, a raster image opens full size in a dialog and a port says it opens only with previews.
 The session header lists the ports shown and not retracted, to open again.
-While the session is parked, stopped or disconnected, the card says "as of <time>" (`read_at`).
+While the session is parked, stopped or disconnected, or the file is `gone`, the card says "as of <time>" (`read_at`).
+The card learns of `gone` only when the records are next fetched (a file loading in the pane, a `show_user` or `retract_shown` call): an image shown inline, or full size in the dialog, doesn't fetch them.
 A retracted one stays, muted, with `Retracted: <reason>` and nothing to open; a pane showing it closes.
 
 The pane is an iframe on the preview origin with `sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"`, `referrerpolicy="no-referrer"` and no `allow`.
-It has the title, "as of <time>" for a file served from its copy (the session parked, stopped or disconnected; its records are fetched again each time a file loads in the frame, so the time is that of the read that served it), reload, download for a file, open in new tab and close; opening it, reloading it, the session going up or down while it shows a file (so what's framed is live or the copy, as the line says; a port stays as it is) and open in new tab each mint a fresh login.
+It has the title, "as of <time>" for a file served from its copy (the session parked, stopped or disconnected, or the file `gone`; its records are fetched again each time a file loads in the frame, so the time is that of the read that served it, and a file framed from its copy because it was gone is loaded again once it's back), reload, download for a file, open in new tab and close; opening it, reloading it, the session going up or down while it shows a file (so what's framed is live or the copy, as the line says; a port stays as it is) and open in new tab each mint a fresh login.
 The new tab is opened at once on the click, cut off from the UI (`opener` cleared), and sent to its login once that's minted.
 On a screen at least 900 px wide it's a column beside the chat, widened or narrowed by dragging its edge (or its arrow keys) within the room beside the chat (480 px left for the chat, and the docked sidebar's), its width kept in `localStorage`; on a narrower one it covers the chat.
 Only Firefox's PDF viewer runs in the sandboxed frame (Chromium's refuses any sandboxed frame, whatever its flags), so a PDF is framed only in Firefox with its viewer on; any other browser gets a button to open it in a new tab instead.

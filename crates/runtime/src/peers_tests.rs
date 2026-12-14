@@ -646,3 +646,47 @@ async fn a_draining_replicas_sessions_go_to_the_other_and_their_turns_carry_on(d
         );
     }
 }
+
+/// A proposal changed on a replica that doesn't own its session, as one carried out there says what it waits on, reaches
+/// the UI following the session on its owner.
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_proposal_changed_on_another_replica_reaches_the_ui_on_the_owner(db: PgPool) {
+    let (a, b, s) = two(&db).await;
+    let (outbox, outgoing) = sloppod_db::fanout::Outbox::new();
+    b.hub.set_fanout(outbox);
+    tokio::spawn(sloppod_db::fanout::send_out(db.clone(), b.id, outgoing));
+    let mut listener = sloppod_db::fanout::Listener::connect(&db, a.id)
+        .await
+        .unwrap();
+    let (hub, heard_by) = (a.hub.clone(), db.clone());
+    tokio::spawn(async move {
+        loop {
+            if let sloppod_db::fanout::Heard::Signal(sloppod_db::fanout::Signal::Proposal { id }) =
+                listener.next().await
+            {
+                crate::fanout::proposal_heard(&heard_by, &hub, id).await;
+            }
+        }
+    });
+    let (mut ui, _outlet) = ui(&a, s).await;
+    let row = crate::db::insert_proposal(
+        &db,
+        s,
+        "github.pr.merge",
+        sloppod_protocol::api::ProposalStatus::Pending,
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    b.hub.broadcast_proposal(&row.to_api());
+    let id = next(&mut ui, |message| {
+        (message["method"] == "_sloppod/proposal").then(|| {
+            message["params"]["proposal"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+    })
+    .await;
+    assert_eq!(id, row.id.to_string());
+}

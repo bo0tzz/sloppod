@@ -1091,6 +1091,33 @@ test('a proposal made with the user\'s own GitHub token says so', async ({ page 
   await expect(page.getByTestId('proposal-detail').getByTestId('proposal-acts-as')).toHaveText('Acts as bo0tzz');
 });
 
+test('a proposal held off while it is carried out says why, and until when', async ({ page }) => {
+  const id = await quietSession(page, 'a merge waiting on a push');
+  const until = new Date(Date.now() + 15 * 60_000).toISOString();
+  const note = 'Waiting to set it to merge: a push to `sloppod/x` from the last few minutes may still be landing on its proposed commit.';
+  const proposal = await mockProposal(page, {
+    session: id,
+    kind: 'github.pr.merge',
+    status: 'approved',
+    payload: { repo: 'bo0tzz/sloppod', number: 7, title: 'Settle', head: 'sloppod/x', head_sha: 'abcdef1234', base: 'main' },
+  });
+  await page.goto(`/sessions/${id}`);
+  const card = page.getByTestId('proposal-card');
+  const working = card.getByTestId('proposal-working');
+  await expect(working).toHaveText('Carrying it out…');
+
+  // Held off while the page is open: the update says why, and until about when.
+  await page.request.post('/_mock/progress', { data: { id: proposal.id, note, until } });
+  await expect(card.getByTestId('proposal-progress')).toHaveText(note);
+  await expect(working).toContainText('Waiting, until about');
+  await expect(working.locator('time')).toHaveAttribute('datetime', until);
+
+  // Carried out, it leaves the session's open proposals, and what it waited on with it.
+  await page.request.post('/_mock/carried', { data: { id: proposal.id, status: 'executed', result: { message: 'Set to merge.' } } });
+  await expect(card).toBeHidden();
+  await expect(page.getByTestId('proposal-progress')).toBeHidden();
+});
+
 test('approves a stack of pull requests', async ({ page }) => {
   await createSession(page, 'Propose a stack for sloppod');
   const card = page.getByTestId('proposal-card');
@@ -4054,6 +4081,31 @@ test('a shown SVG opens in the pane, and says how old it is once parked', async 
   // What's framed is loaded again, as the copy the line says it is.
   await expect(page.getByTestId('pane-frame')).not.toHaveAttribute('src', live!);
   await expect(paneFrame(page).locator('#shape')).toBeVisible();
+});
+
+test('a shown file gone from a running pod says how old its copy is, in the pane and on the card', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await createSession(page, 'Show (gone): out/chart.svg');
+  await expect(agentMessages(page).filter({ hasText: 'Those are the files.' })).toBeVisible();
+  await expect(phase(page)).not.toHaveAttribute('data-phase', 'parked');
+  const card = page.locator('[data-testid="shown-card"][data-kind="file"]');
+  await expect(card.getByTestId('shown-as-of')).toHaveCount(0);
+  await card.getByTestId('shown-open').click();
+  await expect(paneFrame(page).locator('#shape')).toBeVisible();
+  // The session runs, but what the frame got is the copy: the records read again on its load say so.
+  await expect(page.getByTestId('pane-as-of')).toContainText('as of');
+  await expect(card.first().getByTestId('shown-as-of')).toContainText('as of');
+  const copied = await page.getByTestId('pane-frame').getAttribute('src');
+
+  // Written and shown again, it's framed live again, as the line no longer says otherwise.
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('Show: out/chart.svg');
+  await box.press('Enter');
+  await expect(agentMessages(page).filter({ hasText: 'Those are the files.' })).toHaveCount(2);
+  await expect(page.getByTestId('pane-as-of')).toHaveCount(0);
+  await expect(page.getByTestId('pane-frame')).not.toHaveAttribute('src', copied!);
+  await expect(paneFrame(page).locator('#shape')).toBeVisible();
+  await expect(card.getByTestId('shown-as-of')).toHaveCount(0);
 });
 
 test('open in new tab opens what the pane shows with a fresh login and no opener', async ({ page, context }) => {
