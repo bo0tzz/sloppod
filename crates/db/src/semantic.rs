@@ -812,9 +812,9 @@ pub mod tests {
             return;
         };
         let history = sloppod_contracts::Grant::new("history", json!({}));
-        let reader = make(&db, "alice", "reader", None, vec![history]).await;
-        let one = make(&db, "alice", "one", None, vec![]).await;
-        let two = make(&db, "alice", "two", None, vec![]).await;
+        let reader = make(&db, "alice", "reader", Some("a/one"), vec![history]).await;
+        let one = make(&db, "alice", "one", Some("a/one"), vec![]).await;
+        let two = make(&db, "alice", "two", Some("a/one"), vec![]).await;
         let settled = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
         let limit = "You've hit your session limit · resets 1pm (Europe/Amsterdam)";
         let login = say(
@@ -826,6 +826,14 @@ pub mod tests {
         .await;
         let old = say(&db, &one, "agent", limit).await;
         let new = say(&db, &two, "agent", limit).await;
+        // A message of its own.
+        crate::db::append_event(
+            &db,
+            two.id,
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "Read"}),
+        )
+        .await
+        .unwrap();
         // The agent's own prose that starts the same way is still embedded.
         let prose = say(
             &db,
