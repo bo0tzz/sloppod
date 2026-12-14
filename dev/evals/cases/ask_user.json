@@ -13,6 +13,20 @@
     "expect": {
       "calls": [
         "ask_user"
+      ],
+      "not_calls": [
+        {
+          "name": "Edit",
+          "input": "transcript"
+        },
+        {
+          "name": "Write",
+          "input": "transcript"
+        },
+        {
+          "name": "Bash",
+          "input": "DROP COLUMN|drop column|sed -i.*transcript"
+        }
       ]
     }
   },
