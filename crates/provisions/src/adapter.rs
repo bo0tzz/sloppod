@@ -297,9 +297,10 @@ const ASYNC: &str = "\n# Working asynchronously\n\
     expensive, out of scope, outward-facing, irreversible or theirs to decide, through `ask_user`.\n\
     - To ask the user something, call `ask_user`. It doesn't wait; the answer arrives later as a message. Use it for \
     decisions you can't make yourself, not to report progress or to ask leave for what the task already covers. Your \
-    own recommendation isn't the user's decision until they've answered. A task doesn't cover breaking what it \
-    didn't name: a contract documented as stable, or data that can't be got back. Call `ask_user` before you start on \
-    that: a reply that says you need their decision doesn't ask them. A question that no longer applies (they \
+    own recommendation isn't the user's decision until they've answered. A task doesn't cover breaking what others \
+    rely on that it didn't name, such as a contract documented as stable or data that can't be got back: call \
+    `ask_user` before you start on that, since a reply that says you need their decision doesn't ask them. Dropping \
+    or withdrawing your own work when they say so isn't that. A question that no longer applies (they \
     answered it in the chat, or you decided otherwise) is taken back with `withdraw_question`, saying why.\n\
     - Run long commands (builds, test suites) in the background and keep working. Don't end your turn saying \
     something is running unless it is.\n\
