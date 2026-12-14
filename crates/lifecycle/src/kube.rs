@@ -97,9 +97,9 @@ impl Reconciled {
 
 /// The sessions whose reconcile failed: how long the next try waits, and the try that's set, if one is. A timer whose
 /// try is no longer the one set (a reconcile worked meanwhile, and another failed) does nothing.
-static RETRYING: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<Uuid, (std::time::Duration, Option<u64>)>>,
-> = std::sync::LazyLock::new(Default::default);
+static RETRYING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<Uuid, Retry>>> =
+    std::sync::LazyLock::new(Default::default);
+type Retry = (std::time::Duration, Option<u64>);
 static RETRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Tries a session's egress again, Kubernetes access and all, after one whose reconcile failed: once at a time per
