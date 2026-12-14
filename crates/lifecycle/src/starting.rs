@@ -547,7 +547,7 @@ mod tests {
             many.clone(),
         ];
         assert!(item_repos(&bare, &split).is_empty());
-        assert!(item_repos(&bare, &[bare.clone()]).is_empty());
+        assert!(item_repos(&bare, std::slice::from_ref(&bare)).is_empty());
 
         // The item's own links, then its ancestors', come before the graph's.
         let own = item(1, Some(2), vec![link("issue", "o/b#4")]);
