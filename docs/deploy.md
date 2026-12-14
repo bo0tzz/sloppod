@@ -644,6 +644,7 @@ kube:
 ```
 
 A grant names a level and a scope: `read` on `app-staging` for 2 hours, say.
+A session asks for one with `request_grant`, or its owner grants one from its grants list, which offers the levels and namespaces the chart allows.
 Each level is a ClusterRole.
 The chart ships three of its own, `<release>-kube-read`, `-write` and `-admin`, with `view`'s, `edit`'s and `admin`'s rules for Kubernetes' built-in API groups written out.
 `read` leaves out Secrets, `exec` and proxying.
