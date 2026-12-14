@@ -5554,6 +5554,7 @@ async fn a_background_workflow_holds_off_a_quiet_park_until_its_notice() {
     let busy = || async { panic!("parked mid-workflow") };
     assert!(!h.hub.park_quiet(h.id, busy).await.unwrap());
     assert!(!h.hub.replace_pod(h.id, busy).await.unwrap());
+    assert!(!h.hub.switch_provider(h.id, busy, busy, busy).await.unwrap());
 
     let notified = update(json!({
         "sessionUpdate": "usage_update", "used": 1000, "size": 200000,

@@ -6290,7 +6290,8 @@ impl Hub {
                 let busy = state.turn_running
                     || asks_for_agent(&state.queue)
                     || !state.permissions.is_empty()
-                    || live.running_commands().is_some_and(|running| running > 0);
+                    || live.running_commands().is_some_and(|running| running > 0)
+                    || state.background.holds_park(Instant::now());
                 if busy || state.agent_session_id.is_none() {
                     return Ok(false);
                 }
