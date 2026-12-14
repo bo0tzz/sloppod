@@ -124,7 +124,9 @@ pub async fn listening(db: &PgPool, id: Uuid, hub: &Hub) {
         }
         match accept_links_unless_draining(db, id, hub).await {
             Ok(()) => return,
-            Err(e) => tracing::error!(error = %e, "marking the runtime replica as accepting links; trying again"),
+            Err(e) => {
+                tracing::error!(error = %e, "marking the runtime replica as accepting links; trying again")
+            }
         }
         drop(registering);
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -135,7 +137,11 @@ pub async fn listening(db: &PgPool, id: Uuid, hub: &Hub) {
 /// starts draining after this looked, [`drain`] finds the row and marks it draining, which leaves it no target whichever
 /// of the two the database takes first ([`replicas::accept_links`]). A row written again after it was forgotten, whose
 /// commit the drain didn't wait for, lands accepting no links, and this finds the hub draining.
-pub(crate) async fn accept_links_unless_draining(db: &PgPool, id: Uuid, hub: &Hub) -> sqlx::Result<()> {
+pub(crate) async fn accept_links_unless_draining(
+    db: &PgPool,
+    id: Uuid,
+    hub: &Hub,
+) -> sqlx::Result<()> {
     if hub.draining() {
         return Ok(());
     }
@@ -192,7 +198,9 @@ static DEREGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// accepting links until [`accept_links_unless_draining`] finds the hub not draining.
 pub async fn start_draining(hub: &Hub) {
     if !hub.close_holds(HOLDS_WAIT).await {
-        tracing::warn!("work that ends waits is still under way; draining anyway, and other replicas tell what it ended");
+        tracing::warn!(
+            "work that ends waits is still under way; draining anyway, and other replicas tell what it ended"
+        );
     }
     let _registering = tokio::time::timeout(STOPPING_WAIT, REGISTERING.lock()).await;
     hub.drain();

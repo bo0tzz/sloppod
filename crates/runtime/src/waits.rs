@@ -26,9 +26,9 @@ use uuid::Uuid;
 
 use crate::api::{ApiError, ApiResult, not_found};
 use crate::github::GitHubApp;
+use crate::session::Hub;
 use crate::users::User;
 use crate::webhooks::Delivery;
-use crate::session::Hub;
 use crate::{AppState, db, lifecycle};
 use sloppod_base::api_error::failure_message;
 
@@ -844,7 +844,9 @@ async fn check_deployed(state: &AppState, build: &str, checked: &mut HashSet<Uui
             .await
             .map_err(|_| anyhow::anyhow!("GitHub took over {DEPLOYED_ASK_TIME:?}"))?
     };
-    for (wait, _ending) in end_deployed(&state.db, &state.hub, state.replica, build, checked, has).await {
+    for (wait, _ending) in
+        end_deployed(&state.db, &state.hub, state.replica, build, checked, has).await
+    {
         fired(state, &wait).await;
     }
 }

@@ -933,14 +933,28 @@ async fn a_wait_for_a_deploy_fires_once_a_build_with_the_commit_runs(db: PgPool)
     // Not yet: the runtime runs a build from before the fix, and asks about the wait once.
     let mut checked = HashSet::new();
     assert!(
-        end_deployed(&db, &hub(&db), Uuid::now_v7(), "aaaaaaa", &mut checked, has("aaaaaaa"))
-            .await
-            .is_empty()
+        end_deployed(
+            &db,
+            &hub(&db),
+            Uuid::now_v7(),
+            "aaaaaaa",
+            &mut checked,
+            has("aaaaaaa")
+        )
+        .await
+        .is_empty()
     );
     assert!(
-        end_deployed(&db, &hub(&db), Uuid::now_v7(), "aaaaaaa", &mut checked, has("aaaaaaa"))
-            .await
-            .is_empty()
+        end_deployed(
+            &db,
+            &hub(&db),
+            Uuid::now_v7(),
+            "aaaaaaa",
+            &mut checked,
+            has("aaaaaaa")
+        )
+        .await
+        .is_empty()
     );
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(waits::open(&db, s).await.unwrap().len(), 2);
@@ -950,9 +964,16 @@ async fn a_wait_for_a_deploy_fires_once_a_build_with_the_commit_runs(db: PgPool)
     let mut checked = HashSet::new();
     let failing = |_owner: String, _commit: String| async { anyhow::bail!("unreachable") };
     assert!(
-        end_deployed(&db, &hub(&db), Uuid::now_v7(), "ccccccc", &mut checked, failing)
-            .await
-            .is_empty()
+        end_deployed(
+            &db,
+            &hub(&db),
+            Uuid::now_v7(),
+            "ccccccc",
+            &mut checked,
+            failing
+        )
+        .await
+        .is_empty()
     );
     // A draining replica ends none, leaving them to another (ADR 38).
     let draining = Uuid::now_v7();
@@ -969,7 +990,15 @@ async fn a_wait_for_a_deploy_fires_once_a_build_with_the_commit_runs(db: PgPool)
         .await
         .is_empty()
     );
-    let ended = end_deployed(&db, &hub(&db), Uuid::now_v7(), "ccccccc", &mut checked, has("ccccccc")).await;
+    let ended = end_deployed(
+        &db,
+        &hub(&db),
+        Uuid::now_v7(),
+        "ccccccc",
+        &mut checked,
+        has("ccccccc"),
+    )
+    .await;
     assert_eq!(ended.len(), 1);
     let wait = &ended[0].0;
     assert_eq!(
