@@ -22,6 +22,7 @@ Each image records what it was built from, and the runtime reports it: a page's 
   `dev/cilium-values.yaml` is a known-good Cilium configuration.
   Nodes need `net.ipv4.conf.all.src_valid_mark=0`, or every L7 redirect is dropped ([ADR 11](adr/0011-enforcement-at-the-pod-boundary.md)).
 - **Session DNS:** sessions may look up only the hosts they may reach and names under the cluster domain (`clusterDomain`, default `cluster.local`); Cilium's DNS proxy refuses the rest.
+  A session holding `web:read` may look up any name while it holds it: what it may reach is then decided per request by the authorizer, whose rule for `web:read` reaches only public addresses outside the cluster.
   Resolvers stop at a refused search-list expansion, so if nodes add search domains of their own to pods' `resolv.conf`, set Cilium's `dnsProxy.dnsRejectResponseCode=nameError`, or sessions can't resolve anything outside the cluster.
 - **Fast failure for refused connections (recommended):** Cilium's `policyDenyResponse=icmp` (experimental in 1.20) answers egress that policy refuses with an ICMP Destination Unreachable instead of dropping it.
   Session policies let that ICMP in.

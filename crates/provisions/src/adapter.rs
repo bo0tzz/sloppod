@@ -265,7 +265,8 @@ const OUTWARD: &str = "\n# Acting outside the pod\n\
     - For write access to another repository, call `request_repository`.\n\
     - For a capability this session lacks, call `request_grant`; `list_grants` lists what you can ask for. A host \
     that doesn't resolve is blocked, e.g. a package registry while you lack `packages`: ask for the capability that \
-    reaches it, or for `host` with the host when none does, rather than working around it.\n";
+    reaches it, `web:read` to read one on no list, or `host` with the host when you need more than reads, rather \
+    than working around it.\n";
 
 /// The repository's board (ADR 33): when to post a plan, and what a delivered one is.
 const BOARD: &str = "\n# The repository's board\n\
@@ -454,9 +455,10 @@ fn auto_mode_environment(context: &AgentContext) -> Vec<String> {
         "**Network posture**: egress is denied by default, outside the pod. The pod reaches the sloppod runtime \
          and, through an authorizing proxy that checks each request against the session's grants, the model API, \
          GitHub, the memory service and other granted services; with the `packages` grant it also reaches package \
-         registries and toolchain downloads directly. Hosts that aren't granted don't resolve, except that a link \
-         the user sends in a message opens that exact URL to `GET` for a day. The `list_grants` tool lists what the \
-         session may reach."
+         registries and toolchain downloads, and with `web:read` any public host for `GET` and `HEAD`. The pod's own \
+         HTTPS proxy (`HTTPS_PROXY`) decrypts its TLS so that proxy can check each request. Hosts that aren't \
+         granted don't resolve, except that a link the user sends in a message opens that exact URL to `GET` for a \
+         day. The `list_grants` tool lists what the session may reach."
             .to_owned(),
         "**Secrets management**: credentials never enter the pod. The tokens in its environment and config \
          (`CLAUDE_CODE_OAUTH_TOKEN`, `GH_TOKEN`, `MEMINI_API_KEY`, anything reading `sloppod-placeholder`) are \

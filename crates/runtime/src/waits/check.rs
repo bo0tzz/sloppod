@@ -652,33 +652,7 @@ impl Egress for SessionEgress {
                 };
             }
         };
-        let context = session.context();
-        // The hosts the pod reaches directly, without the authorizer and without credentials, unless a policy
-        // intercepts the host.
-        let intercepted = self
-            .state
-            .policies
-            .hosts_for(&context)
-            .contains(&request.host);
-        let direct = match crate::lifecycle::direct_hosts(&self.state, &context).await {
-            Ok(direct) => direct,
-            Err(e) => {
-                tracing::error!(session = %self.session, error = %e, "reading the hosts a check reaches directly");
-                return Decision::Deny {
-                    status: 503,
-                    message: "sloppod: couldn't read the session's hosts.\n".into(),
-                    content_type: None,
-                };
-            }
-        };
-        if !intercepted
-            && direct
-                .iter()
-                .any(|pattern| crate::sent_links::host_matches(pattern, &request.host))
-        {
-            tracing::info!(session = %self.session, method = %request.method, host = %request.host, path = %request.path_only(), "allow a check's request to a direct host");
-            return Decision::allow();
-        }
+        // Direct hosts, links, policies and `web:read` are decided as for the pod's requests.
         crate::authz::decide(&self.state, &session, request, destination).await
     }
 }

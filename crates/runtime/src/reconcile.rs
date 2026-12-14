@@ -477,6 +477,7 @@ mod tests {
                         intercepted_hosts: Vec::new(),
                         direct_hosts: Vec::new(),
                         linked_hosts: Vec::new(),
+                        web_read: false,
                     })
                 })
                 .await
