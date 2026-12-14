@@ -56,7 +56,7 @@ Each image records what it was built from, and the runtime reports it: a page's 
     For size, expect what the `transcripts` table held before (`select pg_size_pretty(sum(octet_length(content))) from transcripts;`) and growing at its rate: a few MB for a short session, tens of MB for a long one.
     After the move, the table keeps only tails under about 4 MiB per active file, and Postgres frees the space as it vacuums.
     **Upgrade without overlap:** an older runtime reads a row as the whole file, so no runtime from before this release may run alongside one from it.
-    The chart's `Recreate` strategy does that; a deployment that rolls runtime pods has to stop the old ones first.
+    The chart used `Recreate` then; it rolls runtime pods now, so upgrading from a release before that one stops the old runtime first (Replicas and rolling deploys, below).
   - **Copies of the files sessions show the user** (`show_user`, ADR 34), one object per shown file (`shown/<session>/<shown id>`, up to 25 MB each and 100 MB a session), so a parked session's chat can still show them.
     That's a cache: the runtime reads a file again from its session while that runs, treats a missing object as "no copy kept" whatever removed it, deletes a session's objects when it's purged, and sweeps objects whose record has gone every hour, so the copies under `shown/` need no backup.
     A lifecycle rule that expires objects under `shown/` after a while (30 days, say) is safe, and bounds what parked sessions keep.
@@ -184,6 +184,20 @@ Helm drops the value from an existing release without complaint.
 The release name decides resource names.
 With release `sloppod`, the runtime Service is `sloppod`, port `http` (8080).
 
+### Replicas and rolling deploys
+
+The runtime runs as `replicas` pods (2 by default) that share the sessions ([ADR 38](adr/0038-several-runtime-replicas.md)): each session is owned by one of them, and the others forward its calls there over the peer link (port 8083).
+A deploy rolls them one at a time (`RollingUpdate`, `maxSurge: 1`, `maxUnavailable: 0`): the new pod is ready before an old one stops, and the stopping one drains, handing its sessions to the others, turns in flight included (below, "What else a stopping runtime does").
+UIs reconnect to another replica and pick up where they were.
+With more than one replica, the chart adds a PodDisruptionBudget (`maxUnavailable: 1`), so a node drain takes one replica at a time, and prefers to put the replicas on different nodes (pod anti-affinity on `kubernetes.io/hostname`; an `affinity` value of your own replaces it).
+One replica is still supported: it owns every session and nothing is forwarded; a deploy surges a second pod and hands the sessions to it, but a node going down or a crash leaves nothing serving until it is replaced.
+Each replica needs its own Postgres connections (Cluster prerequisites, above).
+
+During a roll, the old and the new release run against one schema at once, so migrations are expand, then contract (Rolling back, below).
+**Upgrading from a release before #866** (session leases and the peer link) is done without overlap: those runtimes assume they're alone, and one running beside a newer replica would act on the same sessions.
+Roll to a release between #866 and this one first (the chart still used `Recreate` then), or scale the runtime to 0 before upgrading and back after.
+A release before #880 doesn't drain on `SIGTERM`: rolling from it, its sessions are taken over once its heartbeat lapses, and their turns are cut off as in a restart.
+
 ### Rolling back
 
 A release that breaks the path from sessions' Envoy listeners to the authorizer at upgrade is rolled back by Flux, through the chart's Helm test.
@@ -222,7 +236,7 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
 
 - **Migrations: the previous release starts on the newer schema, as long as migrations stay additive.**
   The runtime runs sqlx's migrator at startup with `ignore_missing` on, so a migration the binary doesn't know, as the newer release leaves it, is skipped rather than refused.
-  Releases before this one have it off (sqlx 0.9's default): one fails with `VersionMissing` and crashloops, and with the chart's `Recreate` strategy nothing serves then, not even the authorizer.
+  Releases before this one have it off (sqlx 0.9's default): one fails with `VersionMissing` and crashloops, and with `Recreate` (the chart's strategy then) nothing serves then, not even the authorizer; with rolling deploys (ADR 38), the rolled-back pod never gets ready instead, and the roll stalls with the newer replicas still serving.
   So a rollback works only back to a release that has it.
   An applied migration that was edited since still fails the start with `VersionMismatch`: applied migrations are never edited.
   Migrations are expand, then contract (ADR 38): a release only adds (tables, nullable columns, columns with defaults, indexes), and drops, renames or tightens (`NOT NULL`, a constraint, a changed meaning) only what the release before it already stopped using.
@@ -307,7 +321,7 @@ Model answers stream through the runtime, so stopping it would cut them.
 On `SIGTERM` the runtime stops taking new model requests (they get `503` with `retry-after`) and waits up to 60 seconds for answers in flight to finish before exiting; the chart sets `terminationGracePeriodSeconds: 75` to leave room for it.
 An answer still streaming after that is cut.
 Claude Code tries a cut answer again at once, and a refused or unreachable request again with backoff for about three minutes (checked against Claude Code 2.1.310), so a turn carries on once the next runtime is up: what it loses is the tokens spent on the cut answer, which the endpoint bills again.
-With the chart's `Recreate` strategy the next runtime starts only after this one exits, so a deploy takes up to a minute longer while answers finish.
+The chart rolls its replicas, so the next one is up before this one stops, and waiting for answers only makes the roll take longer.
 
 **What else a stopping runtime does (ADR 38, "Deploys").**
 On `SIGTERM` a replica drains: its readiness probe (`/readyz`; liveness stays on `/healthz`) fails, and it marks itself `draining`, so it takes no session, job or row on.
@@ -321,7 +335,7 @@ The new owner's link waits up to 10 seconds for that lease rather than taking th
 A session it owns with no link is released instead, and the replica that needs it next claims it.
 A session whose supervisor is still preparing its pod or agent, or whose agent the runtime is still initializing, would start the agent over on a redirect, so it stays, as do sessions not reached within 20 seconds: their leases go as the replica deregisters, and their supervisors reconnect through the Service to whichever replica claims them.
 Then it closes its UIs' `/acp` connections with "going away" (1001), and they reconnect to another replica.
-With no other replica to take them (one replica, or `Recreate`), its sessions with a link stay where they are until it exits, and their supervisors reconnect to the next runtime as before; those without one are released as above.
+With no other replica to take them (a Deployment that stops its one replica before starting the next, as `Recreate` does), its sessions with a link stay where they are until it exits, and their supervisors reconnect to the next runtime as before; those without one are released as above.
 Sessions on Claude or Codex aren't affected: they reach their providers through the egress listener, not the runtime.
 
 **Context windows.**

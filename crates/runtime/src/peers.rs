@@ -156,6 +156,13 @@ async fn serve_call(state: &AppState, session: Uuid, call: Call) -> Result<Value
                 })
                 .await
         }
+        // A judgement asked on another replica (ADR 26): the utility session was used, for the owner's idle park.
+        call @ Call::Run { .. } => {
+            state.inference.used(session);
+            let ran = state.hub.serve(session, call).await;
+            state.inference.used(session);
+            ran
+        }
         call => state.hub.serve(session, call).await,
     }
 }

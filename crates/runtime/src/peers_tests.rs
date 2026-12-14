@@ -692,3 +692,35 @@ async fn a_proposal_changed_on_another_replica_reaches_the_ui_on_the_owner(db: P
     .await;
     assert_eq!(id, row.id.to_string());
 }
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_command_run_from_the_other_replica_runs_where_the_agent_is_linked(db: PgPool) {
+    use sloppod_protocol::link::ToSupervisor;
+
+    let (a, b, s) = two(&db).await;
+    let run = Call::Run {
+        command: vec!["judge".into()],
+        env: Vec::new(),
+        input: "is it done?".into(),
+        timeout_secs: 5,
+    };
+    // Before the agent links, the owner says so, for the judgement to wait for it.
+    let early = b.hub.forward(s, || run.clone()).await.unwrap_err();
+    assert!(early.is_no_agent(), "{early:?}");
+
+    let (agent, mut to_a) = link();
+    a.hub.attach_agent(s, agent.clone()).await;
+    let hub = b.hub.clone();
+    let asked = tokio::spawn(async move { hub.forward(s, || run).await });
+    let (id, input) = sent(&mut to_a, |m| match m {
+        ToSupervisor::Run { id, input, .. } => Some((id, input)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(input, "is it done?");
+    agent.run_result(id, Some("{\"done\": true}".into()), None);
+    let answer = asked.await.unwrap().unwrap().expect("forwarded to the owner");
+    let ran: Result<String, String> = serde_json::from_value(answer).unwrap();
+    assert_eq!(ran, Ok("{\"done\": true}".into()));
+    assert_eq!(owner(&db, s).await, Some(a.id), "the owner stays the owner");
+}

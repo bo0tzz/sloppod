@@ -116,7 +116,7 @@ restore_env() {
     "SLOPPOD_WAIT_CHECK_TIMEOUT=${timeout_before:-10s}" >/dev/null 2>&1 || true
   k scale deploy/sloppod "--replicas=${replicas_before:-1}" >/dev/null 2>&1 || true
 }
-# Two replicas (ADR 38; still Recreate), so every step below runs against both, and the ones that say so go where a
+# Two replicas (ADR 38, the chart's default), so every step below runs against both, and the ones that say so go where a
 # session's owner is and isn't.
 k scale deploy/sloppod --replicas=2 >/dev/null
 # A check's run times out after 2 seconds, and checks run every 5 seconds at the most often, which leaves room for one
@@ -660,22 +660,33 @@ echo "now owned by $now"
 k rollout status deploy/sloppod --timeout 5m
 forward
 
-step "the runtime restarts mid-turn"
+step "a rolling deploy mid-turn: the session is handed over, and its turn carries on"
 ctl wait "$id" --timeout 120
-# The model's first answer is held while the runtime restarts, and let go once the session's owner is stopping: it lets
-# that answer finish before it exits, and the turn's next requests can only go to a new replica, once the session's
-# link is back. (A slow command wouldn't hold the turn open: Claude Code moves one to the background after 15 seconds.)
+[[ $(k get deploy sloppod -o jsonpath='{.spec.strategy.type}') == RollingUpdate ]] || fail "the chart doesn't roll the runtime"
+k get pdb sloppod >/dev/null || fail "the chart has no PodDisruptionBudget for two replicas"
+# The model's first answer is held while the deploy rolls, and let go once the session's owner is stopping: it hands
+# the session to another replica as it drains (ADR 38), which carries the turn on without relaunching the agent, and
+# lets that answer finish before it exits. (A slow command wouldn't hold the turn open: Claude Code moves one to the
+# background after 15 seconds.)
 until_ok "owner_pod $id" 120 || fail "no live replica owns the session"
 old=$(owner_pod "$id")
+restarts=$(ctl log "$id" | grep -c 'the runtime restarted' || true)
 timeout 600 "$ctlbin" prompt "$id" "$(script 'carried on: {result}' "$(bash_tool 'echo slept')" true)" --allow >/dev/null 2>&1 &
 until_ok "mock held | jq -e '.held > 0'" 120 || fail "the model wasn't asked"
 k rollout restart deploy/sloppod >/dev/null
-until_ok "k get pod $old -o jsonpath='{.metadata.deletionTimestamp}' | grep -q ." 60 || fail "the runtime wasn't stopped"
+until_ok "k get pod $old -o jsonpath='{.metadata.deletionTimestamp}' | grep -q ." 120 || fail "the runtime wasn't stopped"
+# maxUnavailable 0: the old replica stops only once its replacement is ready, so one is always serving.
+ready=$(k get deploy sloppod -o jsonpath='{.status.readyReplicas}')
+((ready >= 1)) || fail "no replica was ready as the deploy rolled"
 sleep 2
 mock release >/dev/null
 k rollout status deploy/sloppod --timeout 5m
 forward
-until_ok "ctl log $id | grep -q 'carried on: slept'" 300 || fail "the turn didn't carry on after the restart"
+until_ok "ctl log $id | grep -q 'carried on: slept'" 300 || fail "the turn didn't carry on through the rolling deploy"
+now=$(owner_pod "$id") || fail "no live replica owns the session after the deploy"
+[[ $now != "$old" ]] || fail "the stopped replica still owns the session"
+after=$(ctl log "$id" | grep -c 'the runtime restarted' || true)
+[[ $after == "$restarts" ]] || fail "the rolling deploy cut the turn off rather than handing the session over"
 
 step "clean up"
 curl -fsS -X DELETE "$api/sessions/$id" >/dev/null

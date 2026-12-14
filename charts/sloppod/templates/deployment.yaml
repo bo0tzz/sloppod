@@ -11,10 +11,14 @@ metadata:
   labels:
     {{- include "sloppod.labels" . | nindent 4 }}
 spec:
-  replicas: 1
-  # Live session state is in memory; one runtime at a time.
+  replicas: {{ .Values.replicas }}
+  # One new replica at a time, up before an old one drains (ADR 38): its sessions go to the others, the new one among
+  # them, rather than waiting for a replica to come up.
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       {{- include "sloppod.selectorLabels" . | nindent 6 }}
@@ -297,7 +301,16 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
       affinity:
+        {{- with .Values.affinity }}
         {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- else }}
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "sloppod.selectorLabels" . | nindent 20 }}
+        {{- end }}
