@@ -237,15 +237,14 @@ pub async fn check_turn_end(state: &AppState, id: Uuid) {
         state.events.emit(id, judged(None, false));
         return;
     };
-    if let Some(checks) = verdict["checks"].as_str() {
-        tracing::debug!(session = %id, checks, "turn-end checks");
-    }
     if verdict["ok"] != false {
         state.events.emit(id, judged(Some(true), false));
         return;
     }
     let Some(reason) = notice(&verdict) else {
-        tracing::warn!(session = %id, reason = %verdict["reason"], "turn-end judgement failed: its reason isn't a sentence to the agent");
+        // Not the reason itself: it quotes the session, which the runtime's logs don't keep.
+        let chars = verdict["reason"].as_str().map(|r| r.chars().count());
+        tracing::warn!(session = %id, ?chars, "turn-end judgement failed: its reason isn't a sentence to the agent");
         state.events.emit(id, judged(None, false));
         return;
     };
@@ -268,7 +267,8 @@ const REASON_CHARS: usize = 600;
 /// What a failed turn's notice says: its `reason`, if that's the one short sentence to the agent the prompts ask for.
 /// A judge that gave its verdict first has reasoned on inside `reason`, even to the opposite verdict ("Both checks
 /// pass, so the answer should be ok: true.", session `cd6467b8`), so anything longer, over several sentences or lines,
-/// or that talks of the verdict, counts as no judgement.
+/// or that talks of the verdict, counts as no judgement. A heuristic: it stops reasoning of that shape, not a short
+/// line of it.
 fn notice(verdict: &Value) -> Option<&str> {
     let reason = verdict["reason"].as_str()?.trim();
     let sentences = [". ", "? ", "! "]
@@ -567,9 +567,9 @@ const PROMISE_RULE: &str = "Work a sub-session, a reviewer or the user is doing 
      happens.";
 
 /// How every turn-end prompt asks for its verdict: the judge's reasoning first, so the verdict follows from it rather
-/// than the reasoning going on inside `reason` after it (session `cd6467b8`). `checks` is only logged.
+/// than the reasoning going on inside `reason` after it (session `cd6467b8`). `checks` is read by nothing.
 const VERDICT: &str = "Reply with the JSON only, its keys in this order: {\"checks\": \"...\", \"ok\": ..., \"reason\": \
-     \"...\"}. First `checks`: your reasoning, as briefly as you can; only sloppod's logs see it. Then `ok`: false if \
+     \"...\"}. First `checks`: your reasoning, as briefly as you can; the agent never sees it. Then `ok`: false if \
      the turn fails, true if it passes, as your checks found. Then `reason`, only when `ok` is false: it's sent to the \
      agent word for word, so it holds none of your reasoning.";
 
