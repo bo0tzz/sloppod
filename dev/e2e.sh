@@ -262,7 +262,7 @@ session_until "$kube_streams" 'e2e-pong' 1 && grep -q 'exec-ticking' <<<"$out" |
 # The watch delivers a change while the grant holds, so its staying put after the revocation means something.
 kube_watched='cd ~; echo "watch-lines=$(wc -l <kube-get.log)"'
 session_until "$kube_watched" 'watch-lines=[0-9]' 1 || fail "the watch's output couldn't be read"
-before=$(grep -o 'watch-lines=[0-9]*' <<<"$out" | cut -d= -f2)
+before=$(grep -o 'watch-lines=[0-9]*' <<<"$out" | tail -1 | cut -d= -f2)
 kn label pod e2e-target e2e-live=1 --overwrite >/dev/null
 session_until "cd ~; [ \$(wc -l <kube-get.log) -gt $before ] && echo watch-\"grew\"" 'watch-grew' 5 ||
   fail "a change to the pod didn't reach the open watch"
@@ -271,7 +271,7 @@ kube_stalled='cd ~; a=$(wc -l <kube-exec.log); sleep 3; b=$(wc -l <kube-exec.log
 curl -sS --max-time 3 localhost:18999 >/dev/null 2>&1 || echo forward-"stopped"; echo "watch-lines=$(wc -l <kube-get.log)"'
 session_until "$kube_stalled" 'exec-stalled' 10 && grep -q 'forward-stopped' <<<"$out" ||
   fail "the exec or the port-forward went on after the grant was revoked"
-watched=$(grep -o 'watch-lines=[0-9]*' <<<"$out")
+watched=$(grep -o 'watch-lines=[0-9]*' <<<"$out" | tail -1)
 [[ -n $watched ]] || fail "the watch's output couldn't be read"
 session_until "$kube_get" 'pod/e2e-target' 10 || fail "the read grant left didn't reach its namespace"
 # Once the listener is written again for the read grant, nothing opened before comes back: a change to the pod
