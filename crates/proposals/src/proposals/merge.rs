@@ -353,6 +353,9 @@ pub async fn set_to_merge(
     let approved = payload["head_sha"].as_str().unwrap_or_default();
     let base = payload["base"].as_str().unwrap_or_default();
     let deadline = tokio::time::Instant::now() + settling.for_at_most;
+    let gives_up =
+        chrono::Utc::now() + chrono::Duration::from_std(settling.for_at_most).unwrap_or_default();
+    let mut waiting_on = None;
     loop {
         let since = pushes.mark().await.map_err(err)?;
         let pull = app.pull(repo, number).await.map_err(err)?;
@@ -445,7 +448,20 @@ pub async fn set_to_merge(
             Held::Unsettled(why) if tokio::time::Instant::now() >= deadline => {
                 return Err(Error::new(format!("it wasn't set to merge: {why}")));
             }
-            Held::Unsettled(_) => tokio::time::sleep(settling.every).await,
+            Held::Unsettled(why) => {
+                if waiting_on.as_ref() != Some(&why) {
+                    super::report_progress(
+                        format!(
+                            "Waiting to set it to merge: {why}. Looking again every {}s.",
+                            settling.every.as_secs().max(1)
+                        ),
+                        Some(gives_up),
+                    )
+                    .await;
+                    waiting_on = Some(why);
+                }
+                tokio::time::sleep(settling.every).await
+            }
         }
     }
 }
