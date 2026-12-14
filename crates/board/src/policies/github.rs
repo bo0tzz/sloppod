@@ -16,7 +16,7 @@ use sloppod_base::capabilities::{Part, holds};
 use tracing::Instrument;
 
 use super::pack;
-use crate::rebases::{Recheck, Rechecks};
+use crate::rebases::{Pusher, Rechecks};
 use sloppod_github::names::{granted_branch, is_own_branch, may_push};
 use sloppod_github::{GitHubApp, PushLog, acting_span};
 
@@ -292,19 +292,16 @@ impl GitHubPolicy {
                                     _ => None,
                                 };
                                 if let Some((session_id, pulls)) = reviewed {
-                                    let number = admission.number;
-                                    self.rechecks.send(Recheck {
+                                    let pusher = Pusher {
+                                        session: session_id,
                                         owner: session.owner.clone(),
                                         credential: session
                                             .repo_credential(repo)
                                             .map(str::to_owned),
-                                        session: session_id,
-                                        repo: repo.to_owned(),
-                                        branch: pushed.to_owned(),
-                                        pulls: admission.recheck(pulls).await.map_err(err)?,
                                         sha: new.clone(),
-                                        admission: number,
-                                    });
+                                    };
+                                    self.rechecks
+                                        .send(admission.recheck(pulls, pusher).await.map_err(err)?);
                                 } else {
                                     admission.forget().await.map_err(err)?;
                                     let mut affected = disabled.clone();
@@ -956,7 +953,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let (rechecks, _) = Rechecks::new(db);
+        let (rechecks, _) = Rechecks::new(db, uuid::Uuid::now_v7());
         let policy = GitHubPolicy::new(
             Arc::new(credentials),
             Arc::new(sloppod_github::LocalPushes::default()),
@@ -1028,7 +1025,7 @@ mod tests {
                 .await;
             users.push(id.to_string());
         }
-        let (rechecks, _) = Rechecks::new(db);
+        let (rechecks, _) = Rechecks::new(db, uuid::Uuid::now_v7());
         let policy = GitHubPolicy::new(
             Arc::new(credentials),
             Arc::new(sloppod_github::LocalPushes::default()),

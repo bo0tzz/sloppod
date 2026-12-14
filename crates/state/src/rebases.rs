@@ -1,13 +1,14 @@
 //! Pushes to heads of pull requests set to merge themselves, admitted one at a time per branch and waiting to be
 //! rechecked (#106), and when the authorizer let pushes through; the rechecks themselves stay in the runtime. Both are
 //! rows in Postgres, so whichever replica's authorizer admits a push, every replica's rechecks and proposals see it
-//! (ADR 38). A recheck runs on the replica that admitted its push.
+//! (ADR 38). A recheck runs on the replica that admitted its push, and on another once that one is gone (`resume`).
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use sloppod_db::db;
+pub use sloppod_db::pushes::Pusher;
 use sloppod_db::pushes::{self, Waiting};
 use sqlx::{PgPool, Postgres, Transaction};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -38,6 +39,8 @@ pub struct Rechecks {
     tx: mpsc::UnboundedSender<Recheck>,
     /// Each branch held, or waited for, holds a connection: these keep them from taking the whole pool.
     holding: Arc<Semaphore>,
+    /// This replica (ADR 38), whose rechecks the others resume once it's gone.
+    replica: Uuid,
 }
 
 /// How many branches this replica may hold, or wait to hold, at once.
@@ -51,6 +54,7 @@ pub struct Admission {
     repo: String,
     branch: String,
     waiting: Waiting,
+    replica: Uuid,
     pub number: i64,
 }
 
@@ -73,15 +77,35 @@ impl Admission {
         Ok(Some(reviewed))
     }
 
-    /// Has the push recheck `pulls` and those already waiting once it lands; returns them all.
+    /// Has the push `pusher` made recheck `pulls` and those already waiting once it lands, on this replica or, if it's
+    /// gone first, on another; returns the recheck to send.
     pub async fn recheck(
         mut self,
         pulls: Vec<(u64, String)>,
-    ) -> anyhow::Result<Vec<(u64, String)>> {
+        pusher: Pusher,
+    ) -> anyhow::Result<Recheck> {
         self.waiting.extend(pulls);
-        pushes::set_waiting(&mut self.tx, &self.repo, &self.branch, &self.waiting).await?;
+        pushes::set_recheck(
+            &mut self.tx,
+            &self.repo,
+            &self.branch,
+            &self.waiting,
+            self.number,
+            &pusher,
+            self.replica,
+        )
+        .await?;
         self.tx.commit().await?;
-        Ok(self.waiting.into_iter().collect())
+        Ok(Recheck {
+            owner: pusher.owner,
+            credential: pusher.credential,
+            session: pusher.session,
+            repo: self.repo,
+            branch: self.branch,
+            pulls: self.waiting.into_iter().collect(),
+            sha: pusher.sha,
+            admission: self.number,
+        })
     }
 
     /// Leaves the branch's pull requests to be merged by hand: the push couldn't be rechecked.
@@ -104,9 +128,16 @@ pub struct Held {
     branch: String,
     /// The branch's latest admission.
     pub latest: i64,
+    waiting: Waiting,
 }
 
 impl Held {
+    /// Whether `pull` is still waiting to be rechecked: not once another replica's recheck of the same push, which took
+    /// it over while this one paused, cleared it.
+    pub fn waits_on(&self, pull: u64) -> bool {
+        self.waiting.contains_key(&pull)
+    }
+
     /// Done with the pull requests that were waiting.
     pub async fn clear(mut self) -> anyhow::Result<()> {
         pushes::set_waiting(&mut self.tx, &self.repo, &self.branch, &Waiting::new()).await?;
@@ -115,12 +146,13 @@ impl Held {
 }
 
 impl Rechecks {
-    pub fn new(db: PgPool) -> (Arc<Self>, mpsc::UnboundedReceiver<Recheck>) {
+    pub fn new(db: PgPool, replica: Uuid) -> (Arc<Self>, mpsc::UnboundedReceiver<Recheck>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let rechecks = Self {
             db,
             tx,
             holding: Arc::new(Semaphore::new(HOLDING)),
+            replica,
         };
         (Arc::new(rechecks), rx)
     }
@@ -137,6 +169,7 @@ impl Rechecks {
             repo: repo.to_owned(),
             branch: branch.to_owned(),
             waiting,
+            replica: self.replica,
             number,
         })
     }
@@ -145,14 +178,33 @@ impl Rechecks {
     pub async fn hold(&self, repo: &str, branch: &str) -> anyhow::Result<Held> {
         let holding = self.holding.clone().acquire_owned().await?;
         let mut tx = self.db.begin().await?;
-        let latest = pushes::lock_rechecks(&mut tx, repo, branch).await?;
+        let (latest, waiting) = pushes::lock_rechecks(&mut tx, repo, branch).await?;
         Ok(Held {
             tx,
             _holding: holding,
             repo: repo.to_owned(),
             branch: branch.to_owned(),
             latest,
+            waiting,
         })
+    }
+
+    /// Takes over the rechecks of pushes whose replica is gone, for this replica to run.
+    pub async fn resume(&self) -> anyhow::Result<Vec<Recheck>> {
+        Ok(pushes::resume_rechecks(&self.db, self.replica)
+            .await?
+            .into_iter()
+            .map(|r| Recheck {
+                owner: r.pusher.owner,
+                credential: r.pusher.credential,
+                session: r.pusher.session,
+                repo: r.repo,
+                branch: r.branch,
+                pulls: r.pulls.into_iter().collect(),
+                sha: r.pusher.sha,
+                admission: r.admission,
+            })
+            .collect())
     }
 
     /// Has this replica recheck a push once it lands.

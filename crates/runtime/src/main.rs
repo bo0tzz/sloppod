@@ -144,7 +144,7 @@ async fn main() -> anyhow::Result<()> {
     let pushes: Arc<dyn github::PushLog> = Arc::new(rebases::PushLog(db.clone()));
     // This process as one of the runtime's replicas (ADR 38), new each time it starts.
     let replica = uuid::Uuid::now_v7();
-    let (rechecks, pushes_to_recheck) = rebases::Rechecks::new(db.clone());
+    let (rechecks, pushes_to_recheck) = rebases::Rechecks::new(db.clone(), replica);
     let (board_pushes, pushes_to_board) = board::Pushes::new();
     policies.register(
         Part::Github,
@@ -898,12 +898,13 @@ async fn stopping(state: &AppState, embedding: Embedding) -> bool {
         let (runs, claimed, pushes) = tokio::join!(
             jobs::RUNS.stop(Duration::from_secs(20)),
             sloppod_db::claims::stop(replica, Duration::from_secs(20)),
-            // Nothing resumes them elsewhere, so they're waited for alongside, though they hold no lease or claim.
+            // The board's updates aren't resumed elsewhere, and a recheck resumed elsewhere starts over, so they're waited
+            // for alongside, though they hold no lease or claim.
             rebases::settle(Duration::from_secs(20)),
         );
         if !pushes {
             tracing::warn!(
-                "rechecks or board updates after pushes didn't finish in time; they stop with the process"
+                "rechecks or board updates after pushes didn't finish in time; they stop with the process, and another replica resumes the rechecks"
             );
         }
         // A run or a worker still going keeps its lease and claims until the process is gone, as does a claim of the

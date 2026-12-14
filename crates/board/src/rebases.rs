@@ -18,7 +18,7 @@ use tracing::Instrument;
 use sloppod_github::GitHubApp;
 use sloppod_state::AppState;
 
-pub use sloppod_state::rebases::{PushLog, Recheck, Rechecks};
+pub use sloppod_state::rebases::{PushLog, Pusher, Recheck, Rechecks};
 
 /// How long to wait for a push the authorizer let through to show as the pull request's head.
 const LANDING: Duration = Duration::from_secs(120);
@@ -172,8 +172,8 @@ pub trait Reapprove: Send + Sync {
 }
 
 /// What runs after a push the authorizer let through, on the replica that let it through: its recheck here and the
-/// board's update (`board::run`). Neither is resumed elsewhere if the replica stops first, so a stopping replica waits
-/// for them ([`settle`]).
+/// board's update (`board::run`). A stopping replica waits for them ([`settle`]): the board's update isn't resumed
+/// elsewhere, and a recheck resumed elsewhere ([`resume`]) starts over.
 static AFTER_PUSH: std::sync::LazyLock<tokio::sync::watch::Sender<usize>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(0));
 
@@ -192,8 +192,8 @@ impl Drop for AfterPush {
 }
 
 /// Waits up to `within` for the work after pushes to finish, as the replica stops; says whether it did. Most finishes
-/// in seconds, once GitHub shows the push. Work still going then is cut off with the process: a recheck's pull requests
-/// keep auto-merge off until the branch's next push, and the board reads the branch at its next push.
+/// in seconds, once GitHub shows the push. Work still going then is cut off with the process: another replica resumes a
+/// recheck once this one is gone ([`resume`]), and the board reads the branch at its next push.
 pub async fn settle(within: Duration) -> bool {
     let mut going = AFTER_PUSH.subscribe();
     tokio::time::timeout(within, going.wait_for(|going| *going == 0))
@@ -201,11 +201,49 @@ pub async fn settle(within: Duration) -> bool {
         .is_ok()
 }
 
+/// How often a replica looks for rechecks whose replica is gone.
+const RESUME_EVERY: Duration = Duration::from_secs(30);
+
+/// Takes over, every [`RESUME_EVERY`], the rechecks of pushes whose replica is gone, as one died or stopped before they
+/// were done (ADR 38): each is rechecked here from the start, as if this replica had admitted its push. One taken over
+/// from a replica that only paused may run there too; whichever holds the branch second finds its pull requests no
+/// longer waiting, and leaves them.
+async fn resume(state: AppState) {
+    let mut every = tokio::time::interval(RESUME_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        if sloppod_db::claims::stopping(state.replica) {
+            return;
+        }
+        match state.rechecks.resume().await {
+            Ok(resumed) => {
+                for recheck in resumed {
+                    tracing::info!(repo = %recheck.repo, branch = %recheck.branch, admission = recheck.admission, "resuming a push's recheck whose replica is gone");
+                    state.rechecks.send(recheck);
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "resuming rechecks whose replica is gone"),
+        }
+    }
+}
+
+/// Clears the pull requests waiting on a recheck's branch if no later push was admitted: they're left to be merged by
+/// hand.
+async fn give_up(rechecks: &Rechecks, recheck: &Recheck) -> anyhow::Result<()> {
+    let branch = rechecks.hold(&recheck.repo, &recheck.branch).await?;
+    if branch.latest == recheck.admission {
+        branch.clear().await?;
+    }
+    Ok(())
+}
+
 pub async fn run(
     state: AppState,
     mut rechecks: mpsc::UnboundedReceiver<Recheck>,
     reapprove: std::sync::Arc<dyn Reapprove>,
 ) {
+    tokio::spawn(resume(state.clone()));
     while let Some(recheck) = rechecks.recv().await {
         let (state, reapprove) = (state.clone(), reapprove.clone());
         let going = after_push();
@@ -223,6 +261,10 @@ pub async fn run(
                 Ok(app) => app,
                 Err(e) => {
                     tracing::warn!(error = %e, "nothing to recheck a push with");
+                    // Told now, so not resumed elsewhere to be told again; a later push takes over as before.
+                    if let Err(e) = give_up(&state.rechecks, &recheck).await {
+                        tracing::warn!(repo = %recheck.repo, branch = %recheck.branch, error = %e, "clearing a branch's rechecked pull requests");
+                    }
                     state
                         .hub
                         .notify(
@@ -354,7 +396,10 @@ async fn recheck_push(
                 .collect();
         }
     };
-    if branch.latest != recheck.admission {
+    // Another replica's recheck of the same push finished them, having taken it over while this one paused.
+    if branch.latest != recheck.admission
+        || !recheck.pulls.iter().any(|(pull, _)| branch.waits_on(*pull))
+    {
         return superseded();
     }
     let mut outcomes = Vec::new();
@@ -575,27 +620,26 @@ index 3333333..4444444 100644
 
     /// One replica's rechecks.
     async fn rechecks(db: &PgPool) -> Arc<Rechecks> {
-        Rechecks::new(db.clone()).0
+        Rechecks::new(db.clone(), Uuid::now_v7()).0
+    }
+
+    /// The session pushing `sha`.
+    fn pusher(sha: &str) -> Pusher {
+        Pusher {
+            session: Uuid::nil(),
+            owner: "dev".into(),
+            credential: None,
+            sha: sha.into(),
+        }
     }
 
     /// Admits a push of `sha` to `s-1`, the head of #7, as the guard does, and returns its recheck.
     async fn push(rechecks: &Rechecks, sha: &str) -> Recheck {
         let admission = rechecks.admit("o/r", "s-1").await.unwrap();
-        let number = admission.number;
-        let pulls = admission
-            .recheck(vec![(7, fingerprint(REVIEWED).unwrap())])
+        admission
+            .recheck(vec![(7, fingerprint(REVIEWED).unwrap())], pusher(sha))
             .await
-            .unwrap();
-        Recheck {
-            owner: "dev".into(),
-            credential: None,
-            session: Uuid::nil(),
-            repo: "o/r".into(),
-            branch: "s-1".into(),
-            pulls,
-            sha: sha.into(),
-            admission: number,
-        }
+            .unwrap()
     }
 
     const QUICK: Duration = Duration::from_millis(1);
@@ -635,12 +679,7 @@ index 3333333..4444444 100644
         // A second push is admitted before the first has landed; auto-merge is already off by then.
         let second = rechecks.admit("o/r", "s-1").await.unwrap();
         assert_eq!(second.waiting(), [7], "the later push rechecks #7 too");
-        let second = Recheck {
-            admission: second.number,
-            pulls: second.recheck(Vec::new()).await.unwrap(),
-            sha: "c".into(),
-            ..first.clone()
-        };
+        let second = second.recheck(Vec::new(), pusher("c")).await.unwrap();
         let github = Fake::new(&["a", "b", "c"], REBASED);
         assert_eq!(
             recheck_push(&rechecks, &github, &first, QUICK * 100, QUICK).await,
@@ -661,12 +700,7 @@ index 3333333..4444444 100644
         let second = other.admit("O/R", "s-1").await.unwrap();
         assert_eq!(second.waiting(), [7], "the other replica sees #7 waiting");
         assert!(second.number > first.admission);
-        let second = Recheck {
-            admission: second.number,
-            pulls: second.recheck(Vec::new()).await.unwrap(),
-            sha: "c".into(),
-            ..first.clone()
-        };
+        let second = second.recheck(Vec::new(), pusher("c")).await.unwrap();
         assert!(!one.is_latest(&first).await.unwrap());
         let github = Fake::new(&["c"], REBASED);
         assert_eq!(
@@ -696,7 +730,7 @@ index 3333333..4444444 100644
         );
         let first_number = first.number;
         first
-            .recheck(vec![(7, fingerprint(REVIEWED).unwrap())])
+            .recheck(vec![(7, fingerprint(REVIEWED).unwrap())], pusher("b"))
             .await
             .unwrap();
         let (number, waiting) = later.await.unwrap();
@@ -714,12 +748,7 @@ index 3333333..4444444 100644
         let other = rechecks(&db).await;
         let next = other.admit("o/r", "s-1").await.unwrap();
         assert_eq!(next.waiting(), [7]);
-        let next = Recheck {
-            admission: next.number,
-            pulls: next.recheck(Vec::new()).await.unwrap(),
-            sha: "c".into(),
-            ..lost.clone()
-        };
+        let next = next.recheck(Vec::new(), pusher("c")).await.unwrap();
         assert_eq!(
             next.pulls, lost.pulls,
             "against the change that was reviewed"
@@ -731,6 +760,103 @@ index 3333333..4444444 100644
             [(7, Outcome::Changed)]
         );
         assert!(changed.calls().iter().all(|c| !c.starts_with("enable")));
+    }
+
+    /// One live replica's rechecks: registered, so the others take its rechecks for its own.
+    async fn live(db: &PgPool) -> (Uuid, Arc<Rechecks>) {
+        let replica = Uuid::now_v7();
+        sloppod_db::replicas::register(db, replica, None)
+            .await
+            .unwrap();
+        (replica, Rechecks::new(db.clone(), replica).0)
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_recheck_whose_replica_is_gone_is_resumed_on_another(db: PgPool) {
+        let (gone, one) = live(&db).await;
+        let (_, other) = live(&db).await;
+        let first = push(&one, "b").await;
+        assert!(
+            other.resume().await.unwrap().is_empty(),
+            "not while its replica is alive"
+        );
+        sloppod_db::replicas::deregister(&db, gone).await.unwrap();
+        let resumed = other.resume().await.unwrap();
+        assert_eq!(resumed.len(), 1);
+        let resumed = &resumed[0];
+        assert_eq!(
+            (
+                &resumed.owner,
+                &resumed.credential,
+                resumed.session,
+                &resumed.repo,
+                &resumed.branch,
+                &resumed.pulls,
+                &resumed.sha,
+                resumed.admission
+            ),
+            (
+                &first.owner,
+                &first.credential,
+                first.session,
+                &first.repo,
+                &first.branch,
+                &first.pulls,
+                &first.sha,
+                first.admission
+            )
+        );
+        assert!(
+            other.resume().await.unwrap().is_empty(),
+            "it's the other replica's now"
+        );
+        let github = Fake::new(&["b"], REBASED);
+        assert_eq!(
+            recheck_push(&other, &github, resumed, QUICK * 100, QUICK).await,
+            [(7, Outcome::Kept)]
+        );
+        // Done, it isn't resumed again once this replica is gone too.
+        sqlx::query("delete from runtime_replicas")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(one.resume().await.unwrap().is_empty());
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_recheck_taken_over_from_a_paused_replica_acts_once(db: PgPool) {
+        let (_, one) = live(&db).await;
+        let (_, other) = live(&db).await;
+        let recheck = push(&one, "b").await;
+        let github = Fake::new(&["b"], REBASED);
+        assert_eq!(
+            recheck_push(&other, &github, &recheck, QUICK * 100, QUICK).await,
+            [(7, Outcome::Kept)]
+        );
+        // The replica it was taken from wakes and finishes its own: the pull request no longer waits.
+        assert_eq!(
+            recheck_push(&one, &github, &recheck, QUICK * 100, QUICK).await,
+            [(7, Outcome::Superseded)]
+        );
+        assert_eq!(github.calls(), ["diff b", "enable PR7 b", "diff b"]);
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_later_push_that_kept_nothing_to_resume_isnt_resumed(db: PgPool) {
+        let (gone, one) = live(&db).await;
+        let (_, other) = live(&db).await;
+        push(&one, "b").await;
+        // An older replica admits the next push, keeping nothing of it for another to resume (as during a rollback).
+        let mut tx = db.begin().await.unwrap();
+        sloppod_db::pushes::admit_recheck(&mut tx, "o/r", "s-1")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        sloppod_db::replicas::deregister(&db, gone).await.unwrap();
+        assert!(
+            other.resume().await.unwrap().is_empty(),
+            "what's kept is the earlier push's, which a later one superseded"
+        );
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]

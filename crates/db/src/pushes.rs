@@ -1,6 +1,6 @@
 //! What the authorizer admits of pushes to branches, shared by every replica (ADR 38): when each branch was last
 //! pushed to (`branch_pushes`) and from which commits (`branch_push_sources`), and the pushes to heads of pull requests set to merge themselves that wait to be
-//! rechecked (`push_rechecks`, #106). Repositories are keyed in lower case.
+//! rechecked (`push_rechecks`, #106), with what another replica needs to resume a recheck whose replica is gone. Repositories are keyed in lower case.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -162,16 +162,22 @@ pub async fn admit_recheck(
     Ok((latest, pulls))
 }
 
-/// Locks `branch`'s row in `tx` until it ends, and gives its latest admission (0 if none).
-pub async fn lock_rechecks(tx: &mut PgConnection, repo: &str, branch: &str) -> sqlx::Result<i64> {
-    let latest = sqlx::query_scalar(
-        "select latest from push_rechecks where repo = $1 and branch = $2 for update",
+/// Locks `branch`'s row in `tx` until it ends, and gives its latest admission (0 if none) and the pull requests waiting.
+pub async fn lock_rechecks(
+    tx: &mut PgConnection,
+    repo: &str,
+    branch: &str,
+) -> sqlx::Result<(i64, Waiting)> {
+    let row: Option<(i64, Json<Waiting>)> = sqlx::query_as(
+        "select latest, pulls from push_rechecks where repo = $1 and branch = $2 for update",
     )
     .bind(repo.to_lowercase())
     .bind(branch)
     .fetch_optional(tx)
     .await?;
-    Ok(latest.unwrap_or_default())
+    Ok(row
+        .map(|(latest, Json(pulls))| (latest, pulls))
+        .unwrap_or_default())
 }
 
 /// The latest admission to `branch` committed (0 if none).
@@ -199,4 +205,100 @@ pub async fn set_waiting(
         .execute(tx)
         .await?;
     Ok(())
+}
+
+/// What a push's recheck needs besides its branch's row, so another replica can resume it ([`resume_rechecks`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pusher {
+    pub session: uuid::Uuid,
+    pub owner: String,
+    /// The owner's GitHub token the session pushed with, by id, or none for the GitHub App.
+    pub credential: Option<String>,
+    /// The commit the push sets the branch to.
+    pub sha: String,
+}
+
+/// Sets the pull requests waiting on `branch`, whose row `tx` holds, to be rechecked after admission `admission`, the
+/// push `pusher` made, by the replica `by`.
+pub async fn set_recheck(
+    tx: &mut PgConnection,
+    repo: &str,
+    branch: &str,
+    pulls: &Waiting,
+    admission: i64,
+    pusher: &Pusher,
+    by: uuid::Uuid,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "update push_rechecks set pulls = $3, recheck_admission = $4, session_id = $5, owner = $6, credential = $7, \
+         sha = $8, rechecked_by = $9 where repo = $1 and branch = $2",
+    )
+    .bind(repo.to_lowercase())
+    .bind(branch)
+    .bind(Json(pulls))
+    .bind(admission)
+    .bind(pusher.session)
+    .bind(&pusher.owner)
+    .bind(&pusher.credential)
+    .bind(&pusher.sha)
+    .bind(by)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// A push's recheck taken over from a replica that's gone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resumed {
+    /// In lower case, as rows key it.
+    pub repo: String,
+    pub branch: String,
+    pub admission: i64,
+    pub pulls: Waiting,
+    pub pusher: Pusher,
+}
+
+/// Takes over, for the replica `by`, the rechecks whose replica is gone (dead or deregistered, ADR 38): those of a
+/// branch's latest admission that still have pull requests waiting. A row being admitted to or held is left for the
+/// next time. The update marks each as `by`'s, so one replica takes it.
+pub async fn resume_rechecks(db: &PgPool, by: uuid::Uuid) -> sqlx::Result<Vec<Resumed>> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        repo: String,
+        branch: String,
+        latest: i64,
+        pulls: Json<Waiting>,
+        session_id: uuid::Uuid,
+        owner: String,
+        credential: Option<String>,
+        sha: String,
+    }
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "update push_rechecks p set rechecked_by = $1 from ( \
+           select repo, branch from push_rechecks where pulls <> '{{}}' and recheck_admission = latest \
+           and session_id is not null and owner is not null and sha is not null and {} \
+           for update skip locked) gone \
+         where p.repo = gone.repo and p.branch = gone.branch \
+         returning p.repo, p.branch, p.latest, p.pulls, p.session_id, p.owner, p.credential, p.sha",
+        crate::replicas::lapsed("rechecked_by", "$2")
+    )))
+    .bind(by)
+    .bind(crate::replicas::DEAD_AFTER.as_secs_f64())
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| Resumed {
+            repo: row.repo,
+            branch: row.branch,
+            admission: row.latest,
+            pulls: row.pulls.0,
+            pusher: Pusher {
+                session: row.session_id,
+                owner: row.owner,
+                credential: row.credential,
+                sha: row.sha,
+            },
+        })
+        .collect())
 }

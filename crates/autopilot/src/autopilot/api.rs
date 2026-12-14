@@ -36,7 +36,7 @@ async fn with_sessions(state: &AppState, run: &Run) -> ApiResult<serde_json::Val
     value["sessions"] = json!(sessions);
     value["grooming"] = json!(super::grooming(&state.db, run).await?);
     if run.stopped_at.is_none() {
-        value["pace"] = json!(super::pace::last(run.id));
+        value["pace"] = json!(super::pace::last(&state.db, run.id).await?);
         value["ends_stuck_at"] = json!(run.stuck_since.map(|since| since + super::STUCK_FOR));
     }
     Ok(value)
@@ -146,7 +146,7 @@ async fn start_run(
         })?;
     // Its first sessions start now rather than at the next pass.
     let starting = state.clone();
-    tokio::spawn(async move { super::pass(&starting).await });
+    tokio::spawn(async move { super::pass_now(&starting).await });
     // The run stands whether or not its groomer starts: it works through what's marked meanwhile.
     let mut groom_error = None;
     if new.groom {
@@ -198,7 +198,7 @@ async fn stop_run(
             super::wind_down(&state.db, run.id).await?;
             // They're told now rather than at the next pass.
             let telling = state.clone();
-            tokio::spawn(async move { super::pass(&telling).await });
+            tokio::spawn(async move { super::pass_now(&telling).await });
         }
         sessions => {
             super::stop(
