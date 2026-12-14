@@ -554,6 +554,9 @@ pub struct KubeAccess {
     observed: RwLock<BTreeSet<String>>,
     /// The namespaces the selector matches, as the watch last saw them; `None` until it has read them.
     selected: RwLock<Option<BTreeSet<String>>>,
+    /// When each namespace was last seen to stop matching the selector: a grant checked before then is changed for it,
+    /// even once it matches again.
+    unmatched: std::sync::Mutex<BTreeMap<String, chrono::DateTime<chrono::Utc>>>,
 }
 
 /// A `kube` grant checked: its params as they're stored, and whether it writes.
@@ -572,6 +575,12 @@ impl Checked {
     }
 }
 
+/// When a stored grant was checked, if it says.
+fn checked_at(params: &Value) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    params["checked_at"]
+        .as_str()
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+}
 /// Whether a stored `kube` grant has to be approved one at a time, by what it recorded when it was checked.
 pub fn one_at_a_time(params: &Value) -> bool {
     params["writes"] != false || params["warnings"].as_array().is_some_and(|w| !w.is_empty())
@@ -598,6 +607,7 @@ impl KubeAccess {
             retired: Default::default(),
             observed: Default::default(),
             selected: Default::default(),
+            unmatched: Default::default(),
         })
     }
 
@@ -698,13 +708,21 @@ impl KubeAccess {
     fn retired(&self, params: &Value) -> bool {
         let level = params["level"].as_str().unwrap_or_default();
         let hash = params["rules_hash"].as_str().unwrap_or_default();
-        let checked_at = params["checked_at"]
-            .as_str()
-            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+        let checked_at = checked_at(params);
         self.retired
             .lock()
             .expect("retired lock")
             .get(&(level.to_owned(), hash.to_owned()))
+            .is_some_and(|at| checked_at.is_none_or(|checked| checked < *at))
+    }
+
+    /// Whether `ns` was seen to stop matching the selector after `params` were checked.
+    fn unmatched_since_checked(&self, ns: &str, params: &Value) -> bool {
+        let checked_at = checked_at(params);
+        self.unmatched
+            .lock()
+            .expect("unmatched lock")
+            .get(ns)
             .is_some_and(|at| checked_at.is_none_or(|checked| checked < *at))
     }
 
@@ -736,7 +754,8 @@ impl KubeAccess {
                 continue;
             }
             match (&self.settings.namespace_selector, selected.as_ref()) {
-                (Some(_), Some(matched)) if matched.contains(ns) => {}
+                (Some(_), Some(matched))
+                    if matched.contains(ns) && !self.unmatched_since_checked(ns, params) => {}
                 (Some(_), None) => held = None,
                 _ => return Some(false),
             }
@@ -751,6 +770,12 @@ impl KubeAccess {
             .write()
             .expect("selected lock")
             .replace(matched.clone());
+        let now = chrono::Utc::now();
+        let mut unmatched = self.unmatched.lock().expect("unmatched lock");
+        for gone in before.iter().flatten().filter(|ns| !matched.contains(*ns)) {
+            unmatched.insert(gone.clone(), now);
+        }
+        drop(unmatched);
         if before.as_ref() != Some(&matched) {
             self.changes.send_modify(|n| *n += 1);
         }
@@ -1689,6 +1714,13 @@ mod tests {
         );
         access.set_selected(BTreeSet::new());
         assert!(access.changed(&params) && !access.as_approved(&params));
+        // Matched again before anything reconciled, it stays changed; a grant checked since holds.
+        access.set_selected(["x".to_owned()].into());
+        assert!(access.changed(&params) && !access.as_approved(&params));
+        let mut since = params.clone();
+        since["checked_at"] =
+            json!((chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339());
+        assert!(!access.changed(&since) && access.as_approved(&since));
     }
 
     #[tokio::test]
