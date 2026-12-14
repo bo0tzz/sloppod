@@ -682,7 +682,7 @@ async fn delete_shown(state: &AppState, session: Uuid) -> anyhow::Result<()> {
 /// Parks a session (ADR 5): its pod ends, and its volume, transcript, branch, grants and keys stay. `why` is recorded
 /// with the event. At the session's owner, if that's another replica (ADR 38).
 pub async fn park(state: &AppState, session: &db::SessionRow, why: &str) -> Result<(), ParkError> {
-    if park_at_owner(state, session.id, why, false)
+    if park_at_owner(state, session.id, why, false, false)
         .await?
         .is_some()
     {
@@ -702,13 +702,45 @@ pub async fn park_quiet(
     session: &db::SessionRow,
     why: &str,
 ) -> Result<bool, ParkError> {
-    if let Some(parked) = park_at_owner(state, session.id, why, true).await? {
+    if let Some(parked) = park_at_owner(state, session.id, why, true, false).await? {
         return Ok(parked);
     }
     state
         .hub
         .park_quiet(session.id, || suspend(state, session.id, why))
         .await
+}
+
+/// Parks a session its owner archives (ADR 25), and asks for its archive under its transition lock: as it parks it, or
+/// once it's parked if it was. So a wake already placing it finishes first, rather than clearing the request after,
+/// and news waiting for its agent, which wakes it once parked, finds the archive asked for. At the session's owner,
+/// if that's another replica (ADR 38); one too old to ask for it there parks it, and it's asked for here.
+pub async fn park_to_archive(state: &AppState, session: &db::SessionRow) -> Result<(), ParkError> {
+    let id = session.id;
+    if park_at_owner(state, id, "archive", false, true)
+        .await?
+        .is_none()
+    {
+        state
+            .hub
+            .park(id, || async {
+                suspend(state, id, "archive").await?;
+                // Asked for again below if this fails: failing here would give the parked session its agent back.
+                if let Err(e) = db::request_archive(&state.db, id).await {
+                    tracing::warn!(session = %id, error = %e, "asking for a session's archive as it parks");
+                }
+                Ok(())
+            })
+            .await?;
+    }
+    state
+        .hub
+        .while_parked(id, || async {
+            db::request_archive(&state.db, id).await?;
+            Ok(())
+        })
+        .await?;
+    Ok(())
 }
 
 /// Parks session `id` at its owner if that's another replica, saying whether it parked it; `None` when it's for this
@@ -718,12 +750,14 @@ async fn park_at_owner(
     id: Uuid,
     why: &str,
     quiet: bool,
+    archive: bool,
 ) -> Result<Option<bool>, ParkError> {
     let parked = state
         .hub
         .forward(id, || Call::Park {
             why: why.to_owned(),
             quiet,
+            archive,
         })
         .await
         .map_err(park_error_from_rpc)?;

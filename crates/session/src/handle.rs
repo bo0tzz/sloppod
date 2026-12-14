@@ -67,7 +67,13 @@ pub enum Call {
     /// [`Hub::withdraw_question`].
     WithdrawQuestion { key: Uuid, reason: String },
     /// Parks the session, as the runtime's `lifecycle::park` (or `park_quiet`) does.
-    Park { why: String, quiet: bool },
+    Park {
+        why: String,
+        quiet: bool,
+        /// Parks it for its owner's archive, as `lifecycle::park_to_archive` does; an older owner parks it without.
+        #[serde(default)]
+        archive: bool,
+    },
     /// Asks the session's supervisor to open a stream (ADR 34) and dial it back to `to`, the replica asking, which
     /// holds the request for it; answered once the supervisor says it couldn't, or once that would have come.
     OpenStream {

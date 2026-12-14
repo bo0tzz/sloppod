@@ -2052,6 +2052,56 @@ async fn a_failed_wake_leaves_the_session_parked_to_retry() {
         .unwrap();
 }
 
+/// A park asked for while a wake places the session waits for that, so what it does under the lock, such as asking for
+/// an archive (`lifecycle::park_to_archive`), lands after the wake rather than being undone by it; the same for what
+/// runs while it's parked.
+#[tokio::test]
+async fn a_park_during_a_wake_runs_after_it() {
+    let h = Harness::starting().await;
+    h.store.set_phase(h.id, Phase::Parked, None).await.unwrap();
+    let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let (placing, started) = tokio::sync::oneshot::channel::<()>();
+    let wake = {
+        let (hub, id, steps) = (h.hub.clone(), h.id, steps.clone());
+        tokio::spawn(async move {
+            hub.wake(id, || async move {
+                placing.send(()).unwrap();
+                released.await.unwrap();
+                steps.lock().unwrap().push("placed");
+                Ok(())
+            })
+            .await
+        })
+    };
+    started.await.unwrap();
+    let park = {
+        let (hub, id, steps) = (h.hub.clone(), h.id, steps.clone());
+        tokio::spawn(async move {
+            hub.park(id, || async move {
+                steps.lock().unwrap().push("suspended");
+                Ok(())
+            })
+            .await?;
+            hub.while_parked(id, || async move {
+                steps.lock().unwrap().push("asked while parked");
+                Ok(())
+            })
+            .await
+            .map_err(crate::session::ParkError::from)
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(steps.lock().unwrap().is_empty());
+    release.send(()).unwrap();
+    wake.await.unwrap().unwrap();
+    park.await.unwrap().unwrap();
+    assert_eq!(
+        *steps.lock().unwrap(),
+        ["placed", "suspended", "asked while parked"]
+    );
+}
+
 #[tokio::test]
 async fn a_wake_during_parking_runs_after_it() {
     let h = Harness::ready().await;
