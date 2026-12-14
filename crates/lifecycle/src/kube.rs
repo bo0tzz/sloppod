@@ -103,7 +103,7 @@ type Retry = (std::time::Duration, Option<u64>);
 static RETRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Tries a session's egress again, Kubernetes access and all, after one whose reconcile failed: once at a time per
-/// session, each try waiting longer, up to five minutes.
+/// session on this replica (each replica that saw it fail keeps its own), each try waiting longer, up to five minutes.
 pub fn retry(state: &AppState, id: Uuid) {
     let (wait, this) = {
         let mut retrying = RETRYING.lock().expect("the kube retries");
