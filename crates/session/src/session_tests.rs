@@ -319,10 +319,7 @@ async fn the_agent_working_by_itself_after_a_turn_is_traced() {
         .collect();
     assert_eq!(background.len(), 1);
     let turn = spans.iter().find(|s| s.name == "sloppod.turn").unwrap();
-    assert_eq!(
-        background[0].links.links[0].span_context,
-        turn.span_context
-    );
+    assert_eq!(background[0].links.links[0].span_context, turn.span_context);
     for attribute in [
         ("sloppod.agent.background.end", "ended"),
         ("sloppod.agent.background.origin", "task-notification"),
@@ -344,7 +341,9 @@ async fn a_turn_taken_over_from_a_link_that_went_is_traced_as_resumed() {
     let h = Harness::starting().await;
     let (traces, exporter) = crate::traces::Traces::in_memory();
     h.hub.set_traces(traces);
-    h.hub.adopt_agent(h.id, &h.agent, running(vec![turn.clone()])).await;
+    h.hub
+        .adopt_agent(h.id, &h.agent, running(vec![turn.clone()]))
+        .await;
     h.respond(&turn, json!({"stopReason": "end_turn"})).await;
     let mut spans = Vec::new();
     for _ in 0..100 {
