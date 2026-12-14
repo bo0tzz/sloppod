@@ -38,6 +38,111 @@ struct Kept {
     #[serde(flatten)]
     window: Window,
     observed_at: DateTime<Utc>,
+    /// When it started over before its reset, while its `resets_at` stays what it was then: see [`started`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started_at: Option<DateTime<Utc>>,
+}
+
+/// How long a window lasts, from its name: Claude's (`five_hour`, `seven_day` and the weekly ones named after it, such
+/// as `seven_day_opus`) and the names [`window_name`] gives ChatGPT's. `None` for a name it can't tell.
+pub fn window_length(name: &str) -> Option<Duration> {
+    if name.starts_with("five_hour") {
+        return Some(Duration::hours(5));
+    }
+    if name.starts_with("seven_day") {
+        return Some(Duration::days(7));
+    }
+    let (n, unit) = name.split_once('_')?;
+    let n: i64 = n.parse().ok()?;
+    match unit {
+        "day" => Duration::try_days(n),
+        "hour" => Duration::try_hours(n),
+        "minute" => Duration::try_minutes(n),
+        _ => None,
+    }
+}
+
+/// How far a window's utilization has to fall for it to have started over: providers report whole percents or
+/// finer, and within a window it only rises.
+const FALL: f64 = 0.005;
+
+/// When a window that `kept` said was used as far as it was, and a report at `at` says is `now`, started, if not at its
+/// reset less its length, and whether it just started over before its reset. A window whose utilization falls
+/// before its `resets_at` has passed started over early: at `at` if its `resets_at` stays the same (Claude's weekly
+/// window has), or, if that moved too (ChatGPT's), at its new reset less the window's length, as long as that isn't
+/// after `at`. A start kept stays while the reset does; a reset that moved without a fall (ChatGPT's moves by hours
+/// while a login is idle) carries the window's use with it, so it's the same window, starting at its reset less its
+/// length.
+fn started(
+    name: &str,
+    kept: Option<&Kept>,
+    now: &Window,
+    at: DateTime<Utc>,
+) -> (Option<DateTime<Utc>>, bool) {
+    let Some(kept) = kept else {
+        return (None, false);
+    };
+    let same_reset = match (kept.window.resets_at, now.resets_at) {
+        (Some(was), Some(is)) => (was - is).num_seconds().abs() <= 60,
+        (was, is) => was == is,
+    };
+    let before_reset = kept.window.resets_at.is_none_or(|reset| reset > at);
+    let fell = matches!(
+        (kept.window.utilization, now.utilization),
+        (Some(was), Some(is)) if was - is >= FALL - 1e-9
+    );
+    if fell && before_reset {
+        let start = match (same_reset, now.resets_at, window_length(name)) {
+            (false, Some(reset), Some(length)) => reset
+                .checked_sub_signed(length)
+                .map_or(at, |start| start.min(at)),
+            _ => at,
+        };
+        return (Some(start), true);
+    }
+    (kept.started_at.filter(|_| same_reset), false)
+}
+
+/// Where a window is heading at its reset, at the pace it has been used since it started.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Projection {
+    /// How much of it would be used at its reset, at that pace: over 1 when it runs out before.
+    pub at_reset: f64,
+    /// When it runs out at that pace, if that's before its reset.
+    pub runs_out_at: Option<DateTime<Utc>>,
+}
+
+/// How far into a window a projection starts: before that, a burst of use reads as the pace of the week. A
+/// 28th is six hours of a week, when the dashboard's week's pace starts too.
+const PROJECTED_AFTER: i32 = 28;
+
+/// Where a window that started at `started_at` and resets at `resets_at` is heading, `used` as far as it is at `now`: a
+/// straight line from its start, as the dashboard's week's pace draws. `None` in its first [`PROJECTED_AFTER`]th,
+/// once it has run out, or without a reset to project to.
+pub fn project(
+    used: f64,
+    started_at: DateTime<Utc>,
+    resets_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Option<Projection> {
+    let length = (resets_at - started_at).as_seconds_f64();
+    let elapsed = (now - started_at).as_seconds_f64();
+    if length <= 0.0 || now >= resets_at || elapsed < length / f64::from(PROJECTED_AFTER) {
+        return None;
+    }
+    if used >= 1.0 {
+        return None;
+    }
+    let at_reset = used * length / elapsed;
+    let runs_out_at = (at_reset > 1.0)
+        .then(|| {
+            started_at.checked_add_signed(Duration::milliseconds((elapsed / used * 1000.0) as i64))
+        })
+        .flatten();
+    Some(Projection {
+        at_reset,
+        runs_out_at,
+    })
 }
 
 fn epoch(value: &Value) -> Option<DateTime<Utc>> {
@@ -202,8 +307,10 @@ impl State {
     }
 }
 
-/// A report over what's kept: it replaces only what no newer report has said, whatever order they arrive in.
-fn merge(mut state: State, observation: &Observation) -> State {
+/// A report over what's kept: it replaces only what no newer report has said, whatever order they arrive in. Says too
+/// which windows it found started over before their reset ([`started`]).
+fn merge(mut state: State, observation: &Observation) -> (State, Vec<String>) {
+    let mut started_over = Vec::new();
     let at = observation.observed_at;
     if at >= state.observed_at {
         state.limited = observation.limited;
@@ -216,16 +323,21 @@ fn merge(mut state: State, observation: &Observation) -> State {
             .get(name)
             .is_none_or(|kept| at >= kept.observed_at)
         {
+            let (started_at, early) = started(name, state.windows.get(name), window, at);
+            if early {
+                started_over.push(name.clone());
+            }
             state.windows.insert(
                 name.clone(),
                 Kept {
                     window: window.clone(),
                     observed_at: at,
+                    started_at,
                 },
             );
         }
     }
-    state
+    (state, started_over)
 }
 
 /// Keeps what a report says of a credential's limits, merged with what's kept under the row's lock, so concurrent
@@ -235,7 +347,18 @@ pub async fn store(
     credential: Uuid,
     observation: &Observation,
 ) -> sqlx::Result<Option<bool>> {
-    store_under(db, None, credential, observation).await
+    store_under(db, None, credential, observation)
+        .await
+        .map(|stored| stored.limit)
+}
+
+/// What keeping a report changed.
+#[derive(Debug, Default, PartialEq)]
+pub struct Stored {
+    /// Whether it started the credential's limit (`Some(true)`) or ended it (`Some(false)`).
+    pub limit: Option<bool>,
+    /// The windows it found started over before their reset, which no reset passing announces.
+    pub started_over: Vec<String>,
 }
 
 /// [`store`], by a polling job's run under `lease`: kept only while the lease holds, checked in the same transaction, so
@@ -245,12 +368,12 @@ pub async fn store_under(
     lease: Option<&sloppod_db::jobs::Lease>,
     credential: Uuid,
     observation: &Observation,
-) -> sqlx::Result<Option<bool>> {
+) -> sqlx::Result<Stored> {
     let mut tx = db.begin().await?;
     if let Some(lease) = lease
         && !lease.fence(&mut tx).await?
     {
-        return Ok(None);
+        return Ok(Stored::default());
     }
     // An empty row older than any report, so a credential's first two reports lock the same row too.
     sqlx::query(
@@ -269,7 +392,7 @@ pub async fn store_under(
     .await?;
     let at = observation.observed_at;
     let was = current.limited_at(at);
-    let state = merge(current, observation);
+    let (state, started_over) = merge(current, observation);
     let is = state.limited_at(at);
     sqlx::query(
         "update credential_quotas set limited = $2, resets_at = $3, windows = $4, observed_at = $5 \
@@ -284,7 +407,10 @@ pub async fn store_under(
     .await?;
     plan_resets(&mut tx, credential, &state).await?;
     tx.commit().await?;
-    Ok((was != is).then_some(is))
+    Ok(Stored {
+        limit: (was != is).then_some(is),
+        started_over,
+    })
 }
 
 #[derive(sqlx::FromRow)]
@@ -319,20 +445,40 @@ impl QuotaRow {
                 .windows
                 .0
                 .into_iter()
-                .map(|(window, Kept { window: w, .. })| {
+                .map(|(window, kept)| {
+                    let w = kept.window;
                     if over(w.resets_at) {
                         QuotaWindow {
                             window,
                             utilization: Some(0.0),
                             resets_at: None,
                             status: QuotaStatus::Allowed,
+                            started_at: w.resets_at.map(|at| at.to_rfc3339()),
+                            projected: None,
+                            runs_out_at: None,
                         }
                     } else {
+                        let started_at = kept
+                            .started_at
+                            .or_else(|| w.resets_at?.checked_sub_signed(window_length(&window)?));
+                        let projection = match (w.utilization, started_at, w.resets_at) {
+                            // A window the provider refuses has run out, whatever its utilization says.
+                            _ if w.status == QuotaStatus::Rejected => None,
+                            (Some(used), Some(start), Some(reset)) => {
+                                project(used, start, reset, now)
+                            }
+                            _ => None,
+                        };
                         QuotaWindow {
                             window,
                             utilization: w.utilization,
                             resets_at: w.resets_at.map(|at| at.to_rfc3339()),
                             status: w.status,
+                            started_at: started_at.map(|at| at.to_rfc3339()),
+                            projected: projection.map(|p| p.at_reset),
+                            runs_out_at: projection
+                                .and_then(|p| p.runs_out_at)
+                                .map(|at| at.to_rfc3339()),
                         }
                     }
                 })
@@ -750,7 +896,7 @@ mod tests {
             &[("five_hour", 0.9), ("seven_day", 0.5)],
         );
         // The older one arrives last: the newer refusal and window stand, and only the window it alone has is taken.
-        let state = merge(merge(empty, &newer), &older);
+        let state = merge(merge(empty, &newer).0, &older).0;
         assert!(state.limited);
         assert_eq!(state.observed_at, newer.observed_at);
         assert_eq!(state.windows["five_hour"].window.utilization, Some(1.0));
@@ -776,6 +922,7 @@ mod tests {
                             status: QuotaStatus::Rejected,
                         },
                         observed_at: at("2026-10-28T12:00:00Z"),
+                        started_at: None,
                     },
                 ),
                 (
@@ -787,6 +934,7 @@ mod tests {
                             status: QuotaStatus::Allowed,
                         },
                         observed_at: at("2026-10-28T12:00:00Z"),
+                        started_at: None,
                     },
                 ),
             ])),
@@ -806,6 +954,9 @@ mod tests {
                 utilization: Some(0.0),
                 resets_at: None,
                 status: QuotaStatus::Allowed,
+                started_at: Some("2026-10-28T13:00:00+00:00".into()),
+                projected: None,
+                runs_out_at: None,
             }
         );
         assert_eq!(after.windows[1].utilization, Some(0.7));
@@ -1077,6 +1228,214 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+    fn weekly(at_: &str, utilization: f64, resets: &str) -> Observation {
+        Observation {
+            observed_at: at(at_),
+            limited: false,
+            resets_at: None,
+            windows: [(
+                "seven_day".to_owned(),
+                Window {
+                    utilization: Some(utilization),
+                    resets_at: Some(at(resets)),
+                    status: QuotaStatus::Allowed,
+                },
+            )]
+            .into(),
+        }
+    }
+
+    fn empty() -> State {
+        State {
+            limited: false,
+            resets_at: None,
+            windows: Json(BTreeMap::new()),
+            observed_at: DateTime::UNIX_EPOCH,
+        }
+    }
+
+    fn started_at(state: &State) -> Option<DateTime<Utc>> {
+        state.windows["seven_day"].started_at
+    }
+
+    #[test]
+    fn a_window_whose_use_falls_before_its_reset_started_over_then() {
+        let reset = "2026-12-15T06:00:00Z";
+        let (state, early) = merge(empty(), &weekly("2026-12-10T13:00:00Z", 0.99, reset));
+        assert!(early.is_empty());
+        assert_eq!(started_at(&state), None);
+
+        // Claude's on 2026-12-10: from 99% to nothing, its reset where it was.
+        let (state, early) = merge(state, &weekly("2026-12-10T14:00:00Z", 0.0, reset));
+        assert_eq!(early, ["seven_day"]);
+        assert_eq!(started_at(&state), Some(at("2026-12-10T14:00:00Z")));
+
+        // Kept while the reset stays, and use rises again.
+        let (state, early) = merge(state, &weekly("2026-12-11T14:00:00Z", 0.2, reset));
+        assert!(early.is_empty());
+        assert_eq!(started_at(&state), Some(at("2026-12-10T14:00:00Z")));
+        let quota = QuotaRow {
+            credential_id: Uuid::nil(),
+            kind: CLAUDE.into(),
+            name: "work".into(),
+            limited: false,
+            resets_at: None,
+            windows: state.windows,
+            observed_at: state.observed_at,
+        }
+        .into_quota(at("2026-12-12T14:00:00Z"));
+        let window = &quota.windows[0];
+        assert_eq!(
+            window.started_at.as_deref(),
+            Some("2026-12-10T14:00:00+00:00")
+        );
+        // 20% in two days of the four and two thirds to its reset.
+        let projected = window.projected.unwrap();
+        assert!((projected - 0.2 * 112.0 / 48.0).abs() < 1e-9, "{projected}");
+        assert_eq!(window.runs_out_at, None);
+    }
+
+    #[test]
+    fn a_window_that_resets_as_it_said_or_moves_its_reset_unused_did_not_start_over_early() {
+        let (state, _) = merge(
+            empty(),
+            &weekly("2026-12-14T12:00:00Z", 0.9, "2026-12-15T06:00:00Z"),
+        );
+        // Its reset passed: announced by the reset, and starts at it.
+        let (passed, early) = merge(
+            state,
+            &weekly("2026-12-15T07:00:00Z", 0.01, "2026-12-22T06:00:00Z"),
+        );
+        assert!(early.is_empty());
+        assert_eq!(started_at(&passed), None);
+
+        // ChatGPT's moves its reset while idle, its use with it.
+        let (moved, early) = merge(
+            passed,
+            &weekly("2026-12-16T07:00:00Z", 0.01, "2026-12-22T10:30:00Z"),
+        );
+        assert!(early.is_empty());
+        assert_eq!(started_at(&moved), None);
+    }
+
+    #[test]
+    fn a_window_that_starts_over_with_a_new_reset_started_its_length_before_it() {
+        let (state, _) = merge(
+            empty(),
+            &weekly("2026-12-10T18:00:00Z", 0.98, "2026-12-14T20:00:00Z"),
+        );
+        let (state, early) = merge(
+            state,
+            &weekly("2026-12-10T19:05:00Z", 0.0, "2026-12-17T19:00:00Z"),
+        );
+        assert_eq!(early, ["seven_day"]);
+        assert_eq!(started_at(&state), Some(at("2026-12-10T19:00:00Z")));
+        // Never after the report that showed it.
+        let (state, _) = merge(
+            state,
+            &weekly("2026-12-11T10:00:00Z", 0.3, "2026-12-17T19:00:00Z"),
+        );
+        let (state, _) = merge(
+            state,
+            &weekly("2026-12-11T10:05:00Z", 0.0, "2026-12-18T12:00:00Z"),
+        );
+        assert_eq!(started_at(&state), Some(at("2026-12-11T10:05:00Z")));
+    }
+
+    #[test]
+    fn a_projection_draws_a_straight_line_from_the_start() {
+        let start = at("2026-12-08T06:00:00Z");
+        let reset = start + Duration::days(7);
+        // Too early to say.
+        assert_eq!(project(0.1, start, reset, start + Duration::hours(5)), None);
+        let on_course = project(0.2, start, reset, start + Duration::days(2)).unwrap();
+        assert!((on_course.at_reset - 0.7).abs() < 1e-9);
+        assert_eq!(on_course.runs_out_at, None);
+        let running_out = project(0.5, start, reset, start + Duration::days(2)).unwrap();
+        assert!((running_out.at_reset - 1.75).abs() < 1e-9);
+        assert_eq!(running_out.runs_out_at, Some(start + Duration::days(4)));
+        // Run out already, or past its reset: nothing to project.
+        assert_eq!(project(1.0, start, reset, start + Duration::days(2)), None);
+        assert_eq!(project(0.5, start, reset, reset), None);
+    }
+
+    #[test]
+    fn a_fall_of_half_a_percent_starts_a_window_over_and_less_does_not() {
+        let reset = "2026-12-15T06:00:00Z";
+        let (state, _) = merge(empty(), &weekly("2026-12-10T13:00:00Z", 0.075, reset));
+        let (state, early) = merge(state, &weekly("2026-12-10T14:00:00Z", 0.071, reset));
+        assert!(early.is_empty());
+        let (_, early) = merge(state, &weekly("2026-12-10T15:00:00Z", 0.067, reset));
+        assert!(early.is_empty(), "from 7.1%");
+        let (state, _) = merge(empty(), &weekly("2026-12-10T13:00:00Z", 0.075, reset));
+        let (_, early) = merge(state, &weekly("2026-12-10T14:00:00Z", 0.07, reset));
+        assert_eq!(early, ["seven_day"]);
+    }
+
+    #[test]
+    fn a_window_the_provider_refuses_has_no_projection() {
+        let mut report = weekly("2026-12-11T06:00:00Z", 0.99, "2026-12-15T06:00:00Z");
+        report.windows.get_mut("seven_day").unwrap().status = QuotaStatus::Rejected;
+        let (state, _) = merge(empty(), &report);
+        let quota = QuotaRow {
+            credential_id: Uuid::nil(),
+            kind: CLAUDE.into(),
+            name: "work".into(),
+            limited: true,
+            resets_at: None,
+            windows: state.windows,
+            observed_at: state.observed_at,
+        }
+        .into_quota(at("2026-12-11T07:00:00Z"));
+        assert_eq!(quota.windows[0].projected, None);
+        assert_eq!(quota.windows[0].runs_out_at, None);
+    }
+
+    #[test]
+    fn a_window_length_out_of_range_is_unknown() {
+        assert_eq!(window_length("99999999999999999_day"), None);
+    }
+
+    #[test]
+    fn a_window_s_length_is_told_by_its_name() {
+        assert_eq!(window_length("five_hour"), Some(Duration::hours(5)));
+        assert_eq!(window_length("seven_day_opus"), Some(Duration::days(7)));
+        assert_eq!(window_length("1_day"), Some(Duration::days(1)));
+        assert_eq!(window_length("90_minute"), Some(Duration::minutes(90)));
+        assert_eq!(window_length("monthly"), None);
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn keeping_a_report_says_which_windows_started_over_early(db: PgPool) {
+        let credential = sloppod_db::test_util::credential(&db, "dev", CLAUDE).await;
+        let reset = "2030-01-08T06:00:00Z";
+        let first = store_under(
+            &db,
+            None,
+            credential,
+            &weekly("2030-01-03T13:00:00Z", 0.99, reset),
+        )
+        .await
+        .unwrap();
+        assert!(first.started_over.is_empty());
+        let fell = store_under(
+            &db,
+            None,
+            credential,
+            &weekly("2030-01-03T14:00:00Z", 0.0, reset),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fell.started_over, ["seven_day"]);
+        let quota = for_credential(&db, credential, at("2030-01-04T14:00:00Z"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            quota.windows[0].started_at.as_deref(),
+            Some("2030-01-03T14:00:00+00:00")
         );
     }
 }
