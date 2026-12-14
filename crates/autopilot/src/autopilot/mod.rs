@@ -1134,23 +1134,21 @@ async fn launch(
     let (_, model) = checked_account(state, owner, run.account, settings.model.as_deref())
         .await?
         .map_err(anyhow::Error::msg)?;
-    let accessible = crate::starting::accessible_repos(state, owner).await;
-    let repos: Vec<String> = match new.repos {
+    let listing = crate::starting::accessible_repos(state, owner).await;
+    let (wanted, first_only, of) = match new.repos {
         Repos::Of(item) => {
             let graph_items = crate::work::graph_items(&state.db, owner, run.graph_id)
                 .await?
                 .unwrap_or_default();
-            crate::starting::item_repos(item, &graph_items)
+            let wanted = crate::starting::item_repos(item, &graph_items)
                 .into_iter()
-                .find_map(|wanted| find_repo(&accessible, wanted).cloned())
-                .into_iter()
-                .collect()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            (wanted, true, format!("item {}", item.id))
         }
-        Repos::These(wanted) => wanted
-            .iter()
-            .filter_map(|wanted| find_repo(&accessible, wanted).cloned())
-            .collect(),
+        Repos::These(wanted) => (wanted.to_vec(), false, format!("run {}", run.id)),
     };
+    let repos = starting_repos(listing, &wanted, first_only, &of)?;
     let wanted = starting_set(
         &repos,
         &crate::starting::on_by_default(&crate::starting::offered(state, owner).await?),
@@ -1207,6 +1205,34 @@ async fn launch(
     )
     .await?;
     Ok(id)
+}
+
+/// The repositories a session [`launch`] starts for `of` starts with: those of `wanted` the GitHub App's `listing` has,
+/// or only the first of them with `first_only`. A failed listing starts nothing, so the next pass tries again rather
+/// than start the session without its repository; wanting some and reaching none starts it without, and says so.
+fn starting_repos(
+    listing: anyhow::Result<Vec<String>>,
+    wanted: &[String],
+    first_only: bool,
+    of: &str,
+) -> anyhow::Result<Vec<String>> {
+    let accessible = listing?;
+    let mut repos = wanted
+        .iter()
+        .filter_map(|wanted| find_repo(&accessible, wanted).cloned());
+    let repos: Vec<String> = if first_only {
+        repos.next().into_iter().collect()
+    } else {
+        repos.collect()
+    };
+    if repos.is_empty() && !wanted.is_empty() {
+        tracing::warn!(
+            of,
+            wanted = %wanted.join(", "),
+            "an autopilot session starts without a repository: the GitHub App reaches none it wants"
+        );
+    }
+    Ok(repos)
 }
 
 /// A run's session's starting set: its repositories, the built-ins on by default, the settings' grants (less any

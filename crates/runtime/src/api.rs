@@ -530,7 +530,7 @@ async fn add_repo(
         )
         .await;
     }
-    let accessible = accessible_repos(&state, &user).await;
+    let accessible = accessible_repos(&state, &user).await?;
     let repo = find_repo(&accessible, wanted)
         .cloned()
         .ok_or_else(|| bad_request(format!("{wanted} isn't accessible to your GitHub App")))?;
@@ -812,8 +812,8 @@ async fn revoke_grant(
     Ok(Json(state.hub.session_api(&session).await))
 }
 
-async fn repos(State(state): State<AppState>, User(user): User) -> impl IntoResponse {
-    Json(accessible_repos(&state, &user).await)
+async fn repos(State(state): State<AppState>, User(user): User) -> ApiResult<impl IntoResponse> {
+    Ok(Json(accessible_repos(&state, &user).await?))
 }
 
 /// The most images a first message carries, as the UI allows for any message.
@@ -945,15 +945,15 @@ async fn create_session(
             (starting.grants, starting.repo, starting.adoptions)
         }
         None => {
-            let repos = accessible_repos(&state, &user).await;
             let repo = match &new.repo {
                 Some(None) => None,
                 Some(Some(wanted)) => {
+                    let repos = accessible_repos(&state, &user).await?;
                     Some(find_repo(&repos, wanted.trim()).cloned().ok_or_else(|| {
                         bad_request(format!("{wanted} isn't accessible to your GitHub App"))
                     })?)
                 }
-                None => derive_repo(prompt, &repos),
+                None => derive_repo(prompt, &accessible_repos(&state, &user).await?),
             };
             let offered = crate::starting::offered(&state, &user).await?;
             let grants =

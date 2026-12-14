@@ -34,6 +34,8 @@
     !sending && attachments.attaching === 0 && (text.trim().length > 0 || attachments.images.length > 0),
   );
   let error = $state<{ message: string; noAccount: boolean } | null>(null);
+  /** The GitHub App's repositories couldn't be listed: said, so the card offering none isn't taken for an App that reaches none. */
+  let reposError = $state(false);
   let repos = $state<string[]>([]);
   let textarea = $state<HTMLTextAreaElement | null>(null);
 
@@ -142,8 +144,9 @@
         }
         return set;
       },
-      () => {
+      (e) => {
         if (mine === generation) pending = false;
+        if (e instanceof ApiError && e.status === 502) reposError = true;
         return null;
       },
     );
@@ -152,8 +155,13 @@
   onMount(() => {
     if (!matchMedia('(pointer: coarse)').matches) textarea?.focus();
     const listed = api.listRepos().then(
-      (list) => (repos = list),
-      () => {},
+      (list) => {
+        repos = list;
+        reposError = false;
+      },
+      () => {
+        reposError = true;
+      },
     );
     // Opened for an item from its graph: it's picked as a ready one would be, once the repositories it may link are known.
     const wanted = page.url.searchParams.get('item');
@@ -463,5 +471,7 @@
     </span>
   {:else if error}
     <span class="text-danger" data-testid="composer-error">Couldn't start the session: {error.message}</span>
+  {:else if reposError}
+    <span class="text-danger" data-testid="composer-error">Couldn't list your GitHub App's repositories, so none are offered. Reload to try again.</span>
   {/if}
 {/snippet}
