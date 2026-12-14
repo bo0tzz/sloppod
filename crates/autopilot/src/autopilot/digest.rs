@@ -91,7 +91,8 @@ pub async fn due(db: &PgPool, only: Option<Uuid>) -> sqlx::Result<Vec<Run>> {
 }
 
 /// Starts the digest sessions that are due, each under its run's lock, so the owner's stop and other passes wait for it
-/// and it sees what they did. One that fails to start is recorded on its run and not tried again.
+/// and it sees what they did. One that fails to start is recorded on its run and not tried again, unless GitHub failed to
+/// list the App's repositories: that one is let go, and a later pass tries again while it's due.
 pub async fn start_due(state: &AppState) {
     let runs = match due(&state.db, None).await {
         Ok(runs) => runs,
