@@ -242,7 +242,11 @@ fn percent_decode(value: &str) -> Option<String> {
     while i < bytes.len() {
         match bytes[i] {
             b'%' => {
-                let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+                let hex = bytes.get(i + 1..i + 3)?;
+                if !hex.iter().all(u8::is_ascii_hexdigit) {
+                    return None;
+                }
+                let hex = std::str::from_utf8(hex).ok()?;
                 out.push(u8::from_str_radix(hex, 16).ok()?);
                 i += 3;
             }
@@ -1354,6 +1358,7 @@ mod tests {
             "a+b=c",
             "watch=%FF",
             "watch=%zz",
+            "watch=%+1",
         ] {
             assert_eq!(
                 parse("GET", &format!("/api/v1/namespaces/app/pods?{query}")),
