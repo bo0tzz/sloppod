@@ -432,7 +432,12 @@ pub fn refusal(
 mod tests {
     use super::*;
 
-    const OFFERED: &[&str] = &[capability::GITHUB, capability::PACKAGES, capability::CODEX];
+    const OFFERED: &[&str] = &[
+        capability::GITHUB,
+        capability::PACKAGES,
+        capability::SUBSESSIONS,
+        capability::CODEX,
+    ];
 
     fn repos() -> Vec<String> {
         vec!["bo0tzz/sloppod".into(), "bo0tzz/dotfiles".into()]
@@ -607,18 +612,11 @@ mod tests {
         assert_eq!(repo.as_deref(), Some("bo0tzz/private"));
         assert_eq!(
             names(&grants),
-            [
-                "model",
-                "docs",
-                "subsessions",
-                "repo",
-                "victorialogs",
-                "github"
-            ]
+            ["model", "docs", "repo", "victorialogs", "github"]
         );
-        assert_eq!(grants[3].param("as"), Some("bo0tzz"));
+        assert_eq!(grants[2].param("as"), Some("bo0tzz"));
         assert_eq!(
-            grants[3].param("credential"),
+            grants[2].param("credential"),
             Some(Uuid::from_u128(1).to_string().as_str())
         );
 
@@ -631,19 +629,19 @@ mod tests {
         .unwrap();
         assert_eq!(
             names(&grants),
-            ["model", "docs", "subsessions", "repo", "packages", "github"]
+            ["model", "docs", "repo", "packages", "github"]
         );
-        assert_eq!(grants[3].param("credential"), None);
+        assert_eq!(grants[2].param("credential"), None);
 
         // One of the owner's work graphs, at the level asked for, or `track`.
         let graph = Uuid::from_u128(7).to_string();
         let (grants, _) =
             build(&[want("work", json!({"graph": graph, "level": "plan"}), None)]).unwrap();
-        assert_eq!(names(&grants), ["model", "docs", "subsessions", "work"]);
-        assert_eq!(grants[3].param("name"), Some("sloppod"));
-        assert_eq!(grants[3].param("level"), Some("plan"));
+        assert_eq!(names(&grants), ["model", "docs", "work"]);
+        assert_eq!(grants[2].param("name"), Some("sloppod"));
+        assert_eq!(grants[2].param("level"), Some("plan"));
         let (grants, _) = build(&[want("work", json!({"graph": graph}), None)]).unwrap();
-        assert_eq!(grants[3].param("level"), Some("track"));
+        assert_eq!(grants[2].param("level"), Some("track"));
 
         for (wanted, why) in [
             (
@@ -716,28 +714,34 @@ mod tests {
         };
         assert_eq!(
             capabilities(grants(OFFERED, None, None, id).unwrap()),
-            ["model", "docs", "subsessions", "github", "packages"],
-            "codex only when chosen"
+            ["model", "docs", "github", "packages"],
+            "codex and sub-sessions only when chosen"
         );
         let codex = ["codex".to_owned()];
         assert_eq!(
             capabilities(grants(OFFERED, Some(&codex), None, id).unwrap()),
-            ["model", "docs", "subsessions", "codex"]
+            ["model", "docs", "codex"]
         );
-        // Model access, docs and the ability to spawn come whatever's chosen, even nothing.
+        // Starting sub-sessions is the user's to turn on (ADR 27, 2026-12-14).
+        let spawn = ["subsessions".to_owned()];
+        assert_eq!(
+            capabilities(grants(OFFERED, Some(&spawn), None, id).unwrap()),
+            ["model", "docs", "subsessions"]
+        );
+        // Model access and docs come whatever's chosen, even nothing.
         assert_eq!(
             capabilities(grants(OFFERED, Some(&[]), None, id).unwrap()),
-            ["model", "docs", "subsessions"]
+            ["model", "docs"]
         );
         let packages = ["packages".to_owned()];
         assert_eq!(
             capabilities(grants(OFFERED, Some(&packages), None, id).unwrap()),
-            ["model", "docs", "subsessions", "packages"]
+            ["model", "docs", "packages"]
         );
         // A repository needs GitHub, so it comes along.
         assert_eq!(
             capabilities(grants(OFFERED, Some(&packages), Some("o/r"), id).unwrap()),
-            ["model", "docs", "subsessions", "github", "packages", "repo"]
+            ["model", "docs", "github", "packages", "repo"]
         );
         let more = ["memory".to_owned()];
         assert!(grants(OFFERED, Some(&more), None, id).is_err());

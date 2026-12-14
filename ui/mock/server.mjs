@@ -539,7 +539,6 @@ function buildStartingGrants(wanted, id) {
   const grants = [
     newGrant('model', {}, grantable.model),
     newGrant('docs', {}, grantable.docs),
-    newGrant('subsessions', {}, grantable.subsessions),
   ];
   const has = (name) => grants.some((g) => g.capability === name);
   let repo = null;
@@ -2058,9 +2057,9 @@ const availableRepos = () => (credentials.some((c) => c.kind === 'github-app') ?
 /** An `owner/name` the user can access, or a bare name that matches exactly one of them. */
 /** What a new session can start with besides model access, memory and the repository: the runtime's `starting::offered`. */
 // Model access and docs come with every session, so they aren't chosen.
-const startingCapabilities = () => ['github', 'packages', 'history', ...(credentials.some((c) => c.kind === 'chatgpt') ? ['codex'] : [])];
-/** Those a session has unless the user leaves them out: codex only when chosen. */
-const onByDefault = () => startingCapabilities().filter((capability) => capability !== 'codex');
+const startingCapabilities = () => ['github', 'packages', 'history', 'subsessions', ...(credentials.some((c) => c.kind === 'chatgpt') ? ['codex'] : [])];
+/** Those a session has unless the user leaves them out: codex and sub-sessions only when chosen. */
+const onByDefault = () => startingCapabilities().filter((capability) => capability !== 'codex' && capability !== 'subsessions');
 /** A suggestion, as `starting::suggestion` makes it. */
 const suggestion = (repo, from = repo ? 'message' : null) => ({ repo, repo_from: from, capabilities: onByDefault(), offered: startingCapabilities() });
 
@@ -2106,8 +2105,7 @@ function createSession({ prompt, repo, title, capabilities, parent, starting, im
         : [
             newGrant('model', {}, grantable.model),
             newGrant('docs', {}, grantable.docs),
-            newGrant('subsessions', {}, grantable.subsessions),
-            ...['github', 'packages', 'history', 'codex'].filter(chosen).map((capability) => newGrant(capability, {}, grantable[capability])),
+            ...['github', 'packages', 'history', 'subsessions', 'codex'].filter(chosen).map((capability) => newGrant(capability, {}, grantable[capability])),
           ]),
       ...(sessionRepo && !starting
         ? [

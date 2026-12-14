@@ -5873,16 +5873,20 @@ test('grants, narrows, times and revokes the grants of a running session', async
 test('grants the ability to start sub-sessions, revokes it, and grants it again', async ({ page }) => {
   await createSession(page, 'Fix the build in bo0tzz/sloppod');
   const grants = await openGrants(page);
-  // A top-level session starts with it.
-  await expect(grants.getByTestId('grant-subsessions')).toContainText('Start sub-sessions');
+  // A session starts without it unless the user turned it on (ADR 27, 2026-12-14).
+  await expect(grants.getByTestId('grant-subsessions')).toHaveCount(0);
+  const add = grants.getByTestId('add-grant');
+  const grant = async () => {
+    await add.getByRole('combobox', { name: 'Grant' }).click();
+    await page.getByRole('option', { name: 'subsessions' }).click();
+    await add.getByRole('button', { name: 'Grant' }).click();
+    await expect(grants.getByTestId('grant-subsessions')).toContainText('Start sub-sessions');
+  };
+  await grant();
   await grants.getByTestId('grant-subsessions').getByRole('button', { name: 'Revoke' }).click();
   await expect(grants.getByTestId('grant-subsessions')).toHaveCount(0);
   // It's offered again, so a session that lost it can get it back.
-  const add = grants.getByTestId('add-grant');
-  await add.getByRole('combobox', { name: 'Grant' }).click();
-  await page.getByRole('option', { name: 'subsessions' }).click();
-  await add.getByRole('button', { name: 'Grant' }).click();
-  await expect(grants.getByTestId('grant-subsessions')).toContainText('Start sub-sessions');
+  await grant();
 });
 
 test("grants reading the user's other sessions' histories, revokes it, and grants it again", async ({ page }) => {
