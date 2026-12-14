@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::claims::{self, kinds};
 use crate::replicas::{DEAD_AFTER, lapsed};
+use sloppod_base::limit_text;
 
 /// The extension that provides the `vector` type: pgvector's, which VectorChord also brings.
 const EXTENSION: &str = "vector";
@@ -27,6 +28,47 @@ const EXTENSION: &str = "vector";
 /// The rows worth embedding: what the user and the agent said, not notices or tool call titles, and long enough to say
 /// something.
 const EMBEDDABLE: &str = "t.role in ('user', 'agent') and char_length(t.body) >= 20";
+
+/// Whether a row worth embedding by `EMBEDDABLE` still says nothing of the work: Claude Code's usage-limit reply, the
+/// same few words in every session that hit a limit, which would sit near any short query and take a related match's
+/// place.
+fn says_nothing(role: &str, body: &str) -> bool {
+    role == "agent" && limit_text::is_limit_message(body)
+}
+
+/// The vectors of rows that say nothing, from before they were left out: found by the prefix the usage-limit reply
+/// starts with, then told apart as the worker does.
+async fn forget_saying_nothing(db: &PgPool) -> sqlx::Result<u64> {
+    let prefixes: Vec<String> = limit_text::CLAUDE_LIMIT_PREFIXES
+        .iter()
+        .map(|p| format!("{p}%"))
+        .collect();
+    let rows: Vec<(Uuid, i64, String, String)> = sqlx::query_as(
+        "select t.session_id, t.seq, t.role, t.body from session_text_vectors v \
+         join session_text t on t.session_id = v.session_id and t.seq = v.seq \
+         where ltrim(t.body) like any($1)",
+    )
+    .bind(&prefixes)
+    .fetch_all(db)
+    .await?;
+    let (sessions, seqs): (Vec<Uuid>, Vec<i64>) = rows
+        .into_iter()
+        .filter(|(_, _, role, body)| says_nothing(role, body))
+        .map(|(session, seq, _, _)| (session, seq))
+        .unzip();
+    if seqs.is_empty() {
+        return Ok(0);
+    }
+    Ok(sqlx::query(
+        "delete from session_text_vectors \
+         where (session_id, seq) in (select * from unnest($1::uuid[], $2::bigint[]))",
+    )
+    .bind(&sessions)
+    .bind(&seqs)
+    .execute(db)
+    .await?
+    .rows_affected())
+}
 
 /// How long a row has to have gone unchanged before it's embedded: a message still streaming in grows with every
 /// chunk, and would be embedded again each time.
@@ -200,7 +242,7 @@ pub struct Semantic {
     dimensions: usize,
     /// Whether pgvector scans its index until enough rows pass a search's filters (0.8 and later).
     iterative: bool,
-    /// The rows the endpoint refused, by seq.
+    /// The rows the endpoint refused, and the ones that say nothing of the work (`says_nothing`), by seq.
     skipped: Mutex<HashSet<i64>>,
 }
 
@@ -345,9 +387,18 @@ impl Semantic {
         .bind(CLAIM_FOR.as_secs_f64())
         .fetch_all(db)
         .await?;
-        if rows.is_empty() {
+        let taken = rows.len();
+        if taken == 0 {
             return Ok(0);
         }
+        rows.retain(|row| {
+            let limit = says_nothing(&row.role, &row.body);
+            if limit {
+                self.skipped.lock().unwrap().insert(row.seq);
+            }
+            !limit
+        });
+        let said_nothing = taken - rows.len();
         let key = |row: &Pending| format!("{}:{}", row.session_id, row.seq);
         let keys: Vec<String> = rows.iter().map(key).collect();
         let claimed = claims::take_expiring(db, kinds::EMBED, &keys, replica, CLAIM_FOR).await?;
@@ -355,7 +406,7 @@ impl Semantic {
         let embedded = self.embed_claimed(db, &rows, backoff).await;
         claims::release_all(db, kinds::EMBED, &claimed).await?;
         embedded?;
-        Ok(rows.len())
+        Ok(rows.len() + said_nothing)
     }
 
     async fn embed_claimed(
@@ -383,7 +434,7 @@ impl Semantic {
         Ok(())
     }
 
-    /// The rows the endpoint refused, which aren't sent again until the runtime restarts.
+    /// The rows the endpoint refused or that say nothing, which aren't taken again until the runtime restarts.
     fn skipped(&self) -> Vec<i64> {
         self.skipped.lock().unwrap().iter().copied().collect()
     }
@@ -553,6 +604,13 @@ async fn prepare_table(
             model,
             forgotten = other,
             "the embeddings' model changed; embedding the histories again"
+        );
+    }
+    let nothing = forget_saying_nothing(db).await?;
+    if nothing > 0 {
+        tracing::info!(
+            forgotten = nothing,
+            "forgot the vectors of usage-limit replies"
         );
     }
     Ok(at_least(&version, (0, 8)))
@@ -740,6 +798,121 @@ pub mod tests {
                 .await
                 .expect("pgvector is available"),
         )
+    }
+
+    /// On the live runtime (2026-12-06), "authentication" found Claude Code's usage-limit reply as a related match three
+    /// times: a short message in every session that hit a limit, near any short query.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn usage_limit_replies_arent_related_matches(db: PgPool) {
+        use crate::history::{
+            self,
+            db_tests::{date, make, say},
+        };
+        let Some(semantic) = on_topics(&db).await else {
+            return;
+        };
+        let history = sloppod_contracts::Grant::new("history", json!({}));
+        let reader = make(&db, "alice", "reader", Some("a/one"), vec![history]).await;
+        let one = make(&db, "alice", "one", Some("a/one"), vec![]).await;
+        let two = make(&db, "alice", "two", Some("a/one"), vec![]).await;
+        let settled = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+        let limit = "You've hit your session limit · resets 1pm (Europe/Amsterdam)";
+        let login = say(
+            &db,
+            &one,
+            "user",
+            "the login page rejects my password again",
+        )
+        .await;
+        let old = say(&db, &one, "agent", limit).await;
+        let new = say(&db, &two, "agent", limit).await;
+        // A message of its own.
+        crate::db::append_event(
+            &db,
+            two.id,
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "Read"}),
+        )
+        .await
+        .unwrap();
+        // The agent's own prose that starts the same way is still embedded.
+        let prose = say(
+            &db,
+            &two,
+            "agent",
+            "You've hit your quota on the database table",
+        )
+        .await;
+        for seq in [login, old, new, prose] {
+            date(&db, seq, &settled).await;
+        }
+        // One embedded before they were left out.
+        sqlx::query(
+            "insert into session_text_vectors (session_id, seq, last_seq, role, at, model, embedding) \
+             select session_id, seq, last_seq, role, now(), 'topics', '[0,0,0,0,0.1]'::vector \
+             from session_text where seq = $1",
+        )
+        .bind(old)
+        .execute(&db)
+        .await
+        .unwrap();
+        let semantic_now = semantic.clone();
+        let search = async |semantic: &Semantic| {
+            let fresh = crate::db::get_session(&db, reader.id)
+                .await
+                .unwrap()
+                .unwrap();
+            history::call(
+                &db,
+                Some(semantic),
+                &fresh,
+                history::SEARCH,
+                &json!({"query": "authentication", "limit": 25}),
+            )
+            .await
+            .unwrap()
+        };
+        let mut backoff = Backoff::new(Duration::from_millis(1), Duration::from_millis(1));
+        // The new reply is taken on, so the worker carries on, but isn't embedded.
+        assert_eq!(
+            semantic
+                .embed_pending(&db, Uuid::now_v7(), &mut backoff)
+                .await
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            semantic
+                .embed_pending(&db, Uuid::now_v7(), &mut backoff)
+                .await
+                .unwrap(),
+            0
+        );
+        let embedded: Vec<i64> =
+            sqlx::query_scalar("select seq from session_text_vectors order by seq")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(embedded, [login, old, prose]);
+        let found = search(&semantic_now).await;
+        assert!(found.contains(&format!(", #{login} ")), "{found}");
+        assert!(found.contains(&format!(", #{old} ")), "{found}");
+        assert!(!found.contains(&format!(", #{new} ")), "{found}");
+
+        // At the next start, the one embedded before is forgotten.
+        let restarted = on_topics(&db).await.unwrap();
+        let found = search(&restarted).await;
+        assert!(found.contains(&format!(", #{login} ")), "{found}");
+        assert!(found.contains(&format!(", #{prose} ")), "{found}");
+        assert!(!found.contains("You've hit your session limit"), "{found}");
+        assert_eq!(
+            restarted
+                .embed_pending(&db, Uuid::now_v7(), &mut backoff)
+                .await
+                .unwrap(),
+            2
+        );
+        let found = search(&restarted).await;
+        assert!(!found.contains("You've hit your session limit"), "{found}");
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]

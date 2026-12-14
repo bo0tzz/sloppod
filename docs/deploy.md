@@ -785,6 +785,17 @@ Envoy spreads checks over the runtime's replicas, and only the one the session's
 Each proposal's review rounds are `sloppod.review_round` spans under its `sloppod.proposal`, written once the round has its verdict.
 A sub-session's turns, and a reviewer's, are traces of their own that link to the span they were started from.
 
+What users do is traced too.
+Each request to the API (`/api/v1/…`), to `/acp` and to the OAuth callback is a server span named by OTel's HTTP conventions, `<method> <route>`, with `http.request.method`, `http.route` (the route's template, such as `/api/v1/proposals/{id}/approve`, never the path itself), `http.response.status_code`, and `enduser.id`, the user, once the runtime knows who it is; a `5xx` is an error, with `error.type`.
+Nothing else of a request goes on its span: no query string, body, header, cookie or token.
+Probes, GitHub's webhook deliveries and the UI's own files aren't traced.
+A request with a W3C `traceparent` header joins that trace; one without starts its own.
+The web UI sends one on each REST call, a trace of its own, and one with each message it sends or edits; it exports no spans of its own.
+A UI's connection on `/acp` is a `sloppod.acp.connection` span, written once it closes, linking to the request that opened it, with `enduser.id`, `sloppod.acp.connection.id` and `sloppod.acp.end`, why it ended: `closed` by the UI, `error`, `fell_behind`, `missed_updates` (it reconnects to read everything again) or `stepped_down` (the replica was stopping).
+A turn links to what sent each message it takes (`sloppod.link` `prompt`), kept with the message while it waits: a `sloppod.acp.prompt` span, which the runtime writes as the message arrives, marking its receipt (it doesn't time what follows), under the `traceparent` the UI gave in the message's `_meta` and linking to the connection's span; or else the connection's span itself.
+A session the user started links each of its turns to the request that started it.
+Approving a proposal links the `sloppod.proposal.carry_out` span, which carries it out (opening the pull request, applying the work plan), to the approve request, since it outlives the request; its `sloppod.proposal.outcome` is the status it ended in (`executed`, or `failed` with an error status), `not_claimed` when it wasn't this replica's to carry out, or `error`.
+
 What lasts longer than the runtime stays up between deploys is written as a span once it ends, from its start as the database has it, so a restart loses nothing and nothing is left half-open; until it ends, it isn't in the traces.
 Each is the root of a trace of its own:
 
@@ -827,7 +838,7 @@ telemetry:
     kind: VMRule
 ```
 
-- **sloppod: Spend**: Claude Code's estimated cost and tokens by owner, model and session kind, the sessions that spent most, cost per merged pull request, and each account's quota windows, sessions in a turn and refusals, and each autopilot run's pace over time (rate, others, need, target, slots taken).
+- **sloppod: Spend**: Claude Code's estimated cost and tokens by owner, model and session kind, the sessions that spent most, cost per merged pull request, each account's quota windows, sessions in a turn and refusals, where its weekly window is on course to be when it resets (at this week's pace and at the last day's, and when the last day's would run it out first), and each autopilot run's pace over time (rate, others, need, target, slots taken).
 - **sloppod: Work**: cost, tokens and sessions by work item, next to its review rounds, checks and merges; one item followed by its id; the pull requests merged, with the session that proposed them; models compared on real work (cost per merge, share of proposals merged, review rounds per proposal, first rounds passed, sub-sessions' reviews passed, nudges per judged turn, and review findings by severity), by `sloppod.model` and session kind; a session's turns and the questions it asked the user (how long it waited on them) as traces; and autopilot runs that stopped.
 - **sloppod: Health**: the turn-end judge's verdicts, nudges and misfires by its version, review rounds and findings by the reviewer's version, proposals made, decided and carried out and how long that took, pull requests' checks (passed, failed, flaky) and merges, and sessions parking, waking, restarting, waiting for room and growing their volumes, and the requests sessions were denied, by host; and sessions' egress: the authorizer's p50 and p99 and its checks per second by what decided them, and requests' p99 through the listeners beside the authorizer's and the upstream's, and by new or reused upstream connection.
 

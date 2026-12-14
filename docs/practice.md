@@ -76,6 +76,8 @@ The parent writes briefs, integrates, keeps the backlog and talks to the user.
 It codes only what can't be briefed faster than done, and even small changes go to an idle sub-session.
 Research and design (studying another project, reading a paper, working out an issue's design) are the parent's own work, not a sub-session's: their result is a judgement the parent has to stand behind.
 
+- **Turn sub-sessions on for the parent.**
+  A new session starts without the `subsessions` grant, so it has no `spawn_session`: tick it in the starting set when creating a coordinating session, or add it from the session's grants before delegating.
 - **Name the model.**
   `spawn_session` takes one; don't rely on the default.
   Well-specified building goes to a cheaper model (DeepSeek through the LiteLLM endpoint, or Sonnet); harder or security-critical work to a bigger one.

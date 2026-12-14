@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::{DRAIN, Launch, RUN_COLUMNS, Repos, Run, launch, run_sessions, settings};
 use crate::AppState;
-use sloppod_base::api_error::failure_message;
+use sloppod_base::api_error::{ApiError, ErrorKind, failure_message};
 use sloppod_base::locks::LOCKS;
 
 /// How long before its end a draining run starts its digest session at the latest, when its sessions haven't all given
@@ -91,7 +91,8 @@ pub async fn due(db: &PgPool, only: Option<Uuid>) -> sqlx::Result<Vec<Run>> {
 }
 
 /// Starts the digest sessions that are due, each under its run's lock, so the owner's stop and other passes wait for it
-/// and it sees what they did. One that fails to start is recorded on its run and not tried again.
+/// and it sees what they did. One that fails to start is recorded on its run and not tried again, unless GitHub failed to
+/// list the App's repositories: that one is let go, and a later pass tries again while it's due.
 pub async fn start_due(state: &AppState) {
     let runs = match due(&state.db, None).await {
         Ok(runs) => runs,
@@ -124,12 +125,31 @@ pub async fn start_due(state: &AppState) {
             Ok(false) => {}
             Err(e) => {
                 tracing::warn!(run = %run.id, error = %format!("{e:#}"), "starting an autopilot run's digest");
-                if let Err(e) = failed(&state.db, run.id, id, &format!("{e:#}")).await {
+                // GitHub failing to list the App's repositories passes: the next pass tries again while it's due.
+                if e.downcast_ref::<ApiError>()
+                    .is_some_and(|e| e.kind == ErrorKind::Upstream)
+                {
+                    if let Err(e) = release(&state.db, run.id, id).await {
+                        tracing::warn!(run = %run.id, error = %e, "letting go of a run's digest to try again");
+                    }
+                } else if let Err(e) = failed(&state.db, run.id, id, &format!("{e:#}")).await {
                     tracing::warn!(run = %run.id, error = %e, "recording that a run's digest didn't start");
                 }
             }
         }
     }
+}
+
+/// Lets go of `session` as the digest session of `run`, which didn't start, so a later pass starts the digest again.
+pub async fn release(db: &PgPool, run: Uuid, session: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "update autopilot_runs set digest_session = null where id = $1 and digest_session = $2",
+    )
+    .bind(run)
+    .bind(session)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 /// Records that the digest of `run` didn't start, and lets go of `session` if it was recorded as its digest session,
@@ -410,7 +430,8 @@ pub async fn write(db: &PgPool, session: Uuid, arguments: &Value) -> Result<Stri
 
 /// Records that the digest session `session` stopped at its account's usage limit and waits until `until`, if it's
 /// one: one that waits until its run's end or later isn't held at the end ([`hold_past_end`]), and the limit's reset
-/// carries it on. Recorded as the limit is hit, before the session waits, so no reset can come before it.
+/// carries it on. Recorded as the limit is hit, before the session waits, so no reset can come before it. A wait moved
+/// since (a quota update, the owner steering) is recorded as it's saved (`db::set_limited_until`).
 pub async fn limited(db: &PgPool, session: Uuid, until: DateTime<Utc>) -> sqlx::Result<()> {
     sqlx::query("update autopilot_runs set digest_limited_until = $2 where digest_session = $1")
         .bind(session)

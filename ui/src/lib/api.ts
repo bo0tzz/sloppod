@@ -1,4 +1,5 @@
 import type { Attachment } from './images.ts';
+import { newTraceparent } from './trace.ts';
 
 export type Phase = 'starting' | 'idle' | 'working' | 'waiting' | 'disconnected' | 'parked' | 'stopped';
 
@@ -361,6 +362,8 @@ export type StartingSet = {
   capabilities: string[];
   /** The built-ins the user can choose from, those suggested among them. */
   offered: string[];
+  /** Why there's no repository: listing the GitHub App's repositories failed. */
+  repos_error?: string;
 };
 
 export type Grant = {
@@ -1163,7 +1166,7 @@ async function failure(response: Response): Promise<ApiError> {
 async function imageLink(url: string): Promise<Blob | null> {
   const response = await fetch('/api/v1/image-link', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', traceparent: newTraceparent() },
     body: JSON.stringify({ url }),
   });
   if (!response.ok) {
@@ -1177,7 +1180,10 @@ async function imageLink(url: string): Promise<Blob | null> {
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   const response = await fetch(`/api/v1${path}`, {
     method,
-    headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+    headers: {
+      traceparent: newTraceparent(),
+      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+    },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!response.ok) throw await failure(response);

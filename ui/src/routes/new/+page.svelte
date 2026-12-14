@@ -34,6 +34,12 @@
     !sending && attachments.attaching === 0 && (text.trim().length > 0 || attachments.images.length > 0),
   );
   let error = $state<{ message: string; noAccount: boolean } | null>(null);
+  /** The item and message sending stopped once for want of the App's repositories: sent again, it starts without a repository. */
+  let warnedFor: string | null = null;
+  /** The GitHub App's repositories couldn't be listed: said, so the card offering none isn't taken for an App that reaches none. */
+  let listFailed = $state(false);
+  /** Why the suggestion for the draft as it is now has no repository: the App's repositories couldn't be listed. */
+  let reposError = $state<string | null>(null);
   let repos = $state<string[]>([]);
   let textarea = $state<HTMLTextAreaElement | null>(null);
 
@@ -135,6 +141,7 @@
         if (mine === generation) {
           pending = false;
           fresh = true;
+          reposError = set.repos_error ?? null;
           suggested = true;
           shown = set;
           suggestRepo(set);
@@ -152,8 +159,13 @@
   onMount(() => {
     if (!matchMedia('(pointer: coarse)').matches) textarea?.focus();
     const listed = api.listRepos().then(
-      (list) => (repos = list),
-      () => {},
+      (list) => {
+        repos = list;
+        listFailed = false;
+      },
+      () => {
+        listFailed = true;
+      },
     );
     // Opened for an item from its graph: it's picked as a ready one would be, once the repositories it may link are known.
     const wanted = page.url.searchParams.get('item');
@@ -306,6 +318,13 @@
         clearTimeout(timer);
         set = await suggest(prompt);
       }
+      // Without the App's repositories nothing says which one this is about. The user is told once for this message;
+      // sending it again starts it without one, or with those they chose.
+      const warning = `${item?.id ?? ''}\n${prompt}`;
+      if (set?.repos_error && !touched.repos && warnedFor !== warning) {
+        warnedFor = warning;
+        throw new Error(`${set.repos_error}. Send again to start without a repository.`);
+      }
       // What the user set is sent as they set it, the rest from the suggestion for this prompt. With nothing set and no
       // suggestion, no grants are sent and the runtime derives the starting set itself, the same way.
       const anything = set || touched.repos || touched.capabilities || ownChosen.length > 0 || graphsChosen.length > 0;
@@ -325,6 +344,8 @@
       saveDraft(DRAFT, '');
       await goto(`/sessions/${session.id}`);
     } catch (e) {
+      // The App's repositories failed to list after the suggestion was made: the next send asks again.
+      if (e instanceof ApiError && e.status === 502) fresh = false;
       error = {
         message: e instanceof Error ? e.message : String(e),
         noAccount: e instanceof ApiError && e.status === 409,
@@ -442,7 +463,7 @@
     onSend={send}
     onFiles={app.imagesSupported ? (files) => attachments.add(files) : undefined}
     attachments={attachments.images.length > 0 || attachments.attaching > 0 ? attachmentList : undefined}
-    notice={error ? notice : undefined}
+    notice={error || listFailed || reposError ? notice : undefined}
   >
     {#snippet leading()}
       {#if app.imagesSupported}
@@ -463,5 +484,9 @@
     </span>
   {:else if error}
     <span class="text-danger" data-testid="composer-error">Couldn't start the session: {error.message}</span>
+  {:else if listFailed}
+    <span class="text-danger" data-testid="composer-error">Couldn't list your GitHub App's repositories, so none are offered. Reload to try again.</span>
+  {:else if reposError}
+    <span class="text-danger" data-testid="composer-error">{reposError}</span>
   {/if}
 {/snippet}

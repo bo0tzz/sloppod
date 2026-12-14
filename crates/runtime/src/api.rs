@@ -530,7 +530,7 @@ async fn add_repo(
         )
         .await;
     }
-    let accessible = accessible_repos(&state, &user).await;
+    let accessible = accessible_repos(&state, &user).await?;
     let repo = find_repo(&accessible, wanted)
         .cloned()
         .ok_or_else(|| bad_request(format!("{wanted} isn't accessible to your GitHub App")))?;
@@ -812,8 +812,8 @@ async fn revoke_grant(
     Ok(Json(state.hub.session_api(&session).await))
 }
 
-async fn repos(State(state): State<AppState>, User(user): User) -> impl IntoResponse {
-    Json(accessible_repos(&state, &user).await)
+async fn repos(State(state): State<AppState>, User(user): User) -> ApiResult<impl IntoResponse> {
+    Ok(Json(accessible_repos(&state, &user).await?))
 }
 
 /// The most images a first message carries, as the UI allows for any message.
@@ -861,6 +861,7 @@ fn image_blocks(images: &[PromptImage]) -> Result<Vec<serde_json::Value>, String
 async fn create_session(
     State(state): State<AppState>,
     User(user): User,
+    request: crate::traces::Request,
     Json(new): Json<NewSession>,
 ) -> ApiResult<impl IntoResponse> {
     let requested_at = chrono::Utc::now();
@@ -944,15 +945,15 @@ async fn create_session(
             (starting.grants, starting.repo, starting.adoptions)
         }
         None => {
-            let repos = accessible_repos(&state, &user).await;
             let repo = match &new.repo {
                 Some(None) => None,
                 Some(Some(wanted)) => {
+                    let repos = accessible_repos(&state, &user).await?;
                     Some(find_repo(&repos, wanted.trim()).cloned().ok_or_else(|| {
                         bad_request(format!("{wanted} isn't accessible to your GitHub App"))
                     })?)
                 }
-                None => derive_repo(prompt, &repos),
+                None => derive_repo(prompt, &accessible_repos(&state, &user).await?),
             };
             let offered = crate::starting::offered(&state, &user).await?;
             let grants =
@@ -1007,7 +1008,8 @@ async fn create_session(
             workspace_copied_from: None,
             work_item: item.as_ref().map(|item| item.id),
             run: None,
-            started_from: None,
+            // Its turns link to the user's request that started it.
+            started_from: request.traceparent(),
             images: &images,
             uploads: &new.uploads,
             requested_at: Some(requested_at),
@@ -1271,10 +1273,9 @@ async fn archive_session(
         ));
     }
     if session.archived_at.is_none() {
-        lifecycle::park(&state, &session, "archive")
+        lifecycle::park_to_archive(&state, &session)
             .await
             .map_err(park_error)?;
-        db::request_archive(&state.db, id).await?;
         crate::waits::end_all(&state, id, "archived", "the user archived the session").await;
     }
     let session = db::get_session(&state.db, id)
@@ -1920,6 +1921,7 @@ struct Approval {
 async fn approve(
     State(state): State<AppState>,
     User(user): User,
+    request: crate::traces::Request,
     Path(id): Path<Uuid>,
     Query(approval): Query<Approval>,
     body: Option<Json<serde_json::Value>>,
@@ -1937,7 +1939,7 @@ async fn approve(
         edits: body.map(|Json(edits)| edits).unwrap_or_default(),
         seen: approval.seen,
     };
-    match proposals::decide(&state, id, verdict, &user, &user).await {
+    match proposals::decide(&state, id, verdict, &user, &user, request.context()).await {
         Ok(Some(proposal)) => Ok(Json(state.proposals.summarized(proposal))),
         Ok(None) => Err(not_found()),
         Err(e) => Err(decide_error(e)),
@@ -1959,6 +1961,7 @@ async fn reject(
         },
         &user,
         &user,
+        None,
     )
     .await
     {

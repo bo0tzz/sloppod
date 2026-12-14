@@ -82,6 +82,9 @@ pub struct Queued {
     /// steer takes its old place. Kept with the queue, and numbered afresh when a restart restores it; 0 for what's
     /// put at the front.
     pub seq: u64,
+    /// The span that sent it, as a traceparent: a user's request, or their UI's connection. The turn that takes it links
+    /// to it.
+    pub trace: Option<String>,
 }
 
 /// Whether the queue holds anything that asks for the agent: a note riding along with the next turn doesn't (#462),
@@ -89,6 +92,24 @@ pub struct Queued {
 pub fn asks_for_agent(queue: &[Queued]) -> bool {
     queue.iter().any(|q| !q.ride_along)
 }
+
+/// What news queued for the agent, that it has to act on, wakes the session for, if there is any.
+fn news_waiting(queue: &[Queued]) -> Option<WakeFor> {
+    let mut news = queue
+        .iter()
+        .filter(|q| q.notice && !q.ride_along)
+        .peekable();
+    news.peek()?;
+    Some(if news.any(|q| q.own_work) {
+        WakeFor::OwnWork
+    } else {
+        WakeFor::News
+    })
+}
+
+/// How long a wake for news that failed waits before it's tried again, doubling up to [`NEWS_RETRY_MOST`].
+const NEWS_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(15);
+const NEWS_RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// How many messages wait behind the running turn, as `_sloppod/queue` lists them.
 fn waiting_behind(queue: &[Queued]) -> usize {
@@ -107,7 +128,7 @@ fn has_queued(state: &LiveState, id: Uuid) -> bool {
 
 /// How a queued prompt is kept in the store.
 fn stored(q: &Queued) -> Value {
-    json!({"id": q.id, "blocks": q.blocks, "notice": q.notice, "rideAlong": q.ride_along, "ownWork": q.own_work, "edits": q.edits, "seq": q.seq})
+    json!({"id": q.id, "blocks": q.blocks, "notice": q.notice, "rideAlong": q.ride_along, "ownWork": q.own_work, "edits": q.edits, "seq": q.seq, "trace": q.trace})
 }
 
 /// A queued prompt from how it's kept in the store.
@@ -120,6 +141,7 @@ fn unstored(q: &Value) -> Queued {
         own_work: q["ownWork"] == true,
         reply: None,
         edits: q["edits"].as_str().and_then(|s| s.parse().ok()),
+        trace: q["trace"].as_str().map(str::to_owned),
         seq: q["seq"].as_u64().unwrap_or_default(),
     }
 }
@@ -148,6 +170,7 @@ fn notice_queued(text: &str) -> Queued {
         own_work: false,
         reply: None,
         edits: None,
+        trace: None,
         seq: 0,
     }
 }
@@ -288,6 +311,7 @@ fn hold_riding(state: &mut LiveState, key: Option<Uuid>, riding: &[Value]) {
         own_work: false,
         reply: None,
         edits: None,
+        trace: None,
         seq: 0,
     };
     held.stored.insert(0, stored(&notes));
@@ -712,6 +736,17 @@ pub struct Live {
     stored: Mutex<StoredLive>,
     /// When the pod's container last ended, as the agent was last told of it ([`Hub::first_told_of_container_end`]).
     container_end_told: StdMutex<Option<DateTime<Utc>>>,
+    /// Whether a wake for news that failed is being tried again.
+    news_retry: StdMutex<NewsRetry>,
+}
+
+/// A session's retrying of a wake for news that failed ([`Hub::wake_for_news`]).
+#[derive(Default)]
+struct NewsRetry {
+    /// A wake is being tried again, so another that fails leaves it to that.
+    running: bool,
+    /// Another wake failed while it tried, so it looks at what's queued again before it stops.
+    failed: bool,
 }
 
 /// A session's workspace-volume reports (#479): one at a time, in the order they came in. Two a session's supervisor
@@ -1341,6 +1376,7 @@ impl Hub {
                 own_work: false,
                 reply: None,
                 edits: None,
+                trace: None,
                 seq: 0,
             },
         );
@@ -1464,14 +1500,69 @@ impl Hub {
         }
     }
 
-    /// Wakes the session, in the background, if it's parked, for news queued for it (#539).
-    fn wake_for_news(&self, id: Uuid, why: WakeFor) {
+    /// Wakes the session, in the background, if it's parked, for news queued for it (#539). A wake that fails, as
+    /// placing its pod can for the moment, is tried again with backoff while news it has to act on waits for an absent
+    /// agent; the waker asks each time whether the session may still wake (its hold, its archive).
+    fn wake_for_news(self: &Arc<Self>, id: Uuid, why: WakeFor) {
         let Some(waker) = self.waker.lock().unwrap().clone() else {
             return;
         };
+        let hub = Arc::downgrade(self);
         tokio::spawn(async move {
-            if let Err(e) = waker(id, why).await {
-                tracing::warn!(session = %id, error = %e, "waking a session for news; it stays queued");
+            let Err(e) = waker(id, why).await else {
+                return;
+            };
+            tracing::warn!(session = %id, error = %e, "waking a session for news; it stays queued, and is tried again");
+            let live = || hub.upgrade().and_then(|hub| hub.existing(id));
+            {
+                let Some(entry) = live() else {
+                    return;
+                };
+                let mut retry = entry.news_retry.lock().expect("hub lock");
+                if retry.running {
+                    retry.failed = true;
+                    return;
+                }
+                retry.running = true;
+            }
+            let mut wait = NEWS_RETRY_FIRST;
+            let mut pause = true;
+            loop {
+                if pause {
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(NEWS_RETRY_MOST);
+                }
+                let Some(entry) = live() else {
+                    return;
+                };
+                entry.news_retry.lock().expect("hub lock").failed = false;
+                let why = {
+                    let state = entry.state.lock().await;
+                    let absent = !state.stopped && state.agent.is_none() && !state.held_for_limit();
+                    absent.then(|| news_waiting(&state.queue)).flatten()
+                };
+                drop(entry);
+                let woke = match why {
+                    Some(why) => waker(id, why).await.inspect_err(|e| {
+                        tracing::warn!(session = %id, error = %e, retry_in = ?wait, "waking a session for news again");
+                    }),
+                    None => Ok(()),
+                };
+                if woke.is_err() {
+                    pause = true;
+                    continue;
+                }
+                let Some(entry) = live() else {
+                    return;
+                };
+                let mut retry = entry.news_retry.lock().expect("hub lock");
+                // Another wake failed meanwhile, for news this one may not have woken it for: look again now.
+                if std::mem::take(&mut retry.failed) {
+                    pause = false;
+                    continue;
+                }
+                retry.running = false;
+                return;
             }
         });
     }
@@ -1521,6 +1612,7 @@ impl Hub {
                     push_due: Default::default(),
                     stored: Mutex::default(),
                     container_end_told: StdMutex::default(),
+                    news_retry: Default::default(),
                 })
             })
             .clone();
@@ -3823,6 +3915,10 @@ impl Hub {
             None => false,
         };
         let logged_as = message_id.unwrap_or_else(Uuid::new_v4);
+        let sender = params["_meta"]["traceparent"]
+            .as_str()
+            .filter(|traceparent| crate::traces::remote(traceparent).is_some())
+            .map(str::to_owned);
         let mut cancelled = false;
         let live = self.live(id);
         // Nor is one this replica can't keep: it stepped down, or another replica owns the session (ADR 38).
@@ -3879,6 +3975,7 @@ impl Hub {
                     own_work: false,
                     reply: None,
                     edits,
+                    trace: sender.clone(),
                     seq: 0,
                 };
                 let held = self.hold(id, &mut state, std::slice::from_ref(&turn)).await;
@@ -3895,6 +3992,7 @@ impl Hub {
                     own_work: false,
                     reply: Some(reply),
                     edits,
+                    trace: sender.clone(),
                     seq: 0,
                 });
                 self.save_queue(id, &state).await;
@@ -3955,6 +4053,25 @@ impl Hub {
     }
 
     /// Runs one turn; the caller has set `turn_running`. Messages queued behind it run as the next turn.
+    /// The spans that sent the messages batch `held` carries, which its turn links to.
+    async fn senders(&self, id: Uuid, held: Option<Uuid>) -> Vec<crate::traces::SpanContext> {
+        let Some(held) = held else {
+            return Vec::new();
+        };
+        if !self.traces().on() {
+            return Vec::new();
+        }
+        let live = self.live(id);
+        let state = live.state.lock().await;
+        state
+            .in_flight
+            .iter()
+            .filter(|h| h.key == held)
+            .flat_map(|h| h.stored.iter())
+            .filter_map(|q| q["trace"].as_str().and_then(crate::traces::remote))
+            .collect()
+    }
+
     async fn run_turn(
         self: &Arc<Self>,
         id: Uuid,
@@ -4020,7 +4137,8 @@ impl Hub {
     ) -> Result<Value, RpcError> {
         // Taken for this turn, and put back if it turns out not to be sent: the agent hears them with whatever goes
         // after it instead (#462). Once it's sent, they're held with it (`hold_riding`).
-        let mut trace = self.traces().turn(id);
+        let senders = self.senders(id, held).await;
+        let mut trace = self.traces().turn_from(id, senders);
         let mut riding = self.take_riding_notes(id).await;
         riding.extend(self.unfinish(id).await);
         let mut prompt = self.with_time(id, blocks, notice, riding.clone()).await;
@@ -4893,6 +5011,7 @@ impl Hub {
                 own_work: false,
                 reply: None,
                 edits: None,
+                trace: None,
                 seq: 0,
             }),
         }
@@ -4987,6 +5106,7 @@ impl Hub {
                     own_work: false,
                     reply: None,
                     edits: None,
+                    trace: None,
                     seq: 0,
                 }];
                 tokio::spawn(self.clone().run_queued(id, agent, None, queued, held));
@@ -5042,6 +5162,7 @@ impl Hub {
                     own_work: false,
                     reply: None,
                     edits: None,
+                    trace: None,
                     seq: 0,
                 });
                 self.save_queue(id, &state).await;
@@ -5064,6 +5185,7 @@ impl Hub {
                 own_work: false,
                 reply: None,
                 edits: None,
+                trace: None,
                 seq: 0,
             };
             self.hold_steer(id, &mut state, &steer).await
@@ -6025,6 +6147,17 @@ impl Hub {
         }
         if let Some(agent) = agent {
             agent.close();
+        }
+        // News told it once its agent was taken, before it was parked, found it neither up nor parked; its wake, which
+        // waits for this transition, goes ahead now that it is.
+        let news = {
+            let state = live.state.lock().await;
+            (!state.held_for_limit())
+                .then(|| news_waiting(&state.queue))
+                .flatten()
+        };
+        if let Some(why) = news {
+            self.wake_for_news(id, why);
         }
         Ok(true)
     }
