@@ -4569,6 +4569,7 @@ fn egress_spec(row: &SessionRow) -> sloppod_contracts::EgressSpec {
         intercepted_hosts: Vec::new(),
         direct_hosts,
         linked_hosts: Vec::new(),
+        web_read: false,
     }
 }
 

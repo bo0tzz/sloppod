@@ -1225,6 +1225,70 @@ async fn a_sub_session_s_copy_of_a_grant_runs_out_with_it(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
+async fn web_read_runs_out_a_day_after_its_last_use(db: PgPool) {
+    use sloppod_contracts::Grant;
+
+    let id = session(&db, "dev").await;
+    let grant = db::grant(&db, id, &Grant::new("web:read", json!({})), None)
+        .await
+        .unwrap();
+    let api_grant = || async {
+        db::get_session(&db, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .to_api()
+            .grants
+            .into_iter()
+            .find(|g| g.capability == "web:read")
+            .unwrap()
+    };
+    let given = api_grant().await;
+    assert_eq!(given.idle_for, Some(86400));
+    let expires = |g: &sloppod_protocol::api::Grant| {
+        chrono::DateTime::parse_from_rfc3339(g.expires_at.as_deref().unwrap()).unwrap()
+    };
+    assert!(
+        (expires(&given).timestamp() - (Utc::now() + Duration::days(1)).timestamp()).abs() < 60
+    );
+
+    // A use moves it a day on from now.
+    sqlx::query("update session_grants set expires_at = now() + interval '1 hour' where id = $1")
+        .bind(grant)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(db::slide_grants(&db, id, "web:read").await.unwrap(), 1);
+    assert!(expires(&api_grant().await) > Utc::now() + Duration::hours(23));
+
+    // One set by hand is fixed, and doesn't move.
+    let fixed = Utc::now() + Duration::hours(2);
+    assert!(
+        db::change_grant(&db, id, grant, None, Some(Some(fixed)))
+            .await
+            .unwrap()
+    );
+    assert_eq!(api_grant().await.idle_for, None);
+    assert_eq!(db::slide_grants(&db, id, "web:read").await.unwrap(), 0);
+    assert_eq!(expires(&api_grant().await).timestamp(), fixed.timestamp());
+
+    // Others given without an expiry don't run out.
+    db::grant(&db, id, &Grant::new("packages", json!({})), None)
+        .await
+        .unwrap();
+    let packages = db::get_session(&db, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .to_api()
+        .grants
+        .into_iter()
+        .find(|g| g.capability == "packages")
+        .unwrap();
+    assert!(packages.expires_at.is_none() && packages.idle_for.is_none());
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_session_s_turns_start_at_messages_not_steered_in(db: PgPool) {
     let id = session(&db, "dev").await;
     let user = |message: &str, steering: bool| {

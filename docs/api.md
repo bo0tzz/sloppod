@@ -55,7 +55,7 @@ DELETE /api/v1/previews/logins -> 204  ends all of the user's preview logins, an
 POST   /api/v1/sessions/{id}/archive -> Session    parks it if it isn't (409 during a turn) and archives it once its pod is gone (ADR 25): its Sandbox and volume, keys and egress policy go, and its transcript, grants and proposals stay; `archiving` is true until then. Pinned or with work unpushed, it's archived all the same: the web UI warns first; no-op for one archived already
 POST   /api/v1/sessions/{id}/repos  -> Session     body: {repo: string, credential?: string, branches?: "session" | "named"}; grants write access to another repository and tells the agent (no-op if it has it); with `branches: "named"` the session names its own branches there, each granted by the user, and pushes no `sloppod/*` branch (ADR 2's 2026-12-10 note); with `credential`, one of the user's `github-user` tokens, the session acts on it with that token (see below); 502 when listing the GitHub App's repositories fails, for a `repo` without `credential`
 POST   /api/v1/sessions/{id}/history/verify -> Session; the owner's word that a session from before migration 0048 (#506) held no repositories but the ones it names, which opens its history to the `history` tools of their other sessions; 409 if it wasn't waiting for it
-POST   /api/v1/sessions/{id}/grants -> Session (201) body: {capability, expires_at?, params?}; grants model, github, packages, docs, history, subsessions or codex, `work` with `params: {graph, level?}` (one of the user's work graphs, at `read`, `track` (the default) or `plan`; one grant per graph), `branch` with `params: {repo, branch, force?}` (a branch other than the session's own on a repository it can push to, which it may push from then on; with `force: true` it may also rewrite its history; one grant per branch, see the `sloppod.grant.request` kind), `host` with `params: {host}` (one host the session reaches directly, see Hosts below; one grant per host), or one of the user's own capabilities by name (below), or an offered server with `params: {offered}` (below); 409 if the session has it
+POST   /api/v1/sessions/{id}/grants -> Session (201) body: {capability, expires_at?, params?}; grants model, github, packages, web:read, docs, history, subsessions or codex, `work` with `params: {graph, level?}` (one of the user's work graphs, at `read`, `track` (the default) or `plan`; one grant per graph), `branch` with `params: {repo, branch, force?}` (a branch other than the session's own on a repository it can push to, which it may push from then on; with `force: true` it may also rewrite its history; one grant per branch, see the `sloppod.grant.request` kind), `host` with `params: {host}` (one host the session reaches directly, see Hosts below; one grant per host), or one of the user's own capabilities by name (below), or an offered server with `params: {offered}` (below); 409 if the session has it
 PATCH  /api/v1/sessions/{id}/grants/{grant} -> Session  body: {expires_at?: string | null, narrow?: true, credentials?: string[]}; changes when it runs out (null: never), narrows it (a repository it can push to becomes read only), or, for a `model` or `codex` grant, sets the accounts it acts with, in order (below)
 DELETE /api/v1/sessions/{id}/grants/{grant} -> Session  revokes it
 PUT    /api/v1/sessions/{id}/review -> Session     body: {review: "off" | "required"}
@@ -162,7 +162,7 @@ type NewSession = {
   repo?: string | null;  // "owner/name"; derived from the prompt when absent; null for none (e.g. a suggested one the user cleared)
   title?: string;        // kept as given; without one, the agent names the session (`name_session`, below)
   agent?: string;        // the agent to run: "claude-code" (the default) or "codex"
-  capabilities?: string[]; // what it starts with, from "github", "packages", "history", "subsessions" and, with a ChatGPT login, "codex"; all but "subsessions" and "codex" when absent (ADR 2, 2026-12-14). Model access (the agent's own: "codex" for Codex) and "docs" always come, memory with the user's memini, and "github" with a repository. 400 for anything else
+  capabilities?: string[]; // what it starts with, from "github", "packages", "history", "subsessions", "web:read" and, with a ChatGPT login, "codex"; all but "subsessions", "web:read" and "codex" when absent (ADR 2, 2026-12-14). Model access (the agent's own: "codex" for Codex) and "docs" always come, memory with the user's memini, and "github" with a repository. 400 for anything else
   model?: string;        // instead of the user's default model
   grants?: StartingGrant[]; // the starting set as grants, instead of repo and capabilities (400 if both): see below
   work_item?: string;    // one of the user's work items (ADR 30) the session is for; needs grants (400 without). 400 if it isn't theirs, 409 unless it's open. A `work` grant of its graph is added at "track" if grants has none, and the session is linked to it ("completes") as it's created, which makes it active, so it's claimed before the agent is up
@@ -170,7 +170,7 @@ type NewSession = {
 
 // One grant of a starting set (ADR 2, ADR 29). "model" and "docs" always come, and "github" with a repository.
 type StartingGrant = {
-  capability: string;    // one of the built-ins offered (github, packages, history, subsessions, codex with a ChatGPT login), "repo", "work", one of the user's own capabilities by name, or the name an offered server is granted as
+  capability: string;    // one of the built-ins offered (github, packages, history, subsessions, web:read, codex with a ChatGPT login), "repo", "work", one of the user's own capabilities by name, or the name an offered server is granted as
   params?: { repo?: string; graph?: string; level?: "read" | "track" | "plan"; offered?: string }; // for "repo": which repository; for "work": which of the user's work graphs, by id, and the level ("track" if absent); for an offered server, its reference (see Offered servers)
   credential?: string;   // for "repo" only: one of the user's github-user tokens that reaches it, to act as them there; else the GitHub App, which must reach it
 };
@@ -180,7 +180,7 @@ type StartingGrant = {
 type StartingSet = {
   repo: string | null;   // one the message names that the user's GitHub App reaches, as GitHub spells it, or failing that the work item's (below), or none
   repo_from: "message" | "work_item" | null; // which of them named it
-  capabilities: string[]; // all those on by default (not "subsessions" or "codex")
+  capabilities: string[]; // all those on by default (not "subsessions", "web:read" or "codex")
   offered: string[];     // the built-ins the user can choose from
   repos_error?: string;  // why there's no repository: listing the GitHub App's repositories failed (it's left out otherwise); the UI says so, and a first send stops once
 };
@@ -234,7 +234,8 @@ type Session = {
 };
 
 // What the session may do (ADR 2). Capabilities so far: "model", "github" (read: public data, plus the "repo"
-// grants), "packages" (package registries), "codex" (Codex through the owner's ChatGPT login), "repo"
+// grants), "packages" (package registries), "web:read" (any public host, `GET` and `HEAD` only, below), "codex" (Codex through
+// the owner's ChatGPT login), "repo"
 // {repo, access: "rw", branch, credential?, as?} (or `branches: "named"` and no `branch`, where the session names its own branches: a starting grant `{capability: "repo", params: {repo, branches: "named"}}`), "model" and "codex" {credentials: string[]} (below), "memory" {namespace, access: "rw"}, "docs" (library documentation through Context7's MCP server, which the runtime serves at `/servers/docs` and agents get as `docs` tools; granted by default). `description` says what the grant allows in plain
 // terms, in the same words the agent's `list_grants` tool uses.
 type Grant = {
@@ -244,6 +245,7 @@ type Grant = {
   id?: string;           // for changing or revoking it
   created_at?: string;   // when it was granted
   expires_at?: string;   // when it runs out, if it does
+  idle_for?: number;     // seconds: for a grant that runs out once idle ("web:read"), each use moves expires_at this long after it; absent once expires_at is set by hand
 };
 
 // Something the agent asked the user to see with `highlight` (below); open until the user marks it seen.
@@ -296,6 +298,10 @@ type Phase =
 The owner changes a session's grants while it runs ([ADR 2](adr/0002-capabilities.md)): grant a capability it lacks, change when one runs out, narrow it, or revoke it.
 A grant that has run out or been revoked stops counting at once, wherever the session's grants are read (the authorizer reads them on every request); egress that depends on grants (direct access to package hosts with `packages`, and to a `host` grant's host) is applied again, and the agent is told what changed.
 A minute's sweep removes grants that have run out and tells their agents.
+`web:read` ([ADR 11](adr/0011-enforcement-at-the-pod-boundary.md), 2026-12-14) lets a session read any public host: `GET` and `HEAD` without a body, no upgrade, to a public address, with the agent's own headers (`Authorization` included) and no credential of sloppod's, over HTTPS through the pod's proxy and over plain HTTP.
+It's offered in the starting set but off unless chosen, granted from the grants list, or asked for with `request_grant`.
+Given without an expiry, it runs out a day after it was last used: it starts with `expires_at` a day on and `idle_for` 86400, and a request it lets through moves `expires_at` a day on again, at most every five minutes.
+An expiry set or cleared by hand (`PATCH`) is fixed, and doesn't move.
 Memory can't be granted mid-session, since its key is minted when the pod is placed.
 An agent gets its MCP servers when its session starts, so when a grant change gives the session other ones (`docs`, or a capability the user defined, granted, revoked or run out), the runtime restarts the agent in its pod once the session is quiet: no turn, nothing queued, no open request, no task of the agent's in the background (a Workflow, a background Agent) running until its end is heard or it is an hour old, and none of its commands running by a report from after its last turn ended, so a busy one shortly after its turn ends.
 It loads the session again and carries on with the conversation; what arrives meanwhile, the change's notice included, waits for it (#323).
@@ -937,7 +943,7 @@ type StandingApproval = {
 
 ### Hosts
 
-What sessions reach directly, without the authorizer and without credentials, on ports 443 and 80 ([ADR 11](adr/0011-enforcement-at-the-pod-boundary.md), 2026-12-10, #95): the built-in package hosts (`PACKAGE_HOSTS` in `crates/observe/src/config.rs`) for a session holding `packages`; the user's own hosts, for all their sessions whatever they hold; and the host of each `host` grant a session holds.
+What sessions reach without credentials, with any method, on ports 443 and 80 ([ADR 11](adr/0011-enforcement-at-the-pod-boundary.md), 2026-12-10, #95): on 443 through the session's listener, where the authorizer allows them as they are, and on 80 directly (through the listener under `web:read`'s rule with `web:read`); the built-in package hosts (`PACKAGE_HOSTS` in `crates/observe/src/config.rs`) for a session holding `packages`; the user's own hosts, for all their sessions whatever they hold; and the host of each `host` grant a session holds.
 A sub-session gets its parent's `host` grants only when the parent names `host` among the grants it passes on, since the child's copy outlives a revoke of the parent's.
 Every acting session of the user's has its egress applied again when their hosts change, so a host added reaches them at once and one removed is refused again at once, unless a session holds a `host` grant of it, which is revoked from its grants list like any other.
 A host is one name: lowercase letters, digits and dashes in at least two labels (stored lowercase, without a trailing dot), not a URL, port, pattern or address; not a name only a local network or the cluster answers (ending in `.local`, `.localhost`, `.internal`, `.svc`, `.home`, `.lan` or `.arpa`, or under the cluster's domain, `SLOPPOD_CLUSTER_DOMAIN`); and not one a request policy handles (GitHub's, the model APIs'), which is reached through its capability with its credentials.
@@ -1948,6 +1954,7 @@ A check is a WebAssembly module of the session's that the runtime runs on a sche
 - **Requests.**
   The module's HTTP is its PDK's own (`Http.request` in JS, `extism_pdk::http::request` in Rust), with the runtime's functions in place of Extism's: each request is decided by the same decision as the session pod's egress (the authorizer, ADR 11, `authz::decide`) and goes out with the headers it sets, credentials included, so a check reaches what the session's pod could and nothing else.
   The hosts its pod reaches directly (Hosts, above: the package hosts with `packages`, the user's, its `host` grants') are reached without credentials, as its pod would.
+  With `web:read`, any other public host takes a `GET` or `HEAD`, as from its pod.
   On top of what the pod is held to: https only, on port 443, to a public address (the name is resolved, decided and connected to as that address, so it can't move in between), redirects returned rather than followed, a request body of up to 1 MB, at most `session.waits.checks.requests` (10) requests a run and `session.waits.checks.responseKiB` (1024) of each answer.
   A request the decision refuses fails the run with sloppod's reason.
   A parked session's checks are decided as a running one's are; a stopped or deleted one's are refused.

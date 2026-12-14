@@ -6,9 +6,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 
 use opentelemetry_sdk::metrics::SdkMeterProvider;
-use sloppod_contracts::{Decision, HttpRequest, header_ops};
+use sloppod_contracts::{Decision, HttpRequest, capability, header_ops};
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::capabilities::{self, Part};
 use crate::{AppState, db, events, sent_links};
 
 mod access_log;
@@ -230,8 +231,14 @@ impl Authorizer {
             body,
             body_truncated,
         };
-        let (decision, decided) =
-            decide_by(&self.state, &session, &request, destination(&check)).await;
+        let (decision, decided) = decide_by(
+            &self.state,
+            &session,
+            &request,
+            destination(&check),
+            plain(&check),
+        )
+        .await;
         let response = match decision {
             Decision::Allow {
                 set_headers,
@@ -254,6 +261,16 @@ impl Authorizer {
             host,
         }
     }
+}
+
+/// Whether `check` came through its listener's chain for plain HTTP on port 80, where nothing ties the request's
+/// `Host` to where it goes (ADR 11, 2026-12-05).
+fn plain(check: &CheckRequest) -> bool {
+    check
+        .attributes
+        .as_ref()
+        .and_then(|a| a.context_extensions.get("plain"))
+        .is_some_and(|v| v == "true")
 }
 
 /// The session `check`'s listener names.
@@ -310,70 +327,44 @@ pub async fn decide(
     request: &HttpRequest,
     destination: Option<IpAddr>,
 ) -> Decision {
-    decide_by(state, session, request, destination).await.0
+    decide_by(state, session, request, destination, false)
+        .await
+        .0
 }
 
-/// [`decide`], with what decided it.
+/// [`decide`], with what decided it. A `plain` request (plain HTTP on port 80) gets only `web:read`'s rule, whatever
+/// its `Host` names: nothing ties that to where it goes.
 async fn decide_by(
     state: &AppState,
     session: &db::SessionRow,
     request: &HttpRequest,
     destination: Option<IpAddr>,
+    plain: bool,
 ) -> (Decision, Decided) {
     let host = &request.host;
     let context = session.context();
-    // A link the user sent is fetched as sent (#507), unless the session reaches its host through a policy anyway.
-    let held = state.policies.hosts_for(&context).contains(host);
-    let links = if held {
-        Ok(Vec::new())
+    let web_read = capabilities::holds(&context, &Part::Web);
+    let (decision, by) = if plain {
+        if web_read {
+            (read_only(request, destination), WEB_READ.to_owned())
+        } else {
+            (
+                Decision::deny(format!(
+                    "sloppod: plain HTTP to {host} goes out only with web:read; use https://, or ask for \
+                     web:read with request_grant.\n"
+                )),
+                "plain".to_owned(),
+            )
+        }
     } else {
-        db::live_links(&state.db, session.id, host).await
-    };
-    let links = match links {
-        Ok(targets) => targets
-            .into_iter()
-            .map(|target| sent_links::Link {
-                host: host.clone(),
-                target,
-            })
-            .collect::<Vec<_>>(),
-        Err(e) => {
-            tracing::error!(session = %session.id, %host, error = %e, "loading the links the user sent");
-            return (
-                unavailable("sloppod: couldn't load the session's links; try again.\n"),
-                Decided::new(Verdict::Error, "link"),
-            );
+        match decide_tls(state, session, &context, request, destination, web_read).await {
+            Ok(decided) => decided,
+            Err(failed) => return failed,
         }
     };
-    let (decision, by) = if let Some(decision) = sent_links::decide(&links, request, destination) {
-        (decision, "link".to_owned())
-    } else if let Some(policy) = state.policies.for_host(host).filter(|_| held) {
-        let name = policy.manifest().name;
-        match policy.decide(&context, request).await {
-            Ok(decision) => (decision, name),
-            Err(e) => {
-                tracing::error!(session = %session.id, %host, error = %e, "request policy failed");
-                return (
-                    unavailable(format!("sloppod: the {host} policy failed: {e}\n")),
-                    Decided::new(Verdict::Error, name),
-                );
-            }
-        }
-    } else if !links.is_empty() {
-        (sent_links::refusal(request), "link".to_owned())
-    } else if state.policies.for_host(host).is_some() {
-        (
-            Decision::deny(format!(
-                "sloppod: this session holds no grant that reaches {host}.\n"
-            )),
-            "no_grant".to_owned(),
-        )
-    } else {
-        (
-            Decision::deny(format!("sloppod: no request policy for {host}.\n")),
-            "no_policy".to_owned(),
-        )
-    };
+    if by == WEB_READ && matches!(decision, Decision::Allow { .. }) {
+        used(state, session.id);
+    }
     let verdict = match &decision {
         Decision::Allow { .. } => {
             tracing::info!(session = %session.id, method = %request.method, %host, path = %request.path_only(), "allow");
@@ -400,6 +391,174 @@ fn unavailable(message: impl Into<String>) -> Decision {
         message: message.into(),
         content_type: None,
     }
+}
+
+/// Whether `host` is one the session reaches directly: any method, with no credential and the agent's own headers.
+async fn reaches_directly(
+    state: &AppState,
+    session: &db::SessionRow,
+    context: &sloppod_contracts::SessionContext,
+    host: &str,
+) -> Result<bool, (Decision, Decided)> {
+    match crate::lifecycle::direct_hosts(state, context).await {
+        Ok(direct) => Ok(direct
+            .iter()
+            .any(|pattern| sent_links::host_matches(pattern, host))),
+        Err(e) => {
+            tracing::error!(session = %session.id, %host, error = %e, "reading the session's direct hosts");
+            Err((
+                unavailable("sloppod: couldn't read the session's hosts; try again.\n"),
+                Decided::new(Verdict::Error, "direct"),
+            ))
+        }
+    }
+}
+
+/// What decides a request over TLS, where the upstream's handshake ties its `Host` to where it goes: a direct host,
+/// a link the user sent, the policy behind a grant the session holds, then `web:read`'s rule. `Err` is our own
+/// failure, already decided.
+async fn decide_tls(
+    state: &AppState,
+    session: &db::SessionRow,
+    context: &sloppod_contracts::SessionContext,
+    request: &HttpRequest,
+    destination: Option<IpAddr>,
+    web_read: bool,
+) -> Result<(Decision, String), (Decision, Decided)> {
+    let host = &request.host;
+    let policy = state.policies.for_host(host);
+    // A host the session reaches directly comes first: a link the user sent to it would take the agent's own headers.
+    if policy.is_none() && reaches_directly(state, session, context, host).await? {
+        return Ok((Decision::allow(), "direct".to_owned()));
+    }
+    // A link the user sent is fetched as sent (#507), unless the session reaches its host through a policy anyway.
+    let held = state.policies.hosts_for(context).contains(host);
+    let links = if held {
+        Ok(Vec::new())
+    } else {
+        db::live_links(&state.db, session.id, host).await
+    };
+    let links = match links {
+        Ok(targets) => targets
+            .into_iter()
+            .map(|target| sent_links::Link {
+                host: host.clone(),
+                target,
+            })
+            .collect::<Vec<_>>(),
+        Err(e) => {
+            tracing::error!(session = %session.id, %host, error = %e, "loading the links the user sent");
+            return Err((
+                unavailable("sloppod: couldn't load the session's links; try again.\n"),
+                Decided::new(Verdict::Error, "link"),
+            ));
+        }
+    };
+    if let Some(decision) = sent_links::decide(&links, request, destination) {
+        return Ok((decision, "link".to_owned()));
+    }
+    if let Some(policy) = policy.filter(|_| held) {
+        let name = policy.manifest().name;
+        return match policy.decide(context, request).await {
+            Ok(decision) => Ok((decision, name)),
+            Err(e) => {
+                tracing::error!(session = %session.id, %host, error = %e, "request policy failed");
+                Err((
+                    unavailable(format!("sloppod: the {host} policy failed: {e}\n")),
+                    Decided::new(Verdict::Error, name),
+                ))
+            }
+        };
+    }
+    if policy.is_none() && web_read {
+        return Ok((read_only(request, destination), WEB_READ.to_owned()));
+    }
+    Ok(if !links.is_empty() {
+        (sent_links::refusal(request), "link".to_owned())
+    } else if policy.is_some() {
+        (
+            Decision::deny(format!(
+                "sloppod: this session holds no grant that reaches {host}.\n"
+            )),
+            "no_grant".to_owned(),
+        )
+    } else {
+        (
+            Decision::deny(format!(
+                "sloppod: this session holds no grant that reaches {host}; web:read would let it read it \
+                 (request_grant).\n"
+            )),
+            "no_policy".to_owned(),
+        )
+    })
+}
+
+/// What decided a request by `web:read`'s rule, for its telemetry.
+const WEB_READ: &str = "web_read";
+
+/// `web:read`'s rule (ADR 11): a `GET` or `HEAD` with no body and no upgrade, to a public address, sent with the
+/// agent's own headers and no credential of sloppod's.
+fn read_only(request: &HttpRequest, destination: Option<IpAddr>) -> Decision {
+    let host = &request.host;
+    let method = request.method.as_str();
+    let header = |name: &str| request.headers.get(name).map(String::as_str);
+    let has_body = !request.body.is_empty()
+        || request.body_truncated
+        || header("content-length").is_some_and(|length| length.trim() != "0")
+        || header("transfer-encoding").is_some();
+    if !matches!(method, "GET" | "HEAD") || has_body {
+        return Decision::deny(format!(
+            "sloppod: web:read is read only: only GET and HEAD without a body go out to {host}, not this {method}.\n"
+        ));
+    }
+    if header("upgrade").is_some() {
+        return Decision::deny(format!(
+            "sloppod: web:read doesn't upgrade connections ({host}).\n"
+        ));
+    }
+    match destination {
+        Some(address) if crate::fetch::is_public(address) => Decision::allow(),
+        Some(address) => Decision::deny(format!(
+            "sloppod: {host} is at {address}, which isn't a public address; web:read reaches public addresses only.\n"
+        )),
+        None => Decision::deny(format!(
+            "sloppod: couldn't tell where the request to {host} was going, so it wasn't sent.\n"
+        )),
+    }
+}
+
+/// How often a request under `web:read` moves its expiry on (ADR 11): its grant runs out a while after it was last
+/// used, not every request writes that.
+const USED_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Notes that a session used `web:read`, moving its grant's expiry on, at most every [`USED_EVERY`] per replica.
+fn used(state: &AppState, session: uuid::Uuid) {
+    static LAST: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<uuid::Uuid, Instant>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let now = Instant::now();
+    {
+        let mut last = LAST.lock().expect("web:read's last uses");
+        if last
+            .get(&session)
+            .is_some_and(|at| now.duration_since(*at) < USED_EVERY)
+        {
+            return;
+        }
+        last.retain(|_, at| now.duration_since(*at) < USED_EVERY);
+        last.insert(session, now);
+    }
+    let db = state.db.clone();
+    tokio::spawn(async move {
+        if let Err(e) = db::slide_grants(&db, session, capability::WEB_READ).await {
+            tracing::warn!(%session, error = %e, "moving web:read's expiry on");
+            // Free for the next request to try again, unless another has taken it since.
+            let mut last = LAST.lock().expect("web:read's last uses");
+            if last.get(&session) == Some(&now) {
+                last.remove(&session);
+            }
+        }
+    });
 }
 
 #[tonic::async_trait]
@@ -617,5 +776,81 @@ mod tests {
         assert_eq!(checked.decided.by, "canary");
         assert_eq!(checked.session, None);
         assert!(canary(&check_through("0195d3a0-0000-7000-8000-000000000000")).is_none());
+    }
+
+    fn request(method: &str, headers: &[(&str, &str)], body: &[u8]) -> HttpRequest {
+        HttpRequest {
+            method: method.into(),
+            host: "example.com".into(),
+            path: "/".into(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            body: body.to_vec(),
+            body_truncated: false,
+        }
+    }
+
+    /// `web:read` lets through a `GET` or `HEAD` with no body and no upgrade to a public address, with the agent's own
+    /// headers, `Authorization` included, untouched.
+    #[test]
+    fn web_read_reads_public_addresses_only() {
+        let public = Some("93.184.215.14".parse().unwrap());
+        let allowed = |decision: Decision| match decision {
+            Decision::Allow {
+                set_headers,
+                remove_headers,
+            } => set_headers.is_empty() && remove_headers.is_empty(),
+            Decision::Deny { .. } => false,
+        };
+        let token = [("authorization", "Bearer from-the-registry")];
+        assert!(allowed(read_only(&request("GET", &token, b""), public)));
+        assert!(allowed(read_only(
+            &request("HEAD", &[("content-length", "0")], b""),
+            public
+        )));
+        for refused in [
+            request("POST", &[], b""),
+            request("PUT", &[], b"x"),
+            request("GET", &[], b"x"),
+            request("GET", &[("content-length", "3")], b""),
+            request("GET", &[("transfer-encoding", "chunked")], b""),
+            request("GET", &[("upgrade", "websocket")], b""),
+        ] {
+            assert!(!allowed(read_only(&refused, public)), "{refused:?}");
+        }
+        let mut truncated = request("GET", &[], b"");
+        truncated.body_truncated = true;
+        assert!(!allowed(read_only(&truncated, public)));
+        for private in [
+            "10.255.255.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::1",
+        ] {
+            assert!(
+                !allowed(read_only(
+                    &request("GET", &[], b""),
+                    Some(private.parse().unwrap())
+                )),
+                "{private}"
+            );
+        }
+        assert!(!allowed(read_only(&request("GET", &[], b""), None)));
+    }
+
+    #[test]
+    fn a_plain_request_is_marked_by_its_listener() {
+        let mut check = check_through("0195d3a0-0000-7000-8000-000000000000");
+        assert!(!plain(&check));
+        check
+            .attributes
+            .as_mut()
+            .unwrap()
+            .context_extensions
+            .insert("plain".into(), "true".into());
+        assert!(plain(&check));
     }
 }

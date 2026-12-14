@@ -6073,6 +6073,15 @@ test('grants, narrows, times and revokes the grants of a running session', async
   // One that doesn't run out says so, rather than saying nothing.
   await expect(grants.getByTestId('grant-packages')).toContainText("Doesn't run out");
   await expect(codex).not.toContainText("Doesn't run out");
+  // web:read given without an expiry runs out a day after it was last used (ADR 11), and says so.
+  await add.getByRole('combobox', { name: 'Grant' }).click();
+  await page.getByRole('option', { name: 'web:read' }).click();
+  await add.getByRole('combobox', { name: 'Runs out' }).click();
+  await page.getByRole('option', { name: 'Never' }).click();
+  await add.getByRole('button', { name: 'Grant' }).click();
+  const web = grants.getByTestId('grant-web:read');
+  await expect(web).toContainText('read only');
+  await expect(web).toContainText('unless used');
 
   const repo = grants.getByTestId('grant-repo');
   // The description is Markdown: the branch shows as code, not as backticks (#292).
