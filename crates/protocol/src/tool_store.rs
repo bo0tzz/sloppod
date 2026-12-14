@@ -7,10 +7,18 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The backends whose tools the store takes: they lock a URL and checksum per platform, or (rust) a version rustup
-/// checks against its channel manifest. Others (`npm:`, `cargo:`, `go:`, `pipx:`, `http:`, plugins) keep installing
-/// into the session's own volume.
-pub const BACKENDS: &[&str] = &["aqua", "github", "core"];
+/// The backends whose tools the store takes: they lock a URL and checksum per platform from a source the session
+/// doesn't choose (packslip also the signer the project committed to, and only for projects on GitHub: see
+/// [`PACKSLIP`]), or (rust) a version rustup checks against its channel manifest. Others keep installing into the
+/// session's own volume: `gitlab:` and `forgejo:` (a release's links can point anywhere, and locking fetches them),
+/// `http:` and `s3:` (the session gives the source), `conda:` (its dependencies are locked outside the tool's entry),
+/// `vfox:` and asdf plugins (plugin code runs to install), and `npm:`, `pypi:`, `cargo:`, `go:` and the like (they lock
+/// only a version or a dependency graph).
+pub const BACKENDS: &[&str] = &["aqua", "github", "packslip", "core"];
+
+/// The packslip projects the store takes: a packslip project names the host mise fetches its release list from, and
+/// on GitHub everything locking fetches is GitHub's.
+pub const PACKSLIP: &str = "packslip:github.com/";
 
 /// Rust's backend: its lock entry is only a version, and the installer also adds the components and targets the
 /// session's `rust-toolchain.toml` lists.
@@ -126,7 +134,9 @@ pub struct Wanted {
 }
 
 /// What of a lock entry the installer compares, for one platform; `url_api`, `checksum_source` and `provenance` aren't
-/// compared, and `provenance` is checked as the installer installs.
+/// compared, and `provenance` is checked as the installer installs. packslip's `signer` and repository id
+/// (`repository_ids.repository`) are compared: mise checks both at install, so a session lock that names others would
+/// fail to install it. The `owner` id an older mise recorded there isn't: mise ignores it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockEntry {
     pub backend: String,
@@ -135,6 +145,12 @@ pub struct LockEntry {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum: Option<String>,
+    /// Who signed a packslip release, e.g. `sigstore-oidc:<workflow>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer: Option<String>,
+    /// The forge's id of the repository that signed a packslip release, so one re-created under its name doesn't pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_id: Option<String>,
     /// Tool options (`asset_pattern`, `bin`, ...), which change what's installed but not where.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Value>,
@@ -147,6 +163,8 @@ pub struct RawEntry {
     pub version: String,
     pub url: Option<String>,
     pub checksum: Option<String>,
+    pub signer: Option<String>,
+    pub repository_id: Option<String>,
     pub options: Option<Value>,
 }
 
@@ -157,6 +175,8 @@ impl RawEntry {
             version: self.version.clone(),
             url: self.url.clone(),
             checksum: self.checksum.clone(),
+            signer: self.signer.clone(),
+            repository_id: self.repository_id.clone(),
             options: self.options.clone(),
         })
     }
@@ -209,6 +229,14 @@ pub fn lock_entries(lock: &str, platform: &str) -> Result<BTreeMap<String, Vec<R
                 version: version.to_owned(),
                 url: field("url"),
                 checksum: field("checksum"),
+                signer: field("signer"),
+                repository_id: platform_part
+                    .and_then(|p| p.get("repository_ids"))
+                    .and_then(|ids| ids.get("repository"))
+                    .map(|id| match id {
+                        toml::Value::String(id) => id.clone(),
+                        other => other.to_string(),
+                    }),
                 options,
             });
         }
@@ -242,6 +270,12 @@ pub fn disagreements(own: &LockEntry, session: &LockEntry) -> Vec<String> {
     );
     compare("url", own.url.clone(), session.url.clone());
     compare("checksum", own.checksum.clone(), session.checksum.clone());
+    compare("signer", own.signer.clone(), session.signer.clone());
+    compare(
+        "repository id",
+        own.repository_id.clone(),
+        session.repository_id.clone(),
+    );
     compare(
         "options",
         own.options.as_ref().map(Value::to_string),
@@ -259,9 +293,24 @@ pub fn backend_kind(name: &str) -> Option<&str> {
 /// (`github:cli/cli[bin=gh]`) isn't taken: options don't change the store's path.
 pub fn supported_backend(backend: &str) -> bool {
     backend_kind(backend).is_some_and(|kind| BACKENDS.contains(&kind))
+        && (backend_kind(backend) != Some("packslip") || backend.starts_with(PACKSLIP))
         && backend
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "-_./:@".contains(c))
+}
+
+/// Why the installer won't download what its own lock names for `entry`, if it won't: a packslip's artifact URL is
+/// the publisher's to choose, so it has to be one of the project's own GitHub release downloads.
+pub fn download_out_of_reach(entry: &LockEntry) -> Option<String> {
+    let project = entry.backend.strip_prefix(PACKSLIP)?;
+    let prefix = format!("https://github.com/{project}/releases/download/");
+    let url = entry.url.as_deref().unwrap_or_default();
+    let in_reach = url
+        .get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(&prefix));
+    (!in_reach).then(|| {
+        format!("its packslip downloads it from {url}, not from the project's own GitHub releases ({prefix}...)")
+    })
 }
 
 /// Whether a version is one the installer passes to mise as it is: an exact version, not a prefix, path or reference.
@@ -307,6 +356,17 @@ url = "https://example.com/rg"
 [[tools.rust]]
 version = "1.90.0"
 backend = "core:rust"
+
+[[tools.helmfile]]
+version = "1.9.0"
+backend = "packslip:github.com/helmfile/helmfile"
+specifiers = ["1.9.0"]
+
+[tools.helmfile."platforms.linux-x64"]
+checksum = "sha256:ccc"
+url = "https://github.com/helmfile/helmfile/releases/download/v1.9.0/helmfile_1.9.0_linux_amd64.tar.gz"
+signer = "sigstore-oidc:https://github.com/helmfile/helmfile/.github/workflows/releaser.yaml"
+repository_ids = { repository = "474521466" }
 "#;
 
     #[test]
@@ -377,14 +437,82 @@ backend = "core:rust"
     }
 
     #[test]
+    fn a_packslip_entry_keeps_its_signer_and_repository() {
+        let entries = lock_entries(LOCK, "linux-x64").unwrap();
+        let helmfile = entries["helmfile"][0].entry().unwrap();
+        assert_eq!(
+            helmfile.signer.as_deref(),
+            Some(
+                "sigstore-oidc:https://github.com/helmfile/helmfile/.github/workflows/releaser.yaml"
+            )
+        );
+        assert_eq!(helmfile.repository_id.as_deref(), Some("474521466"));
+        assert!(disagreements(&helmfile, &helmfile).is_empty());
+        for (from, to, field) in [
+            ("releaser.yaml", "evil.yaml", "signer"),
+            ("474521466", "1", "repository id"),
+        ] {
+            let session = lock_entries(&LOCK.replace(from, to), "linux-x64").unwrap();
+            let found = disagreements(&helmfile, &session["helmfile"][0].entry().unwrap());
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].starts_with(field), "{found:?}");
+        }
+        // An older mise also recorded the owner's id, which mise ignores.
+        let older = LOCK.replace(
+            "{ repository = \"474521466\" }",
+            "{ repository = \"474521466\", owner = \"9\" }",
+        );
+        let older = lock_entries(&older, "linux-x64").unwrap()["helmfile"][0]
+            .entry()
+            .unwrap();
+        assert!(disagreements(&helmfile, &older).is_empty());
+        let mut unsigned = helmfile.clone();
+        unsigned.signer = None;
+        let found = disagreements(&helmfile, &unsigned);
+        assert!(found[0].starts_with("signer"), "{found:?}");
+    }
+
+    #[test]
+    fn a_packslip_downloads_only_from_its_projects_github_releases() {
+        let entries = lock_entries(LOCK, "linux-x64").unwrap();
+        let helmfile = entries["helmfile"][0].entry().unwrap();
+        assert_eq!(download_out_of_reach(&helmfile), None);
+        for url in [
+            "https://example.com/helmfile",
+            "http://github.com/helmfile/helmfile/releases/download/v1.9.0/x",
+            "https://github.com/someone/else/releases/download/v1.9.0/x",
+            "https://github.com/helmfile/helmfile.evil.example/x",
+            "https://github.com.evil.example/helmfile/helmfile/releases/download/v1/x",
+        ] {
+            let mut moved = helmfile.clone();
+            moved.url = Some(url.into());
+            assert!(download_out_of_reach(&moved).is_some(), "{url}");
+        }
+        let mut cased = helmfile.clone();
+        cased.url = Some("https://github.com/Helmfile/Helmfile/releases/download/v1.9.0/x".into());
+        assert_eq!(download_out_of_reach(&cased), None);
+        let jq = entries["jq"][0].entry().unwrap();
+        assert_eq!(download_out_of_reach(&jq), None, "only packslip's");
+    }
+
+    #[test]
     fn only_the_stores_backends_and_plain_versions_are_taken() {
         assert!(supported_backend("aqua:jqlang/jq"));
         assert!(supported_backend("github:cli/cli"));
         assert!(supported_backend("core:node"));
+        assert!(supported_backend("packslip:github.com/helmfile/helmfile"));
         for backend in [
             "npm:prettier",
             "cargo:ripgrep",
             "http:tool",
+            "gitlab:gitlab-org/cli",
+            "forgejo:forgejo/forgejo",
+            "packslip:example.com/tool",
+            "packslip:gitlab.com/group/tool",
+            "s3:tool",
+            "conda:python",
+            "vfox:version-fox/vfox-nodejs",
+            "asdf:jdx/mise-glab",
             "github:cli/cli[bin=gh]",
             "jq",
         ] {
