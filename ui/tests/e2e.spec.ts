@@ -994,7 +994,7 @@ test('approves a proposal with an edited title', async ({ page }) => {
   await page.getByRole('checkbox', { name: 'Merge when checks pass' }).click();
   await page.getByRole('button', { name: 'Edit', exact: true }).click();
   await page.getByRole('textbox', { name: 'Title' }).fill('Back off when reconnecting the ACP socket');
-  await page.getByRole('button', { name: 'Approve with edits' }).click();
+  await page.getByRole('button', { name: 'Open PR', exact: true }).click();
 
   await expect(detail).toBeHidden();
   await expect(page.getByTestId('proposal-card')).toBeHidden();
@@ -1013,7 +1013,7 @@ test('a draft pull request is not offered auto-merge, even when the agent asked 
   const detail = page.getByTestId('proposal-detail');
   await expect(detail.getByTestId('proposal-title')).toBeVisible();
   await expect(page.getByRole('checkbox', { name: 'Merge when checks pass' })).toHaveCount(0);
-  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await page.getByRole('button', { name: 'Open PR', exact: true }).click();
 
   await expect(detail).toBeHidden();
   const proposals: Proposal[] = await (await page.request.get(`/api/v1/proposals?session=${id}`)).json();
@@ -1138,7 +1138,7 @@ test('approves a stack of pull requests', async ({ page }) => {
 
   await layers.first().getByText('1. Back off when reconnecting').click();
   await page.getByRole('checkbox', { name: 'Merge when checks pass' }).click();
-  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await page.getByRole('button', { name: 'Open 2 PRs', exact: true }).click();
   await expect(page.getByTestId('system-notice')).toContainText('as stack #7. The stack merges once its required checks pass.');
 });
 
@@ -1156,10 +1156,10 @@ test("a proposal shows at once, and only its changes wait for the detail", async
     await expect(dialog.getByTestId('proposal-status')).toBeVisible({ timeout: 1000 });
     // Only where the changes go says they're coming, and approving waits for them.
     await expect(dialog.getByTestId('proposal-changes-loading')).toBeVisible();
-    await expect(dialog.getByRole('button', { name: 'Approve' })).toBeDisabled();
+    await expect(dialog.getByRole('button', { name: 'Open PR', exact: true })).toBeDisabled();
     await expect(dialog.getByTestId('changes')).toBeVisible({ timeout: 10_000 });
     await expect(dialog.getByTestId('proposal-changes-loading')).toHaveCount(0);
-    await expect(dialog.getByRole('button', { name: 'Approve' })).toBeEnabled();
+    await expect(dialog.getByRole('button', { name: 'Open PR', exact: true })).toBeEnabled();
   } finally {
     await page.request.post('/_mock/slow-proposals?ms=0');
   }
@@ -1198,13 +1198,13 @@ test('an open proposal follows a decision made elsewhere', async ({ page }) => {
   const id = await createSession(page, 'Propose something for sloppod I will approve elsewhere');
   await finishTurn(page);
   await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
-  await expect(page.getByRole('button', { name: 'Approve', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Open PR', exact: true })).toBeVisible();
 
   const proposals: { id: string }[] = await (await page.request.get(`/api/v1/proposals?session=${id}`)).json();
   const approved = await page.request.post(`/api/v1/proposals/${proposals[0].id}/approve`, { data: {} });
   expect(approved.status()).toBe(200);
 
-  await expect(page.getByRole('button', { name: 'Approve', exact: true })).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Open PR', exact: true })).toBeHidden();
   await expect(page.getByTestId('proposal-result')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Done' })).toBeVisible();
 });
@@ -1514,7 +1514,7 @@ test('lists the pull requests and issues a session acted on, with where a pull r
   const panel = page.getByTestId('side-panel');
   await expect(panel.getByTestId('work-done-empty')).toBeVisible();
   await panel.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
-  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await page.getByRole('button', { name: 'Open PR', exact: true }).click();
 
   const item = panel.getByTestId('work-done-item');
   await expect(item).toHaveCount(1);
@@ -2962,7 +2962,7 @@ test('approves a repository access request', async ({ page }) => {
   // Decided on the card itself; there's nothing more to review.
   await expect(card.getByRole('button', { name: 'Review' })).toHaveCount(0);
   await expect(card.getByTestId('proposal-reason')).toContainText('this session has none yet');
-  await card.getByRole('button', { name: 'Approve' }).click();
+  await card.getByRole('button', { name: 'Grant write', exact: true }).click();
   await expect(card).toBeHidden();
   await expect(page.getByRole('dialog')).toHaveCount(0);
 
@@ -2983,7 +2983,7 @@ test('approves a grant request on its card, without the expiry it asked for', as
   await expect(card.getByTestId('proposal-grant-description')).toHaveText('Package registries and tool downloads.');
   await card.getByTestId('proposal-grant-expiry').getByRole('checkbox').check();
   const approving = page.waitForRequest((request) => request.url().endsWith('/approve'));
-  await card.getByRole('button', { name: 'Approve' }).click();
+  await card.getByRole('button', { name: 'Grant', exact: true }).click();
   expect((await approving).postDataJSON()).toMatchObject({ expires_at: null });
   await expect(card).toBeHidden();
   await expect(page.getByTestId('system-notice')).toContainText('This session now has packages');
@@ -3012,7 +3012,7 @@ test('approves a request to act as the user, with the token they pick', async ({
     await expect(card.getByTestId('proposal-card-title')).toHaveText('Act as bo0tzz on bo0tzz/dotfiles');
     await expect(card).toContainText('act on bo0tzz/dotfiles as bo0tzz, with your own GitHub token');
     const approving = page.waitForRequest((request) => request.url().endsWith('/approve'));
-    await card.getByRole('button', { name: 'Approve' }).click();
+    await card.getByRole('button', { name: 'Act as you', exact: true }).click();
     expect((await approving).postDataJSON()).toEqual({ credential: personal.id });
     await expect(card).toBeHidden();
     // Who it acted as stays on the proposal once it's carried out.
@@ -4697,7 +4697,7 @@ test('a stale copy of a proposal does not undo its approval', async ({ page }) =
   );
 
   await pr.getByRole('button', { name: 'Review' }).click();
-  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await page.getByRole('button', { name: 'Open PR', exact: true }).click();
   await expect(pr).toBeHidden();
 
   // A reconnect refetches proposals.
@@ -4742,7 +4742,7 @@ test("the next proposal waiting shows its own review history, not the last one's
   const rounds = history.getByTestId('review-round');
   await expect(rounds).toHaveCount(2);
   const first = await rounds.first().textContent();
-  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await page.getByRole('button', { name: 'Open PR', exact: true }).click();
 
   // The next one opens in its place with its history folded, and its own rounds once opened.
   await expect(page.getByTestId('proposal-previous')).toBeVisible();
@@ -4767,7 +4767,7 @@ test('deciding a proposal moves on to the next one waiting', async ({ page }) =>
   await page.getByTestId('proposals-bar').getByRole('button', { name: 'Review' }).click();
   const detail = page.getByTestId('proposal-detail');
   await expect(detail.getByTestId('proposal-title')).toHaveText('Reconnect the ACP socket with exponential backoff');
-  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await page.getByRole('button', { name: 'Open PR', exact: true }).click();
 
   // The oldest one decided, the issues show in its place, saying what became of the pull request.
   await expect(detail.getByTestId('issue-draft')).toHaveCount(3);
@@ -6258,7 +6258,7 @@ test('reviews and approves updates to existing issues', async ({ page }) => {
   await updates.nth(1).getByRole('checkbox', { name: 'Make this update' }).click();
   await page.getByRole('button', { name: 'Edit', exact: true }).click();
   await updates.nth(0).getByRole('textbox', { name: 'Comment' }).fill('Fixed by #148, closing.');
-  await page.getByRole('button', { name: 'Make 2 updates' }).click();
+  await page.getByRole('button', { name: 'Update 2 issues' }).click();
   await expect(page.getByTestId('system-notice').last()).toContainText('Your issue updates were approved and made');
   const proposals: { kind: string; payload: { updates: { number: number; comment?: string }[] } }[] = await (
     await page.request.get('/api/v1/proposals')
@@ -6319,7 +6319,7 @@ test('reviews and approves updates to open pull requests', async ({ page }) => {
 
   // Leave the close out, and make the other.
   await updates.nth(0).getByRole('checkbox', { name: 'Make this update' }).click();
-  await page.getByRole('button', { name: 'Make 1 update' }).click();
+  await page.getByRole('button', { name: 'Update 1 PR' }).click();
   await expect(page.getByTestId('system-notice').last()).toContainText('Your pull request updates were approved and made');
   const proposals: { kind: string; payload: { updates: { number: number; ready?: boolean }[] } }[] = await (
     await page.request.get('/api/v1/proposals')
@@ -6341,7 +6341,7 @@ test('a pull request whose change moved since it was approved shows what changed
   const interdiff = page.getByTestId('interdiff');
   await expect(interdiff.getByText('retry_with_backoff();', { exact: false })).toBeVisible();
   await expect(page.getByTestId('changes')).toBeVisible();
-  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await page.getByRole('button', { name: 'Merge', exact: true }).click();
   await expect(page.getByTestId('system-notice').last()).toContainText('merges once its required checks pass');
 });
 
@@ -8351,7 +8351,7 @@ test('a skill a session proposes is reviewed as its files, then as a diff when i
   // A new skill's files, every one shown as added.
   await expect(detail.getByTestId('skill-changes').getByTestId('diff')).toHaveCount(2);
   await expect(detail.getByTestId('skill-changes')).toContainText('git tag');
-  await page.getByRole('button', { name: 'Approve' }).click();
+  await page.getByRole('button', { name: 'Add skill', exact: true }).click();
   await expect(detail).toBeHidden();
   await expect(page.getByTestId('system-notice')).toContainText('The user has the skill release now');
   const skills: { id: string; name: string }[] = await (await page.request.get('/api/v1/skills')).json();
@@ -8367,6 +8367,7 @@ test('a skill a session proposes is reviewed as its files, then as a diff when i
     const changes = detail.getByTestId('skill-changes');
     await expect(changes.getByTestId('diff')).toHaveCount(1);
     await expect(changes).toContainText('git push --tags');
+    await expect(page.getByRole('button', { name: 'Update skill', exact: true })).toBeVisible();
   } finally {
     await page.request.delete(`/api/v1/skills/${release!.id}`);
   }
@@ -8381,7 +8382,7 @@ test('a new tag a session proposes is reviewed with its reason, and approving ta
   const detail = page.getByTestId('proposal-detail');
   await expect(detail.getByTestId('proposal-reason')).toContainText('none of your tags says so');
   await expect(detail).toContainText('only a name');
-  await page.getByRole('button', { name: 'Approve' }).click();
+  await page.getByRole('button', { name: 'Create tag', exact: true }).click();
   await expect(detail).toBeHidden();
   await expect(page.getByTestId('system-notice')).toContainText('The tag photos is created');
   const session: { tags: { name: string }[] } = await (await page.request.get(`/api/v1/sessions/${id}`)).json();
@@ -9762,7 +9763,7 @@ test('approves a request for a host for all the user\'s sessions, which Settings
   await card.getByTestId('proposal-host-scope').getByRole('checkbox').check();
   await expect(card).toContainText('remove it under Hosts in Settings');
   const approving = page.waitForRequest((request) => request.url().endsWith('/approve'));
-  await card.getByRole('button', { name: 'Approve' }).click();
+  await card.getByRole('button', { name: 'Allow host', exact: true }).click();
   expect((await approving).postDataJSON()).toMatchObject({ scope: 'owner' });
   await expect(card).toBeHidden();
   await expect(page.getByTestId('system-notice')).toContainText('All your sessions now reach git.example.com directly');

@@ -100,7 +100,7 @@ for (const [form, device] of Object.entries(viewports)) {
         const card = page.getByTestId('proposal-card');
         await expect(card.getByTestId('proposal-reason')).toBeVisible();
         await shot(page, 'repo-grant');
-        await card.getByRole('button', { name: 'Approve' }).click();
+        await card.getByRole('button', { name: 'Grant write', exact: true }).click();
         await expect(page.getByTestId('system-notice')).toBeVisible();
         await expect(page.getByTestId('session-screen').getByTestId('phase')).toHaveAttribute('data-phase', 'idle');
         await shot(page, 'notice');

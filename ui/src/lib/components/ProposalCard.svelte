@@ -188,7 +188,7 @@
         Reject
       </Button>
       <Button size="small" shape="round" color="success" loading={busy === 'approve'} disabled={busy !== null} onclick={() => decide('approve')}>
-        Approve
+        {summary.approve}
       </Button>
     </div>
   {/if}
