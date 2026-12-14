@@ -301,6 +301,92 @@ for capability in web:read github; do
   curl -fsS -X DELETE "$api/sessions/$id/grants/$grant" >/dev/null
 done
 
+step "a kube grant reaches its namespace and runs exec there, but not another namespace"
+# dev/values.yaml offers `e2e-kube` (deploy.sh makes it) at the chart's levels. The session image has no kubectl, so
+# the session is given this one; it reaches the API server through the kubeconfig its supervisor writes on a
+# deployment that offers `kube`.
+kn() { kubectl --context "$ctx" -n e2e-kube "$@"; }
+# Runs `$1` in the session until what it prints matches `$2`, up to `$3` times. Each run stays under the 15 seconds
+# after which Claude Code moves a command to the background, so the waiting is done here.
+session_until() {
+  local i
+  for ((i = 0; i < $3; i++)); do
+    ctl wait "$id" --timeout 120
+    out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'kube {result}' "$(bash_tool "$1")")" --allow)
+    grep -Eq "$2" <<<"$out" && return 0
+    sleep 3
+  done
+  echo "$out" | tail -5
+  return 1
+}
+kn delete pod e2e-target --ignore-not-found --wait >/dev/null
+kn run e2e-target --image=ghcr.io/bo0tzz/sloppod-session:dev --image-pull-policy=Never --restart=Never \
+  --port=8080 --command -- node -e "require('http').createServer((q, s) => s.end('e2e-pong')).listen(8080); setInterval(() => console.log('e2e-log'), 1000)" >/dev/null
+kn wait pod/e2e-target --for=condition=Ready --timeout=120s >/dev/null
+pod=$(k get pod -l "sloppod.dev/session=$id" -o jsonpath='{.items[0].metadata.name}')
+k exec -i "$pod" -- sh -c 'cat > "$HOME/kubectl" && chmod +x "$HOME/kubectl"' <"$(command -v kubectl)"
+ctl wait "$id" --timeout 120
+kube=$(post "sessions/$id/grants" '{"capability": "kube", "params": {"level": "write", "namespaces": ["e2e-kube"]}}' |
+  jq -r '.grants[] | select(.capability == "kube") | .id')
+[[ -n $kube ]] || fail "the kube grant wasn't made"
+until_ok "kn get rolebinding -l sloppod.dev/session=$id -o name | grep -q ." 60 || fail "the grant wasn't bound"
+# The listener comes with the session's egress, a moment after the grant.
+kube_get='~/kubectl -n e2e-kube get pod e2e-target -o name --request-timeout=5s 2>&1; echo " exit=$?"'
+session_until "$kube_get" 'pod/e2e-target' 10 || fail "the grant didn't reach its namespace"
+kube_exec='~/kubectl -n e2e-kube exec e2e-target --request-timeout=10s -- sh -c "echo e2e-exec-\$((40 + 2))" 2>&1'
+session_until "$kube_exec" 'e2e-exec-42' 3 || fail "exec under the write grant didn't run"
+kube_denied='~/kubectl -n kube-system get pods --request-timeout=5s 2>&1; echo " exit=$?"'
+session_until "$kube_denied" "Forbidden|none of this session's Kubernetes grants" 1 || fail "the other namespace wasn't refused"
+! grep -q 'coredns' <<<"$out" || fail "the grant reached a namespace it doesn't name"
+
+step "revoking one kube grant ends its open streams within the stream cap and leaves the other's access"
+ctl wait "$id" --timeout 120
+kube_read=$(post "sessions/$id/grants" '{"capability": "kube", "params": {"level": "read", "namespaces": ["e2e-kube"]}}' |
+  jq -r '.grants[] | select(.capability == "kube" and .params.level == "read") | .id')
+[[ -n $kube_read ]] || fail "the read grant wasn't made"
+# An exec that prints every second, a port-forward and a followed log of a pod that logs every second, left open in
+# the background. Revoking the grant they were opened under refuses new requests at once, and the streams already open
+# end within the stream cap (`kube.maxStreamSeconds`, 90 s in dev/values.yaml): deleting the listener doesn't end
+# them, since Envoy keeps the connections it accepted. An exec opened again is refused.
+kube_streams='cd ~; setsid nohup ./kubectl -n e2e-kube exec e2e-target -- sh -c "while :; do echo e2e-tick; sleep 1; done" >kube-exec.log 2>&1 &
+setsid nohup ./kubectl -n e2e-kube port-forward pod/e2e-target 18999:8080 >kube-forward.log 2>&1 &
+setsid nohup ./kubectl -n e2e-kube logs -f e2e-target >kube-logs.log 2>&1 &
+sleep 4; a=$(grep -c e2e-tick kube-exec.log); sleep 2; b=$(grep -c e2e-tick kube-exec.log); [ "$b" -gt "$a" ] && echo exec-"ticking"
+c=$(grep -c e2e-log kube-logs.log); [ "$c" -gt 0 ] && echo logs-"following"
+curl -sS --max-time 5 localhost:18999; echo'
+session_until "$kube_streams" 'e2e-pong' 1 && grep -q 'exec-ticking' <<<"$out" && grep -q 'logs-following' <<<"$out" ||
+  fail "the exec or the followed log didn't print, or nothing came through the port-forward"
+curl -fsS -X DELETE "$api/sessions/$id/grants/$kube" >/dev/null
+kube_stalled='cd ~; a=$(grep -c e2e-tick kube-exec.log); c=$(grep -c e2e-log kube-logs.log); sleep 3; b=$(grep -c e2e-tick kube-exec.log); d=$(grep -c e2e-log kube-logs.log)
+[ "$a" = "$b" ] && [ "$c" = "$d" ] && echo streams-"stalled"
+curl -sS --max-time 3 localhost:18999 >/dev/null 2>&1 || echo forward-"stopped"'
+kube_debug() {
+  echo "kube listeners now:"; k get ciliumenvoyconfigs -l sloppod.dev/kube=true -o name
+  echo "the session's policy's kube rules:"
+  k get ciliumnetworkpolicy "sloppod-session-$id" -o json | jq -c '.spec.egress[] | select(.toEntities) | .toPorts[0].listener'
+}
+deadline=$((SECONDS + 180))
+until session_until "$kube_stalled" 'streams-stalled' 1 && grep -q 'forward-stopped' <<<"$out"; do
+  ((SECONDS < deadline)) ||
+    { echo "$out"; kube_debug; fail "the exec, the followed log or the port-forward outlived the stream cap after the grant was revoked"; }
+done
+session_until "$kube_get" 'pod/e2e-target' 10 || fail "the read grant left didn't reach its namespace"
+session_until "$kube_stalled" 'streams-stalled' 1 && grep -q 'forward-stopped' <<<"$out" ||
+  fail "a stream opened under the revoked grant came back"
+kube_exec_after='~/kubectl -n e2e-kube exec e2e-target --request-timeout=10s -- true >/dev/null 2>&1; echo " exec=$?"'
+session_until "$kube_exec_after" 'exec=[0-9]' 1
+! grep -q 'exec=0' <<<"$out" || fail "exec outlived the write grant revoked"
+
+step "revoking the last kube grant cuts its access and deletes its bindings"
+ctl wait "$id" --timeout 120
+curl -fsS -X DELETE "$api/sessions/$id/grants/$kube_read" >/dev/null
+session_until "$kube_get" 'exit=[0-9]' 1
+! grep -q 'pod/e2e-target' <<<"$out" && ! grep -q 'exit=0' <<<"$out" || fail "the revoked grant still reached the API"
+# Each list has to succeed and come back empty: an error isn't proof that they're gone.
+until_ok "left=\$(kn get rolebinding -l sloppod.dev/session=$id -o name) && [[ -z \$left ]]" 60 || fail "the binding outlived the grant"
+until_ok "left=\$(k get serviceaccount sloppod-session-$id --ignore-not-found -o name) && [[ -z \$left ]]" 60 || fail "the session's ServiceAccount outlived its last grant"
+kn delete pod e2e-target --ignore-not-found --wait=false >/dev/null
+
 step "a proposal is made and decided"
 ctl wait "$id" --timeout 120
 tools=$(jq -nc --arg item "$item" '[["propose_work_plan", {changes: [{item: $item, action: "drop"}], reason: "e2e"}]]')

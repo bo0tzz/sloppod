@@ -1296,6 +1296,25 @@ pub mod link {
         /// (`Hello::late_git_identities`), they come as `GitIdentities` once the runtime can read them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub git_identities: Option<GitIdentities>,
+        /// Where the session reaches the Kubernetes API, while it holds a `kube` grant; the supervisor writes it as
+        /// `~/.kube/config` (ADR 17, 2026-12-10).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub kube: Option<KubeConfig>,
+    }
+
+    /// What `~/.kube/config` points kubectl at (ADR 11, 2026-12-10): the API server through the session's kube listener,
+    /// checked against the runtime's CA the pod already trusts, with a placeholder token the listener replaces. Not a
+    /// credential.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct KubeConfig {
+        pub server: String,
+        /// The context's namespace: the first of the session's grants'.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub namespace: Option<String>,
+        /// Whether the session holds a live grant now; the file is there on every deployment that offers `kube`, so a
+        /// grant made through another replica than the one its link is on finds it, but kubectl comes with a grant.
+        #[serde(default)]
+        pub live: bool,
     }
 
     /// Who the session's commits are by (ADR 29): `default` on every repository but those in `repos`, which the
@@ -1416,6 +1435,9 @@ pub mod link {
         /// Who the session's commits are by now, e.g. after its grants changed; for a supervisor that said
         /// `git_identities`.
         GitIdentities(GitIdentities),
+        /// Where the session reaches the Kubernetes API now (ADR 17, 2026-12-10), e.g. after its `kube` grants changed:
+        /// the supervisor rewrites `~/.kube/config`, or removes the one it wrote. Older supervisors ignore it.
+        KubeConfig(Option<KubeConfig>),
         /// Write a sealed file (ADR 36) at `path` in the checkout at `dir`, replacing what's there, but never through a
         /// symlink; for a supervisor that said `write_files`. Answered with `FileWritten`.
         WriteFile {

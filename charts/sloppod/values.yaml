@@ -302,3 +302,29 @@ telemetry:
     authzSlow:
       window: 10m
       seconds: 0.25
+
+# The `kube` capability (ADR 2, #585): sessions ask for the Kubernetes API of this cluster at a level, in namespaces
+# listed here or at cluster scope, and a person approves each grant that writes (exec, port-forward and proxying count)
+# or that crosses one of sloppod's sensitive namespaces. No token enters the pod: the session's own Envoy listener
+# attaches one for a ServiceAccount of the session's. Off until there's somewhere to grant it. See docs/deploy.md.
+kube:
+  # Each level a grant can name, and the ClusterRole it binds: `[{name: read-with-secrets, clusterRole: my-role}]`.
+  # Empty, the chart's own `read`, `write` and `admin` (ClusterRoles `<release>-kube-read`, `-write`, `-admin`, with
+  # `view`'s, `edit`'s and `admin`'s rules for Kubernetes' built-in API groups). A level can't be an aggregated
+  # ClusterRole, since its rules change whenever something installs; the runtime refuses one. Editing a level's rules
+  # suspends the live grants of it until they're approved again.
+  levels: []
+  # The namespaces a grant may name, e.g. `[app-staging, app]`.
+  namespaces: []
+  # Or those whose labels match this selector, e.g. `sloppod.dev/grantable=true`; the runtime may then list
+  # namespaces.
+  namespaceSelector: ""
+  # Whether a grant may be at cluster scope. A level that writes is still bound only in the grantable namespaces,
+  # never cluster-wide.
+  cluster: false
+  # The longest a grant that writes runs before its owner extends it.
+  maxWriteHours: 8
+  # The longest a stream to the API server (an exec, attach, port-forward, proxy, watch or followed log) stays open, in
+  # seconds, at least 1. One opened under a grant revoked since ends by then; kubectl opens a watch again by itself, and
+  # that's checked anew.
+  maxStreamSeconds: 600

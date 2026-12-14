@@ -7,6 +7,7 @@
 
 pub mod endpoint;
 pub mod inference;
+pub mod kube;
 pub mod lifecycle;
 pub mod link;
 pub mod litellm;

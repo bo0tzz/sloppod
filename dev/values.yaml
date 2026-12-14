@@ -36,3 +36,9 @@ toolStore:
   size: 5Gi
   cache:
     size: 5Gi
+# The `kube` grant (ADR 2 and 11, 2026-12-10) on a namespace deploy.sh makes, for dev/e2e.sh's grant, exec, denied
+# namespace and revocation.
+kube:
+  namespaces: [e2e-kube]
+  # Short, so the e2e sees streams under a revoked grant end.
+  maxStreamSeconds: 90

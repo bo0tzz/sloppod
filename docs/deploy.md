@@ -250,6 +250,9 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   `20261209143429_branch_grants` (#771) renamed owners' `branch` capabilities and made `branch` a built-in name.
   The previous release still has the renamed definitions.
   A grant of the new built-in `branch` finds no definition of that name there (not tried).
+  `20261214100311_kube_builtin` does the same for `kube`: an owner's own capability named `kube` becomes `kube-<the start of its id>`, with its grants, grant requests, their standing approvals and autopilot's starting grants, and leftover standing approvals and grants of `kube` that no definition owns are deleted.
+  A rollback keeps the new names, which the previous release reads as the owner's own capabilities, and the deleted rows stay gone.
+  A grant of the built-in `kube` finds no definition of that name there: its RoleBindings stay until the release is rolled forward again, but its session loses the API server once the previous release rewrites its policy without the redirect (not tried).
 - **Rows the newer release wrote.**
   Enum-like columns are text.
   Since the release that added `db::Readable`, the runtime reads values it doesn't know in them like this:
@@ -592,6 +595,69 @@ The chart then makes both claims and grants the runtime `get`, `list`, `create` 
 With `networkPolicy.enabled` (the default), the chart holds the installer's pods (`app.kubernetes.io/component: sloppod-tool-installer`) to DNS and public addresses on ports 443 and 80, never the cluster or a private network: a session can name a packslip project whose signed resources point anywhere.
 They need GitHub, the tools' download hosts (e.g. `nodejs.org`, `static.rust-lang.org`) and mise's aqua registry; a proxy or mirror on a private address needs that policy widened.
 If the namespace has other default-deny policies, allow them that egress too.
+
+## Kubernetes access (optional)
+
+The `kube` grant ([ADR 2](adr/0002-capabilities.md) and [ADR 11](adr/0011-enforcement-at-the-pod-boundary.md), 2026-12-10) lets a session use the API server of the cluster sloppod runs in, through a listener of its own, with no token in its pod.
+It's off by default, and on once the chart names namespaces a grant may reach, or offers cluster scope:
+
+```yaml
+kube:
+  namespaces: [app-staging, app]   # or namespaceSelector: sloppod.dev/grantable=true
+  cluster: false                   # whether a grant may be at cluster scope
+  maxWriteHours: 8                 # the longest a grant that writes runs before its owner extends it
+  maxStreamSeconds: 600            # the longest an exec, attach, port-forward, proxy, watch or followed log stays open (at least 1)
+  levels: []                       # empty: the chart's read, write and admin
+```
+
+A grant names a level and a scope: `read` on `app-staging` for 2 hours, say.
+Each level is a ClusterRole.
+The chart ships three of its own, `<release>-kube-read`, `-write` and `-admin`, with `view`'s, `edit`'s and `admin`'s rules for Kubernetes' built-in API groups written out.
+`read` leaves out Secrets, `exec` and proxying.
+To grant rights to CRDs (Flux's, say), list levels of your own, each a name and a ClusterRole you provision.
+A list that isn't empty replaces the chart's levels, and the chart no longer makes their ClusterRoles:
+
+```yaml
+kube:
+  levels:
+    - {name: read, clusterRole: my-read}
+    - {name: flux-reconcile, clusterRole: my-flux-reconcile}
+```
+
+A level can't be an aggregated ClusterRole (one with an `aggregationRule`), since its rules change whenever something installs: the runtime refuses one.
+The runtime reads whether a level writes from its rules: any verb but `get`, `list` and `watch`, and any verb on `pods/exec`, `pods/attach`, `pods/portforward` or a `proxy` subresource.
+It watches the levels' ClusterRoles, and editing or deleting one revokes the live grants of it, so the sessions that held them ask again; putting the old rules back doesn't restore them.
+A level that writes, granted at cluster scope, is bound as a RoleBinding in each grantable namespace, never cluster-wide, so it can't be granted while none is listed or selected.
+
+A grant that writes, or that crosses a sensitive namespace, is approved one at a time: no standing approval covers it, and a grant that writes must expire within `maxWriteHours`.
+The sensitive namespaces are sloppod's own (the runtime's and the sessions'), the LiteLLM operator's (`litellm.namespaces`) and the ToolHive servers' (`toolhive.namespaces`).
+A grant reaching one with rights that get around sloppod shows what they are, such as "can read sloppod's database password and master key" for Secrets in sloppod's namespace, and what a write there leaves behind once the grant ends.
+Nothing is refused for where it points: `read` on sloppod's namespace, to troubleshoot it, carries no warning.
+
+The chart gives the runtime:
+
+- `get`, `list`, `watch` and `bind` on the levels' ClusterRoles, by name;
+- create and delete on `rolebindings` in each listed namespace, or cluster-wide with a selector or cluster scope (with `list` and `watch` on namespaces for a selector), and on `clusterrolebindings` with cluster scope;
+- create and delete on `serviceaccounts`, and create on `serviceaccounts/token`, in its own namespace, where each session with a grant gets a ServiceAccount, `sloppod-session-<id>`.
+
+A ValidatingAdmissionPolicy (Kubernetes 1.30 or later) limits the bindings the runtime's ServiceAccount writes to the listed levels and the sessions' ServiceAccounts.
+That keeps it to the list even if it's compromised.
+
+While a session holds a live grant, Cilium redirects its connections to the API server (`kube-apiserver`, ports 443 and 6443) to its kube listener, and the authorizer allows a request only when one of its grants covers it, putting a short-lived token for its ServiceAccount in place of the placeholder its kubeconfig holds.
+Revoking a grant, or its expiry, refuses the session's new requests under it at once, and cuts its access in order: the policy stops redirecting to the API server, the listener is deleted two seconds later, then the stale bindings go, and the policy redirects again to a new listener for the grants left.
+Access through those grants pauses for the cut, and the authorizer refuses all of the session's requests meanwhile.
+The listener written for the grants left has a name of its own (`sloppod-kube-<session>-<epoch>`, the epoch moving on with each cut).
+An `exec`, `attach`, port-forward, proxy, watch or followed log (`kubectl logs -f`) already open isn't ended by the cut: Envoy keeps the connections a listener accepted when the listener goes.
+Each ends within `kube.maxStreamSeconds` (10 minutes by default) of when it opened, and opened again it's checked against the grants left; kubectl opens a watch again by itself.
+The listener tells a stream by its path or its `watch` or `follow` parameter as sent, so the authorizer refuses a request whose query names a parameter percent-encoded, which the API server would decode.
+Every session finds `~/.kube/config` written for it, with a placeholder token, and while it holds a grant, kubectl in mise's global config for `mise install`.
+A sub-session never inherits its parent's grants of `kube`: it asks for its own.
+Narrowing a grant isn't offered; revoke it and grant the narrower one.
+
+Take scope away in stages.
+A grant whose level now binds a different ClusterRole, or whose namespace is no longer listed (with `namespaces`) or matched (the runtime watches the selector's namespaces), or that is at cluster scope once `cluster` is off, stops counting at once and is revoked, and the authorizer refuses the session's requests until its bindings are gone.
+The runtime deletes those bindings with the RBAC the chart gives it for that scope, so revoke the grants (or let them run out) and wait for their RoleBindings and ClusterRoleBindings (labelled `sloppod.dev/grant`) to go before you remove a namespace, turn `cluster` off, or turn `kube` off altogether.
+With `kube` off, the runtime no longer touches RBAC: it logs a warning at startup if sessions still hold grants or bindings, and what's left (labelled `sloppod.dev/session`) is yours to delete.
 
 ## Work graphs' Inbox
 

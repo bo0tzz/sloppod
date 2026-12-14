@@ -1039,4 +1039,62 @@ mod tests {
         );
         assert_eq!(crate::grants::describe(&grants[2]), "Production logs");
     }
+
+    /// Whatever credential a session's request to an MCP server carries, the server never sees it: not the pod's token,
+    /// and not a Kubernetes API token for the session's ServiceAccount (ADR 11, 2026-12-10), which only the kube
+    /// listener attaches on its way to the API server and which never enters the pod.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_session_s_credentials_never_reach_an_mcp_server(db: sqlx::PgPool) {
+        use base64::Engine;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let kept = seen.clone();
+        let app = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+            kept.lock()
+                .unwrap()
+                .extend(headers.keys().map(|n| n.to_string()));
+            async { "ok" }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        let credentials = crate::credentials::Credentials::new(
+            db,
+            sloppod_base::vault::Vault::from_base64(&key).unwrap(),
+        )
+        .await
+        .unwrap();
+        let (parts, _) = axum::http::Request::builder()
+            .method("POST")
+            .uri("/servers/logs/mcp")
+            .header(
+                "authorization",
+                "Bearer eyJhbGciOiJSUzI1NiJ9.kube-api-token",
+            )
+            .header("cookie", "a=b")
+            .header("x-kept", "1")
+            .body(())
+            .unwrap()
+            .into_parts();
+        let reach = crate::proxy::Reach::local(std::time::Duration::from_secs(5));
+        let body = axum::body::Bytes::new();
+        let response = Outgoing {
+            reach: &reach,
+            credentials: &credentials,
+            identity: &[],
+            parts: &parts,
+            url: &url,
+            body: &body,
+        }
+        .send(Vec::new())
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let seen = seen.lock().unwrap();
+        assert!(seen.contains(&"x-kept".to_owned()), "{seen:?}");
+        assert!(
+            !seen.iter().any(|h| h == "authorization" || h == "cookie"),
+            "{seen:?}"
+        );
+    }
 }

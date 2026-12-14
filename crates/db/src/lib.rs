@@ -15,6 +15,7 @@ pub mod executions;
 pub mod fanout;
 pub mod history;
 pub mod jobs;
+pub mod kube;
 pub mod notices;
 pub mod outbox;
 pub mod owners;

@@ -25,6 +25,9 @@ done
 docker exec "$name-control-plane" sh -c 'mkdir -p /var/local/sloppod/tool-store /var/local/sloppod/tool-store-cache && chown 1000:1000 /var/local/sloppod/tool-store /var/local/sloppod/tool-store-cache'
 kubectl --context "$ctx" apply -f "$here/tool-store.yaml"
 
+# The namespace dev/values.yaml offers to `kube` grants: the chart binds the runtime a Role in it.
+kubectl --context "$ctx" create namespace e2e-kube --dry-run=client -o yaml | kubectl --context "$ctx" apply -f - >/dev/null
+
 helm upgrade --install sloppod "$root/charts/sloppod" --kube-context "$ctx" -n sloppod \
   -f "$here/values.yaml" ${SLOPPOD_DEV_VALUES:+-f "$SLOPPOD_DEV_VALUES"} --wait --timeout 5m
 kubectl --context "$ctx" -n sloppod rollout restart deploy/sloppod

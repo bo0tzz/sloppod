@@ -91,10 +91,12 @@
   let error = $state<string | null>(null);
 
   const narrowable = (grant: Grant) => grant.capability === 'repo' && grant.params.access === 'rw';
+  /** A `kube` grant that writes always runs out (ADR 2). */
+  const expiryRequired = (grant: Grant) => grant.capability === 'kube' && grant.params.writes !== false;
   /** The changes a grant's menu offers: when it runs out, and for a repository that can push, to read only. */
   const changes = (grant: Grant): MenuItems => [
     ...runsOut
-      .filter((choice) => choice.value !== 'never' || grant.expires_at)
+      .filter((choice) => choice.value !== 'never' || (grant.expires_at && !expiryRequired(grant)))
       .map((choice) => ({
         title: choice.value === 'never' ? 'Never runs out' : `Runs out ${choice.label.toLowerCase()}`,
         icon: mdiClockOutline,

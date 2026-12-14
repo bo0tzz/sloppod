@@ -483,6 +483,7 @@ async fn launch_for(
         wait_for: wait_for(context),
         skills,
         git_identities,
+        kube: crate::kube::config_for(state, session.id).await,
     };
     Ok((launch, agent, identities_owed))
 }
