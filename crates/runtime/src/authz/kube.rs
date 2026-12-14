@@ -47,8 +47,8 @@ pub fn judge(
     if state.teardown {
         return Err(refused(
             503,
-            "this session's Kubernetes access is being changed; streams that were open were stopped. Try again in a \
-             few seconds.",
+            "this session's Kubernetes access is being changed, and new requests are refused meanwhile; streams already \
+             open run on until their time limit. Try again in a few seconds.",
         ));
     }
     // Each with the rules it was approved under, as read once: the same snapshot judges the request below.

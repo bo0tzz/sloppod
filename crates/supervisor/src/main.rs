@@ -603,6 +603,10 @@ async fn run(
                             if let Err(e) = kube::write_kubeconfig(&home(args), config.as_ref(), &kube_ca(args)) {
                                 tracing::warn!(error = %e, "writing the kubeconfig");
                             }
+                            let namespace = config.as_ref().and_then(|c| c.namespace.as_deref());
+                            if let Err(e) = kube::write_in_cluster_namespace(Path::new(kube::IN_CLUSTER), namespace) {
+                                tracing::warn!(error = %e, "writing the in-cluster namespace");
+                            }
                         }
                         Ok(ToSupervisor::GitIdentities(identities)) => match &a.git_identities {
                             Some(keeper) => {

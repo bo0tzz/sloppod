@@ -830,8 +830,9 @@ const KUBE_SHARED: &str = "sloppod-kube";
 const KUBE_CERT: &str = "sloppod-kube-cert";
 
 /// The API server's paths that open a stream which runs as long as its client wants: `exec`, `attach`, port-forward and
-/// proxying, to pods, services and nodes.
-const STREAMING_PATHS: &str = "^/api/v1/(namespaces/[^/]+/)?(pods|services|nodes)/[^/]+/(exec|attach|portforward|proxy)(/.*)?$";
+/// proxying, to pods, services and nodes, and the legacy `watch/` and `proxy/` paths. Envoy matches the path without
+/// its query.
+const STREAMING_PATHS: &str = "^(/api/v1/(namespaces/[^/]+/)?(pods|services|nodes)/[^/]+/(exec|attach|portforward|proxy)(/.*)?|/(api/[^/]+|apis/[^/]+/[^/]+)/(watch|proxy)/.*)$";
 
 /// The name the API server's certificate is checked for, and the SNI it's sent.
 const KUBE_SERVER_NAME: &str = "kubernetes.default.svc";
@@ -1419,12 +1420,18 @@ mod tests {
             "/api/v1/namespaces/a/pods/p/portforward",
             "/api/v1/namespaces/a/services/s/proxy/x/y",
             "/api/v1/nodes/n/proxy",
+            "/api/v1/watch/namespaces/a/pods",
+            "/api/v1/watch/pods",
+            "/apis/apps/v1/watch/namespaces/a/deployments/d",
+            "/api/v1/proxy/namespaces/a/pods/p/x",
         ] {
             assert!(paths.is_match(path), "{path}");
         }
         for path in [
             "/api/v1/namespaces/a/pods/p",
             "/api/v1/namespaces/a/pods/p/log",
+            "/api/v1/namespaces/watch/pods",
+            "/apis/apps/v1/namespaces/a/deployments",
         ] {
             assert!(!paths.is_match(path), "{path}");
         }

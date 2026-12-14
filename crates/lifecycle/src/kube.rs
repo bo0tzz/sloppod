@@ -1,8 +1,9 @@
 //! Sessions' `kube` grants made real in RBAC (ADR 11, 2026-12-10): a ServiceAccount per session in sloppod's namespace,
 //! and a RoleBinding (or ClusterRoleBinding) of each grant's level to it. Reconciled against the live grants under the
 //! session's egress lock, at startup and on every grant change. Losing access tears the session's kube listener down
-//! first, so streams already open stop, then deletes the bindings that no longer hold; the listener is written again
-//! for the grants left as the egress lands.
+//! first, so no new request goes through it, then deletes the bindings that no longer hold; the listener is written
+//! again for the grants left as the egress lands. Streams already open aren't ended by that: they end within the
+//! listener's stream cap (`kube.maxStreamSeconds`, ADR 11).
 
 use k8s_openapi::api::core::v1::ServiceAccount;
 use k8s_openapi::api::rbac::v1::{ClusterRoleBinding, RoleBinding, RoleRef, Subject};
@@ -142,7 +143,7 @@ pub async fn reconcile(
         tracing::info!(session = %id, stale = stale.len(), tearing, "cutting a session's Kubernetes access");
         records::start_teardown(&state.db, id).await?;
         records::next_listener(&state.db, id).await?;
-        // The listener first: deleting it is what stops a watch, exec or port-forward that's open.
+        // The listener first, so no new request goes through it; streams already open end within its stream cap.
         state
             .enforcer
             .cut_kube(&id_text)

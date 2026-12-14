@@ -235,6 +235,9 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   `20261209143429_branch_grants` (#771) renamed owners' `branch` capabilities and made `branch` a built-in name.
   The previous release still has the renamed definitions.
   A grant of the new built-in `branch` finds no definition of that name there (not tried).
+  `20261214032141_kube_builtin` does the same for `kube`: an owner's own capability named `kube` becomes `kube-<the start of its id>`, with its grants, grant requests, their standing approvals and autopilot's starting grants, and leftover standing approvals and grants of `kube` that no definition owns are deleted.
+  A rollback keeps the new names, which the previous release reads as the owner's own capabilities, and the deleted rows stay gone.
+  A grant of the built-in `kube` finds no definition of that name there: its RoleBindings stay until the release is rolled forward again, but its session loses the API server once the previous release rewrites its policy without the redirect (not tried).
 - **Rows the newer release wrote.**
   Enum-like columns are text.
   Since the release that added `db::Readable`, the runtime reads values it doesn't know in them like this:

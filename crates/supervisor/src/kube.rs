@@ -106,6 +106,14 @@ pub fn write_in_cluster(dir: &Path, ca_pem: &str, namespace: Option<&str>) -> an
     }
     std::fs::write(dir.join("ca.crt"), ca_pem)?;
     std::fs::write(dir.join("token"), PLACEHOLDER)?;
+    write_in_cluster_namespace(dir, namespace)
+}
+
+/// The in-cluster namespace file, rewritten as the session's grants change: the first grant's namespace, or `default`.
+pub fn write_in_cluster_namespace(dir: &Path, namespace: Option<&str>) -> anyhow::Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
     std::fs::write(dir.join("namespace"), namespace.unwrap_or("default"))?;
     Ok(())
 }
@@ -199,6 +207,20 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.join("token")).unwrap(),
             PLACEHOLDER
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("namespace")).unwrap(),
+            "default"
+        );
+        write_in_cluster_namespace(&dir, Some("app")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("namespace")).unwrap(),
+            "app"
+        );
+        write_in_cluster_namespace(&dir, None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("namespace")).unwrap(),
+            "default"
         );
         std::fs::remove_dir_all(&home).unwrap();
     }
