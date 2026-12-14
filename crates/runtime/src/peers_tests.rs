@@ -29,6 +29,7 @@ async fn replica(db: &PgPool, ca: &sloppod_enforcer::tls::Ca, ip: &str, port: u1
     let id = Uuid::now_v7();
     let ip: IpAddr = ip.parse().unwrap();
     replicas::register(db, id, Some(ip)).await.unwrap();
+    replicas::accept_links(db, id).await.unwrap();
     let hub = Arc::new(Hub::new(Arc::new(sloppod_db::store::PgStore(db.clone()))));
     hub.set_replica(id);
     let tls = Tls::new(ca).unwrap();

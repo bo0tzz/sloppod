@@ -358,10 +358,14 @@ The chart rolls its replicas, so the next one is up before this one stops, and w
 
 **What else a stopping runtime does (ADR 38, "Deploys").**
 On `SIGTERM` a replica drains: its readiness probe (`/readyz`; liveness stays on `/healthz`) fails, and it marks itself `draining`, so it takes no session, job or row on.
+Just before it marks itself, it starts ending no more waits, and lets those it is ending finish (for up to 5 seconds), so it can still claim a session no replica owns to tell it that its wait fired.
+A webhook delivery that reaches it after that still ends the waits it fires, and another replica tells their sessions within a minute or so.
 It stops its job runs and the background work it claimed rows for, and waits up to 20 seconds for them.
 Once they have all stopped, and its gauges' reporting with them, it lets their leases and claims go, so the other replicas take them over at once.
 If any is still going after the wait, it keeps every lease and claim and doesn't delete its replica row, so nothing taken over overlaps it: the other replicas take them over once its heartbeat lapses (20 seconds after it exits).
 It then hands each session it owns whose agent is up to the live replica that isn't draining and owns the fewest, quiet ones first, while its agent keeps running, mid-turn or not.
+A replica counts as one to hand sessions to only once it has bound the listener supervisors link to (a starting replica registers before that).
+One whose row was forgotten writes it again as no such target, and becomes one again only if it isn't draining.
 Its supervisor is sent there first (`Redirect`): it stops reading the agent and ends the link, so what it sent before is recorded by the old owner, and what the agent says after waits for the new one.
 The old owner sends nothing on the link after the `Redirect`.
 A queued message it would have sent as the next turn goes back to the queue, and the new owner sends it once its link is up.

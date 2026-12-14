@@ -735,6 +735,8 @@ async fn main() -> anyhow::Result<()> {
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     let sessions_listener = tokio::net::TcpListener::bind(config.sessions_listen).await?;
+    // Only now may draining replicas hand it sessions (ADR 38, "Deploys"): their supervisors can link here.
+    replicas::listening(&state.db, state.replica, &state.hub).await;
     // Preview hosts on a port of their own (ADR 34), only when there's a domain for them.
     let previews = match &config.preview_domain {
         Some(domain) => {
@@ -792,9 +794,9 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The readiness probe: failed once the replica drains (ADR 38, "Deploys"), so the Service sends it nothing new.
+/// The readiness probe: failed once the replica starts to stop (ADR 38, "Deploys"), so the Service sends it nothing new.
 async fn ready(state: axum::extract::State<AppState>) -> axum::http::StatusCode {
-    if state.hub.draining() {
+    if state.hub.stopping() {
         axum::http::StatusCode::SERVICE_UNAVAILABLE
     } else {
         axum::http::StatusCode::OK
@@ -903,7 +905,7 @@ async fn stopping(state: &AppState, embedding: Embedding) -> bool {
     let held = state.clone();
     let handoff = tokio::spawn(async move {
         let (state, db, replica) = (&held, &held.db, held.replica);
-        replicas::start_draining(&state.hub).await;
+        replicas::start_draining(&state.hub, db, replica).await;
         let marked = replicas::drain(db.clone(), replica).await;
         // Before any lease goes: the replica that takes the gauges over reports them from then on.
         let gauges = metrics::stop_reporting(Duration::from_secs(5)).await;

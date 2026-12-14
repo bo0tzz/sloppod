@@ -895,7 +895,7 @@ async fn run_one(state: &AppState, wait: WaitRow) {
         }
     };
     // A draining replica leaves the wait to another's check (ADR 38).
-    let Some(_working) = sloppod_db::claims::working(state.replica) else {
+    let Some(_ending) = super::ending(&state.hub, state.replica) else {
         return;
     };
     match waits::end(
