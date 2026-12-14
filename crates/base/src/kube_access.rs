@@ -632,12 +632,40 @@ impl KubeAccess {
         Ok(namespaces.into_iter().collect())
     }
 
-    /// Whether `level`'s rules as they are now are the ones `params` were approved under.
-    /// and whether the deployment still offers what they reach: the level as the same ClusterRole, `cluster` scope, and
-    /// the namespaces where they're listed outright (a selector's are read when a grant is checked, not here).
-    pub fn as_approved(&self, params: &Value) -> bool {
+    /// The rules `params` were approved under, if they're the level's rules as last read and the deployment still
+    /// offers what they reach: the level as the same ClusterRole, `cluster` scope, and the namespaces where they're
+    /// listed outright (a selector's are read when a grant is checked, not here). One snapshot, so what's checked
+    /// against a request is what was checked against the approval.
+    pub fn approved_rules(&self, params: &Value) -> Option<LevelRules> {
         let level = params["level"].as_str().unwrap_or_default();
-        let rules_held = matches!(self.level(level), Some(Ok(rules)) if Some(rules.hash.as_str()) == params["rules_hash"].as_str());
+        if !self.scope_held(params) {
+            return None;
+        }
+        match self.level(level) {
+            Some(Ok(rules)) if Some(rules.hash.as_str()) == params["rules_hash"].as_str() => {
+                Some(rules)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `params` are still as approved ([`Self::approved_rules`]).
+    pub fn as_approved(&self, params: &Value) -> bool {
+        self.approved_rules(params).is_some()
+    }
+
+    /// Whether `params` are known to be no longer as approved: their level's rules were read and differ, or the
+    /// deployment withdrew their level or scope. Not while the level's rules haven't been read (at startup, say),
+    /// which only keeps the grant from counting until they are. Such a grant is revoked, so restoring the old rules
+    /// or scope doesn't bring it back without another approval (ADR 2).
+    pub fn changed(&self, params: &Value) -> bool {
+        let level = params["level"].as_str().unwrap_or_default();
+        !self.scope_held(params)
+            || matches!(self.level(level), Some(Ok(rules)) if Some(rules.hash.as_str()) != params["rules_hash"].as_str())
+    }
+
+    fn scope_held(&self, params: &Value) -> bool {
+        let level = params["level"].as_str().unwrap_or_default();
         let role_held = self.settings.cluster_role(level) == params["cluster_role"].as_str();
         let cluster_held = params["cluster"] != true || self.settings.cluster;
         let namespaces_held = self.settings.namespace_selector.is_some()
@@ -647,7 +675,7 @@ impl KubeAccess {
                         .is_some_and(|ns| self.settings.namespaces.iter().any(|n| n == ns))
                 })
             });
-        rules_held && role_held && cluster_held && namespaces_held
+        role_held && cluster_held && namespaces_held
     }
 
     /// The `kube` grant `params` ask for, checked and as it's stored (ADR 2): `{level, namespaces: [...]}` or `{level,
@@ -1442,6 +1470,15 @@ mod tests {
                 .contains("isn't there")
         );
         assert!(!access.as_approved(&read.grant.params));
+        // Unread, it only doesn't count; read and different, it's changed, and revoked rather than waiting for the
+        // old rules to come back.
+        assert!(!access.changed(&read.grant.params));
+        access.set_level(
+            "read",
+            Some(&json!({"rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get"]}]})),
+        );
+        assert!(access.changed(&read.grant.params));
+        assert!(!access.changed(&write.grant.params));
     }
 
     #[tokio::test]

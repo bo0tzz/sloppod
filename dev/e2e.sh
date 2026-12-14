@@ -259,6 +259,13 @@ setsid nohup ./kubectl -n e2e-kube port-forward pod/e2e-target 18999:8080 >kube-
 sleep 5; [ -s kube-exec.log ] && echo exec-"ticking"; curl -sS --max-time 5 localhost:18999; echo'
 session_until "$kube_streams" 'e2e-pong' 1 && grep -q 'exec-ticking' <<<"$out" ||
   fail "the exec didn't print, or nothing came through the port-forward"
+# The watch delivers a change while the grant holds, so its staying put after the revocation means something.
+kube_watched='cd ~; echo "watch-lines=$(wc -l <kube-get.log)"'
+session_until "$kube_watched" 'watch-lines=[0-9]' 1 || fail "the watch's output couldn't be read"
+before=$(grep -o 'watch-lines=[0-9]*' <<<"$out" | cut -d= -f2)
+kn label pod e2e-target e2e-live=1 --overwrite >/dev/null
+session_until "cd ~; [ \$(wc -l <kube-get.log) -gt $before ] && echo watch-\"grew\"" 'watch-grew' 5 ||
+  fail "a change to the pod didn't reach the open watch"
 curl -fsS -X DELETE "$api/sessions/$id/grants/$kube" >/dev/null
 kube_stalled='cd ~; a=$(wc -l <kube-exec.log); sleep 3; b=$(wc -l <kube-exec.log); [ "$a" = "$b" ] && echo exec-"stalled"
 curl -sS --max-time 3 localhost:18999 >/dev/null 2>&1 || echo forward-"stopped"; echo "watch-lines=$(wc -l <kube-get.log)"'

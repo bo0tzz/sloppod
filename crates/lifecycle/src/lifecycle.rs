@@ -341,7 +341,7 @@ pub fn owner_hosts_changed(state: &AppState, owner: &str) {
 /// the write's turn comes (ADR 11). Says whether it did: a session that isn't acting gets none. Run when its pod is
 /// placed, and again when its grants or its owner's hosts change or the user sends it a link to a new host.
 pub async fn apply_egress(state: &AppState, id: Uuid) -> anyhow::Result<bool> {
-    state
+    let (applied, revoked) = state
         .hub
         .with_egress(id, |session| async move {
             // Its RBAC bindings follow its grants whether it's acting or not, under the same lock as its egress:
@@ -369,9 +369,18 @@ pub async fn apply_egress(state: &AppState, id: Uuid) -> anyhow::Result<bool> {
                 // Its kube listener is written again for the grants left, if any are, or isn't needed.
                 crate::kube::finish(state, id).await?;
             }
-            Ok(applied)
+            Ok::<_, anyhow::Error>((applied, kube.revoked))
         })
-        .await
+        .await?;
+    // Told once its lock is let go: following them takes the lock again.
+    for grant in revoked {
+        let what = format!(
+            "this session's grant was revoked, since the deployment changed what it allows; ask again if you still need it: {}",
+            crate::grants::describe(&grant)
+        );
+        grants_changed(state, id, &what).await;
+    }
+    Ok(applied)
 }
 
 /// After a session's grants changed (`what`, for the agent): its egress policy follows them, its agent and UIs are

@@ -581,7 +581,7 @@ kube:
 
 A level can't be an aggregated ClusterRole (one with an `aggregationRule`), since its rules change whenever something installs: the runtime refuses one.
 The runtime reads whether a level writes from its rules: any verb but `get`, `list` and `watch`, and any verb on `pods/exec`, `pods/attach`, `pods/portforward` or a `proxy` subresource.
-It watches the levels' ClusterRoles, and editing one suspends the live grants of it, which takes their access away until they're approved again.
+It watches the levels' ClusterRoles, and editing one revokes the live grants of it, so the sessions that held them ask again; putting the old rules back doesn't restore them.
 A level that writes, granted at cluster scope, is bound as a RoleBinding in each grantable namespace, never cluster-wide.
 
 A grant that writes, or that crosses a sensitive namespace, is approved one at a time: no standing approval covers it, and a grant that writes must expire within `maxWriteHours`.
@@ -600,13 +600,13 @@ That keeps it to the list even if it's compromised.
 
 While a session holds a live grant, Cilium redirects its connections to the API server (`kube-apiserver`, ports 443 and 6443) to its kube listener, and the authorizer allows a request only when one of its grants covers it, putting a short-lived token for its ServiceAccount in place of the placeholder its kubeconfig holds.
 Revoking a grant, or its expiry, deletes the listener first, which stops open watches, `exec` and port-forwards (they stall rather than fail), then the bindings; meanwhile the authorizer refuses all of the session's requests.
-The listener written for the grants left has a name of its own, so nothing opened before goes on through it.
+The listener written for the grants left has a name of its own (`sloppod-kube-<session>-<epoch>`, the epoch moving on with each cut), so nothing opened before goes on through it.
 Every session finds `~/.kube/config` written for it, with a placeholder token, and while it holds a grant, kubectl in mise's global config for `mise install`.
 A sub-session never inherits its parent's grants of `kube`: it asks for its own.
 Narrowing a grant isn't offered; revoke it and grant the narrower one.
 
 Take scope away in stages.
-A grant whose level now binds a different ClusterRole, or whose namespace is no longer listed (with `namespaces`), or that is at cluster scope once `cluster` is off, stops counting at once, and the authorizer refuses the session's requests until its bindings are gone.
+A grant whose level now binds a different ClusterRole, or whose namespace is no longer listed (with `namespaces`), or that is at cluster scope once `cluster` is off, stops counting at once and is revoked, and the authorizer refuses the session's requests until its bindings are gone.
 The runtime deletes those bindings with the RBAC the chart gives it for that scope, so revoke the grants (or let them run out) and wait for their RoleBindings and ClusterRoleBindings (labelled `sloppod.dev/grant`) to go before you remove a namespace, turn `cluster` off, or turn `kube` off altogether.
 With `kube` off, the runtime no longer touches RBAC: it logs a warning at startup if sessions still hold grants or bindings, and what's left (labelled `sloppod.dev/session`) is yours to delete.
 

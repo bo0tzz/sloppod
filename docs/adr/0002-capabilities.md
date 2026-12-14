@@ -221,3 +221,5 @@ How it's enforced, through a listener of the session's own with no token in the 
   Image builds ([#37](https://github.com/bo0tzz/sloppod/issues/37)) can then run a builder there.
 - **The session's ServiceAccount may become its identity to ToolHive too** (the 2026-12-05 note above): it gives each session a distinct `sub`, where the pod's shared ServiceAccount doesn't.
   That's for #196 to decide; this capability only makes it exist.
+
+2026-12-14: a `kube` grant is approved for its level's rules as they were read then (`rules_hash`) and for the scope the deployment offered (the level's ClusterRole, `cluster`, the namespaces listed). When the runtime reads that the level's rules changed, or the deployment stops offering the scope, the grant stops counting at once and is revoked, and the session is told to ask again: putting the old rules or scope back doesn't bring it back, since what was approved was a moment's rules. While the rules haven't been read (as the runtime starts) the grant only doesn't count. A sub-session never inherits `kube`; it asks for its own.

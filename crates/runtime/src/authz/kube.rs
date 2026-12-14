@@ -51,15 +51,17 @@ pub fn judge(
              few seconds.",
         ));
     }
-    let live: Vec<&sloppod_db::kube::KubeGrant> = state
+    // Each with the rules it was approved under, as read once: the same snapshot judges the request below.
+    let live: Vec<(&sloppod_db::kube::KubeGrant, kube_access::LevelRules)> = state
         .grants
         .iter()
-        .filter(|g| g.expires_at.is_none_or(|at| at > now) && access.as_approved(&g.params))
+        .filter(|g| g.expires_at.is_none_or(|at| at > now))
+        .filter_map(|g| access.approved_rules(&g.params).map(|rules| (g, rules)))
         .collect();
     // A binding left for a grant that ran out, was revoked or narrowed, or whose level changed: its RBAC still holds
     // until it's deleted, so nothing goes out meanwhile.
     let stale = state.bindings.iter().any(|binding| {
-        !live.iter().any(|g| {
+        !live.iter().any(|(g, _)| {
             g.id == binding.grant_id && kube_access::params_hash(&g.params) == binding.params_hash
         })
     });
@@ -86,9 +88,8 @@ pub fn judge(
             ),
         )),
         Request::Resource(request) => {
-            let covered = live.iter().any(|grant| {
-                let level = grant.params["level"].as_str().unwrap_or_default();
-                matches!(access.level(level), Some(Ok(rules)) if kube_access::grant_covers(&grant.params, &rules.rules, &request))
+            let covered = live.iter().any(|(grant, rules)| {
+                kube_access::grant_covers(&grant.params, &rules.rules, &request)
             });
             if covered {
                 Ok(())

@@ -132,6 +132,27 @@ pub async fn start_teardown(db: &PgPool, session: Uuid) -> sqlx::Result<()> {
     Ok(())
 }
 
+/// Moves the session on to a kube listener it never had, as its access is cut.
+pub async fn next_listener(db: &PgPool, session: Uuid) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "insert into kube_listeners (session_id, epoch) values ($1, 1) \
+         on conflict (session_id) do update set epoch = kube_listeners.epoch + 1 returning epoch",
+    )
+    .bind(session)
+    .fetch_one(db)
+    .await
+}
+
+/// The session's kube listener now: 0 until its access is first cut.
+pub async fn listener(db: &PgPool, session: Uuid) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "select coalesce((select epoch from kube_listeners where session_id = $1), 0)",
+    )
+    .bind(session)
+    .fetch_one(db)
+    .await
+}
+
 pub async fn end_teardown(db: &PgPool, session: Uuid) -> sqlx::Result<()> {
     sqlx::query("delete from kube_teardowns where session_id = $1")
         .bind(session)

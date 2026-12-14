@@ -56,9 +56,12 @@ pub struct Reconciled {
     pub live: bool,
     /// Its access was cut, so its listener was deleted and has to be written again.
     pub cut: bool,
-    /// Names its kube listener: a digest of the bindings it holds, so a listener for what it holds now is a new one, and
-    /// nothing opened under its access before goes on through it (ADR 11).
+    /// Names its kube listener: moved on each time its access is cut, so the listener for what it holds now is one it
+    /// never had, and nothing opened under its access before goes on through it (ADR 11).
     pub epoch: String,
+    /// Grants it held that no longer stand as approved (their level's rules or scope changed), revoked here, for its
+    /// agent and UIs to be told once its egress lock is let go.
+    pub revoked: Vec<sloppod_contracts::Grant>,
 }
 
 /// Brings a session's ServiceAccount and bindings in line with its live grants: those of `session` as read under its
@@ -78,6 +81,7 @@ pub async fn reconcile(
             live: false,
             cut: false,
             epoch: String::new(),
+            revoked: Vec::new(),
         });
     }
     let id_text = id.to_string();
@@ -87,6 +91,20 @@ pub async fn reconcile(
         }
         _ => Vec::new(),
     };
+    // A grant whose level's rules or scope are known to have changed is revoked rather than left suspended, so putting
+    // them back doesn't bring it back without another approval (ADR 2).
+    let mut revoked = Vec::new();
+    let mut kept = Vec::new();
+    for grant in grants {
+        if state.kube_access.changed(&grant.params) {
+            if let Some(gone) = db::revoke_grant(&state.db, id, grant.id).await? {
+                revoked.push(gone);
+            }
+        } else {
+            kept.push(grant);
+        }
+    }
+    let grants = kept;
     let wanted = desired(&state.kube_access, &grants);
     let recorded = records::bindings(&state.db, id).await?;
     let tearing = records::in_teardown(&state.db, id).await?;
@@ -95,6 +113,7 @@ pub async fn reconcile(
             live: false,
             cut: false,
             epoch: String::new(),
+            revoked,
         });
     }
     let stale: Vec<&KubeBinding> = recorded
@@ -104,6 +123,7 @@ pub async fn reconcile(
     let cut = !stale.is_empty() || tearing;
     if cut {
         records::start_teardown(&state.db, id).await?;
+        records::next_listener(&state.db, id).await?;
         // The listener first: deleting it is what stops a watch, exec or port-forward that's open.
         state
             .enforcer
@@ -141,28 +161,9 @@ pub async fn reconcile(
     Ok(Reconciled {
         live: !wanted.is_empty(),
         cut,
-        epoch: epoch(&wanted),
+        epoch: records::listener(&state.db, id).await?.to_string(),
+        revoked,
     })
-}
-
-/// A short digest of the bindings a session holds, which names its kube listener.
-fn epoch(wanted: &[(KubeBinding, String)]) -> String {
-    let mut held: Vec<String> = wanted
-        .iter()
-        .map(|(b, _)| {
-            format!(
-                "{}/{}/{}/{}",
-                b.grant_id, b.kind, b.namespace, b.params_hash
-            )
-        })
-        .collect();
-    held.sort();
-    use sha2::Digest;
-    sha2::Sha256::digest(held.join("\n").as_bytes())
-        .iter()
-        .take(6)
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 /// Clears a session's teardown once its listener is written again for the grants left, or isn't needed.

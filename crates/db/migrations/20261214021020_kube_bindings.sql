@@ -23,3 +23,10 @@ create table kube_teardowns (
     session_id uuid primary key references sessions on delete cascade,
     started_at timestamptz not null default now()
 );
+
+-- Which kube listener a session has: advanced each time its access is cut, so the listener written for the grants
+-- left has a name it never had, and a stream opened before can't go on through it.
+create table kube_listeners (
+    session_id uuid primary key references sessions on delete cascade,
+    epoch bigint not null default 0
+);
