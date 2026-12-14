@@ -1166,6 +1166,50 @@ impl Silence {
     }
 }
 
+/// Says on a turn's trace how it ended.
+fn trace_end(
+    trace: &mut crate::traces::Turn,
+    result: &Result<Value, RpcError>,
+    end: &TurnEnd,
+    forced: bool,
+) {
+    match end {
+        _ if matches!(result, Err(e) if e.is_disconnected()) => trace.end("disconnected", None),
+        TurnEnd::Ended if forced => trace.end("force_settled", None),
+        TurnEnd::Ended => trace.end("ended", None),
+        TurnEnd::Cancelled => trace.end("cancelled", None),
+        TurnEnd::Limited => trace.end("limited", None),
+        TurnEnd::Failed(error) => trace.end("failed", Some(error)),
+    }
+}
+
+/// Whether an update shows the agent at work, rather than its bookkeeping (its commands, mode, title or usage).
+fn works(update: &Value) -> bool {
+    matches!(
+        update["sessionUpdate"].as_str(),
+        Some(
+            "user_message_chunk"
+                | "agent_message_chunk"
+                | "agent_thought_chunk"
+                | "tool_call"
+                | "tool_call_update"
+                | "plan"
+                | "compaction_update"
+        )
+    )
+}
+
+/// What started the work a result ends, as Claude Code tells it (`_claude/origin`): e.g. `task-notification`, or
+/// `task-notification/scheduled-trigger` for one that delivers a prompt.
+fn origin(update: &Value) -> Option<String> {
+    let origin = &update["_meta"]["_claude/origin"];
+    let kind = origin["kind"].as_str()?;
+    Some(match origin["subkind"].as_str() {
+        Some(subkind) => format!("{kind}/{subkind}"),
+        None => kind.to_owned(),
+    })
+}
+
 /// Whether this replica acts as an owner of sessions (ADR 38): not while it has stepped down, until it writes its
 /// heartbeat again.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -2501,6 +2545,8 @@ impl Hub {
         }
         self.unloaded.lock().expect("hub lock").insert(id);
         live.events.lock().expect("hub lock").take();
+        // The agent's work from here is the next owner's to see.
+        self.traces().agent_idle(id, "handed_off", None);
     }
 
     /// The sessions that changed, as they do, whoever owns them.
@@ -2947,6 +2993,7 @@ impl Hub {
             state.turn_running = false;
             *live.commands.lock().expect("hub lock") = None;
             live.end_work(&mut state);
+            self.traces().agent_idle(id, "disconnected", None);
             // Tasks of an agent whose pod restarted never report their end.
             state.background = Background::default();
             // The new link reports the requests the agent still has open, and they're asked again under it.
@@ -3184,7 +3231,8 @@ impl Hub {
             if let Some(request_id) = request["id"].as_i64() {
                 let reply = agent.adopt(request_id);
                 if request["method"] == "session/prompt" {
-                    turn = Some((request_id, reply));
+                    let stopped = request["params"]["_meta"]["traceparent"].as_str();
+                    turn = Some((request_id, reply, stopped.map(str::to_owned)));
                 } else if request["method"] == "_session/steering" {
                     let hub = self.clone();
                     let turning = Turning::new(self.live(id));
@@ -3226,7 +3274,7 @@ impl Hub {
                 )
                 .await
             }
-            Some((request, turn)) => {
+            Some((request, turn, stopped)) => {
                 {
                     let live = self.live(id);
                     let mut state = live.state.lock().await;
@@ -3274,18 +3322,23 @@ impl Hub {
                         tracing::error!(session = %id, error = %e, "setting phase");
                     }
                 }
+                // The turn's trace ended with the runtime or link that sent it; the rest of it is traced from here.
+                let mut trace = self.traces().resumed_turn(id, stopped.as_deref());
+                trace.send();
                 let (hub, agent) = (self.clone(), agent.clone());
                 let turning = Turning::new(self.live(id));
                 tokio::spawn(async move {
                     let _turning = turning;
                     // Unanswered, the link closed: the turn goes on under the agent's next one, if any.
                     let Ok(result) = turn.await else {
+                        trace.end("disconnected", None);
                         return;
                     };
                     if let Err(e) = &result {
                         tracing::warn!(session = %id, error = %e, "adopted turn failed");
                     }
-                    let (end, _) = hub.turn_end_of(id, &agent, request, &result).await;
+                    let (end, forced) = hub.turn_end_of(id, &agent, request, &result).await;
+                    trace_end(&mut trace, &result, &end, forced);
                     hub.turn_finished(id, &agent, end).await;
                     hub.end_turn(id, &agent).await;
                 });
@@ -3953,6 +4006,7 @@ impl Hub {
             state.turn_running = false;
             *live.commands.lock().expect("hub lock") = None;
             live.end_work(&mut state);
+            self.traces().agent_idle(id, "disconnected", None);
             let resolved = take_agent_permissions(&mut state);
             live.sync_asks(&mut state);
             // After its requests are taken, so the phase goes out, and is stored, with them closed.
@@ -3991,6 +4045,13 @@ impl Hub {
             }
             self.heard_from_agent(id);
             state.background.note(&update, Instant::now());
+            if !state.turn_running {
+                if works(&update) {
+                    self.traces().agent_working(id);
+                } else if Silence::of(&update) == Silence::Starts {
+                    self.traces().agent_idle(id, "ended", origin(&update));
+                }
+            }
             match Silence::of(&update) {
                 // A stopped turn ends stopped: the result its Stop brings starts no silence.
                 Silence::Starts
@@ -4719,16 +4780,7 @@ impl Hub {
         #[cfg(test)]
         self.answer_gate.pass().await;
         let (end, forced) = self.turn_end_of(id, agent, request, &result).await;
-        match &end {
-            _ if matches!(&result, Err(e) if e.is_disconnected()) => {
-                trace.end("disconnected", None)
-            }
-            TurnEnd::Ended if forced => trace.end("force_settled", None),
-            TurnEnd::Ended => trace.end("ended", None),
-            TurnEnd::Cancelled => trace.end("cancelled", None),
-            TurnEnd::Limited => trace.end("limited", None),
-            TurnEnd::Failed(error) => trace.end("failed", Some(error)),
-        }
+        trace_end(&mut trace, &result, &end, forced);
         {
             let live = self.live(id);
             let mut state = live.state.lock().await;
@@ -6738,6 +6790,7 @@ impl Hub {
                 return Ok(false);
             }
             live.end_work(&mut state);
+            self.traces().agent_idle(id, "parked", None);
             (state.agent.take(), state.agent_session_id.take())
         };
         // Parked before the pod ends, so its supervisor's attempts to reconnect meanwhile are turned away. Unsaved, the
@@ -7296,6 +7349,7 @@ impl Hub {
             let mut state = live.state.lock().await;
             state.stopped = true;
             live.end_work(&mut state);
+            self.traces().agent_idle(id, "stopped", None);
             let queued = std::mem::take(&mut state.queue);
             state.in_flight.clear();
             self.save_queue(id, &state).await;
