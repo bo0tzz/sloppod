@@ -928,8 +928,10 @@ How long they're kept is VictoriaLogs' retention (`-retentionPeriod`, 7 days by 
 
 With a `traces` URL, the runtime traces each turn too, also as `sloppod-runtime`.
 A turn is a trace: a `sloppod.turn` span, ending with `sloppod.turn.end` (`ended`, `cancelled`, `limited`, `failed`, `disconnected`, `unsent`, or `stopped` for one still running when the runtime stopped), and under it `sloppod.prompt`, the agent working on the prompt.
+Both carry the attributes of the session they're of, as the spans about a session do (below): `sloppod.session.kind`, `sloppod.agent`, `sloppod.model`, `sloppod.work_items` and the rest, read as the turn starts.
 What the agent asks of the runtime meanwhile goes under that: `sloppod.proposal` for each proposal it makes, `sloppod.spawn` for each sub-session it starts, and `sloppod.inference` for each model request through `/inference`.
 So does `sloppod.authz.check` for an egress check the authorizer refused or took 100 ms or more over, with `sloppod.egress.decision`, `.decided_by` and `server.address`, the host; a turn's hundreds of quick allowed ones would bury the rest, and are in `sloppod.authz.duration` instead.
+So would the refusals that are expected, which are left out likewise unless slow: those a policy expects the agent to meet and get past (Claude Code's settings and `policy_limits` requests, which `sloppod.egress.denied` leaves out too), and those of a session that can't act any more, such as a Codex reviewer retrying until its turn ends after its review is in and the session deleted.
 Envoy spreads checks over the runtime's replicas, and only the one the session's agent is linked to knows its running turn: a check another replica answers is a trace of its own, found by its `sloppod.session.id`.
 Each proposal's review rounds are `sloppod.review_round` spans under its `sloppod.proposal`, written once the round has its verdict.
 A sub-session's turns, and a reviewer's, are traces of their own that link to the span they were started from.
@@ -968,6 +970,8 @@ These carry the attributes of the session they're about, as events do (`sloppod.
 An agent's own traces join through its requests.
 The runtime sends the prompt span's context as `_meta.traceparent` on `session/prompt`, where ACP reserves it, but Claude Code runs many turns in one process and only takes a parent from `TRACEPARENT` in its environment, at its start.
 Instead, it's set to send its context on its MCP and model requests (`CLAUDE_CODE_PROPAGATE_TRACEPARENT`), and the runtime's prompt span links to each of the agent's traces it sees there, and its proposal, spawn and inference spans link to the agent's span that asked.
+The authorizer reads it from each model request it allows or refuses (a request a `model-*` policy decides), so a turn that never calls sloppod's MCP links too; but only the replica the session's agent is linked to knows its running turn, so a model request another replica checks links nothing.
+A turn missing its link is found in the agent's own traces by `sloppod.session.id`, which every span it exports carries, and the turn's time.
 A model request through `/inference` goes on with the context of its `sloppod.inference` span in place of the agent's, so the spans of a LiteLLM with its [`otel` callback](https://docs.litellm.ai/docs/observability/opentelemetry_integration) land in the turn's trace.
 LiteLLM records prompts and responses on its spans by default; set `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=NO_CONTENT` to keep them out.
 

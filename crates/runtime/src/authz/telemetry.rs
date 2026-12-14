@@ -74,6 +74,9 @@ impl Verdict {
 pub struct Decided {
     pub verdict: Verdict,
     pub by: String,
+    /// A refusal the agent is known to meet and get past, or one of a session that can't act any more, whose agent
+    /// retries until its turn ends: counted, but not worth a span.
+    pub expected: bool,
 }
 
 impl Decided {
@@ -81,7 +84,14 @@ impl Decided {
         Self {
             verdict,
             by: by.into(),
+            expected: false,
         }
+    }
+
+    /// The same, for an expected refusal.
+    pub fn expected(mut self) -> Self {
+        self.expected = true;
+        self
     }
 }
 
@@ -115,9 +125,10 @@ pub fn metadata(decided: &Decided, of: Option<&Of>) -> ProtoStruct {
     )
 }
 
-/// Whether a check gets a span of its own: hundreds of allowed ones a turn would bury the rest.
+/// Whether a check gets a span of its own: hundreds of allowed ones a turn would bury the rest, as would the expected
+/// refusals, unless they're slow.
 pub fn spanned(decided: &Decided, took: Duration) -> bool {
-    decided.verdict != Verdict::Allow || took >= SLOW
+    (decided.verdict != Verdict::Allow && !decided.expected) || took >= SLOW
 }
 
 /// The runtime's egress instruments, or none when it exports no metrics.
@@ -659,6 +670,9 @@ pub(crate) mod tests {
             &Decided::new(Verdict::Error, "github"),
             Duration::from_millis(1)
         ));
+        let expected = Decided::new(Verdict::Deny, "model-anthropic").expected();
+        assert!(!spanned(&expected, Duration::from_millis(1)));
+        assert!(spanned(&expected, SLOW), "slow, it's worth one still");
     }
 
     /// Every histogram point exported, as (instrument, attributes, count, sum).
