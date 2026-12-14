@@ -546,6 +546,9 @@ pub struct KubeAccess {
     tokens: std::sync::Mutex<BTreeMap<TokenKey, (String, std::time::Instant)>>,
     /// Counts the changes to levels' rules, for the bindings to follow.
     changes: tokio::sync::watch::Sender<u64>,
+    /// When each level's rules, by hash, were last seen to give way to others (or to the ClusterRole going): a grant
+    /// checked under them before then is changed, even once they're back, until the runtime restarts.
+    retired: std::sync::Mutex<BTreeMap<(String, String), chrono::DateTime<chrono::Utc>>>,
 }
 
 /// A `kube` grant checked: its params as they're stored, and whether it writes.
@@ -587,6 +590,7 @@ impl KubeAccess {
             client,
             tokens: Default::default(),
             changes: tokio::sync::watch::Sender::new(0),
+            retired: Default::default(),
         })
     }
 
@@ -614,6 +618,12 @@ impl KubeAccess {
             _ => None,
         };
         if hash(&before) != hash(&Some(read)) {
+            if let Some(old) = hash(&before) {
+                self.retired
+                    .lock()
+                    .expect("retired lock")
+                    .insert((name.to_owned(), old), chrono::Utc::now());
+            }
             self.changes.send_modify(|n| *n += 1);
         }
     }
@@ -654,14 +664,26 @@ impl KubeAccess {
         self.approved_rules(params).is_some()
     }
 
-    /// Whether `params` are known to be no longer as approved: their level's rules were read and differ, or the
-    /// deployment withdrew their level or scope. Not while the level's rules haven't been read (at startup, say),
-    /// which only keeps the grant from counting until they are. Such a grant is revoked, so restoring the old rules
-    /// or scope doesn't bring it back without another approval (ADR 2).
+    /// Whether `params` are known to be no longer as approved: their level's rules were read and differ, the rules
+    /// they were checked under were seen to give way since (to other rules, or to the ClusterRole going), even if
+    /// they're back, or the deployment withdrew their level or scope. Not while the level's rules haven't been read
+    /// since the runtime started, which only keeps the grant from counting until they are. Such a grant is revoked,
+    /// so restoring the old rules or scope doesn't bring it back without another approval (ADR 2).
     pub fn changed(&self, params: &Value) -> bool {
         let level = params["level"].as_str().unwrap_or_default();
+        let hash = params["rules_hash"].as_str().unwrap_or_default();
+        let checked_at = params["checked_at"]
+            .as_str()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+        let retired = self
+            .retired
+            .lock()
+            .expect("retired lock")
+            .get(&(level.to_owned(), hash.to_owned()))
+            .is_some_and(|at| checked_at.is_none_or(|checked| checked < *at));
         !self.scope_held(params)
-            || matches!(self.level(level), Some(Ok(rules)) if Some(rules.hash.as_str()) != params["rules_hash"].as_str())
+            || retired
+            || matches!(self.level(level), Some(Ok(rules)) if rules.hash != hash)
     }
 
     fn scope_held(&self, params: &Value) -> bool {
@@ -825,6 +847,12 @@ impl KubeAccess {
         } else {
             namespaces.clone()
         };
+        if cluster && rules.writes && bound.is_empty() {
+            return Err(format!(
+                "the level {level} writes, so at `cluster` scope it's bound in each grantable namespace, and there are \
+                 none: the deployment lists them in `kube.namespaces` or `kube.namespaceSelector`"
+            ));
+        }
         let judged = narrowed.as_deref().unwrap_or(&rules.rules);
         let writes = judged.iter().any(Rule::writes);
         let covered = |ns: &str| (cluster && !rules.writes) || bound.iter().any(|b| b == ns);
@@ -835,6 +863,7 @@ impl KubeAccess {
             "rules_hash": rules.hash,
             "writes": writes,
             "warnings": warnings,
+            "checked_at": chrono::Utc::now().to_rfc3339(),
         });
         if cluster {
             stored["cluster"] = json!(true);
@@ -1470,15 +1499,76 @@ mod tests {
                 .contains("isn't there")
         );
         assert!(!access.as_approved(&read.grant.params));
-        // Unread, it only doesn't count; read and different, it's changed, and revoked rather than waiting for the
-        // old rules to come back.
-        assert!(!access.changed(&read.grant.params));
+        // Seen to go, it's changed, and revoked rather than waiting for the old rules to come back; so is one read and
+        // different. Not yet read since the runtime started, it only doesn't count.
+        assert!(access.changed(&read.grant.params));
+        let restarted = KubeAccess::new(access.settings.clone(), None);
+        assert!(
+            !restarted.changed(&read.grant.params) && !restarted.as_approved(&read.grant.params)
+        );
         access.set_level(
             "read",
             Some(&json!({"rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get"]}]})),
         );
         assert!(access.changed(&read.grant.params));
         assert!(!access.changed(&write.grant.params));
+    }
+
+    #[tokio::test]
+    async fn rules_seen_to_go_stay_gone_for_the_grants_checked_under_them() {
+        let access = access(false);
+        let original = access.level("write").unwrap().unwrap();
+        let object = json!({"rules": original.rules});
+        let write = access
+            .check(&json!({"level": "write", "namespaces": ["app"]}))
+            .await
+            .unwrap();
+        // The ClusterRole deleted and made again with the same rules.
+        access.set_level("write", None);
+        access.set_level("write", Some(&object));
+        assert_eq!(access.level("write").unwrap().unwrap().hash, original.hash);
+        assert!(access.changed(&write.grant.params));
+        // Edited and put back before anything reconciled.
+        let read = access
+            .check(&json!({"level": "read", "namespaces": ["app"]}))
+            .await
+            .unwrap();
+        let before = access.level("read").unwrap().unwrap();
+        let before = json!({"rules": before.rules});
+        access.set_level(
+            "read",
+            Some(&json!({"rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get"]}]})),
+        );
+        access.set_level("read", Some(&before));
+        assert!(access.changed(&read.grant.params));
+        // Approved again under the rules that are back, it holds.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let again = access
+            .check(&json!({"level": "read", "namespaces": ["app"]}))
+            .await
+            .unwrap();
+        assert!(!access.changed(&again.grant.params) && access.as_approved(&again.grant.params));
+    }
+
+    #[tokio::test]
+    async fn a_level_that_writes_at_cluster_scope_needs_a_namespace_to_bind_in() {
+        let access = KubeAccess::new(
+            Settings {
+                levels: vec![("write".into(), "sloppod-kube-write".into())],
+                cluster: true,
+                ..Default::default()
+            },
+            None,
+        );
+        access.set_level(
+            "write",
+            Some(&json!({"rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["create"]}]})),
+        );
+        let why = access
+            .check(&json!({"level": "write", "cluster": true}))
+            .await
+            .unwrap_err();
+        assert!(why.contains("kube.namespaces"), "{why}");
     }
 
     #[tokio::test]

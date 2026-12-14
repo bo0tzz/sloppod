@@ -570,19 +570,20 @@ A grant names a level and a scope: `read` on `app-staging` for 2 hours, say.
 Each level is a ClusterRole.
 The chart ships three of its own, `<release>-kube-read`, `-write` and `-admin`, with `view`'s, `edit`'s and `admin`'s rules for Kubernetes' built-in API groups written out.
 `read` leaves out Secrets, `exec` and proxying.
-To grant rights to CRDs (Flux's, say), list levels of your own, each a name and a ClusterRole:
+To grant rights to CRDs (Flux's, say), list levels of your own, each a name and a ClusterRole you provision.
+A list that isn't empty replaces the chart's levels, and the chart no longer makes their ClusterRoles:
 
 ```yaml
 kube:
   levels:
-    - {name: read, clusterRole: sloppod-kube-read}
+    - {name: read, clusterRole: my-read}
     - {name: flux-reconcile, clusterRole: my-flux-reconcile}
 ```
 
 A level can't be an aggregated ClusterRole (one with an `aggregationRule`), since its rules change whenever something installs: the runtime refuses one.
 The runtime reads whether a level writes from its rules: any verb but `get`, `list` and `watch`, and any verb on `pods/exec`, `pods/attach`, `pods/portforward` or a `proxy` subresource.
-It watches the levels' ClusterRoles, and editing one revokes the live grants of it, so the sessions that held them ask again; putting the old rules back doesn't restore them.
-A level that writes, granted at cluster scope, is bound as a RoleBinding in each grantable namespace, never cluster-wide.
+It watches the levels' ClusterRoles, and editing or deleting one revokes the live grants of it, so the sessions that held them ask again; putting the old rules back doesn't restore them.
+A level that writes, granted at cluster scope, is bound as a RoleBinding in each grantable namespace, never cluster-wide, so it can't be granted while none is listed or selected.
 
 A grant that writes, or that crosses a sensitive namespace, is approved one at a time: no standing approval covers it, and a grant that writes must expire within `maxWriteHours`.
 The sensitive namespaces are sloppod's own (the runtime's and the sessions'), the LiteLLM operator's (`litellm.namespaces`) and the ToolHive servers' (`toolhive.namespaces`).
