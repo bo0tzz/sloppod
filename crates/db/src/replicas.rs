@@ -115,6 +115,15 @@ pub async fn accept_links(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
     Ok(marked > 0)
 }
 
+/// Marks the replica as taking no sessions handed to it, as it starts to stop (ADR 38, "Deploys").
+pub async fn refuse_links(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query("update runtime_replicas set accepts_links = false where id = $1")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 /// Marks the replica as draining, as it starts to stop: it takes nothing new on, and others needn't send it any.
 /// Says whether its row was there to mark.
 pub async fn drain(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {

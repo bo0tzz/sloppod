@@ -939,7 +939,8 @@ async fn a_wait_for_a_deploy_fires_once_a_build_with_the_commit_runs(db: PgPool)
             Uuid::now_v7(),
             "aaaaaaa",
             &mut checked,
-            has("aaaaaaa")
+            has("aaaaaaa"),
+            |_| async {}
         )
         .await
         .is_empty()
@@ -951,7 +952,8 @@ async fn a_wait_for_a_deploy_fires_once_a_build_with_the_commit_runs(db: PgPool)
             Uuid::now_v7(),
             "aaaaaaa",
             &mut checked,
-            has("aaaaaaa")
+            has("aaaaaaa"),
+            |_| async {}
         )
         .await
         .is_empty()
@@ -970,7 +972,8 @@ async fn a_wait_for_a_deploy_fires_once_a_build_with_the_commit_runs(db: PgPool)
             Uuid::now_v7(),
             "ccccccc",
             &mut checked,
-            failing
+            failing,
+            |_| async {}
         )
         .await
         .is_empty()
@@ -985,11 +988,13 @@ async fn a_wait_for_a_deploy_fires_once_a_build_with_the_commit_runs(db: PgPool)
             draining,
             "ccccccc",
             &mut HashSet::new(),
-            has("ccccccc")
+            has("ccccccc"),
+            |_| async {}
         )
         .await
         .is_empty()
     );
+    let told = std::sync::Mutex::new(Vec::new());
     let ended = end_deployed(
         &db,
         &hub(&db),
@@ -997,10 +1002,15 @@ async fn a_wait_for_a_deploy_fires_once_a_build_with_the_commit_runs(db: PgPool)
         "ccccccc",
         &mut checked,
         has("ccccccc"),
+        |wait: WaitRow| {
+            told.lock().unwrap().push(wait.id);
+            async {}
+        },
     )
     .await;
     assert_eq!(ended.len(), 1);
-    let wait = &ended[0].0;
+    let wait = &ended[0];
+    assert_eq!(*told.lock().unwrap(), [fix.id], "told as it ended");
     assert_eq!(
         (wait.id, wait.ended_how.as_deref()),
         (fix.id, Some("deployed"))
@@ -1019,7 +1029,8 @@ async fn a_wait_for_a_deploy_fires_once_a_build_with_the_commit_runs(db: PgPool)
             Uuid::now_v7(),
             "ccccccc",
             &mut HashSet::new(),
-            has("ccccccc")
+            has("ccccccc"),
+            |_| async {}
         )
         .await
         .is_empty(),
@@ -1055,19 +1066,55 @@ async fn a_wait_ended_as_the_replica_starts_to_stop_is_told_before_the_hub_drain
     )
     .await
     .unwrap();
-    let replica = replica(&db).await;
+    let ip = |n: u8| Some(std::net::IpAddr::from([10, 0, 0, n]));
+    let (replica, other) = (Uuid::now_v7(), Uuid::now_v7());
+    for (id, n) in [(replica, 1), (other, 2)] {
+        sloppod_db::replicas::register(&db, id, ip(n))
+            .await
+            .unwrap();
+        sloppod_db::replicas::accept_links(&db, id).await.unwrap();
+    }
     let hub = hub(&db);
     hub.set_replica(replica);
+    // Another replica, draining, is handing off a session of its own.
+    let theirs = sloppod_db::test_util::session(&db, "dev").await;
+    let epoch = sloppod_db::owners::claim(&db, theirs, other)
+        .await
+        .unwrap()
+        .unwrap();
+    let fence = sloppod_db::owners::Fence {
+        replica: other,
+        epoch,
+    };
 
     // A tick is under way as the replica is told to stop.
     let tick = ending(&hub, replica).expect("not stopping yet");
     let draining = tokio::spawn({
         let hub = hub.clone();
-        async move { crate::replicas::start_draining(&hub).await }
+        let db = db.clone();
+        async move { crate::replicas::start_draining(&hub, &db, replica).await }
     });
     while !hub.stopping() {
         tokio::task::yield_now().await;
     }
+    // The others hand it nothing from now on, though it isn't draining yet.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while sloppod_db::owners::fewest_owned(&db, other)
+            .await
+            .unwrap()
+            .is_some()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("still a target");
+    assert_eq!(
+        sloppod_db::owners::hand_off(&db, theirs, fence, replica)
+            .await
+            .unwrap(),
+        None
+    );
     assert!(ending(&hub, replica).is_none(), "no new work starts");
     assert!(!hub.draining(), "the drain waits for the tick");
 

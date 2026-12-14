@@ -45,7 +45,12 @@ pub async fn heartbeat(db: PgPool, id: Uuid, address: Option<IpAddr>, hub: Arc<H
         }
         let attempt = tokio::time::timeout(replicas::HEARTBEAT_EVERY, async {
             match replicas::heartbeat(&db, id).await {
-                Ok(true) => Ok(()),
+                Ok(true) => {
+                    if RELINK.load(std::sync::atomic::Ordering::SeqCst) {
+                        relink(&db, id, &hub).await;
+                    }
+                    Ok(())
+                }
                 // On a task of its own, which the attempt's timeout only stops waiting for: the lock is held until
                 // the database answers, so a commit still under way lands before the hub starts draining, unless it
                 // takes longer than the drain waits for it; the row is written as accepting no links, so then it
@@ -65,7 +70,11 @@ pub async fn heartbeat(db: PgPool, id: Uuid, address: Option<IpAddr>, hub: Arc<H
                         if !LISTENING.load(std::sync::atomic::Ordering::SeqCst) {
                             return Ok(());
                         }
-                        accept_links_unless_draining(&db, id, &hub).await
+                        // Until it's marked, each heartbeat tries again ([`relink`]).
+                        RELINK.store(true, std::sync::atomic::Ordering::SeqCst);
+                        accept_links_unless_stopping(&db, id, &hub).await?;
+                        RELINK.store(false, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
                     })
                     .await
                     .unwrap_or_else(|e| Err(sqlx::Error::Protocol(e.to_string())))
@@ -122,7 +131,7 @@ pub async fn listening(db: &PgPool, id: Uuid, hub: &Hub) {
         if DEREGISTERED.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        match accept_links_unless_draining(db, id, hub).await {
+        match accept_links_unless_stopping(db, id, hub).await {
             Ok(()) => return,
             Err(e) => {
                 tracing::error!(error = %e, "marking the runtime replica as accepting links; trying again")
@@ -133,16 +142,32 @@ pub async fn listening(db: &PgPool, id: Uuid, hub: &Hub) {
     }
 }
 
-/// Marks the replica's row as accepting links, unless the hub is draining. Its row is written by then, so if the hub
-/// starts draining after this looked, [`drain`] finds the row and marks it draining, which leaves it no target whichever
-/// of the two the database takes first ([`replicas::accept_links`]). A row written again after it was forgotten, whose
-/// commit the drain didn't wait for, lands accepting no links, and this finds the hub draining.
-pub(crate) async fn accept_links_unless_draining(
+/// Marks the replica's row as accepting links again after writing it again failed to ([`RELINK`]), as a heartbeat
+/// finds the row there. A failure is left to the next heartbeat.
+async fn relink(db: &PgPool, id: Uuid, hub: &Hub) {
+    let _registering = REGISTERING.lock().await;
+    if !RELINK.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    match accept_links_unless_stopping(db, id, hub).await {
+        Ok(()) => RELINK.store(false, std::sync::atomic::Ordering::SeqCst),
+        Err(e) => {
+            tracing::warn!(replica = %id, error = %e, "marking the runtime replica as accepting links again")
+        }
+    }
+}
+
+/// Marks the replica's row as accepting links, unless the replica has started to stop ([`Hub::stopping`]). Called
+/// under [`REGISTERING`], with its row written by then: if the replica starts to stop after this looked,
+/// [`start_draining`] marks the row as accepting no links after this, under the same lock. A row written again after
+/// it was forgotten, whose commit the drain didn't wait for, lands accepting no links, and this finds the replica
+/// stopping.
+pub(crate) async fn accept_links_unless_stopping(
     db: &PgPool,
     id: Uuid,
     hub: &Hub,
 ) -> sqlx::Result<()> {
-    if hub.draining() {
+    if hub.stopping() {
         return Ok(());
     }
     replicas::accept_links(db, id).await.map(|_| ())
@@ -186,18 +211,36 @@ static REGISTERING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// accepts links again.
 static LISTENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Set while a row written again is still to be marked as accepting links: a heartbeat that finds the row marks it
+/// ([`relink`]).
+static RELINK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Set as the replica deletes its row ([`deregister`]): a writing of it again still queued then writes nothing.
 static DEREGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Starts the hub draining (ADR 38, "Deploys"). First the work that may need to claim a session, such as ending a wait
-/// and telling its session, stops starting and the work under way is let finish ([`Hub::hold_off_drain`]), for up to
-/// [`HOLDS_WAIT`], while the hub can still claim the sessions it needs. Then the hub drains, after any writing of the
-/// replica's row again that read it as not draining yet. One the database takes longer than [`STOPPING_WAIT`] over
-/// isn't waited for: the hub drains anyway, and if that row lands after [`drain`] last tries, the replica isn't marked
-/// and hands nothing off; the row doesn't make it a target for the others' hand-offs, since it's written as not
-/// accepting links until [`accept_links_unless_draining`] finds the hub not draining.
-pub async fn start_draining(hub: &Hub) {
-    if !hub.close_holds(HOLDS_WAIT).await {
+/// Starts the hub draining (ADR 38, "Deploys"). First the replica stops taking sessions from the others' hand-offs,
+/// and work that may need to claim a session, such as ending a wait and telling its session, stops starting
+/// ([`Hub::hold_off_drain`]). The work under way is let finish, for up to [`HOLDS_WAIT`], while the hub can still claim
+/// the sessions it needs. Then the hub drains, after any writing of the replica's row again that read it as not
+/// draining yet. One the database takes longer than [`STOPPING_WAIT`] over isn't waited for: the hub drains anyway,
+/// and if that row lands after [`drain`] last tries, the replica isn't marked and hands nothing off; the row doesn't
+/// make it a target for the others' hand-offs, since it's written as accepting no links, and
+/// [`accept_links_unless_stopping`] finds the replica stopping.
+pub async fn start_draining(hub: &Hub, db: &PgPool, id: Uuid) {
+    hub.close_holds();
+    {
+        let _registering = tokio::time::timeout(STOPPING_WAIT, REGISTERING.lock()).await;
+        match tokio::time::timeout(STOPPING_WAIT, replicas::refuse_links(db, id)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(replica = %id, error = %e, "marking the runtime replica as accepting no links")
+            }
+            Err(_) => {
+                tracing::warn!(replica = %id, "marking the runtime replica as accepting no links timed out")
+            }
+        }
+    }
+    if !hub.holds_ended(HOLDS_WAIT).await {
         tracing::warn!(
             "work that ends waits is still under way; draining anyway, and other replicas tell what it ended"
         );
@@ -263,7 +306,7 @@ mod tests {
         hub.drain();
         assert!(!replicas::drain(&db, me).await.unwrap());
         replicas::register_as(&db, me, ip(2), false).await.unwrap();
-        accept_links_unless_draining(&db, me, &hub).await.unwrap();
+        accept_links_unless_stopping(&db, me, &hub).await.unwrap();
         assert_eq!(
             sloppod_db::owners::fewest_owned(&db, other).await.unwrap(),
             None
@@ -272,7 +315,31 @@ mod tests {
         // One that isn't draining is a target once its row is written again.
         let up = self::hub(&db);
         replicas::register_as(&db, me, ip(2), false).await.unwrap();
-        accept_links_unless_draining(&db, me, &up).await.unwrap();
+        accept_links_unless_stopping(&db, me, &up).await.unwrap();
+        assert_eq!(
+            sloppod_db::owners::fewest_owned(&db, other).await.unwrap(),
+            Some((me, "10.0.0.2".into()))
+        );
+    }
+
+    /// A row written again whose marking as accepting links failed is marked by a later heartbeat that finds it there.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_heartbeat_marks_a_row_written_again_that_wasnt_marked(db: PgPool) {
+        let (me, other) = (Uuid::now_v7(), Uuid::now_v7());
+        replicas::register(&db, other, Some(IpAddr::from([10, 0, 0, 1])))
+            .await
+            .unwrap();
+        replicas::register_as(&db, me, Some(IpAddr::from([10, 0, 0, 2])), false)
+            .await
+            .unwrap();
+        RELINK.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            sloppod_db::owners::fewest_owned(&db, other).await.unwrap(),
+            None
+        );
+        assert!(replicas::heartbeat(&db, me).await.unwrap());
+        relink(&db, me, &hub(&db)).await;
+        assert!(!RELINK.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(
             sloppod_db::owners::fewest_owned(&db, other).await.unwrap(),
             Some((me, "10.0.0.2".into()))

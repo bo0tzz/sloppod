@@ -905,7 +905,7 @@ async fn stopping(state: &AppState, embedding: Embedding) -> bool {
     let held = state.clone();
     let handoff = tokio::spawn(async move {
         let (state, db, replica) = (&held, &held.db, held.replica);
-        replicas::start_draining(&state.hub).await;
+        replicas::start_draining(&state.hub, db, replica).await;
         let marked = replicas::drain(db.clone(), replica).await;
         // Before any lease goes: the replica that takes the gauges over reports them from then on.
         let gauges = metrics::stop_reporting(Duration::from_secs(5)).await;

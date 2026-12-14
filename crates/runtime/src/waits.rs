@@ -844,28 +844,37 @@ async fn check_deployed(state: &AppState, build: &str, checked: &mut HashSet<Uui
             .await
             .map_err(|_| anyhow::anyhow!("GitHub took over {DEPLOYED_ASK_TIME:?}"))?
     };
-    for (wait, _ending) in
-        end_deployed(&state.db, &state.hub, state.replica, build, checked, has).await
-    {
-        fired(state, &wait).await;
-    }
+    let fire = |wait: WaitRow| async move { fired(state, &wait).await };
+    end_deployed(
+        &state.db,
+        &state.hub,
+        state.replica,
+        build,
+        checked,
+        has,
+        fire,
+    )
+    .await;
 }
 
 /// Ends the open waits for a deploy whose commit `build` has, as `has` says for the wait's owner and commit, each
 /// with the notice its session gets. Those `build` lacks, or that GitHub knows nothing of, go into `checked` and aren't
-/// asked about again; those whose asking failed (GitHub or the owner's App unreachable) are, next time. Each comes with
-/// the work of ending and telling it ([`ending`]), which `replica` stopping waits for; once it starts to stop, it ends
-/// none.
-async fn end_deployed<F>(
+/// asked about again; those whose asking failed (GitHub or the owner's App unreachable) are, next time. Each is ended and
+/// told (`fire`) as the work of [`ending`], which `replica` stopping waits for, before the next is asked about, so a
+/// slow answer doesn't hold up the drain with a notice untold; once it starts to stop, it ends none. Returns those it
+/// ended.
+async fn end_deployed<F, G>(
     db: &PgPool,
     hub: &Hub,
     replica: Uuid,
     build: &str,
     checked: &mut HashSet<Uuid>,
     has: impl Fn(String, String) -> F,
-) -> Vec<(WaitRow, Ending)>
+    fire: impl Fn(WaitRow) -> G,
+) -> Vec<WaitRow>
 where
     F: Future<Output = anyhow::Result<Option<bool>>>,
+    G: Future<Output = ()>,
 {
     let open = match waits::open_deployed(db).await {
         Ok(open) => open,
@@ -901,7 +910,7 @@ where
         }
         let notice = deployed_notice(&wait, commit, build);
         let what = json!({"commit": commit, "build": build});
-        let Some(working) = ending(hub, replica) else {
+        let Some(_ending) = ending(hub, replica) else {
             return ended;
         };
         match waits::end(
@@ -914,7 +923,10 @@ where
         )
         .await
         {
-            Ok(Some(wait)) => ended.push((wait, working)),
+            Ok(Some(wait)) => {
+                fire(wait.clone()).await;
+                ended.push(wait);
+            }
             // A timer, an event or a stop got there first.
             Ok(None) => {}
             Err(e) => tracing::warn!(wait = %wait.id, error = %e, "ending a wait a deploy fired"),

@@ -2185,7 +2185,7 @@ impl Hub {
     }
 
     /// Holds off the drain while work that may need to claim a session runs, such as ending a wait and telling its
-    /// session, which may be one no replica owns: the drain waits for it ([`Hub::close_holds`]), so it can still claim
+    /// session, which may be one no replica owns: the drain waits for it ([`Hub::holds_ended`]), so it can still claim
     /// the sessions it needs. `None` once the replica starts to stop, when the work is to start nothing.
     pub fn hold_off_drain(&self) -> Option<DrainHold> {
         let mut held = false;
@@ -2204,10 +2204,14 @@ impl Hub {
         self.holds.borrow().0 || self.draining()
     }
 
-    /// Takes no more [`DrainHold`]s, and waits up to `within` for those under way to end; says whether they all did. The
-    /// hub drains after this, so work under way finishes while it can still claim sessions.
-    pub async fn close_holds(&self, within: std::time::Duration) -> bool {
+    /// Takes no more [`DrainHold`]s: the replica starts to stop ([`Hub::stopping`]).
+    pub fn close_holds(&self) {
         self.holds.send_modify(|(closed, _)| *closed = true);
+    }
+
+    /// Waits up to `within` for the [`DrainHold`]s under way to end; says whether they all did. The hub drains after
+    /// this, so work under way finishes while it can still claim sessions.
+    pub async fn holds_ended(&self, within: std::time::Duration) -> bool {
         let mut holds = self.holds.subscribe();
         tokio::time::timeout(within, holds.wait_for(|(_, under_way)| *under_way == 0))
             .await
