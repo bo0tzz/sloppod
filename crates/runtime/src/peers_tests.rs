@@ -745,7 +745,9 @@ async fn stored_live(db: &PgPool, s: Uuid) -> Option<(Option<Uuid>, serde_json::
 async fn a_highlight_marked_seen_on_the_other_replica_joins_the_owners_queue(db: PgPool) {
     let (a, b, s) = two(&db).await;
     assert!(a.hub.notify(s, "sloppod: news for the owner".into()).await);
-    let highlight = sloppod_db::db::insert_highlight(&db, s, "It's done").await.unwrap();
+    let highlight = sloppod_db::db::insert_highlight(&db, s, "It's done")
+        .await
+        .unwrap();
     // As the REST handler marks it, on the replica the request landed on.
     let marked = sloppod_db::db::mark_highlight_seen(&db, s, highlight.id)
         .await
@@ -768,16 +770,31 @@ async fn a_highlight_marked_seen_on_the_other_replica_joins_the_owners_queue(db:
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
 async fn a_session_broadcast_on_the_other_replica_leaves_the_owners_live_fields(db: PgPool) {
     let (a, b, s) = two(&db).await;
-    assert!(a.hub.notify(s, "sloppod: news for the owner".into()).await);
+    let questions = json!([{"question": "Which backoff?", "options": [{"label": "Exponential"}, {"label": "Fixed"}]}]);
+    a.hub.ask(s, questions).await.unwrap();
     a.hub.broadcast_session(s).await;
-    let (replica, fields) = stored_live(&db, s).await.expect("the owner stored them");
+    // Fields stored a moment ago are stored again within a second.
+    let (replica, fields) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some((replica, fields)) = stored_live(&db, s).await
+                && fields["questions"] == 1
+            {
+                return (replica, fields);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the owner stored its question");
     assert_eq!(replica, Some(a.id));
-    assert_eq!(fields["queued"], 1, "{fields}");
 
     // A REST write on the other replica, which only read the session, tells its UIs of it.
     b.hub.replay(s).await.unwrap();
     b.hub.broadcast_session(s).await;
-    assert_eq!(stored_live(&db, s).await, Some((Some(a.id), fields.clone())));
+    assert_eq!(
+        stored_live(&db, s).await,
+        Some((Some(a.id), fields.clone()))
+    );
     // Nor does dropping its quiet entry clear what the owner stored.
     b.hub.drop_quiet(std::time::Duration::ZERO);
     b.hub.drop_quiet(std::time::Duration::ZERO);
