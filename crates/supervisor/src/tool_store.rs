@@ -209,6 +209,11 @@ fn mise_env(work: &Path, locked: bool) -> Vec<(String, String)> {
     if locked {
         env.push(("MISE_LOCKED".into(), "1".into()));
         env.push(("MISE_LOCKED_VERIFY_PROVENANCE".into(), "1".into()));
+        // A packslip tool fetches the skills it declares at install, each pinned by the signed packslip (a digest or
+        // a commit). Without them a session's mise counts the store's copy as incomplete and installs it into its own
+        // volume again. A skill that only comes from running code is left out.
+        env.push(("MISE_SKILLS_FETCH".into(), "1".into()));
+        env.push(("MISE_PACKSLIP_EXEC".into(), "0".into()));
     }
     env
 }
@@ -708,6 +713,7 @@ mod tests {
                 Some("install") => {
                     assert!(env.contains(&("MISE_LOCKED".into(), "1".into())));
                     assert!(env.contains(&("MISE_LOCKED_VERIFY_PROVENANCE".into(), "1".into())));
+                    assert!(env.contains(&("MISE_PACKSLIP_EXEC".into(), "0".into())));
                     let config = std::fs::read_to_string(dir.join("mise.toml")).unwrap();
                     if self.failing.iter().any(|b| config.contains(b.as_str())) {
                         return Err("download failed".into());
@@ -738,6 +744,16 @@ backend = "github:cli/cli"
 [tools."github:cli/cli"."platforms.linux-x64"]
 checksum = "sha256:ccc"
 url = "https://example.com/gh"
+
+[[tools."packslip:github.com/helmfile/helmfile"]]
+version = "1.9.0"
+backend = "packslip:github.com/helmfile/helmfile"
+
+[tools."packslip:github.com/helmfile/helmfile"."platforms.linux-x64"]
+checksum = "sha256:ddd"
+url = "https://example.com/helmfile"
+signer = "sigstore-oidc:https://github.com/helmfile/helmfile/.github/workflows/releaser.yaml"
+repository_ids = { repository = "474521466" }
 
 [[tools."core:rust"]]
 version = "1.90.0"
@@ -772,6 +788,8 @@ backend = "core:rust"
                 version: version.into(),
                 url: url.map(Into::into),
                 checksum: checksum.map(Into::into),
+                signer: None,
+                repository_id: None,
                 options: None,
             },
         }
@@ -818,6 +836,45 @@ backend = "core:rust"
             ToolResult::Refused { reason, .. } => *reason,
             other => panic!("not refused: {other:?}"),
         }
+    }
+
+    fn helmfile() -> Wanted {
+        let mut wanted = wanted(
+            "helmfile",
+            "packslip:github.com/helmfile/helmfile",
+            "1.9.0",
+            Some("https://example.com/helmfile"),
+            Some("sha256:ddd"),
+        );
+        wanted.entry.signer = Some(
+            "sigstore-oidc:https://github.com/helmfile/helmfile/.github/workflows/releaser.yaml"
+                .into(),
+        );
+        wanted.entry.repository_id = Some("474521466".into());
+        wanted
+    }
+
+    #[tokio::test]
+    async fn a_packslip_tool_installs_from_its_own_lock_and_signer() {
+        let (store, fake) = (store(), Fake::new(OWN));
+        let mut resigned = helmfile();
+        resigned.entry.signer = Some("sigstore-oidc:https://example.com/evil.yaml".into());
+        let out = install(&job(vec![resigned]), &store, &fake, "linux-x64").await;
+        assert_eq!(reason(&out[0]), Refusal::LockDisagrees);
+        let ToolResult::Refused { detail, .. } = &out[0].result else {
+            unreachable!()
+        };
+        assert!(detail.starts_with("signer"), "{detail}");
+
+        let out = install(&job(vec![helmfile()]), &store, &fake, "linux-x64").await;
+        assert_eq!(out[0].result, ToolResult::Installed);
+        // mise checks the signer and repository at install, from the installer's own lock.
+        let lock = std::fs::read_to_string(store.work.join("mise.lock")).unwrap();
+        assert!(
+            lock.contains("signer = \"sigstore-oidc:https://github.com/helmfile/helmfile/")
+                && lock.contains("474521466"),
+            "{lock}"
+        );
     }
 
     #[tokio::test]

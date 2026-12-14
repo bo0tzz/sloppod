@@ -551,7 +551,7 @@ It keeps its own lock of each tool in its download cache for a day.
 Within that day, it doesn't lock a tool upstream again when the store has it installed from what that lock names and the session's lock agrees with it; otherwise it locks the tool upstream then and there.
 Once a kept lock is a day old, the next request for that tool locks it upstream again, so an asset upstream replaced under the same version is found then, if that lock succeeds.
 A tool upstream won't lock is refused on its own, without the rest of the session's tools.
-It takes aqua, `github:` and core tools (node, rust and the like) without tool options.
+It takes aqua, `github:`, `gitlab:`, `forgejo:`, packslip and core tools (node, rust and the like) without tool options.
 Sessions mount the store read-only.
 At start, a session on a repository with a `mise.lock` asks the installer for the repository's tools instead of installing them into its own volume, and mise runs them from the store (`MISE_SHARED_INSTALL_DIRS`).
 A store entry the installer refuses because upstream has since replaced it is left out of the session's view of the store, so the old build doesn't run.
@@ -574,7 +574,7 @@ toolStore:
 ```
 
 The chart then makes both claims and grants the runtime `get`, `list`, `create` and `delete` on Jobs and `get` on `pods/log` in its namespace, where it reads each installer's answer.
-If the namespace has default-deny policies, allow the installer's pods (`app.kubernetes.io/component: sloppod-tool-installer`) egress to the internet over HTTPS: GitHub, the tools' download hosts (e.g. `nodejs.org`, `static.rust-lang.org`) and mise's aqua registry.
+If the namespace has default-deny policies, allow the installer's pods (`app.kubernetes.io/component: sloppod-tool-installer`) egress to the internet over HTTPS: GitHub, `gitlab.com` and `codeberg.org` (for `gitlab:` and `forgejo:` tools), the tools' download hosts (e.g. `nodejs.org`, `static.rust-lang.org`) and mise's aqua registry.
 
 ## Work graphs' Inbox
 

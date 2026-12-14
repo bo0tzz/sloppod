@@ -424,6 +424,52 @@ backend = "core:rust"
     }
 
     #[test]
+    fn sends_packslip_gitlab_and_forgejo_tools_with_what_their_locks_pin() {
+        let mut request = request("[tools]\nhelmfile = \"1.9.0\"\nglab = \"1.138.0\"\n");
+        request.mise_lock = r#"
+[[tools.helmfile]]
+version = "1.9.0"
+backend = "packslip:github.com/helmfile/helmfile"
+[tools.helmfile."platforms.linux-x64"]
+checksum = "sha256:ccc"
+url = "https://example.com/helmfile"
+signer = "sigstore-oidc:https://github.com/helmfile/helmfile/.github/workflows/releaser.yaml"
+repository_ids = { repository = "474521466" }
+
+[[tools.glab]]
+version = "1.138.0"
+backend = "gitlab:gitlab-org/cli"
+[tools.glab."platforms.linux-x64"]
+checksum = "sha256:ddd"
+url = "https://gitlab.com/gitlab-org/cli/-/releases/v1.138.0/downloads/glab"
+"#
+        .into();
+        let plan = plan(&request).unwrap();
+        assert!(plan.refused.is_empty(), "{:?}", plan.refused);
+        let mut tools: Vec<_> = plan
+            .job
+            .tools
+            .iter()
+            .map(|w| (w.tool.as_str(), w.entry.backend.as_str()))
+            .collect();
+        tools.sort();
+        assert_eq!(
+            tools,
+            [
+                ("glab", "gitlab:gitlab-org/cli"),
+                ("helmfile", "packslip:github.com/helmfile/helmfile")
+            ]
+        );
+        let helmfile = plan
+            .job
+            .tools
+            .iter()
+            .find(|w| w.tool == "helmfile")
+            .unwrap();
+        assert!(helmfile.entry.signer.is_some() && helmfile.entry.repository_id.is_some());
+    }
+
+    #[test]
     fn sends_the_installer_only_the_locked_versions_the_store_takes() {
         let plan = plan(&with_toolchain(request(
             r#"
@@ -451,6 +497,8 @@ rust = "1.90.0"
                         version: "1.7.1".into(),
                         url: Some("https://example.com/jq".into()),
                         checksum: Some("sha256:aaa".into()),
+                        signer: None,
+                        repository_id: None,
                         options: None,
                     },
                 },
@@ -461,6 +509,8 @@ rust = "1.90.0"
                         version: "1.90.0".into(),
                         url: None,
                         checksum: None,
+                        signer: None,
+                        repository_id: None,
                         options: None,
                     },
                 },
