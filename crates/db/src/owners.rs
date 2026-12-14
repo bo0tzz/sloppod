@@ -109,6 +109,81 @@ pub async fn owned_elsewhere(
     Ok(address.flatten())
 }
 
+/// [`take_over`] only from a holder a supervisor can't be redirected to ([`owned_unaddressed`]): one that gave no address
+/// and isn't draining. The lease's row is locked, then its holder's replica row, and both are read as they are then and
+/// held through the takeover, so a hand-off that moved the lease meanwhile, or a holder that starts draining, is
+/// ordered before it or after it (ADR 38). It claims as [`claim`] does too. `None` if it takes nothing.
+pub async fn take_over_unaddressed(
+    db: &PgPool,
+    session: Uuid,
+    replica: Uuid,
+) -> sqlx::Result<Option<i64>> {
+    let mut tx = db.begin().await?;
+    sqlx::query("set local lock_timeout = '2s'")
+        .execute(&mut *tx)
+        .await?;
+    let holder: Option<Option<Uuid>> = sqlx::query_scalar(
+        "select replica_id from session_owners where session_id = $1 for update",
+    )
+    .bind(session)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(Some(holder)) = holder.filter(|h| *h != Some(replica)) {
+        let state: Option<(bool, bool, bool)> = sqlx::query_as(
+            "select draining, address is null, heartbeat_at > now() - make_interval(secs => $2)
+             from runtime_replicas where id = $1 for share",
+        )
+        .bind(holder)
+        .bind(DEAD_AFTER.as_secs_f64())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let takeable = match state {
+            None | Some((_, _, false)) => true,
+            Some((draining, unaddressed, true)) => !draining && unaddressed,
+        };
+        if !takeable {
+            return Ok(None);
+        }
+    }
+    let epoch = sqlx::query_scalar(AssertSqlSafe(claiming("true")))
+        .bind(session)
+        .bind(replica)
+        .bind(DEAD_AFTER.as_secs_f64())
+        .fetch_optional(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(epoch)
+}
+
+/// Whether a live replica other than `replica` that isn't draining, and gave no address to redirect to, owns session
+/// `session`: a supervisor can't be sent there, so the replica it reached takes the session over (ADR 38).
+pub async fn owned_unaddressed(db: &PgPool, session: Uuid, replica: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "select exists (select 1 from session_owners o join runtime_replicas r on r.id = o.replica_id
+         where o.session_id = $1 and o.replica_id <> $2 and not r.draining and r.address is null
+         and r.heartbeat_at > now() - make_interval(secs => $3))",
+    )
+    .bind(session)
+    .bind(replica)
+    .bind(DEAD_AFTER.as_secs_f64())
+    .fetch_one(db)
+    .await
+}
+
+/// Whether a live replica other than `replica` that is draining owns session `session`: it's handing the session off
+/// (ADR 38, "Deploys"), and its lease moves once the session's link there has closed.
+pub async fn draining_elsewhere(db: &PgPool, session: Uuid, replica: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "select exists (select 1 from session_owners o join runtime_replicas r on r.id = o.replica_id
+         where o.session_id = $1 and o.replica_id <> $2 and r.draining and r.heartbeat_at > now() - make_interval(secs => $3))",
+    )
+    .bind(session)
+    .bind(replica)
+    .bind(DEAD_AFTER.as_secs_f64())
+    .fetch_one(db)
+    .await
+}
+
 /// Whether `fence` is still session `session`'s lease: nobody claimed it since and it wasn't released.
 pub async fn current(db: &PgPool, session: Uuid, fence: Fence) -> sqlx::Result<bool> {
     sqlx::query_scalar(
@@ -179,6 +254,77 @@ pub async fn release_all(db: &PgPool, replica: Uuid) -> sqlx::Result<u64> {
         .execute(db)
         .await?;
     Ok(released.rows_affected())
+}
+
+/// Hands session `session`'s lease to replica `to`, at the next epoch, as the replica of `fence` drains (ADR 38,
+/// "Deploys"): only if `fence` is still the lease and `to` is alive and not draining itself. The lease moves in one
+/// transaction, so the session is never without an owner. It first waits, for up to 2 s (an error after), for a write
+/// under `fence` that holds the lease ([`hold`]), and only then holds `to`'s row while it moves the lease, so `to`
+/// starting to drain ([`replicas::drain`]) comes wholly before the move, which then refuses it, or after it, and `to`'s
+/// heartbeat isn't held up by the wait. Returns the new epoch; `None` if `fence` is stale or `to` can't take it.
+pub async fn hand_off(
+    db: &PgPool,
+    session: Uuid,
+    fence: Fence,
+    to: Uuid,
+) -> sqlx::Result<Option<i64>> {
+    let mut tx = db.begin().await?;
+    // A write that holds the lease for long is left to finish: the session is kept, and its lease goes as this replica
+    // deregisters, rather than holding up the hand-off of the others.
+    sqlx::query("set local lock_timeout = '2s'")
+        .execute(&mut *tx)
+        .await?;
+    let held: Option<i32> = sqlx::query_scalar(
+        "select 1 from session_owners where session_id = $1 and replica_id = $2 and epoch = $3 for update",
+    )
+    .bind(session)
+    .bind(fence.replica)
+    .bind(fence.epoch)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if held.is_none() {
+        return Ok(None);
+    }
+    let open: Option<i32> = sqlx::query_scalar(
+        "select 1 from runtime_replicas
+         where id = $1 and not draining and heartbeat_at > now() - make_interval(secs => $2)
+         for share",
+    )
+    .bind(to)
+    .bind(DEAD_AFTER.as_secs_f64())
+    .fetch_optional(&mut *tx)
+    .await?;
+    if open.is_none() {
+        return Ok(None);
+    }
+    let epoch = sqlx::query_scalar(
+        "update session_owners set replica_id = $3, epoch = epoch + 1, claimed_at = now()
+         where session_id = $1 and epoch = $2
+         returning epoch",
+    )
+    .bind(session)
+    .bind(fence.epoch)
+    .bind(to)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(epoch)
+}
+
+/// The live replica other than `except`, not draining and with an address, that owns the fewest sessions, and its
+/// address: where a draining replica hands its next session (ADR 38, "Deploys"). `None` when there's none.
+pub async fn fewest_owned(db: &PgPool, except: Uuid) -> sqlx::Result<Option<(Uuid, String)>> {
+    sqlx::query_as(
+        "select r.id, r.address from runtime_replicas r
+         where r.id <> $1 and not r.draining and r.address is not null
+           and r.heartbeat_at > now() - make_interval(secs => $2)
+         order by (select count(*) from session_owners o where o.replica_id = r.id), r.started_at desc
+         limit 1",
+    )
+    .bind(except)
+    .bind(DEAD_AFTER.as_secs_f64())
+    .fetch_optional(db)
+    .await
 }
 
 /// The live replica that owns session `session`, with the address it registered, where calls on the session are
@@ -542,6 +688,135 @@ mod tests {
             found(hour_ago).await,
             sorted(vec![idle, queued, asking, limited])
         );
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_draining_replica_hands_its_sessions_to_the_live_one_with_fewest(db: PgPool) {
+        let ip = |n: u8| Some(std::net::IpAddr::from([10, 0, 0, n]));
+        let (a, b, c) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        for (id, n) in [(a, 1), (b, 2), (c, 3)] {
+            replicas::register(&db, id, ip(n)).await.unwrap();
+        }
+        // One with no address can't be linked to.
+        replica(&db).await;
+        let (s, t, u) = (session(&db).await, session(&db).await, session(&db).await);
+        let held = fence(a, claim(&db, s, a).await.unwrap().unwrap());
+        let on_t = fence(a, claim(&db, t, a).await.unwrap().unwrap());
+        claim(&db, u, b).await.unwrap();
+
+        assert_eq!(
+            fewest_owned(&db, a).await.unwrap(),
+            Some((c, "10.0.0.3".into()))
+        );
+        assert!(!draining_elsewhere(&db, s, c).await.unwrap());
+        replicas::drain(&db, a).await.unwrap();
+        // A supervisor sent to `c` waits for the lease there, but `a` doesn't wait for itself.
+        assert!(draining_elsewhere(&db, s, c).await.unwrap());
+        assert!(!draining_elsewhere(&db, s, a).await.unwrap());
+        assert_eq!(
+            hand_off(&db, s, held, c).await.unwrap(),
+            Some(held.epoch + 1)
+        );
+        assert_eq!(owner(&db, s).await.unwrap(), Some((c, held.epoch + 1)));
+        assert!(!draining_elsewhere(&db, s, c).await.unwrap());
+        assert!(!current(&db, s, held).await.unwrap());
+        assert_eq!(
+            hand_off(&db, s, held, b).await.unwrap(),
+            None,
+            "not its lease any more"
+        );
+        // `b` and `c` own one each now: either will do, but not a draining or dead one.
+        assert!(matches!(fewest_owned(&db, a).await.unwrap(), Some((r, _)) if r == b || r == c));
+        replicas::drain(&db, c).await.unwrap();
+        kill(&db, b).await;
+        assert_eq!(fewest_owned(&db, a).await.unwrap(), None);
+        assert_eq!(hand_off(&db, t, on_t, c).await.unwrap(), None, "draining");
+        assert_eq!(hand_off(&db, t, on_t, b).await.unwrap(), None, "dead");
+        assert_eq!(owner(&db, t).await.unwrap(), Some((a, on_t.epoch)));
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_live_owner_with_no_address_is_one_a_supervisor_cant_be_sent_to(db: PgPool) {
+        let (a, b) = (replica(&db).await, replica(&db).await);
+        let s = session(&db).await;
+        claim(&db, s, a).await.unwrap().unwrap();
+        assert!(owned_unaddressed(&db, s, b).await.unwrap());
+        assert!(!owned_unaddressed(&db, s, a).await.unwrap(), "not its own");
+        // A draining one is waited for instead, and not taken over.
+        replicas::drain(&db, a).await.unwrap();
+        assert!(!owned_unaddressed(&db, s, b).await.unwrap());
+        assert!(draining_elsewhere(&db, s, b).await.unwrap());
+        assert_eq!(take_over_unaddressed(&db, s, b).await.unwrap(), None);
+        assert_eq!(owner(&db, s).await.unwrap().map(|(r, _)| r), Some(a));
+        // Nor is one with an address; one without, not draining, is.
+        let t = session(&db).await;
+        let addressed = Uuid::now_v7();
+        replicas::register(&db, addressed, Some(std::net::IpAddr::from([10, 0, 0, 9])))
+            .await
+            .unwrap();
+        claim(&db, t, addressed).await.unwrap().unwrap();
+        assert_eq!(take_over_unaddressed(&db, t, b).await.unwrap(), None);
+        let c = replica(&db).await;
+        let u = session(&db).await;
+        claim(&db, u, c).await.unwrap().unwrap();
+        assert!(take_over_unaddressed(&db, u, b).await.unwrap().is_some());
+        assert_eq!(owner(&db, u).await.unwrap().map(|(r, _)| r), Some(b));
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_takeover_waiting_on_a_write_sees_its_holder_start_draining(db: PgPool) {
+        let (a, b) = (replica(&db).await, replica(&db).await);
+        let s = session(&db).await;
+        let held = fence(a, claim(&db, s, a).await.unwrap().unwrap());
+        // `a` is mid-write, holding its lease, as `b` starts to take the session over from it.
+        let mut write = db.begin().await.unwrap();
+        assert!(hold(&mut write, s, held).await.unwrap());
+        let taking = tokio::spawn({
+            let db = db.clone();
+            async move { take_over_unaddressed(&db, s, b).await.unwrap() }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // `a` starts to drain meanwhile, then its write ends.
+        replicas::drain(&db, a).await.unwrap();
+        write.commit().await.unwrap();
+        assert_eq!(
+            taking.await.unwrap(),
+            None,
+            "a draining holder isn't taken over"
+        );
+        assert_eq!(owner(&db, s).await.unwrap(), Some((a, held.epoch)));
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_hand_off_waiting_on_a_write_holds_up_nothing_of_its_target(db: PgPool) {
+        let (a, b) = (replica(&db).await, replica(&db).await);
+        let s = session(&db).await;
+        let held = fence(a, claim(&db, s, a).await.unwrap().unwrap());
+        // `a` is mid-write, holding its lease, as the hand-off to `b` starts.
+        let mut write = db.begin().await.unwrap();
+        assert!(hold(&mut write, s, held).await.unwrap());
+        let handing = tokio::spawn({
+            let db = db.clone();
+            async move { hand_off(&db, s, held, b).await.unwrap() }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!handing.is_finished(), "the hand-off waits for the write");
+        // Meanwhile `b` keeps its heartbeat, and may start to drain itself.
+        let target = std::time::Duration::from_secs(2);
+        assert!(
+            tokio::time::timeout(target, replicas::heartbeat(&db, b))
+                .await
+                .expect("the heartbeat isn't held up")
+                .unwrap()
+        );
+        tokio::time::timeout(target, replicas::drain(&db, b))
+            .await
+            .expect("nor is draining")
+            .unwrap();
+        write.commit().await.unwrap();
+        // It's then refused: the lease stays with `a`, which hands it elsewhere.
+        assert_eq!(handing.await.unwrap(), None);
+        assert_eq!(owner(&db, s).await.unwrap(), Some((a, held.epoch)));
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
