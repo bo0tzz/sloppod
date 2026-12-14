@@ -34,6 +34,8 @@
     !sending && attachments.attaching === 0 && (text.trim().length > 0 || attachments.images.length > 0),
   );
   let error = $state<{ message: string; noAccount: boolean } | null>(null);
+  /** The message a failed suggestion stopped once: sent again, it starts without a repository. */
+  let warnedFor: string | null = null;
   /** The GitHub App's repositories couldn't be listed: said, so the card offering none isn't taken for an App that reaches none. */
   let listFailed = $state(false);
   /** Why the suggestion for the draft as it is now failed for want of the App's repositories (a 502): sending then
@@ -123,8 +125,9 @@
   let shown: StartingSet | null = null;
 
   /** Asks for the suggestion for `prompt`, and shows it if the draft hasn't changed since. Resolves with it either
-   * way, or null if it didn't come, so a caller keeps what it asked for whatever the card shows by then. */
-  function suggest(prompt: string): Promise<StartingSet | null> {
+   * way, or null if it didn't come, or why, if it failed for want of the App's repositories (a 502), so a caller keeps
+   * what it asked for whatever the card shows by then. */
+  function suggest(prompt: string): Promise<StartingSet | { failed: string } | null> {
     const mine = generation;
     pending = true;
     return api.suggestSession(prompt, item?.id).then(
@@ -149,11 +152,12 @@
         return set;
       },
       (e) => {
+        const failed = e instanceof ApiError && e.status === 502 ? e.message : null;
         if (mine === generation) {
           pending = false;
-          suggestFailed = e instanceof ApiError && e.status === 502 ? e.message : null;
+          suggestFailed = failed;
         }
-        return null;
+        return failed ? { failed } : null;
       },
     );
   }
@@ -318,9 +322,15 @@
       let set = fresh ? shown : null;
       if (!fresh) {
         clearTimeout(timer);
-        set = await suggest(prompt);
-        // Without the App's repositories nothing can say which one this is about; the user picks one (or none) or tries again.
-        if (!set && suggestFailed && !touched.repos) throw new Error(suggestFailed);
+        const got = await suggest(prompt);
+        if (got && 'failed' in got) {
+          // Without the App's repositories nothing says which one this is about. The user is told once for this message;
+          // sending it again starts it without one.
+          if (!touched.repos && warnedFor !== prompt) {
+            warnedFor = prompt;
+            throw new Error(`${got.failed}. Send again to start without a repository.`);
+          }
+        } else set = got;
       }
       // What the user set is sent as they set it, the rest from the suggestion for this prompt. With nothing set and no
       // suggestion, no grants are sent and the runtime derives the starting set itself, the same way.
@@ -458,7 +468,7 @@
     onSend={send}
     onFiles={app.imagesSupported ? (files) => attachments.add(files) : undefined}
     attachments={attachments.images.length > 0 || attachments.attaching > 0 ? attachmentList : undefined}
-    notice={error ? notice : undefined}
+    notice={error || listFailed || suggestFailed ? notice : undefined}
   >
     {#snippet leading()}
       {#if app.imagesSupported}
