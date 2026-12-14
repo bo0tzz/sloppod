@@ -433,7 +433,6 @@ impl Hub {
             timeout_secs: timeout.as_secs(),
             judgement: false,
         };
-        self.wait_out_redirect(id).await;
         Some(match self.at_owner(id, call).await {
             Ok(Some(ran)) => serde_json::from_value(ran).unwrap_or_else(|e| Err(e.to_string())),
             Ok(None) => {

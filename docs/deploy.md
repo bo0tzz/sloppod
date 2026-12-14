@@ -364,8 +364,8 @@ If any is still going after the wait, it keeps every lease and claim and doesn't
 It then hands each session it owns whose agent is up to the live replica that isn't draining and owns the fewest, quiet ones first, while its agent keeps running, mid-turn or not.
 Its supervisor is sent there first (`Redirect`): it stops reading the agent and ends the link, so what it sent before is recorded by the old owner, and what the agent says after waits for the new one.
 The old owner sends nothing on the link after the `Redirect`.
-A prompt it would have sent is kept, and the new owner sends it once its link is up; the UI's call is told so.
-A Stop, or a command run in the pod, waits for the hand-off and goes to the new owner.
+A queued message it would have sent as the next turn goes back to the queue, and the new owner sends it once its link is up.
+A command run in the pod then fails at once, as on a link that went, and a Stop made then doesn't reach the agent: the turn carries on at the new owner.
 A permission answer doesn't reach the agent, whose supervisor still has the request waiting: the new owner asks it again.
 Once the link's handler has finished with it (or after 5 seconds, when the replica drops it; a handler still busy 2 seconds after that keeps the session), and a turn or steer answered on it has stored what that settled, the session's lease moves in one statement (a session where that takes over 3 seconds stays).
 The new owner's link waits up to 10 seconds for that lease rather than taking the session over, and is refused, to try again, if the old owner still has it by then.

@@ -755,16 +755,13 @@ async fn a_message_the_old_owner_would_send_after_the_redirect_reaches_the_agent
         "{}",
         refused.message
     );
-    // A cancel made there meanwhile waits for the session's next owner rather than going behind the redirect.
-    let cancelling = {
-        let hub = a.hub.clone();
-        tokio::spawn(async move { hub.cancel(s, "a UI").await })
-    };
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert!(
-        !cancelling.is_finished(),
-        "the cancel waits for the hand-off"
-    );
+    // The message behind the turn isn't sent behind the redirect: it's kept for the next owner, and its sender told so.
+    let unsent = tokio::time::timeout(std::time::Duration::from_secs(5), next)
+        .await
+        .expect("the message behind the turn waits on a link that sends nothing")
+        .unwrap()
+        .unwrap_err();
+    assert!(unsent.message.contains("kept"), "{}", unsent.message);
     while let Ok(message) = to_a.try_recv() {
         assert!(
             acp(message).is_none(),
@@ -778,11 +775,6 @@ async fn a_message_the_old_owner_would_send_after_the_redirect_reaches_the_agent
     let handed = handing.await.unwrap();
     assert_eq!(handed.handed, 1);
     assert_eq!(owner(&db, s).await, Some(b.id));
-    tokio::time::timeout(std::time::Duration::from_secs(15), cancelling)
-        .await
-        .expect("the cancel went on once the session was handed off")
-        .unwrap();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), next).await;
 
     // The supervisor links to `b`, which sends the agent the message `a` kept.
     let (agent, mut to_b) = link();
