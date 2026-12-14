@@ -17,6 +17,7 @@ mod updates;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use opentelemetry::KeyValue;
 use serde_json::{Value, json};
 use sloppod_contracts::{
     Error, Followed, ProposalKind, Repinned, RepoGrant, Result, SessionContext, operation,
@@ -921,6 +922,7 @@ pub async fn settle(
             Verdict::Approve { edits, seen: None },
             &session.owner,
             "sloppod",
+            None,
         )
         .await
         {
@@ -985,6 +987,7 @@ async fn apply_standing_approval(
         },
         &session.owner,
         &decided_by,
+        None,
     )
     .await
     {
@@ -1078,13 +1081,15 @@ pub async fn owned_proposal(
         .map(|_| row))
 }
 
-/// Records a decision on one of `owner`'s proposals, made by `decided_by` (the user, or a standing approval).
+/// Records a decision on one of `owner`'s proposals, made by `decided_by` (the user, or a standing approval), in
+/// `request`, the span of the request that made it: carrying out an approval links to it.
 pub async fn decide(
     state: &AppState,
     id: Uuid,
     verdict: Verdict,
     owner: &str,
     decided_by: &str,
+    request: Option<opentelemetry::trace::SpanContext>,
 ) -> std::result::Result<Option<Proposal>, DecideError> {
     let Some(row) = owned_proposal(state, id, owner).await? else {
         return Ok(None);
@@ -1164,10 +1169,31 @@ pub async fn decide(
     // Carrying it out can take a while (GitHub calls), so the approval returns now and the outcome follows as a
     // proposal update.
     let (state, kind) = (state.clone(), kind.clone());
+    let mut span = state.traces.linked(
+        "sloppod.proposal.carry_out",
+        request,
+        vec![
+            KeyValue::new("sloppod.proposal.id", id.to_string()),
+            KeyValue::new("sloppod.proposal.kind", row.kind.clone()),
+            KeyValue::new("sloppod.session.id", row.session_id.to_string()),
+        ],
+    );
     tokio::spawn(async move {
-        if let Err(e) = carry_out(&state, id, kind.as_ref()).await {
-            tracing::error!(proposal = %id, error = %e, "carrying out a proposal");
-        }
+        let outcome = match carry_out(&state, id, kind.as_ref()).await {
+            Ok(Some(status)) => {
+                if status == ProposalStatus::Failed {
+                    span.fail("the proposal failed");
+                }
+                status.as_str()
+            }
+            Ok(None) => "not_claimed",
+            Err(e) => {
+                tracing::error!(proposal = %id, error = %e, "carrying out a proposal");
+                span.fail(format!("{e:#}"));
+                "error"
+            }
+        };
+        span.set_attribute(KeyValue::new("sloppod.proposal.outcome", outcome));
     });
     Ok(Some(row.to_api()))
 }
@@ -1331,13 +1357,19 @@ pub async fn report_progress(note: String, until: Option<chrono::DateTime<chrono
 }
 
 /// Carries out approved proposal `id`, then tells whoever needs to hear.
-async fn carry_out(state: &AppState, id: Uuid, kind: &dyn ProposalKind) -> anyhow::Result<()> {
-    if let Some(carried) =
-        execute_claimed(&state.db, state.replica, id, kind, telling(state)).await?
-    {
-        announce(state, kind, carried).await;
-    }
-    Ok(())
+/// Carries out approved proposal `id`; says what it came to, or `None` when it wasn't this replica's to carry out.
+async fn carry_out(
+    state: &AppState,
+    id: Uuid,
+    kind: &dyn ProposalKind,
+) -> anyhow::Result<Option<ProposalStatus>> {
+    let Some(carried) = execute_claimed(&state.db, state.replica, id, kind, telling(state)).await?
+    else {
+        return Ok(None);
+    };
+    let status = carried.finished.status;
+    announce(state, kind, carried).await;
+    Ok(Some(status))
 }
 
 /// How many proposals a replica carries out at once. Each holds a pooled connection for its lock while it runs (of the

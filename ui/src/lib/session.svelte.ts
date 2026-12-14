@@ -26,6 +26,7 @@ import {
 } from './api.ts';
 import { loadUnconfirmed, saveAnswer, saveUnconfirmed, type Outgoing } from './drafts.ts';
 import { sessions } from './sessions.svelte.ts';
+import { newTraceparent } from './trace.ts';
 
 export type PendingPermission = RequestPermissionRequest & { rpcId: RequestId };
 /**
@@ -728,7 +729,7 @@ export class SessionView {
       const result = await app.request<{ stopReason: StopReason }>('session/prompt', {
         sessionId: this.id,
         prompt: promptBlocks(message),
-        _meta: { sloppod: { messageId: id } },
+        _meta: { traceparent: newTraceparent(), sloppod: { messageId: id } },
       });
       this.#doneSending(id);
       return result?.stopReason;
@@ -801,7 +802,7 @@ export class SessionView {
         sessionId: this.id,
         messageId: edits,
         prompt: promptBlocks(message),
-        _meta: { sloppod: { messageId: message.id } },
+        _meta: { traceparent: newTraceparent(), sloppod: { messageId: message.id } },
       });
       return result?.stopReason;
     } finally {

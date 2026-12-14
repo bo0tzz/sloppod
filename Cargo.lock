@@ -4392,6 +4392,7 @@ dependencies = [
  "sloppod-protocol",
  "sqlx",
  "tokio",
+ "tower",
  "tracing",
  "url",
  "uuid",
