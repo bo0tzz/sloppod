@@ -2078,8 +2078,9 @@ async fn a_park_during_a_wake_runs_after_it() {
     let park = {
         let (hub, id, steps) = (h.hub.clone(), h.id, steps.clone());
         tokio::spawn(async move {
+            let suspended = steps.clone();
             hub.park(id, || async move {
-                steps.lock().unwrap().push("suspended");
+                suspended.lock().unwrap().push("suspended");
                 Ok(())
             })
             .await?;
