@@ -195,7 +195,7 @@ Each replica needs its own Postgres connections (Cluster prerequisites, above).
 
 During a roll, the old and the new release run against one schema at once, so migrations are expand, then contract (Rolling back, below).
 **Upgrading from a release before #866** (session leases and the peer link) is done without overlap: those runtimes assume they're alone, and one running beside a newer replica would act on the same sessions.
-Roll to a release between #866 and this one first (the chart still used `Recreate` then), or scale the runtime to 0 before upgrading and back after.
+Roll to a release between #866 and this one first (the chart still used `Recreate` then), or scale the runtime to 0, wait for its pods to be gone (`kubectl wait --for=delete pod -l app.kubernetes.io/component=runtime,app.kubernetes.io/instance=<release> --timeout=2m`), and only then upgrade.
 A release before #880 doesn't drain on `SIGTERM`: rolling from it, its sessions are taken over once its heartbeat lapses, and their turns are cut off as in a restart.
 
 ### Rolling back

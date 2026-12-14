@@ -662,23 +662,32 @@ forward
 
 step "a rolling deploy mid-turn: the session is handed over, and its turn carries on"
 ctl wait "$id" --timeout 120
-[[ $(k get deploy sloppod -o jsonpath='{.spec.strategy.type}') == RollingUpdate ]] || fail "the chart doesn't roll the runtime"
+rolling=$(k get deploy sloppod -o jsonpath='{.spec.strategy.type} {.spec.strategy.rollingUpdate.maxSurge} {.spec.strategy.rollingUpdate.maxUnavailable}')
+[[ $rolling == "RollingUpdate 1 0" ]] || fail "the chart doesn't roll the runtime one surged pod at a time: $rolling"
 k get pdb sloppod >/dev/null || fail "the chart has no PodDisruptionBudget for two replicas"
-# The model's first answer is held while the deploy rolls, and let go once the session's owner is stopping: it hands
-# the session to another replica as it drains (ADR 38), which carries the turn on without relaunching the agent, and
-# lets that answer finish before it exits. (A slow command wouldn't hold the turn open: Claude Code moves one to the
+# The model's first answer is held while the deploy rolls, and let go once the session has moved: its owner, stopping,
+# hands it to another replica as it drains (ADR 38), which carries the turn on without relaunching the agent, and lets
+# that answer finish before it exits. (A slow command wouldn't hold the turn open: Claude Code moves one to the
 # background after 15 seconds.)
 until_ok "owner_pod $id" 120 || fail "no live replica owns the session"
 old=$(owner_pod "$id")
+old_ip=$(k get pod "$old" -o jsonpath='{.status.podIP}')
 restarts=$(ctl log "$id" | grep -c 'the runtime restarted' || true)
 timeout 600 "$ctlbin" prompt "$id" "$(script 'carried on: {result}' "$(bash_tool 'echo slept')" true)" --allow >/dev/null 2>&1 &
 until_ok "mock held | jq -e '.held > 0'" 120 || fail "the model wasn't asked"
 k rollout restart deploy/sloppod >/dev/null
 until_ok "k get pod $old -o jsonpath='{.metadata.deletionTimestamp}' | grep -q ." 120 || fail "the runtime wasn't stopped"
-# maxUnavailable 0: the old replica stops only once its replacement is ready, so one is always serving.
-ready=$(k get deploy sloppod -o jsonpath='{.status.readyReplicas}')
-((ready >= 1)) || fail "no replica was ready as the deploy rolled"
-sleep 2
+# The lease moves to a live replica while the old one is still there, holding the answer: a handoff, not a takeover
+# after it exited.
+lease_moved() {
+  local ip
+  ip=$(k exec deploy/postgres -- psql -U sloppod -tAc "select r.address from session_owners o
+    join runtime_replicas r on r.id = o.replica_id
+    where o.session_id = '$id' and r.heartbeat_at > now() - interval '20 seconds' and not r.draining")
+  [[ -n $ip && $ip != "$old_ip" ]]
+}
+until_ok lease_moved 40 || fail "the stopping replica didn't hand the session over"
+k get pod "$old" >/dev/null 2>&1 || fail "the old replica exited before the session was handed over"
 mock release >/dev/null
 k rollout status deploy/sloppod --timeout 5m
 forward
