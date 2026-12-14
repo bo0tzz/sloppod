@@ -875,9 +875,9 @@ fn label<'a>(metric: &'a serde_json::Map<String, Value>, name: &str) -> Option<&
 pub struct Spent {
     pub session: Option<Uuid>,
     pub account: Option<Uuid>,
-    /// Stamped with an endpoint model (`sloppod.model` = `endpoint:…`), which Claude Code prices at Anthropic's rates
-    /// all the same, so its dollars aren't what was spent.
-    pub endpoint: bool,
+    /// Where the endpoint is, for a series stamped with an endpoint model (`sloppod.model` =
+    /// `endpoint:<location>:<model>`), which Claude Code prices at Anthropic's rates all the same, so its dollars aren't what was spent.
+    pub endpoint: Option<String>,
     /// When, and how many dollars since the reading before.
     pub steps: Vec<Reading>,
 }
@@ -1009,7 +1009,9 @@ impl Query<'_> {
         let delta =
             |metric: &serde_json::Map<String, Value>| label(metric, TEMPORALITY) == Some("delta");
         let endpoint = |metric: &serde_json::Map<String, Value>| {
-            label(metric, "sloppod.model").is_some_and(|model| model.starts_with("endpoint:"))
+            label(metric, "sloppod.model")
+                .and_then(|model| model.strip_prefix("endpoint:"))
+                .map(|rest| rest.split_once(':').map_or(rest, |(at, _)| at).to_owned())
         };
         let deltas = self
             .series(COST, true, session, start, end)
@@ -2040,20 +2042,20 @@ mod tests {
             Spent {
                 session: Some(other),
                 account: Some(account),
-                endpoint: false,
+                endpoint: None,
                 steps: vec![(ago(200), 44.45), (ago(10), 8.55)],
             },
             // The run's own count over the last 30 minutes only.
             Spent {
                 session: Some(run),
                 account: Some(account),
-                endpoint: false,
+                endpoint: None,
                 steps: vec![(ago(60), 5.0), (ago(5), 1.0)],
             },
             Spent {
                 session: Some(Uuid::now_v7()),
                 account: Some(Uuid::now_v7()),
-                endpoint: false,
+                endpoint: None,
                 steps: vec![(ago(5), 100.0)],
             },
         ];

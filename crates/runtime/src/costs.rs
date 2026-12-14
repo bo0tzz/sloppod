@@ -199,13 +199,15 @@ async fn earliest(query: &Query<'_>, now: DateTime<Utc>) -> anyhow::Result<Optio
     Ok(first(rough - step * 2, rough).await?.or(Some(rough)))
 }
 
-/// A session due to be read: its id, when it started, its agent, and how far it was read and whether whole.
+/// A session due to be read: its id, when it started, its agent, and how far it was read and whether whole, and whether
+/// it was read before endpoint models were left out.
 type Due = (
     Uuid,
     DateTime<Utc>,
     String,
     Option<DateTime<Utc>>,
     Option<bool>,
+    bool,
 );
 
 /// One pass: notes the estimates of items whose work has just started, reads what up to [`AT_ONCE`] quiet sessions
@@ -223,17 +225,25 @@ pub(crate) async fn pass(
              union \
              select c.id from tree t join sessions c on c.parent_id = t.id \
          ) \
-         select s.id, s.created_at, s.agent, sp.read_to, sp.whole from tree t join sessions s on s.id = t.id \
+         select s.id, s.created_at, s.agent, sp.read_to, sp.whole, \
+           sp.session_id is not null and sp.endpoint_locations is null \
+         from tree t join sessions s on s.id = t.id \
          left join session_spend sp on sp.session_id = s.id \
          where s.phase in ('parked', 'stopped') and s.active_at < $1 \
-           and (sp.read_to is null or sp.read_to < s.active_at) \
+           and (sp.read_to is null or sp.read_to < s.active_at or sp.endpoint_locations is null) \
          order by s.active_at limit $2",
     )
     .bind(now - QUIET)
     .bind(AT_ONCE)
     .fetch_all(db)
     .await?;
-    for (session, created_at, agent, read_to, whole) in due {
+    for (session, created_at, agent, kept_to, whole, again) in due {
+        // A row read before endpoint models were left out is read again from the start, and replaced.
+        let (read_to, whole) = if again {
+            (None, None)
+        } else {
+            (kept_to, whole)
+        };
         // In whole seconds, as the query sends them, so the boundary worked out here is the one it evaluates to.
         let from = read_to.unwrap_or(created_at).trunc_subsecs(0);
         // A range query evaluates every step from `from` up to `end`, so what it counts stops at its last evaluation,
@@ -244,8 +254,8 @@ pub(crate) async fn pass(
         if to <= from {
             continue;
         }
-        let (dollars, whole) = if agent != CLAUDE_CODE {
-            (0.0, false)
+        let (dollars, whole, locations) = if agent != CLAUDE_CODE {
+            (0.0, false, Vec::new())
         } else {
             let store = since.get(query, now).await?;
             let whole = whole.unwrap_or(true)
@@ -259,29 +269,40 @@ pub(crate) async fn pass(
                             chrono::Duration::zero()
                         }
                 });
-            let dollars: f64 = query
-                .spent(Some(session), from, end)
-                .await?
+            let spent = query.spent(Some(session), from, end).await?;
+            // What it spent on an endpoint model is what the endpoint recorded (`endpoint_spend`), which
+            // `sloppod_work::costs` adds in, if it recorded it for every endpoint kept here.
+            let dollars: f64 = spent
                 .iter()
-                // What it spent on an endpoint model is what the endpoint recorded (`endpoint_spend`), which
-                // `sloppod_work::costs` adds in.
-                .filter(|series| !series.endpoint)
+                .filter(|series| series.endpoint.is_none())
                 .map(|series| series.total())
                 .sum();
-            (dollars, whole)
+            let mut locations: Vec<String> = spent
+                .into_iter()
+                .filter_map(|series| series.endpoint)
+                .collect();
+            locations.sort();
+            locations.dedup();
+            (dollars, whole, locations)
         };
         sqlx::query(
-            "insert into session_spend (session_id, dollars, read_to, whole) values ($1, $2, $3, $4) \
-             on conflict (session_id) do update set dollars = session_spend.dollars + excluded.dollars, \
-               read_to = excluded.read_to, whole = excluded.whole \
-             where session_spend.read_to = $5",
+            "insert into session_spend (session_id, dollars, read_to, whole, endpoint_locations) \
+             values ($1, $2, $3, $4, $5) \
+             on conflict (session_id) do update set \
+               dollars = case when $6 then excluded.dollars else session_spend.dollars + excluded.dollars end, \
+               read_to = excluded.read_to, whole = excluded.whole, \
+               endpoint_locations = array(select distinct unnest(coalesce(session_spend.endpoint_locations, '{}') \
+                 || excluded.endpoint_locations) order by 1) \
+             where session_spend.read_to = $7 and (session_spend.endpoint_locations is null) = $6",
         )
         .bind(session)
         .bind(dollars)
         .bind(to)
         .bind(whole)
+        .bind(locations)
+        .bind(again)
         // Only on top of the read this one follows, so two passes reading a session at once count it once.
-        .bind(read_to)
+        .bind(kept_to)
         .execute(db)
         .await?;
     }

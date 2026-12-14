@@ -481,10 +481,18 @@ async fn what_claude_code_counted_on_an_endpoint_model_is_left_out(db: PgPool) {
         .unwrap()
         .id;
     let session = linked_session(&db, item(&db, graph, "moved").await, 60, 100).await;
-    // Its exports at Anthropic's rates while it was on an endpoint's model, under either spelling of the label.
-    let on_endpoint = |model_label: &str, readings: &[(i64, f64)]| {
+    // One read before endpoint models were left out, at Anthropic's rates: it's read again from the start.
+    let before = linked_session(&db, item(&db, graph, "before").await, 60, 100).await;
+    sqlx::query("insert into session_spend (session_id, dollars, read_to, whole) values ($1, 165.0, $2, true)")
+        .bind(before)
+        .bind(at(150))
+        .execute(&db)
+        .await
+        .unwrap();
+    // Exports at Anthropic's rates while on endpoints' models, under either spelling of the label.
+    let on_endpoint = |session: Uuid, label: &str, model: &str, readings: &[(i64, f64)]| {
         series(
-            json!({"__name__": "claude_code.cost.usage", "sloppod.temporality": "delta", "sloppod.session.id": session.to_string(), model_label: "endpoint:litellm/deepseek"}),
+            json!({"__name__": "claude_code.cost.usage", "sloppod.temporality": "delta", "sloppod.session.id": session.to_string(), label: model}),
             readings,
         )
     };
@@ -492,10 +500,43 @@ async fn what_claude_code_counted_on_an_endpoint_model_is_left_out(db: PgPool) {
         // Another session's, from when the store's data starts.
         cost(Uuid::now_v7(), &[(0, 0.5)]),
         cost(session, &[(70, 1.0)]),
-        on_endpoint("sloppod.model", &[(80, 164.0)]),
-        on_endpoint("sloppod_model", &[(90, 50.0)]),
+        on_endpoint(
+            session,
+            "sloppod.model",
+            "endpoint:litellm/ns/p:deepseek:flash",
+            &[(80, 164.0)],
+        ),
+        on_endpoint(
+            session,
+            "sloppod_model",
+            "endpoint:team:deepseek",
+            &[(90, 50.0)],
+        ),
+        cost(before, &[(70, 1.0)]),
+        on_endpoint(
+            before,
+            "sloppod.model",
+            "endpoint:litellm/ns/p:deepseek",
+            &[(80, 164.0)],
+        ),
     ])
     .await;
     read_all(&db, &base, 200).await;
+    let locations = async |session: Uuid| -> Option<Vec<String>> {
+        sqlx::query_scalar("select endpoint_locations from session_spend where session_id = $1")
+            .bind(session)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
     assert_eq!(spend(&db, session).await, Some((1.0, true)));
+    assert_eq!(
+        locations(session).await,
+        Some(vec!["litellm/ns/p".to_owned(), "team".to_owned()])
+    );
+    assert_eq!(spend(&db, before).await, Some((1.0, true)));
+    assert_eq!(
+        locations(before).await,
+        Some(vec!["litellm/ns/p".to_owned()])
+    );
 }

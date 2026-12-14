@@ -3,9 +3,9 @@
 //! to, with the sub-sessions under it that aren't linked to items of their own. What a session spent is read from the
 //! metrics store as it goes quiet (`session_spend`, the runtime's `costs`), leaving out what Claude Code counted on
 //! endpoint models, which it prices at Anthropic's rates whatever the model: what a session spent on those is what the
-//! endpoint recorded for its own keys (`endpoint_spend`, `sloppod_provisions::spend`). A session on an endpoint model
-//! with no such record (a shared key, an endpoint that isn't LiteLLM) leaves its items uncosted. Everything here is
-//! worked out from those rows as it's read, with no query of the store.
+//! endpoint recorded for its own keys (`endpoint_spend`, `sloppod_provisions::spend`). A session on more endpoints
+//! than it has such records for (a shared key, an endpoint that isn't LiteLLM) leaves its items uncosted. Everything
+//! here is worked out from those rows as it's read, with no query of the store.
 //!
 //! The graph's estimate of an item is the median cost of the costed items under its nearest ancestor that has at
 //! least [`NEIGHBOURS`] of them, or else of all the graph's. With fewer than [`ENOUGH`] costed items there is none.
@@ -283,8 +283,8 @@ struct Spent {
     /// Every one of them is settled and read whole since it last acted.
     whole: bool,
     /// Every one of them was read whole so far: what keeps it from being `whole` is only a session woken since, not yet
-    /// read again. A session never read, one on Codex, one whose spend the store lost, or one on an endpoint model that
-    /// recorded none of its own leaves it `false`.
+    /// read again. A session never read, one on Codex, one whose spend the store lost, one not read again since endpoint
+    /// models were left out, or one on an endpoint that recorded none of its own leaves it `false`.
     pending: bool,
 }
 
@@ -305,17 +305,20 @@ async fn spent(db: &PgPool, graph: Uuid) -> sqlx::Result<HashMap<Uuid, Spent>> {
              select t.root, c.id from tree t join sessions c on c.parent_id = t.id \
              where not exists (select 1 from work_session_items w where w.session_id = c.id) \
          ), endpoint as ( \
-             select session_id, sum(spend) as dollars from endpoint_spend \
+             -- A key_id less its digest names one of the session's endpoints: a key minted again there keeps the name. \
+             select session_id, sum(spend) as dollars, \
+               count(distinct regexp_replace(key_id, ':[^:]*$', '')) as endpoints \
+             from endpoint_spend \
              where session_id in (select id from tree) and shared_name is null group by session_id \
          ), roots as ( \
              select t.root, sum(coalesce(sp.dollars, 0) + coalesce(e.dollars, 0)) as dollars, \
                bool_and(coalesce(sp.whole, false) and sp.read_to >= s.active_at \
-                 and s.phase in ('parked', 'stopped') and not unpriced) as whole, \
-               bool_and(coalesce(sp.whole, false) and not unpriced) as pending \
+                 and s.phase in ('parked', 'stopped') and priced) as whole, \
+               bool_and(coalesce(sp.whole, false) and priced) as pending \
              from tree t join sessions s on s.id = t.id left join session_spend sp on sp.session_id = t.id \
              left join endpoint e on e.session_id = t.id \
-             cross join lateral (select coalesce(s.model like 'endpoint:%', false) and e.session_id is null \
-               as unpriced) u \
+             cross join lateral (select coalesce(cardinality(sp.endpoint_locations) <= coalesce(e.endpoints, 0), \
+               false) as priced) p \
              group by t.root \
          ) \
          select l.item_id, r.dollars / s.n, r.whole, r.pending \
@@ -508,18 +511,33 @@ mod tests {
     }
 
     async fn spent(db: &PgPool, session: Uuid, dollars: f64, whole: bool) {
+        spent_on(db, session, dollars, whole, Some(&[])).await;
+    }
+
+    /// [`spent`], with the endpoints it ran on as read: `None` for a row read before endpoint models were left out.
+    async fn spent_on(
+        db: &PgPool,
+        session: Uuid,
+        dollars: f64,
+        whole: bool,
+        endpoints: Option<&[&str]>,
+    ) {
         sqlx::query("update sessions set phase = 'parked', active_at = now() - interval '1 hour' where id = $1")
             .bind(session)
             .execute(db)
             .await
             .unwrap();
-        sqlx::query("insert into session_spend (session_id, dollars, read_to, whole) values ($1, $2, now(), $3)")
-            .bind(session)
-            .bind(dollars)
-            .bind(whole)
-            .execute(db)
-            .await
-            .unwrap();
+        sqlx::query(
+            "insert into session_spend (session_id, dollars, read_to, whole, endpoint_locations) \
+             values ($1, $2, now(), $3, $4)",
+        )
+        .bind(session)
+        .bind(dollars)
+        .bind(whole)
+        .bind(endpoints)
+        .execute(db)
+        .await
+        .unwrap();
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
@@ -660,36 +678,40 @@ mod tests {
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_session_on_an_endpoint_model_costs_what_the_endpoint_recorded(db: PgPool) {
         let graph = crate::create_graph(&db, "dev", "costs").await.unwrap().id;
-        let [recorded, moved, unrecorded] = [
+        let [recorded, moved, shared, switched, unread] = [
             item(&db, graph, "a").await,
             item(&db, graph, "b").await,
             item(&db, graph, "c").await,
+            item(&db, graph, "d").await,
+            item(&db, graph, "e").await,
         ];
-        let on_endpoint = async |item: Uuid| {
+        let session = async |item: Uuid| {
             let session = sloppod_db::test_util::session(&db, "dev").await;
-            sqlx::query("update sessions set model = 'endpoint:litellm/deepseek' where id = $1")
-                .bind(session)
-                .execute(&db)
-                .await
-                .unwrap();
             link(&db, item, session).await;
             session
         };
-        // On an endpoint model throughout, on two keys of its own (one per endpoint it was on): Claude Code's counter
-        // gave nothing the runtime counts.
-        let session = on_endpoint(recorded).await;
-        spent(&db, session, 0.0, true).await;
-        endpoint_spent(&db, session, "a", None, 0.25).await;
-        endpoint_spent(&db, session, "b", None, 0.5).await;
-        // On a Claude model now, after a while on an endpoint's: the two add up.
-        let back = sloppod_db::test_util::session(&db, "dev").await;
-        link(&db, moved, back).await;
-        spent(&db, back, 3.0, true).await;
-        endpoint_spent(&db, back, "c", None, 1.0).await;
+        // On two LiteLLM proxies, with its own key on each, the first minted twice: Claude Code's counter gave
+        // nothing the runtime counts.
+        let both = session(recorded).await;
+        spent_on(&db, both, 0.0, true, Some(&["litellm/a/p", "litellm/b/p"])).await;
+        endpoint_spent(&db, both, "litellm:sloppod-x-aa:01", None, 0.25).await;
+        endpoint_spent(&db, both, "litellm:sloppod-x-aa:02", None, 0.25).await;
+        endpoint_spent(&db, both, "litellm:sloppod-x-bb:01", None, 0.5).await;
+        // On a Claude model for a while, and an endpoint's: the two add up.
+        let back = session(moved).await;
+        spent_on(&db, back, 3.0, true, Some(&["litellm/a/p"])).await;
+        endpoint_spent(&db, back, "litellm:sloppod-y-aa:01", None, 1.0).await;
         // On a shared key, whose spend isn't the session's alone: it leaves its item uncosted.
-        let shared = on_endpoint(unrecorded).await;
-        spent(&db, shared, 0.0, true).await;
-        endpoint_spent(&db, shared, "d", Some("team"), 7.0).await;
+        let on_shared = session(shared).await;
+        spent_on(&db, on_shared, 0.0, true, Some(&["team"])).await;
+        endpoint_spent(&db, on_shared, "credential:team", Some("team"), 7.0).await;
+        // On its own key, then on a shared one: what it spent on the second isn't recorded, so neither is its cost.
+        let moved_on = session(switched).await;
+        spent_on(&db, moved_on, 0.0, true, Some(&["litellm/a/p", "team"])).await;
+        endpoint_spent(&db, moved_on, "litellm:sloppod-z-aa:01", None, 2.0).await;
+        // Read before endpoint models were left out: uncosted until it's read again.
+        let before = session(unread).await;
+        spent_on(&db, before, 160.0, true, None).await;
         sqlx::query("update work_items set state = 'done' where graph_id = $1")
             .bind(graph)
             .execute(&db)
@@ -697,16 +719,23 @@ mod tests {
             .unwrap();
 
         let costs = load(&db, graph).await.unwrap();
-        assert_eq!(costs.actual(recorded), Some(0.75));
+        assert_eq!(costs.actual(recorded), Some(1.0));
         assert_eq!(costs.actual(moved), Some(4.0));
-        assert_eq!(costs.actual(unrecorded), None);
-        // Nor the cost it was settled at, as one never read whole has none.
-        sqlx::query("insert into work_item_costs (item_id, settled_usd) values ($1, 1.0)")
-            .bind(unrecorded)
-            .execute(&db)
-            .await
-            .unwrap();
-        assert_eq!(load(&db, graph).await.unwrap().actual(unrecorded), None);
+        assert_eq!(costs.actual(shared), None);
+        assert_eq!(costs.actual(switched), None);
+        assert_eq!(costs.actual(unread), None);
+        // Nor the cost they were settled at, as ones never read whole have none.
+        sqlx::query(
+            "insert into work_item_costs (item_id, settled_usd) select unnest($1::uuid[]), 1.0",
+        )
+        .bind(vec![shared, switched, unread])
+        .execute(&db)
+        .await
+        .unwrap();
+        let costs = load(&db, graph).await.unwrap();
+        assert_eq!(costs.actual(shared), None);
+        assert_eq!(costs.actual(switched), None);
+        assert_eq!(costs.actual(unread), None);
     }
 
     fn ids(n: usize) -> Vec<Uuid> {

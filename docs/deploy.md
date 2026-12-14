@@ -729,6 +729,7 @@ Graph autopilot ([#543](https://github.com/bo0tzz/sloppod/issues/543)) reads the
 A run on a Claude account can't start without one, and starts nothing new while it fails (`docs/api.md`, Autopilot).
 It also reads a week of them to estimate what a run it suggests before an account's weekly reset could spend; without a query API it suggests none.
 Work items' costs and estimates ([ADR 37](adr/0037-cost-estimates.md)) come from the same counter: the runtime reads what each session linked to an item spent once it has gone quiet, a few sessions a minute, and keeps it, so it no longer depends on the store's retention; without a query API there are none.
+What was read before endpoint models were left out of it is read again from the start once, after the upgrade: a session whose start the store no longer has loses the cost it had, and leaves its items uncosted.
 A session that started before the store's earliest data, or within 30 minutes of it, leaves its items without a cost.
 The runtime reads the gauges back by name either as exported (`sloppod.quota.utilization`, label `sloppod.credential.id`) or as converted to Prometheus' naming (`sloppod_quota_utilization_ratio`, `sloppod_credential_id`, as VictoriaMetrics' `-opentelemetry.usePrometheusNaming` has it), so either setting works.
 
