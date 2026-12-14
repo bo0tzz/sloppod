@@ -16,7 +16,9 @@ use uuid::Uuid;
 use crate::agent::{AgentConn, RpcError, from_agent};
 use crate::db::SessionRow;
 use crate::limits;
-use crate::session::{CONTAINER_END_NEWS_FOR, Hub, TurnEnd, UiEvent, WakeFor, event_time};
+use crate::session::{
+    CONTAINER_END_NEWS_FOR, Hub, NEWS_RETRY_SAME, TurnEnd, UiEvent, WakeFor, event_time,
+};
 use crate::store::SessionStore;
 use crate::store::memory::MemoryStore;
 
@@ -5405,6 +5407,41 @@ fn answered_wakes(hub: &Hub) -> mpsc::UnboundedReceiver<Answered> {
         Box::pin(async move { answered.await.unwrap_or(Ok(())) })
     }));
     rx
+}
+
+/// A wake for news that keeps failing the same way, such as a placement the cluster refuses, stops being tried after
+/// a few tries rather than every few minutes for good; one whose failure changes is still tried.
+#[tokio::test(start_paused = true)]
+async fn a_wake_for_news_that_keeps_failing_the_same_way_stops_being_tried() {
+    let h = Harness::starting().await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    let mut tried = answered_wakes(&h.hub);
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    for _ in 0..NEWS_RETRY_SAME {
+        let (_, answer) = tried.recv().await.unwrap();
+        answer
+            .send(Err(anyhow::anyhow!("volumeClaimTemplates is immutable")))
+            .unwrap();
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_secs(24 * 3600), tried.recv())
+            .await
+            .is_err(),
+        "given up: not tried again"
+    );
+
+    // News that comes later tries again, and failures that differ don't count as the same.
+    h.hub
+        .notify(h.id, "sloppod: it conflicts again.".into())
+        .await;
+    for n in 0..NEWS_RETRY_SAME * 2 {
+        let (_, answer) = tried.recv().await.unwrap();
+        answer
+            .send(Err(anyhow::anyhow!("no room for its pod ({})", n % 2)))
+            .unwrap();
+    }
+    let (_, answer) = tried.recv().await.unwrap();
+    answer.send(Ok(())).unwrap();
 }
 
 #[tokio::test(start_paused = true)]

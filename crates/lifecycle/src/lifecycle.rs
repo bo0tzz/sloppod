@@ -140,8 +140,8 @@ pub async fn start_session(
         new.requested_at.unwrap_or_else(chrono::Utc::now),
     );
     let started = record_and_place(state, id, new).await;
-    if started.is_err() {
-        state.traces.start_ended(id, "failed");
+    if let Err(e) = &started {
+        state.traces.start_failed(id, e);
     }
     started
 }
@@ -1459,6 +1459,8 @@ async fn wake_as(
         }
         may
     };
+    // Whether it got as far as trying to start the session, rather than finding it shouldn't wake.
+    let attempted = std::sync::atomic::AtomicBool::new(false);
     let noted = std::sync::Mutex::new(None);
     let check = || async {
         let holds = match login {
@@ -1478,6 +1480,7 @@ async fn wake_as(
         .hub
         .wake_if_checked(session.id, may, check, || async {
             tracing::info!(session = %session.id, why, "waking a parked session");
+            attempted.store(true, std::sync::atomic::Ordering::Relaxed);
             state.traces.start_requested(session.id, why, requested);
             // Under the session's transition lock, which deleting parks it under too.
             let current = db::get_session(&state.db, session.id)
@@ -1521,7 +1524,18 @@ async fn wake_as(
         })
         .await;
     if let Err(e) = woken {
-        state.traces.start_ended(session.id, "failed");
+        state.traces.start_failed(session.id, &e);
+        // Shown on the session, which stays parked, until a start gets its agent up: a wake for news that keeps failing
+        // gives up after a few tries (the hub's `wake_for_news`), and nothing else would say it can't wake.
+        if attempted.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::link::agent_failed(
+                state,
+                session.id,
+                "The session couldn't wake",
+                &format!("Waking it failed: {e:#}"),
+            )
+            .await;
+        }
         // Parked again, a held session's wake for its own work isn't one the controller should leave up.
         let run = noted.lock().unwrap().take();
         if let Some(run) = run

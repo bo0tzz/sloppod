@@ -110,6 +110,10 @@ fn news_waiting(queue: &[Queued]) -> Option<WakeFor> {
 /// How long a wake for news that failed waits before it's tried again, doubling up to [`NEWS_RETRY_MOST`].
 const NEWS_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(15);
 const NEWS_RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// How many wakes for news in a row may fail the same way before the hub stops trying: one that fails alike each time,
+/// such as a placement the cluster refuses, won't mend by itself, and the failed wake shows on the session meanwhile.
+/// News that arrives later tries again.
+pub(crate) const NEWS_RETRY_SAME: u32 = 5;
 
 /// How many messages wait behind the running turn, as `_sloppod/queue` lists them.
 fn waiting_behind(queue: &[Queued]) -> usize {
@@ -1610,7 +1614,8 @@ impl Hub {
 
     /// Wakes the session, in the background, if it's parked, for news queued for it (#539). A wake that fails, as
     /// placing its pod can for the moment, is tried again with backoff while news it has to act on waits for an absent
-    /// agent; the waker asks each time whether the session may still wake (its hold, its archive).
+    /// agent; the waker asks each time whether the session may still wake (its hold, its archive). Retrying stops
+    /// once [`NEWS_RETRY_SAME`] tries in a row have failed the same way.
     fn wake_for_news(self: &Arc<Self>, id: Uuid, why: WakeFor) {
         let Some(waker) = self.waker.lock().unwrap().clone() else {
             return;
@@ -1635,6 +1640,8 @@ impl Hub {
             }
             let mut wait = NEWS_RETRY_FIRST;
             let mut pause = true;
+            // The failure the last try ended in, and how many tries in a row have failed that way.
+            let mut failure = (format!("{e:#}"), 1);
             loop {
                 if pause {
                     tokio::time::sleep(wait).await;
@@ -1656,7 +1663,20 @@ impl Hub {
                     }),
                     None => Ok(()),
                 };
-                if woke.is_err() {
+                if let Err(e) = &woke {
+                    let now = format!("{e:#}");
+                    failure = if failure.0 == now {
+                        (now, failure.1 + 1)
+                    } else {
+                        (now, 1)
+                    };
+                    if failure.1 >= NEWS_RETRY_SAME {
+                        tracing::warn!(session = %id, error = %e, tries = failure.1, "giving up waking a session for news: it fails the same way each time");
+                        if let Some(entry) = live() {
+                            *entry.news_retry.lock().expect("hub lock") = NewsRetry::default();
+                        }
+                        return;
+                    }
                     pause = true;
                     continue;
                 }

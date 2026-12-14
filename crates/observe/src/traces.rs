@@ -111,6 +111,8 @@ pub struct Written {
     pub attributes: Vec<KeyValue>,
     /// What happened meanwhile: name, when, attributes.
     pub events: Vec<(&'static str, DateTime<Utc>, Vec<KeyValue>)>,
+    /// Why what it covers failed, as its status; none leaves its status unset.
+    pub error: Option<String>,
 }
 
 impl Written {
@@ -125,6 +127,7 @@ impl Written {
             end,
             attributes: Vec::new(),
             events: Vec::new(),
+            error: None,
         }
     }
 
@@ -483,6 +486,9 @@ impl Traces {
         NEXT_IDS.set(None);
         for (name, at, attributes) in span.events {
             written.add_event_with_timestamp(name, SystemTime::from(at), attributes);
+        }
+        if let Some(error) = span.error {
+            written.set_status(Status::error(error));
         }
         written.end_with_timestamp(SystemTime::from(span.end));
     }
