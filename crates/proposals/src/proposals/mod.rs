@@ -1037,12 +1037,12 @@ pub fn clean_excluded_paths(paths: &[String]) -> std::result::Result<Vec<String>
 
 pub enum Verdict {
     /// `seen`: the proposal's `version` as it was shown, when the approval is to apply only to that.
-    Approve {
-        edits: Value,
-        seen: Option<String>,
-    },
+    Approve { edits: Value, seen: Option<String> },
+    /// `comments`: the user's line comments on a change, unchecked, on its `version` `seen`, which they need.
     Reject {
         reason: Option<String>,
+        comments: Vec<Value>,
+        seen: Option<String>,
     },
 }
 
@@ -1100,7 +1100,9 @@ pub async fn decide(
         .get(&row.kind)
         .ok_or_else(|| anyhow::anyhow!("no executor for {}", row.kind))?;
     // An approval holds to the payload it was made on, which an undecided proposal following its branch changes; a
-    // rejection stands whatever it moved to, and leaves it as it is.
+    // rejection stands whatever it moved to, and leaves it as it is, unless it carries comments on the lines it had.
+    let change = follows_its_branch(state, &row) && row.kind != MERGE;
+    let mut rejected_comments = Vec::new();
     let (status, payload, reason, was) = match verdict {
         Verdict::Approve { edits, seen } => {
             if seen.is_some_and(|seen| seen != db::proposal_version(&row.payload)) {
@@ -1120,19 +1122,68 @@ pub async fn decide(
                 Some(&row.payload),
             )
         }
-        Verdict::Reject { reason } => (ProposalStatus::Rejected, None, reason, None),
+        Verdict::Reject {
+            reason,
+            comments,
+            seen,
+        } => {
+            if comments.is_empty() {
+                (ProposalStatus::Rejected, None, reason, None)
+            } else {
+                // A merge proposal is the runtime's, with no diff of its own to comment on.
+                if !change {
+                    return Err(DecideError::Invalid(
+                        "only a change, like a pull request or a stack, takes comments on lines; reject this one \
+                         with a reason"
+                            .into(),
+                    ));
+                }
+                // The comments' lines are those of the version the user read, so the rejection holds to it.
+                let Some(seen) = seen else {
+                    return Err(DecideError::Invalid(
+                        "give `seen`, the `version` whose diff the comments are on".into(),
+                    ));
+                };
+                if seen != db::proposal_version(&row.payload) {
+                    return Err(if row.status == ProposalStatus::Pending {
+                        DecideError::Moved
+                    } else {
+                        DecideError::Decided
+                    });
+                }
+                rejected_comments =
+                    crate::reviews::check_comments(&comments).map_err(DecideError::Invalid)?;
+                (ProposalStatus::Rejected, None, reason, Some(&row.payload))
+            }
+        }
     };
-    let Some(row) = db::decide_proposal_as_seen(
-        &state.db,
-        id,
-        was,
-        status,
-        payload.as_ref(),
-        reason.as_deref(),
-        decided_by,
-    )
-    .await?
-    else {
+    let decided = match was {
+        // Kept with the rejection, so they're there to read however the notice fares.
+        Some(seen) if !rejected_comments.is_empty() => {
+            db::reject_with_comments(
+                &state.db,
+                id,
+                seen,
+                reason.as_deref(),
+                &Value::Array(rejected_comments.clone()),
+                decided_by,
+            )
+            .await?
+        }
+        _ => {
+            db::decide_proposal_as_seen(
+                &state.db,
+                id,
+                was,
+                status,
+                payload.as_ref(),
+                reason.as_deref(),
+                decided_by,
+            )
+            .await?
+        }
+    };
+    let Some(row) = decided else {
         let now = db::get_proposal(&state.db, id).await?;
         return Err(match now {
             Some(now) if now.status == ProposalStatus::Pending => DecideError::Moved,
@@ -1153,16 +1204,16 @@ pub async fn decide(
     let summary = kind.summary(&row.payload);
     if status == ProposalStatus::Rejected {
         crate::work::follow::proposal_moved(&state.db, id).await;
-        let reason = row
-            .reason
-            .as_deref()
-            .map(|r| format!(" Their reason: {r}"))
-            .unwrap_or_default();
         state
             .hub
             .notify_own_work(
                 row.session_id,
-                format!("sloppod: the user rejected your proposal ({summary}).{reason}"),
+                crate::reviews::rejection_notice(
+                    &summary,
+                    row.reason.as_deref(),
+                    &rejected_comments,
+                    change,
+                ),
             )
             .await;
         return Ok(Some(row.to_api()));

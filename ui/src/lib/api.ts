@@ -1430,13 +1430,12 @@ export const api = {
       `/proposals/${encodeURIComponent(id)}/approve${seen ? `?seen=${encodeURIComponent(seen)}` : ''}`,
       edits,
     ),
-  rejectProposal: (id: string, reason?: string) =>
-    call<Proposal>('POST', `/proposals/${encodeURIComponent(id)}/reject`, reason ? { reason } : {}),
-  requestChanges: (id: string, request: { note?: string; comments: LineComment[] }, seen?: string) =>
+  /** `comments` on lines of a change go with it, on the `seen` version whose diff they're on. */
+  rejectProposal: (id: string, reason?: string, comments: LineComment[] = [], seen?: string) =>
     call<Proposal>(
       'POST',
-      `/proposals/${encodeURIComponent(id)}/request-changes${seen ? `?seen=${encodeURIComponent(seen)}` : ''}`,
-      request,
+      `/proposals/${encodeURIComponent(id)}/reject${seen ? `?seen=${encodeURIComponent(seen)}` : ''}`,
+      { ...(reason ? { reason } : {}), ...(comments.length > 0 ? { comments } : {}) },
     ),
   listChangeRequests: (id: string) => call<ChangeRequest[]>('GET', `/proposals/${encodeURIComponent(id)}/change-requests`),
 };

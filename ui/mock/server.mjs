@@ -3263,37 +3263,42 @@ async function handleApi(req, res, url) {
     }
     if (parts.length === 3 && parts[2] === 'reviews' && method === 'GET') return json(res, 200, reviews.get(proposal.id) ?? []);
     if (parts.length === 3 && parts[2] === 'change-requests' && method === 'GET') return json(res, 200, changeRequests.get(proposal.id) ?? []);
-    if (parts.length === 3 && parts[2] === 'request-changes' && method === 'POST') {
-      // As the runtime: a pull request or stack waiting for the user goes back to its agent with the note and comments.
-      if (proposal.kind !== 'github.pr.create' && proposal.kind !== 'github.stack.create') {
-        return json(res, 400, { error: 'only a change, like a pull request or a stack, can have changes requested' });
-      }
-      if (proposal.status !== 'pending') return json(res, 409, { error: `proposal is already ${proposal.status}` });
-      const body = await readBody(req);
-      const note = body.note?.trim() || undefined;
-      const comments = (body.comments ?? []).map((comment, index) => ({ id: `c${index + 1}`, ...comment, side: comment.side ?? 'new' }));
-      if (!note && comments.length === 0) return json(res, 400, { error: 'say what to change: a `note`, or `comments` on lines' });
-      const requests = changeRequests.get(proposal.id) ?? [];
-      requests.push({ id: randomUUID(), version: proposal.version ?? '', ...(note ? { note } : {}), comments, requested_by: 'dev', created_at: now() });
-      changeRequests.set(proposal.id, requests);
-      proposal.status = 'changes_requested';
-      broadcastProposal(proposal);
-      const session = sessions.get(proposal.session_id);
-      const listed = comments.map((c) => `- [${c.id}] ${c.path}:${c.line}${c.end_line ? `-${c.end_line}` : ''}: ${c.body}`).join('\n');
-      if (session) void notifyAgent(session, `The user asks for changes to your proposal.${note ? ` ${note}` : ''}${listed ? `\n\n${listed}` : ''}`, "I'll work on those changes.");
-      return json(res, 200, publicProposal(proposal));
-    }
     if (parts.length === 3 && method === 'POST' && (parts[2] === 'approve' || parts[2] === 'reject')) {
       if (proposal.status !== 'pending') return json(res, 409, { error: `proposal is already ${proposal.status}` });
       const body = await readBody(req);
       const session = sessions.get(proposal.session_id);
-      proposal.decided_at = now();
       let notice;
       let ack;
       if (parts[2] === 'reject') {
+        // As the runtime: comments on lines go only with a change, on the version the user saw, to its agent.
+        const comments = (body.comments ?? []).map((comment, index) => ({ id: `c${index + 1}`, ...comment, side: comment.side ?? 'new' }));
+        if (comments.length > 0) {
+          if (proposal.kind !== 'github.pr.create' && proposal.kind !== 'github.stack.create') {
+            return json(res, 400, { error: 'only a change, like a pull request or a stack, takes comments on lines' });
+          }
+          if ((url.searchParams.get('seen') ?? '') !== (proposal.version ?? '')) return json(res, 409, { error: 'the proposal changed since it was shown' });
+        }
         proposal.status = 'rejected';
+        proposal.decided_at = now();
         if (body.reason) proposal.reason = body.reason;
-        notice = `Your proposal was rejected${body.reason ? `: ${body.reason}` : '.'}`;
+        if (comments.length > 0) {
+          // Kept with it as a request already answered, as the runtime keeps them.
+          const requests = changeRequests.get(proposal.id) ?? [];
+          requests.push({
+            id: randomUUID(),
+            version: proposal.version ?? '',
+            ...(body.reason ? { note: body.reason } : {}),
+            comments,
+            requested_by: 'dev',
+            created_at: now(),
+            answered_at: now(),
+          });
+          changeRequests.set(proposal.id, requests);
+        }
+        const listed = comments
+          .map((c) => `- [${c.id}] ${c.path}:${c.line}${c.end_line ? `-${c.end_line}` : ''}${c.side === 'old' ? ' (removed lines)' : ''}${c.head ? ` on ${c.head}` : ''}: ${c.body}`)
+          .join('\n');
+        notice = `Your proposal was rejected${body.reason ? `: ${body.reason}` : '.'}${listed ? `\n\n${listed}` : ''}`;
         ack = "Understood, I'll leave that be.";
       } else {
         return json(res, 200, approve(proposal, body, 'dev'));
@@ -4210,20 +4215,25 @@ const server = http.createServer(async (req, res) => {
       failures.push({ session_id: session.data.id, title: url.searchParams.get('title') ?? 'The turn failed', description, at: now() });
       return json(res, 200, {});
     }
-    if (url.pathname === '/_mock/changes-answered' && req.method === 'POST') {
-      // The agent sends a proposal it was asked to change back to the user, as `request_review` does: { proposal, replies? }.
+    if (url.pathname === '/_mock/change-request' && req.method === 'POST') {
+      // A request for changes from before Reject carried line comments, answered by its agent: { proposal, note?,
+      // comments, replies? }.
       const body = await readBody(req);
       const proposal = proposals.get(body.proposal ?? '');
-      const open = changeRequests.get(proposal?.id)?.at(-1);
-      if (!proposal || proposal.status !== 'changes_requested' || !open || open.answered_at) {
-        return json(res, 409, { error: 'no request for changes waits on it' });
-      }
-      open.answered_at = now();
-      if (body.replies) open.replies = body.replies;
-      proposal.status = 'pending';
-      broadcastProposal(proposal);
-      sessions.get(proposal.session_id)?.broadcast();
-      return json(res, 200, publicProposal(proposal));
+      if (!proposal) return json(res, 404, { error: 'proposal not found' });
+      const requests = changeRequests.get(proposal.id) ?? [];
+      requests.push({
+        id: randomUUID(),
+        version: proposal.version ?? '',
+        ...(body.note ? { note: body.note } : {}),
+        comments: body.comments ?? [],
+        requested_by: 'dev',
+        created_at: now(),
+        answered_at: now(),
+        ...(body.replies ? { replies: body.replies } : {}),
+      });
+      changeRequests.set(proposal.id, requests);
+      return json(res, 200, requests);
     }
     if (url.pathname === '/_mock/proposal' && req.method === 'POST') {
       // A proposal of a session in any state: { session, kind, status, payload, result?, error?, review?: {verdict, summary,
@@ -4248,6 +4258,16 @@ const server = http.createServer(async (req, res) => {
       proposals.set(proposal.id, proposal);
       broadcastProposal(proposal);
       session.broadcast();
+      return json(res, 200, publicProposal(proposal));
+    }
+    if (url.pathname === '/_mock/proposal-moved' && req.method === 'POST') {
+      // An undecided change follows a push to its branch: { proposal }, with a new head and version.
+      const body = await readBody(req);
+      const proposal = proposals.get(body.proposal ?? '');
+      if (!proposal) return json(res, 404, { error: 'proposal not found' });
+      proposal.payload = { ...proposal.payload, head_sha: sha() };
+      proposal.version = sha();
+      broadcastProposal(proposal);
       return json(res, 200, publicProposal(proposal));
     }
     if (url.pathname === '/_mock/progress' && req.method === 'POST') {

@@ -7,8 +7,8 @@
 # decided, a sub-session's report, an uploaded file read at its link, parking and waking, a port it serves opened
 # through its preview host (ADR 34; in Chromium too, by dev/e2e-browser.mjs: no service worker registers there), a file
 # it shows served live and from its copy once parked, waits (#72) for a time, for news, for a signed webhook delivery
-# and for a check (dev/checks), a pull request the user asks for changes on lines of its diff and its session sends
-# back (#52), signing in to OAuth-only MCP servers (dev/mock-oauth.js: discovery, CIMD, dynamic
+# and for a check (dev/checks), a pull request the user rejects with comments on lines of its diff, which its session is
+# told (#52), signing in to OAuth-only MCP servers (dev/mock-oauth.js: discovery, CIMD, dynamic
 # registration and a client given by hand, a refresh and a revoked refresh token), and a runtime restart in the middle
 # of a turn. It runs the runtime as two replicas (ADR 38), putting the count back at the end: a session reached through
 # the replica that doesn't own it, a proposal and a wait's notice done once, and the owner killed mid-turn. CI runs it
@@ -486,7 +486,7 @@ else
     fail "the matching delivery didn't wake the session"
   [[ $(open_waits) == 0 ]] || fail "the wait an event fired is still open"
 
-  step "the user asks for changes on lines of a pull request's diff, and the session sends it back"
+  step "the user rejects a pull request with comments on lines of its diff, and the session is told them"
   ctl wait "$id" --timeout 120
   tools=$(jq -nc '[["propose_pull_request", {title: "e2e change", body: "e2e"}]]')
   out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'proposed: {result}' "$tools")" --allow)
@@ -495,22 +495,15 @@ else
   [[ -n $pr ]] || fail "no pending pull request"
   get "proposals/$pr" | jq -e '.diff | contains("+++ b/e2e.txt")' >/dev/null || fail "the pull request's diff isn't there"
   version=$(get "proposals/$pr" | jq -r .version)
-  asked=$(jq -nc '{note: "e2e: tidy it", comments: [{path: "e2e.txt", side: "new", line: 1, end_line: 2, body: "e2e: say hello", suggestion: "hello"}]}')
-  post "proposals/$pr/request-changes?seen=$version" "$asked" | jq -e '.status == "changes_requested"' >/dev/null ||
-    fail "requesting changes didn't hold the pull request"
-  until_ok "ctl log $id | grep -q 'the user asks for changes to your proposal $pr'" 120 || fail "the session wasn't told"
+  rejected=$(jq -nc '{reason: "e2e: tidy it", comments: [{path: "e2e.txt", side: "new", line: 1, end_line: 2, body: "e2e: say hello", suggestion: "hello"}]}')
+  status_of() { curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d "$2" "$api/$1"; }
+  [[ $(status_of "proposals/$pr/reject" "$rejected") == 400 ]] || fail "comments without seen weren't refused"
+  [[ $(status_of "proposals/$pr/reject?seen=stale" "$rejected") == 409 ]] || fail "comments on a stale version weren't refused"
+  get "proposals/$pr" | jq -e '.status == "pending"' >/dev/null || fail "a refused rejection decided the pull request"
+  post "proposals/$pr/reject?seen=$version" "$rejected" | jq -e '.status == "rejected"' >/dev/null ||
+    fail "rejecting with comments didn't reject the pull request"
+  until_ok "ctl log $id | grep -q 'the user rejected your proposal'" 120 || fail "the session wasn't told"
   ctl log "$id" | grep -q '\[c1\] e2e.txt:1-2:' || fail "the notice doesn't give the comment at its lines"
-  pushed=$(mock push | jq -r .sha)
-  ctl wait "$id" --timeout 120
-  tools=$(jq -nc --arg pr "$pr" '[["request_review", {id: $pr, replies: "c1: e2e done"}]]')
-  out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'sent back: {result}' "$tools")" --allow)
-  echo "$out" | tail -3
-  grep -q "back with the user, with your replies" <<<"$out" || fail "request_review didn't send it back to the user"
-  get "proposals/$pr" | jq -e --arg sha "$pushed" '.status == "pending" and .payload.head_sha == $sha' >/dev/null ||
-    fail "it isn't pending at the pushed commit"
-  get "proposals/$pr/change-requests" | jq -e 'length == 1 and .[0].replies == "c1: e2e done" and .[0].answered_at != null
-    and .[0].comments[0].id == "c1"' >/dev/null || fail "the request for changes doesn't hold the replies"
-  post "proposals/$pr/reject" '{"reason": "e2e"}' >/dev/null
 
   step "two replicas: an approved proposal is carried out once"
   # The replica the approval reaches carries it out, and every replica's minute sweep (`resume_approved`) carries out

@@ -1025,6 +1025,9 @@ pub mod api {
     pub struct Decision {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub reason: Option<String>,
+        /// Comments on lines of a change's diff that go with the rejection to its agent.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub comments: Vec<Value>,
     }
 }
 
