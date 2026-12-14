@@ -717,7 +717,7 @@ async fn delete_shown(state: &AppState, session: Uuid) -> anyhow::Result<()> {
 /// Parks a session (ADR 5): its pod ends, and its volume, transcript, branch, grants and keys stay. `why` is recorded
 /// with the event. At the session's owner, if that's another replica (ADR 38).
 pub async fn park(state: &AppState, session: &db::SessionRow, why: &str) -> Result<(), ParkError> {
-    if park_at_owner(state, session.id, why, false)
+    if park_at_owner(state, session.id, why, false, false)
         .await?
         .is_some()
     {
@@ -737,13 +737,45 @@ pub async fn park_quiet(
     session: &db::SessionRow,
     why: &str,
 ) -> Result<bool, ParkError> {
-    if let Some(parked) = park_at_owner(state, session.id, why, true).await? {
+    if let Some(parked) = park_at_owner(state, session.id, why, true, false).await? {
         return Ok(parked);
     }
     state
         .hub
         .park_quiet(session.id, || suspend(state, session.id, why))
         .await
+}
+
+/// Parks a session its owner archives (ADR 25), and asks for its archive under its transition lock: as it parks it, or
+/// once it's parked if it was. So a wake already placing it finishes first, rather than clearing the request after,
+/// and news waiting for its agent, which wakes it once parked, finds the archive asked for. At the session's owner,
+/// if that's another replica (ADR 38); one too old to ask for it there parks it, and it's asked for here.
+pub async fn park_to_archive(state: &AppState, session: &db::SessionRow) -> Result<(), ParkError> {
+    let id = session.id;
+    if park_at_owner(state, id, "archive", false, true)
+        .await?
+        .is_none()
+    {
+        state
+            .hub
+            .park(id, || async {
+                suspend(state, id, "archive").await?;
+                // Asked for again below if this fails: failing here would give the parked session its agent back.
+                if let Err(e) = db::request_archive(&state.db, id).await {
+                    tracing::warn!(session = %id, error = %e, "asking for a session's archive as it parks");
+                }
+                Ok(())
+            })
+            .await?;
+    }
+    state
+        .hub
+        .while_parked(id, || async {
+            db::request_archive(&state.db, id).await?;
+            Ok(())
+        })
+        .await?;
+    Ok(())
 }
 
 /// Parks session `id` at its owner if that's another replica, saying whether it parked it; `None` when it's for this
@@ -753,12 +785,14 @@ async fn park_at_owner(
     id: Uuid,
     why: &str,
     quiet: bool,
+    archive: bool,
 ) -> Result<Option<bool>, ParkError> {
     let parked = state
         .hub
         .forward(id, || Call::Park {
             why: why.to_owned(),
             quiet,
+            archive,
         })
         .await
         .map_err(park_error_from_rpc)?;
@@ -1283,20 +1317,37 @@ pub async fn wake_forwarded(
 /// Whether a wake `by` gets past autopilot's hold (ADR 32). Once its run has ended, only the owner or the next run wakes
 /// a session, and news waits for then; but news about its own work (a pull request it opened or set to merge, its
 /// proposal decided) wakes it anyway (the note of 2026-12-10), and the session stays held. Asked once the session is
-/// sure to wake otherwise, so only a wake that's attempted is counted.
-async fn past_hold(db: &sqlx::PgPool, id: Uuid, by: By, why: &str) -> sqlx::Result<bool> {
+/// sure to wake otherwise, so only a wake that's attempted is counted, on the run it gives back in [`Past::Noted`].
+async fn past_hold(db: &sqlx::PgPool, id: Uuid, by: By, why: &str) -> sqlx::Result<Past> {
     if !matches!(by, By::News | By::OwnWork) || !sloppod_db::autopilot::held(db, id).await? {
-        return Ok(true);
+        return Ok(Past::Free);
     }
     if by != By::OwnWork {
         tracing::info!(session = %id, why, "not waking a session held after its autopilot run");
-        return Ok(false);
+        return Ok(Past::Held);
     }
     let noted = sloppod_db::autopilot::note_held_wake(db, id).await?;
-    if !noted {
-        tracing::info!(session = %id, why, "not waking a held session that isn't one of its run's");
+    if noted.is_none() {
+        tracing::info!(session = %id, why, "not waking a held session that isn't one of its run's, or no longer held");
     }
-    Ok(noted)
+    Ok(noted.map_or(Past::Held, Past::Noted))
+}
+
+/// What [`past_hold`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Past {
+    /// Nothing holds the wake back.
+    Free,
+    /// Held: it doesn't wake.
+    Held,
+    /// Held, and woken for its own work, counted on this run's row.
+    Noted(Uuid),
+}
+
+impl Past {
+    fn wakes(self) -> bool {
+        self != Past::Held
+    }
 }
 
 async fn wake_as(
@@ -1321,33 +1372,38 @@ async fn wake_as(
     }
     let news = matches!(by, By::News | By::OwnWork);
     let requested = chrono::Utc::now();
-    // An archived one is resumed by the owner or a message, not by news (ADR 25); the news waits for then. A preview
-    // wakes none whose archiving was even asked for: archiving ends its logins. Decided
-    // on the row under the transition lock, so an archive that begins after `session` was read holds it back too.
+    // An archived one, or one whose archiving was even asked for, is resumed by the owner or a message, not by news or a
+    // preview (ADR 25): the news waits for then, and archiving ends a preview's logins. Decided on the row under the
+    // transition lock, so an archive that begins after `session` was read holds it back too.
     let woke = std::sync::atomic::AtomicBool::new(false);
     let may = |current: &db::SessionRow| {
         let archived = current.archived_for_news();
         let may = match by {
             By::Hand => true,
             By::News | By::OwnWork => !archived,
-            By::Preview => {
-                !archived && current.archive_requested_at.is_none() && current.deleted_at.is_none()
-            }
+            By::Preview => !archived && current.deleted_at.is_none(),
         };
         if !may {
             tracing::info!(session = %current.id, why, "not waking an archived session");
         }
         may
     };
+    let noted = std::sync::Mutex::new(None);
     let check = || async {
         let holds = match login {
             Some(login) => sloppod_db::previews::holds(&state.db, login).await?,
-            None => past_hold(&state.db, session.id, by, why).await?,
+            None => {
+                let past = past_hold(&state.db, session.id, by, why).await?;
+                if let Past::Noted(run) = past {
+                    *noted.lock().unwrap() = Some(run);
+                }
+                past.wakes()
+            }
         };
         woke.store(holds, std::sync::atomic::Ordering::Relaxed);
         Ok(holds)
     };
-    state
+    let woken = state
         .hub
         .wake_if_checked(session.id, may, check, || async {
             tracing::info!(session = %session.id, why, "waking a parked session");
@@ -1392,8 +1448,19 @@ async fn wake_as(
                 .emit(session.id, crate::events::woken(why, news));
             Ok(())
         })
-        .await
-        .inspect_err(|_| state.traces.start_ended(session.id, "failed"))?;
+        .await;
+    if let Err(e) = woken {
+        state.traces.start_ended(session.id, "failed");
+        // Parked again, a held session's wake for its own work isn't one the controller should leave up.
+        let run = noted.lock().unwrap().take();
+        if let Some(run) = run
+            && let Err(e) =
+                sloppod_db::autopilot::unnote_held_wake(&state.db, session.id, run).await
+        {
+            tracing::warn!(session = %session.id, error = %e, "taking back a held session's failed wake");
+        }
+        return Err(e);
+    }
     Ok(woke.load(std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -3004,8 +3071,8 @@ mod tests {
     /// the run, which the controller reads (ADR 32's note of 2026-12-10).
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn a_held_session_wakes_for_its_own_work_but_not_other_news(db: sqlx::PgPool) {
-        use super::{By, past_hold};
-        use sloppod_db::autopilot::{RunStart, adopt, held};
+        use super::{By, Past, past_hold};
+        use sloppod_db::autopilot::{RunStart, adopt, held, note_held_wake, unnote_held_wake};
         let id = sloppod_db::test_util::session(&db, "dev").await;
         let graph = uuid::Uuid::now_v7();
         sqlx::query("insert into work_graphs (id, owner, name) values ($1, 'dev', 'g')")
@@ -3035,6 +3102,7 @@ mod tests {
                 .execute(&db)
                 .await
                 .unwrap();
+            run
         };
         let wakes = async || -> i32 {
             sqlx::query_scalar(
@@ -3046,19 +3114,70 @@ mod tests {
             .unwrap()
         };
         // While nothing holds it, news wakes it as any parked session.
-        assert!(past_hold(&db, id, By::News, "test").await.unwrap());
+        assert!(past_hold(&db, id, By::News, "test").await.unwrap().wakes());
 
-        run().await;
+        let first = run().await;
         assert!(held(&db, id).await.unwrap());
-        assert!(!past_hold(&db, id, By::News, "test").await.unwrap());
+        assert!(!past_hold(&db, id, By::News, "test").await.unwrap().wakes());
         for woken in 1..=5 {
-            assert!(past_hold(&db, id, By::OwnWork, "test").await.unwrap());
+            assert!(
+                past_hold(&db, id, By::OwnWork, "test")
+                    .await
+                    .unwrap()
+                    .wakes()
+            );
             assert_eq!(wakes().await, woken);
             // Woken for its own work, it stays held: other news still waits.
             assert!(held(&db, id).await.unwrap());
-            assert!(!past_hold(&db, id, By::News, "test").await.unwrap());
+            assert!(!past_hold(&db, id, By::News, "test").await.unwrap().wakes());
         }
-        assert!(past_hold(&db, id, By::Hand, "test").await.unwrap());
+        assert!(past_hold(&db, id, By::Hand, "test").await.unwrap().wakes());
         assert_eq!(wakes().await, 5);
+
+        // A wake whose placement fails takes its count back, on the run it was counted on, though a later run took the
+        // session over meanwhile; on which none lands, as it's no longer held.
+        let Past::Noted(counted) = past_hold(&db, id, By::OwnWork, "test").await.unwrap() else {
+            panic!("not counted");
+        };
+        assert_eq!((counted, wakes().await), (first, 6));
+        let later = uuid::Uuid::now_v7();
+        sqlx::query(
+            "insert into autopilot_runs (id, graph_id, owner, account, ends_at) \
+             values ($1, $2, 'dev', $3, now() + interval '1 hour')",
+        )
+        .bind(later)
+        .bind(graph)
+        .bind(uuid::Uuid::now_v7())
+        .execute(&db)
+        .await
+        .unwrap();
+        sloppod_db::autopilot::hold(&db, later, id, None, true)
+            .await
+            .unwrap();
+        assert_eq!(note_held_wake(&db, id).await.unwrap(), None);
+        unnote_held_wake(&db, id, counted).await.unwrap();
+        assert_eq!(wakes().await, 0, "the later run's");
+        let first_wakes: i32 = sqlx::query_scalar(
+            "select held_wakes from autopilot_run_sessions where session_id = $1 and run_id = $2",
+        )
+        .bind(id)
+        .bind(first)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(first_wakes, 5);
+    }
+
+    /// News doesn't wake a session its owner asked to have archived (ADR 25), which the archive asks for before it
+    /// parks the session, so news waiting for its agent doesn't wake it once it's parked, which would clear the request.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn news_doesnt_wake_a_session_its_owner_asked_to_archive(db: sqlx::PgPool) {
+        let id = sloppod_db::test_util::session(&db, "dev").await;
+        let row = async || crate::db::get_session(&db, id).await.unwrap().unwrap();
+        assert!(!crate::db::archived_for_news(&db, id).await.unwrap());
+        assert!(!row().await.archived_for_news());
+        crate::db::request_archive(&db, id).await.unwrap();
+        assert!(crate::db::archived_for_news(&db, id).await.unwrap());
+        assert!(row().await.archived_for_news());
     }
 }

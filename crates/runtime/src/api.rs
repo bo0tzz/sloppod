@@ -1306,10 +1306,9 @@ async fn archive_session(
         ));
     }
     if session.archived_at.is_none() {
-        lifecycle::park(&state, &session, "archive")
+        lifecycle::park_to_archive(&state, &session)
             .await
             .map_err(park_error)?;
-        db::request_archive(&state.db, id).await?;
         crate::waits::end_all(&state, id, "archived", "the user archived the session").await;
     }
     let session = db::get_session(&state.db, id)

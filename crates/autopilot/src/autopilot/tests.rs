@@ -248,6 +248,7 @@ async fn the_controller_leaves_a_held_session_woken_for_its_own_work_up(db: PgPo
         sloppod_db::autopilot::note_held_wake(&db, woken)
             .await
             .unwrap()
+            .is_some()
     );
     for phase in ["starting", "idle"] {
         sqlx::query("update sessions set phase = $2 where id = $1")

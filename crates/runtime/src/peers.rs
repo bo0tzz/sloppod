@@ -108,7 +108,11 @@ async fn serve_call(state: &AppState, session: Uuid, call: Call) -> Result<Value
                 .forwarded(session, || crate::acp::act(state, session, &method, params))
                 .await
         }
-        Call::Park { why, quiet } => {
+        Call::Park {
+            why,
+            quiet,
+            archive,
+        } => {
             state
                 .hub
                 .forwarded(session, || async {
@@ -118,6 +122,10 @@ async fn serve_call(state: &AppState, session: Uuid, call: Call) -> Result<Value
                         .ok_or_else(|| RpcError::of(ErrorKind::NotFound, "no such session"))?;
                     let parked = if quiet {
                         crate::lifecycle::park_quiet(state, &row, &why).await
+                    } else if archive {
+                        crate::lifecycle::park_to_archive(state, &row)
+                            .await
+                            .map(|()| true)
                     } else {
                         crate::lifecycle::park(state, &row, &why)
                             .await
