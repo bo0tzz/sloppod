@@ -3,7 +3,6 @@
 //! whose pod runs the real client, so the owner's subscription is used as it's meant to be. Judgements are advisory:
 //! they can make sloppod tell someone something, never authorize anything.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -11,9 +10,9 @@ use sloppod_contracts::{Grant, capability};
 use sloppod_protocol::api::{Phase, ProposalStatus, ReviewPolicy, SessionKind};
 use uuid::Uuid;
 
-use crate::link::AgentConn;
 use crate::{AppState, db, events, lifecycle};
 use sloppod_protocol::link::COMMANDS_EVERY;
+use sloppod_session::handle::Call;
 
 pub use sloppod_state::inference::Inference;
 
@@ -41,7 +40,6 @@ pub async fn judge(
         .await?;
     let session = utility_session(state, owner).await?;
     state.inference.used(session);
-    let agent = agent_up(state, session).await?;
     let command = [CLAUDE, "-p", "--model", model, "--output-format", "json"]
         .map(str::to_owned)
         .to_vec();
@@ -52,10 +50,7 @@ pub async fn judge(
             "judgements".to_owned(),
         ),
     ];
-    let output = agent
-        .run(command, env, prompt.to_owned(), RUN_TIMEOUT)
-        .await
-        .map_err(anyhow::Error::msg);
+    let output = run_at_owner(state, session, command, env, prompt).await;
     state.inference.used(session);
     let verdict = output.and_then(|output| reply(&output));
     match &verdict {
@@ -120,11 +115,41 @@ async fn utility_session(state: &AppState, owner: &str) -> anyhow::Result<Uuid> 
     Ok(id)
 }
 
-async fn agent_up(state: &AppState, session: Uuid) -> anyhow::Result<Arc<AgentConn>> {
+/// Runs `command` in the utility session's pod, through its agent wherever that's linked (ADR 38): here, or at the
+/// replica that owns the session, over the peer link. Waits for the agent to be up, e.g. after waking it.
+async fn run_at_owner(
+    state: &AppState,
+    session: Uuid,
+    command: Vec<String>,
+    env: Vec<(String, String)>,
+    prompt: &str,
+) -> anyhow::Result<String> {
     let deadline = Instant::now() + UP_TIMEOUT;
     loop {
-        if let Some(agent) = state.hub.agent(session).await {
-            return Ok(agent);
+        let forwarded = state
+            .hub
+            .forward(session, || Call::Run {
+                command: command.clone(),
+                env: env.clone(),
+                input: prompt.to_owned(),
+                timeout_secs: RUN_TIMEOUT.as_secs(),
+            })
+            .await;
+        match forwarded {
+            Ok(Some(ran)) => {
+                let ran: Result<String, String> = serde_json::from_value(ran)?;
+                return ran.map_err(anyhow::Error::msg);
+            }
+            Ok(None) => {
+                if let Some(agent) = state.hub.agent(session).await {
+                    return agent
+                        .run(command, env, prompt.to_owned(), RUN_TIMEOUT)
+                        .await
+                        .map_err(anyhow::Error::msg);
+                }
+            }
+            Err(e) if e.is_no_agent() => {}
+            Err(e) => anyhow::bail!("{}", e.message),
         }
         if Instant::now() >= deadline {
             anyhow::bail!("the utility session's pod didn't come up in time");

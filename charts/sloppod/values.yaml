@@ -166,6 +166,12 @@ serviceAccount:
 # covers every sloppod crate, since a target matches as a prefix.
 logLevel: info,sloppod=debug
 
+# How many runtime replicas run (ADR 38). They share the sessions, each owning some, and a deploy rolls them one at a
+# time: each drains on SIGTERM, handing its sessions to the others, so nothing goes down. With more than one, a
+# PodDisruptionBudget keeps all but one up through a node drain. One is still supported: it owns every session; a
+# deploy still surges a second pod and hands the sessions to it, but losing the one pod leaves nothing serving.
+replicas: 2
+
 resources:
   requests:
     cpu: 50m
@@ -179,6 +185,7 @@ podAnnotations: {}
 priorityClassName: ""
 nodeSelector: {}
 tolerations: []
+# Empty spreads the replicas across nodes where it can (preferred anti-affinity), so one node going down takes one.
 affinity: {}
 
 networkPolicy:
