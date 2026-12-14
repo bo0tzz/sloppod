@@ -140,8 +140,8 @@ pub async fn start_session(
         new.requested_at.unwrap_or_else(chrono::Utc::now),
     );
     let started = record_and_place(state, id, new).await;
-    if let Err(e) = &started {
-        state.traces.start_failed(id, &format!("{e:#}"));
+    if started.is_err() {
+        state.traces.start_ended(id, "failed");
     }
     started
 }
@@ -1521,7 +1521,7 @@ async fn wake_as(
         })
         .await;
     if let Err(e) = woken {
-        state.traces.start_failed(session.id, &format!("{e:#}"));
+        state.traces.start_ended(session.id, "failed");
         // Parked again, a held session's wake for its own work isn't one the controller should leave up.
         let run = noted.lock().unwrap().take();
         if let Some(run) = run
