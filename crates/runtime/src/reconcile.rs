@@ -258,7 +258,8 @@ async fn active(
 }
 
 /// Suspends a parked or stopped session's pod that runs again, and fences it in; removes egress it was released of
-/// once its pod is gone. Release (`storage::release_unused`) takes it from a fence on, as after any park.
+/// once its pod is gone. Release (`storage::release_unused`) takes it from a fence on, as after any park. Any replica
+/// does this, owner or not, so under the session's egress lock, which a wake on any replica takes to leave parked.
 async fn not_acting(
     cluster: &Cluster<'_>,
     id: Uuid,
@@ -271,14 +272,14 @@ async fn not_acting(
     }
     cluster
         .hub
-        .while_so(
+        .while_so_held(
             id,
             |row| matches!(row.phase(), Phase::Parked | Phase::Stopped),
-            |_| async move {
+            |_, egress| async move {
                 let session = id.to_string();
                 if runs {
                     // Fenced first, so a pod that won't suspend is still denied egress, and release takes it from here.
-                    cluster.hub.release_egress(id, cluster.enforcer).await?;
+                    egress.release(cluster.enforcer).await?;
                     db::set_released(cluster.db, id, false).await?;
                     tracing::info!(%session, "suspending the pod of a session that's parked or stopped");
                     return cluster
@@ -295,9 +296,9 @@ async fn not_acting(
                     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                 if gone {
                     tracing::info!(%session, "removing the egress a session was released of");
-                    cluster.hub.remove_egress(id, cluster.enforcer).await
+                    egress.remove(cluster.enforcer).await
                 } else {
-                    cluster.hub.release_egress(id, cluster.enforcer).await?;
+                    egress.release(cluster.enforcer).await?;
                     db::set_released(cluster.db, id, false).await?;
                     Ok(())
                 }

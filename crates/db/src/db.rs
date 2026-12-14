@@ -2297,10 +2297,12 @@ pub async fn set_disk_full_told(db: &PgPool, id: Uuid, told: bool) -> sqlx::Resu
         .map(|_| ())
 }
 
-/// Records whether the session's pod-side objects are removed (`true`) or it has been placed again (`false`).
+/// Records whether the session's pod-side objects are removed (`true`) or it has been placed again (`false`). Removed
+/// is recorded only of a parked or stopped session: one woken meanwhile has them back.
 pub async fn set_released(db: &PgPool, id: Uuid, released: bool) -> sqlx::Result<()> {
     sqlx::query(
-        "update sessions set released_at = case when $2 then coalesce(released_at, now()) end where id = $1",
+        "update sessions set released_at = case when $2 then coalesce(released_at, now()) end where id = $1 \
+         and (not $2 or phase in ('parked', 'stopped'))",
     )
     .bind(id)
     .bind(released)
