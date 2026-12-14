@@ -1919,7 +1919,8 @@ pub fn archive_quiet_since(state: &AppState) -> Option<chrono::DateTime<chrono::
         .map(|after| chrono::Utc::now() - after)
 }
 
-/// Archives a parked session if it's due ([`archive_now`]), under its transition lock, so a wake waits for it.
+/// Archives a parked session if it's due ([`archive_now`]), under its transition and egress locks, so a wake on any
+/// replica waits for it: its removals can't land after the wake has placed it again.
 async fn archive(
     state: &AppState,
     id: Uuid,
@@ -1927,10 +1928,19 @@ async fn archive(
 ) -> anyhow::Result<bool> {
     let archived = state
         .hub
-        .while_parked(id, || {
-            archive_now(&*state.placement, &state.db, id, quiet_since, |session| {
-                release_archived(state, session)
-            })
+        .while_parked_held(id, |_, egress| async move {
+            let egress = &egress;
+            archive_now(
+                &*state.placement,
+                &state.db,
+                id,
+                quiet_since,
+                |session| async move {
+                    egress.remove(&*state.enforcer).await?;
+                    remove_keys(state, &session).await
+                },
+            )
+            .await
         })
         .await?;
     if archived == Some(true) {

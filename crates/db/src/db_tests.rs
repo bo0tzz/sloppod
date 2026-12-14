@@ -1870,6 +1870,12 @@ async fn what_parked_and_stopped_sessions_keep_is_found_to_release(db: PgPool) {
     assert!(!ids(db::unreleased(&db, None).await.unwrap()).contains(&parked));
     db::set_released(&db, parked, false).await.unwrap();
     assert!(ids(db::unreleased(&db, None).await.unwrap()).contains(&parked));
+
+    // One woken since a sweep read it as parked isn't recorded as released.
+    db::set_phase(&db, parked, Phase::Starting).await.unwrap();
+    db::set_released(&db, parked, true).await.unwrap();
+    db::set_phase(&db, parked, Phase::Parked).await.unwrap();
+    assert!(ids(db::unreleased(&db, None).await.unwrap()).contains(&parked));
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
