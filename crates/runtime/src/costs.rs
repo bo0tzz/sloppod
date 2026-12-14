@@ -183,7 +183,7 @@ async fn earliest(query: &Query<'_>, now: DateTime<Utc>) -> anyhow::Result<Optio
     let first =
         async |start: DateTime<Utc>, end: DateTime<Utc>| -> anyhow::Result<Option<DateTime<Utc>>> {
             Ok(query
-                .spent(start, end)
+                .spent(None, start, end)
                 .await?
                 .iter()
                 .filter_map(|series| series.steps.first().map(|(at, _)| *at))
@@ -259,10 +259,9 @@ pub(crate) async fn pass(
                         }
                 });
             let dollars: f64 = query
-                .spent(from, end)
+                .spent(Some(session), from, end)
                 .await?
                 .iter()
-                .filter(|series| series.session == Some(session))
                 .map(|series| series.total())
                 .sum();
             (dollars, whole)

@@ -856,6 +856,9 @@ pub static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .expect("building the metrics query client")
 });
 
+/// The label a series of a session's telemetry names the session by.
+const SESSION: &str = "sloppod.session.id";
+
 /// A label of a series under either spelling: as the runtime exports it (`sloppod.credential.id`), or as a store
 /// that converts names to Prometheus' has it (`sloppod_credential_id`).
 fn label<'a>(metric: &'a serde_json::Map<String, Value>, name: &str) -> Option<&'a str> {
@@ -886,23 +889,37 @@ impl Spent {
 type Series = (serde_json::Map<String, Value>, Vec<Reading>);
 
 impl Query<'_> {
-    /// Every series of a metric from `start` to `end`, a minute apart or more. `name` is a regex of its name under
-    /// either spelling. With `summed`, each reading is the sum of the points since the one before (`sum_over_time`),
-    /// which is how a delta counter's are read.
+    /// Every series of a metric from `start` to `end`, a minute apart or more, or only a session's if `session` says
+    /// which. `name` is a regex of its name under either spelling. With `summed`, each reading is the sum of the points
+    /// since the one before (`sum_over_time`), which is how a delta counter's are read.
     async fn series(
         &self,
         name: &str,
         summed: bool,
+        session: Option<Uuid>,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> anyhow::Result<Vec<Series>> {
         let step = step(start, end);
-        let selector = format!("{{__name__=~\"{name}\"}}");
-        let query = if summed {
-            format!("sum_over_time({selector}[{step}s])")
-        } else {
-            selector
+        let selectors = match session {
+            None => vec![format!("{{__name__=~\"{name}\"}}")],
+            // The session's label under either spelling, as `label` reads it: a store has only one of them.
+            Some(session) => [SESSION.to_string(), SESSION.replace('.', "_")]
+                .into_iter()
+                .map(|label| format!("{{__name__=~\"{name}\", {label}=\"{session}\"}}"))
+                .collect(),
         };
+        let query = selectors
+            .into_iter()
+            .map(|selector| {
+                if summed {
+                    format!("sum_over_time({selector}[{step}s])")
+                } else {
+                    selector
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" or ");
         let url = reqwest::Url::parse_with_params(
             &format!("{}/api/v1/query_range", self.base.trim_end_matches('/')),
             &[
@@ -956,7 +973,7 @@ impl Query<'_> {
     ) -> anyhow::Result<Vec<Reading>> {
         let account = account.to_string();
         let mut merged: BTreeMap<i64, f64> = BTreeMap::new();
-        for (metric, readings) in self.series(name, false, start, end).await? {
+        for (metric, readings) in self.series(name, false, None, start, end).await? {
             if label(&metric, "sloppod.credential.id") != Some(account.as_str())
                 || window.is_some_and(|w| label(&metric, "sloppod.quota.window") != Some(w))
             {
@@ -973,11 +990,12 @@ impl Query<'_> {
             .collect())
     }
 
-    /// What every session spent from `start` to `end`, by Claude Code's cost counter, a series at a time. Sessions
-    /// export it as deltas, stamped so ([`TEMPORALITY`]); what's left of it from before was cumulative, and is read
-    /// as such.
+    /// What every session spent from `start` to `end`, or only `session` if it says which, by Claude Code's cost
+    /// counter, a series at a time. Sessions export it as deltas, stamped so ([`TEMPORALITY`]); what's left of it from
+    /// before was cumulative, and is read as such.
     pub async fn spent(
         &self,
+        session: Option<Uuid>,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> anyhow::Result<Vec<Spent>> {
@@ -987,12 +1005,12 @@ impl Query<'_> {
         let delta =
             |metric: &serde_json::Map<String, Value>| label(metric, TEMPORALITY) == Some("delta");
         let deltas = self
-            .series(COST, true, start, end)
+            .series(COST, true, session, start, end)
             .await?
             .into_iter()
             .filter(|(metric, _)| delta(metric))
             .map(|(metric, readings)| Spent {
-                session: uuid(&metric, "sloppod.session.id"),
+                session: uuid(&metric, SESSION),
                 account: uuid(&metric, "sloppod.credential.id"),
                 // The first reading sums what came before `start`.
                 steps: readings
@@ -1003,12 +1021,12 @@ impl Query<'_> {
                     .collect(),
             });
         let cumulative = self
-            .series(COST, false, start, end)
+            .series(COST, false, session, start, end)
             .await?
             .into_iter()
             .filter(|(metric, _)| !delta(metric))
             .map(|(metric, readings)| Spent {
-                session: uuid(&metric, "sloppod.session.id"),
+                session: uuid(&metric, SESSION),
                 account: uuid(&metric, "sloppod.credential.id"),
                 // A series whose first reading comes after `start` began within the span: its process started there, from
                 // nothing, so all of that first reading was spent in it.
@@ -1164,7 +1182,7 @@ impl Query<'_> {
         let utilization = self
             .readings(UTILIZATION, account, Some("five_hour"), start, now)
             .await?;
-        let spent = self.spent(start, now).await?;
+        let spent = self.spent(None, start, now).await?;
         let mut totals: HashMap<Uuid, f64> = HashMap::new();
         for series in &spent {
             if let Some(session) = series.session {
@@ -1279,7 +1297,7 @@ async fn by_spend(
             .into_iter()
             .collect();
     let (spent, others_spent) = split_spent(
-        &query.spent(now - OTHERS_OVER, now).await?,
+        &query.spent(None, now - OTHERS_OVER, now).await?,
         &own,
         run.account,
         now,
@@ -1558,6 +1576,7 @@ pub mod test_util {
                         .into_iter()
                         .filter(|s| kind(s["metric"]["__name__"].as_str().unwrap()) == asked)
                         .filter(|s| summed || s["metric"]["sloppod.temporality"] != "delta")
+                        .filter(|s| selects(&params["query"], &s["metric"]))
                         .collect();
                     axum::Json(json!({
                         "status": "success",
@@ -1570,6 +1589,26 @@ pub mod test_util {
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await });
         base
+    }
+
+    /// Whether a series' labels match a session's in `query`, as a store matches them: under the spelling the query
+    /// names, exactly. A query that names no session matches every series.
+    pub fn selects(query: &str, metric: &Value) -> bool {
+        let wanted: Vec<(String, &str)> = [SESSION.to_string(), SESSION.replace('.', "_")]
+            .into_iter()
+            .flat_map(|label| {
+                let prefix = format!("{label}=\"");
+                query
+                    .match_indices(&prefix)
+                    .filter_map(|(i, _)| query[i + prefix.len()..].split('"').next())
+                    .map(|id| (label.clone(), id))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        wanted.is_empty()
+            || wanted
+                .iter()
+                .any(|(label, id)| metric[label.as_str()].as_str() == Some(*id))
     }
 
     pub fn series(metric: Value, values: &[(i64, f64)]) -> Value {
@@ -2257,7 +2296,7 @@ mod tests {
             http: &http,
             base: &base,
         };
-        let mut spent = query.spent(at(0), at(30)).await.unwrap();
+        let mut spent = query.spent(None, at(0), at(30)).await.unwrap();
         let deltas = spent.iter().position(|s| s.session == Some(since)).unwrap();
         let deltas = spent.remove(deltas);
         assert_eq!(deltas.account, Some(account));

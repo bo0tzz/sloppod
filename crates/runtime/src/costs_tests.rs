@@ -3,7 +3,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::*;
-use crate::autopilot::pace::test_util::{at, query_api, series};
+use crate::autopilot::pace::test_util::{at, query_api, selects, series};
 use crate::work::rules::{LinkKind, Role};
 use crate::work::{Actor, NewItem, NewLink};
 
@@ -268,6 +268,7 @@ async fn evaluating_api(exports: Vec<(Uuid, Vec<(i64, f64)>)>) -> String {
                 let result: Vec<serde_json::Value> = if params["query"].starts_with("sum_over_time(") {
                     exports
                         .iter()
+                        .filter(|(session, _)| selects(&params["query"], &json!({"sloppod.session.id": session.to_string()})))
                         .map(|(session, points)| {
                             let values: Vec<serde_json::Value> = (0..)
                                 .map(|i| start + i * step)
@@ -434,4 +435,33 @@ async fn a_session_exported_cumulatively_is_read_from_nothing(db: PgPool) {
     read_all(&db, &base, 200).await;
     assert_eq!(spend(&db, twice).await, Some((5.0, true)));
     assert_eq!(spend(&db, once).await, Some((4.0, true)));
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_session_is_read_from_its_own_series_alone(db: PgPool) {
+    let graph = crate::work::create_graph(&db, "dev", "costs")
+        .await
+        .unwrap()
+        .id;
+    // Under the label as the runtime exports it, or as a store that converts names has it.
+    let converted = |session: Uuid, readings: &[(i64, f64)]| {
+        series(
+            json!({"__name__": "claude_code_cost_usage_USD_total", "sloppod.temporality": "delta", "sloppod_session_id": session.to_string()}),
+            readings,
+        )
+    };
+    let exported = linked_session(&db, item(&db, graph, "exported").await, 60, 100).await;
+    let renamed = linked_session(&db, item(&db, graph, "converted").await, 60, 100).await;
+    let base = query_api(vec![
+        cost(Uuid::now_v7(), &[(0, 0.5)]),
+        cost(exported, &[(70, 1.0), (80, 2.0)]),
+        converted(renamed, &[(70, 4.0)]),
+        // Another session's, in its span and under either spelling: the store isn't asked for them.
+        cost(Uuid::now_v7(), &[(75, 8.0)]),
+        converted(Uuid::now_v7(), &[(75, 16.0)]),
+    ])
+    .await;
+    read_all(&db, &base, 200).await;
+    assert_eq!(spend(&db, exported).await, Some((3.0, true)));
+    assert_eq!(spend(&db, renamed).await, Some((4.0, true)));
 }
