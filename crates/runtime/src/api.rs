@@ -1738,7 +1738,7 @@ async fn revoke_standing_approval(
     }
 }
 
-/// The hosts the user's sessions reach directly besides their grants (#95): the deployment's package hosts, which
+/// The hosts the user's sessions reach directly besides their grants (#95): the built-in package hosts, which
 /// sessions with `packages` reach, and the user's own, which all their sessions reach.
 async fn list_hosts(
     State(state): State<AppState>,
@@ -1746,7 +1746,7 @@ async fn list_hosts(
 ) -> ApiResult<impl IntoResponse> {
     let own = db::owner_hosts(&state.db, &user).await?;
     Ok(Json(json!({
-        "packages": state.config.direct_hosts,
+        "packages": &*sloppod_observe::config::PACKAGE_HOSTS,
         "own": own,
     })))
 }
