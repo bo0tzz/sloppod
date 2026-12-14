@@ -285,7 +285,7 @@ async fn main() -> anyhow::Result<()> {
     // Before any session's egress is applied, or the listener written, on every replica alike.
     state
         .cilium
-        .share(&state.policies.hosts(), &state.config.direct_hosts);
+        .share(&state.policies.hosts(), &sloppod_observe::config::PACKAGE_HOSTS);
     let waker = state.clone();
     state.hub.set_proposal_kinds(state.proposals.clone());
     state.hub.set_fanout(outbox.clone());

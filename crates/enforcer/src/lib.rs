@@ -149,7 +149,7 @@ impl Cilium {
     }
 
     /// Sets what the shared certificate covers, on every replica alike, before the listener is written or a session's
-    /// egress applied: `hosts`, the request policies', and `direct`, the deployment's direct hosts, as far as a
+    /// egress applied: `hosts`, the request policies', and `direct`, the built-in package hosts, as far as a
     /// certificate can name them ([`cert_name`]).
     pub fn share(&self, hosts: &[String], direct: &[String]) {
         *self.shared_names.write().expect("the shared names") =
