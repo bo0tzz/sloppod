@@ -6,8 +6,10 @@ use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
-use opentelemetry_proto::tonic::metrics::v1::AggregationTemporality;
 use opentelemetry_proto::tonic::metrics::v1::metric::Data;
+use opentelemetry_proto::tonic::metrics::v1::{
+    AggregationTemporality, Histogram, HistogramDataPoint,
+};
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost::Message;
 use sloppod_contracts::MetricExport;
@@ -143,6 +145,9 @@ pub fn stamp(
                     });
                     for metric in &mut scope.metrics {
                         strip(&mut metric.metadata);
+                        if exported(&metric.name) == MetricExport::Totals {
+                            explicit(&mut metric.data);
+                        }
                         match &mut metric.data {
                             Some(Data::Gauge(gauge)) => {
                                 gauge
@@ -169,13 +174,7 @@ pub fn stamp(
                                 })
                             }
                             Some(Data::ExponentialHistogram(histogram)) => {
-                                let totals = exported(&metric.name) == MetricExport::Totals;
                                 histogram.data_points.iter_mut().for_each(|p| {
-                                    if totals {
-                                        p.positive = None;
-                                        p.negative = None;
-                                        p.zero_count = 0;
-                                    }
                                     strip_point(
                                         &mut p.attributes,
                                         histogram.aggregation_temporality,
@@ -230,13 +229,41 @@ pub fn stamp(
     })
 }
 
+/// An exponential histogram as an explicit one with no bounds, its one bucket (`+Inf`) holding its count, which the
+/// cut to totals keeps: its own buckets can't be cut and still add up to its count, as OTLP needs, without claiming
+/// where its values fell.
+fn explicit(data: &mut Option<Data>) {
+    let Some(Data::ExponentialHistogram(histogram)) = data else {
+        return;
+    };
+    *data = Some(Data::Histogram(Histogram {
+        aggregation_temporality: histogram.aggregation_temporality,
+        data_points: std::mem::take(&mut histogram.data_points)
+            .into_iter()
+            .map(|p| HistogramDataPoint {
+                attributes: p.attributes,
+                start_time_unix_nano: p.start_time_unix_nano,
+                time_unix_nano: p.time_unix_nano,
+                count: p.count,
+                sum: p.sum,
+                bucket_counts: vec![p.count],
+                explicit_bounds: Vec::new(),
+                exemplars: p.exemplars,
+                flags: p.flags,
+                min: p.min,
+                max: p.max,
+            })
+            .collect(),
+    }));
+}
+
 #[cfg(test)]
 mod tests {
     use opentelemetry_proto::tonic::common::v1::{InstrumentationScope, KeyValueList};
     use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
     use opentelemetry_proto::tonic::metrics::v1::{
-        Gauge, Histogram, HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics,
-        ScopeMetrics, Sum,
+        ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Metric, NumberDataPoint,
+        ResourceMetrics, ScopeMetrics, Sum, exponential_histogram_data_point::Buckets,
     };
     use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span, span};
 
@@ -307,6 +334,81 @@ mod tests {
         assert_eq!(points[1].1.bucket_counts, [5]);
         assert!(points[1].1.explicit_bounds.is_empty());
         assert_eq!((points[1].1.count, points[1].1.sum), (5, Some(12.0)));
+    }
+
+    #[test]
+    fn an_exponential_histogram_cut_to_its_totals_becomes_an_explicit_one_that_adds_up() {
+        let histogram = |name: &str| Metric {
+            name: name.into(),
+            data: Some(Data::ExponentialHistogram(ExponentialHistogram {
+                aggregation_temporality: AggregationTemporality::Cumulative as i32,
+                data_points: vec![ExponentialHistogramDataPoint {
+                    attributes: vec![string("tool", "Bash")],
+                    time_unix_nano: 7,
+                    count: 6,
+                    sum: Some(20.0),
+                    scale: 2,
+                    zero_count: 1,
+                    positive: Some(Buckets {
+                        offset: 3,
+                        bucket_counts: vec![2, 3],
+                    }),
+                    min: Some(0.0),
+                    max: Some(9.0),
+                    ..Default::default()
+                }],
+            })),
+            ..Default::default()
+        };
+        let export = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![histogram("kept"), histogram("totals")],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let stamped = stamp(
+            Signal::Metrics,
+            &export.encode_to_vec(),
+            &session(),
+            |name| match name {
+                "totals" => MetricExport::Totals,
+                _ => MetricExport::Whole,
+            },
+        )
+        .unwrap();
+        let stamped = ExportMetricsServiceRequest::decode(stamped.as_slice()).unwrap();
+        let metrics = &stamped.resource_metrics[0].scope_metrics[0].metrics;
+        assert_eq!(metrics[0].name, "kept");
+        let Some(Data::ExponentialHistogram(kept)) = &metrics[0].data else {
+            panic!("kept whole isn't exponential");
+        };
+        assert_eq!(kept.data_points[0].zero_count, 1);
+        assert_eq!(metrics[1].name, "totals");
+        let Some(Data::Histogram(totals)) = &metrics[1].data else {
+            panic!("cut to totals isn't an explicit histogram");
+        };
+        assert_eq!(
+            totals.aggregation_temporality,
+            AggregationTemporality::Cumulative as i32
+        );
+        let point = &totals.data_points[0];
+        assert!(point.explicit_bounds.is_empty());
+        assert_eq!(point.bucket_counts, [6]);
+        assert_eq!(point.bucket_counts.iter().sum::<u64>(), point.count);
+        assert_eq!(
+            (point.sum, point.min, point.max, point.time_unix_nano),
+            (Some(20.0), Some(0.0), Some(9.0), 7)
+        );
+        assert_eq!(
+            attributes(&point.attributes),
+            [
+                ("tool".to_string(), "Bash".to_string()),
+                (TEMPORALITY.to_string(), "cumulative".to_string())
+            ]
+        );
     }
 
     fn attributes(attributes: &[KeyValue]) -> Vec<(String, String)> {
