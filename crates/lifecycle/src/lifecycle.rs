@@ -342,12 +342,33 @@ pub fn owner_hosts_changed(state: &AppState, owner: &str) {
 /// the write's turn comes (ADR 11). Says whether it did: a session that isn't acting gets none. Run when its pod is
 /// placed, and again when its grants or its owner's hosts change or the user sends it a link to a new host.
 pub async fn apply_egress(state: &AppState, id: Uuid) -> anyhow::Result<bool> {
+    apply_egress_as(state, id, false).await
+}
+
+/// [`apply_egress`], where `strict` passes a failed Kubernetes reconcile on as an error rather than applying the rest
+/// and trying again later: purging needs a session's bindings gone before its row is.
+async fn apply_egress_as(state: &AppState, id: Uuid, strict: bool) -> anyhow::Result<bool> {
     let (applied, revoked) = state
         .hub
         .with_egress(id, |session| async move {
             // Its RBAC bindings follow its grants whether it's acting or not, under the same lock as its egress:
             // access lost tears its kube listener down before they go.
-            let kube = crate::kube::reconcile(state, id, session.as_ref()).await?;
+            // One that fails (a binding the runtime may no longer delete, say) leaves the session with no redirect to the
+            // API server, and the rest of its egress is applied all the same; it's tried again.
+            // Its retries keep their backoff until the whole apply works, not just the reconcile.
+            let mut reconciled = false;
+            let kube = match crate::kube::reconcile(state, id, session.as_ref()).await {
+                Ok(kube) => {
+                    reconciled = true;
+                    kube
+                }
+                Err(e) if strict => return Err(e),
+                Err(e) => {
+                    tracing::warn!(session = %id, error = %e, "reconciling a session's Kubernetes access; trying again");
+                    crate::kube::retry(state, id);
+                    crate::kube::Reconciled::failed()
+                }
+            };
             let applied = match session {
                 Some(session) if session.not_acting().is_none() => {
                     let linked = db::linked_hosts(&state.db, id).await?;
@@ -369,6 +390,9 @@ pub async fn apply_egress(state: &AppState, id: Uuid) -> anyhow::Result<bool> {
             if kube.cut {
                 // Its kube listener is written again for the grants left, if any are, or isn't needed.
                 crate::kube::finish(state, id).await?;
+            }
+            if reconciled {
+                crate::kube::reconciled(id);
             }
             Ok::<_, anyhow::Error>((applied, kube.revoked))
         })
@@ -682,7 +706,7 @@ pub async fn purge_deleted(state: &AppState) {
             let purged = match remove_session(state, &session).await {
                 // A deleted session wants no Kubernetes access: its bindings and identity go before it's purged.
                 Ok(true) => match async {
-                    apply_egress(state, session.id).await?;
+                    apply_egress_as(state, session.id, true).await?;
                     delete_shown(state, session.id).await
                 }
                 .await
