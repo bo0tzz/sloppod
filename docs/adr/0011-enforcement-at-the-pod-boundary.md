@@ -277,3 +277,5 @@ What the grant allows (levels, scopes, approval) is in [ADR 2](0002-capabilities
 - **It expires once idle.** Given without an expiry, the grant runs out a day after it was last used ([ADR 2](0002-capabilities.md), same date): each request its rule lets through moves the expiry on, at most every five minutes per replica, written outside the request's path. An expiry set by hand is fixed.
 
 Not tried in a cluster here; the end-to-end steps (`dev/e2e.sh`) cover the spike note's first checks, a host on no list without and with the grant, a `POST`, a private address, a connection on 443 to an address that isn't the named host's, and plain requests naming other hosts.
+
+2026-12-14: the chart runs two runtime replicas by default and rolls them ([ADR 38](0038-several-runtime-replicas.md), step 5), so the authorizer now has the redundancy its 2026-12-08 note describes: a deploy or a lost replica costs Envoy a reconnect to another replica, not authenticated egress. One replica stays a supported setup, without that redundancy.

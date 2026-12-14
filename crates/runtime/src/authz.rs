@@ -277,6 +277,7 @@ fn respond(decision: Decision) -> CheckResponse {
             status,
             message,
             content_type,
+            ..
         } => deny_with(status, &message, content_type.as_deref()),
     }
 }
@@ -399,6 +400,15 @@ async fn decide_by(
             Verdict::Allow
         }
         Decision::Deny {
+            status,
+            message,
+            expected: true,
+            ..
+        } => {
+            tracing::debug!(session = %session.id, method = %request.method, %host, path = %request.path_only(), status, %message, "deny (expected)");
+            Verdict::Deny
+        }
+        Decision::Deny {
             status, message, ..
         } => {
             tracing::info!(session = %session.id, method = %request.method, %host, path = %request.path_only(), status, "deny");
@@ -418,6 +428,7 @@ fn unavailable(message: impl Into<String>) -> Decision {
         status: 503,
         message: message.into(),
         content_type: None,
+        expected: false,
     }
 }
 

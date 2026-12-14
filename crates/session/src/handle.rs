@@ -9,6 +9,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -88,6 +89,15 @@ pub enum Call {
         how: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         login: Option<sloppod_db::previews::Login>,
+    },
+    /// Runs a command in the session's pod apart from its agent ([`crate::agent::AgentConn::run`]), as a judgement does
+    /// (ADR 26): `Ok` with its output or `Err` with why it failed. Answered [`no_agent`] while the session's agent isn't
+    /// linked to its owner.
+    Run {
+        command: Vec<String>,
+        env: Vec<(String, String)>,
+        input: String,
+        timeout_secs: u64,
     },
 }
 
@@ -249,6 +259,20 @@ impl RpcError {
     /// Whether this is [`moved`]'s answer.
     pub fn is_moved(&self) -> bool {
         self.code == ErrorKind::Unavailable.rpc_code() && self.message == MOVED
+    }
+}
+
+const NO_AGENT: &str = "the session's agent isn't linked to its owner";
+
+/// What the owner answers [`Call::Run`] while the session's agent isn't linked to it.
+pub fn no_agent() -> RpcError {
+    RpcError::of(ErrorKind::Unavailable, NO_AGENT)
+}
+
+impl RpcError {
+    /// Whether this is [`no_agent`]'s answer.
+    pub fn is_no_agent(&self) -> bool {
+        self.code == ErrorKind::Unavailable.rpc_code() && self.message == NO_AGENT
     }
 }
 
@@ -509,6 +533,21 @@ impl Hub {
                         .await
                         .map_err(question_failed)?;
                     Value::Null
+                }
+                Call::Run {
+                    command,
+                    env,
+                    input,
+                    timeout_secs,
+                } => {
+                    let agent = self.agent(id).await.ok_or_else(no_agent)?;
+                    let ran = agent
+                        .run(command, env, input, Duration::from_secs(timeout_secs))
+                        .await;
+                    match ran {
+                        Ok(output) => serde_json::json!({ "Ok": output }),
+                        Err(why) => serde_json::json!({ "Err": why }),
+                    }
                 }
                 Call::Acp { .. }
                 | Call::Park { .. }

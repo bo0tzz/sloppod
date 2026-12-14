@@ -357,6 +357,7 @@ pub async fn send(
             status,
             message,
             content_type,
+            ..
         } => {
             let status = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
             let content_type = content_type.unwrap_or_else(|| "text/plain; charset=utf-8".into());

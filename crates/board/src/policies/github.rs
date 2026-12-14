@@ -782,6 +782,7 @@ impl Push {
             status: 200,
             message: body,
             content_type: Some("application/x-git-receive-pack-result".into()),
+            expected: false,
         }
     }
 }

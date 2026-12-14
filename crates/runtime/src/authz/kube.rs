@@ -122,6 +122,7 @@ pub async fn decide(
                 status: refusal.status,
                 message: refusal.message,
                 content_type: None,
+                expected: false,
             },
             verdict,
         )

@@ -62,3 +62,15 @@ own when it's unset. An empty list turns it off.
 {{- list (dict "name" "read" "clusterRole" (printf "%s-kube-read" $fullname)) (dict "name" "write" "clusterRole" (printf "%s-kube-write" $fullname)) (dict "name" "admin" "clusterRole" (printf "%s-kube-admin" $fullname)) | toJson -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+The runtime's replicas: 2 when the values have no `replicas`, as after `helm upgrade --reuse-values` from a chart
+without it.
+*/}}
+{{- define "sloppod.replicas" -}}
+{{- if hasKey .Values "replicas" -}}
+{{- $r := toString .Values.replicas -}}
+{{- if not (regexMatch "^[0-9]+$" $r) }}{{ fail (printf "replicas must be a whole number, not %q" $r) }}{{ end -}}
+{{- $r -}}
+{{- else -}}2{{- end -}}
+{{- end -}}
