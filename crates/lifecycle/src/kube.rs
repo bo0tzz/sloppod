@@ -16,14 +16,31 @@ use crate::{AppState, db};
 const ROLE_BINDING: &str = "RoleBinding";
 const CLUSTER_ROLE_BINDING: &str = "ClusterRoleBinding";
 
-/// The bindings a session's live grants call for: those still as approved (a grant whose level's rules changed is
-/// suspended, and binds nothing until it's approved again).
-pub fn desired(access: &KubeAccess, grants: &[records::KubeGrant]) -> Vec<(KubeBinding, String)> {
+/// The bindings a session's live grants call for: those still as approved (a grant whose level's rules changed
+/// binds nothing), and the ones `recorded` for a grant whose level the watch hasn't read yet (as the runtime starts),
+/// so streams open under it go on; the authorizer refuses its requests until the level is read, and that read
+/// reconciles it.
+pub fn desired(
+    access: &KubeAccess,
+    grants: &[records::KubeGrant],
+    recorded: &[KubeBinding],
+) -> Vec<(KubeBinding, String)> {
     let mut wanted = Vec::new();
     for grant in grants {
-        if grant.expires_at.is_some_and(|at| at <= chrono::Utc::now())
-            || !access.as_approved(&grant.params)
-        {
+        if grant.expires_at.is_some_and(|at| at <= chrono::Utc::now()) {
+            continue;
+        }
+        if access.pending(&grant.params) {
+            let role = grant.params["cluster_role"].as_str().unwrap_or_default();
+            wanted.extend(
+                recorded
+                    .iter()
+                    .filter(|b| b.grant_id == grant.id)
+                    .map(|b| (b.clone(), role.to_owned())),
+            );
+            continue;
+        }
+        if !access.as_approved(&grant.params) {
             continue;
         }
         let role = grant.params["cluster_role"]
@@ -91,21 +108,6 @@ pub async fn reconcile(
         }
         _ => Vec::new(),
     };
-    // Until the watch has read a grant's level (as the runtime starts), nothing is cut or revoked: its bindings and
-    // listener stay as they are, so streams open under a grant that still stands go on. The first read reconciles it.
-    let now = chrono::Utc::now();
-    if grants
-        .iter()
-        .any(|g| g.expires_at.is_none_or(|at| at > now) && state.kube_access.pending(&g.params))
-    {
-        let recorded = records::bindings(&state.db, id).await?;
-        return Ok(Reconciled {
-            live: !recorded.is_empty(),
-            cut: false,
-            epoch: records::listener(&state.db, id).await?.to_string(),
-            revoked: Vec::new(),
-        });
-    }
     // A grant whose level's rules or scope are known to have changed is revoked rather than left suspended, so putting
     // them back doesn't bring it back without another approval (ADR 2).
     let mut revoked = Vec::new();
@@ -120,8 +122,8 @@ pub async fn reconcile(
         }
     }
     let grants = kept;
-    let wanted = desired(&state.kube_access, &grants);
     let recorded = records::bindings(&state.db, id).await?;
+    let wanted = desired(&state.kube_access, &grants, &recorded);
     let tearing = records::in_teardown(&state.db, id).await?;
     if wanted.is_empty() && recorded.is_empty() && !tearing {
         return Ok(Reconciled {
@@ -373,7 +375,7 @@ mod tests {
                 json!({"level": "read", "cluster_role": "r", "rules_hash": "old", "namespaces": ["a"]}),
             ),
         ];
-        let wanted = desired(&access, &grants);
+        let wanted = desired(&access, &grants, &[]);
         let kinds: Vec<(&str, &str)> = wanted
             .iter()
             .map(|(b, _)| (b.kind.as_str(), b.namespace.as_str()))
@@ -387,5 +389,42 @@ mod tests {
             ]
         );
         assert!(wanted.iter().all(|(_, role)| role == "r"));
+    }
+
+    #[test]
+    fn a_grant_whose_level_is_unread_keeps_what_it_has_bound_and_nothing_else() {
+        let access = KubeAccess::new(
+            Settings {
+                levels: vec![("read".into(), "r".into())],
+                namespaces: vec!["a".into()],
+                ..Default::default()
+            },
+            None,
+        );
+        let grant = |expires_at| records::KubeGrant {
+            id: Uuid::now_v7(),
+            params: json!({"level": "read", "cluster_role": "r", "rules_hash": "h", "namespaces": ["a"]}),
+            expires_at,
+        };
+        let (live, ran_out, revoked) = (
+            grant(None),
+            grant(Some(chrono::Utc::now() - chrono::Duration::minutes(1))),
+            grant(None),
+        );
+        let bound = |g: &records::KubeGrant| KubeBinding {
+            grant_id: g.id,
+            kind: ROLE_BINDING.into(),
+            namespace: "a".into(),
+            name: binding_name(&g.id),
+            params_hash: params_hash(&g.params),
+        };
+        let recorded = vec![bound(&live), bound(&ran_out), bound(&revoked)];
+        // The revoked grant is no longer among the live ones, and the one that ran out doesn't count: only the live
+        // one's binding stays, so the others' count as stale and the listener is cut.
+        let wanted = desired(&access, &[live.clone(), ran_out], &recorded);
+        assert_eq!(wanted, vec![(bound(&live), "r".to_owned())]);
+        // Read, it's judged as any other: a level read with other rules binds nothing.
+        access.set_level("read", Some(&json!({"rules": []})));
+        assert!(desired(&access, &[live], &recorded).is_empty());
     }
 }
