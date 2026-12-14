@@ -575,7 +575,9 @@ toolStore:
 ```
 
 The chart then makes both claims and grants the runtime `get`, `list`, `create` and `delete` on Jobs and `get` on `pods/log` in its namespace, where it reads each installer's answer.
-If the namespace has default-deny policies, allow the installer's pods (`app.kubernetes.io/component: sloppod-tool-installer`) egress to the internet over HTTPS: GitHub, the tools' download hosts (e.g. `nodejs.org`, `static.rust-lang.org`) and mise's aqua registry.
+With `networkPolicy.enabled` (the default), the chart holds the installer's pods (`app.kubernetes.io/component: sloppod-tool-installer`) to DNS and public addresses on ports 443 and 80, never the cluster or a private network: a session can name a packslip project whose signed resources point anywhere.
+They need GitHub, the tools' download hosts (e.g. `nodejs.org`, `static.rust-lang.org`) and mise's aqua registry; a proxy or mirror on a private address needs that policy widened.
+If the namespace has other default-deny policies, allow them that egress too.
 
 ## Work graphs' Inbox
 

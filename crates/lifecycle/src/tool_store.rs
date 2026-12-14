@@ -204,11 +204,14 @@ pub fn plan(request: &InstallRequest) -> Result<Plan, String> {
 
 fn unsupported(kind: &str) -> String {
     if kind == "packslip" {
-        return "only packslip tools from GitHub (`packslip:github.com/...`) are in the tool store; this one \
-                installs into the session's own volume"
+        return "only packslip tools from GitHub (`packslip:github.com/...`) are in the tool store, so it wasn't \
+                installed; `mise install` in the session installs it into the session's own volume"
             .to_owned();
     }
-    format!("{kind} tools aren't in the tool store yet; they install into the session's own volume")
+    format!(
+        "{kind} tools aren't in the tool store yet, so it wasn't installed; `mise install` in the session installs it \
+         into the session's own volume"
+    )
 }
 
 /// Whether a `mise.toml` tool asks for options (`{ version = "1", bin = "x" }`), which the store doesn't take; rust's

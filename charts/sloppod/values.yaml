@@ -182,7 +182,8 @@ tolerations: []
 affinity: {}
 
 networkPolicy:
-  # Restrict the runtime's ingress: the authorizer port only from Cilium's Envoy, the API from these entities.
+  # Restrict the runtime's ingress (the authorizer port only from Cilium's Envoy, the API from these entities), and with
+  # the tool store on, its installer's egress to DNS and public addresses over HTTP(S).
   enabled: true
   httpFrom: [cluster, ingress]
 
