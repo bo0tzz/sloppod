@@ -337,7 +337,7 @@ fn listener_config(
 
 /// A session's CiliumEnvoyConfig: one listener, with a chain for each way a session's connections arrive (ADR 11,
 /// 2026-12-05), told apart by the TLS inspector:
-/// - plain HTTP to port 443, from the pod's own proxy (the supervisor's), which terminated the pod's TLS: sent on
+/// - plain HTTP to port 443, which nothing of the pod's sends (the supervisor's proxy speaks TLS to the listener): sent on
 ///   over TLS to the original destination, which has to prove it's the request's host before the request leaves;
 /// - plain HTTP to port 80: sent on as it came, and marked `plain` for the authorizer;
 /// - TLS to 443, from clients that ignore the proxy (matched on the port too: Envoy picks by port before transport, so
