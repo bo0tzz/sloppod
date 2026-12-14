@@ -286,6 +286,89 @@ async fn a_turn_yields_a_trace_with_its_prompt_and_its_proposals() {
     );
 }
 
+#[tokio::test]
+async fn the_agent_working_by_itself_after_a_turn_is_traced() {
+    let mut h = Harness::ready().await;
+    let (traces, exporter) = crate::traces::Traces::in_memory();
+    h.hub.set_traces(traces.clone());
+    let turn = h.prompt("Run the tests in the background");
+    let request = h.next().await;
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+    // Bookkeeping outside a turn isn't work.
+    let commands = json!({"sessionUpdate": "available_commands_update", "availableCommands": []});
+    from_agent(&h.hub, h.id, &h.agent, agent_update(commands)).await;
+    // The background task's end starts Claude Code on its own, until its result.
+    let say = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Tests pass."}});
+    from_agent(&h.hub, h.id, &h.agent, agent_update(say)).await;
+    let result = json!({"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": {"amount": 0.1, "currency": "USD"},
+        "_meta": {"_claude/origin": {"kind": "task-notification"}}});
+    from_agent(&h.hub, h.id, &h.agent, agent_update(result)).await;
+
+    let mut spans = Vec::new();
+    for _ in 0..100 {
+        spans = exporter.get_finished_spans().unwrap();
+        if spans.iter().any(|s| s.name == "sloppod.agent.background") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let background: Vec<_> = spans
+        .iter()
+        .filter(|s| s.name == "sloppod.agent.background")
+        .collect();
+    assert_eq!(background.len(), 1);
+    let turn = spans.iter().find(|s| s.name == "sloppod.turn").unwrap();
+    assert_eq!(
+        background[0].links.links[0].span_context,
+        turn.span_context
+    );
+    for attribute in [
+        ("sloppod.agent.background.end", "ended"),
+        ("sloppod.agent.background.origin", "task-notification"),
+    ] {
+        assert!(
+            background[0]
+                .attributes
+                .contains(&opentelemetry::KeyValue::new(attribute.0, attribute.1)),
+            "{attribute:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_turn_taken_over_from_a_link_that_went_is_traced_as_resumed() {
+    let stopped = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+    let turn = json!({"jsonrpc": "2.0", "id": 7, "method": "session/prompt",
+        "params": {"sessionId": "agent-session", "_meta": {"traceparent": stopped}}});
+    let h = Harness::starting().await;
+    let (traces, exporter) = crate::traces::Traces::in_memory();
+    h.hub.set_traces(traces);
+    h.hub.adopt_agent(h.id, &h.agent, running(vec![turn.clone()])).await;
+    h.respond(&turn, json!({"stopReason": "end_turn"})).await;
+    let mut spans = Vec::new();
+    for _ in 0..100 {
+        spans = exporter.get_finished_spans().unwrap();
+        if spans.iter().any(|s| s.name == "sloppod.turn") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let turn = spans.iter().find(|s| s.name == "sloppod.turn").unwrap();
+    assert!(
+        turn.attributes
+            .contains(&opentelemetry::KeyValue::new("sloppod.turn.resumed", true))
+    );
+    assert!(
+        turn.attributes
+            .contains(&opentelemetry::KeyValue::new("sloppod.turn.end", "ended"))
+    );
+    assert_eq!(
+        turn.links.links[0].span_context,
+        crate::traces::remote(stopped).unwrap()
+    );
+}
+
 /// What the user's request sent the prompt from, with its span named as a UI or the API names it.
 fn prompt_from(id: Uuid, text: &str, traceparent: &str) -> Value {
     json!({
