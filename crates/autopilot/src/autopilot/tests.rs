@@ -417,6 +417,28 @@ fn a_runs_session_starts_with_its_items_repository_the_settings_grants_and_track
             format!(r#"work {{"graph":"{graph}","level":"track"}}"#),
         ]
     );
+
+    // A repository the settings grant with a token or named branches starts with that grant, first, as GitHub spells it.
+    let token = Uuid::now_v7().to_string();
+    let configured = vec![StartingGrant {
+        capability: "repo".into(),
+        params: json!({"repo": "Bo0tzz/Sloppod", "branches": "named"}),
+        credential: Some(token.clone()),
+    }];
+    let wanted = starting_set(
+        &["bo0tzz/sloppod".to_owned()],
+        &["github"],
+        &configured,
+        graph,
+        "track",
+    );
+    assert_eq!(wanted.len(), 3);
+    assert_eq!(wanted[0].capability, "repo");
+    assert_eq!(
+        wanted[0].params,
+        json!({"repo": "bo0tzz/sloppod", "branches": "named"})
+    );
+    assert_eq!(wanted[0].credential.as_deref(), Some(token.as_str()));
 }
 
 #[test]

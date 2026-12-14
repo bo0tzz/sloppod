@@ -1134,7 +1134,6 @@ async fn launch(
     let (_, model) = checked_account(state, owner, run.account, settings.model.as_deref())
         .await?
         .map_err(anyhow::Error::msg)?;
-    let listing = crate::starting::accessible_repos(state, owner).await;
     let (wanted, first_only, of) = match new.repos {
         Repos::Of(item) => {
             let graph_items = crate::work::graph_items(&state.db, owner, run.graph_id)
@@ -1147,6 +1146,12 @@ async fn launch(
             (wanted, true, format!("item {}", item.id))
         }
         Repos::These(wanted) => (wanted.to_vec(), false, format!("run {}", run.id)),
+    };
+    // Nothing to look for needs no listing, so a failed one doesn't hold up a session without a repository.
+    let listing = if wanted.is_empty() {
+        Ok(Vec::new())
+    } else {
+        crate::starting::accessible_repos(state, owner).await
     };
     let repos = starting_repos(listing, &wanted, first_only, &of)?;
     let wanted = starting_set(
@@ -1235,7 +1240,7 @@ fn starting_repos(
     Ok(repos)
 }
 
-/// A run's session's starting set: its repositories, the built-ins on by default, the settings' grants (less any
+/// A run's session's starting set: its repositories (as the settings grant them, if they do), the built-ins on by default, the settings' grants (less any
 /// for the same repository or this graph), and `work` on the graph at `level`.
 fn starting_set(
     repos: &[String],
@@ -1246,10 +1251,19 @@ fn starting_set(
 ) -> Vec<StartingGrant> {
     let mut wanted: Vec<StartingGrant> = Vec::new();
     for repo in repos {
+        // The settings' grant for the same repository, with its credential and branches, as GitHub spells it.
+        let configured = extra.iter().find(|g| {
+            g.capability == capability::REPO
+                && g.params["repo"]
+                    .as_str()
+                    .is_some_and(|b| sloppod_contracts::same_repo(repo, b))
+        });
+        let mut params = configured.map_or_else(|| json!({}), |g| g.params.clone());
+        params["repo"] = json!(repo);
         wanted.push(StartingGrant {
             capability: capability::REPO.into(),
-            params: json!({"repo": repo}),
-            credential: None,
+            params,
+            credential: configured.and_then(|g| g.credential.clone()),
         });
     }
     wanted.extend(built_ins.iter().map(|c| StartingGrant {

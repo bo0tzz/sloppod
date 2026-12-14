@@ -35,7 +35,10 @@
   );
   let error = $state<{ message: string; noAccount: boolean } | null>(null);
   /** The GitHub App's repositories couldn't be listed: said, so the card offering none isn't taken for an App that reaches none. */
-  let reposError = $state(false);
+  let listFailed = $state(false);
+  /** Why the suggestion for the draft as it is now failed for want of the App's repositories (a 502): sending then
+   * stops rather than start the session without the repository it would have suggested. */
+  let suggestFailed = $state<string | null>(null);
   let repos = $state<string[]>([]);
   let textarea = $state<HTMLTextAreaElement | null>(null);
 
@@ -137,6 +140,7 @@
         if (mine === generation) {
           pending = false;
           fresh = true;
+          suggestFailed = null;
           suggested = true;
           shown = set;
           suggestRepo(set);
@@ -145,8 +149,10 @@
         return set;
       },
       (e) => {
-        if (mine === generation) pending = false;
-        if (e instanceof ApiError && e.status === 502) reposError = true;
+        if (mine === generation) {
+          pending = false;
+          suggestFailed = e instanceof ApiError && e.status === 502 ? e.message : null;
+        }
         return null;
       },
     );
@@ -157,10 +163,10 @@
     const listed = api.listRepos().then(
       (list) => {
         repos = list;
-        reposError = false;
+        listFailed = false;
       },
       () => {
-        reposError = true;
+        listFailed = true;
       },
     );
     // Opened for an item from its graph: it's picked as a ready one would be, once the repositories it may link are known.
@@ -313,6 +319,8 @@
       if (!fresh) {
         clearTimeout(timer);
         set = await suggest(prompt);
+        // Without the App's repositories nothing can say which one this is about; the user picks one (or none) or tries again.
+        if (!set && suggestFailed && !touched.repos) throw new Error(suggestFailed);
       }
       // What the user set is sent as they set it, the rest from the suggestion for this prompt. With nothing set and no
       // suggestion, no grants are sent and the runtime derives the starting set itself, the same way.
@@ -471,7 +479,9 @@
     </span>
   {:else if error}
     <span class="text-danger" data-testid="composer-error">Couldn't start the session: {error.message}</span>
-  {:else if reposError}
+  {:else if listFailed}
     <span class="text-danger" data-testid="composer-error">Couldn't list your GitHub App's repositories, so none are offered. Reload to try again.</span>
+  {:else if suggestFailed}
+    <span class="text-danger" data-testid="composer-error">Couldn't suggest a repository: {suggestFailed}</span>
   {/if}
 {/snippet}
