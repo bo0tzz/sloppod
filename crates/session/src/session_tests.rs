@@ -8630,6 +8630,10 @@ async fn a_sweep_on_another_replica_cant_undo_a_wake(db: sqlx::PgPool) {
     let woken = wake_applying(&waking, &enforcer, id);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!woken.is_finished(), "the wake waits for the sweep");
+    // Before it leaves parked, not only before its apply: a sweep's other removals, such as archiving's, can't land
+    // on a session already being placed.
+    let row = sloppod_db::db::get_session(&db, id).await.unwrap().unwrap();
+    assert_eq!(row.phase(), Phase::Parked);
     go_on.notify_one();
     assert_eq!(sweep.await.unwrap(), Some(()));
     woken.await.unwrap();
