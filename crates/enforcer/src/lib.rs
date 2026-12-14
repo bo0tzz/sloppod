@@ -716,6 +716,36 @@ impl Enforcer for Cilium {
     }
 
     async fn cut_kube(&self, session_id: &str) -> Result<()> {
+        // The redirect goes first, then the listener: deleting a listener a policy still redirects to left the streams
+        // open through it going (CI on #898), where the spike, which took the redirect away first, saw them stop.
+        if let Some(policy) = self
+            .policies
+            .get_opt(&policy_name(session_id))
+            .await
+            .map_err(err)?
+        {
+            let egress = policy.data["spec"]["egress"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let kept: Vec<Value> = egress
+                .iter()
+                .filter(|rule| !is_kube_rule(rule))
+                .cloned()
+                .collect();
+            if kept.len() != egress.len() {
+                self.policies
+                    .patch(
+                        &policy_name(session_id),
+                        &PatchParams::default(),
+                        &Patch::Merge(&json!({"spec": {"egress": kept}})),
+                    )
+                    .await
+                    .map_err(err)?;
+                // For the agents to take the redirect away before the listener goes.
+                tokio::time::sleep(KUBE_CUT_SETTLE).await;
+            }
+        }
         self.delete_kube(session_id).await
     }
 
@@ -937,6 +967,16 @@ fn kube_rule(session_id: &str, epoch: &str) -> Value {
             },
         }],
     })
+}
+
+/// How long a cut waits between taking a session's kube redirect away and deleting its listener.
+const KUBE_CUT_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a policy's egress rule is a session's redirect to its kube listener ([`kube_rule`]).
+fn is_kube_rule(rule: &Value) -> bool {
+    rule["toEntities"]
+        .as_array()
+        .is_some_and(|e| e.iter().any(|e| e == "kube-apiserver"))
 }
 
 impl Cilium {
