@@ -8603,6 +8603,72 @@ fn wake_applying(hub: &Arc<Hub>, enforcer: &Arc<Recording>, id: Uuid) -> JoinHan
     })
 }
 
+/// Waits, up to a few seconds, until a connection to the test's database waits for an advisory lock.
+async fn waiting_for_a_lock(db: &sqlx::PgPool) {
+    let waiting = async {
+        loop {
+            let (n,): (i64,) = sqlx::query_as(
+                "select count(*) from pg_locks where locktype = 'advisory' and not granted \
+                 and database = (select oid from pg_database where datname = current_database())",
+            )
+            .fetch_one(db)
+            .await
+            .unwrap();
+            if n > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("nothing waited for the egress lock");
+}
+
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn a_wake_on_another_replica_decides_on_what_a_sweep_left(db: sqlx::PgPool) {
+    let (waking, sweeping, id) = two_replicas(&db).await;
+    let (read, go_on) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let archive = tokio::spawn({
+        let (db, read, go_on) = (db.clone(), read.clone(), go_on.clone());
+        async move {
+            sweeping
+                .while_parked_held(id, |_, _egress| async move {
+                    read.notify_one();
+                    go_on.notified().await;
+                    sloppod_db::db::set_archived(&db, id).await?;
+                    Ok(())
+                })
+                .await
+                .unwrap()
+        }
+    });
+    read.notified().await;
+
+    // A wake that only an unarchived session may have, as a preview's does, asked for while it's being archived.
+    let woken = tokio::spawn({
+        let hub = waking.clone();
+        async move {
+            hub.wake_if(
+                id,
+                |row| row.archived_at.is_none(),
+                || async { panic!("an archived session was placed") },
+            )
+            .await
+            .unwrap()
+        }
+    });
+    waiting_for_a_lock(&db).await;
+    go_on.notify_one();
+    assert_eq!(archive.await.unwrap(), Some(()));
+    woken.await.unwrap();
+    let row = sloppod_db::db::get_session(&db, id).await.unwrap().unwrap();
+    assert_eq!(row.phase(), Phase::Parked);
+}
+
 #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn a_sweep_on_another_replica_cant_undo_a_wake(db: sqlx::PgPool) {
     let (waking, sweeping, id) = two_replicas(&db).await;
@@ -8628,7 +8694,7 @@ async fn a_sweep_on_another_replica_cant_undo_a_wake(db: sqlx::PgPool) {
     });
     read.notified().await;
     let woken = wake_applying(&waking, &enforcer, id);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    waiting_for_a_lock(&db).await;
     assert!(!woken.is_finished(), "the wake waits for the sweep");
     // Before it leaves parked, not only before its apply: a sweep's other removals, such as archiving's, can't land
     // on a session already being placed.

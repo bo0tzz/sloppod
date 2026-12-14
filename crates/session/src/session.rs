@@ -6965,17 +6965,10 @@ impl Hub {
     {
         let live = self.live(id);
         let _transition = live.transition.lock().await;
-        let (lock, row) = self.store.lock_egress(id).await?;
+        // Held here, not by what `f` is given, so it's held until `f` ends whether or not `f` keeps that.
+        let (_egress, row) = self.store.lock_egress(id).await?;
         match row {
-            Some(row) if holds(&row) => f(
-                row,
-                HeldEgress {
-                    id,
-                    _lock: StdMutex::new(lock),
-                },
-            )
-            .await
-            .map(Some),
+            Some(row) if holds(&row) => f(row, HeldEgress { id }).await.map(Some),
             _ => Ok(None),
         }
     }
@@ -7055,18 +7048,12 @@ impl Hub {
     {
         let live = self.live(id);
         let _transition = live.transition.lock().await;
-        let parked = self
-            .store
-            .get_session(id)
-            .await?
-            .is_some_and(|row| row.phase() == Phase::Parked && may(&row));
-        if !parked || !check().await? {
-            return Ok(());
-        }
-        // It leaves parked under its egress lock, read again under it: a sweep on another replica that read it as
-        // parked under that lock ([`Hub::while_so_held`]) is done before it wakes, and one after sees it isn't parked.
+        // Decided and left parked under its egress lock: a sweep on another replica that read it as parked under that
+        // lock ([`Hub::while_so_held`]), such as archiving, is done before `may` and `check` see it, and one after sees
+        // it isn't parked.
         let (egress, row) = self.store.lock_egress(id).await?;
-        if row.is_none_or(|row| row.phase() != Phase::Parked) {
+        let parked = row.is_some_and(|row| row.phase() == Phase::Parked && may(&row));
+        if !parked || !check().await? {
             return Ok(());
         }
         self.save_phase(id, Phase::Starting).await?;
@@ -7103,12 +7090,10 @@ impl Hub {
     }
 }
 
-/// A session's egress lock, held by a sweep for as long as it acts on the session as it read it under the lock
-/// ([`Hub::while_so_held`]); it writes the session's egress through this.
+/// Writes of a session's egress for a sweep that holds its egress lock ([`Hub::while_so_held`]), which only that
+/// gives.
 pub struct HeldEgress {
     id: Uuid,
-    // In a mutex only to be `Sync`, so a future that borrows it can be sent.
-    _lock: StdMutex<crate::store::EgressLock>,
 }
 
 impl HeldEgress {
