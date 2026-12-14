@@ -1181,6 +1181,7 @@ pub async fn resume_approved(state: &AppState) {
         &state.db,
         state.replica,
         &state.proposals,
+        telling(state),
         move |kind, carried| {
             let state = announcing.clone();
             async move { announce(&state, kind.as_ref(), carried).await }
@@ -1195,6 +1196,7 @@ async fn resume<F, Fut>(
     db: &sqlx::PgPool,
     replica: Uuid,
     kinds: &ProposalKinds,
+    tell: Tell,
     then: F,
 ) -> Vec<tokio::task::JoinHandle<()>>
 where
@@ -1211,9 +1213,9 @@ where
     rows.into_iter()
         .filter_map(|row| {
             let kind = kinds.get(&row.kind)?.clone();
-            let (db, then) = (db.clone(), then.clone());
+            let (db, then, tell) = (db.clone(), then.clone(), tell.clone());
             Some(tokio::spawn(async move {
-                match execute_claimed(&db, replica, row.id, kind.as_ref()).await {
+                match execute_claimed(&db, replica, row.id, kind.as_ref(), tell).await {
                     Ok(Some(carried)) => then(kind, carried).await,
                     Ok(None) => {}
                     Err(e) => {
@@ -1284,9 +1286,56 @@ struct Carried {
     session: db::SessionRow,
 }
 
+/// Tells a proposal's UIs it changed while it's carried out.
+type Tell = Arc<dyn Fn(&Proposal) + Send + Sync>;
+
+fn telling(state: &AppState) -> Tell {
+    let hub = state.hub.clone();
+    Arc::new(move |proposal| hub.broadcast_proposal(proposal))
+}
+
+#[cfg(test)]
+fn untold() -> Tell {
+    Arc::new(|_| {})
+}
+
+/// The proposal this task is carrying out, for [`report_progress`].
+struct Progressing {
+    db: sqlx::PgPool,
+    id: Uuid,
+    claim: i64,
+    tell: Tell,
+}
+
+tokio::task_local! {
+    static PROGRESSING: Progressing;
+}
+
+/// Says on the card of the proposal being carried out what it waits on, and until when at the latest: for a kind's
+/// `execute` that waits. It's gone once the proposal is carried out or fails. Does nothing outside carrying one out.
+pub async fn report_progress(note: String, until: Option<chrono::DateTime<chrono::Utc>>) {
+    let Ok((db, id, claim, tell)) =
+        PROGRESSING.try_with(|p| (p.db.clone(), p.id, p.claim, p.tell.clone()))
+    else {
+        return;
+    };
+    let progress = json!(sloppod_protocol::api::ProposalProgress {
+        note,
+        at: Some(chrono::Utc::now().to_rfc3339()),
+        until: until.map(|until| until.to_rfc3339()),
+    });
+    match executions::progress(&db, id, claim, Some(&progress)).await {
+        Ok(Some(row)) => tell(&row.to_api()),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(proposal = %id, error = %e, "recording a proposal's progress"),
+    }
+}
+
 /// Carries out approved proposal `id`, then tells whoever needs to hear.
 async fn carry_out(state: &AppState, id: Uuid, kind: &dyn ProposalKind) -> anyhow::Result<()> {
-    if let Some(carried) = execute_claimed(&state.db, state.replica, id, kind).await? {
+    if let Some(carried) =
+        execute_claimed(&state.db, state.replica, id, kind, telling(state)).await?
+    {
         announce(state, kind, carried).await;
     }
     Ok(())
@@ -1305,6 +1354,7 @@ async fn execute_claimed(
     replica: Uuid,
     id: Uuid,
     kind: &dyn ProposalKind,
+    tell: Tell,
 ) -> anyhow::Result<Option<Carried>> {
     let _slot = CARRYING.acquire().await?;
     // Read before it's claimed: a claim this replica took and then gave up on, its heartbeat still going, would keep
@@ -1341,6 +1391,15 @@ async fn execute_claimed(
             kind.execute(&context, id, payload).instrument(span).await
         }
     };
+    let execute = PROGRESSING.scope(
+        Progressing {
+            db: db.clone(),
+            id,
+            claim,
+            tell,
+        },
+        execute,
+    );
     let finished = execute_then_record(id, execute, |executed| {
         let db = db.clone();
         async move {
@@ -2398,6 +2457,7 @@ mod tests {
             review_session_id: None,
             summary: None,
             version: None,
+            progress: None,
         };
         assert_eq!(
             kinds
@@ -2428,6 +2488,7 @@ mod tests {
             review_session_id: None,
             summary: None,
             version: None,
+            progress: None,
         };
         assert!(outcome_wakes(&outcome(
             Some(json!({"message": "m", "grants_changed": true})),
@@ -2697,6 +2758,7 @@ mod tests {
             Ok(json!({}))
         }
         async fn execute(&self, _: &SessionContext, _: Uuid, _: &Value) -> Result<Value> {
+            report_progress("taking its time".into(), None).await;
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             self.executed
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2747,8 +2809,8 @@ mod tests {
             }
         };
         let (on_a, on_b) = tokio::join!(
-            resume(&db, a, &kinds, then.clone()),
-            resume(&db, b, &kinds, then.clone())
+            resume(&db, a, &kinds, untold(), then.clone()),
+            resume(&db, b, &kinds, untold(), then.clone())
         );
         assert!(!on_a.is_empty() || !on_b.is_empty());
         for task in on_a.into_iter().chain(on_b) {
@@ -2761,13 +2823,13 @@ mod tests {
         assert_eq!(carried[0].id, id);
         assert_eq!(carried[0].status, ProposalStatus::Executed);
         // Nothing is left to resume.
-        assert!(resume(&db, a, &kinds, then).await.is_empty());
+        assert!(resume(&db, a, &kinds, untold(), then).await.is_empty());
 
         // Two taking the same proposal at the same moment: one carries it out, the other finds it locked or done.
         let id = approved(&db, "test.slow", json!({})).await;
         let (on_a, on_b) = tokio::join!(
-            execute_claimed(&db, a, id, slow.as_ref()),
-            execute_claimed(&db, b, id, slow.as_ref())
+            execute_claimed(&db, a, id, slow.as_ref(), untold()),
+            execute_claimed(&db, b, id, slow.as_ref(), untold())
         );
         assert_eq!(
             [on_a.unwrap().is_some(), on_b.unwrap().is_some()]
@@ -2793,20 +2855,42 @@ mod tests {
             .await;
         let slow = Slow::default();
         assert!(
-            execute_claimed(&db, alive, id, &slow)
+            execute_claimed(&db, alive, id, &slow, untold())
                 .await
                 .unwrap()
                 .is_none(),
             "its replica is alive"
         );
         lapse(&db, dead).await;
-        let carried = execute_claimed(&db, alive, id, &slow)
+        let carried = execute_claimed(&db, alive, id, &slow, untold())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(carried.finished.status, ProposalStatus::Failed);
         assert_eq!(carried.finished.error.as_deref(), Some("reconciled"));
         assert_eq!(slow.executed.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// What a kind says it waits on while it's carried out is recorded and told to its UIs, and gone once it's done.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn progress_while_carrying_out_is_told_and_cleared(db: sqlx::PgPool) {
+        let a = replica(&db).await;
+        let id = approved(&db, "test.slow", json!({})).await;
+        let told = Arc::new(std::sync::Mutex::new(Vec::<Proposal>::new()));
+        let telling = told.clone();
+        let tell: Tell = Arc::new(move |p| telling.lock().unwrap().push(p.clone()));
+        let carried = execute_claimed(&db, a, id, &Slow::default(), tell)
+            .await
+            .unwrap()
+            .unwrap();
+        let told = told.lock().unwrap().clone();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].status, ProposalStatus::Approved);
+        assert_eq!(
+            told[0].progress.as_ref().map(|p| p.note.as_str()),
+            Some("taking its time")
+        );
+        assert!(carried.finished.to_api().progress.is_none());
     }
 
     /// A database that fails before anything is done leaves the proposal for the next sweep, while the replica that
@@ -2820,13 +2904,16 @@ mod tests {
             .execute(&db)
             .await
             .unwrap();
-        assert!(execute_claimed(&db, a, id, &slow).await.is_err());
+        assert!(execute_claimed(&db, a, id, &slow, untold()).await.is_err());
         sqlx::query("alter table sessions_away rename to sessions")
             .execute(&db)
             .await
             .unwrap();
         assert_eq!(executions::claimable(&db).await.unwrap().len(), 1);
-        let carried = execute_claimed(&db, a, id, &slow).await.unwrap().unwrap();
+        let carried = execute_claimed(&db, a, id, &slow, untold())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(carried.finished.status, ProposalStatus::Executed);
         assert_eq!(slow.reconciled.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
@@ -2848,7 +2935,7 @@ mod tests {
         let slow = Arc::new(Slow::default());
         let mut kinds = ProposalKinds::default();
         kinds.register(slow.clone());
-        let tasks = resume(&small, a, &kinds, |_, _| async {}).await;
+        let tasks = resume(&small, a, &kinds, untold(), |_, _| async {}).await;
         assert_eq!(tasks.len(), 12);
         // Without a bound, every connection holds a lock and waits for another to record its outcome: it hangs.
         tokio::time::timeout(std::time::Duration::from_secs(60), async {

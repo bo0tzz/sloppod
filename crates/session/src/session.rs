@@ -2160,13 +2160,28 @@ impl Hub {
         }
     }
 
+    /// Tells the UIs here and, through the other replicas, theirs that a proposal changed.
     pub fn broadcast_proposal(&self, proposal: &Proposal) {
+        self.fanout
+            .lock()
+            .unwrap()
+            .send(Signal::Proposal { id: proposal.id });
+        // A proposal made, decided, withdrawn or carried out changes what the session waits on.
+        self.touch(proposal.session_id);
+        self.proposal_here(proposal);
+    }
+
+    /// Tells the UIs here that a proposal changed, as another replica said it did.
+    pub fn proposal_elsewhere(&self, proposal: &Proposal) {
+        self.touched_elsewhere(proposal.session_id);
+        self.proposal_here(proposal);
+    }
+
+    fn proposal_here(&self, proposal: &Proposal) {
         let proposal = match &*self.proposal_kinds.lock().expect("hub lock") {
             Some(kinds) => kinds.summarized(proposal.clone()),
             None => proposal.clone(),
         };
-        // A proposal made, decided, withdrawn or carried out changes what the session waits on.
-        self.touch(proposal.session_id);
         self.broadcast(
             proposal.session_id,
             UiEvent::Notification {

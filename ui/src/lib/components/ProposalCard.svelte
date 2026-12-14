@@ -3,6 +3,8 @@
   import { onMount } from 'svelte';
   import { api, type Proposal } from '#lib/api.ts';
   import { actingAs, proposalStatus, proposalSummary } from '#lib/presentation.ts';
+  import { timeWithDay } from '#lib/format.ts';
+  import { userTimezone } from '#lib/user-timezone.svelte.ts';
 
   let {
     proposal,
@@ -14,6 +16,9 @@
   const summary = $derived(proposalSummary(proposal));
   const as = $derived(actingAs(proposal));
   const pending = $derived(proposal.status === 'pending');
+  // What carrying it out waits on, while it does.
+  const progress = $derived(proposal.status === 'approved' ? proposal.progress : undefined);
+  const until = $derived(progress?.until ? timeWithDay(progress.until, userTimezone.value) : null);
   // Everything there is to review fits on the card; only pull requests need the full review.
   const actAsOwner = $derived(proposal.kind === 'sloppod.repo.act_as_owner');
   const grantRequest = $derived(proposal.kind === 'sloppod.grant.request');
@@ -106,7 +111,13 @@
     {#if proposal.status === 'approved'}
       <span class="text-muted flex shrink-0 items-center gap-2 text-xs" data-testid="proposal-working">
         <LoadingSpinner size="small" />
-        Carrying it out…
+        {#if until}
+          <time datetime={progress?.until} title="Gives up at about {until.title}">Waiting, until about {until.label}</time>
+        {:else if progress}
+          Waiting…
+        {:else}
+          Carrying it out…
+        {/if}
       </span>
     {:else if !inline}
       <Button size="small" shape="round" variant={pending ? 'filled' : 'outline'} color={pending ? 'primary' : 'secondary'} onclick={onOpen}>
@@ -114,6 +125,9 @@
       </Button>
     {/if}
   </div>
+  {#if progress}
+    <p class="text-muted text-xs" data-testid="proposal-progress">{progress.note}</p>
+  {/if}
   {#if proposal.status === 'failed' && proposal.error}
     <p class="text-danger text-xs" data-testid="proposal-error">{proposal.error}</p>
   {/if}
