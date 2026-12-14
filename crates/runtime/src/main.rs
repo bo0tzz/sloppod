@@ -518,7 +518,7 @@ async fn main() -> anyhow::Result<()> {
     jobs::every(
         &state,
         jobs::Job::GithubTokens,
-        Duration::from_secs(3600),
+        credentials::REACH_READ_EVERY,
         |state, lease| async move { state.credentials.refresh_github_users(&lease).await },
     );
     jobs::every(

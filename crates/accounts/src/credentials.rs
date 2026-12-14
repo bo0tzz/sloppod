@@ -276,8 +276,16 @@ pub fn token_reaches(row: &CredentialRow, wanted: &str) -> Option<String> {
 /// How long after a `github-user` token's reach was read [`Credentials::reaching`] trusts it on a miss.
 pub const REACH_FRESH_FOR: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
 
+/// How often every `github-user` token's reach is read again ([`Credentials::refresh_github_users`]).
+pub const REACH_READ_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// How long after a `github-user` token's reach was read GraphQL's narrow-token rule (ADR 29) trusts it: one
+/// scheduled read's interval, with room for a run that comes late, so a token whose reads keep failing stops counting
+/// as narrow.
+pub const REACH_TRUSTED_FOR: chrono::TimeDelta = chrono::TimeDelta::minutes(90);
+
 /// When a `github-user` token's reach was last read from GitHub: when it was refreshed, or else added.
-fn reach_read_at(token: &CredentialRow) -> DateTime<Utc> {
+pub fn reach_read_at(token: &CredentialRow) -> DateTime<Utc> {
     token
         .config("checked_at")
         .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
@@ -1002,6 +1010,17 @@ impl Credentials {
         owner: &str,
         id: Uuid,
     ) -> anyhow::Result<Option<Result<CredentialRow, Invalid>>> {
+        self.refresh_github_user_under(owner, id, None).await
+    }
+
+    /// [`Credentials::refresh_github_user`]; under `lease`, it keeps what it read only while the replica still holds
+    /// the job, so a former holder can't write an older read over a newer holder's.
+    async fn refresh_github_user_under(
+        &self,
+        owner: &str,
+        id: Uuid,
+        lease: Option<&sloppod_db::jobs::Lease>,
+    ) -> anyhow::Result<Option<Result<CredentialRow, Invalid>>> {
         let Some(row) = self.github_user(owner, &id.to_string()).await? else {
             return Ok(None);
         };
@@ -1010,6 +1029,12 @@ impl Credentials {
             Ok(config) => config,
             Err(why) => return Ok(Some(Err(why))),
         };
+        let mut tx = self.db.begin().await?;
+        if let Some(lease) = lease
+            && !lease.fence(&mut tx).await?
+        {
+            return Ok(None);
+        }
         let row: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "update credentials set config = $3 where id = $1 and owner = $2 and kind = $4 returning {COLUMNS}"
         )))
@@ -1017,14 +1042,16 @@ impl Credentials {
         .bind(owner)
         .bind(&config)
         .bind(GITHUB_USER)
-        .fetch_optional(&self.db)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(row.map(Ok))
     }
 
     /// Reads every owner's GitHub tokens' reach again ([`Credentials::refresh_github_user`]), under the job's `lease`,
-    /// so GraphQL's narrow-token rule (ADR 29) trusts a reach at most one run old. A token GitHub refuses, or one that
-    /// can't be read, is logged and left as it was. Says whether it could list them.
+    /// so GraphQL's narrow-token rule (ADR 29) has a recent reach to trust ([`REACH_TRUSTED_FOR`]). A token GitHub
+    /// refuses, or one that can't be read, is logged and left as it was, and so stops counting as narrow once that
+    /// passes. Says whether it could list them.
     pub async fn refresh_github_users(&self, lease: &sloppod_db::jobs::Lease) -> bool {
         let tokens = match self.of_kind(GITHUB_USER).await {
             Ok(tokens) => tokens,
@@ -1042,7 +1069,10 @@ impl Credentials {
                     return false;
                 }
             }
-            match self.refresh_github_user(&token.owner, token.id).await {
+            match self
+                .refresh_github_user_under(&token.owner, token.id, Some(lease))
+                .await
+            {
                 Ok(Some(Ok(_)) | None) => {}
                 Ok(Some(Err(why))) => {
                     tracing::info!(owner = %token.owner, credential = %token.id, "GitHub refused a token on reading its reach again: {why}");
