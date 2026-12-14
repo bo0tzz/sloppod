@@ -622,7 +622,7 @@ impl Conn {
     /// Says which span sent a prompt, as `_meta.traceparent` where ACP reserves it, for the turn that takes it to link
     /// to; it goes on to the session's owner with the prompt. When the UI gave one (its user's action), a
     /// `sloppod.acp.prompt` span under it, linking to the connection's, so the turn links to a span that's exported;
-    /// otherwise the connection's.
+    /// otherwise the connection's. The span marks the message's receipt: it ends at once, and doesn't time admission.
     fn sent_from(&self, params: &mut Value, session: Option<Uuid>) {
         let Some(connection) = &self.traceparent else {
             return;

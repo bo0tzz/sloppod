@@ -789,9 +789,9 @@ Each request to the API (`/api/v1/…`), to `/acp` and to the OAuth callback is 
 Nothing else of a request goes on its span: no query string, body, header, cookie or token.
 Probes, GitHub's webhook deliveries and the UI's own files aren't traced.
 A request with a W3C `traceparent` header joins that trace; one without starts its own.
-The web UI sends one on each call, a trace of its own, and one with each message it sends; it exports no spans of its own.
+The web UI sends one on each REST call, a trace of its own, and one with each message it sends or edits; it exports no spans of its own.
 A UI's connection on `/acp` is a `sloppod.acp.connection` span, written once it closes, linking to the request that opened it, with `enduser.id`, `sloppod.acp.connection.id` and `sloppod.acp.end`, why it ended: `closed` by the UI, `error`, `fell_behind`, `missed_updates` (it reconnects to read everything again) or `stepped_down` (the replica was stopping).
-A turn links to what sent each message it takes (`sloppod.link` `prompt`), kept with the message while it waits: a `sloppod.acp.prompt` span, which the runtime writes under the `traceparent` the UI gave in the message's `_meta` and links to the connection's span, or else the connection's span itself.
+A turn links to what sent each message it takes (`sloppod.link` `prompt`), kept with the message while it waits: a `sloppod.acp.prompt` span, which the runtime writes as the message arrives, marking its receipt (it doesn't time what follows), under the `traceparent` the UI gave in the message's `_meta` and linking to the connection's span; or else the connection's span itself.
 A session the user started links each of its turns to the request that started it.
 Approving a proposal links the `sloppod.proposal.carry_out` span, which carries it out (opening the pull request, applying the work plan), to the approve request, since it outlives the request; its `sloppod.proposal.outcome` is the status it ended in (`executed`, or `failed` with an error status), `not_claimed` when it wasn't this replica's to carry out, or `error`.
 
