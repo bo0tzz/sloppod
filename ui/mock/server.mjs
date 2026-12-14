@@ -3179,7 +3179,7 @@ async function handleApi(req, res, url) {
           if (proposal.kind !== 'github.pr.create' && proposal.kind !== 'github.stack.create') {
             return json(res, 400, { error: 'only a change, like a pull request or a stack, takes comments on lines' });
           }
-          if (url.searchParams.get('seen') !== (proposal.version ?? '')) return json(res, 409, { error: 'the proposal changed since it was shown' });
+          if ((url.searchParams.get('seen') ?? '') !== (proposal.version ?? '')) return json(res, 409, { error: 'the proposal changed since it was shown' });
         }
         proposal.status = 'rejected';
         proposal.decided_at = now();

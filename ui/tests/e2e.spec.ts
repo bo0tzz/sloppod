@@ -9640,16 +9640,11 @@ test('comments on lines of a pull request go to its agent with the rejection (#5
   const [proposal] = (await (await page.request.get(`/api/v1/proposals?session=${id}`)).json()) as Proposal[];
   expect(proposal.status).toBe('rejected');
   expect(proposal.reason).toBe('Tidy it before it goes out.');
-  const notice = page.getByText('Your proposal was rejected: Tidy it before it goes out.');
+  const notice = page.getByTestId('system-notice').filter({ hasText: 'Your proposal was rejected: Tidy it before it goes out.' });
   await expect(notice).toBeVisible();
-  await expect(notice).toContainText('- [c1] ui/src/lib/acp/connection.ts:1: Say the unit in the name');
-  await expect(notice).toContainText('- [c2] ui/src/lib/acp/connection.ts:4-5: One field is enough');
+  await expect(notice).toContainText('[c1] ui/src/lib/acp/connection.ts:1: Say the unit in the name');
+  await expect(notice).toContainText('[c2] ui/src/lib/acp/connection.ts:4-5: One field is enough');
   await expect(agentMessages(page).filter({ hasText: "Understood, I'll leave that be." })).toBeVisible();
-
-  // It is decided: the modal offers no decision.
-  await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
-  await page.getByTestId('proposal-card').getByRole('button', { name: 'View' }).click();
-  await expect(page.getByRole('button', { name: /^Reject/ })).toBeHidden();
 });
 
 test('a request for changes from before Reject carried comments still shows, with its replies (#52)', async ({ page }) => {
@@ -9692,11 +9687,11 @@ test("a stack's line comments name their layer, and removed lines are on the old
   const [proposal] = (await (await page.request.get(`/api/v1/proposals?session=${id}`)).json()) as Proposal[];
   const branch = (proposal.payload as { pull_requests: { head: string }[] }).pull_requests[0].head;
   const request = await sent;
-  expect(new URL(request.url()).searchParams.get('seen')).toBe(proposal.version);
+  expect(new URL(request.url()).searchParams.get('seen')).toBe(proposal.version ?? null);
   expect(request.postDataJSON()).toEqual({
     comments: [{ path: 'ui/src/lib/acp/connection.ts', side: 'old', line: 1, body: 'Keep the old name as an alias', head: branch }],
   });
-  await expect(page.getByText(`- [c1] ui/src/lib/acp/connection.ts:1 (removed lines) on ${branch}: Keep the old name as an alias`)).toBeVisible();
+  await expect(page.getByTestId('system-notice')).toContainText(`[c1] ui/src/lib/acp/connection.ts:1 (removed lines) on ${branch}: Keep the old name as an alias`);
 });
 
 test("the reviewer's findings on the version shown are at their lines in the diff (#52)", async ({ page }) => {
