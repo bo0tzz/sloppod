@@ -235,7 +235,7 @@ async fn usage(query: &Query<'_>, account: Uuid, now: DateTime<Utc>) -> anyhow::
         slots_taken: query
             .readings(pace::SLOTS_TAKEN, account, None, start, now)
             .await?,
-        spent: query.spent(start, now).await?,
+        spent: query.spent(None, start, now).await?,
     };
     READ.lock().unwrap().insert(account, (now, usage.clone()));
     Ok(usage)
