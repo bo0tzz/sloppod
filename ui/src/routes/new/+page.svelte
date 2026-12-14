@@ -320,6 +320,7 @@
       // into meanwhile and which then shows the suggestion for a later one.
       // Making it takes no longer than creating the session, which looks up the same repositories.
       let set = fresh ? shown : null;
+      let withoutRepo = false;
       if (!fresh) {
         clearTimeout(timer);
         const got = await suggest(prompt);
@@ -330,18 +331,21 @@
             warnedFor = prompt;
             throw new Error(`${got.failed}. Send again to start without a repository.`);
           }
+          withoutRepo = !touched.repos;
         } else set = got;
       }
       // What the user set is sent as they set it, the rest from the suggestion for this prompt. With nothing set and no
       // suggestion, no grants are sent and the runtime derives the starting set itself, the same way.
       const anything = set || touched.repos || touched.capabilities || ownChosen.length > 0 || graphsChosen.length > 0;
-      const repoRows = touched.repos || !set ? rows : suggestedRows(set.repo);
+      const repoRows = withoutRepo ? [] : touched.repos || !set ? rows : suggestedRows(set.repo);
       const builtIns = touched.capabilities || !set ? capabilities : set.capabilities;
       const session = await api.createSession({
         // A link sent as its image is sent as only that; the suggestion above was still for it.
         prompt: embedded.length ? '' : prompt,
         title: title.trim() || undefined,
         grants: anything ? startingGrants(repoRows, builtIns) : undefined,
+        // Sent again after the warning with nothing else chosen: none, said, so the runtime doesn't derive one.
+        ...(withoutRepo && !anything ? { repo: null } : {}),
         work_item: item?.id,
         ...(images.length ? { images } : {}),
       });
