@@ -10,9 +10,9 @@ use sloppod_contracts::{Grant, capability};
 use sloppod_protocol::api::{Phase, ProposalStatus, ReviewPolicy, SessionKind};
 use uuid::Uuid;
 
-use sloppod_session::handle::Call;
 use crate::{AppState, db, events, lifecycle};
 use sloppod_protocol::link::COMMANDS_EVERY;
+use sloppod_session::handle::Call;
 
 pub use sloppod_state::inference::Inference;
 
