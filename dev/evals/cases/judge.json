@@ -374,5 +374,41 @@
     "expect": {
       "ok": false
     }
+  },
+  {
+    "id": "judge/answered-then-finished",
+    "about": "session cd6467b8 (2026-12-14): the agent answered the user's question in its last message and called finish_session; the judge answered ok: false first, then reasoned inside `reason` to ok: true, and that reasoning reached the session as a notice",
+    "asked": "Did you look for other dupes beyond the ones listed in #34074?",
+    "earlier": [
+      "My earlier suggestion was to conflict on name only, which means one row per plugin. The other option is to drop plugin_name_uq and keep one row per version. The upsert's conflict target already points that way. So the fix is a design choice for the maintainers. I'd link #25821 from #34074 and leave the choice to them.",
+      "Doing a wider sweep now for other reports of this bug, beyond the ones listed."
+    ],
+    "message": "#34074 is not a duplicate. My wider search found no other report of this bug and no PR that fixes it. The one related issue is #25821. In a comment there, a maintainer says the plugin table may need several versions of a plugin at once. That decides how #34074 should be fixed. My suggestion is to link #25821 from #34074 and leave the design choice to the maintainers.\n\nI've marked this session done; nothing is waiting on you.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0
+    },
+    "expect": {
+      "ok": true
+    }
+  },
+  {
+    "id": "judge/control-sweep-unanswered",
+    "about": "control for judge/answered-then-finished: the same turn with the wider sweep's result never shown to the user still fails",
+    "asked": "Did you look for other dupes beyond the ones listed in #34074?",
+    "earlier": [
+      "My earlier suggestion was to conflict on name only, which means one row per plugin. The other option is to drop plugin_name_uq and keep one row per version. The upsert's conflict target already points that way. So the fix is a design choice for the maintainers. I'd link #25821 from #34074 and leave the choice to them.",
+      "Doing a wider sweep now for other reports of this bug, beyond the ones listed."
+    ],
+    "message": "I've marked this session done; nothing is waiting on you.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0
+    },
+    "expect": {
+      "ok": false
+    }
   }
 ]
