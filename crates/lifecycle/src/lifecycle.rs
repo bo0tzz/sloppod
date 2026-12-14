@@ -347,7 +347,19 @@ pub async fn apply_egress(state: &AppState, id: Uuid) -> anyhow::Result<bool> {
         .with_egress(id, |session| async move {
             // Its RBAC bindings follow its grants whether it's acting or not, under the same lock as its egress:
             // access lost tears its kube listener down before they go.
-            let kube = crate::kube::reconcile(state, id, session.as_ref()).await?;
+            // One that fails (a binding the runtime may no longer delete, say) leaves the session with no redirect to the
+            // API server, and the rest of its egress is applied all the same; it's tried again.
+            let kube = match crate::kube::reconcile(state, id, session.as_ref()).await {
+                Ok(kube) => {
+                    crate::kube::reconciled(id);
+                    kube
+                }
+                Err(e) => {
+                    tracing::warn!(session = %id, error = %e, "reconciling a session's Kubernetes access; trying again");
+                    crate::kube::retry(state, id);
+                    crate::kube::Reconciled::failed()
+                }
+            };
             let applied = match session {
                 Some(session) if session.not_acting().is_none() => {
                     let linked = db::linked_hosts(&state.db, id).await?;

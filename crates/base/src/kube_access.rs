@@ -325,14 +325,18 @@ pub fn parse(method: &str, path: &str) -> Request {
     } else {
         None
     };
-    let params: Vec<(String, String)> = query
+    // One that doesn't decode is refused: the API server would read bytes this can't, such as a `watch` it takes as true.
+    let Some(params) = query
         .split('&')
         .filter(|p| !p.is_empty())
-        .filter_map(|p| {
+        .map(|p| {
             let (k, v) = p.split_once('=').unwrap_or((p, ""));
             Some((percent_decode(k)?, percent_decode(v)?))
         })
-        .collect();
+        .collect::<Option<Vec<(String, String)>>>()
+    else {
+        return Request::Other;
+    };
     let param = |key: &str| {
         params
             .iter()
@@ -395,6 +399,16 @@ pub struct Sensitive {
     pub mcp: Vec<String>,
     /// The LiteLLM operator's, whose Secrets are model keys.
     pub litellm: Vec<String>,
+}
+
+impl Sensitive {
+    /// Whether a scope that covers what `covered` says crosses any of them, whatever it would get there.
+    pub fn crossed(&self, covered: impl Fn(&str) -> bool) -> bool {
+        std::iter::once(&self.sloppod)
+            .chain(&self.mcp)
+            .chain(&self.litellm)
+            .any(|ns| !ns.is_empty() && covered(ns))
+    }
 }
 
 const LEAVES_BEHIND: &str = "; a workload it makes, or a token it mints, outlives the grant, and revoking it doesn't take that back";
@@ -573,6 +587,8 @@ pub struct KubeAccess {
 pub struct Checked {
     pub grant: Grant,
     pub writes: bool,
+    /// Its scope crosses a sensitive namespace, even where what it would get there needs no warning.
+    pub sensitive: bool,
     pub warnings: Vec<String>,
 }
 
@@ -580,7 +596,7 @@ impl Checked {
     /// Whether a person has to approve this grant on its own (ADR 2): it writes outside a namespace the runtime made
     /// for the session (none yet), or crosses a sensitive namespace. No standing approval covers it, and it runs out.
     pub fn one_at_a_time(&self) -> bool {
-        self.writes || !self.warnings.is_empty()
+        self.writes || self.sensitive || !self.warnings.is_empty()
     }
 }
 
@@ -592,7 +608,9 @@ fn checked_at(params: &Value) -> Option<chrono::DateTime<chrono::FixedOffset>> {
 }
 /// Whether a stored `kube` grant has to be approved one at a time, by what it recorded when it was checked.
 pub fn one_at_a_time(params: &Value) -> bool {
-    params["writes"] != false || params["warnings"].as_array().is_some_and(|w| !w.is_empty())
+    params["writes"] != false
+        || params["sensitive"] == true
+        || params["warnings"].as_array().is_some_and(|w| !w.is_empty())
 }
 
 impl KubeAccess {
@@ -947,12 +965,14 @@ impl KubeAccess {
         let writes = judged.iter().any(Rule::writes);
         let covered = |ns: &str| (cluster && !rules.writes) || bound.iter().any(|b| b == ns);
         let warnings = warnings(judged, covered, &self.settings.sensitive);
+        let sensitive = self.settings.sensitive.crossed(covered);
         let mut stored = json!({
             "level": level,
             "cluster_role": role,
             "rules_hash": rules.hash,
             "writes": writes,
             "warnings": warnings,
+            "sensitive": sensitive,
             "checked_at": chrono::Utc::now().to_rfc3339(),
         });
         if cluster {
@@ -969,6 +989,7 @@ impl KubeAccess {
         Ok(Checked {
             grant: Grant::new(capability::KUBE, stored),
             writes,
+            sensitive,
             warnings,
         })
     }
@@ -1325,8 +1346,15 @@ mod tests {
             let r = resource("GET", &format!("/api/v1/namespaces/app/pods?{query}"));
             assert_eq!(r.verb, verb, "{query}");
         }
-        // A parameter's name encoded would get past the kube listener's stream cap, which matches names as sent.
-        for query in ["w%61tch=true", "follow%3D=1", "a+b=c"] {
+        // A parameter's name encoded would get past the kube listener's stream cap, which matches names as sent; a value
+        // that doesn't decode could be a `watch` the API server takes as true.
+        for query in [
+            "w%61tch=true",
+            "follow%3D=1",
+            "a+b=c",
+            "watch=%FF",
+            "watch=%zz",
+        ] {
             assert_eq!(
                 parse("GET", &format!("/api/v1/namespaces/app/pods?{query}")),
                 Request::Other,
@@ -1610,6 +1638,15 @@ mod tests {
             .await
             .unwrap();
         assert!(!crossing.warnings.is_empty());
+        // A read there needs no warning, but crossing a sensitive namespace is approved one at a time still.
+        let sensitive_read = access
+            .check(&json!({"level": "read", "namespaces": ["sloppod"]}))
+            .await
+            .unwrap();
+        assert!(!sensitive_read.writes && sensitive_read.warnings.is_empty());
+        assert!(sensitive_read.one_at_a_time());
+        assert!(one_at_a_time(&sensitive_read.grant.params));
+        assert!(!one_at_a_time(&read.grant.params));
         // Narrowed to one patch, it's judged as that patch.
         let narrow = access
             .check(&json!({"level": "write", "namespaces": ["app"], "rules": [{"verbs": ["get"], "apiGroups": ["apps"], "resources": ["deployments"], "names": ["web"]}]}))
@@ -1823,6 +1860,28 @@ mod tests {
         let Some(Ok(read)) = access.level("read") else {
             panic!()
         };
+        // Narrowed to `list` from a level that also watches: a watch, however it's spelled, isn't covered, while
+        // its RoleBinding, which carries the whole level, would let it through.
+        let list_only = access
+            .check(&json!({"level": "read", "namespaces": ["app"], "rules": [{"verbs": ["list"], "resources": ["pods"]}]}))
+            .await
+            .unwrap();
+        let pods = "/api/v1/namespaces/app/pods";
+        assert!(grant_covers(
+            &list_only.grant.params,
+            &read.rules,
+            &resource("GET", pods)
+        ));
+        for query in ["watch=true", "watch=yes", "watch="] {
+            assert!(
+                !grant_covers(
+                    &list_only.grant.params,
+                    &read.rules,
+                    &resource("GET", &format!("{pods}?{query}"))
+                ),
+                "{query}"
+            );
+        }
         let cluster = access
             .check(&json!({"level": "read", "cluster": true}))
             .await

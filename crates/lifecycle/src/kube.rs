@@ -82,6 +82,57 @@ pub struct Reconciled {
     pub revoked: Vec<sloppod_contracts::Grant>,
 }
 
+impl Reconciled {
+    /// What a session that couldn't be reconciled is left with: no kube listener and no redirect to one, until a
+    /// reconcile works.
+    pub fn failed() -> Self {
+        Reconciled {
+            live: false,
+            cut: false,
+            epoch: String::new(),
+            revoked: Vec::new(),
+        }
+    }
+}
+
+/// The sessions whose reconcile failed: how long the next try waits, and whether it's set.
+static RETRYING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<Uuid, (std::time::Duration, bool)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Tries a session's egress again, Kubernetes access and all, after one whose reconcile failed: once at a time per
+/// session, each try waiting longer, up to five minutes.
+pub fn retry(state: &AppState, id: Uuid) {
+    let wait = {
+        let mut retrying = RETRYING.lock().expect("the kube retries");
+        let (next, set) = retrying
+            .entry(id)
+            .or_insert((std::time::Duration::from_secs(5), false));
+        if *set {
+            return;
+        }
+        *set = true;
+        let wait = *next;
+        *next = (*next * 2).min(std::time::Duration::from_secs(300));
+        wait
+    };
+    let state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(wait).await;
+        if let Some((_, set)) = RETRYING.lock().expect("the kube retries").get_mut(&id) {
+            *set = false;
+        }
+        if let Err(e) = crate::lifecycle::apply_egress(&state, id).await {
+            tracing::warn!(session = %id, error = %e, "applying egress again after a failed Kubernetes reconcile");
+            retry(&state, id);
+        }
+    });
+}
+
+/// A session's reconcile worked: no try is pending for it.
+pub fn reconciled(id: Uuid) {
+    RETRYING.lock().expect("the kube retries").remove(&id);
+}
+
 /// Brings a session's ServiceAccount and bindings in line with its live grants: those of `session` as read under its
 /// egress lock, which this runs under, before its egress is applied. A session that's gone or deleted wants none.
 /// Bindings that no longer hold are deleted after its kube listener, with a teardown recorded until [`finish`] clears
