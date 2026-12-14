@@ -292,6 +292,8 @@ struct Spent {
 async fn spent(db: &PgPool, graph: Uuid) -> sqlx::Result<HashMap<Uuid, Spent>> {
     // Each linked session's share of an item: what it and the sub-sessions under it that aren't linked to items of
     // their own spent, split between the items it was ever linked to, and whether all of that was read whole.
+    // A session is priced where it has keys of its own for as many endpoints as its cost counter named: a key_id less
+    // its digest names one of them, as a key minted again there keeps the name.
     let shares: Vec<(Uuid, f64, bool, bool)> = sqlx::query_as(
         "with recursive linked as ( \
              select w.item_id, w.session_id from work_session_items w join work_items i on i.id = w.item_id \
@@ -305,7 +307,6 @@ async fn spent(db: &PgPool, graph: Uuid) -> sqlx::Result<HashMap<Uuid, Spent>> {
              select t.root, c.id from tree t join sessions c on c.parent_id = t.id \
              where not exists (select 1 from work_session_items w where w.session_id = c.id) \
          ), endpoint as ( \
-             -- A key_id less its digest names one of the session's endpoints: a key minted again there keeps the name. \
              select session_id, sum(spend) as dollars, \
                count(distinct regexp_replace(key_id, ':[^:]*$', '')) as endpoints \
              from endpoint_spend \
