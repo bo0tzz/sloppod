@@ -325,9 +325,9 @@ mod migration_tests {
         // would have been for the whole 500 ms, holding every later query behind it.
         let queued: i64 = sqlx::query_scalar(
             "select count(*) from pg_stat_activity where datname = current_database() \
-             and wait_event_type = 'Lock' and now() - query_start > interval '300 milliseconds'",
+             and wait_event_type = 'Lock' and clock_timestamp() - query_start > interval '300 milliseconds'",
         )
-        .fetch_one(&mut *holder)
+        .fetch_one(&db)
         .await
         .unwrap();
         assert_eq!(queued, 0, "a migration waited on its lock past its timeout");
