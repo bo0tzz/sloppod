@@ -214,7 +214,7 @@ mod tests {
             conn.apply("_sqlx_migrations", migration).await.unwrap();
         }
         drop(conn);
-        for target in ["Kube", "KUBE", "kube-1a2b3c4d", "github"] {
+        for target in ["kube", "Kube", "KUBE", "kube-1a2b3c4d", "github"] {
             sqlx::query(
                 "insert into standing_approvals (id, owner, kind, target) values ($1, 'dev', 'sloppod.grant.request', $2)",
             )
