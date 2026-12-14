@@ -325,7 +325,7 @@ type KubeCheck = {
 ```
 
 The grants list shows the warnings, or for a sensitive grant without any that it reaches into such a namespace, before the owner grants it, and grants it with `checked`, checking it again when that's refused.
-For one that writes it offers only expiries within `max_write_hours`, there and in the grant's menu, and leaves the longest to the runtime by giving no `expires_at`.
+For one that writes it offers only expiries within `max_write_hours`, there and in the grant's menu; granting it with the longest gives no `expires_at`, so the runtime sets it by its own clock, while the grant's menu sends the time it picks.
 
 Memory can't be granted mid-session, since its key is minted when the pod is placed.
 An agent gets its MCP servers when its session starts, so when a grant change gives the session other ones (`docs`, or a capability the user defined, granted, revoked or run out), the runtime restarts the agent in its pod once the session is quiet: no turn, nothing queued, no open request, no task of the agent's in the background (a Workflow, a background Agent) running until its end is heard or it is an hour old, and none of its commands running by a report from after its last turn ended, so a busy one shortly after its turn ends.
