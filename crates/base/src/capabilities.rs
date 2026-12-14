@@ -445,7 +445,14 @@ mod tests {
         assert!(has_part("web:read", &Part::Web) && !has_part("packages", &Part::Web));
         assert_eq!(
             offered(|kind| kind == CHATGPT),
-            ["github", "packages", "history", "subsessions", "web:read", "codex"]
+            [
+                "github",
+                "packages",
+                "history",
+                "subsessions",
+                "web:read",
+                "codex"
+            ]
         );
         assert!(builtin("packages").unwrap().grantable);
         assert!(!builtin("repo").unwrap().grantable && !builtin("memory").unwrap().grantable);
