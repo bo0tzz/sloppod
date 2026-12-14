@@ -1109,11 +1109,10 @@ test('a proposal held off while it is carried out says why, and until when', asy
   await expect(working).toContainText('Waiting, at most until');
   await expect(working.locator('time')).toHaveAttribute('datetime', until);
 
-  // Carried out: what it waited on goes with it.
+  // Carried out, it leaves the session's open proposals, and what it waited on with it.
   await page.request.post('/_mock/carried', { data: { id: proposal.id, status: 'executed', result: { message: 'Set to merge.' } } });
-  await expect(card).toHaveAttribute('data-status', 'executed');
-  await expect(card.getByTestId('proposal-progress')).toBeHidden();
-  await expect(working).toBeHidden();
+  await expect(card).toBeHidden();
+  await expect(page.getByTestId('proposal-progress')).toBeHidden();
 });
 
 test('approves a stack of pull requests', async ({ page }) => {
