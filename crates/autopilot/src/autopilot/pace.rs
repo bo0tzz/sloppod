@@ -711,6 +711,12 @@ pub fn forget(run: Uuid) {
     PACES.lock().unwrap().remove(&run);
 }
 
+/// Forgets the paces of runs that aren't going any more. A run stops on one replica, which forgets it there; every
+/// other replica passed it too, and forgets it on its next pass, so whichever exports the gauges stops reporting it.
+pub fn keep_going(going: &[Uuid]) {
+    PACES.lock().unwrap().retain(|run, _| going.contains(run));
+}
+
 /// One [`decide`] in a pass, with what it was given.
 #[derive(Debug, Clone)]
 pub struct Decision {
