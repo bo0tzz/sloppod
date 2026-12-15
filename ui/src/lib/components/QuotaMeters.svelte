@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Quota, QuotaWindow } from '#lib/api.ts';
-  import { absoluteTime, timeAgo } from '#lib/format.ts';
+  import { absoluteTime, hoursMinutes, timeAgo } from '#lib/format.ts';
   import AutopilotSuggestion from './AutopilotSuggestion.svelte';
   import { quotas } from '#lib/quotas.svelte.ts';
   import { spending } from '#lib/spend.svelte.ts';
@@ -51,6 +51,15 @@
     return 'normal';
   }
 
+  /** How long before its reset a window runs out at its pace, roughly: "1 d 4 h", "5 h", "40 min". */
+  function ahead(window: QuotaWindow): string {
+    const seconds = (Date.parse(window.resets_at!) - Date.parse(window.runs_out_at!)) / 1000;
+    const hours = Math.round(seconds / 3600);
+    if (hours < 24) return hoursMinutes(seconds);
+    const [days, rest] = [Math.floor(hours / 24), hours % 24];
+    return rest === 0 ? `${days} d` : `${days} d ${rest} h`;
+  }
+
   const bar = { danger: 'bg-danger', warning: 'bg-warning', normal: 'bg-primary' };
   const text = { danger: 'text-danger', warning: 'text-warning-700', normal: 'text-muted' };
 </script>
@@ -89,6 +98,19 @@
             <div class="bg-light-200 h-1 overflow-hidden rounded-full">
               <div class="h-full rounded-full {bar[shown]}" style:width="{Math.min(100, percent(window))}%"></div>
             </div>
+            {#if window.projected != null && window.resets_at}
+              <div
+                class={window.runs_out_at ? 'text-warning-700' : 'text-muted'}
+                data-testid="quota-projection"
+                title={window.started_at ? `At the pace since it started, ${absoluteTime(window.started_at)}` : undefined}
+              >
+                {#if window.runs_out_at}
+                  Runs out ~{ahead(window)} before the reset
+                {:else}
+                  On course for {Math.round(window.projected * 100)}% at the reset
+                {/if}
+              </div>
+            {/if}
           </div>
         {/each}
         {#each quotas.suggestions.filter((s) => s.account === quota.credential_id) as suggestion (suggestion.graph_id)}

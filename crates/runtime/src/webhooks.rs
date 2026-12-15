@@ -136,7 +136,8 @@ pub async fn receive(State(state): State<AppState>, headers: HeaderMap, body: By
     .await;
     if let Some(delivery) = delivery {
         let state = state.clone();
-        tokio::spawn(async move { crate::waits::delivered(&state, &delivery).await });
+        let ending = crate::waits::ending(&state.hub, state.replica);
+        tokio::spawn(async move { crate::waits::delivered(&state, &delivery, ending).await });
     }
     (status, text).into_response()
 }

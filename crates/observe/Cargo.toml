@@ -32,6 +32,7 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+anyhow = { workspace = true }
 sloppod-db = { workspace = true, features = ["test-util"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tower = { version = "0.5", features = ["util"] }

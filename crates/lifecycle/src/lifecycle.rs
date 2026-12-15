@@ -140,8 +140,8 @@ pub async fn start_session(
         new.requested_at.unwrap_or_else(chrono::Utc::now),
     );
     let started = record_and_place(state, id, new).await;
-    if started.is_err() {
-        state.traces.start_ended(id, "failed");
+    if let Err(e) = &started {
+        state.traces.start_failed(id, e);
     }
     started
 }
@@ -423,10 +423,22 @@ pub async fn grants_changed(state: &AppState, id: Uuid, what: &str) {
 /// own `request_grant`.
 pub async fn follow_grants(state: &AppState, id: Uuid) {
     reapply_egress(state, id);
+    state.tool_streams.tools_changed(state, id).await;
+    // The rest needs the session's agent, or tells the UIs following it, which are wherever its owner is (ADR 38).
+    match state.hub.at_owner(id, || Call::FollowGrants).await {
+        Ok(Some(_)) => {}
+        Ok(None) => follow_grants_here(state, id).await,
+        Err(e) => {
+            tracing::warn!(session = %id, error = %e, "telling the session's owner its grants changed; its link reconnecting catches up")
+        }
+    }
+}
+
+/// What [`follow_grants`] has the session's owner do ([`Call::FollowGrants`]).
+pub async fn follow_grants_here(state: &AppState, id: Uuid) {
     crate::link::refresh_git_identities(state, id).await;
     crate::kube::send_config(state, id).await;
     state.hub.retry_launch(id).await;
-    state.tool_streams.tools_changed(state, id).await;
     restart_if_due(state, id).await;
     state.hub.broadcast_session(id).await;
 }
@@ -611,16 +623,15 @@ async fn flush_before_copy(state: &AppState, child: Uuid, parent: Uuid) {
             tracing::warn!(session = %child, error = %e, "reading the volume of a copied workspace");
         }
     }
-    let Some(agent) = state.hub.agent(parent).await else {
-        return;
-    };
     let command = ["sync", "-f", WORKDIR].map(str::to_owned).to_vec();
-    match agent
-        .run(command, Vec::new(), String::new(), FLUSH_TIMEOUT)
-        .await
-    {
-        Ok(_) => tracing::info!(session = %child, %parent, "flushed the workspace to copy"),
-        Err(e) => {
+    let flushed = state
+        .hub
+        .run_in_pod(parent, command, Vec::new(), String::new(), FLUSH_TIMEOUT)
+        .await;
+    match flushed {
+        None => {}
+        Some(Ok(_)) => tracing::info!(session = %child, %parent, "flushed the workspace to copy"),
+        Some(Err(e)) => {
             tracing::warn!(session = %child, %parent, error = %e, "flushing the workspace to copy")
         }
     }
@@ -772,35 +783,68 @@ pub async fn park_quiet(
 }
 
 /// Parks a session its owner archives (ADR 25), and asks for its archive under its transition lock: as it parks it, or
-/// once it's parked if it was. So a wake already placing it finishes first, rather than clearing the request after,
-/// and news waiting for its agent, which wakes it once parked, finds the archive asked for. At the session's owner,
-/// if that's another replica (ADR 38); one too old to ask for it there parks it, and it's asked for here.
+/// under the same lock if it was parked already. So a wake already placing it finishes first, rather than clearing
+/// the request after, and news waiting for its agent, which wakes it once parked, finds the archive asked for. At the
+/// session's owner, if that's another replica (ADR 38); one too old to ask for it there parks it, and it's asked for
+/// here. One that woke before its archive was asked for is [`ParkError::Woke`]: not archived, so not a success.
 pub async fn park_to_archive(state: &AppState, session: &db::SessionRow) -> Result<(), ParkError> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let id = session.id;
+    let asked = AtomicBool::new(false);
     if park_at_owner(state, id, "archive", false, true)
         .await?
         .is_none()
     {
         state
             .hub
-            .park(id, || async {
-                suspend(state, id, "archive").await?;
-                // Asked for again below if this fails: failing here would give the parked session its agent back.
-                if let Err(e) = db::request_archive(&state.db, id).await {
-                    tracing::warn!(session = %id, error = %e, "asking for a session's archive as it parks");
-                }
-                Ok(())
-            })
+            .park_else(
+                id,
+                || async {
+                    suspend(state, id, "archive").await?;
+                    // Asked for again below if this fails: failing here would give the parked session its agent back.
+                    match db::request_archive(&state.db, id).await {
+                        Ok(()) => asked.store(true, Ordering::Relaxed),
+                        Err(e) => tracing::warn!(
+                            session = %id, error = %e, "asking for a session's archive as it parks"
+                        ),
+                    }
+                    Ok(())
+                },
+                || async {
+                    db::request_archive(&state.db, id).await?;
+                    asked.store(true, Ordering::Relaxed);
+                    Ok(())
+                },
+            )
             .await?;
     }
-    state
+    if asked.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let requested = state
         .hub
         .while_parked(id, || async {
             db::request_archive(&state.db, id).await?;
             Ok(())
         })
         .await?;
-    Ok(())
+    if requested.is_some() {
+        return Ok(());
+    }
+    // Not parked any more: the owner may have asked for it before it woke, and it may have been archived since.
+    match db::get_session(&state.db, id)
+        .await
+        .map_err(anyhow::Error::from)?
+    {
+        Some(row)
+            if row.archive_requested_at.is_some()
+                || row.archive_started_at.is_some()
+                || row.archived_at.is_some() =>
+        {
+            Ok(())
+        }
+        _ => Err(ParkError::Woke),
+    }
 }
 
 /// Parks session `id` at its owner if that's another replica, saying whether it parked it; `None` when it's for this
@@ -829,6 +873,7 @@ pub fn park_error_to_rpc(e: ParkError) -> RpcError {
     let (kind, why) = match &e {
         ParkError::InTurn => (ErrorKind::Conflict, "in_turn"),
         ParkError::Stopped => (ErrorKind::Conflict, "stopped"),
+        ParkError::Woke => (ErrorKind::Conflict, "woke"),
         ParkError::Failed(_) => (ErrorKind::Unavailable, "failed"),
     };
     let mut rpc = RpcError::of(kind, format!("{e:#}"));
@@ -841,6 +886,7 @@ fn park_error_from_rpc(e: RpcError) -> ParkError {
     match e.data.as_ref().and_then(|d| d["park"].as_str()) {
         Some("in_turn") => ParkError::InTurn,
         Some("stopped") => ParkError::Stopped,
+        Some("woke") => ParkError::Woke,
         _ => ParkError::Failed(anyhow::anyhow!(e.message)),
     }
 }
@@ -1431,51 +1477,67 @@ async fn wake_as(
     let woken = state
         .hub
         .wake_if_checked(session.id, may, check, || async {
-            tracing::info!(session = %session.id, why, "waking a parked session");
-            state.traces.start_requested(session.id, why, requested);
-            // Under the session's transition lock, which deleting parks it under too.
-            let current = db::get_session(&state.db, session.id)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("the session is gone"))?;
-            if current.deleted_at.is_some() {
-                anyhow::bail!("the session is deleted; restore it from Settings first");
+            let placed = async {
+                tracing::info!(session = %session.id, why, "waking a parked session");
+                state.traces.start_requested(session.id, why, requested);
+                // Under the session's transition lock, which deleting parks it under too.
+                let current = db::get_session(&state.db, session.id)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("the session is gone"))?;
+                if current.deleted_at.is_some() {
+                    anyhow::bail!("the session is deleted; restore it from Settings first");
+                }
+                // An archived session is resumed: placed afresh, once what archiving removed is gone, its repositories
+                // cloned at their session branches and its transcript restored from the runtime's copy (ADR 1). One whose
+                // archiving didn't finish is archived first. Either can fail, leaving it archived for another try.
+                if current.archive_started_at.is_some() {
+                    finish_archive(&*state.placement, &state.db, session.id, |archived| {
+                        release_archived(state, archived)
+                    })
+                    .await?;
+                }
+                if current.archived_at.is_some() || current.archive_started_at.is_some() {
+                    await_removed(&*state.placement, session.id, REMOVAL_MAY_TAKE).await?;
+                }
+                // Woken by the owner, a held session is theirs again; a run that wakes one has taken it over first.
+                if !news {
+                    sloppod_db::autopilot::release_held(&state.db, session.id).await?;
+                }
+                db::set_woken_for_news(&state.db, session.id, news).await?;
+                // Woken for news, it parks again for its open waits once it has dealt with it (#72).
+                if news {
+                    sloppod_db::waits::set_parks(&state.db, session.id, true).await?;
+                }
+                db::end_archive_quiet(&state.db, session.id).await?;
+                // Woken, it has more to do, and declares itself done again once it has: told so with what reaches it next.
+                if db::set_finished(&state.db, session.id, None).await? {
+                    state.hub.note_finish_taken_back(session.id).await;
+                }
+                place(state, &current, why).await?;
+                db::set_unarchived(&state.db, session.id).await?;
+                state
+                    .events
+                    .emit(session.id, crate::events::woken(why, news));
+                Ok::<_, anyhow::Error>(())
             }
-            // An archived session is resumed: placed afresh, once what archiving removed is gone, its repositories
-            // cloned at their session branches and its transcript restored from the runtime's copy (ADR 1). One whose
-            // archiving didn't finish is archived first. Either can fail, leaving it archived for another try.
-            if current.archive_started_at.is_some() {
-                finish_archive(&*state.placement, &state.db, session.id, |archived| {
-                    release_archived(state, archived)
-                })
-                .await?;
+            .await;
+            // Shown on the session, which stays parked, until a start gets its agent up: a wake for news that keeps
+            // failing gives up in time (the hub's `wake_for_news`), and nothing else would say it can't wake. Kept
+            // under the transition, so a later wake whose agent comes up clears it after, not before.
+            if let Err(e) = &placed {
+                crate::link::agent_failed(
+                    state,
+                    session.id,
+                    "The session couldn't wake",
+                    &format!("Waking it failed: {e:#}"),
+                )
+                .await;
             }
-            if current.archived_at.is_some() || current.archive_started_at.is_some() {
-                await_removed(&*state.placement, session.id, REMOVAL_MAY_TAKE).await?;
-            }
-            // Woken by the owner, a held session is theirs again; a run that wakes one has taken it over first.
-            if !news {
-                sloppod_db::autopilot::release_held(&state.db, session.id).await?;
-            }
-            db::set_woken_for_news(&state.db, session.id, news).await?;
-            // Woken for news, it parks again for its open waits once it has dealt with it (#72).
-            if news {
-                sloppod_db::waits::set_parks(&state.db, session.id, true).await?;
-            }
-            db::end_archive_quiet(&state.db, session.id).await?;
-            // Woken, it has more to do, and declares itself done again once it has: told so with what reaches it next.
-            if db::set_finished(&state.db, session.id, None).await? {
-                state.hub.note_finish_taken_back(session.id).await;
-            }
-            place(state, &current, why).await?;
-            db::set_unarchived(&state.db, session.id).await?;
-            state
-                .events
-                .emit(session.id, crate::events::woken(why, news));
-            Ok(())
+            placed
         })
         .await;
     if let Err(e) = woken {
-        state.traces.start_ended(session.id, "failed");
+        state.traces.start_failed(session.id, &e);
         // Parked again, a held session's wake for its own work isn't one the controller should leave up.
         let run = noted.lock().unwrap().take();
         if let Some(run) = run

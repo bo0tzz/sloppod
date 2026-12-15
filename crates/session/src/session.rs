@@ -110,6 +110,10 @@ fn news_waiting(queue: &[Queued]) -> Option<WakeFor> {
 /// How long a wake for news that failed waits before it's tried again, doubling up to [`NEWS_RETRY_MOST`].
 const NEWS_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(15);
 const NEWS_RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// How long wakes for news may keep failing the same way before the hub stops trying: long enough to ride out an outage
+/// of the cluster's API, while one that fails alike for an hour, such as a placement the cluster refuses, isn't retried
+/// for good. The failed wake shows on the session meanwhile, and news that arrives later, or a restart, tries again.
+pub(crate) const NEWS_RETRY_SAME_FOR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// How many messages wait behind the running turn, as `_sloppod/queue` lists them.
 fn waiting_behind(queue: &[Queued]) -> usize {
@@ -419,6 +423,15 @@ impl Settling {
     }
 }
 
+/// Work under way that the drain waits for ([`Hub::hold_off_drain`]), until it's dropped.
+pub struct DrainHold(tokio::sync::watch::Sender<(bool, usize)>);
+
+impl Drop for DrainHold {
+    fn drop(&mut self) {
+        self.0.send_modify(|(_, under_way)| *under_way -= 1);
+    }
+}
+
 /// What came of a draining replica handing off its sessions ([`Hub::hand_off_all`]).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct HandOffs {
@@ -627,6 +640,12 @@ impl LiveState {
     /// the hub hears it's gone. A closed link's turns didn't end; their answers were dropped.
     fn ends_on(&self, agent: &Arc<AgentConn>) -> bool {
         self.runs_on(agent) && !agent.is_closed()
+    }
+
+    /// Whether a turn is sent on `agent`: one it ends on, and not redirected, which sends nothing more. A turn not sent
+    /// goes back to the queue, for the session's next owner (ADR 38).
+    fn sends_on(&self, agent: &Arc<AgentConn>) -> bool {
+        self.ends_on(agent) && !agent.redirected()
     }
 
     /// Whether nothing starts a turn by itself: the session waits for its usage limit, or one is being worked out.
@@ -1078,6 +1097,9 @@ pub enum ParkError {
     InTurn,
     #[error("the session is stopped")]
     Stopped,
+    /// It woke before what was to be done while it's parked was done, such as asking for its archive.
+    #[error("the session woke before its archive was asked for; try again")]
+    Woke,
     #[error(transparent)]
     Failed(#[from] anyhow::Error),
 }
@@ -1144,6 +1166,50 @@ impl Silence {
     }
 }
 
+/// Says on a turn's trace how it ended.
+fn trace_end(
+    trace: &mut crate::traces::Turn,
+    result: &Result<Value, RpcError>,
+    end: &TurnEnd,
+    forced: bool,
+) {
+    match end {
+        _ if matches!(result, Err(e) if e.is_disconnected()) => trace.end("disconnected", None),
+        TurnEnd::Ended if forced => trace.end("force_settled", None),
+        TurnEnd::Ended => trace.end("ended", None),
+        TurnEnd::Cancelled => trace.end("cancelled", None),
+        TurnEnd::Limited => trace.end("limited", None),
+        TurnEnd::Failed(error) => trace.end("failed", Some(error)),
+    }
+}
+
+/// Whether an update shows the agent at work, rather than its bookkeeping (its commands, mode, title or usage).
+fn works(update: &Value) -> bool {
+    matches!(
+        update["sessionUpdate"].as_str(),
+        Some(
+            "user_message_chunk"
+                | "agent_message_chunk"
+                | "agent_thought_chunk"
+                | "tool_call"
+                | "tool_call_update"
+                | "plan"
+                | "compaction_update"
+        )
+    )
+}
+
+/// What started the work a result ends, as Claude Code tells it (`_claude/origin`): e.g. `task-notification`, or
+/// `task-notification/scheduled-trigger` for one that delivers a prompt.
+fn origin(update: &Value) -> Option<String> {
+    let origin = &update["_meta"]["_claude/origin"];
+    let kind = origin["kind"].as_str()?;
+    Some(match origin["subkind"].as_str() {
+        Some(subkind) => format!("{kind}/{subkind}"),
+        None => kind.to_owned(),
+    })
+}
+
 /// Whether this replica acts as an owner of sessions (ADR 38): not while it has stepped down, until it writes its
 /// heartbeat again.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1199,6 +1265,9 @@ pub struct Hub {
     step_downs: broadcast::Sender<()>,
     /// Whether this replica, draining, has closed its UIs' connections and takes no more ([`Hub::go_away`]).
     going_away: tokio::sync::watch::Sender<bool>,
+    /// Work that may claim sessions, which the hub lets finish before it drains ([`Hub::hold_off_drain`]): whether it takes any
+    /// more, and how much is under way.
+    holds: tokio::sync::watch::Sender<(bool, usize)>,
     /// Where `touched` sessions go for the other replicas' UIs (ADR 38).
     fanout: StdMutex<Outbox>,
     /// Hold a turn just before it starts, and just before it's sent, until released; for tests of a link going
@@ -1316,6 +1385,7 @@ impl Hub {
             claims: broadcast::channel(256).0,
             step_downs: broadcast::channel(1).0,
             going_away: tokio::sync::watch::channel(false).0,
+            holds: tokio::sync::watch::channel((false, 0)).0,
             fanout: StdMutex::default(),
             replica: StdMutex::default(),
             peers: StdMutex::default(),
@@ -1588,7 +1658,8 @@ impl Hub {
 
     /// Wakes the session, in the background, if it's parked, for news queued for it (#539). A wake that fails, as
     /// placing its pod can for the moment, is tried again with backoff while news it has to act on waits for an absent
-    /// agent; the waker asks each time whether the session may still wake (its hold, its archive).
+    /// agent; the waker asks each time whether the session may still wake (its hold, its archive). Retrying stops
+    /// once tries have failed the same way for [`NEWS_RETRY_SAME_FOR`].
     fn wake_for_news(self: &Arc<Self>, id: Uuid, why: WakeFor) {
         let Some(waker) = self.waker.lock().unwrap().clone() else {
             return;
@@ -1613,6 +1684,8 @@ impl Hub {
             }
             let mut wait = NEWS_RETRY_FIRST;
             let mut pause = true;
+            // The failure the last try ended in, and since when tries have failed that way.
+            let mut failure = (format!("{e:#}"), tokio::time::Instant::now());
             loop {
                 if pause {
                     tokio::time::sleep(wait).await;
@@ -1634,7 +1707,26 @@ impl Hub {
                     }),
                     None => Ok(()),
                 };
-                if woke.is_err() {
+                if let Err(e) = &woke {
+                    let now = format!("{e:#}");
+                    if failure.0 != now {
+                        failure = (now, tokio::time::Instant::now());
+                    }
+                    if failure.1.elapsed() >= NEWS_RETRY_SAME_FOR {
+                        let Some(entry) = live() else {
+                            return;
+                        };
+                        let mut retry = entry.news_retry.lock().expect("hub lock");
+                        // A newer wake failed meanwhile, maybe otherwise and for other news: that one is tried.
+                        if std::mem::take(&mut retry.failed) {
+                            failure.1 = tokio::time::Instant::now();
+                            pause = false;
+                            continue;
+                        }
+                        tracing::warn!(session = %id, error = %e, "giving up waking a session for news: it has failed the same way for an hour");
+                        retry.running = false;
+                        return;
+                    }
                     pause = true;
                     continue;
                 }
@@ -2171,6 +2263,40 @@ impl Hub {
         self.ownership.lock().expect("hub lock").draining
     }
 
+    /// Holds off the drain while work that may need to claim a session runs, such as ending a wait and telling its
+    /// session, which may be one no replica owns: the drain waits for it ([`Hub::holds_ended`]), so it can still claim
+    /// the sessions it needs. `None` once the replica starts to stop, when the work is to start nothing.
+    pub fn hold_off_drain(&self) -> Option<DrainHold> {
+        let mut held = false;
+        self.holds.send_if_modified(|(closed, under_way)| {
+            if !*closed {
+                *under_way += 1;
+                held = true;
+            }
+            held
+        });
+        held.then(|| DrainHold(self.holds.clone()))
+    }
+
+    /// Whether the replica has started to stop ([`Hub::close_holds`]): draining, or about to.
+    pub fn stopping(&self) -> bool {
+        self.holds.borrow().0 || self.draining()
+    }
+
+    /// Takes no more [`DrainHold`]s: the replica starts to stop ([`Hub::stopping`]).
+    pub fn close_holds(&self) {
+        self.holds.send_modify(|(closed, _)| *closed = true);
+    }
+
+    /// Waits up to `within` for the [`DrainHold`]s under way to end; says whether they all did. The hub drains after
+    /// this, so work under way finishes while it can still claim sessions.
+    pub async fn holds_ended(&self, within: std::time::Duration) -> bool {
+        let mut holds = self.holds.subscribe();
+        tokio::time::timeout(within, holds.wait_for(|(_, under_way)| *under_way == 0))
+            .await
+            .is_ok()
+    }
+
     /// This replica, draining, closes its UIs' connections with "going away" and takes no more: they reconnect to
     /// another replica and resume (ADR 38, "Deploys").
     pub fn go_away(&self) {
@@ -2419,6 +2545,8 @@ impl Hub {
         }
         self.unloaded.lock().expect("hub lock").insert(id);
         live.events.lock().expect("hub lock").take();
+        // The agent's work from here is the next owner's to see.
+        self.traces().agent_idle(id, "handed_off", None);
     }
 
     /// The sessions that changed, as they do, whoever owns them.
@@ -2586,9 +2714,9 @@ impl Hub {
     }
 
     /// Records why each session pod the cluster can't place can't be placed, replacing what was recorded, and tells
-    /// the UIs of the sessions whose reason changed. Returns the sessions that weren't recorded before.
-    pub async fn set_unschedulable(&self, now: HashMap<Uuid, String>) -> Vec<Uuid> {
-        let (changed, added): (Vec<Uuid>, Vec<Uuid>) = {
+    /// the UIs of the sessions whose reason changed.
+    pub async fn set_unschedulable(&self, now: HashMap<Uuid, String>) {
+        let changed: Vec<Uuid> = {
             let mut known = self.unschedulable.lock().expect("hub lock");
             let changed = known
                 .keys()
@@ -2598,18 +2726,17 @@ impl Hub {
                 .collect::<std::collections::HashSet<_>>()
                 .into_iter()
                 .collect();
-            let added = now
-                .keys()
-                .filter(|id| !known.contains_key(id))
-                .copied()
-                .collect();
             *known = now;
-            (changed, added)
+            changed
         };
         for id in changed {
-            self.broadcast_session(id).await;
+            // Only the owner stores the session's live fields: another replica's entry has none to store.
+            if self.owns(id).await {
+                self.broadcast_session(id).await;
+            } else {
+                self.broadcast_row(id).await;
+            }
         }
-        added
     }
 
     /// Tells the session's UIs and its owner's of it as it is now. When its live fields changed but can't be stored yet,
@@ -2618,6 +2745,11 @@ impl Hub {
         if let Stored::Due(_) = self.store_live(id).await {
             return;
         }
+        self.broadcast_row(id).await;
+    }
+
+    /// [`Hub::broadcast_session`] without storing this hub's live fields of the session.
+    async fn broadcast_row(&self, id: Uuid) {
         self.touch(id);
         if let Ok(Some(row)) = self.store.get_session(id).await {
             self.broadcast(
@@ -2667,7 +2799,21 @@ impl Hub {
     /// Tells the UIs that a highlight was made or marked seen (#439), and the owner's, that what the session waits on
     /// changed.
     pub fn broadcast_highlight(&self, highlight: &sloppod_protocol::api::Highlight) {
+        self.fanout.lock().unwrap().send(Signal::Highlight {
+            session: highlight.session_id,
+            id: highlight.id,
+        });
         self.touch(highlight.session_id);
+        self.highlight_here(highlight);
+    }
+
+    /// Tells the UIs here that a highlight changed, as another replica said it did.
+    pub fn highlight_elsewhere(&self, highlight: &sloppod_protocol::api::Highlight) {
+        self.touched_elsewhere(highlight.session_id);
+        self.highlight_here(highlight);
+    }
+
+    fn highlight_here(&self, highlight: &sloppod_protocol::api::Highlight) {
         self.broadcast(
             highlight.session_id,
             UiEvent::Notification {
@@ -2680,7 +2826,21 @@ impl Hub {
     /// Tells the UIs that a secret request was made, sealed, declined, withdrawn or delivered (ADR 36), and the
     /// owner's, that what the session waits on changed.
     pub fn broadcast_secret_request(&self, request: &sloppod_protocol::api::SecretRequest) {
+        self.fanout.lock().unwrap().send(Signal::SecretRequest {
+            session: request.session_id,
+            id: request.id,
+        });
         self.touch(request.session_id);
+        self.secret_request_here(request);
+    }
+
+    /// Tells the UIs here that a secret request changed, as another replica said it did.
+    pub fn secret_request_elsewhere(&self, request: &sloppod_protocol::api::SecretRequest) {
+        self.touched_elsewhere(request.session_id);
+        self.secret_request_here(request);
+    }
+
+    fn secret_request_here(&self, request: &sloppod_protocol::api::SecretRequest) {
         self.broadcast(
             request.session_id,
             UiEvent::Notification {
@@ -2833,6 +2993,7 @@ impl Hub {
             state.turn_running = false;
             *live.commands.lock().expect("hub lock") = None;
             live.end_work(&mut state);
+            self.traces().agent_idle(id, "disconnected", None);
             // Tasks of an agent whose pod restarted never report their end.
             state.background = Background::default();
             // The new link reports the requests the agent still has open, and they're asked again under it.
@@ -3070,7 +3231,8 @@ impl Hub {
             if let Some(request_id) = request["id"].as_i64() {
                 let reply = agent.adopt(request_id);
                 if request["method"] == "session/prompt" {
-                    turn = Some((request_id, reply));
+                    let stopped = request["params"]["_meta"]["traceparent"].as_str();
+                    turn = Some((request_id, reply, stopped.map(str::to_owned)));
                 } else if request["method"] == "_session/steering" {
                     let hub = self.clone();
                     let turning = Turning::new(self.live(id));
@@ -3112,7 +3274,7 @@ impl Hub {
                 )
                 .await
             }
-            Some((request, turn)) => {
+            Some((request, turn, stopped)) => {
                 {
                     let live = self.live(id);
                     let mut state = live.state.lock().await;
@@ -3160,18 +3322,23 @@ impl Hub {
                         tracing::error!(session = %id, error = %e, "setting phase");
                     }
                 }
+                // The turn's trace ended with the runtime or link that sent it; the rest of it is traced from here.
+                let mut trace = self.traces().resumed_turn(id, stopped.as_deref());
+                trace.send();
                 let (hub, agent) = (self.clone(), agent.clone());
                 let turning = Turning::new(self.live(id));
                 tokio::spawn(async move {
                     let _turning = turning;
                     // Unanswered, the link closed: the turn goes on under the agent's next one, if any.
                     let Ok(result) = turn.await else {
+                        trace.end("disconnected", None);
                         return;
                     };
                     if let Err(e) = &result {
                         tracing::warn!(session = %id, error = %e, "adopted turn failed");
                     }
-                    let (end, _) = hub.turn_end_of(id, &agent, request, &result).await;
+                    let (end, forced) = hub.turn_end_of(id, &agent, request, &result).await;
+                    trace_end(&mut trace, &result, &end, forced);
                     hub.turn_finished(id, &agent, end).await;
                     hub.end_turn(id, &agent).await;
                 });
@@ -3839,6 +4006,7 @@ impl Hub {
             state.turn_running = false;
             *live.commands.lock().expect("hub lock") = None;
             live.end_work(&mut state);
+            self.traces().agent_idle(id, "disconnected", None);
             let resolved = take_agent_permissions(&mut state);
             live.sync_asks(&mut state);
             // After its requests are taken, so the phase goes out, and is stored, with them closed.
@@ -3877,6 +4045,13 @@ impl Hub {
             }
             self.heard_from_agent(id);
             state.background.note(&update, Instant::now());
+            if !state.turn_running {
+                if works(&update) {
+                    self.traces().agent_working(id);
+                } else if Silence::of(&update) == Silence::Starts {
+                    self.traces().agent_idle(id, "ended", origin(&update));
+                }
+            }
             match Silence::of(&update) {
                 // A stopped turn ends stopped: the result its Stop brings starts no silence.
                 Silence::Starts
@@ -4176,7 +4351,13 @@ impl Hub {
             "permission request answered"
         );
         match permission.asker {
-            Asker::Agent { request_id, agent } => agent.respond(request_id, result),
+            Asker::Agent { request_id, agent } => {
+                // Its supervisor still has the request waiting, and reports it to the next link, which asks again: the
+                // link went, or was redirected as this replica hands the session off.
+                if !agent.respond(request_id, result) {
+                    tracing::info!(session = %id, permission = pid, "the answer didn't reach the agent; it's asked again once the agent links");
+                }
+            }
             Asker::Tool { key, questions } => {
                 let answer = result.unwrap_or_else(|_| json!({"action": "cancel"}));
                 // The notice is kept until it reaches the agent, so the question can go once that's stored. If it
@@ -4559,7 +4740,7 @@ impl Hub {
             if held.is_some() && state.cancel_unsent == held {
                 state.cancel_unsent = None;
                 Err(true)
-            } else if state.ends_on(agent) {
+            } else if state.sends_on(agent) {
                 let mut params = json!({"sessionId": agent_session_id, "prompt": prompt});
                 // Where ACP reserves it, for an agent that puts its work under the runtime's trace.
                 if let Some(traceparent) = trace.send() {
@@ -4599,16 +4780,7 @@ impl Hub {
         #[cfg(test)]
         self.answer_gate.pass().await;
         let (end, forced) = self.turn_end_of(id, agent, request, &result).await;
-        match &end {
-            _ if matches!(&result, Err(e) if e.is_disconnected()) => {
-                trace.end("disconnected", None)
-            }
-            TurnEnd::Ended if forced => trace.end("force_settled", None),
-            TurnEnd::Ended => trace.end("ended", None),
-            TurnEnd::Cancelled => trace.end("cancelled", None),
-            TurnEnd::Limited => trace.end("limited", None),
-            TurnEnd::Failed(error) => trace.end("failed", Some(error)),
-        }
+        trace_end(&mut trace, &result, &end, forced);
         {
             let live = self.live(id);
             let mut state = live.state.lock().await;
@@ -6388,6 +6560,17 @@ impl Hub {
     /// Moves a session's wait for its usage limit to end at `until`, e.g. now that its credential isn't limited any
     /// more; a session that isn't waiting is left alone.
     pub async fn move_limit(self: &Arc<Self>, id: Uuid, until: DateTime<Utc>) {
+        match self
+            .forward(id, || crate::handle::Call::MoveLimit { until })
+            .await
+        {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "moving a usage limit at the session's owner");
+                return;
+            }
+        }
         {
             let live = self.live(id);
             let mut state = live.state.lock().await;
@@ -6402,7 +6585,15 @@ impl Hub {
 
     /// Drops a session's wait for its usage limit, so the reset doesn't carry it on: e.g. one held after its autopilot
     /// run (ADR 32). What was queued stays queued for its next wake.
-    pub async fn drop_limit(&self, id: Uuid) {
+    pub async fn drop_limit(self: &Arc<Self>, id: Uuid) {
+        match self.forward(id, || crate::handle::Call::DropLimit).await {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "dropping a usage limit at the session's owner");
+                return;
+            }
+        }
         let live = self.live(id);
         let mut state = live.state.lock().await;
         if state.limited_until.take().is_some() {
@@ -6513,7 +6704,26 @@ impl Hub {
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<()>>,
     {
-        self.park_if(id, false, suspend).await.map(|_| ())
+        self.park_if(id, false, suspend, || async { Ok(()) })
+            .await
+            .map(|_| ())
+    }
+
+    /// Parks a session like [`Hub::park`], or runs `parked` under the same transition lock if it's parked already: so
+    /// what `parked` does lands before a wake that comes meanwhile, as what `suspend` does when it parks the session.
+    pub async fn park_else<F, Fut, G, GFut>(
+        self: &Arc<Self>,
+        id: Uuid,
+        suspend: F,
+        parked: G,
+    ) -> Result<(), ParkError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<()>>,
+        G: FnOnce() -> GFut,
+        GFut: Future<Output = anyhow::Result<()>>,
+    {
+        self.park_if(id, false, suspend, parked).await.map(|_| ())
     }
 
     /// Parks a session like [`Hub::park`], but only if it's idle with nothing going on: no turn, nothing queued, no
@@ -6530,18 +6740,21 @@ impl Hub {
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<()>>,
     {
-        self.park_if(id, true, suspend).await
+        self.park_if(id, true, suspend, || async { Ok(()) }).await
     }
 
-    async fn park_if<F, Fut>(
+    async fn park_if<F, Fut, G, GFut>(
         self: &Arc<Self>,
         id: Uuid,
         quiet: bool,
         suspend: F,
+        parked: G,
     ) -> Result<bool, ParkError>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<()>>,
+        G: FnOnce() -> GFut,
+        GFut: Future<Output = anyhow::Result<()>>,
     {
         let live = self.live(id);
         let _transition = live.transition.lock().await;
@@ -6552,7 +6765,10 @@ impl Hub {
             .map_err(anyhow::Error::from)?
         {
             Some(row) if row.phase() == Phase::Stopped => return Err(ParkError::Stopped),
-            Some(row) if row.phase() == Phase::Parked => return Ok(!quiet),
+            Some(row) if row.phase() == Phase::Parked => {
+                parked().await?;
+                return Ok(!quiet);
+            }
             Some(row) if quiet && row.phase() != Phase::Idle => return Ok(false),
             Some(_) => {}
             None => return Err(ParkError::Stopped),
@@ -6574,6 +6790,7 @@ impl Hub {
                 return Ok(false);
             }
             live.end_work(&mut state);
+            self.traces().agent_idle(id, "parked", None);
             (state.agent.take(), state.agent_session_id.take())
         };
         // Parked before the pod ends, so its supervisor's attempts to reconnect meanwhile are turned away. Unsaved, the
@@ -7132,6 +7349,7 @@ impl Hub {
             let mut state = live.state.lock().await;
             state.stopped = true;
             live.end_work(&mut state);
+            self.traces().agent_idle(id, "stopped", None);
             let queued = std::mem::take(&mut state.queue);
             state.in_flight.clear();
             self.save_queue(id, &state).await;

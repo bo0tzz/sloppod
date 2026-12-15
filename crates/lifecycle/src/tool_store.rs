@@ -1,16 +1,19 @@
 //! The tool store (ADR 12): answering a session's `InstallTools`. The runtime reads the session's `mise.toml` only for
 //! the tools it names and its `mise.lock` only for the versions and downloads it locks, refuses what the store doesn't
-//! take, and has the installer lock the rest itself and install what the session's lock agrees with. Installs into the
-//! store run one at a time across the runtime's replicas, under one lock for the whole store: every install rewrites
-//! mise's store-wide `.mise-installs.toml`.
+//! take, answers for what the store serves as it is under the installer's own kept lock, and has the installer lock the
+//! rest itself and install what the session's lock agrees with. Installs into the store run one at a time across the
+//! runtime's replicas, under one lock for the whole store: every install rewrites mise's store-wide
+//! `.mise-installs.toml`.
 
-use std::time::Duration;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use sloppod_base::locks::Locks;
 use sloppod_contracts::PlacementBackend;
 use sloppod_github::GitHubApp;
 use sloppod_protocol::tool_store::{
-    self, ANSWER_PREFIX, BACKENDS, InstallJob, InstallRequest, RUST, Refusal, ToolOutcome, Wanted,
+    self, ANSWER_PREFIX, BACKENDS, InstallJob, InstallRequest, RUST, Refusal, ToolOutcome,
+    ToolResult, Wanted,
 };
 use sqlx::PgPool;
 
@@ -327,18 +330,75 @@ async fn installer_token(app: Option<&GitHubApp>) -> Option<String> {
     }
 }
 
-/// Answers a session's request: what came of each tool it names. `github` is the session owner's GitHub App, if they
-/// have one, whose public-read token the installer's GitHub calls carry.
+/// How long reading the store for what it serves may take before the installer gets every tool.
+const STORE_BUDGET: Duration = Duration::from_secs(5);
+/// Reads of the store at once: a stalled volume holds no more of the blocking pool than this.
+static STORE_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// [`tool_store::served_from_store`], off the async workers, since the store is a network volume that can stall;
+/// nothing when it takes longer than [`STORE_BUDGET`] or can't be read.
+async fn served(store: &Path, job: &InstallJob) -> Vec<usize> {
+    let (store, job_copy) = (store.to_owned(), job.clone());
+    let read = async {
+        // The permit goes with the read, so one still stalled after the budget keeps holding it.
+        let permit = STORE_READS.acquire().await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            tool_store::served_from_store(&store, &job_copy, SystemTime::now())
+        })
+        .await
+        .ok()
+    };
+    match tokio::time::timeout(STORE_BUDGET, read).await {
+        Ok(Some(served)) => served,
+        Ok(None) => Vec::new(),
+        Err(_) => {
+            tracing::warn!("reading the tool store took too long; the installer gets every tool");
+            Vec::new()
+        }
+    }
+}
+
+/// Answers a session's request: what came of each tool it names. A tool the store at `store` (the runtime's read-only
+/// mount of it, where it has one) serves as it is, from the installer's own kept lock, is answered without the
+/// installer; the installer runs only for the rest. `github` is the session owner's GitHub App, if they have one, whose
+/// public-read token the installer's GitHub calls carry.
 pub async fn install(
     locks: &Locks,
     db: &PgPool,
     placement: &dyn PlacementBackend,
     github: Option<&GitHubApp>,
+    store: Option<&Path>,
     request: &InstallRequest,
 ) -> Result<Vec<ToolOutcome>, String> {
-    let Plan { job, mut refused } = plan(request)?;
+    let Plan {
+        mut job,
+        refused: mut outcomes,
+    } = plan(request)?;
+    if let Some(store) = store {
+        let served = served(store, &job).await;
+        let (in_store, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut job.tools)
+            .into_iter()
+            .enumerate()
+            .partition(|(i, _)| served.contains(i));
+        outcomes.extend(in_store.into_iter().map(|(_, w)| ToolOutcome {
+            tool: w.tool,
+            version: Some(w.entry.version),
+            result: ToolResult::InStore,
+        }));
+        job.tools = rest.into_iter().map(|(_, w)| w).collect();
+        if !job.tools.iter().any(|w| w.entry.backend == RUST) {
+            job.rust_components.clear();
+            job.rust_targets.clear();
+        }
+        tracing::debug!(
+            served = served.len(),
+            installer = job.tools.len(),
+            "tools the store serves as they are"
+        );
+    }
     if job.tools.is_empty() {
-        return Ok(refused);
+        return Ok(outcomes);
     }
     let job = serde_json::to_string(&job).map_err(|e| e.to_string())?;
     let log = {
@@ -359,8 +419,8 @@ pub async fn install(
         .ok_or("the tool installer gave no answer")?;
     let installed: Vec<ToolOutcome> = serde_json::from_str(answer)
         .map_err(|e| format!("the tool installer's answer doesn't read: {e}"))?;
-    refused.extend(installed);
-    Ok(refused)
+    outcomes.extend(installed);
+    Ok(outcomes)
 }
 
 #[cfg(test)]
@@ -705,7 +765,7 @@ rust = "1.90.0"
         let all = futures::future::join_all(
             replicas
                 .iter()
-                .map(|locks| install(locks, &db, &installer, None, &req)),
+                .map(|locks| install(locks, &db, &installer, None, None, &req)),
         )
         .await;
         for outcomes in all {
@@ -736,6 +796,7 @@ rust = "1.90.0"
             &db,
             &installer,
             None,
+            None,
             &request("[tools]\n\"npm:x\" = \"1\"\n"),
         )
         .await
@@ -753,15 +814,15 @@ rust = "1.90.0"
         };
         let (fake, app) = sloppod_github::tests::fake_github().await;
         let req = request("[tools]\njq = \"1.7\"\n");
-        install(&Locks::default(), &db, &installer, Some(&app), &req)
+        install(&Locks::default(), &db, &installer, Some(&app), None, &req)
             .await
             .unwrap();
-        install(&Locks::default(), &db, &installer, None, &req)
+        install(&Locks::default(), &db, &installer, None, None, &req)
             .await
             .unwrap();
         let user =
             GitHubApp::for_user_with_api("http://127.0.0.1:1", "t".into(), "octo".into()).unwrap();
-        install(&Locks::default(), &db, &installer, Some(&user), &req)
+        install(&Locks::default(), &db, &installer, Some(&user), None, &req)
             .await
             .unwrap();
         assert_eq!(
@@ -774,5 +835,231 @@ rust = "1.90.0"
             minted.last().unwrap().1,
             serde_json::json!({"repositories": ["site"], "permissions": {"metadata": "read"}})
         );
+    }
+
+    /// A store as the installer leaves it with `entry` in it: installed from what its kept lock, `age` old, names.
+    fn keep(store: &Path, tool: &str, entry: &LockEntry, age: Duration) {
+        let platform = format!(
+            "[tools.\"{tool}\".\"platforms.linux-x64\"]\n{}{}",
+            entry
+                .url
+                .as_ref()
+                .map(|u| format!("url = \"{u}\"\n"))
+                .unwrap_or_default(),
+            entry
+                .checksum
+                .as_ref()
+                .map(|c| format!("checksum = \"{c}\"\n"))
+                .unwrap_or_default(),
+        );
+        let lock = format!(
+            "lockfile_version = 4\n\n[[tools.\"{tool}\"]]\nversion = \"{}\"\nbackend = \"{}\"\n\n{platform}",
+            entry.version, entry.backend
+        );
+        let locked_at = (std::time::SystemTime::now() - age)
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for (path, value) in [
+            (
+                tool_store::kept_lock_path(store, entry, "linux-x64"),
+                serde_json::json!({"locked_at": locked_at, "lock": lock}),
+            ),
+            (
+                tool_store::record_path(store, entry),
+                tool_store::install_record(entry),
+            ),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, value.to_string()).unwrap();
+        }
+    }
+
+    fn jq_entry() -> LockEntry {
+        LockEntry {
+            backend: "aqua:jqlang/jq".into(),
+            version: "1.7.1".into(),
+            url: Some("https://example.com/jq".into()),
+            checksum: Some("sha256:aaa".into()),
+            signer: None,
+            repository_id: None,
+            options: None,
+        }
+    }
+
+    fn rust_entry() -> LockEntry {
+        LockEntry {
+            backend: RUST.into(),
+            version: "1.90.0".into(),
+            url: None,
+            checksum: None,
+            signer: None,
+            repository_id: None,
+            options: None,
+        }
+    }
+
+    fn temp_store() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("sloppod-store-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn installer() -> Installer {
+        Installer {
+            running: Arc::default(),
+            tokens: Arc::default(),
+            most: Arc::default(),
+        }
+    }
+
+    fn results(outcomes: &[ToolOutcome]) -> Vec<(&str, ToolResult)> {
+        let mut out: Vec<_> = outcomes
+            .iter()
+            .map(|o| (o.tool.as_str(), o.result.clone()))
+            .collect();
+        out.sort_by_key(|(tool, _)| *tool);
+        out
+    }
+
+    #[sqlx::test]
+    async fn tools_the_store_serves_under_a_kept_lock_need_no_installer(db: PgPool) {
+        let (store, installer) = (temp_store(), installer());
+        keep(
+            &store,
+            "aqua:jqlang/jq",
+            &jq_entry(),
+            Duration::from_secs(60),
+        );
+        let req = request("[tools]\njq = \"1.7\"\n\"npm:prettier\" = \"3\"\n");
+        let outcomes = install(&Locks::default(), &db, &installer, None, Some(&store), &req)
+            .await
+            .unwrap();
+        assert_eq!(results(&outcomes)[0], ("jq", ToolResult::InStore));
+        assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+        assert!(installer.tokens.lock().unwrap().is_empty(), "no installer");
+
+        // Without the store mounted, the installer runs as before.
+        install(&Locks::default(), &db, &installer, None, None, &req)
+            .await
+            .unwrap();
+        assert_eq!(installer.tokens.lock().unwrap().len(), 1);
+    }
+
+    #[sqlx::test]
+    async fn the_installer_runs_for_what_the_store_cant_serve_as_it_is(db: PgPool) {
+        let installer = installer();
+        let req = with_toolchain(request("[tools]\njq = \"1.7\"\nrust = \"1.90.0\"\n"));
+        let run = |store: &std::path::PathBuf| {
+            let store = store.clone();
+            let (installer, db, req) = (&installer, &db, &req);
+            async move {
+                install(&Locks::default(), db, installer, None, Some(&store), req)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // A kept lock a day old: jq is locked again, by the installer.
+        let store = temp_store();
+        keep(&store, "aqua:jqlang/jq", &jq_entry(), tool_store::LOCK_TTL);
+        assert_eq!(
+            results(&run(&store).await),
+            [
+                ("jq", ToolResult::Installed),
+                ("rust", ToolResult::Installed)
+            ]
+        );
+
+        // A session lock that disagrees with the kept one goes to the installer, which checks it upstream.
+        let store = temp_store();
+        let mut other = jq_entry();
+        other.checksum = Some("sha256:other".into());
+        keep(&store, "aqua:jqlang/jq", &other, Duration::from_secs(60));
+        assert_eq!(
+            results(&run(&store).await)[0],
+            ("jq", ToolResult::Installed)
+        );
+
+        // Kept, but recorded in the store as installed from something else: the installer says how it differs.
+        let store = temp_store();
+        keep(
+            &store,
+            "aqua:jqlang/jq",
+            &jq_entry(),
+            Duration::from_secs(60),
+        );
+        std::fs::write(
+            tool_store::record_path(&store, &jq_entry()),
+            tool_store::install_record(&other).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            results(&run(&store).await)[0],
+            ("jq", ToolResult::Installed)
+        );
+
+        // Rust in the store without every component and target the toolchain file asks for: the installer adds them.
+        let store = temp_store();
+        keep(
+            &store,
+            "aqua:jqlang/jq",
+            &jq_entry(),
+            Duration::from_secs(60),
+        );
+        keep(&store, "rust", &rust_entry(), Duration::from_secs(60));
+        let extras = tool_store::rust_extras_path(&store, "1.90.0");
+        std::fs::create_dir_all(extras.parent().unwrap()).unwrap();
+        std::fs::write(
+            &extras,
+            serde_json::json!({"components": ["clippy"], "targets": []}).to_string(),
+        )
+        .unwrap();
+        let before = installer.tokens.lock().unwrap().len();
+        assert_eq!(
+            results(&run(&store).await),
+            [("jq", ToolResult::InStore), ("rust", ToolResult::Installed)]
+        );
+        assert_eq!(installer.tokens.lock().unwrap().len(), before + 1);
+
+        // With them all recorded, nothing runs.
+        std::fs::write(
+            &extras,
+            serde_json::json!({
+                "components": ["clippy", "rust-src", "rustfmt"],
+                "targets": ["wasm32-unknown-unknown"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            results(&run(&store).await),
+            [("jq", ToolResult::InStore), ("rust", ToolResult::InStore)]
+        );
+        assert_eq!(installer.tokens.lock().unwrap().len(), before + 1);
+    }
+
+    #[sqlx::test]
+    async fn rust_is_served_as_it_is_only_with_its_toolchain_recorded(db: PgPool) {
+        let (store, installer) = (temp_store(), installer());
+        keep(&store, "rust", &rust_entry(), Duration::from_secs(60));
+        let req = request("[tools]\nrust = \"1.90.0\"\n");
+        // No components or targets asked for, but nothing recorded of the toolchain: the installer runs.
+        let outcomes = install(&Locks::default(), &db, &installer, None, Some(&store), &req)
+            .await
+            .unwrap();
+        assert_eq!(results(&outcomes), [("rust", ToolResult::Installed)]);
+        assert_eq!(installer.tokens.lock().unwrap().len(), 1);
+
+        let extras = tool_store::rust_extras_path(&store, "1.90.0");
+        std::fs::create_dir_all(extras.parent().unwrap()).unwrap();
+        std::fs::write(
+            &extras,
+            serde_json::json!({"components": [], "targets": []}).to_string(),
+        )
+        .unwrap();
+        let outcomes = install(&Locks::default(), &db, &installer, None, Some(&store), &req)
+            .await
+            .unwrap();
+        assert_eq!(results(&outcomes), [("rust", ToolResult::InStore)]);
+        assert_eq!(installer.tokens.lock().unwrap().len(), 1);
     }
 }

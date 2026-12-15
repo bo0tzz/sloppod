@@ -7,6 +7,7 @@ use std::sync::Arc;
 use serde_json::json;
 use sloppod_db::store::SessionStore;
 use sloppod_db::{owners, replicas};
+use sloppod_session::agent::RpcError;
 use sloppod_session::handle::{Call, Peer};
 use sloppod_session::session::Hub;
 use sqlx::PgPool;
@@ -28,6 +29,7 @@ async fn replica(db: &PgPool, ca: &sloppod_enforcer::tls::Ca, ip: &str, port: u1
     let id = Uuid::now_v7();
     let ip: IpAddr = ip.parse().unwrap();
     replicas::register(db, id, Some(ip)).await.unwrap();
+    replicas::accept_links(db, id).await.unwrap();
     let hub = Arc::new(Hub::new(Arc::new(sloppod_db::store::PgStore(db.clone()))));
     hub.set_replica(id);
     let tls = Tls::new(ca).unwrap();
@@ -41,7 +43,7 @@ async fn replica(db: &PgPool, ca: &sloppod_enforcer::tls::Ca, ip: &str, port: u1
         id,
         Arc::new(move |session, call| {
             let hub = served.clone();
-            Box::pin(async move { hub.serve(session, call).await })
+            Box::pin(async move { serve(hub, session, call).await })
         }),
         hub.clone(),
     ));
@@ -51,6 +53,36 @@ async fn replica(db: &PgPool, ca: &sloppod_enforcer::tls::Ca, ip: &str, port: u1
         links,
         port,
         _turn: None,
+    }
+}
+
+/// Serves a call forwarded to a replica as `peers::serve_state` does, with the runtime's own calls standing in for
+/// what they do with the session's agent, which needs an `AppState`: a grant change's sends the agent its kubeconfig,
+/// and a sealed secret's writes a file.
+async fn serve(hub: Arc<Hub>, session: Uuid, call: Call) -> Result<serde_json::Value, RpcError> {
+    match call {
+        Call::FollowGrants => {
+            hub.held_for_call(session).await?;
+            hub.forwarded(session, || async {
+                if let Some(agent) = hub.agent(session).await {
+                    agent.send_kube_config(None);
+                }
+                Ok(serde_json::Value::Null)
+            })
+            .await
+        }
+        Call::DeliverSealed => {
+            hub.held_for_call(session).await?;
+            hub.forwarded(session, || async {
+                let Some(agent) = hub.agent(session).await else {
+                    return Ok(json!(false));
+                };
+                agent.write_file(Uuid::nil(), "/repo".into(), "x.enc".into(), "sealed".into());
+                Ok(json!(true))
+            })
+            .await
+        }
+        call => hub.serve(session, call).await,
     }
 }
 
@@ -647,6 +679,125 @@ async fn a_draining_replicas_sessions_go_to_the_other_and_their_turns_carry_on(d
     }
 }
 
+/// What the old owner would send its supervisor after the `Redirect` is refused rather than dropped behind it (ADR 38):
+/// a message queued there that a turn ending then would send is kept, and the agent gets it from the next owner.
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_message_the_old_owner_would_send_after_the_redirect_reaches_the_agent_from_the_next(
+    db: PgPool,
+) {
+    use sloppod_protocol::link::{AgentReady, RunningAgent, ToSupervisor};
+    use sloppod_session::agent::from_agent;
+
+    let (a, b, c, s) = three(&db).await;
+    replicas::drain(&db, c.id).await.unwrap();
+    let (agent, mut to_a) = link();
+    a.hub.attach_agent(s, agent.clone()).await;
+    let ready = AgentReady {
+        agent_session_id: "agent-session".into(),
+        capabilities: json!({}),
+        mcp_servers: None,
+        missing: Vec::new(),
+    };
+    a.hub
+        .agent_ready(s, &agent, ready.agent_session_id.clone(), json!({}), None)
+        .await;
+    // Mid-turn, with a message waiting behind it.
+    let turn = {
+        let hub = a.hub.clone();
+        let params = json!({"sessionId": s, "prompt": [{"type": "text", "text": "First"}]});
+        tokio::spawn(async move { hub.prompt(s, params).await })
+    };
+    let request = sent(&mut to_a, |m| {
+        acp(m).filter(|m| m["method"] == "session/prompt")
+    })
+    .await;
+    let next = {
+        let hub = a.hub.clone();
+        let params = json!({"sessionId": s, "prompt": [{"type": "text", "text": "Behind it"}]});
+        tokio::spawn(async move { hub.prompt(s, params).await })
+    };
+    let kept = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !sloppod_db::db::queues(&db)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(id, queue)| *id == s && json!(queue).to_string().contains("Behind it"))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(kept.is_ok(), "the queued message is kept");
+
+    a.hub.drain();
+    replicas::drain(&db, a.id).await.unwrap();
+    let handing = {
+        let hub = a.hub.clone();
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+            hub.hand_off_all(|at| Some(format!("http://{at}:8081")), until)
+                .await
+        })
+    };
+    sent(&mut to_a, |m| {
+        matches!(m, ToSupervisor::Redirect { .. }).then_some(())
+    })
+    .await;
+    // The turn's answer was on the link before the supervisor read the redirect: the turn ends at `a`, and the message
+    // behind it would be sent next, behind the redirect.
+    let end = json!({"jsonrpc": "2.0", "id": request["id"], "result": {"stopReason": "end_turn"}});
+    from_agent(&a.hub, s, &agent, end).await;
+    turn.await.unwrap().unwrap();
+    // A UI's prompt reaching `a` now isn't taken: it drains, and the UI sends it again, to the next owner.
+    let params = json!({"sessionId": s, "prompt": [{"type": "text", "text": "Sent late"}]});
+    let refused = a.hub.prompt(s, params).await.unwrap_err();
+    assert!(
+        refused.message.contains("send it again"),
+        "{}",
+        refused.message
+    );
+    // The message behind the turn isn't sent behind the redirect: it's kept for the next owner, and its sender told so.
+    let unsent = tokio::time::timeout(std::time::Duration::from_secs(5), next)
+        .await
+        .expect("the message behind the turn waits on a link that sends nothing")
+        .unwrap()
+        .unwrap_err();
+    assert!(unsent.message.contains("kept"), "{}", unsent.message);
+    while let Ok(message) = to_a.try_recv() {
+        assert!(
+            acp(message).is_none(),
+            "nothing is sent to the agent after the redirect"
+        );
+    }
+
+    agent.close();
+    a.hub.detach_agent(s, &agent).await;
+    drop(sloppod_session::agent::LinkOver(agent.clone()));
+    let handed = handing.await.unwrap();
+    assert_eq!(handed.handed, 1);
+    assert_eq!(owner(&db, s).await, Some(b.id));
+
+    // The supervisor links to `b`, which sends the agent the message `a` kept.
+    let (agent, mut to_b) = link();
+    b.hub.claim(s).await.unwrap();
+    b.hub.attach_agent(s, agent.clone()).await;
+    b.hub
+        .adopt_agent(
+            s,
+            &agent,
+            RunningAgent {
+                ready,
+                open: Vec::new(),
+                waiting: Vec::new(),
+            },
+        )
+        .await;
+    sent(&mut to_b, |m| {
+        acp(m).filter(|m| m["method"] == "session/prompt" && m.to_string().contains("Behind it"))
+    })
+    .await;
+}
+
 /// A proposal changed on a replica that doesn't own its session, as one carried out there says what it waits on, reaches
 /// the UI following the session on its owner.
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
@@ -703,6 +854,7 @@ async fn a_command_run_from_the_other_replica_runs_where_the_agent_is_linked(db:
         env: Vec::new(),
         input: "is it done?".into(),
         timeout_secs: 5,
+        judgement: true,
     };
     // Before the agent links, the owner says so, for the judgement to wait for it.
     let early = b.hub.forward(s, || run.clone()).await.unwrap_err();
@@ -729,6 +881,135 @@ async fn a_command_run_from_the_other_replica_runs_where_the_agent_is_linked(db:
         .expect("forwarded to the owner");
     let ran: Result<String, String> = serde_json::from_value(answer).unwrap();
     assert_eq!(ran, Ok("{\"done\": true}".into()));
+    assert_eq!(owner(&db, s).await, Some(a.id), "the owner stays the owner");
+}
+
+/// The owner's agent linked, up and taking sealed files.
+async fn linked(
+    owner: &Replica,
+    s: Uuid,
+) -> (
+    Arc<sloppod_session::agent::AgentConn>,
+    tokio::sync::mpsc::UnboundedReceiver<sloppod_protocol::link::ToSupervisor>,
+) {
+    let (agent, to) = link();
+    agent.allow_write_files();
+    owner.hub.attach_agent(s, agent.clone()).await;
+    owner
+        .hub
+        .agent_ready(s, &agent, "agent-session".into(), json!({}), None)
+        .await;
+    (agent, to)
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_grant_change_made_on_the_other_replica_reaches_the_owners_agent(db: PgPool) {
+    use sloppod_protocol::link::ToSupervisor;
+
+    let (a, b, s) = two(&db).await;
+    let (_agent, mut to_a) = linked(&a, s).await;
+    let answer = b.hub.at_owner(s, || Call::FollowGrants).await.unwrap();
+    assert!(answer.is_some(), "forwarded to the owner");
+    sent(&mut to_a, |m| match m {
+        ToSupervisor::KubeConfig(config) => Some(config),
+        _ => None,
+    })
+    .await;
+    assert_eq!(owner(&db, s).await, Some(a.id), "the owner stays the owner");
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_secret_sealed_on_the_other_replica_is_written_by_the_owners_agent(db: PgPool) {
+    use sloppod_protocol::link::ToSupervisor;
+
+    let (a, b, s) = two(&db).await;
+    let (_agent, mut to_a) = linked(&a, s).await;
+    let asked = b.hub.at_owner(s, || Call::DeliverSealed).await.unwrap();
+    assert_eq!(
+        asked,
+        Some(json!(true)),
+        "the owner's agent was there to ask"
+    );
+    let content = sent(&mut to_a, |m| match m {
+        ToSupervisor::WriteFile { content, .. } => Some(content),
+        _ => None,
+    })
+    .await;
+    assert_eq!(content, "sealed");
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn what_needs_the_agent_claims_nothing_when_nobody_owns_the_session(db: PgPool) {
+    let (_a, b, _) = two(&db).await;
+    let s = sloppod_db::test_util::session(&db, "dev").await;
+    assert_eq!(
+        b.hub.at_owner(s, || Call::DeliverSealed).await.unwrap(),
+        None
+    );
+    assert_eq!(owner(&db, s).await, None, "nobody owns it still");
+    assert_eq!(
+        b.hub
+            .run_in_pod(
+                s,
+                vec!["sync".into()],
+                Vec::new(),
+                String::new(),
+                std::time::Duration::from_secs(5)
+            )
+            .await,
+        None,
+        "no agent is linked anywhere"
+    );
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_command_run_in_the_pod_from_the_other_replica_runs_where_the_agent_is_linked(
+    db: PgPool,
+) {
+    use sloppod_protocol::link::ToSupervisor;
+
+    let (a, b, s) = two(&db).await;
+    let (agent, mut to_a) = linked(&a, s).await;
+    let hub = b.hub.clone();
+    let ran = tokio::spawn(async move {
+        hub.run_in_pod(
+            s,
+            vec!["sync".into()],
+            Vec::new(),
+            String::new(),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+    });
+    let id = sent(&mut to_a, |m| match m {
+        ToSupervisor::Run { id, .. } => Some(id),
+        _ => None,
+    })
+    .await;
+    agent.run_result(id, Some("flushed".into()), None);
+    assert_eq!(ran.await.unwrap(), Some(Ok("flushed".into())));
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_usage_limit_moved_or_dropped_on_the_other_replica_is_the_owners(db: PgPool) {
+    let (a, b, _) = two(&db).await;
+    let s = sloppod_db::test_util::session(&db, "dev").await;
+    let at = |hours: i64| {
+        chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp() + hours * 3600, 0).unwrap()
+    };
+    let later = at(5);
+    let sooner = at(1);
+    sloppod_db::store::PgStore(db.clone())
+        .set_limited_until(s, Some(later))
+        .await
+        .unwrap();
+    a.hub.claim(s).await.unwrap();
+    assert_eq!(a.hub.limited_until(s).await, Some(later));
+
+    b.hub.move_limit(s, sooner).await;
+    assert_eq!(a.hub.limited_until(s).await, Some(sooner));
+    b.hub.drop_limit(s).await;
+    assert_eq!(a.hub.limited_until(s).await, None);
     assert_eq!(owner(&db, s).await, Some(a.id), "the owner stays the owner");
 }
 
@@ -801,6 +1082,30 @@ async fn a_session_broadcast_on_the_other_replica_leaves_the_owners_live_fields(
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(stored_live(&db, s).await, Some((Some(a.id), fields)));
     assert_eq!(owner(&db, s).await, Some(a.id), "the owner stays the owner");
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn what_needs_the_agent_forwarded_to_a_replica_that_lost_the_session_claims_nothing(
+    db: PgPool,
+) {
+    let (_a, b, _) = two(&db).await;
+    // As if the owner it was sent to let the session go after the sender looked it up.
+    let s = sloppod_db::test_util::session(&db, "dev").await;
+    for call in [
+        Call::FollowGrants,
+        Call::DeliverSealed,
+        Call::Run {
+            command: vec!["sync".into()],
+            env: Vec::new(),
+            input: String::new(),
+            timeout_secs: 5,
+            judgement: false,
+        },
+    ] {
+        let answer = serve(b.hub.clone(), s, call).await.unwrap_err();
+        assert!(answer.is_moved(), "{answer:?}");
+    }
+    assert_eq!(owner(&db, s).await, None, "nobody owns it still");
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
