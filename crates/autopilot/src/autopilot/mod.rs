@@ -1341,7 +1341,7 @@ async fn park_idle(state: &AppState, run: &Run) {
             return;
         }
     };
-    // Every replica passes every run: each parks the sessions it owns (ADR 38).
+    // Every replica goes over every run, whichever takes its pass, and each parks the sessions it owns (ADR 38).
     for id in state.hub.owned(idle, |id| *id).await {
         let Ok(Some(session)) = db::get_session(&state.db, id).await else {
             continue;
@@ -1372,7 +1372,7 @@ async fn fill(state: &AppState, run: &Run) -> anyhow::Result<()> {
     if let Err(e) = &filled {
         pass.error = Some(format!("{e:#}"));
     }
-    pace::record(state, run, pass);
+    pace::record(state, run, pass).await;
     filled
 }
 
@@ -1685,8 +1685,18 @@ pub async fn lock_run(locks: &Locks, db: &PgPool, run: Uuid) -> sqlx::Result<Hel
 /// One pass of the controller: ends the runs whose time has come, counts their sessions' slot time, parks idle
 /// sessions, tells those of a draining run to wrap up, fills free slots, settles and parks what earlier runs left, and
 /// starts the runs' digests that are due. Each run is passed over under its lock, as it is once any pass over it on
-/// another replica is done.
+/// another replica is done; its measuring and filling at most every [`PASSED_WITHIN`] across replicas ([`take_pass`]).
 pub async fn pass(state: &AppState) {
+    pass_runs(state, false).await
+}
+
+/// [`pass`], prompted by the owner starting or winding down a run: every run is passed over now, however lately
+/// another replica passed it.
+pub async fn pass_now(state: &AppState) {
+    pass_runs(state, true).await
+}
+
+async fn pass_runs(state: &AppState, now: bool) {
     settle_landed(state).await;
     let runs = match going(&state.db).await {
         Ok(runs) => runs,
@@ -1695,7 +1705,11 @@ pub async fn pass(state: &AppState) {
             return;
         }
     };
-    pace::keep_going(&runs.iter().map(|r| r.id).collect::<Vec<_>>());
+    // Whichever replica passed them, so the gauges this one may export are current, and a run that stopped elsewhere
+    // isn't reported.
+    if let Err(e) = pace::load(&state.db).await {
+        tracing::warn!(error = %e, "reading autopilot runs' paces");
+    }
     for run in runs {
         let _run = match lock_run(&LOCKS, &state.db, run.id).await {
             Ok(held) => held,
@@ -1704,15 +1718,44 @@ pub async fn pass(state: &AppState) {
                 continue;
             }
         };
-        match going_run(&state.db, run.id).await {
-            Ok(Some(run)) => pass_over(state, &run).await,
-            Ok(None) => {}
-            Err(e) => tracing::warn!(run = %run.id, error = %e, "reading an autopilot run"),
+        let run = match going_run(&state.db, run.id).await {
+            Ok(Some(run)) => run,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(run = %run.id, error = %e, "reading an autopilot run");
+                continue;
+            }
+        };
+        if let Err(e) = pace::count_slots(&state.db, run.id, EVERY).await {
+            tracing::warn!(run = %run.id, error = %e, "counting autopilot sessions' slot time");
         }
+        pass_over(state, &run, now).await;
     }
     digest::hold_due(state).await;
     park_held(state).await;
     digest::start_due(state).await;
+}
+
+/// How lately another replica's measuring and filling a run leaves this one's out: a little less than [`EVERY`], so the
+/// replica that did it last usually does it again on its next tick. A minimum interval, not a schedule: a forced pass
+/// ([`pass_now`]) can push the next one up to a tick later.
+const PASSED_WITHIN: std::time::Duration = std::time::Duration::from_secs(50);
+
+/// Takes run `run`'s measuring and filling, under its lock (ADR 38): unless another replica took it within
+/// [`PASSED_WITHIN`] (or `now`), this replica does it, so the run is measured, paced and recorded about once a minute
+/// rather than once by each replica.
+async fn take_pass(db: &PgPool, run: Uuid, now: bool) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "update autopilot_runs set passed_at = now() where id = $1 \
+         and ($2 or passed_at is null or passed_at <= now() - make_interval(secs => $3))",
+    )
+    .bind(run)
+    .bind(now)
+    .bind(PASSED_WITHIN.as_secs_f64())
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
 }
 
 /// Run `run` as it is now, if it's going.
@@ -1726,10 +1769,7 @@ async fn going_run(db: &PgPool, run: Uuid) -> sqlx::Result<Option<Run>> {
 }
 
 /// [`pass`] over one run going, under its lock.
-async fn pass_over(state: &AppState, run: &Run) {
-    if let Err(e) = pace::count_slots(&state.db, run.id, EVERY).await {
-        tracing::warn!(run = %run.id, error = %e, "counting autopilot sessions' slot time");
-    }
+async fn pass_over(state: &AppState, run: &Run, now: bool) {
     if let Some(target) = run.target
         && run.stop_requested_at.is_none()
     {
@@ -1751,8 +1791,16 @@ async fn pass_over(state: &AppState, run: &Run) {
     if run.drains_at() <= Utc::now() {
         tell_to_wrap_up(state, run).await;
     }
-    if let Err(e) = fill(state, run).await {
-        tracing::warn!(run = %run.id, error = %format!("{e:#}"), "starting sessions for an autopilot run");
+    // Ending, wrapping up and parking go on every replica's tick, so none waits on the throttle; measuring and starting
+    // sessions, and recording the pace, are done by one replica at a time at most every [`PASSED_WITHIN`].
+    match take_pass(&state.db, run.id, now).await {
+        Ok(true) => {
+            if let Err(e) = fill(state, run).await {
+                tracing::warn!(run = %run.id, error = %format!("{e:#}"), "starting sessions for an autopilot run");
+            }
+        }
+        Ok(false) => {}
+        Err(e) => tracing::warn!(run = %run.id, error = %e, "taking an autopilot run's pass"),
     }
 }
 

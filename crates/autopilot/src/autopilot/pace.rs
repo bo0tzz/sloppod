@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -496,7 +496,8 @@ impl Measure {
     }
 }
 
-/// How the run is pacing, as last decided, for the owner to see on the run.
+/// How the run is pacing, as last decided, for the owner to see on the run. Kept with the run as it's shown
+/// (`autopilot_runs.pace`), so whichever replica answers or exports the gauges has it (ADR 38).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Pace {
     pub at: DateTime<Utc>,
@@ -608,12 +609,86 @@ pub struct Paced {
     pub pace: Pace,
 }
 
-/// The last pace of each run going, by run.
+/// The last pace of each run going, by run, as this replica last read or recorded them, for the gauges, which can't
+/// wait on the database.
 static PACES: LazyLock<Mutex<HashMap<Uuid, Paced>>> = LazyLock::new(Default::default);
 
-/// A run's last pace, if it's paced.
-pub fn last(run: Uuid) -> Option<Pace> {
-    PACES.lock().unwrap().get(&run).map(|p| p.pace.clone())
+/// The names a pace's rate may be by ([`Basis::rate_by`]).
+const RATES_BY: [&str; 5] = ["spend", "blend", "finished", "last", "slots"];
+
+/// A [`Pace`] as kept, read back: what it shows, without what's only for the record.
+#[derive(Deserialize)]
+struct Kept {
+    at: DateTime<Utc>,
+    rate: Option<f64>,
+    rate_by: Option<String>,
+    others: Option<f64>,
+    target: Option<i64>,
+    need: Option<f64>,
+    last_window: bool,
+    waiting: Option<String>,
+}
+
+impl From<Kept> for Pace {
+    fn from(kept: Kept) -> Self {
+        Pace {
+            at: kept.at,
+            rate: kept.rate,
+            // One this build doesn't know reads as none.
+            rate_by: kept
+                .rate_by
+                .and_then(|name| RATES_BY.into_iter().find(|by| *by == name)),
+            others: kept.others,
+            target: kept.target,
+            need: kept.need,
+            last_window: kept.last_window,
+            waiting: kept.waiting,
+            waiting_for: None,
+            spent: false,
+        }
+    }
+}
+
+/// A run's last pace, if it's going and paced, whichever replica recorded it.
+pub async fn last(db: &PgPool, run: Uuid) -> sqlx::Result<Option<Pace>> {
+    let pace: Option<Option<sqlx::types::Json<Kept>>> =
+        sqlx::query_scalar("select pace from autopilot_runs where id = $1 and stopped_at is null")
+            .bind(run)
+            .fetch_optional(db)
+            .await?;
+    Ok(pace.flatten().map(|pace| pace.0.into()))
+}
+
+/// Keeps `pace` as run `run`'s last, if it's going.
+pub async fn keep(db: &PgPool, run: Uuid, pace: &Pace) -> sqlx::Result<()> {
+    sqlx::query("update autopilot_runs set pace = $2 where id = $1 and stopped_at is null")
+        .bind(run)
+        .bind(sqlx::types::Json(pace))
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Reads every going run's last pace into this replica's, for the gauges: whichever replica recorded it, and none for
+/// a run that isn't going any more.
+pub async fn load(db: &PgPool) -> sqlx::Result<()> {
+    let rows: Vec<(Uuid, Uuid, String, sqlx::types::Json<Kept>)> = sqlx::query_as(
+        "select id, account, owner, pace from autopilot_runs where stopped_at is null and pace is not null",
+    )
+    .fetch_all(db)
+    .await?;
+    *PACES.lock().unwrap() = rows
+        .into_iter()
+        .map(|(run, account, owner, pace)| {
+            let paced = Paced {
+                account,
+                owner,
+                pace: pace.0.into(),
+            };
+            (run, paced)
+        })
+        .collect();
+    Ok(())
 }
 
 /// A pace's rate, if it's by the run's sessions' spend, which is when it has `others`: one by the account's whole rise
@@ -710,11 +785,14 @@ impl Pass {
 
 /// Keeps what a pass did for `run`: its last decision as the run's pace, which the run shows and the gauges export,
 /// and the whole pass as an event, `sloppod.autopilot.paced`, to where the deployment collects logs.
-pub fn record(state: &AppState, run: &Run, pass: Pass) {
+pub async fn record(state: &AppState, run: &Run, pass: Pass) {
     // A run the pass ended was forgotten as it stopped.
     if !pass.ended
         && let Some(last) = pass.decisions.last()
     {
+        if let Err(e) = keep(&state.db, run.id, &last.pace).await {
+            tracing::warn!(run = %run.id, error = %e, "keeping an autopilot run's pace");
+        }
         PACES.lock().unwrap().insert(
             run.id,
             Paced {
@@ -1134,12 +1212,13 @@ pub async fn measure(
         .await?
         .map(|turn| turn.num_seconds() as f64 / 3600.0);
     basis.held_hours = held_hours;
+    let last_rate = last(&state.db, run.id).await?.as_ref().and_then(own_rate);
     let by_spend = by_spend.and_then(|by_spend| {
         let (rate, by) = spend_rate(
             by_spend.rate,
             basis.slot_hours.unwrap_or(0.0),
             by_spend.finished,
-            last(run.id).as_ref().and_then(own_rate),
+            last_rate,
         )?;
         Some((by_spend, rate, by))
     });
