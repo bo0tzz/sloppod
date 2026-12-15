@@ -16,7 +16,9 @@ use uuid::Uuid;
 use crate::agent::{AgentConn, RpcError, from_agent};
 use crate::db::SessionRow;
 use crate::limits;
-use crate::session::{CONTAINER_END_NEWS_FOR, Hub, TurnEnd, UiEvent, WakeFor, event_time};
+use crate::session::{
+    CONTAINER_END_NEWS_FOR, Hub, NEWS_RETRY_SAME_FOR, TurnEnd, UiEvent, WakeFor, event_time,
+};
 use crate::store::SessionStore;
 use crate::store::memory::MemoryStore;
 
@@ -283,6 +285,104 @@ async fn a_turn_yields_a_trace_with_its_prompt_and_its_proposals() {
     assert!(
         root.attributes
             .contains(&opentelemetry::KeyValue::new("sloppod.turn.end", "ended"))
+    );
+}
+
+#[tokio::test]
+async fn the_agent_working_by_itself_after_a_turn_is_traced() {
+    let mut h = Harness::ready().await;
+    let (traces, exporter) = crate::traces::Traces::in_memory();
+    h.hub.set_traces(traces.clone());
+    let turn = h.prompt("Run the tests in the background");
+    let request = h.next().await;
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+    // Bookkeeping outside a turn isn't work: with a result after it, no span.
+    let commands = json!({"sessionUpdate": "available_commands_update", "availableCommands": []});
+    from_agent(&h.hub, h.id, &h.agent, agent_update(commands)).await;
+    let cost = json!({"amount": 0.1, "currency": "USD"});
+    let bare = json!({"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": cost});
+    from_agent(&h.hub, h.id, &h.agent, agent_update(bare)).await;
+    // The background task's end starts Claude Code on its own, until its result.
+    let say = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Tests pass."}});
+    from_agent(&h.hub, h.id, &h.agent, agent_update(say)).await;
+    let result = json!({"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": cost,
+        "_meta": {"_claude/origin": {"kind": "task-notification"}}});
+    from_agent(&h.hub, h.id, &h.agent, agent_update(result)).await;
+
+    let background = background_spans(&exporter).await;
+    assert_eq!(background.len(), 1, "{background:?}");
+    let spans = exporter.get_finished_spans().unwrap();
+    let turn = spans.iter().find(|s| s.name == "sloppod.turn").unwrap();
+    assert_eq!(background[0].links.links[0].span_context, turn.span_context);
+    for attribute in [
+        ("sloppod.agent.background.end", "ended"),
+        ("sloppod.agent.background.origin", "task-notification"),
+    ] {
+        assert!(
+            background[0]
+                .attributes
+                .contains(&opentelemetry::KeyValue::new(attribute.0, attribute.1)),
+            "{attribute:?}"
+        );
+    }
+}
+
+/// The `sloppod.agent.background` spans written, which the hub writes in the background: once one is, a little
+/// longer, so one too many shows.
+async fn background_spans(
+    exporter: &opentelemetry_sdk::trace::InMemorySpanExporter,
+) -> Vec<opentelemetry_sdk::trace::SpanData> {
+    let background = || {
+        exporter
+            .get_finished_spans()
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.name == "sloppod.agent.background")
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..100 {
+        if !background().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    background()
+}
+
+#[tokio::test]
+async fn a_turn_taken_over_from_a_link_that_went_is_traced_as_resumed() {
+    let stopped = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+    let turn = json!({"jsonrpc": "2.0", "id": 7, "method": "session/prompt",
+        "params": {"sessionId": "agent-session", "_meta": {"traceparent": stopped}}});
+    let h = Harness::starting().await;
+    let (traces, exporter) = crate::traces::Traces::in_memory();
+    h.hub.set_traces(traces);
+    h.hub
+        .adopt_agent(h.id, &h.agent, running(vec![turn.clone()]))
+        .await;
+    h.respond(&turn, json!({"stopReason": "end_turn"})).await;
+    let mut spans = Vec::new();
+    for _ in 0..100 {
+        spans = exporter.get_finished_spans().unwrap();
+        if spans.iter().any(|s| s.name == "sloppod.turn") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let turn = spans.iter().find(|s| s.name == "sloppod.turn").unwrap();
+    assert!(
+        turn.attributes
+            .contains(&opentelemetry::KeyValue::new("sloppod.turn.resumed", true))
+    );
+    assert!(
+        turn.attributes
+            .contains(&opentelemetry::KeyValue::new("sloppod.turn.end", "ended"))
+    );
+    assert_eq!(
+        turn.links.links[0].span_context,
+        crate::traces::remote(stopped).unwrap()
     );
 }
 
@@ -2101,6 +2201,54 @@ async fn a_park_during_a_wake_runs_after_it() {
         *steps.lock().unwrap(),
         ["placed", "suspended", "asked while parked"]
     );
+}
+
+/// Parking a session that's parked already runs what's to be done then under the same lock, not a second one: a wake
+/// that comes meanwhile, as news can, waits for it, and so finds the archive asked for (`lifecycle::park_to_archive`).
+#[tokio::test]
+async fn parking_a_parked_session_runs_its_else_before_a_wake() {
+    let h = Harness::starting().await;
+    h.store.set_phase(h.id, Phase::Parked, None).await.unwrap();
+    let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let (asking, started) = tokio::sync::oneshot::channel::<()>();
+    let park = {
+        let (hub, id, steps) = (h.hub.clone(), h.id, steps.clone());
+        tokio::spawn(async move {
+            let suspended = steps.clone();
+            hub.park_else(
+                id,
+                || async move {
+                    suspended.lock().unwrap().push("suspended");
+                    Ok(())
+                },
+                || async move {
+                    asking.send(()).unwrap();
+                    released.await.unwrap();
+                    steps.lock().unwrap().push("asked");
+                    Ok(())
+                },
+            )
+            .await
+        })
+    };
+    started.await.unwrap();
+    let wake = {
+        let (hub, id, steps) = (h.hub.clone(), h.id, steps.clone());
+        tokio::spawn(async move {
+            hub.wake(id, || async move {
+                steps.lock().unwrap().push("placed");
+                Ok(())
+            })
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(steps.lock().unwrap().is_empty());
+    release.send(()).unwrap();
+    park.await.unwrap().unwrap();
+    wake.await.unwrap().unwrap();
+    assert_eq!(*steps.lock().unwrap(), ["asked", "placed"]);
 }
 
 #[tokio::test]
@@ -5359,6 +5507,119 @@ fn answered_wakes(hub: &Hub) -> mpsc::UnboundedReceiver<Answered> {
     rx
 }
 
+/// Answers each wake tried with `error(n)` (`n` counting from 0) until one is tried at or past `until`, which is left
+/// unanswered and returned with when it came.
+async fn fail_wakes_until(
+    tried: &mut mpsc::UnboundedReceiver<Answered>,
+    until: tokio::time::Instant,
+    error: impl Fn(usize) -> String,
+) -> (tokio::time::Instant, Answered) {
+    for n in 0.. {
+        let wake = tried.recv().await.unwrap();
+        let at = tokio::time::Instant::now();
+        if at >= until {
+            return (at, wake);
+        }
+        wake.1.send(Err(anyhow::anyhow!(error(n)))).unwrap();
+    }
+    unreachable!()
+}
+
+/// A wake for news that keeps failing the same way, such as a placement the cluster refuses, stops being tried once it
+/// has for an hour, rather than every 10 minutes for good.
+#[tokio::test(start_paused = true)]
+async fn a_wake_for_news_that_fails_the_same_way_for_an_hour_stops_being_tried() {
+    let h = Harness::starting().await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    let mut tried = answered_wakes(&h.hub);
+    let start = tokio::time::Instant::now();
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    let immutable = |_| "volumeClaimTemplates is immutable".to_owned();
+    let (_, (_, last)) = fail_wakes_until(&mut tried, start + NEWS_RETRY_SAME_FOR, immutable).await;
+    last.send(Err(anyhow::anyhow!(immutable(0)))).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(24 * 3600), tried.recv())
+            .await
+            .is_err(),
+        "given up: not tried again"
+    );
+
+    // News that comes later tries again.
+    h.hub
+        .notify(h.id, "sloppod: it conflicts again.".into())
+        .await;
+    let (_, answer) = tried.recv().await.unwrap();
+    answer.send(Ok(())).unwrap();
+}
+
+/// The controls: a wake that fails the same way many times within the hour, as through an outage of the cluster's API,
+/// is still tried, and wakes once that's over; so is one whose failure keeps changing, past the hour.
+#[tokio::test(start_paused = true)]
+async fn a_wake_for_news_that_fails_alike_for_less_than_an_hour_or_otherwise_is_still_tried() {
+    let h = Harness::starting().await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    let mut tried = answered_wakes(&h.hub);
+    let start = tokio::time::Instant::now();
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    let outage = |_| "503 Service Unavailable".to_owned();
+    // Eight tries, the first seven failed, by 45 minutes in.
+    let (_, (_, answer)) =
+        fail_wakes_until(&mut tried, start + Duration::from_secs(45 * 60), outage).await;
+    answer.send(Ok(())).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3600), tried.recv())
+            .await
+            .is_err(),
+        "woken: not tried again"
+    );
+
+    let start = tokio::time::Instant::now();
+    h.hub
+        .notify(h.id, "sloppod: it conflicts again.".into())
+        .await;
+    let (_, (_, answer)) = fail_wakes_until(&mut tried, start + 2 * NEWS_RETRY_SAME_FOR, |n| {
+        format!("no room for its pod ({})", n % 2)
+    })
+    .await;
+    answer.send(Ok(())).unwrap();
+}
+
+/// News to act on whose own wake fails while the last try before giving up runs is tried for, not left with what
+/// that try gave up on.
+#[tokio::test(start_paused = true)]
+async fn a_wake_that_fails_during_the_last_try_is_tried_before_giving_up() {
+    let h = Harness::starting().await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    let mut tried = answered_wakes(&h.hub);
+    let start = tokio::time::Instant::now();
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    let immutable = |_| "volumeClaimTemplates is immutable".to_owned();
+    let (_, (_, last)) = fail_wakes_until(&mut tried, start + NEWS_RETRY_SAME_FOR, immutable).await;
+    h.hub
+        .notify_own_work(h.id, "sloppod: o/r#7 conflicts with its base.".into())
+        .await;
+    let (why, answer) = tried.recv().await.unwrap();
+    assert_eq!(why, WakeFor::OwnWork);
+    answer
+        .send(Err(anyhow::anyhow!("no room for its pod")))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    last.send(Err(anyhow::anyhow!(immutable(0)))).unwrap();
+    let (why, answer) = tried.recv().await.unwrap();
+    assert_eq!(
+        why,
+        WakeFor::OwnWork,
+        "tried again at once, for its own work"
+    );
+    answer.send(Ok(())).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3600), tried.recv())
+            .await
+            .is_err(),
+        "woken: not tried again"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_wake_that_fails_while_one_is_tried_again_is_looked_at_before_that_stops() {
     let h = Harness::starting().await;
@@ -8462,6 +8723,54 @@ async fn a_hand_off_waits_for_a_steer_answered_on_the_old_link_to_let_go_of_what
 }
 
 #[tokio::test]
+async fn a_hand_off_ends_the_agents_work_without_a_prompt_here() {
+    let mut h = Harness::starting().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    h.hub.set_replica(a);
+    h.store.replicas.lock().unwrap().extend([a, b]);
+    h.agent.allow_redirect();
+    h.agent.set_up();
+    h.agent.set_attachable();
+    h.hub.claim(h.id).await.unwrap();
+    h.agent_ready().await;
+    let (traces, exporter) = crate::traces::Traces::in_memory();
+    h.hub.set_traces(traces);
+    let say = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "On it."}});
+    from_agent(&h.hub, h.id, &h.agent, agent_update(say)).await;
+
+    h.hub.drain();
+    let handing = {
+        let hub = h.hub.clone();
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + Duration::from_secs(20);
+            hub.hand_off_all(|_| Some("http://b".into()), until).await
+        })
+    };
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), h.to_agent.recv())
+            .await
+            .expect("the supervisor was sent no redirect")
+            .expect("the link closed");
+        if matches!(message, ToSupervisor::Redirect { .. }) {
+            break;
+        }
+    }
+    h.drop_link().await;
+    drop(crate::agent::LinkOver(h.agent.clone()));
+    assert_eq!(handing.await.unwrap().handed, 1);
+    let background = background_spans(&exporter).await;
+    assert_eq!(background.len(), 1);
+    assert!(
+        background[0]
+            .attributes
+            .contains(&opentelemetry::KeyValue::new(
+                "sloppod.agent.background.end",
+                "handed_off"
+            ))
+    );
+}
+
+#[tokio::test]
 async fn a_session_whose_state_is_busy_holds_up_no_other_sessions_hand_off() {
     let store = Arc::new(MemoryStore::default());
     let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
@@ -8546,6 +8855,31 @@ async fn a_hand_off_keeps_a_session_whose_agent_is_still_starting() {
         h.to_agent.try_recv(),
         Ok(ToSupervisor::Redirect { .. })
     ));
+}
+
+#[tokio::test]
+async fn nothing_is_sent_on_a_link_after_its_redirect() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let agent = AgentConn::new(tx);
+    agent.allow_redirect();
+    assert!(agent.redirect("http://b".into()));
+    assert!(agent.redirected());
+    assert!(matches!(rx.try_recv(), Ok(ToSupervisor::Redirect { .. })));
+    // Refused rather than queued behind the redirect, where the link's writer would drop it: a request is answered at
+    // once as on a link that went.
+    assert!(!agent.notify("session/cancel", json!({})));
+    let (_, answer) = agent.send_request("session/prompt", json!({}));
+    assert!(answer.await.unwrap_err().is_disconnected());
+    let ran = agent
+        .run(
+            vec!["true".into()],
+            Vec::new(),
+            String::new(),
+            Duration::from_secs(1),
+        )
+        .await;
+    assert!(ran.is_err());
+    assert!(rx.try_recv().is_err(), "nothing queued after the redirect");
 }
 
 /// An enforcer that records what each write did, in order, by any replica.

@@ -805,13 +805,10 @@ base64 -w0 < "$f""#;
     if path.is_empty() {
         return Err("give the path of the check's `module`, a .wasm file in your workspace".into());
     }
-    let agent = state
+    let read = state
         .hub
-        .agent(session)
-        .await
-        .ok_or("the session's pod isn't connected, so its module can't be read; try again")?;
-    let read = agent
-        .run(
+        .run_in_pod(
+            session,
             ["sh", "-c", READ, "sh", path, &MODULE_LIMIT.to_string()]
                 .map(str::to_owned)
                 .to_vec(),
@@ -820,6 +817,7 @@ base64 -w0 < "$f""#;
             READ_TIME,
         )
         .await
+        .ok_or("the session's pod isn't connected, so its module can't be read; try again")?
         .map_err(|e| format!("reading {path}: {e}"))?;
     base64::engine::general_purpose::STANDARD
         .decode(read.trim())
@@ -897,7 +895,7 @@ async fn run_one(state: &AppState, wait: WaitRow) {
         }
     };
     // A draining replica leaves the wait to another's check (ADR 38).
-    let Some(_working) = sloppod_db::claims::working(state.replica) else {
+    let Some(_ending) = super::ending(&state.hub, state.replica) else {
         return;
     };
     match waits::end(

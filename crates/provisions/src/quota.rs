@@ -128,7 +128,7 @@ fn reset_event(reset: &DueReset) -> Event {
     if reset.what == LIMIT {
         events::quota_limited(owner, id, kind, name, false, "reset", None)
     } else {
-        events::quota_reset(owner, id, kind, name, &reset.what)
+        events::quota_reset(owner, id, kind, name, &reset.what, "due")
     }
 }
 
@@ -148,15 +148,26 @@ async fn record(
     owner: &str,
     observation: Observation,
 ) {
-    let changed = match store_under(&state.db, lease, credential, &observation).await {
-        Ok(changed) => changed,
+    let stored = match store_under(&state.db, lease, credential, &observation).await {
+        Ok(stored) => stored,
         Err(e) => {
             tracing::warn!(%credential, error = %e, "keeping a credential's quota");
             return;
         }
     };
     if let Ok(Some(quota)) = for_credential(&state.db, credential, Utc::now()).await {
-        if let Some(limited) = changed {
+        // Found under the quota row's lock, so once, by whichever replica stored the report (ADR 38).
+        for window in &stored.started_over {
+            state.events.emit_unattached(events::quota_reset(
+                owner,
+                credential,
+                &quota.kind,
+                &quota.name,
+                window,
+                "early",
+            ));
+        }
+        if let Some(limited) = stored.limit {
             state.events.emit_unattached(events::quota_limited(
                 owner,
                 credential,
@@ -300,6 +311,9 @@ mod tests {
                 utilization: Some(utilization),
                 resets_at: Some("2026-11-03T12:00:00Z".into()),
                 status: QuotaStatus::Allowed,
+                started_at: None,
+                projected: None,
+                runs_out_at: None,
             }],
             observed_at: "2026-11-03T10:00:00Z".into(),
         }

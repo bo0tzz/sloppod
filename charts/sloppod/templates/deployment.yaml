@@ -87,6 +87,8 @@ spec:
               value: {{ include "sloppod.fullname" . }}-tool-store
             - name: SLOPPOD_TOOL_STORE_CACHE_CLAIM
               value: {{ include "sloppod.fullname" . }}-tool-store-cache
+            - name: SLOPPOD_TOOL_STORE_DIR
+              value: /var/lib/sloppod/tool-store
             {{- end }}
             - name: SLOPPOD_SESSION_STORAGE_MAX_SIZE
               value: {{ .Values.session.storage.maxSize | quote }}
@@ -308,6 +310,20 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
+          {{- if .Values.toolStore.enabled }}
+          # The tool store, read-only (ADR 12): the runtime answers for tools it serves as they are without the installer.
+          volumeMounts:
+            - name: tool-store
+              mountPath: /var/lib/sloppod/tool-store
+              readOnly: true
+          {{- end }}
+      {{- if .Values.toolStore.enabled }}
+      volumes:
+        - name: tool-store
+          persistentVolumeClaim:
+            claimName: {{ include "sloppod.fullname" . }}-tool-store
+            readOnly: true
+      {{- end }}
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . | quote }}
       {{- end }}

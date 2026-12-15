@@ -46,6 +46,10 @@ pub enum Signal {
     Repo { repo: String },
     /// A proposal changed: the replicas tell their UIs following its session, from its row.
     Proposal { id: Uuid },
+    /// A highlight was made, marked seen, snoozed or taken back: the replicas tell their UIs following its session.
+    Highlight { session: Uuid, id: Uuid },
+    /// A secret request was made, sealed, declined, withdrawn or delivered (ADR 36), as for [`Signal::Highlight`].
+    SecretRequest { session: Uuid, id: Uuid },
     /// A replica claimed a session's lease: UIs that follow the session elsewhere subscribe at its new owner.
     Claimed { session: Uuid },
     /// Signals were lost before they went out: anything may have changed.

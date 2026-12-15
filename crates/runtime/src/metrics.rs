@@ -40,6 +40,7 @@ struct Reading {
 struct Readings {
     utilization: Vec<Reading>,
     resets_at: Vec<Reading>,
+    started_at: Vec<Reading>,
     limited: Vec<Reading>,
     in_turn: Vec<Reading>,
     slots_taken: Vec<Reading>,
@@ -237,6 +238,12 @@ fn register(meter: &Meter, readings: Arc<Mutex<Readings>>, held: Held) {
         |r| &r.resets_at,
     );
     gauge(
+        "sloppod.quota.started_at",
+        "When an account's usage window started, in seconds since the epoch: its reset less its length, unless it started over early",
+        "s",
+        |r| &r.started_at,
+    );
+    gauge(
         "sloppod.quota.limited",
         "Whether an account's provider refuses its requests now: 1 if so, 0 if not",
         "1",
@@ -386,6 +393,12 @@ fn readings(
                 readings.utilization.push(Reading {
                     attributes: attributes.clone(),
                     value: utilization,
+                });
+            }
+            if let Some(started_at) = window.started_at.as_deref().and_then(epoch_seconds) {
+                readings.started_at.push(Reading {
+                    attributes: attributes.clone(),
+                    value: started_at,
                 });
             }
             if let Some(resets_at) = window.resets_at.as_deref().and_then(epoch_seconds) {
@@ -919,6 +932,13 @@ pub(crate) mod tests {
         assert_eq!(
             gauges["sloppod.quota.resets_at"],
             [(account(Some("five_hour")), resets_at.timestamp() as f64)]
+        );
+        assert_eq!(
+            gauges["sloppod.quota.started_at"],
+            [(
+                account(Some("five_hour")),
+                (resets_at - Duration::hours(5)).timestamp() as f64
+            )]
         );
         assert_eq!(gauges["sloppod.quota.limited"], [(account(None), 0.0)]);
         assert_eq!(

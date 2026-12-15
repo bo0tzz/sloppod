@@ -265,6 +265,17 @@ fn sandbox(
     sandbox
 }
 
+/// Applies `sandbox` over a Sandbox that exists already as `existing` keeping the volume claim templates it has: the
+/// API server refuses to change them, and what [`sandbox`] builds from the session's state now can differ from what
+/// the Sandbox was created with. A copied workspace's `dataSource` goes once the copy is taken over (or given up on),
+/// its size follows the parent's volume, which can grow, and the configured size can change. The claim is made once,
+/// so the template has nothing more to say once the Sandbox exists.
+fn keep_claim_templates(sandbox: &mut serde_json::Value, existing: &serde_json::Value) {
+    if let Some(templates) = existing["spec"].get("volumeClaimTemplates") {
+        sandbox["spec"]["volumeClaimTemplates"] = templates.clone();
+    }
+}
+
 /// Whether a Sandbox is set to run its pod: not suspended (`Running` is the default), and not being deleted.
 fn runs(sandbox: &DynamicObject) -> bool {
     sandbox.metadata.deletion_timestamp.is_none()
@@ -279,13 +290,16 @@ impl PlacementBackend for AgentSandbox {
 
     async fn ensure(&self, spec: &PlacementSpec) -> Result<()> {
         let name = sandbox_name(&spec.session_id);
-        let sandbox = sandbox(
+        let mut sandbox = sandbox(
             spec,
             &self.service_account,
             &self.pull_policy,
             self.priority_class.as_deref(),
             self.tool_store.as_ref().map(|installer| installer.claim()),
         );
+        if let Some(existing) = self.api.get_opt(&name).await.map_err(err)? {
+            keep_claim_templates(&mut sandbox, &existing.data);
+        }
         self.api
             .patch(
                 &name,
@@ -621,6 +635,64 @@ mod tests {
             .get("storageClassName"),
             None
         );
+    }
+
+    /// A copied session placed again after its parent's volume grew, or after the copy was taken over or its parent's
+    /// volume went (so it's no longer placed as a clone), keeps the claim template its Sandbox was created with:
+    /// the API server refuses to change `volumeClaimTemplates`, and the session would never place again. The rest of
+    /// the Sandbox still follows the new placement.
+    #[test]
+    fn an_existing_sandbox_keeps_its_claim_template() {
+        let spec = |storage_size: &str, clone_from: Option<&str>| PlacementSpec {
+            session_id: "0194f0a2-0000-7000-8000-000000000000".into(),
+            image: "session:1".into(),
+            labels: Default::default(),
+            env: Vec::new(),
+            cpu: None,
+            memory: None,
+            storage_size: storage_size.into(),
+            storage_class: Some("standard".into()),
+            clone_from: clone_from.map(str::to_owned),
+        };
+        let parent = Some("0194f0a2-0000-7000-8000-0000000000aa");
+        let created = sandbox(&spec("30Gi", parent), "session", "IfNotPresent", None, None);
+        for later in [
+            // The parent's volume grew past the configured size.
+            spec("53687091200", parent),
+            // The copy was taken over, or the parent's volume is gone.
+            spec("30Gi", None),
+            spec("53687091200", None),
+        ] {
+            let mut applied = sandbox(
+                &PlacementSpec {
+                    image: "session:2".into(),
+                    ..later
+                },
+                "session",
+                "IfNotPresent",
+                None,
+                None,
+            );
+            assert_ne!(
+                applied["spec"]["volumeClaimTemplates"],
+                created["spec"]["volumeClaimTemplates"]
+            );
+            keep_claim_templates(&mut applied, &created);
+            assert_eq!(
+                applied["spec"]["volumeClaimTemplates"],
+                created["spec"]["volumeClaimTemplates"]
+            );
+            assert_eq!(
+                applied["spec"]["podTemplate"]["spec"]["containers"][0]["image"],
+                json!("session:2")
+            );
+        }
+
+        // A Sandbox with no template to keep (none applied by sloppod) is left to the new one.
+        let mut applied = sandbox(&spec("30Gi", None), "session", "IfNotPresent", None, None);
+        let fresh = applied["spec"]["volumeClaimTemplates"].clone();
+        keep_claim_templates(&mut applied, &json!({"spec": {}}));
+        assert_eq!(applied["spec"]["volumeClaimTemplates"], fresh);
     }
 
     /// With a tool store (ADR 12), a session pod mounts it read-only and its supervisor is told where; without one,

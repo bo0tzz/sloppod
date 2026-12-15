@@ -182,15 +182,18 @@ impl Authorizer {
                 None => session,
                 Some(why) => {
                     tracing::warn!(session = %session_id, %host, why, "request from a session that can't act");
+                    let refused = refused(
+                        deny(&format!(
+                            "sloppod: this session is {why}, so nothing goes out in its name.\n"
+                        )),
+                        Verdict::Deny,
+                        &host,
+                    );
+                    // Its agent may retry until its turn ends, e.g. a reviewer's once the review is in: no span each.
                     return Checked {
                         of: Some(of(&session)),
-                        ..refused(
-                            deny(&format!(
-                                "sloppod: this session is {why}, so nothing goes out in its name.\n"
-                            )),
-                            Verdict::Deny,
-                            &host,
-                        )
+                        decided: refused.decided.clone().expected(),
+                        ..refused
                     };
                 }
             },
@@ -252,6 +255,7 @@ impl Authorizer {
             plain(&check),
         )
         .await;
+        agent_seen(&self.state.traces, session_id, &decided, &request);
         let response = respond(decision);
         Checked {
             response,
@@ -260,6 +264,25 @@ impl Authorizer {
             of: Some(of(&session)),
             host,
         }
+    }
+}
+
+/// Links the session's running turn to the agent's trace its model request carries: Claude Code sends its context on
+/// each (`CLAUDE_CODE_PROPAGATE_TRACEPARENT`), which most turns make, where few call sloppod's MCP. Only model
+/// requests count, as the agent's own; and only the replica the turn runs on knows it.
+fn agent_seen(
+    traces: &sloppod_observe::traces::Traces,
+    session: uuid::Uuid,
+    decided: &Decided,
+    request: &HttpRequest,
+) {
+    if decided.by.starts_with("model-")
+        && let Some(agent) = request
+            .headers
+            .get("traceparent")
+            .and_then(|value| sloppod_observe::traces::remote(value))
+    {
+        traces.agent_seen(session, &agent);
     }
 }
 
@@ -406,7 +429,7 @@ async fn decide_by(
             ..
         } => {
             tracing::debug!(session = %session.id, method = %request.method, %host, path = %request.path_only(), status, %message, "deny (expected)");
-            Verdict::Deny
+            return (decision, Decided::new(Verdict::Deny, by).expected());
         }
         Decision::Deny {
             status, message, ..
@@ -829,6 +852,47 @@ mod tests {
             body: body.to_vec(),
             body_truncated: false,
         }
+    }
+
+    /// A model request's `traceparent` links the session's running turn to the agent's trace; another host's doesn't.
+    #[test]
+    fn a_model_request_links_the_turn_to_the_agent_s_trace() {
+        let (traces, exporter) = sloppod_observe::traces::Traces::in_memory();
+        let session = uuid::Uuid::now_v7();
+        let mut turn = traces.turn(session);
+        turn.send();
+        let agent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let other = "00-1af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let model = Decided::new(Verdict::Allow, "model-anthropic");
+        agent_seen(
+            &traces,
+            session,
+            &model,
+            &request("POST", &[("traceparent", agent)], b""),
+        );
+        // Again, the same trace: linked once.
+        agent_seen(
+            &traces,
+            session,
+            &model,
+            &request("POST", &[("traceparent", agent)], b""),
+        );
+        agent_seen(
+            &traces,
+            session,
+            &Decided::new(Verdict::Allow, "github"),
+            &request("GET", &[("traceparent", other)], b""),
+        );
+        agent_seen(&traces, session, &model, &request("POST", &[], b""));
+        drop(turn);
+        let spans = exporter.get_finished_spans().unwrap();
+        let prompt = spans.iter().find(|s| s.name == "sloppod.prompt").unwrap();
+        let linked: Vec<String> = prompt
+            .links
+            .iter()
+            .map(|link| link.span_context.trace_id().to_string())
+            .collect();
+        assert_eq!(linked, ["0af7651916cd43dd8448eb211c80319c"]);
     }
 
     /// `web:read` lets through a `GET` or `HEAD` with no body and no upgrade to a public address, with the agent's own

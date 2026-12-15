@@ -1,8 +1,8 @@
 //! Hearing what the other replicas tell this one (ADR 38, "Pushes"), and passing it on to the in-process channels this
 //! replica's own changes go to: sessions to its UIs' session lists, quotas and spend to their meters, webhook
-//! deliveries to what watches GitHub, proposals to the UIs following their sessions here, and tool changes to the
-//! agents' `/mcp` streams here. Something unheard has the UIs read everything again, and what watches GitHub look at
-//! everything.
+//! deliveries to what watches GitHub, proposals, highlights and secret requests to the UIs following their sessions
+//! here, and tool changes to the agents' `/mcp` streams here. Something unheard has the UIs read everything again, and
+//! what watches GitHub look at everything.
 
 use chrono::Utc;
 use sloppod_db::fanout::{Heard, Listener, Signal};
@@ -46,6 +46,24 @@ async fn heard(state: &AppState, signal: Signal) {
             }
         }
         Signal::Proposal { id } => proposal_heard(&state.db, &state.hub, id).await,
+        Signal::Highlight { session, id } => {
+            match crate::db::get_highlight(&state.db, session, id).await {
+                Ok(Some(row)) => state.hub.highlight_elsewhere(&row.to_api()),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(highlight = %id, error = %e, "reading a highlight another replica changed")
+                }
+            }
+        }
+        Signal::SecretRequest { session, id } => {
+            match sloppod_db::secrets::get(&state.db, session, id).await {
+                Ok(Some(row)) => state.hub.secret_request_elsewhere(&row.to_api()),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(request = %id, error = %e, "reading a secret request another replica changed")
+                }
+            }
+        }
         Signal::Claimed { session } => state.hub.claimed_elsewhere(session),
         Signal::Spend { owner } => state.spending.heard(owner),
         Signal::Tools { session } => crate::mcp::tools_changed_here(state, session).await,

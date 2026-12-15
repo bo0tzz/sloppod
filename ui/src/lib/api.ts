@@ -1051,6 +1051,20 @@ export type OfferedServer = {
   headers: string[];
 };
 
+/** What the deployment offers of `kube` (ADR 2): its levels, where they may be granted, and how long one that writes runs. */
+export type KubeOffer = {
+  /** In the order offered; `unavailable` says why one can't be granted now, `writes` whether one that can writes. */
+  levels: { name: string; cluster_role: string; writes?: boolean; unavailable?: string }[];
+  /** Those listed and those the selector matches now. */
+  namespaces: string[];
+  cluster: boolean;
+  max_write_hours: number;
+};
+/** A `kube` grant's params: a level, and the namespaces it's in or `cluster: true`. */
+export type KubeParams = { level: string; namespaces?: string[]; cluster?: boolean; checked?: string };
+/** A `kube` grant checked but not made. */
+/** `checked` is what it was checked as: given with the grant, the runtime refuses it (409) if that changed since. */
+export type KubeCheck = { description: string; writes: boolean; sensitive: boolean; warnings: string[]; checked: string };
 export type AddOfferedServer = { reference: string; name: string; description: string; credential_id?: string };
 
 export type NewCredential = {
@@ -1098,6 +1112,12 @@ export type QuotaWindow = {
   utilization: number | null;
   resets_at: string | null;
   status: QuotaStatus;
+  /** When the window started: its reset less its length, unless it started over before its reset. */
+  started_at?: string | null;
+  /** How much of it would be used at its reset at the pace since it started: over 1 when it runs out before. */
+  projected?: number | null;
+  /** When it runs out at that pace, if that's before its reset. */
+  runs_out_at?: string | null;
 };
 
 /** Defaults for new sessions. `models` is what the agent offered most recently; empty before the first session. */
@@ -1256,6 +1276,10 @@ export const api = {
     call<{ authorize_url: string }>('POST', `/capabilities/${encodeURIComponent(id)}/oauth`, body),
   listOfferedServers: () => call<OfferedServer[]>('GET', '/capabilities/offered'),
   addOfferedServer: (body: AddOfferedServer) => call<Definition>('POST', '/capabilities/offered', body),
+  /** `null` where the deployment doesn't offer Kubernetes access. */
+  getKubeOffer: () => call<KubeOffer | null>('GET', '/kube'),
+  /** What a `kube` grant would reach and its warnings, before it's made; refused as granting it would be. */
+  checkKube: (params: KubeParams) => call<KubeCheck>('POST', '/kube/check', params),
   /** Renames it (the agent doesn't rename it after this), or pins or unpins it. */
   updateSession: (id: string, change: { title?: string; pinned?: boolean }) =>
     call<Session>('PATCH', `/sessions/${encodeURIComponent(id)}`, change),
@@ -1282,7 +1306,7 @@ export const api = {
     id: string,
     capability: string,
     expires_at?: string,
-    params?: { graph: string; level: WorkLevel } | { offered: string } | { host: string },
+    params?: { graph: string; level: WorkLevel } | { offered: string } | { host: string } | KubeParams,
   ) =>
     call<Session>('POST', `/sessions/${encodeURIComponent(id)}/grants`, { capability, expires_at, params }),
   /** The repositories whose boards have posts, with how many sessions each. */

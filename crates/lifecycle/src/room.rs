@@ -8,7 +8,8 @@
 //! so room-making here would have to be rethought before adding them. A pod keeps the class it was placed with, so
 //! while that setting changes, pods placed before and after differ until each is placed again (`docs/deploy.md`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -83,18 +84,51 @@ pub fn to_park(
         .collect()
 }
 
-/// Looks at the session pods the cluster can't place: tells their sessions' UIs why, and parks quiet sessions when
-/// lack of room is why. Each park is a quiet one, so one that got busy meanwhile is left; the next check looks again.
-/// It runs on the replica that holds its job (ADR 38), so the sessions to park are counted once. Says whether it got
-/// through, so a check that failed is tried again soon.
-pub async fn check(state: &AppState, lease: &sloppod_db::jobs::Lease) -> bool {
-    let pending = state.placement.unschedulable();
-    let reasons: HashMap<Uuid, String> = pending
+/// Why each session pod the cluster can't place waits, for the UIs of its session here. Every replica says so from its
+/// own watch of the pods, so the UIs following a session at its owner see it whichever replica holds the room job.
+pub async fn say_why(state: &AppState) {
+    state
+        .hub
+        .set_unschedulable(reasons(&state.placement.unschedulable()))
+        .await;
+}
+
+fn reasons(pending: &[Unschedulable]) -> HashMap<Uuid, String> {
+    pending
         .iter()
         .filter(|p| p.pending_for >= SAY_AFTER)
         .filter_map(|p| Some((p.session_id.parse().ok()?, reason(p))))
-        .collect();
-    for id in state.hub.set_unschedulable(reasons).await {
+        .collect()
+}
+
+/// The sessions whose waiting pod the room job has recorded an event for, so each wait is recorded once by whichever
+/// replica holds the job.
+#[derive(Clone, Default)]
+pub struct Told(Arc<Mutex<HashSet<Uuid>>>);
+
+impl Told {
+    /// Those of `now` not told of before; forgets the ones that no longer wait.
+    fn news(&self, now: &HashMap<Uuid, String>) -> Vec<Uuid> {
+        let mut told = self.0.lock().expect("told lock");
+        told.retain(|id| now.contains_key(id));
+        now.keys().filter(|id| told.insert(**id)).copied().collect()
+    }
+}
+
+/// Whether a session's stored live fields (ADR 38) say it's quiet: no question or permission request waits on the user,
+/// nothing is queued, and its supervisor says no command runs. Its owner checks again as it parks it.
+fn quiet(live: &db::LiveFields) -> bool {
+    live.questions + live.permissions == 0 && live.queued == 0 && live.commands == Some(0)
+}
+
+/// Looks at the session pods the cluster can't place: records an event for each that starts waiting, and parks quiet
+/// sessions when lack of room is why. Each park is a quiet one at the session's owner, so one that got busy meanwhile
+/// is left; the next check looks again. It runs on the replica that holds its job (ADR 38), so the sessions to park
+/// are counted once, from the live fields their owners stored. Says whether it got through, so a check that failed is
+/// tried again soon.
+pub async fn check(state: &AppState, lease: &sloppod_db::jobs::Lease, told: &Told) -> bool {
+    let pending = state.placement.unschedulable();
+    for id in told.news(&reasons(&pending)) {
         if let Some(pod) = pending.iter().find(|p| p.session_id == id.to_string()) {
             state
                 .events
@@ -117,9 +151,7 @@ pub async fn check(state: &AppState, lease: &sloppod_db::jobs::Lease) -> bool {
     };
     let mut candidates = Vec::new();
     for (row, kept_reviewer) in rows {
-        let api = state.hub.session_api(&row).await;
-        let asks = api.waiting.questions + api.waiting.permissions > 0;
-        let quiet = !asks && state.hub.busy(row.id).await == Some(false);
+        let quiet = quiet(&row.live());
         candidates.push(Candidate {
             id: row.id,
             kept_reviewer,
