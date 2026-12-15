@@ -103,6 +103,14 @@ cleanup_token() {
   [[ -n ${token_created:-} ]] || return 0
   curl -fsS -X DELETE "$api/credentials/$token_created" >/dev/null 2>&1
 }
+# The real token the run gave the mock, and the App key it checks the minting against, go with it: nothing of either
+# should outlive the run in a cluster that keeps its objects.
+mock_github=0
+cleanup_mock_github() {
+  [[ $mock_github == 1 ]] || return 0
+  k set env deploy/mock-model MOCK_GITHUB_TOKEN- MOCK_GITHUB_APP_PUBKEY- >/dev/null 2>&1 || true
+  k delete secret e2e-mock-github --ignore-not-found >/dev/null 2>&1 || true
+}
 selector=app.kubernetes.io/name=sloppod,app.kubernetes.io/component=runtime
 previews_forwarder=
 # On a failure, every replica's log is printed before restore_env rolls the runtime and they go.
@@ -110,6 +118,7 @@ on_exit() {
   local status=$?
   cleanup_app || echo "the e2e-app credential $app_created could not be deleted: it stays" >&2
   cleanup_token || echo "the e2e-token credential $token_created could not be deleted: it stays" >&2
+  cleanup_mock_github
   [[ -n $forwarder ]] && { kill "$forwarder" 2>/dev/null || true; }
   [[ -n $previews_forwarder ]] && { kill "$previews_forwarder" 2>/dev/null || true; }
   if ((status != 0)); then
@@ -131,13 +140,22 @@ script_changed=$(k create configmap mock-model \
   --from-file="$here/mock-model.js" --from-file="$here/e2e-repo/mise.toml" --from-file="$here/e2e-repo/mise.lock" \
   --dry-run=client -o yaml | k apply -f -)
 k apply -f "$here/mock-model.yaml" >/dev/null
-# The token the mock mints for the installer's Job, whose mise calls go to the real GitHub: CI's own, so they carry a
-# token rather than share the anonymous rate limit. A run given none hands out a placeholder GitHub refuses, and
-# leaves the App unmade until after the repository's tools are installed (below).
+# The token the mock mints for the installer's Job, whose mise calls go to the real GitHub, and the App key it checks
+# the mint's caller against: CI's own token, in a Secret the run deletes (below), with the App e2e-app's public key.
+# The mock's port is one every session of this cluster may reach, so a real token must not lie open there: only the
+# runtime, which signs with the App's key, gets one. A run given no GITHUB_TOKEN hands out a placeholder GitHub refuses
+# instead, and leaves the App unmade until after the repository's tools are installed (below).
+app_key=
 if [[ -n ${GITHUB_TOKEN:-} ]]; then
-  k set env deploy/mock-model "MOCK_GITHUB_TOKEN=$GITHUB_TOKEN" >/dev/null
+  app_key=$(openssl genrsa -traditional 2048 2>/dev/null)
+  k create secret generic e2e-mock-github --from-literal=MOCK_GITHUB_TOKEN="$GITHUB_TOKEN" \
+    --from-literal=MOCK_GITHUB_APP_PUBKEY="$(printf '%s' "$app_key" | openssl rsa -pubout 2>/dev/null)" \
+    --dry-run=client -o yaml | k apply -f - >/dev/null
+  k set env deploy/mock-model --from=secret/e2e-mock-github >/dev/null
+  mock_github=1
 else
-  k set env deploy/mock-model MOCK_GITHUB_TOKEN- >/dev/null 2>&1 || true
+  k set env deploy/mock-model MOCK_GITHUB_TOKEN- MOCK_GITHUB_APP_PUBKEY- >/dev/null 2>&1 || true
+  k delete secret e2e-mock-github --ignore-not-found >/dev/null 2>&1 || true
 fi
 [[ $script_changed == *configured* ]] && k rollout restart deploy/mock-model >/dev/null
 k rollout status deploy/mock-model --timeout 3m
@@ -196,10 +214,9 @@ forward
 # the webhook step, and the installer then runs unauthenticated rather than with a token GitHub refuses. A user who has
 # an App of their own keeps it.
 app=
-if [[ -n ${GITHUB_TOKEN:-} ]] &&
-  get credentials | jq -e '[.[] | select(.kind == "github-app")] | length == 0' >/dev/null; then
-  key=$(openssl genrsa -traditional 2048 2>/dev/null)
-  app=$(post credentials "$(jq -nc --arg key "$key" '{kind: "github-app", name: "e2e-app", config: {app_id: "1"}, secret: $key}')" | jq -r .id)
+if [[ -n $app_key ]] && get credentials | jq -e '[.[] | select(.kind == "github-app")] | length == 0' >/dev/null; then
+  # The key the mock checks the runtime's minting against, made with the Secret above.
+  app=$(post credentials "$(jq -nc --arg key "$app_key" '{kind: "github-app", name: "e2e-app", config: {app_id: "1"}, secret: $key}')" | jq -r .id)
   app_created=$app
 fi
 # The token the session on the fake repository is granted its repository by: one of the user's (`github-user`), which

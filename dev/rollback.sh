@@ -209,7 +209,10 @@ if [[ -z $to ]]; then
     jq -rn --argjson tools "${2:-[]}" --arg say "$1" '"e2e:" + ({tools: $tools, say: $say, hold: false} | tojson) + ":e2e"'
   }
   bash_tool() { jq -nc --arg c "$1" '[["Bash", {command: $c, description: "e2e"}]]'; }
-  k create configmap mock-model --from-file="$here/mock-model.js" --dry-run=client -o yaml | k apply -f - >/dev/null
+  # With the fake repository's files beside the script: the mock builds its repository from them at startup, and
+  # serves it whether or not this request's session has one (dev/e2e-repo).
+  k create configmap mock-model --from-file="$here/mock-model.js" --from-file="$here/e2e-repo/mise.toml" \
+    --from-file="$here/e2e-repo/mise.lock" --dry-run=client -o yaml | k apply -f - >/dev/null
   k apply -f "$here/mock-model.yaml" >/dev/null
   k rollout status deploy/mock-model --timeout 3m
   forward

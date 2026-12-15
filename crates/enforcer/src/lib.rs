@@ -58,11 +58,29 @@ pub struct Authz {
 /// don't select Cilium's own endpoints, and a Service's address is translated to an endpoint's, on the endpoint's
 /// port, before a session's egress policy sees the connection.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Pod {
     pub namespace: String,
-    #[serde(default)]
+    /// The pod's own labels; without one the rule would be its namespace's, so [`Pod::refusal`] refuses that.
     pub labels: BTreeMap<String, String>,
     pub port: u16,
+}
+
+impl Pod {
+    /// Why the pod isn't one to reach, if it isn't: labels that name none would reach every pod of its namespace,
+    /// and port 0 is any port to Cilium, not none.
+    pub fn refusal(&self) -> Option<String> {
+        if self.labels.is_empty() {
+            return Some(format!(
+                "a pod with no labels: every pod in {} would be reached",
+                self.namespace
+            ));
+        }
+        if self.port == 0 {
+            return Some("a pod on port 0, which is any port".to_owned());
+        }
+        None
+    }
 }
 
 /// The rule that lets a session reach `pod`, on its port.
@@ -1320,6 +1338,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read, pod);
+    }
+
+    #[test]
+    fn a_pod_that_names_nothing_is_refused() {
+        let named = |labels: &str, port: u16| -> Pod {
+            serde_json::from_str(&format!(
+                r#"{{"namespace": "slop", "labels": {labels}, "port": {port}}}"#
+            ))
+            .unwrap()
+        };
+        assert_eq!(named(r#"{"app": "mock"}"#, 8000).refusal(), None);
+        // An empty map would select every pod of the namespace, and port 0 is every port.
+        assert!(named("{}", 8000).refusal().is_some());
+        assert!(named(r#"{"app": "mock"}"#, 0).refusal().is_some());
+        // A label map that isn't there, or a field that isn't one, doesn't read at all.
+        assert!(serde_json::from_str::<Pod>(r#"{"namespace": "slop", "port": 8000}"#).is_err());
+        assert!(
+            serde_json::from_str::<Pod>(
+                r#"{"namespace": "slop", "label": {"app": "mock"}, "port": 8000}"#
+            )
+            .is_err()
+        );
     }
 
     fn spec(web_read: bool) -> EgressSpec {

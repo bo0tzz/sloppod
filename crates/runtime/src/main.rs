@@ -208,6 +208,9 @@ async fn main() -> anyhow::Result<()> {
         .transpose()
         .context("SLOPPOD_EGRESS_PODS isn't a JSON list of pods")?
         .unwrap_or_default();
+    if let Some(refused) = egress_pods.iter().find_map(sloppod_enforcer::Pod::refusal) {
+        anyhow::bail!("SLOPPOD_EGRESS_PODS names {refused}");
+    }
     let cilium = Arc::new(Cilium::new(
         &kube,
         &config.namespace,

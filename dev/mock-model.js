@@ -166,7 +166,26 @@ let filed = 0;
 const MAIN_SHA = "a".repeat(40);
 const branchSha = (branch) => (branch === "main" ? MAIN_SHA : `${"b".repeat(32)}${String(pushes).padStart(8, "0")}`);
 const sha = (ref) => (/^[0-9a-f]{40}$/.test(ref) ? ref : branchSha(ref));
-function github(method, path, accept) {
+
+/// Whether `authorization` is a JWT signed with the key `MOCK_GITHUB_APP_PUBKEY` names and issued by App 1: what the
+/// runtime's own minting sends, and nothing a session that reaches this mock can make. `false` without a key to check
+/// against, which is a cluster that was given no real token to hand out.
+function isAppJwt(authorization) {
+  const key = process.env.MOCK_GITHUB_APP_PUBKEY;
+  const jwt = (authorization || "").replace(/^(Bearer|token) /i, "");
+  const parts = jwt.split(".");
+  if (!key || parts.length !== 3) return false;
+  try {
+    if (!require("node:crypto").verify("RSA-SHA256", `${parts[0]}.${parts[1]}`, key, Buffer.from(parts[2], "base64url"))) {
+      return false;
+    }
+    return JSON.parse(Buffer.from(parts[1], "base64url").toString()).iss === "1";
+  } catch {
+    return false;
+  }
+}
+
+function github(method, path, accept, authorization) {
   const route = path.slice("/github".length);
   const installation = { id: 1, permissions: { metadata: "read", contents: "write", pull_requests: "write", issues: "write" } };
   if (method === "GET" && route === "/app") {
@@ -180,11 +199,15 @@ function github(method, path, accept) {
   }
   if (method === "POST" && route === "/app/installations/1/access_tokens") {
     // The token the runtime mints and hands the installer's Job for its mise calls, which go to the real GitHub: the
-    // one the cluster was given (`GITHUB_TOKEN`, which dev/e2e.sh passes from its own environment — CI's own, so those
-    // calls carry a token instead of sharing the anonymous rate limit), or this placeholder, which GitHub refuses. A
-    // cluster given none leaves the App unmade until after the repository's tools are installed.
+    // one the cluster was given (`MOCK_GITHUB_TOKEN`, which dev/e2e.sh puts in a Secret from its own `GITHUB_TOKEN` —
+    // CI's own, so those calls carry a token instead of sharing the anonymous rate limit), or this placeholder, which
+    // GitHub refuses. With a real one to hand out, only the runtime's own minting gets it: the mock's port is one
+    // every session of this cluster may reach (`SLOPPOD_EGRESS_PODS` names its pod), and a token lying open there would
+    // be any agent's to take. The runtime signs its JWT with the App's key, which no session has.
+    const token = process.env.MOCK_GITHUB_TOKEN;
+    if (token && !isAppJwt(authorization)) return null;
     return {
-      token: process.env.MOCK_GITHUB_TOKEN || "e2e-installation-token",
+      token: token || "e2e-installation-token",
       expires_at: new Date(Date.now() + 3600_000).toISOString(),
     };
   }
@@ -318,7 +341,7 @@ http
         return res.end(JSON.stringify({ sha: branchSha("e2e") }));
       }
       if (path.startsWith("/github/")) {
-        const found = github(req.method, path, req.headers.accept || "");
+        const found = github(req.method, path, req.headers.accept || "", req.headers.authorization);
         if (found?.diff !== undefined) {
           res.writeHead(200, { "content-type": "text/plain" });
           return res.end(found.diff);
