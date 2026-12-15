@@ -95,6 +95,8 @@ pub fn routes() -> Router<AppState> {
             get(list_definitions).post(create_definition),
         )
         .route("/capabilities/offered", get(list_offered).post(add_offered))
+        .route("/kube", get(kube_offer))
+        .route("/kube/check", post(kube_check))
         .route(
             "/capabilities/{id}",
             delete(delete_definition).patch(update_definition),
@@ -146,7 +148,9 @@ fn decide_error(e: DecideError) -> ApiError {
 /// A session that's in a turn or deleted can't be parked: a conflict, not a failure.
 fn park_error(e: ParkError) -> ApiError {
     match e {
-        ParkError::InTurn | ParkError::Stopped => ApiError::conflict(e.to_string()),
+        ParkError::InTurn | ParkError::Stopped | ParkError::Woke => {
+            ApiError::conflict(e.to_string())
+        }
         ParkError::Failed(e) => e.into(),
     }
 }
@@ -643,6 +647,16 @@ async fn add_grant(
         }
         Err(crate::grants::Refusal::Held(why)) => return Err(ApiError::conflict(why)),
     };
+    // A `kube` grant from the grants list names what its preview checked it as, so a level's rules or the namespaces
+    // changing since grant nothing the owner didn't see (ADR 2).
+    if grant.capability == sloppod_contracts::capability::KUBE
+        && let Some(seen) = body.params.get("checked").and_then(|c| c.as_str())
+        && seen != sloppod_base::kube_access::params_hash(&grant.params)
+    {
+        return Err(ApiError::conflict(
+            "what this grant reaches changed since it was checked; check it again",
+        ));
+    }
     if body.expires_at.is_some_and(|at| at <= chrono::Utc::now()) {
         return Err(bad_request("expires_at is in the past"));
     }
@@ -1513,6 +1527,27 @@ async fn list_offered(
     Ok(Json(offered))
 }
 
+/// What the deployment offers of `kube` for the grants list to offer (ADR 2); `null` where it's off.
+async fn kube_offer(State(state): State<AppState>, User(_): User) -> ApiResult<impl IntoResponse> {
+    Ok(Json(state.kube_access.offer().await?))
+}
+
+/// A `kube` grant checked as granting it would, without making it: what it reaches, whether it writes, and its
+/// warnings, for the grants list to show before the owner grants it.
+async fn kube_check(
+    State(state): State<AppState>,
+    User(_): User,
+    Json(params): Json<serde_json::Value>,
+) -> ApiResult<impl IntoResponse> {
+    Ok(Json(
+        state
+            .kube_access
+            .preview(&params)
+            .await
+            .map_err(bad_request)?,
+    ))
+}
+
 /// Adds an offered server as the caller's own definition, following its source.
 async fn add_offered(
     State(state): State<AppState>,
@@ -2032,6 +2067,7 @@ mod tests {
     fn parking_conflicts_are_409s() {
         assert_eq!(park_error(ParkError::InTurn).kind, ErrorKind::Conflict);
         assert_eq!(park_error(ParkError::Stopped).kind, ErrorKind::Conflict);
+        assert_eq!(park_error(ParkError::Woke).kind, ErrorKind::Conflict);
         assert_eq!(
             park_error(ParkError::Failed(anyhow::anyhow!("no"))).kind,
             ErrorKind::Internal

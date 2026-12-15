@@ -8,31 +8,30 @@
 //! mise treats a version in the store as installed whatever it holds, so the installer records what it installed each
 //! entry from, and refuses an entry upstream has since replaced rather than serve the old build.
 //!
-//! It keeps its own lock of each tool, version and platform in its private download cache for [`LOCK_TTL`]: within
-//! that, a tool already in the store, installed from what that lock names, and whose entry in the session's lock
-//! agrees with it, isn't locked upstream again. Each tool is locked apart from the rest when locking them together
-//! fails, so one tool upstream won't lock for refuses only that tool.
+//! It keeps its own lock of each tool, version and platform in the store for [`tool_store::LOCK_TTL`]: within that, a
+//! tool already in the store, installed from what that lock names, and whose entry in the session's lock agrees with
+//! it, isn't locked upstream again, and the runtime answers for such a tool itself, without starting the installer.
+//! Each tool is locked apart from the rest when locking them together fails, so one tool upstream
+//! won't lock for refuses only that tool.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use sloppod_protocol::tool_store::{
-    self, ANSWER_PREFIX, InstallJob, JOB_ENV, LockEntry, OWN_DIR, RUST, RUSTUP_BIN, Refusal,
-    ToolOutcome, ToolResult, Wanted,
+    self, ANSWER_PREFIX, InstallJob, JOB_ENV, LockEntry, RUST, RUSTUP_BIN, Refusal, ToolOutcome,
+    ToolResult, Wanted,
 };
 use tokio::process::Command;
 
 /// Where the installer works.
 pub struct Store {
-    /// The store: mise's `installs`.
+    /// The store: mise's `installs`, where it also keeps its own records and locks.
     pub installs: PathBuf,
     pub cargo_home: PathBuf,
     /// A private, empty directory for its own `mise.toml` and `mise.lock`.
     pub work: PathBuf,
-    /// Its own locks of each tool it has locked, in its private download cache, which sessions never mount.
-    pub locks: PathBuf,
 }
 
 impl Store {
@@ -47,43 +46,16 @@ impl Store {
             installs: var("MISE_DATA_DIR")?.join("installs"),
             cargo_home: var("CARGO_HOME")?,
             work: std::env::temp_dir().join("sloppod-installer"),
-            locks: var("MISE_CACHE_DIR")?.join("sloppod-locks"),
         })
     }
 
     fn cached_lock(&self, entry: &LockEntry, platform: &str) -> PathBuf {
-        self.locks
-            .join(file_name(&entry.backend))
-            .join(&entry.version)
-            .join(format!("{platform}.json"))
+        tool_store::kept_lock_path(&self.installs, entry, platform)
     }
 
     fn record(&self, entry: &LockEntry) -> PathBuf {
-        self.installs
-            .join(OWN_DIR)
-            .join("records")
-            .join(file_name(&entry.backend))
-            .join(format!("{}.json", entry.version))
+        tool_store::record_path(&self.installs, entry)
     }
-}
-
-/// How long the installer trusts its own lock of a tool already in the store. Once it is older, the next request for the
-/// tool locks it upstream again, which is when an asset upstream replaced under the same version is found.
-pub const LOCK_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// A backend as a file name, e.g. `github_3acli_2fcli`: anything but letters, digits, `.` and `-` as `_` and its
-/// code, so two backends never share one.
-fn file_name(backend: &str) -> String {
-    backend
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
-                c.to_string()
-            } else {
-                format!("_{:02x}", c as u32)
-            }
-        })
-        .collect()
 }
 
 /// mise's name for the platform the installer runs on, e.g. `linux-x64`.
@@ -339,43 +311,14 @@ fn single(
     ]))
 }
 
-/// The one entry of a lock [`single`] made, as the protocol reads lock entries.
-fn entry_of(single: &str, platform: &str) -> Option<LockEntry> {
-    tool_store::lock_entries(single, platform)
-        .ok()?
-        .into_values()
-        .flatten()
-        .next()?
-        .entry()
-}
-
-/// The installer's own lock of `wanted` from its cache: only if it's younger than [`LOCK_TTL`], the store has the
-/// version installed from the download and checksum it names, and the session's lock entry agrees with it. Anything
+/// The installer's own lock of `wanted` kept in the store, where it still holds ([`tool_store::kept_lock`]); anything
 /// else is locked upstream again.
 fn cached(wanted: &Wanted, platform: &str, store: &Store) -> Option<toml::Table> {
-    let found: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(store.cached_lock(&wanted.entry, platform)).ok()?)
-            .ok()?;
-    let locked_at = UNIX_EPOCH.checked_add(Duration::from_secs(found["locked_at"].as_u64()?))?;
-    if SystemTime::now().duration_since(locked_at).ok()? >= LOCK_TTL {
-        return None;
-    }
-    let lock = found["lock"].as_str()?;
-    let entry = entry_of(lock, platform)?;
-    if entry.backend != wanted.entry.backend || entry.version != wanted.entry.version {
-        return None;
-    }
-    let record: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(store.record(&entry)).ok()?).ok()?;
-    if record != install_record(&entry)
-        || !tool_store::disagreements(&entry, &wanted.entry).is_empty()
-    {
-        return None;
-    }
-    toml::from_str(lock).ok()
+    let lock = tool_store::kept_lock(&store.installs, &wanted.entry, platform, SystemTime::now())?;
+    toml::from_str(&lock).ok()
 }
 
-/// Keeps the installer's own fresh lock of a tool in its cache; one it can't keep is locked again next time.
+/// Keeps the installer's own fresh lock of a tool in the store; one it can't keep is locked again next time.
 fn remember(own: &toml::Table, wanted: &LockEntry, platform: &str, store: &Store) {
     let keep = || -> Result<(), String> {
         let lock = toml::to_string(own).map_err(|e| e.to_string())?;
@@ -475,7 +418,7 @@ async fn install_one(
     runner: &impl Runner,
 ) -> Result<ToolResult, (Refusal, String)> {
     let single = toml::to_string(&own?).map_err(|e| (Refusal::Failed, e.to_string()))?;
-    let mine = entry_of(&single, &job.platform).ok_or_else(|| {
+    let mine = tool_store::single_entry(&single, &job.platform).ok_or_else(|| {
         (
             Refusal::Failed,
             "the installer's own lock entry doesn't read".to_owned(),
@@ -503,7 +446,7 @@ async fn install_one(
     }
 
     let record_path = store.record(&mine);
-    let record = install_record(&mine);
+    let record = tool_store::install_record(&mine);
     let result = match std::fs::read(&record_path) {
         Ok(found) => {
             let found: serde_json::Value = serde_json::from_slice(&found).unwrap_or_default();
@@ -576,20 +519,6 @@ async fn install_one(
     Ok(result)
 }
 
-/// What the installer records of a store entry it installed: where from, and for a packslip who signed it, so one
-/// re-signed under the same version and download isn't served from the store unchecked. Other backends' records stay
-/// as they were.
-fn install_record(entry: &LockEntry) -> serde_json::Value {
-    let mut record = json!({"url": entry.url, "checksum": entry.checksum});
-    if let Some(signer) = &entry.signer {
-        record["signer"] = json!(signer);
-    }
-    if let Some(id) = &entry.repository_id {
-        record["repository_id"] = json!(id);
-    }
-    record
-}
-
 fn write_record(path: &Path, record: &serde_json::Value) -> Result<(), String> {
     let write = || -> std::io::Result<()> {
         std::fs::create_dir_all(path.parent().expect("a record is in a directory"))?;
@@ -632,12 +561,28 @@ async fn rust_extras(
         args.extend(names.iter().map(String::as_str));
         runner.run(&store.work, &kept, &args, &[]).await?;
     }
+    // What the toolchain has now, so the runtime can serve a request that asks for no more without an installer; only
+    // once the rustup binary sessions link to is in the store.
+    if !kept.exists() {
+        return Ok(());
+    }
+    let (mut components, mut targets) =
+        tool_store::rust_extras(&store.installs, version).unwrap_or_default();
+    components.extend(job.rust_components.iter().cloned());
+    targets.extend(job.rust_targets.iter().cloned());
+    if let Err(e) = write_record(
+        &tool_store::rust_extras_path(&store.installs, version),
+        &json!({"components": components, "targets": targets}),
+    ) {
+        eprintln!("recording rust {version}'s components and targets: {e}");
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use super::*;
 
@@ -782,7 +727,6 @@ backend = "core:rust"
             installs: root.join("installs"),
             cargo_home: root.join("cargo"),
             work: root.join("work"),
-            locks: root.join("cache/sloppod-locks"),
         };
         std::fs::create_dir_all(store.cargo_home.join("bin")).unwrap();
         std::fs::write(store.cargo_home.join("bin/rustup"), "rustup").unwrap();
@@ -982,8 +926,16 @@ backend = "core:rust"
     async fn locks_a_stored_tool_upstream_again_once_its_own_lock_is_old() {
         let store = store();
         install(&job(vec![jq(), gh()]), &store, &Fake::new(OWN), "linux-x64").await;
-        age_lock(&store, &jq(), LOCK_TTL + Duration::from_secs(60));
-        age_lock(&store, &gh(), LOCK_TTL - Duration::from_secs(60));
+        age_lock(
+            &store,
+            &jq(),
+            tool_store::LOCK_TTL + Duration::from_secs(60),
+        );
+        age_lock(
+            &store,
+            &gh(),
+            tool_store::LOCK_TTL - Duration::from_secs(60),
+        );
         let fake = Fake::new(OWN);
         let out = install(&job(vec![jq(), gh()]), &store, &fake, "linux-x64").await;
         assert_eq!(out[0].result, ToolResult::InStore);
@@ -1170,6 +1122,16 @@ backend = "core:rust"
                 "{rustup} component add --toolchain 1.90.0 rust-analyzer"
             )]
         );
+        // What the toolchain has is recorded, for the runtime to serve it without an installer.
+        let (components, targets) = tool_store::rust_extras(&store.installs, "1.90.0").unwrap();
+        assert_eq!(
+            components.into_iter().collect::<Vec<_>>(),
+            ["clippy", "rust-analyzer", "rust-src"]
+        );
+        assert_eq!(
+            targets.into_iter().collect::<Vec<_>>(),
+            ["wasm32-unknown-unknown"]
+        );
     }
 
     #[tokio::test]
@@ -1184,7 +1146,13 @@ backend = "core:rust"
 
     #[test]
     fn backends_make_distinct_file_names() {
-        assert_eq!(file_name("github:cli/cli"), "github_3acli_2fcli");
-        assert_ne!(file_name("github:a-b/c"), file_name("github:a/b-c"));
+        assert_eq!(
+            tool_store::file_name("github:cli/cli"),
+            "github_3acli_2fcli"
+        );
+        assert_ne!(
+            tool_store::file_name("github:a-b/c"),
+            tool_store::file_name("github:a/b-c")
+        );
     }
 }

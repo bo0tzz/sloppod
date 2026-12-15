@@ -4379,6 +4379,7 @@ dependencies = [
 name = "sloppod-observe"
 version = "0.1.1"
 dependencies = [
+ "anyhow",
  "axum",
  "chrono",
  "clap",
@@ -4561,6 +4562,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "opentelemetry",
+ "opentelemetry_sdk",
  "serde",
  "serde_json",
  "sloppod-accounts",

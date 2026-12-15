@@ -35,7 +35,7 @@ Each image records what it was built from, and the runtime reports it: a page's 
   Postgres 13 or later, with the `pg_trgm` extension available (it's one of Postgres' contrib modules, which the usual images, CNPG's included, ship): a migration creates it for session search, which the database's owner can do without being a superuser since it's a trusted extension (CNPG's app user owns its database).
   Where the runtime's user can't create it, an admin runs `create extension pg_trgm;` in the database first.
   Each runtime replica opens up to 24 connections: 16 in its pool, and up to 8 more that it holds for locks across replicas (ADR 38).
-  Postgres' `max_connections` needs room for that per replica, and for two replicas more while a deploy rolls (Replicas and rolling deploys, below), plus whatever else uses the database.
+  Postgres' `max_connections` needs room for that per replica, and for the pods a deploy adds while it rolls (Replicas and rolling deploys, below), plus whatever else uses the database.
 - **An S3-compatible bucket** ([ADR 34](adr/0034-reaching-what-a-session-serves.md)), required like Postgres: Garage, MinIO or SeaweedFS in the cluster, or a cloud provider's bucket, set in `blobs.s3` (below).
   Give sloppod a bucket of its own: it takes every object there as its own, and one under a name it didn't write can make a listing fail or show up as another key (a folder marker `a/` lists as `a`).
   The runtime checks at startup that it can write to it (a blob of its own under `health/`, written, read back and deleted) and doesn't start otherwise.
@@ -194,7 +194,8 @@ With more than one replica, the chart adds a PodDisruptionBudget (`maxUnavailabl
 One replica is still supported: it owns every session and nothing is forwarded; a deploy surges a second pod and hands the sessions to it, but a node going down or a crash leaves nothing serving until it is replaced.
 Each replica needs its own Postgres connections (Cluster prerequisites, above), and so do the pods a deploy adds while it rolls.
 Once a new pod is ready, an old one stops and drains, for up to `terminationGracePeriodSeconds` (75), still holding its connections; the Deployment no longer counts a terminating pod against `maxSurge`, so it starts the next new pod beside it.
-So leave room in Postgres' `max_connections` for two replicas more than `replicas`: with room for only one more, the next new pod can't connect while the old one drains, and fails its start until that one has gone.
+With new pods that get ready sooner than old ones finish draining, several old ones can be draining at once, up to `replicas` of them: so a roll can have up to twice `replicas` runtime pods holding connections, and with the default two replicas, `replicas + 2`.
+Leave room for that in Postgres' `max_connections`: with less, the next new pod can't connect while old ones drain, and fails its start until they have gone.
 Leave room for at least one more in the cluster's capacity for the runtime pods (a quota, or a hard anti-affinity of your own on as many nodes as replicas), or the new pod never gets ready and the roll stalls, with one replica too.
 
 During a roll, the old and the new release run against one schema at once, so migrations are expand, then contract (Rolling back, below).
@@ -216,7 +217,8 @@ While old and new replicas run side by side, a few things work only once the rol
   Until then, sessions' egress goes through the older shape, which the newer runtime has to keep answering.
 - **Migrations** run as the first new pod starts, while the older replicas serve.
   Each statement waits at most 5 seconds for a lock (`lock_timeout`): one queued for a table's lock, as `alter table`'s is, holds every later query on that table behind it, so a migration waiting on a long transaction would stall the serving replicas.
-  It gives up instead, rolls back and tries again a second later, until it gets through.
+  It gives up instead, rolls back and tries again a second later.
+  The runtime doesn't serve its probes until its migrations are done, so contention that outlasts the chart's startup probe (36 failures, 5 seconds apart: about three minutes) gets the container restarted, and it starts trying again from the beginning.
 
 ### Rolling back
 
@@ -356,11 +358,19 @@ The chart rolls its replicas, so the next one is up before this one stops, and w
 
 **What else a stopping runtime does (ADR 38, "Deploys").**
 On `SIGTERM` a replica drains: its readiness probe (`/readyz`; liveness stays on `/healthz`) fails, and it marks itself `draining`, so it takes no session, job or row on.
+Just before it marks itself, it starts ending no more waits, and lets those it is ending finish (for up to 5 seconds), so it can still claim a session no replica owns to tell it that its wait fired.
+A webhook delivery that reaches it after that still ends the waits it fires, and another replica tells their sessions within a minute or so.
 It stops its job runs and the background work it claimed rows for, and waits up to 20 seconds for them.
 Once they have all stopped, and its gauges' reporting with them, it lets their leases and claims go, so the other replicas take them over at once.
 If any is still going after the wait, it keeps every lease and claim and doesn't delete its replica row, so nothing taken over overlaps it: the other replicas take them over once its heartbeat lapses (20 seconds after it exits).
 It then hands each session it owns whose agent is up to the live replica that isn't draining and owns the fewest, quiet ones first, while its agent keeps running, mid-turn or not.
+A replica counts as one to hand sessions to only once it has bound the listener supervisors link to (a starting replica registers before that).
+One whose row was forgotten writes it again as no such target, and becomes one again only if it isn't draining.
 Its supervisor is sent there first (`Redirect`): it stops reading the agent and ends the link, so what it sent before is recorded by the old owner, and what the agent says after waits for the new one.
+The old owner sends nothing on the link after the `Redirect`.
+A queued message it would have sent as the next turn goes back to the queue, and the new owner sends it once its link is up.
+A command run in the pod then fails at once, as on a link that went, and a Stop made then doesn't reach the agent: the turn carries on at the new owner.
+A permission answer doesn't reach the agent, whose supervisor still has the request waiting: the new owner asks it again.
 Once the link's handler has finished with it (or after 5 seconds, when the replica drops it; a handler still busy 2 seconds after that keeps the session), and a turn or steer answered on it has stored what that settled, the session's lease moves in one statement (a session where that takes over 3 seconds stays).
 The new owner's link waits up to 10 seconds for that lease rather than taking the session over, and is refused, to try again, if the old owner still has it by then.
 A session it owns with no link is released instead, and the replica that needs it next claims it.
@@ -592,8 +602,9 @@ When a sign-in lapses (its refresh token was revoked or expired), the owner sees
 The tool store ([ADR 12](adr/0012-tooling-via-mise.md)) is one volume of the tools sessions' `mise.toml` files ask for, so each tool and version is downloaded and installed once for every session rather than once per session.
 Only the runtime's installer writes it: on a session's request it runs a Job (`sloppod-tool-install-…`, with the session image) that mounts the store read-write, one at a time across the runtime's replicas.
 The installer locks the requested versions itself, from mise's registry and upstream, and refuses a tool whose entry in the session's `mise.lock` disagrees, so one session can't poison a tool for the others.
-It keeps its own lock of each tool in its download cache for a day.
+It keeps its own lock of each tool in the store for a day.
 Within that day, it doesn't lock a tool upstream again when the store has it installed from what that lock names and the session's lock agrees with it; otherwise it locks the tool upstream then and there.
+The runtime mounts the store read-only and makes the same check itself, so it answers for such tools without starting a Job, and starts one only for the rest.
 Once a kept lock is a day old, the next request for that tool locks it upstream again, so an asset upstream replaced under the same version is found then, if that lock succeeds.
 A tool upstream won't lock is refused on its own, without the rest of the session's tools.
 It takes aqua, `github:`, packslip (for projects on GitHub) and core tools (node, rust and the like) without tool options.
@@ -619,6 +630,7 @@ toolStore:
 ```
 
 The chart then makes both claims and grants the runtime `get`, `list`, `create` and `delete` on Jobs and `get` on `pods/log` in its namespace, where it reads each installer's answer.
+It also mounts the store's claim read-only in the runtime's pods.
 With `networkPolicy.enabled` (the default), the chart holds the installer's pods (`app.kubernetes.io/component: sloppod-tool-installer`) to DNS and public addresses on ports 443 and 80, never the cluster or a private network: a session can name a packslip project whose signed resources point anywhere.
 They need GitHub, the tools' download hosts (e.g. `nodejs.org`, `static.rust-lang.org`) and mise's aqua registry; a proxy or mirror on a private address needs that policy widened.
 If the namespace has other default-deny policies, allow them that egress too.
@@ -638,6 +650,7 @@ kube:
 ```
 
 A grant names a level and a scope: `read` on `app-staging` for 2 hours, say.
+A session asks for one with `request_grant`, or its owner grants one from its grants list, which offers the levels and namespaces the chart allows.
 Each level is a ClusterRole.
 The chart ships three of its own, `<release>-kube-read`, `-write` and `-admin`, with `view`'s, `edit`'s and `admin`'s rules for Kubernetes' built-in API groups written out.
 `read` leaves out Secrets, `exec` and proxying.
@@ -747,6 +760,7 @@ It's the default for a child working on the parent's repository and fresh for on
 The child gets the parent's checkout, tools, dependencies and caches, and nothing of the parent's identity or work: before its agent starts, its supervisor puts the checkout on the child's own branch from the parent's pushed head, without the parent's uncommitted, untracked or stashed changes, and clears what the parent left of its agent state, transcripts and keys.
 The clone is of what's on the parent's disk, so the runtime has a running parent's pod flush its workspace (`sync -f`) first; a copy that's still missing objects (the remote-tracking refs of a fetch that hadn't reached the disk) has those refs dropped and fetched again, or is cloned afresh if more is missing, and the child is told which ([#512](https://github.com/bo0tzz/sloppod/issues/512)).
 A clone that never provisions — the storage class refuses it, or it keeps failing — is replaced by a fresh volume a couple of minutes in, and the child is told; Settings → Storage shows the claim either way.
+A Sandbox keeps the volume claim template it was created with, which the cluster won't change: placing the session again (a wake, a restart) leaves it as it is, though the copy has since been taken over or the parent's volume has grown.
 
 ## Semantic search (optional)
 
@@ -813,6 +827,7 @@ Each account with usage limits (a Claude account, a ChatGPT login) whose quota h
 
 - `sloppod.quota.utilization`: how much of each window it has used, from 0 to 1, by `sloppod.quota.window` (`five_hour`, `seven_day`, or whatever else its provider reports), as its provider last said;
 - `sloppod.quota.resets_at`: when each window starts over, in seconds since the epoch;
+- `sloppod.quota.started_at`: when each window started, in seconds since the epoch: its reset less its length, unless the runtime saw it start over before its reset (`docs/api.md`, Quotas);
 - `sloppod.quota.limited`: `1` while its provider refuses it, `0` otherwise;
 - `sloppod.quota.sessions_in_turn`: how many sessions are in a turn on it;
 - `sloppod.autopilot.slots_taken`: while an autopilot run goes on it, how many sessions hold the run's slots.
@@ -889,13 +904,13 @@ Those that end something that took a while also record it in `sloppod.event.dura
 | `sloppod.session.unschedulable`: a pod the cluster can't place, once it's said so | `sloppod.room.short_of` (the resources, empty when it waits for something else), `.reason` |
 | `sloppod.session.volume_grown` | `sloppod.volume.from`, `.to` (bytes) |
 | `sloppod.quota.fell_back`: a session moved to another account because its own hit the usage limit | `sloppod.credential.kind`, `.from`, `.to` (the accounts' ids) |
-| `sloppod.quota.reset`: one of an account's quota windows started over, about the account rather than a session | `sloppod.credential.id`, `.kind`, `.owner`, `.name`, `sloppod.quota.window` (`five_hour`, `seven_day`, …) |
+| `sloppod.quota.reset`: one of an account's quota windows started over, about the account rather than a session | `sloppod.credential.id`, `.kind`, `.owner`, `.name`, `sloppod.quota.window` (`five_hour`, `seven_day`, …), `sloppod.quota.why` (`due` when its reset passed, `early` when a report showed its use fall before that) |
 | `sloppod.quota.limited`, `.unlimited`: the provider started or stopped refusing an account, about the account rather than a session | `sloppod.credential.id`, `.kind`, `.owner`, `.name`, `sloppod.quota.why` (`reported` by a usage report, `failed_turn` for a turn that failed on the limit, or `reset` when the limit's end passed), `.resets_at` |
 | `sloppod.runtime.started`: the runtime started, about no session; the dashboards mark it as a deploy | `sloppod.replica.id` (new at each start, so each start is counted on its own), `sloppod.version` (when the build has one), `sloppod.prompt.session`, `.tools`, `.judge`, `.review` (the hashes of the texts it gives agents) |
 | `sloppod.egress.denied`: a request from a session that the authorizer refused by its decision (a grant, a policy, a link the user sent); not one from a session that is stopped, parked or unknown, nor one answered 503 because the decision failed, nor one its policy refused as expected (Claude Code's own `GET /api/claude_code/settings` and `/policy_limits`, which ADR 11 tolerates and which only the authorizer's debug log records) | `sloppod.egress.host`, `.method`, `.status`, and on the event only `.path` and `.reason` (what the agent was told) |
 | `sloppod.tool.called`: a call to one of sloppod's own MCP tools (took: until it answered), with none of its arguments or answer | `sloppod.tool.name` (`other` for a name the session wasn't given), `.outcome` (`ok`; `error` when the tool answered with an error, which covers a refusal, a bad argument and a failure alike; `unlisted` for a tool the session hasn't; `no_session` when the session couldn't be read) |
 
-The quota events are seen where the runtime already looks: a limit starting or ending when a report of it is kept, and a reset when it passes, which the runtime wakes for to update the usage meters.
+The quota events are seen where the runtime already looks: a limit starting or ending when a report of it is kept, a reset when it passes, which the runtime wakes for to update the usage meters, and a window starting over before its reset when the report that shows it is kept.
 A reset that passes while the runtime is down isn't recorded, nor is one of a window no report has told the runtime of; a limit nobody said the end of ends, as far as the runtime knows, when it tries the account again ([#252](https://github.com/bo0tzz/sloppod/issues/252)).
 
 Postgres keeps proposals, reviews and sessions' searchable history already, and Postgres and the bucket the agents' raw transcripts; these aren't stored again.
@@ -915,11 +930,20 @@ How long they're kept is VictoriaLogs' retention (`-retentionPeriod`, 7 days by 
 
 With a `traces` URL, the runtime traces each turn too, also as `sloppod-runtime`.
 A turn is a trace: a `sloppod.turn` span, ending with `sloppod.turn.end` (`ended`, `cancelled`, `limited`, `failed`, `disconnected`, `unsent`, or `stopped` for one still running when the runtime stopped), and under it `sloppod.prompt`, the agent working on the prompt.
+Both carry the attributes of the session they're of, as the spans about a session do (below): `sloppod.session.kind`, `sloppod.agent`, `sloppod.model`, `sloppod.work_items` and the rest, read as the turn starts.
 What the agent asks of the runtime meanwhile goes under that: `sloppod.proposal` for each proposal it makes, `sloppod.spawn` for each sub-session it starts, and `sloppod.inference` for each model request through `/inference`.
 So does `sloppod.authz.check` for an egress check the authorizer refused or took 100 ms or more over, with `sloppod.egress.decision`, `.decided_by` and `server.address`, the host; a turn's hundreds of quick allowed ones would bury the rest, and are in `sloppod.authz.duration` instead.
+So would the refusals that are expected, which are left out likewise unless slow: those a policy expects the agent to meet and get past (Claude Code's settings and `policy_limits` requests, which `sloppod.egress.denied` leaves out too), and those of a session that can't act any more, such as a Codex reviewer retrying until its turn ends after its review is in and the session deleted.
 Envoy spreads checks over the runtime's replicas, and only the one the session's agent is linked to knows its running turn: a check another replica answers is a trace of its own, found by its `sloppod.session.id`.
 Each proposal's review rounds are `sloppod.review_round` spans under its `sloppod.proposal`, written once the round has its verdict.
 A sub-session's turns, and a reviewer's, are traces of their own that link to the span they were started from.
+A turn its agent was still running when the runtime restarted, handed the session to another replica or lost the agent's link goes on under a new `sloppod.turn`, with `sloppod.turn.resumed` `true`, from when the runtime took it over to its end; it links (`sloppod.link` `resumed`) to the `sloppod.prompt` span the turn was first sent under, whose turn ended `stopped` or `disconnected`.
+
+The agent also works with no turn of the runtime's running: Claude Code starts on its own when a background task it ran ends, say.
+Each such stretch is a `sloppod.agent.background` span, a trace of its own, from the first update of the agent's that shows work (a message, a thought, a tool call, a plan, a compaction) to the result that ends it.
+It has the session's attributes, `sloppod.agent.background.end`, how it ended (`ended` with the agent's result, `turn` as a turn started, `disconnected` when the agent's link went, `handed_off` to another replica, `parked`, or `stopped` with the session or the runtime), and `sloppod.agent.background.origin`, what Claude Code says started it, when it says (`task-notification`, or `task-notification/<subkind>` for one that delivers a prompt such as a scheduled one).
+One still open when the runtime stops is written `stopped` with only `sloppod.session.id`, as reading the rest takes a query it has no time for.
+It links to the session's last turn on this replica, and to each of the agent's traces it saw on the agent's requests to the runtime meanwhile; an interaction that asks nothing of the runtime is found by `sloppod.session.id` and time.
 
 What users do is traced too.
 Each request to the API (`/api/v1/…`), to `/acp` and to the OAuth callback is a server span named by OTel's HTTP conventions, `<method> <route>`, with `http.request.method`, `http.route` (the route's template, such as `/api/v1/proposals/{id}/approve`, never the path itself), `http.response.status_code`, and `enduser.id`, the user, once the runtime knows who it is; a `5xx` is an error, with `error.type`.
@@ -946,7 +970,7 @@ Each is the root of a trace of its own:
 
 A session's start or wake is timed too, to show where it spends its time: a `sloppod.session.start` span from it being asked for (the user's request to create it, or the runtime deciding to wake it) to its first turn being sent, or to its agent being ready when it has nothing to run.
 It's kept in memory until then, so one under way when the runtime restarts is lost, and a runtime restart that finds the agent still running isn't one.
-It has `sloppod.wake.why` (as `sloppod.session.active` has it), `sloppod.start.kind` (`new` or `wake`) and `sloppod.start.end` (`turn`, `ready`, `parked` or `stopped` before it was ready, `failed` when starting or waking it failed, or `placed_again`), and a `sloppod.start.stage` child for each stage, named by its `sloppod.start.stage` attribute after what ends it: `placing` (the runtime got to placing its pod: for a new session, checking the request and writing its rows; for one resumed from the archive, removing what archiving left; a placement nothing asked for, like one after a runtime restart, starts here), `placed` (the runtime applied the placement: memini key, egress policy, Sandbox), `pod_created`, `scheduled` (including provisioning a new volume), `pod_ready_to_start` (volume attached and mounted, network set up; on clusters with the `PodReadyToStartContainers` condition), `container_started` (including pulling the image), `supervisor_linked`, `launch_sent`, `agent_started` (the supervisor preparing the pod), `agent_ready` (the agent's `initialize` and `session/new` or `session/load`) and `turn_started`.
+It has `sloppod.wake.why` (as `sloppod.session.active` has it), `sloppod.start.kind` (`new` or `wake`) and `sloppod.start.end` (`turn`, `ready`, `parked` or `stopped` before it was ready, `failed` when starting or waking it failed, with the error as the span's status, or `placed_again`), and a `sloppod.start.stage` child for each stage, named by its `sloppod.start.stage` attribute after what ends it: `placing` (the runtime got to placing its pod: for a new session, checking the request and writing its rows; for one resumed from the archive, removing what archiving left; a placement nothing asked for, like one after a runtime restart, starts here), `placed` (the runtime applied the placement: memini key, egress policy, Sandbox), `pod_created`, `scheduled` (including provisioning a new volume), `pod_ready_to_start` (volume attached and mounted, network set up; on clusters with the `PodReadyToStartContainers` condition), `container_started` (including pulling the image), `supervisor_linked`, `launch_sent`, `agent_started` (the supervisor preparing the pod), `agent_ready` (the agent's `initialize` and `session/new` or `session/load`) and `turn_started`.
 Each runs from the end of the one before, so a stage whose end wasn't seen is counted in the next; the cluster's times are to the second.
 The supervisor's parts of preparing the pod are children too, with `sloppod.start.by` `supervisor` rather than `runtime`: `files`, `transcript`, `clone` or `copy`, `checkout`, `tools` (`mise install`), `endpoints` (waiting for the agent's endpoints) and `spawn`.
 
@@ -955,6 +979,8 @@ These carry the attributes of the session they're about, as events do (`sloppod.
 An agent's own traces join through its requests.
 The runtime sends the prompt span's context as `_meta.traceparent` on `session/prompt`, where ACP reserves it, but Claude Code runs many turns in one process and only takes a parent from `TRACEPARENT` in its environment, at its start.
 Instead, it's set to send its context on its MCP and model requests (`CLAUDE_CODE_PROPAGATE_TRACEPARENT`), and the runtime's prompt span links to each of the agent's traces it sees there, and its proposal, spawn and inference spans link to the agent's span that asked.
+The authorizer reads it from each model request it allows or refuses (a request a `model-*` policy decides), so a turn that never calls sloppod's MCP links too; but only the replica the session's agent is linked to knows its running turn, so a model request another replica checks links nothing.
+A turn missing its link is found in the agent's own traces by `sloppod.session.id`, which every span it exports carries, and the turn's time.
 A model request through `/inference` goes on with the context of its `sloppod.inference` span in place of the agent's, so the spans of a LiteLLM with its [`otel` callback](https://docs.litellm.ai/docs/observability/opentelemetry_integration) land in the turn's trace.
 LiteLLM records prompts and responses on its spans by default; set `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=NO_CONTENT` to keep them out.
 

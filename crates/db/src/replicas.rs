@@ -41,7 +41,7 @@ pub struct ReplicaRow {
 
 /// Registers a replica that has just started; a row it had (written again after it was taken for dead) is replaced.
 /// One registered again comes back holding no job or session leases (`jobs`, `owners`): it takes them anew, at a new
-/// epoch.
+/// epoch. It isn't a target for others' hand-offs until it can accept links ([`accept_links`]).
 pub async fn register(db: &PgPool, id: Uuid, address: Option<IpAddr>) -> sqlx::Result<()> {
     register_as(db, id, address, false).await
 }
@@ -56,9 +56,9 @@ pub async fn register_as(
 ) -> sqlx::Result<()> {
     let mut tx = db.begin().await?;
     sqlx::query(
-        "insert into runtime_replicas (id, address, draining) values ($1, $2, $3)
+        "insert into runtime_replicas (id, address, draining, accepts_links) values ($1, $2, $3, false)
          on conflict (id) do update set address = excluded.address, heartbeat_at = now(),
-             draining = runtime_replicas.draining or excluded.draining",
+             draining = runtime_replicas.draining or excluded.draining, accepts_links = false",
     )
     .bind(id)
     .bind(address.map(|a| a.to_string()))
@@ -99,6 +99,29 @@ pub async fn heartbeat(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
     .fetch_one(db)
     .await?;
     Ok(written > 0)
+}
+
+/// Marks the replica as able to take sessions handed to it (ADR 38, "Deploys"): it has bound the listener supervisors
+/// link to. Only while it isn't draining: the row is locked by this and by [`drain`] in turn, so a replica marked
+/// draining stays no target, whichever comes first. Says whether it was marked.
+pub async fn accept_links(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
+    let marked = sqlx::query(
+        "update runtime_replicas set accepts_links = true where id = $1 and not draining",
+    )
+    .bind(id)
+    .execute(db)
+    .await?
+    .rows_affected();
+    Ok(marked > 0)
+}
+
+/// Marks the replica as taking no sessions handed to it, as it starts to stop (ADR 38, "Deploys").
+pub async fn refuse_links(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query("update runtime_replicas set accepts_links = false where id = $1")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 /// Marks the replica as draining, as it starts to stop: it takes nothing new on, and others needn't send it any.
