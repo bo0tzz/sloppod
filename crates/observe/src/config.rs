@@ -128,6 +128,11 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_TOOL_STORE_CACHE_CLAIM")]
     pub tool_store_cache_claim: Option<String>,
 
+    /// Where the runtime has the tool store mounted read-only, to answer for tools the store serves as they are without
+    /// starting the installer (ADR 12). Without it, every request with a tool for the store starts the installer.
+    #[arg(long, env = "SLOPPOD_TOOL_STORE_DIR")]
+    pub tool_store_dir: Option<std::path::PathBuf>,
+
     /// How full a session's workspace volume may get before the runtime grows it, as a fraction (#479).
     #[arg(
         long,
