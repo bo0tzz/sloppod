@@ -28,10 +28,15 @@ pub enum Job {
     Transcripts,
     /// Reading the owners' GitHub tokens' reach again (`Credentials::refresh_github_users`).
     GithubTokens,
+    /// Following the issues and pull requests work items link to, and sweeping for issues no item links
+    /// (`work::poll`): GitHub reads that every replica would make alike.
+    WorkPoll,
+    /// Following what moved under undecided proposals (`proposals::follow_undecided`), for the same reason.
+    UndecidedProposals,
 }
 
 impl Job {
-    pub const ALL: [Job; 9] = [
+    pub const ALL: [Job; 11] = [
         Job::Listener,
         Job::Leftovers,
         Job::Room,
@@ -41,6 +46,8 @@ impl Job {
         Job::ShownCopies,
         Job::Transcripts,
         Job::GithubTokens,
+        Job::WorkPoll,
+        Job::UndecidedProposals,
     ];
 
     /// The job's name in `job_leases`.
@@ -55,6 +62,8 @@ impl Job {
             Job::ShownCopies => "shown_copies",
             Job::Transcripts => "transcripts",
             Job::GithubTokens => "github_tokens",
+            Job::WorkPoll => "work_poll",
+            Job::UndecidedProposals => "undecided_proposals",
         }
     }
 }
