@@ -912,7 +912,8 @@ pub fn rejection_notice(
             "\n\nIt's closed. If their reason says the change isn't wanted, leave it. Otherwise you may change the work \
              and propose it again: meet each comment as you would a review's finding, by changing the code, narrowing \
              the change or what it claims, or saying in the new proposal why it doesn't apply. A suggested fix is what \
-             they'd write, for you to weigh.",
+             they'd write, for you to weigh. You can also ask them about it or talk it \
+             through first (`ask_user`).",
         );
     }
     notice
@@ -1931,6 +1932,7 @@ mod tests {
              - [c2] src/b.rs:7 (removed lines) on `sloppod/x-2`:\n  Keep this"
         ));
         assert!(notice.contains("you may change the work and propose it again"));
+        assert!(notice.contains("talk it through first (`ask_user`)"));
         // Without comments, no list; a proposal that isn't a change isn't offered another go.
         assert!(!rejection_notice("x", Some("No"), &[], true).contains("comments on lines"));
         assert_eq!(
