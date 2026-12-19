@@ -1,12 +1,11 @@
-import type { ToolItem, TranscriptItem } from './acp/transcript.svelte.ts';
+import { sloppodTool, type ToolItem, type TranscriptItem } from './acp/transcript.svelte.ts';
 import { resultId } from './highlights.ts';
 
 /** What the agent gave the user to copy with `copy_to_clipboard` (#53), what it called it, and why it took it back, if it did. */
 export type ClipboardText = { text: string; label?: string; retraction?: string };
 
-/** A completed call to one of sloppod's tools: `mcp__sloppod__<name>` (Claude Code), `mcp.sloppod.<name>` (Codex), or bare. */
 const isCompletedCall = (item: TranscriptItem, name: string): item is ToolItem =>
-  item.type === 'tool' && item.status === 'completed' && new RegExp(`^(mcp__sloppod__|mcp\\.sloppod\\.)?${name}$`).test(item.title);
+  item.type === 'tool' && item.status === 'completed' && sloppodTool(item) === name;
 
 /** A call's input: `rawInput`, or `rawInput.arguments` where Codex wraps it with the server and tool. */
 function input(item: ToolItem): Record<string, unknown> | undefined {

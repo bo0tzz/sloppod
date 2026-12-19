@@ -7469,8 +7469,13 @@ fn mcp_server(update: &Value) -> Option<String> {
     {
         return Some(name.to_owned());
     }
-    let title = update["title"].as_str().unwrap_or_default();
-    // `mcp__<server>__<tool>` from Claude Code, `mcp.<server>.<tool>` from Codex.
+    // `mcp__<server>__<tool>`: claude-agent-acp's tool name (its title reads "<server>: <tool>"), or an older one's
+    // title; `mcp.<server>.<tool>`: Codex's title.
+    let title = update["_meta"]["claudeCode"]["toolName"]
+        .as_str()
+        .filter(|name| name.starts_with("mcp__"))
+        .or(update["title"].as_str())
+        .unwrap_or_default();
     let (rest, separator) = match title.strip_prefix("mcp__") {
         Some(rest) => (rest, "__"),
         None => (title.strip_prefix("mcp.")?, "."),
@@ -7538,6 +7543,18 @@ mod tests {
             mcp_server(&json!({"_meta": {"claudeCode": {"mcpServer": {"name": "docs"}}}}))
                 .as_deref(),
             Some("docs")
+        );
+        // claude-agent-acp since 0.115, which names the tool there instead, under a title "docs: search".
+        assert_eq!(
+            mcp_server(&json!({"title": "docs: search", "_meta": {"claudeCode": {"toolName": "mcp__docs__search"}}}))
+                .as_deref(),
+            Some("docs")
+        );
+        assert_eq!(
+            mcp_server(
+                &json!({"title": "Read a.rs", "_meta": {"claudeCode": {"toolName": "Read"}}})
+            ),
+            None
         );
         // codex-acp, whose server calls carry it in their input.
         assert_eq!(

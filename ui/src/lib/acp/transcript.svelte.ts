@@ -57,6 +57,8 @@ export type ToolItem = {
   /** When the call first showed (the time of the event that made it), as the runtime recorded it; `null` where it didn't say. */
   at: string | null;
   title: string;
+  /** The tool's own name, where the agent gives it apart from the title (claude-agent-acp: `_meta.claudeCode.toolName`). */
+  toolName: string | null;
   kind: ToolKind;
   status: ToolCallStatus;
   /**
@@ -302,6 +304,7 @@ export class Transcript {
       toolCallId: call.toolCallId,
       at: this.#time,
       title: call.title,
+      toolName: toolName(call._meta),
       kind: call.kind ?? "other",
       status: call.status ?? "pending",
       writing: (call.status ?? "pending") === "pending" && !subagentCall(call._meta),
@@ -327,6 +330,7 @@ export class Transcript {
     }
     item.seq = this.#at;
     if (update.title) item.title = update.title;
+    item.toolName = toolName(update._meta) ?? item.toolName;
     if (update.kind) item.kind = update.kind;
     if (update.status) item.status = update.status;
     if (item.status !== "pending" && item.writing) {
@@ -417,6 +421,21 @@ export function editableMessage(items: TranscriptItem[]): number | null {
   const item = items[index];
   if (item?.type !== "user" || !item.messageId || item.steering || item.notice) return null;
   return item.parts.every((part) => part.type === "text") ? index : null;
+}
+
+/** The tool's name as claude-agent-acp gives it beside the title, e.g. `mcp__sloppod__show_user` for "sloppod: show_user". */
+function toolName(meta: Record<string, unknown> | null | undefined): string | null {
+  const name = (meta?.claudeCode as { toolName?: unknown } | undefined)?.toolName;
+  return typeof name === "string" ? name : null;
+}
+
+/**
+ * Which of sloppod's own tools a call is, by its bare name (`show_user`), or nothing for another tool's. Claude Code
+ * names one `mcp__sloppod__<name>` (in `_meta`, with a title "sloppod: <name>"; older logs' titles have the full name),
+ * Codex `mcp.sloppod.<name>`, and an agent that doesn't prefix it the bare name.
+ */
+export function sloppodTool(item: Pick<ToolItem, "title" | "toolName">): string | undefined {
+  return /^(?:mcp__sloppod__|mcp\.sloppod\.|sloppod: )?([a-z_]+)$/.exec(item.toolName ?? item.title)?.[1];
 }
 
 /** Whether a tool call is a subagent's: claude-agent-acp says which call started the subagent. */
