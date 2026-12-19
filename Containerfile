@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # Two images from one build: `--target runtime` and `--target session`.
 
 FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS chef
@@ -28,7 +28,7 @@ FROM scratch AS cli
 COPY --from=build /out/sloppodctl /sloppodctl
 
 # The sealers' browser halves (ADR 36): sops compiled to WebAssembly, served with the UI.
-FROM golang:1.27.4-trixie AS sealers
+FROM golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS sealers
 WORKDIR /src
 COPY ui/sealers ui/sealers
 RUN ui/sealers/sops/build.sh /out
@@ -45,7 +45,7 @@ COPY --from=sealers /out static/sealers
 ARG SLOPPOD_BUILD=
 RUN SLOPPOD_BUILD="$SLOPPOD_BUILD" npm run build
 
-FROM debian:trixie-slim AS runtime-headless
+FROM debian:trixie-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747 AS runtime-headless
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/sloppod /usr/local/bin/sloppod
@@ -59,7 +59,7 @@ ENTRYPOINT ["sloppod"]
 FROM runtime-headless AS runtime
 COPY --from=ui /ui/build /usr/share/sloppod/ui
 
-FROM debian:trixie-slim AS memini
+FROM debian:trixie-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747 AS memini
 ARG MEMINI_VERSION=v0.7.42
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git \
     && git clone --depth 1 --branch ${MEMINI_VERSION} https://github.com/eleboucher/memini /memini
