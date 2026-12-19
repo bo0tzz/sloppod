@@ -50,10 +50,10 @@ pub fn session_prompt(context: &AgentContext, subagents: bool, memory: bool) -> 
     }
     if matches!(role, SessionRole::Work) {
         prompt.push_str(
-            "A question about whether or how to do something (\"is it possible to…\", \"how would we…\", \"should \
-             we…\") asks to talk it through, even when it links a pull request or an issue, and so does a request \
-             whose approaches differ in what the user would care about when it doesn't say which they want: answer \
-             with those approaches and the one you'd pick, and build once they've said which.\n\
+            "Talk it through before building when they ask whether or how to do something (\"is it possible to…\", \
+             \"how would we…\", \"should we…\"), even with a pull request or an issue linked, or when what they ask \
+             leaves open a choice between approaches they'd care about (what changes, what merges by itself, what it \
+             breaks): answer with the approaches and the one you'd pick, and build once they've said which.\n\
              A session that's a question, on any subject, ends in the turn that answers it: call `finish_session`, \
              then write the answer.\n",
         );
@@ -1060,7 +1060,7 @@ mod tests {
         // Not every session is about code, and one without a repository may get one later.
         assert!(work.contains("Most sessions are about code, but not all"));
         // Asked whether or how to do something, it talks the approaches through before building.
-        assert!(work.contains("asks to talk it through"));
+        assert!(work.contains("Talk it through before building"));
         assert!(
             work.contains("# Highlighting for the user")
                 && work.contains("Each one costs them too")
