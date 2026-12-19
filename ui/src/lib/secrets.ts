@@ -1,10 +1,8 @@
-import type { ToolItem, TranscriptItem } from './acp/transcript.svelte.ts';
+import { sloppodTool, type ToolItem, type TranscriptItem } from './acp/transcript.svelte.ts';
 import type { SecretRequest } from './api.ts';
 import { resultId } from './highlights.ts';
 
-/** `request_secret` as agents name it: `mcp__sloppod__request_secret` (Claude Code), `mcp.sloppod.request_secret` (Codex), or bare. */
-const isRequestCall = (item: TranscriptItem): item is ToolItem =>
-  item.type === 'tool' && /^(mcp__sloppod__|mcp\.sloppod\.)?request_secret$/.test(item.title);
+const isRequestCall = (item: TranscriptItem): item is ToolItem => item.type === 'tool' && sloppodTool(item) === 'request_secret';
 
 const RESULT_ID = /secret request ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/;
 

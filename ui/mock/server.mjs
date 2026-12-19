@@ -816,7 +816,15 @@ async function agentScript(session, turn, prompt) {
     checkCancel();
     while (turn.steers.length > 0) await say(takeSteer(session, turn));
   };
-  const tool = (fields) => session.emit({ sessionUpdate: 'tool_call', ...fields });
+  // As claude-agent-acp reports an MCP server's tool: titled "<server>: <tool>", its name `mcp__<server>__<tool>` in `_meta`.
+  const tool = (fields) => {
+    const mcp = /^mcp__(.+?)__(.+)$/.exec(fields.title ?? '');
+    session.emit({
+      sessionUpdate: 'tool_call',
+      ...fields,
+      ...(mcp ? { title: `${mcp[1]}: ${mcp[2]}`, _meta: { ...fields._meta, claudeCode: { toolName: fields.title } } } : {}),
+    });
+  };
   const update = (toolCallId, fields) => session.emit({ sessionUpdate: 'tool_call_update', toolCallId, ...fields });
   const plan = (statuses) =>
     session.emit({

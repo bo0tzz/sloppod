@@ -1,4 +1,4 @@
-import type { ToolItem, TranscriptItem } from './acp/transcript.svelte.ts';
+import { sloppodTool, type ToolItem, type TranscriptItem } from './acp/transcript.svelte.ts';
 import type { Shown, ShownFile, ShownPort } from './api.ts';
 import { resultId } from './highlights.ts';
 
@@ -7,9 +7,7 @@ export const INLINE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp
 
 const SHOWN_ID = /\(shown ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)/;
 
-/** A call to one of sloppod's tools: `mcp__sloppod__<name>` (Claude Code), `mcp.sloppod.<name>` (Codex), or bare. */
-const isCall = (item: TranscriptItem, name: string): item is ToolItem =>
-  item.type === 'tool' && new RegExp(`^(mcp__sloppod__|mcp\\.sloppod\\.)?${name}$`).test(item.title);
+const isCall = (item: TranscriptItem, name: string): item is ToolItem => item.type === 'tool' && sloppodTool(item) === name;
 
 export const isPort = (shown: Shown): shown is ShownPort => 'port' in shown;
 

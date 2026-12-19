@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Icon } from '@immich/ui';
   import { mdiChevronRight } from '@mdi/js';
-  import type { ToolItem } from '#lib/acp/transcript.svelte.ts';
+  import { sloppodTool, type ToolItem } from '#lib/acp/transcript.svelte.ts';
   import { hasInput, toolKindIcons, toolStatuses, toolTitle } from '#lib/presentation.ts';
   import { toolWorkIds, workHref, workTitle } from '#lib/work-refs.svelte.ts';
   import ToolContent from './ToolContent.svelte';
@@ -10,11 +10,11 @@
 
   let open = $state(false);
   const status = $derived(toolStatuses[tool.status] ?? toolStatuses.pending);
-  const display = $derived(toolTitle(tool.title));
+  const display = $derived(toolTitle(tool.toolName?.startsWith('mcp__') ? tool.toolName : tool.title));
   /** The work items a work tool touched, to click through to. */
   const workItems = $derived.by(() => {
     const output = tool.content.map((block) => (block.type === 'content' && block.content.type === 'text' ? block.content.text : '')).join('\n');
-    return toolWorkIds(tool.title, tool.rawInput, output).flatMap((id) => {
+    return toolWorkIds(sloppodTool(tool), tool.rawInput, output).flatMap((id) => {
       const title = workTitle(id);
       return title ? [{ id, title }] : [];
     });
