@@ -184,9 +184,10 @@ fn notice(case: &Value) -> Option<String> {
                     .unwrap_or_else(|| panic!("case {id:?}: an item is [id, title]"))
             })
             .collect();
-        // A little over, so the minutes it says come out as given once the notice is rendered.
-        let ends_at = chrono::Utc::now() + chrono::TimeDelta::seconds(minutes * 60 + 30);
-        return Some(crate::autopilot::wrap_up_notice(ends_at, &items));
+        // At a fixed time, so the notice reads the same on every run and the case's input hash holds (dev/evals).
+        let now = chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::hours(18);
+        let ends_at = now + chrono::TimeDelta::minutes(minutes);
+        return Some(crate::autopilot::wrap_up_notice_at(now, ends_at, &items));
     }
     if let Some(unpushed) = case.get("unpushed") {
         let checkouts: Vec<sloppod_protocol::link::Checkout> =

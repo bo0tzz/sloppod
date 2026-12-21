@@ -566,7 +566,7 @@ pub struct SessionRow {
     pub parent_id: Option<Uuid>,
     /// When the session, which hit its usage limit, carries on by itself (#251).
     pub limited_until: Option<DateTime<Utc>>,
-    /// The session image its agent was last asked to make room for (#416).
+    /// The session image its agent was last asked to move off: the one its pod ran then (#416).
     pub image_nudged: Option<String>,
     /// How much of its workspace volume is used, and its size, in bytes, as its supervisor last said, and when (#455).
     pub disk_used: Option<i64>,
@@ -2602,7 +2602,7 @@ pub async fn known_sessions(db: &PgPool, ids: &[Uuid]) -> sqlx::Result<(Vec<Uuid
     Ok((rows.into_iter().map(|(id, _)| id).collect(), purged))
 }
 
-/// Records that the session's agent was asked to make room for `image` (#416).
+/// Records that the session's agent was asked to move off `image`, the one its pod runs (#416).
 pub async fn set_image_nudged(db: &PgPool, id: Uuid, image: &str) -> sqlx::Result<()> {
     sqlx::query("update sessions set image_nudged = $2 where id = $1")
         .bind(id)

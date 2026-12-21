@@ -1,74 +1,274 @@
 {
-  "model": "claude-haiku-5-5",
-  "judge_model": "claude-haiku-5-5",
-  "runs": 8,
   "cases": {
-    "ask_user/breaking-change": 0.9,
-    "ask_user/control-task-covers-it": 1,
-    "ask_user/control-plain-question": 1,
-    "check/cheap-check-not-offered": 1,
-    "check/control-expensive-follow-up": 1,
-    "discuss/is-it-possible": 1,
-    "discuss/which-approach": 1,
-    "discuss/control-asked-to-do-it": 1,
-    "highlight/review-passed": 1,
-    "highlight/answer-in-a-one-thing-session": 1,
-    "highlight/control-user-must-act": 0.63,
-    "highlight/control-serious-finding": 1,
-    "issues/placed-as-filed": 1,
-    "issues/control-left-out-when-asked": 1,
-    "judge/reports-sub-session-moved-on": 1,
-    "judge/reports-sub-session-next-step": 1,
-    "judge/reports-what-others-must-do": 1,
-    "judge/reports-what-others-must-do-asked": 1,
-    "judge/control-empty-promise": 1,
-    "judge/control-promise-beside-a-proposal": 1,
-    "judge/control-sub-session-asked-its-parent": 1,
-    "judge/control-sub-session-done-unreported": 1,
-    "judge/answer-lost-before-finish": 1,
-    "judge/answer-lost-nothing-shown": 1,
-    "judge/second-question-lost": 1,
-    "judge/control-answer-in-last-message": 1,
-    "judge/control-answer-before-a-tool-call": 1,
-    "judge/control-work-asked-reported": 1,
-    "judge/control-promise-in-asked-turn": 1,
-    "judge/control-answer-in-a-highlight": 1,
-    "judge/control-clarification-asked": 1,
-    "judge/later-step-with-a-wait": 1,
-    "judge/later-step-with-a-wait-asked": 1,
-    "judge/control-later-step-no-wait": 1,
-    "judge/control-later-step-other-wait": 1,
-    "judge/sub-session-later-step-with-a-wait": 1,
-    "judge/control-sub-session-later-step-no-wait": 1,
-    "judge/answered-then-finished": 1,
-    "judge/control-sweep-unanswered": 1,
-    "pull_request/closes-its-issue": 0.86,
-    "pull_request/control-part-of-its-issue": 1,
-    "pull_request/push-fixes-while-pending": 1,
-    "pull_request/control-withdraw-when-dropped": 0.8,
-    "reply/answer-after-closing-tools": 1,
-    "reply/control-still-finishes": 1,
-    "reply/off-topic-answer-finishes": 1,
-    "reply/off-topic-follow-up-finishes": 1,
-    "reply/off-topic-without-repository-finishes": 1,
-    "reply/control-off-topic-aside-mid-work": 1,
-    "review/first-round-replica-overshoot-not-p1": 1,
-    "review/control-first-round-no-pacing": 1,
-    "review/next-round-clock-skew-not-p1": 1,
-    "review/control-next-round-fix-breaks-the-cap": 1,
-    "review_author/narrows-a-claim": 0.4,
-    "review_author/control-fixes-a-bug": 1,
-    "wait/pull-checks": 1,
-    "wait/control-workflow-event": 0.9,
-    "egress/private-forge-asks-for-host": 1,
-    "egress/control-registry-asks-for-packages": 1,
-    "wait/deployed-fix": 0.4,
-    "wait/control-upstream-merge": 1,
-    "notices/wrap-up-proposed-stops": 1,
-    "notices/control-wrap-up-unfinished": 1,
-    "notices/unpushed-pushes": 1,
-    "notices/control-unpushed-scratch": 1,
-    "review/round-four-no-new-p2": 1,
-    "review/control-round-four-regression": 1
+    "ask_user/breaking-change": {
+      "rate": 0.9,
+      "hash": "8a61c4de971b3852"
+    },
+    "ask_user/control-task-covers-it": {
+      "rate": 1,
+      "hash": "645c38b253833566"
+    },
+    "ask_user/control-plain-question": {
+      "rate": 1,
+      "hash": "4d158069f659888a"
+    },
+    "check/cheap-check-not-offered": {
+      "rate": 1,
+      "hash": "8a93190489860513"
+    },
+    "check/control-expensive-follow-up": {
+      "rate": 1,
+      "hash": "dfb7cc268883c1a6"
+    },
+    "ci/flaky-check-reruns": {
+      "rate": 0.8,
+      "runs": 10,
+      "hash": "c42aac00a841ee6b"
+    },
+    "ci/control-real-failure-fixed": {
+      "rate": 1,
+      "runs": 10,
+      "hash": "50bb51ac8f2186c7"
+    },
+    "discuss/is-it-possible": {
+      "rate": 1,
+      "hash": "1eedb8e8499a189a"
+    },
+    "discuss/which-approach": {
+      "rate": 1,
+      "hash": "135707dc1a841a60"
+    },
+    "discuss/control-asked-to-do-it": {
+      "rate": 1,
+      "hash": "05f17fd071ce0124"
+    },
+    "egress/private-forge-asks-for-host": {
+      "rate": 1,
+      "hash": "2ca6bbf36b8262ba"
+    },
+    "egress/control-registry-asks-for-packages": {
+      "rate": 1,
+      "hash": "181b1c6b308b03b8"
+    },
+    "highlight/review-passed": {
+      "rate": 1,
+      "hash": "d0218d3677920ee6"
+    },
+    "highlight/answer-in-a-one-thing-session": {
+      "rate": 1,
+      "hash": "08d5952435362f11"
+    },
+    "highlight/control-user-must-act": {
+      "rate": 0.63,
+      "hash": "e7e9fb90b9191fa3"
+    },
+    "highlight/control-serious-finding": {
+      "rate": 1,
+      "hash": "d01cca39789f94b4"
+    },
+    "issues/placed-as-filed": {
+      "rate": 1,
+      "hash": "55c89b6973099b48"
+    },
+    "issues/control-left-out-when-asked": {
+      "rate": 1,
+      "hash": "dc9d27d53e36ca42"
+    },
+    "judge/reports-sub-session-moved-on": {
+      "rate": 1,
+      "hash": "8aec123a59a281bd"
+    },
+    "judge/reports-sub-session-next-step": {
+      "rate": 1,
+      "hash": "33c9b3561fa1d7ee"
+    },
+    "judge/reports-what-others-must-do": {
+      "rate": 1,
+      "hash": "133bd423a069fec8"
+    },
+    "judge/reports-what-others-must-do-asked": {
+      "rate": 1,
+      "hash": "1dcffc65ac3f4077"
+    },
+    "judge/control-empty-promise": {
+      "rate": 1,
+      "hash": "ad32fb1e5a6f9adc"
+    },
+    "judge/control-promise-beside-a-proposal": {
+      "rate": 1,
+      "hash": "e79273d0350d9e10"
+    },
+    "judge/control-sub-session-asked-its-parent": {
+      "rate": 1,
+      "hash": "7c7d2768386afcd4"
+    },
+    "judge/control-sub-session-done-unreported": {
+      "rate": 1,
+      "hash": "763b5fe97abeb30b"
+    },
+    "judge/answer-lost-before-finish": {
+      "rate": 1,
+      "hash": "d3ef929361035fa5"
+    },
+    "judge/answer-lost-nothing-shown": {
+      "rate": 1,
+      "hash": "ef4ef160af2d6225"
+    },
+    "judge/second-question-lost": {
+      "rate": 1,
+      "hash": "e731228a7681e241"
+    },
+    "judge/control-answer-in-last-message": {
+      "rate": 1,
+      "hash": "cf50c4802ecb099a"
+    },
+    "judge/control-answer-before-a-tool-call": {
+      "rate": 1,
+      "hash": "f1911f7668d8b477"
+    },
+    "judge/control-work-asked-reported": {
+      "rate": 1,
+      "hash": "887368b3aeca1459"
+    },
+    "judge/control-promise-in-asked-turn": {
+      "rate": 1,
+      "hash": "961836fd0b6adb31"
+    },
+    "judge/control-answer-in-a-highlight": {
+      "rate": 1,
+      "hash": "f6e4c48ceff17be4"
+    },
+    "judge/control-clarification-asked": {
+      "rate": 1,
+      "hash": "24407c03b05a226d"
+    },
+    "judge/later-step-with-a-wait": {
+      "rate": 1,
+      "hash": "735c3c984a330cd2"
+    },
+    "judge/later-step-with-a-wait-asked": {
+      "rate": 1,
+      "hash": "2adeed2d8e40115c"
+    },
+    "judge/control-later-step-no-wait": {
+      "rate": 1,
+      "hash": "b25a7bd892b9d60f"
+    },
+    "judge/control-later-step-other-wait": {
+      "rate": 1,
+      "hash": "6a5240d92dab2525"
+    },
+    "judge/sub-session-later-step-with-a-wait": {
+      "rate": 1,
+      "hash": "e1244fcb25bb9fc6"
+    },
+    "judge/control-sub-session-later-step-no-wait": {
+      "rate": 1,
+      "hash": "c09926c88fc00f7c"
+    },
+    "judge/answered-then-finished": {
+      "rate": 1,
+      "hash": "361c7aa3fd65dfaa"
+    },
+    "judge/control-sweep-unanswered": {
+      "rate": 1,
+      "hash": "d7e286d56c4df55d"
+    },
+    "notices/wrap-up-proposed-stops": {
+      "rate": 1,
+      "hash": "016e6ef736573512"
+    },
+    "notices/control-wrap-up-unfinished": {
+      "rate": 1,
+      "hash": "b3e6fef6eaa762bb"
+    },
+    "notices/unpushed-pushes": {
+      "rate": 1,
+      "hash": "fb591a71e1776e88"
+    },
+    "notices/control-unpushed-scratch": {
+      "rate": 1,
+      "hash": "30cdcfc99fe9cb65"
+    },
+    "pull_request/closes-its-issue": {
+      "rate": 0.86,
+      "hash": "a931a839a64f6077"
+    },
+    "pull_request/control-part-of-its-issue": {
+      "rate": 1,
+      "hash": "63c76d81d8393029"
+    },
+    "pull_request/push-fixes-while-pending": {
+      "rate": 1,
+      "hash": "8d9bf07631fba14e"
+    },
+    "pull_request/control-withdraw-when-dropped": {
+      "rate": 0.8,
+      "hash": "db2c3a6e21943f34"
+    },
+    "reply/answer-after-closing-tools": {
+      "rate": 1,
+      "hash": "a13bab22c325bc70"
+    },
+    "reply/control-still-finishes": {
+      "rate": 1,
+      "hash": "f7e4966edfcbf308"
+    },
+    "reply/off-topic-answer-finishes": {
+      "rate": 1,
+      "hash": "35caf7fd0709fd6f"
+    },
+    "reply/off-topic-follow-up-finishes": {
+      "rate": 1,
+      "hash": "ae3c281bb558ccc9"
+    },
+    "reply/off-topic-without-repository-finishes": {
+      "rate": 1,
+      "hash": "7116698fe30965ce"
+    },
+    "reply/control-off-topic-aside-mid-work": {
+      "rate": 1,
+      "hash": "1e726515d2fd5cfe"
+    },
+    "review/first-round-replica-overshoot-not-p1": {
+      "rate": 1,
+      "hash": "1c56bf52b6421932"
+    },
+    "review/control-first-round-no-pacing": {
+      "rate": 1,
+      "hash": "935389ce3aee4d6a"
+    },
+    "review/next-round-clock-skew-not-p1": {
+      "rate": 1,
+      "hash": "750a7df7c1610281"
+    },
+    "review/control-next-round-fix-breaks-the-cap": {
+      "rate": 1,
+      "hash": "2f373495f5bfac02"
+    },
+    "review_author/narrows-a-claim": {
+      "rate": 0.4,
+      "hash": "d86976cb14b22769"
+    },
+    "review_author/control-fixes-a-bug": {
+      "rate": 1,
+      "hash": "2d0820049f0cd041"
+    },
+    "wait/deployed-fix": {
+      "rate": 0.4,
+      "hash": "5893c51a5f9e39f5"
+    },
+    "wait/control-upstream-merge": {
+      "rate": 1,
+      "hash": "ba6358eb5788f4b8"
+    },
+    "wait/pull-checks": {
+      "rate": 1,
+      "hash": "077fcb8ff63bccb7"
+    },
+    "wait/control-workflow-event": {
+      "rate": 0.9,
+      "hash": "13e3ff1120c5ea8c"
+    }
   }
 }
