@@ -895,11 +895,16 @@ impl Credentials {
             }))
             .send()
             .await?;
-        if !response.status().is_success() {
+        let status = response.status();
+        // The token endpoint refuses a refresh token that was revoked, used or expired with a 4xx (`invalid_grant`); anything
+        // else (a 429, a 5xx) is passing, and the login still good.
+        if status.is_client_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS {
             anyhow::bail!(
-                "refreshing the ChatGPT login failed ({}); sign in again with `codex login` and replace the credential",
-                response.status()
+                "the ChatGPT login was refused when refreshing it ({status}); sign in again with `codex login` and replace the credential"
             );
+        }
+        if !status.is_success() {
+            anyhow::bail!("refreshing the ChatGPT login failed ({status}); try again later");
         }
         let refreshed: Value = response.json().await?;
         let field = |name: &str| refreshed[name].as_str().map(str::to_owned);

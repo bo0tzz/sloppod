@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::session::TurnEnd;
 use crate::{AppState, db, events, lifecycle, proposals};
-use sloppod_accounts::credentials::CHATGPT;
+use sloppod_accounts::credentials::{Account, CHATGPT};
 use sloppod_base::api_error::{ApiError, failure_message};
 pub use sloppod_lifecycle::reviewer::INSTRUCTIONS;
 use sloppod_session::limits;
@@ -554,23 +554,54 @@ async fn switch_login(
         .get(&reviewer.agent)
         .map(|agent| agent.credential().kind.clone())
         .unwrap_or_else(|| CHATGPT.to_owned());
-    let refused = state.credentials.used(&reviewer.context(), &kind).await?;
-    let switched = match &refused {
-        Some(login) => {
-            db::drop_grant_credential(&state.db, session, capability::CODEX, &login.id.to_string())
+    let context = reviewer.context();
+    let refused_id = state
+        .credentials
+        .attached(&context.session_id, &kind)
+        .await?;
+    let refused = match refused_id {
+        Some(id) => {
+            state
+                .credentials
+                .owned(&reviewer.owner, &kind, &id.to_string())
                 .await?
         }
         None => None,
     };
-    let name = refused.map(|login| login.name);
-    if switched.is_none() {
-        return Ok(Some(Cause::Login {
+    let no_other = |name| {
+        Some(Cause::Login {
             name,
             error: error.to_owned(),
-        }));
-    }
+        })
+    };
+    let name = match refused {
+        Some(login) => {
+            let dropped = db::drop_grant_credential(
+                &state.db,
+                session,
+                capability::CODEX,
+                &login.id.to_string(),
+            )
+            .await?;
+            if dropped.is_none() {
+                return Ok(no_other(Some(login.name)));
+            }
+            lifecycle::follow_grants(state, session).await;
+            Some(login.name)
+        }
+        // The login it was refused with was deleted since: the grant goes on with its next one by itself, which
+        // nothing has refused yet, if there's one left.
+        None if refused_id.is_some()
+            && matches!(
+                state.credentials.account(&context, &kind).await?,
+                Account::Found(_)
+            ) =>
+        {
+            None
+        }
+        None => return Ok(no_other(None)),
+    };
     tracing::warn!(%session, login = ?name, %error, "a reviewer's login was refused; going on with the next one");
-    lifecycle::follow_grants(state, session).await;
     state
         .hub
         .notify(
@@ -641,61 +672,44 @@ async fn give_up(
     round: i32,
     cause: &Cause,
 ) -> anyhow::Result<()> {
-    let Some(moved) = db::move_proposal(
-        &state.db,
-        proposal,
-        ProposalStatus::InReview,
-        ProposalStatus::Pending,
-        None,
-    )
-    .await?
-    else {
+    let reason = cause.reason();
+    let Some(row) = db::hand_over_unreviewed(&state.db, proposal, &reason).await? else {
         // It left review meanwhile, which settles it too.
         return Ok(());
     };
-    let reason = cause.reason();
     tracing::warn!(%proposal, round, %reason, "a review round got no verdict; the proposal goes on unreviewed");
-    let row = match db::set_unreviewed(&state.db, proposal, &reason).await {
-        Ok(Some(row)) => row,
-        Ok(None) => moved,
-        Err(e) => {
-            tracing::warn!(%proposal, error = %e, "saying why a proposal is unreviewed");
-            moved
-        }
-    };
     state.hub.broadcast_proposal(&row.to_api());
     state.events.emit(
         row.session_id,
         events::proposal_reviewed(proposal, &row.kind, round, "stalled", &[]),
     );
-    let author = db::get_session(&state.db, row.session_id).await?;
-    if let Some(author) = &author {
-        alert_owner(state, author, proposal, round, cause).await;
+    let kind = state.proposals.get(&row.kind).cloned();
+    if let Some(kind) = &kind {
+        let about = kind.summary(&row.payload);
+        let went = if kind.is_review() {
+            "That's the end of it."
+        } else if kind.outward() {
+            "It went to the user unreviewed, its card saying why."
+        } else {
+            "It's being carried out unreviewed."
+        };
+        state
+            .hub
+            .notify_info(
+                row.session_id,
+                format!(
+                    "sloppod: the review of your proposal ({about}) didn't finish: round {round} got no verdict, \
+                     because {reason}. {went}"
+                ),
+            )
+            .await;
     }
-    let Some(kind) = state.proposals.get(&row.kind).cloned() else {
-        finish(state, session);
+    finish(state, session);
+    let Some(author) = db::get_session(&state.db, row.session_id).await? else {
         return Ok(());
     };
-    let about = kind.summary(&row.payload);
-    let went = if kind.is_review() {
-        "That's the end of it."
-    } else if kind.outward() {
-        "It went to the user unreviewed, its card saying why."
-    } else {
-        "It's being carried out unreviewed."
-    };
-    state
-        .hub
-        .notify_info(
-            row.session_id,
-            format!(
-                "sloppod: the review of your proposal ({about}) didn't finish: round {round} got no verdict, because \
-                 {reason}. {went}"
-            ),
-        )
-        .await;
-    finish(state, session);
-    if let Some(author) = author {
+    alert_owner(state, &author, proposal, round, cause).await;
+    if let Some(kind) = kind {
         proposals::settle(
             state,
             &author,
@@ -709,8 +723,8 @@ async fn give_up(
 }
 
 /// Tells the owner of `author` that a round of their review stalled, where they need to know: at once when only they
-/// can mend the cause, and otherwise once [`STALL_STREAK`] of their rounds in a row have stalled, the cause known or
-/// not. The highlight goes on the author's root session, the one they talk to (ADR 4).
+/// can mend the cause, and otherwise when this round makes [`STALL_STREAK`] of theirs in a row that stalled, the cause
+/// known or not. The highlight goes on the author's root session, the one they talk to (ADR 4).
 async fn alert_owner(
     state: &AppState,
     author: &db::SessionRow,
@@ -718,22 +732,26 @@ async fn alert_owner(
     round: i32,
     cause: &Cause,
 ) {
-    let reason = cause.reason();
-    if let Err(e) =
-        db::record_review_stall(&state.db, proposal, round, &author.owner, &reason).await
-    {
-        tracing::warn!(%proposal, error = %e, "keeping a stalled review round");
-    }
-    // The streak is only counted when the cause doesn't tell the owner by itself.
-    let streak = match cause.owner_alert() {
-        Some(_) => 0,
-        None => match db::review_stall_streak(&state.db, &author.owner, STALL_STREAK + 1).await {
-            Ok(streak) => streak,
-            Err(e) => {
-                tracing::warn!(owner = %author.owner, error = %e, "counting stalled review rounds");
-                return;
+    let kept =
+        db::record_review_stall(&state.db, proposal, round, &author.owner, &cause.reason()).await;
+    // The streak is counted as of this round, and only when the cause doesn't tell the owner by itself.
+    let streak = match (cause.owner_alert(), kept) {
+        (Some(_), _) => 0,
+        (None, Ok(Some(at))) => {
+            match db::review_stall_streak(&state.db, &author.owner, at, STALL_STREAK + 1).await {
+                Ok(streak) => streak,
+                Err(e) => {
+                    tracing::warn!(owner = %author.owner, error = %e, "counting stalled review rounds");
+                    return;
+                }
             }
-        },
+        }
+        // Kept already, by a check that told the owner then.
+        (None, Ok(None)) => return,
+        (None, Err(e)) => {
+            tracing::warn!(%proposal, error = %e, "keeping a stalled review round");
+            return;
+        }
     };
     let Some(text) = alert(cause, streak) else {
         return;

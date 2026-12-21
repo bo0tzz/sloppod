@@ -81,7 +81,7 @@ const CREDENTIAL_FAILURES: &[&str] = &[
     "refresh token was revoked",
     "sign in again",
     "log in again",
-    "refreshing the chatgpt login failed",
+    "chatgpt login was refused when refreshing it",
     "no chatgpt login configured",
     "has no codex access",
     "codex grant names was deleted",
@@ -107,7 +107,7 @@ mod tests {
             "Internal error: Authentication required",
             "unexpected status 401 Unauthorized: {\"detail\":\"Could not parse your authentication token\"}",
             "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.",
-            "unexpected status 503 Service Unavailable: sloppod: the chatgpt.com policy failed: refreshing the ChatGPT login failed (401 Unauthorized); sign in again with `codex login` and replace the credential",
+            "unexpected status 503 Service Unavailable: sloppod: the chatgpt.com policy failed: the ChatGPT login was refused when refreshing it (400 Bad Request); sign in again with `codex login` and replace the credential",
             "unexpected status 403 Forbidden: sloppod: dev has no ChatGPT login configured; add one in sloppod's settings.",
             "sloppod: the ChatGPT login this session's codex grant names was deleted; the user can switch the grant to another login in the session's grants list.",
             "API Error: 401 {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}",
@@ -120,6 +120,9 @@ mod tests {
             "stream disconnected before completion: error sending request",
             "exceeded retry limit, last status: 500 Internal Server Error",
             "Internal error: You've hit your limit · resets 3pm (UTC)",
+            // The token endpoint failing for a while leaves the login good.
+            "unexpected status 503 Service Unavailable: sloppod: the chatgpt.com policy failed: refreshing the ChatGPT login failed (503 Service Unavailable); try again later",
+            "unexpected status 503 Service Unavailable: sloppod: the chatgpt.com policy failed: refreshing the ChatGPT login failed (429 Too Many Requests); try again later",
         ] {
             assert!(!is_credential_failure(passing), "{passing}");
         }

@@ -3224,14 +3224,28 @@ pub async fn insert_proposal(
     status: ProposalStatus,
     payload: &Value,
 ) -> sqlx::Result<ProposalRow> {
+    insert_proposal_unreviewed(db, session_id, kind, status, payload, None).await
+}
+
+/// [`insert_proposal`], saying why it goes to its owner without the review it was to have, if it does.
+pub async fn insert_proposal_unreviewed(
+    db: &PgPool,
+    session_id: Uuid,
+    kind: &str,
+    status: ProposalStatus,
+    payload: &Value,
+    unreviewed: Option<&str>,
+) -> sqlx::Result<ProposalRow> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "insert into proposals (id, session_id, kind, status, payload) values ($1, $2, $3, $4, $5) returning {PROPOSAL_COLUMNS}"
+        "insert into proposals (id, session_id, kind, status, payload, unreviewed) values ($1, $2, $3, $4, $5, $6) \
+         returning {PROPOSAL_COLUMNS}"
     )))
     .bind(Uuid::now_v7())
     .bind(session_id)
     .bind(kind)
     .bind(status.as_str())
     .bind(payload)
+    .bind(unreviewed)
     .fetch_one(db)
     .await
 }
@@ -4525,11 +4539,18 @@ pub async fn insert_highlight(
 /// [`insert_highlight`], unless the session has an open highlight that says the same already: one the runtime makes
 /// each time something happens (a review that can't run) is said once until the user has seen it.
 pub async fn insert_highlight_once(
-    db: impl sqlx::PgExecutor<'_>,
+    db: &PgPool,
     session: Uuid,
     text: &str,
 ) -> sqlx::Result<Option<HighlightRow>> {
-    sqlx::query_as(AssertSqlSafe(format!(
+    let mut tx = db.begin().await?;
+    // Two made at once would each miss the other's uncommitted row.
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1::text || $2, 0))")
+        .bind(session)
+        .bind(text)
+        .execute(&mut *tx)
+        .await?;
+    let row = sqlx::query_as(AssertSqlSafe(format!(
         "insert into highlights (id, session_id, text) select $1, $2, $3 \
          where not exists (select 1 from highlights where session_id = $2 and text = $3 \
            and seen_at is null and retracted_at is null) \
@@ -4538,8 +4559,10 @@ pub async fn insert_highlight_once(
     .bind(Uuid::new_v4())
     .bind(session)
     .bind(text)
-    .fetch_optional(db)
-    .await
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(row)
 }
 
 /// One of a session's highlights.
@@ -5113,14 +5136,16 @@ pub async fn start_review_round(
     .await
 }
 
-/// Says why a proposal reached its owner without the review it was to have; `None` if it's gone.
-pub async fn set_unreviewed(
+/// Moves a proposal still in review to `pending`, unreviewed, saying why in the same write, so it never waits for its
+/// owner without the reason; `None` if it left review meanwhile.
+pub async fn hand_over_unreviewed(
     db: &PgPool,
     proposal: Uuid,
     reason: &str,
 ) -> sqlx::Result<Option<ProposalRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "update proposals set unreviewed = $2 where id = $1 returning {PROPOSAL_COLUMNS}"
+        "update proposals set status = 'pending', unreviewed = $2 where id = $1 and status = 'in_review' \
+         returning {PROPOSAL_COLUMNS}"
     )))
     .bind(proposal)
     .bind(reason)
@@ -5128,44 +5153,52 @@ pub async fn set_unreviewed(
     .await
 }
 
-/// Keeps a review round that ended without a verdict, and why, for [`review_stall_streak`].
+/// Keeps a review round that ended without a verdict, and why, for [`review_stall_streak`]: when it was kept, or `None`
+/// if it was already.
 pub async fn record_review_stall(
     db: &PgPool,
     proposal: Uuid,
     round: i32,
     owner: &str,
     reason: &str,
-) -> sqlx::Result<()> {
-    sqlx::query(
-        "insert into review_stalls (proposal_id, round, owner, reason) values ($1, $2, $3, $4) \
-         on conflict do nothing",
+) -> sqlx::Result<Option<DateTime<Utc>>> {
+    sqlx::query_scalar(
+        "insert into review_stalls (proposal_id, round, owner, reason, created_at) \
+         values ($1, $2, $3, $4, clock_timestamp()) on conflict do nothing returning created_at",
     )
     .bind(proposal)
     .bind(round)
     .bind(owner)
     .bind(reason)
-    .execute(db)
+    .fetch_optional(db)
     .await
-    .map(|_| ())
 }
 
-/// How many of the owner's latest review rounds in a row ended without a verdict, looking at no more than `up_to`:
-/// counted back from the newest until one that passed or asked for changes.
-pub async fn review_stall_streak(db: &PgPool, owner: &str, up_to: i64) -> sqlx::Result<i64> {
+/// How many of the owner's review rounds in a row ended without a verdict as of the stall kept `at`, looking at no
+/// more than `up_to`: counted back from it until one that passed or asked for changes. Rounds that ended after `at`
+/// don't count, so two stalls kept at once each see the streak they make.
+pub async fn review_stall_streak(
+    db: &PgPool,
+    owner: &str,
+    at: DateTime<Utc>,
+    up_to: i64,
+) -> sqlx::Result<i64> {
     sqlx::query_scalar(
         "with ended as ( \
            (select r.finished_at as at, false as stalled from reviews r \
               join proposals p on p.id = r.proposal_id join sessions s on s.id = p.session_id \
-              where s.owner = $1 and r.verdict is not null and r.finished_at is not null \
+              where s.owner = $1 and r.verdict is not null and r.finished_at <= $3 \
               order by r.finished_at desc limit $2) \
            union all \
-           (select created_at, true from review_stalls where owner = $1 order by created_at desc limit $2)), \
+           (select created_at, true from review_stalls where owner = $1 and created_at <= $3 \
+              order by created_at desc limit $2)), \
          latest as (select at, stalled from ended order by at desc limit $2) \
          select count(*) from (select bool_and(stalled) over (order by at desc) as unbroken from latest) l \
          where unbroken",
     )
     .bind(owner)
     .bind(up_to)
+    .bind(at)
     .fetch_one(db)
     .await
 }

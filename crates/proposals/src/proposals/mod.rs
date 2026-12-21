@@ -850,16 +850,16 @@ async fn file(
     } else {
         ProposalStatus::Pending
     };
-    let row = db::insert_proposal(&state.db, session_id, &kind.kind(), status, &payload)
-        .await
-        .map_err(|e| e.to_string())?;
-    let row = match unreviewed {
-        Some(reason) => db::set_unreviewed(&state.db, row.id, reason)
-            .await
-            .map_err(|e| e.to_string())?
-            .unwrap_or(row),
-        None => row,
-    };
+    let row = db::insert_proposal_unreviewed(
+        &state.db,
+        session_id,
+        &kind.kind(),
+        status,
+        &payload,
+        unreviewed,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     if let Some(trace_parent) = &trace_parent
         && let Err(e) = db::set_proposal_trace(&state.db, row.id, trace_parent).await
     {
@@ -889,25 +889,11 @@ async fn file(
     };
     if let Err(e) = reviews::start(state, &row, &subject, None, carried.as_ref(), None).await {
         tracing::warn!(proposal = %row.id, error = %e, "starting a review");
-        let row = db::move_proposal(
-            &state.db,
-            row.id,
-            ProposalStatus::InReview,
-            ProposalStatus::Pending,
-            None,
-        )
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or("the proposal changed meanwhile")?;
         let reason = format!("the review couldn't start ({e})");
-        let row = match db::set_unreviewed(&state.db, row.id, &reason).await {
-            Ok(Some(marked)) => marked,
-            Ok(None) => row,
-            Err(e) => {
-                tracing::warn!(proposal = %row.id, error = %e, "saying why a proposal is unreviewed");
-                row
-            }
-        };
+        let row = db::hand_over_unreviewed(&state.db, row.id, &reason)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("the proposal changed meanwhile")?;
         state.hub.broadcast_proposal(&row.to_api());
         if !kind.outward() {
             settle(
