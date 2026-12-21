@@ -4830,6 +4830,7 @@ async fn a_change_to_what_the_session_waits_on_is_told_to_its_owners_uis() {
         decided_at: None,
         decided_by: None,
         review_session_id: None,
+        review_skipped: false,
         summary: None,
         version: None,
         progress: None,
