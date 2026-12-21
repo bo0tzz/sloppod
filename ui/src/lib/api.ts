@@ -812,6 +812,9 @@ export type Proposal = {
   version?: string;
   /** What carrying out an approved proposal waits on, while it does: when it said so, and about when it gives up. */
   progress?: { note: string; at?: string; until?: string };
+  /** Why it reached the user without the review it was to have (a round that stalled, a reviewer that couldn't run, a
+   * review that couldn't start); gone once a round starts again. */
+  unreviewed?: string;
 };
 
 /** A proposal on the dashboard, with its latest review round's verdict (ADR 24), absent while the round runs. */

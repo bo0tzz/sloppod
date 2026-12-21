@@ -972,6 +972,10 @@ pub mod api {
         /// What carrying out an approved proposal waits on, while it does; gone once it's carried out or failed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub progress: Option<ProposalProgress>,
+        /// Why it reached the user without the review it was to have: a round that stalled, a reviewer that couldn't
+        /// run, a review that couldn't start. Gone once a round starts again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub unreviewed: Option<String>,
     }
 
     /// What carrying out a proposal waits on.

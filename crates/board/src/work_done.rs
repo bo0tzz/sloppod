@@ -197,6 +197,7 @@ mod tests {
             review_session_id: None,
             review_skipped: false,
             progress: None,
+            unreviewed: None,
         }
     }
 

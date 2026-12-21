@@ -4282,6 +4282,221 @@ async fn session_storage_names_what_holds_each_parked_session_from_archiving(db:
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_proposal_says_why_it_is_unreviewed_until_a_round_starts_again(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let unreviewed = |row: &db::ProposalRow| row.to_api().unreviewed;
+    // Filed unreviewed, it says why from the start.
+    let filed = db::insert_proposal_unreviewed(
+        &db,
+        s,
+        "github.pr.create",
+        ProposalStatus::Pending,
+        &json!({}),
+        Some("no ChatGPT login"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unreviewed(&filed).as_deref(), Some("no ChatGPT login"));
+
+    let p = db::insert_proposal(
+        &db,
+        s,
+        "github.pr.create",
+        ProposalStatus::InReview,
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unreviewed(&p), None);
+    // Handed over with its reason in one write, and only from review.
+    let handed = db::send_on_unreviewed(&db, p.id, "the round took over 30 minutes")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(handed.status, ProposalStatus::Pending);
+    assert_eq!(
+        unreviewed(&handed).as_deref(),
+        Some("the round took over 30 minutes")
+    );
+    assert!(
+        db::send_on_unreviewed(&db, p.id, "again")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    db::start_review_round(&db, p.id, "aaa", None)
+        .await
+        .unwrap();
+    let again = db::get_proposal(&db, p.id).await.unwrap().unwrap();
+    assert_eq!(again.unreviewed, None);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_streak_of_stalled_review_rounds_is_counted_back_to_the_last_verdict(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let elsewhere = session(&db, "someone").await;
+    let proposal = |session| {
+        let db = db.clone();
+        async move {
+            db::insert_proposal(
+                &db,
+                session,
+                "github.pr.create",
+                ProposalStatus::InReview,
+                &json!({}),
+            )
+            .await
+            .unwrap()
+            .id
+        }
+    };
+    let verdict = |session, verdict: &'static str| {
+        let db = db.clone();
+        let proposal = proposal(session);
+        async move {
+            let p = proposal.await;
+            db::start_review_round(&db, p, "aaa", None).await.unwrap();
+            db::finish_review_round(&db, p, verdict, "Fine.", &json!([]), &json!([]))
+                .await
+                .unwrap();
+        }
+    };
+    // The streak this stall makes, looking at no more than 4.
+    let stall = |owner: &'static str, session| {
+        let db = db.clone();
+        let proposal = proposal(session);
+        async move {
+            let p = proposal.await;
+            let streak =
+                db::record_review_stall(&db, p, 1, owner, "the round took over 30 minutes", 4)
+                    .await
+                    .unwrap()
+                    .expect("kept");
+            // Kept once a round.
+            assert_eq!(
+                db::record_review_stall(&db, p, 1, owner, "again", 4)
+                    .await
+                    .unwrap(),
+                None
+            );
+            streak
+        }
+    };
+
+    verdict(s, "pass").await;
+    assert_eq!(stall("dev", s).await, 1);
+    assert_eq!(stall("dev", s).await, 2);
+    // Another owner's rounds are theirs.
+    assert_eq!(stall("someone", elsewhere).await, 1);
+    verdict(elsewhere, "pass").await;
+    // A third and a fourth at once: each counts the streak it makes, so one of them is the third.
+    let (a, b) = tokio::join!(tokio::spawn(stall("dev", s)), tokio::spawn(stall("dev", s)));
+    let mut made = [a.unwrap(), b.unwrap()];
+    made.sort();
+    assert_eq!(made, [3, 4]);
+    // Counted only as far as asked.
+    assert_eq!(stall("dev", s).await, 4);
+
+    // A verdict breaks it.
+    verdict(s, "changes").await;
+    assert_eq!(stall("dev", s).await, 1);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_refused_login_comes_off_a_grant_unless_it_is_the_last(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let (a, b) = (Uuid::now_v7().to_string(), Uuid::now_v7().to_string());
+    let id = db::grant(
+        &db,
+        s,
+        &sloppod_contracts::Grant::new("codex", json!({"credentials": [a, b]})),
+        None,
+    )
+    .await
+    .unwrap();
+    let accounts = || async {
+        db::session_grant(&db, s, id).await.unwrap().unwrap().params["credentials"].clone()
+    };
+    assert_eq!(
+        db::drop_grant_credential(&db, s, "codex", &a)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    assert_eq!(accounts().await, json!([b]));
+    // One it doesn't name, or the last one left, stays.
+    assert_eq!(
+        db::drop_grant_credential(&db, s, "codex", &a)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        db::drop_grant_credential(&db, s, "codex", &b)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(accounts().await, json!([b]));
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_highlight_the_runtime_repeats_is_said_once_until_seen(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let text = "Reviews can't run.";
+    let first = db::insert_highlight_once(&db, s, text).await.unwrap();
+    assert!(first.is_some());
+    assert!(
+        db::insert_highlight_once(&db, s, text)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db::insert_highlight_once(&db, s, "Something else.")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Nor on another of the owner's sessions; another owner hears it themselves.
+    let mine = session(&db, "dev").await;
+    assert!(
+        db::insert_highlight_once(&db, mine, text)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let theirs = session(&db, "someone").await;
+    assert!(
+        db::insert_highlight_once(&db, theirs, text)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // One on a session deleted since doesn't count: the user can't see it there.
+    let gone = session(&db, "gone").await;
+    let shown = db::insert_highlight_once(&db, gone, text).await.unwrap();
+    assert!(shown.is_some());
+    db::mark_deleted(&db, gone).await.unwrap();
+    let active = session(&db, "gone").await;
+    assert!(
+        db::insert_highlight_once(&db, active, text)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    db::mark_highlight_seen(&db, s, first.unwrap().id)
+        .await
+        .unwrap();
+    assert!(
+        db::insert_highlight_once(&db, s, text)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_proposal_is_marked_unreviewed_only_with_the_move_that_sends_it_on(db: PgPool) {
     let s = session(&db, "dev").await;
     let insert = |status| {
@@ -4338,7 +4553,7 @@ async fn a_proposal_is_marked_unreviewed_only_with_the_move_that_sends_it_on(db:
 
     // A stalled round sends it on marked, and only while it's in review.
     let in_review = insert(ProposalStatus::InReview).await;
-    let row = db::send_on_unreviewed(&db, in_review)
+    let row = db::send_on_unreviewed(&db, in_review, "the round took over 30 minutes")
         .await
         .unwrap()
         .unwrap();
@@ -4347,7 +4562,7 @@ async fn a_proposal_is_marked_unreviewed_only_with_the_move_that_sends_it_on(db:
         (ProposalStatus::Pending, true)
     );
     assert!(
-        db::send_on_unreviewed(&db, in_review)
+        db::send_on_unreviewed(&db, in_review, "the round took over 30 minutes")
             .await
             .unwrap()
             .is_none()
