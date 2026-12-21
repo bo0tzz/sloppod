@@ -684,7 +684,7 @@ pub(crate) fn listed(
     tools.push(tag_tool(REMOVE_TAG, "Take one of the user's tags off this session, e.g. when the work turned out not to be about it. Taking off one that carries instructions is a proposal the user decides."));
     tools.push(json!({
         "name": "request_review",
-        "description": "Ask for the next review round once your proposal is the version you mean: after a review asked for changes (to it, or to a branch from `request_code_review`) and you've met its findings by a fix, by narrowing the change or its claims, or by a reply; or after a push to a reviewed proposal waiting for the user, which holds it from them until you call this. It's re-pinned to your branch's new head. During a round, a pull request's `update` alone applies at once, and that round sends it back to you.",
+        "description": "Ask for the next review round once your proposal is the version you mean: after a review asked for changes (to it, or to a branch from `request_code_review`) and you've met its findings by a fix, by narrowing the change or its claims, or by a reply; or after a push to a reviewed proposal waiting for the user, which holds it from them until you call this. It's re-pinned to your branch's new head; after the last round it goes to the user unreviewed. During a round, a pull request's `update` alone applies at once, and that round sends it back to you.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1827,6 +1827,7 @@ mod tests {
             decided_at: Some("2026-12-04T21:00:00Z".into()),
             decided_by: Some("dev".into()),
             review_session_id: None,
+            review_skipped: false,
             summary: Some("Open a pull request on o/r".into()),
             version: None,
             progress: None,

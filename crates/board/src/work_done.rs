@@ -195,6 +195,7 @@ mod tests {
             decided_at: Some(at),
             decided_by: None,
             review_session_id: None,
+            review_skipped: false,
             progress: None,
             unreviewed: None,
         }

@@ -1731,7 +1731,7 @@ async function agentScript(session, turn, prompt) {
   const proposeId = randomUUID();
   tool({ toolCallId: proposeId, title: 'Propose pull request', kind: 'other', status: 'in_progress' });
   await step(2);
-  const proposal = createProposal(session, { draft: /propose a draft/i.test(prompt) });
+  const proposal = createProposal(session, { draft: /propose a draft/i.test(prompt), skipped: /past the review cap/i.test(prompt) });
   update(proposeId, {
     status: 'completed',
     content: [{ type: 'content', content: { type: 'text', text: `Proposal ${proposal.id} is pending review.` } }],
@@ -1805,7 +1805,7 @@ function actingAs(session, repo) {
   return grant ? { as: grant.params.as } : {};
 }
 
-function createProposal(session, { draft = false } = {}) {
+function createProposal(session, { draft = false, skipped = false } = {}) {
   const oldFile = `export class AcpConnection {\n  #timer: ReturnType<typeof setTimeout> | undefined;\n\n  connect() {\n    // …\n  }\n\n${OLD_SNIPPET}\n}\n`;
   const newFile = `const MAX_BACKOFF_MS = 10_000;\n\nexport class AcpConnection {\n  #timer: ReturnType<typeof setTimeout> | undefined;\n  #attempt = 0;\n\n  connect() {\n    // …\n  }\n\n${NEW_SNIPPET}\n}\n`;
   const testFile = `import { expect, test } from '@playwright/test';\n\ntest('reconnects after the socket drops', async ({ page }) => {\n  await page.goto('/');\n  await expect(page.getByTestId('reconnecting')).toBeHidden();\n});\n`;
@@ -1842,6 +1842,8 @@ function createProposal(session, { draft = false } = {}) {
     ],
   };
   if (session.data.review === 'required') addReview(proposal);
+  // Sent on after its last review round: no review covers this version (ADR 24).
+  if (skipped) proposal.review_skipped = true;
   proposals.set(id, proposal);
   broadcastProposal(proposal);
   applyStandingApproval(proposal);

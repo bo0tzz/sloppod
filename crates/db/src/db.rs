@@ -3066,6 +3066,8 @@ pub struct ProposalRow {
     pub review_session_id: Option<Uuid>,
     /// What carrying it out waits on, while it does.
     pub progress: Option<Value>,
+    /// Whether it waits for the user at a version no review covers (ADR 24).
+    pub review_skipped: bool,
     /// Why it reached its owner without the review it was to have, until a round starts again.
     pub unreviewed: Option<String>,
 }
@@ -3085,6 +3087,7 @@ impl ProposalRow {
             decided_at: self.decided_at.map(|d| d.to_rfc3339()),
             decided_by: self.decided_by.clone(),
             review_session_id: self.review_session_id,
+            review_skipped: self.review_skipped,
             summary: None,
             version: Some(proposal_version(&self.payload)),
             progress: self
@@ -3214,7 +3217,7 @@ pub async fn matching_standing_approval(
     .await
 }
 
-pub(crate) const PROPOSAL_COLUMNS: &str = "id, session_id, kind, status, payload, result, error, reason, created_at, decided_at, decided_by, review_session_id, progress, unreviewed";
+pub(crate) const PROPOSAL_COLUMNS: &str = "id, session_id, kind, status, payload, result, error, reason, created_at, decided_at, decided_by, review_session_id, progress, review_skipped, unreviewed";
 
 /// A new proposal, `pending` a human's review or `in_review` by a review session first (ADR 24).
 pub async fn insert_proposal(
@@ -4309,6 +4312,24 @@ pub async fn move_proposal(
     .await
 }
 
+/// Moves a proposal in review that won't get a verdict (its round stalled, or its review couldn't start) to `pending`, marked
+/// as no review covering it (ADR 24) and saying why (`reason`), in one write, so it's never pending unmarked or without
+/// the reason. `None` if it left review meanwhile.
+pub async fn send_on_unreviewed(
+    db: &PgPool,
+    id: Uuid,
+    reason: &str,
+) -> sqlx::Result<Option<ProposalRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "update proposals set status = 'pending', review_skipped = true, unreviewed = $2 \
+         where id = $1 and status = 'in_review' returning {PROPOSAL_COLUMNS}"
+    )))
+    .bind(id)
+    .bind(reason)
+    .fetch_optional(db)
+    .await
+}
+
 /// Replaces the payload of a proposal in review, if it's still `before` and its round has no verdict yet, and marks
 /// the round edited: an author's update during a round, which mustn't overwrite what the runtime pinned meanwhile, or
 /// slip in after a verdict for what it said before. `None` if it's no longer in review, its round has a verdict, or
@@ -4442,6 +4463,16 @@ pub async fn set_review_session(db: &PgPool, proposal: Uuid, session: Uuid) -> s
     sqlx::query("update proposals set review_session_id = $2 where id = $1")
         .bind(proposal)
         .bind(session)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Marks whether a proposal waits for the user at a version no review covers (ADR 24).
+pub async fn set_review_skipped(db: &PgPool, proposal: Uuid, skipped: bool) -> sqlx::Result<()> {
+    sqlx::query("update proposals set review_skipped = $2 where id = $1")
+        .bind(proposal)
+        .bind(skipped)
         .execute(db)
         .await?;
     Ok(())
@@ -4855,6 +4886,21 @@ where
     F: FnOnce(ProposalRow) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<Option<(ProposalStatus, Value, T)>>>,
 {
+    follow_while_undecided_marking(db, id, false, work).await
+}
+
+/// As [`follow_while_undecided`], and with `unreviewed`, a move to `pending` also marks it as no review covering it
+/// (ADR 24), in the same write: an author's version sent on after the last review round.
+pub async fn follow_while_undecided_marking<T, F, Fut>(
+    db: &PgPool,
+    id: Uuid,
+    unreviewed: bool,
+    work: F,
+) -> anyhow::Result<Option<(ProposalRow, ProposalStatus, T)>>
+where
+    F: FnOnce(ProposalRow) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<(ProposalStatus, Value, T)>>>,
+{
     let mut tx = db.begin().await?;
     let row: Option<ProposalRow> = sqlx::query_as(AssertSqlSafe(format!(
         "select {PROPOSAL_COLUMNS} from proposals where id = $1 and status in ('pending', 'changes_requested') \
@@ -4871,11 +4917,13 @@ where
         return Ok(None);
     };
     let moved: ProposalRow = sqlx::query_as(AssertSqlSafe(format!(
-        "update proposals set status = $2, payload = $3 where id = $1 returning {PROPOSAL_COLUMNS}"
+        "update proposals set status = $2, payload = $3, \
+         review_skipped = review_skipped or ($4 and $2 = 'pending') where id = $1 returning {PROPOSAL_COLUMNS}"
     )))
     .bind(id)
     .bind(to.as_str())
     .bind(&payload)
+    .bind(unreviewed)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -5133,23 +5181,6 @@ pub async fn start_review_round(
     .bind(head_sha)
     .bind(replies)
     .fetch_one(db)
-    .await
-}
-
-/// Moves a proposal still in review to `pending`, unreviewed, saying why in the same write, so it never waits for its
-/// owner without the reason; `None` if it left review meanwhile.
-pub async fn hand_over_unreviewed(
-    db: &PgPool,
-    proposal: Uuid,
-    reason: &str,
-) -> sqlx::Result<Option<ProposalRow>> {
-    sqlx::query_as(AssertSqlSafe(format!(
-        "update proposals set status = 'pending', unreviewed = $2 where id = $1 and status = 'in_review' \
-         returning {PROPOSAL_COLUMNS}"
-    )))
-    .bind(proposal)
-    .bind(reason)
-    .fetch_optional(db)
     .await
 }
 

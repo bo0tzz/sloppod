@@ -1383,6 +1383,29 @@ test('shows the review a proposal went through on request', async ({ page }) => 
   await expect(page.getByRole('navigation', { name: 'Sessions' }).getByText('Review:')).toHaveCount(0);
 });
 
+test('a proposal no review covers says so above its review', async ({ page }) => {
+  const id = await createSession(page, 'Propose a reviewed PR past the review cap for sloppod');
+  const put = await page.request.put(`/api/v1/sessions/${id}/review`, { data: { review: 'required' } });
+  expect(put.status()).toBe(200);
+  await finishTurn(page);
+  await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByTestId('review-skipped')).toContainText('No review covers this version');
+  // The earlier rounds are still there, below it.
+  await expect(dialog.getByTestId('review-history')).toBeVisible();
+});
+
+test('a reviewed proposal has no warning that it went unreviewed', async ({ page }) => {
+  const id = await createSession(page, 'Propose a reviewed PR for sloppod');
+  const put = await page.request.put(`/api/v1/sessions/${id}/review`, { data: { review: 'required' } });
+  expect(put.status()).toBe(200);
+  await finishTurn(page);
+  await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByTestId('review-history')).toBeVisible();
+  await expect(dialog.getByTestId('review-skipped')).toHaveCount(0);
+});
+
 test('an open proposal follows a decision made elsewhere', async ({ page }) => {
   const id = await createSession(page, 'Propose something for sloppod I will approve elsewhere');
   await finishTurn(page);

@@ -497,6 +497,14 @@
           <Alert color="secondary" size="small" title="Rejected">{shown.reason || 'No reason given.'}</Alert>
         {/if}
 
+        {#if shown.review_skipped && shown.status === 'pending'}
+          <div data-testid="review-skipped">
+            <Alert color="warning" size="small" title="Not reviewed">
+            No review covers this version: its review ended after its last round, or a round got no verdict. Any review
+            below is of an earlier version, or didn't finish.
+            </Alert>
+          </div>
+        {/if}
         {#if shown.review_session_id}
           <ReviewHistory proposalId={shown.id} reviewSessionId={shown.review_session_id} />
         {/if}

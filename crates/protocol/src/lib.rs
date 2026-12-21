@@ -958,6 +958,10 @@ pub mod api {
         /// The session reviewing it, or that did (ADR 24).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub review_session_id: Option<Uuid>,
+        /// It waits for the user at a version no review covers: sent on after the last review round, or after a round
+        /// that got no verdict (ADR 24). The rounds shown are of an earlier version, or unfinished.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub review_skipped: bool,
         /// What it does, in a line: its kind's own summary, for a UI that doesn't know the kind.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub summary: Option<String>,
