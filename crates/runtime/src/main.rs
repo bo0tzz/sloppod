@@ -27,6 +27,7 @@ mod peers;
 #[cfg(test)]
 mod peers_tests;
 mod previews;
+mod publications;
 mod reconcile;
 mod replicas;
 mod secrets;
@@ -177,13 +178,21 @@ async fn main() -> anyhow::Result<()> {
     );
     sloppod_base::kube_access::watch_levels(&kube_access, &kube);
     sloppod_base::kube_access::watch_namespaces(&kube_access, &kube);
-    let proposals = proposals::builtin(
+    let mut proposals = proposals::builtin(
         &db,
         &credentials,
         &pushes,
         crate::grants::reserved_hosts(policies.hosts(), &config.cluster_domain),
         kube_access.clone(),
     );
+    proposals.register(Arc::new(publications::Publish::new(
+        publications::Publications::new(
+            db.clone(),
+            blobs.clone(),
+            credentials.clone(),
+            config.publish_quota,
+        ),
+    )));
 
     let mut agents = adapter::Agents::default();
     agents.register(Arc::new(adapter::ClaudeCode));
@@ -594,7 +603,19 @@ async fn main() -> anyhow::Result<()> {
         jobs::Job::ShownCopies,
         Duration::from_secs(3600),
         |state, _lease| async move {
-            match shown::Shown::of(&state).sweep().await {
+            let published = match publications::Publications::of(&state).sweep().await {
+                Ok(removed) => {
+                    if removed > 0 {
+                        tracing::info!(removed, "swept published files' snapshots nothing needs");
+                    }
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "sweeping published files' snapshots");
+                    false
+                }
+            };
+            let shown = match shown::Shown::of(&state).sweep().await {
                 Ok(removed) => {
                     if removed > 0 {
                         tracing::info!(removed, "swept shown files' copies whose record has gone");
@@ -605,7 +626,8 @@ async fn main() -> anyhow::Result<()> {
                     tracing::warn!(error = %e, "sweeping shown files' copies");
                     false
                 }
-            }
+            };
+            shown && published
         },
     );
 
@@ -694,6 +716,10 @@ async fn main() -> anyhow::Result<()> {
             traces::requests::layer,
         ))
         .route(webhooks::PATH, post(webhooks::receive))
+        .route(
+            &format!("{}/{{token}}/{{name}}", publications::PREFIX),
+            get(publications::serve),
+        )
         .route(oauth::CLIENT_PATH, get(oauth::client_document))
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(ready))

@@ -65,6 +65,44 @@ const shownBytes = new Map();
 const shownDeleted = new Set();
 /** The ports sessions showed (`show_user {port}`, ADR 34), by id. */
 const shownPorts = new Map();
+// Shown files published at public links (ADR 34, 2026-12-21), by id, and the snapshots' bytes, by snapshot id.
+const publications = new Map();
+const snapshots = new Map();
+
+/** Freezes a shown file as a snapshot, as the runtime does when publishing is proposed or done. */
+function freezeShown(file) {
+  const id = randomUUID();
+  snapshots.set(id, { bytes: shownBytes.get(file.id), type: file.content_type, name: file.name });
+  return id;
+}
+
+/** Publishes a snapshot of a shown file: at its live link, or a new one. */
+function publishSnapshot(file, snapshot, expiresAt) {
+  const live = [...publications.values()].find((p) => p.shown_id === file.id && !p.revoked_at);
+  if (live) return Object.assign(live, { snapshot, updated_at: now() });
+  const id = randomUUID();
+  const publication = {
+    id,
+    session_id: file.session_id,
+    shown_id: file.id,
+    name: file.name,
+    url: `/public/${randomUUID().replaceAll('-', '')}/${encodeURIComponent(file.name)}`,
+    content_type: file.content_type,
+    size: file.size,
+    created_at: now(),
+    updated_at: now(),
+    ...(expiresAt ? { expires_at: expiresAt } : {}),
+    snapshot,
+  };
+  publications.set(id, publication);
+  return publication;
+}
+
+const publicPublication = ({ snapshot: _snapshot, ...publication }) => publication;
+const withPublication = (shown) => {
+  const live = [...publications.values()].find((p) => p.shown_id === shown.id && !p.revoked_at);
+  return live ? { ...shown, publication: publicPublication(live) } : shown;
+};
 /** Set by `/_mock/previews?off=1`: the deployment has no preview domain, so ports and the pane don't open. */
 let previewsOff = false;
 /** Sessions' waits (`wait_for`, #72) by id; `/_mock/wait` sets one, as the agent would. */
@@ -1075,6 +1113,7 @@ async function agentScript(session, turn, prompt) {
       tool({ toolCallId: retractId, title: 'mcp__sloppod__retract_shown', kind: 'other', status: 'pending', rawInput: { id: last.id, reason } });
       await step(1);
       Object.assign(last, { retracted_at: now(), retraction_reason: reason, kept: false });
+      for (const p of publications.values()) if (p.shown_id === last.id) p.revoked_at ??= now();
       update(retractId, { status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Retracted.' } }] });
       await say('I took that file back.');
       return;
@@ -1458,6 +1497,34 @@ async function agentScript(session, turn, prompt) {
     proposals.set(proposal.id, proposal);
     broadcastProposal(proposal);
     await say("I've proposed a **release** skill.");
+    return;
+  }
+
+  // `Publish: <path>` shows the file and proposes publishing it (`show_user {path, publish: true}`).
+  if (/^publish:/i.test(prompt)) {
+    const path = prompt.replace(/^publish:\s*/i, '').trim();
+    await step(1);
+    const id = randomUUID();
+    tool({ toolCallId: id, title: 'mcp__sloppod__show_user', kind: 'other', status: 'pending', rawInput: { path, publish: true } });
+    await step(1);
+    const file = createShown(session, path);
+    const live = [...publications.values()].find((p) => p.shown_id === file.id && !p.revoked_at);
+    const proposal = {
+      id: randomUUID(),
+      session_id: session.data.id,
+      kind: 'sloppod.shown.publish',
+      status: 'pending',
+      payload: { shown: file.id, snapshot: freezeShown(file), name: file.name, content_type: file.content_type, size: file.size, update: live !== undefined },
+      summary: `publishing ${file.name} at a public link`,
+      created_at: now(),
+    };
+    proposals.set(proposal.id, proposal);
+    update(id, {
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: `Shown (shown ${file.id}). It's a card in the chat. Proposal ${proposal.id} created to publish it at a public link.` } }],
+    });
+    broadcastProposal(proposal);
+    await say("I've shown the file and proposed publishing it.");
     return;
   }
 
@@ -2780,6 +2847,29 @@ async function handleApi(req, res, url) {
   }
   if (parts[0] === 'spend' && parts.length === 1 && method === 'GET') return json(res, 200, spend);
   if (parts[0] === 'standing-approvals') return handleStandingApprovals(req, res, parts);
+  if (parts[0] === 'publications') {
+    if (parts.length === 1 && method === 'GET') {
+      const list = [...publications.values()].sort((a, b) => b.created_at.localeCompare(a.created_at));
+      return json(res, 200, list.map((p) => publicPublication(p.revoked_at ? { ...p, url: '' } : p)));
+    }
+    if (parts.length === 3 && parts[1] === 'snapshots' && method === 'GET') {
+      const snapshot = snapshots.get(parts[2]);
+      if (!snapshot) return json(res, 404, { error: { code: 'not_found', message: 'no such snapshot' } });
+      res.writeHead(200, {
+        'content-type': snapshot.type,
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox",
+      });
+      return res.end(snapshot.bytes);
+    }
+    if (parts.length === 2 && method === 'DELETE') {
+      const publication = publications.get(parts[1]);
+      if (!publication) return json(res, 404, { error: { code: 'not_found', message: 'no such publication' } });
+      publication.revoked_at ??= now();
+      res.writeHead(204);
+      return res.end();
+    }
+  }
   if (parts[0] === 'kube' && parts.length === 1 && method === 'GET') return json(res, 200, KUBE);
   if (parts[0] === 'kube' && parts[1] === 'check' && method === 'POST') {
     const { params: _, ...checked } = checkKube(await readBody(req));
@@ -3028,7 +3118,14 @@ async function handleApi(req, res, url) {
     }
     if (parts.length === 3 && parts[2] === 'shown' && method === 'GET') {
       const mine = [...shownFiles.values(), ...shownPorts.values()].filter((f) => f.session_id === session.data.id);
-      return json(res, 200, mine.sort((a, b) => a.created_at.localeCompare(b.created_at)));
+      return json(res, 200, mine.sort((a, b) => a.created_at.localeCompare(b.created_at)).map(withPublication));
+    }
+    if (parts.length === 5 && parts[2] === 'shown' && parts[4] === 'publish' && method === 'POST') {
+      const file = shownFiles.get(parts[3]);
+      if (!file || file.session_id !== session.data.id) return json(res, 400, { error: { code: 'invalid', message: 'no such shown file in this session' } });
+      if (file.retracted_at) return json(res, 400, { error: { code: 'invalid', message: "it's retracted" } });
+      const body = await readBody(req);
+      return json(res, 200, publicPublication(publishSnapshot(file, freezeShown(file), body.expires_at)));
     }
     if (parts.length === 3 && parts[2] === 'previews' && method === 'POST') {
       if (previewsOff) return json(res, 409, { error: { code: 'conflict', message: 'previews are off: the deployment has no preview domain' } });
@@ -3318,6 +3415,10 @@ async function handleApi(req, res, url) {
     if (parts.length === 2 && method === 'GET') {
       if (proposalDetailDelay) await sleep(proposalDetailDelay);
       if (proposal.kind === 'sloppod.skill.save') return json(res, 200, { ...proposal, ...proposedSkillDetail(proposal.payload) });
+      if (proposal.kind === 'sloppod.shown.publish') {
+        const live = [...publications.values()].find((p) => p.shown_id === proposal.payload.shown && !p.revoked_at);
+        return json(res, 200, { ...proposal, previous_snapshot: live?.snapshot ?? null });
+      }
       if (proposal.kind !== 'sloppod.repo.act_as_owner') return json(res, 200, proposal);
       // As the runtime's detail: the tokens the user can pick from.
       const tokens = credentials
@@ -3684,6 +3785,13 @@ function approve(proposal, body, decidedBy) {
       notice = `Your skill proposal was approved: ${proposal.result.message}`;
       ack = 'Thanks, the skill is yours now.';
     }
+  } else if (proposal.kind === 'sloppod.shown.publish') {
+    const file = shownFiles.get(proposal.payload.shown);
+    const publication = publishSnapshot(file, proposal.payload.snapshot, body.expires_at);
+    proposal.status = 'executed';
+    proposal.result = { message: `${file.name} is published at a public link (publication ${publication.id}).`, publication: publication.id };
+    notice = `Your proposal was approved and done. ${proposal.result.message}`;
+    ack = 'Thanks, it is published.';
   } else if (proposal.kind === 'sloppod.tag.create') {
     proposal.status = 'executed';
     const message = session ? createTagOnSession(session, proposal.payload.name) : '';

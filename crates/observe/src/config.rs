@@ -192,6 +192,22 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_PUBLIC_URL", value_parser = public_url)]
     pub public_url: Option<String>,
 
+    /// Where published files' public links point (ADR 34, 2026-12-21), `https`, when `/public/` is routed on another
+    /// host than `SLOPPOD_PUBLIC_URL`'s, e.g. on an external gateway. Unset, links are on `SLOPPOD_PUBLIC_URL`, or
+    /// without either, on the UI's own origin, which the UI fills in.
+    #[arg(long, env = "SLOPPOD_PUBLISH_URL", value_parser = public_url)]
+    pub publish_url: Option<String>,
+
+    /// The most an owner's published files' snapshots may hold together, a Kubernetes quantity like `500Mi`: a proposal
+    /// to publish above it is refused.
+    #[arg(
+        long,
+        env = "SLOPPOD_PUBLISH_QUOTA",
+        default_value = "500Mi",
+        value_parser = quantity
+    )]
+    pub publish_quota: u64,
+
     /// What an authorization server's consent screen calls sloppod: the client ID metadata document's `client_name`.
     #[arg(long, env = "SLOPPOD_OAUTH_CLIENT_NAME", default_value = "sloppod")]
     pub oauth_client_name: String,

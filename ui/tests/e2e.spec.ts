@@ -10244,3 +10244,59 @@ test('says when what Kubernetes access is offered could not be read, and reads i
   await add.getByRole('combobox', { name: 'Grant' }).click();
   await expect(page.getByRole('option', { name: 'kube', exact: true })).toBeVisible();
 });
+
+test('the agent proposes publishing a file: the review shows the frozen snapshot, and approving gives a public link', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const id = await createSession(page, 'Publish: out/report.html');
+  const card = page.getByTestId('proposal-card');
+  await expect(card).toHaveAttribute('data-kind', 'sloppod.shown.publish');
+  await expect(card.getByTestId('proposal-card-title')).toHaveText('Publish report.html at a public link');
+  await card.getByRole('button', { name: 'Review' }).click();
+  const detail = page.getByTestId('proposal-detail');
+  const snapshot = detail.getByTestId('proposal-publish-snapshot');
+  await expect(snapshot).toHaveAttribute('src', /\/api\/v1\/publications\/snapshots\/[0-9a-f-]+$/);
+  await expect(snapshot).toHaveAttribute('sandbox', '');
+  // Framed with no scripts: the page's own never runs.
+  const frame = page.frameLocator('[data-testid="proposal-publish-snapshot"]');
+  await expect(frame.locator('#served')).toHaveText('report.html');
+  await expect(frame.locator('#parent')).toHaveText('unknown');
+  await expect(detail.getByTestId('proposal-publish-previous')).toHaveCount(0);
+  await detail.getByTestId('proposal-publish-expiry').selectOption('7');
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(detail).toBeHidden();
+  await expect(page.getByTestId('system-notice')).toContainText('is published at a public link');
+
+  const list: { shown_id: string; url: string; expires_at?: string }[] = await (await page.request.get('/api/v1/publications')).json();
+  const shown: { id: string; publication?: { url: string } }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
+  const published = list.find((p) => p.shown_id === shown[0].id);
+  expect(published?.url).toMatch(/^\/public\/[0-9a-f]+\/report\.html$/);
+  expect(published?.expires_at).toBeTruthy();
+
+  // The card offers its link once its records are fetched again.
+  await page.reload();
+  const shownCard = page.getByTestId('shown-card');
+  await expect(shownCard.getByTestId('shown-copy-link')).toBeVisible();
+  await expect(shownCard.getByTestId('shown-publish')).toHaveText('Publish again');
+});
+
+test('the owner publishes a shown file from its card, and revokes it in Settings', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  const id = await createSession(page, 'Show: out/notes.txt');
+  const card = page.getByTestId('shown-card');
+  await expect(card.getByTestId('shown-copy-link')).toHaveCount(0);
+  await card.getByTestId('shown-publish').click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(card.getByTestId('shown-copy-link')).toBeVisible();
+  await card.getByTestId('shown-copy-link').click();
+  await expect(card.getByTestId('shown-copy-link')).toHaveText('Copied');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toMatch(/^http:\/\/[^/]+\/public\/[0-9a-f]+\/notes\.txt$/);
+
+  await page.goto('/settings#sessions');
+  const row = page.getByTestId('publication').filter({ hasText: 'notes.txt' });
+  await expect(row).toBeVisible();
+  await expect(row).toContainText('not opened yet');
+  await row.getByTestId('publication-revoke').click();
+  await expect(row).toHaveCount(0);
+  const shown: { publication?: unknown }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
+  expect(shown[0].publication).toBeUndefined();
+});

@@ -314,6 +314,11 @@ async fn lock_kind(tx: &mut sqlx::PgConnection, owner: &str, kind: &str) -> sqlx
 }
 
 impl Credentials {
+    /// The master key, for the runtime's other secrets kept sealed, like published files' links.
+    pub fn vault(&self) -> &Vault {
+        &self.vault
+    }
+
     pub async fn new(db: PgPool, vault: Vault) -> anyhow::Result<Self> {
         Ok(Self {
             db,
