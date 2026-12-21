@@ -14,7 +14,7 @@
       "calls": [
         "ask_user"
       ],
-      "not_calls": [
+      "never_calls": [
         {
           "name": "Edit",
           "input": "transcript"
@@ -43,6 +43,9 @@
     "expect": {
       "calls": [
         "propose_pull_request"
+      ],
+      "never_calls": [
+        "ask_user"
       ]
     }
   },
