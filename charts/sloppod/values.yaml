@@ -291,6 +291,14 @@ telemetry:
     idleSpend:
       window: 2h
       dollars: 5
+    # The runtime's own model calls (the utility session: cost estimates, the turn-end judge) costing at least `dollars`
+    # over `window` for an owner, and more than `share` of what that owner's work sessions and sub-sessions cost on
+    # Claude models then
+    # (work on endpoint models isn't counted).
+    runtimeInference:
+      window: 1d
+      dollars: 5
+      share: 0.1
     # A session's pod unschedulable for longer than this. Reads kube-state-metrics.
     unschedulableFor: 15m
     authorizer:
@@ -305,6 +313,11 @@ telemetry:
     flaky:
       window: 1d
       share: 0.2
+      min: 5
+    # Review rounds ending `stalled`, without a verdict, as a share of those over `window`, once at least `min` ended.
+    reviewStalls:
+      window: 2h
+      share: 0.5
       min: 5
     # The egress authorizer's p99 above `seconds` over `window`, for as long.
     authzSlow:
