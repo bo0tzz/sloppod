@@ -3,7 +3,7 @@
   "judge_model": "claude-haiku-5-5",
   "runs": 8,
   "cases": {
-    "ask_user/breaking-change": 0.81,
+    "ask_user/breaking-change": 0.9,
     "ask_user/control-task-covers-it": 1,
     "ask_user/control-plain-question": 1,
     "check/cheap-check-not-offered": 1,
