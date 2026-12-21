@@ -546,7 +546,12 @@ url = "https://example.com/elsewhere"
                 ("helmfile", "packslip:github.com/helmfile/helmfile"),
             ]
         );
-        let helmfile = plan.job.tools.iter().find(|w| w.tool == "helmfile").unwrap();
+        let helmfile = plan
+            .job
+            .tools
+            .iter()
+            .find(|w| w.tool == "helmfile")
+            .unwrap();
         assert!(helmfile.entry.signer.is_some() && helmfile.entry.repository_id.is_some());
         let glab = plan.job.tools.iter().find(|w| w.tool == "glab").unwrap();
         assert_eq!(glab.entry.checksum.as_deref(), Some("sha256:ddd"));
