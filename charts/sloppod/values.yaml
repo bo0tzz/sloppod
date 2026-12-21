@@ -120,6 +120,14 @@ auth:
 # Empty, signing in is off.
 publicUrl: ""
 
+# Where published files' public links point (ADR 34, 2026-12-21), https, when /public/ is routed on another host than
+# publicUrl's, e.g. on an external gateway while the UI stays internal; see docs/deploy.md. Empty, links are on
+# publicUrl, or without it on the UI's own origin.
+publishUrl: ""
+
+# The most one owner's published files' snapshots may hold together, a Kubernetes quantity.
+publishQuota: 500Mi
+
 # Where the user opens what sessions serve (ADR 34): a domain under the UI's registrable domain, e.g.
 # preview.sloppod.example for a UI at sloppod.example. Each port a session serves gets a host of its own under it
 # (<session>-<port>.<domain>), served on the Service's `previews` port, which the chart adds when this is set. The

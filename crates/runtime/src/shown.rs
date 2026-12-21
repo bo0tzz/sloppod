@@ -279,6 +279,16 @@ impl Shown {
         path: &str,
         title: Option<&str>,
     ) -> Result<String, String> {
+        Ok(self.show_file(session, path, title).await?.1)
+    }
+
+    /// [`Self::show`], with the record's id.
+    pub async fn show_file(
+        &self,
+        session: &db::SessionRow,
+        path: &str,
+        title: Option<&str>,
+    ) -> Result<(Uuid, String), String> {
         let path = crate::streams::named_file(session, path).map_err(|e| e.to_string())?;
         let existing = records::current(&self.db, session.id, &path)
             .await
@@ -319,7 +329,7 @@ impl Shown {
                 " It's a card in the chat that the user can open or download; nothing waits on it.",
             );
         }
-        Ok(answer)
+        Ok((record.id, answer))
     }
 
     /// `retract_shown {id, reason}`: only one of the session's own records.
@@ -338,10 +348,23 @@ impl Shown {
             .map_err(internal)?
             .ok_or("no such shown item of yours")?;
         self.drop_copy(session, id).await;
+        let revoked = crate::publications::revoke(
+            &self.db,
+            self.blobs.as_ref(),
+            sloppod_db::publications::Which::OfShown(id),
+        )
+        .await
+        .map_err(internal)?;
         if !newly {
             return Err("it's retracted already".into());
         }
-        Ok("Retracted: its card stays in the chat, muted, with your reason, and the file can't be opened from it. Showing the path again makes a new card.".into())
+        let link = match revoked {
+            0 => "",
+            _ => " Its public link is revoked too.",
+        };
+        Ok(format!(
+            "Retracted: its card stays in the chat, muted, with your reason, and the file can't be opened from it.{link} Showing the path again makes a new card."
+        ))
     }
 
     /// The owner's list of a session's shown files alone, for the tests of files.
@@ -456,6 +479,61 @@ impl Shown {
             ));
         }
         Ok(served)
+    }
+
+    /// A session's shown file whole, to publish (ADR 34, 2026-12-21): read live while the pod is up, its copy while
+    /// it's down; never one over [`MAX_COPY`]. The record, its type and its bytes.
+    pub async fn frozen(
+        &self,
+        session: Uuid,
+        id: Uuid,
+    ) -> Result<(ShownFile, String, Bytes), String> {
+        let record = records::get(&self.db, session, id)
+            .await
+            .map_err(internal)?
+            .ok_or("no such shown file in this session; a port can't be published")?;
+        if record.retracted_at.is_some() {
+            return Err("it's retracted".into());
+        }
+        let too_large = || {
+            format!(
+                "it's over {} MB, larger than a published file may be",
+                self.limits.copy / (1024 * 1024)
+            )
+        };
+        match self.refresh(session, id, &record.path, Some(&record)).await {
+            Ok(Fresh::Whole { read, bytes }) => {
+                if !records::read(&self.db, id, Some(&read))
+                    .await
+                    .map_err(internal)?
+                {
+                    self.drop_copy(session, id).await;
+                    return Err("it's retracted".into());
+                }
+                self.trim(session).await;
+                Ok((record, read.content_type, bytes))
+            }
+            Ok(Fresh::Unchanged(bytes)) => {
+                let ty = record.content_type.clone();
+                Ok((record, ty, bytes))
+            }
+            Ok(Fresh::Large { .. }) => Err(too_large()),
+            Err(Unread::Failed(why)) => Err(why),
+            Err(Unread::Down(why)) => {
+                if record.size as u64 > self.limits.copy {
+                    return Err(too_large());
+                }
+                match record.kept {
+                    true => self.copy(session, id).await,
+                    false => None,
+                }
+                .map(|bytes| {
+                    let ty = record.content_type.clone();
+                    (record, ty, bytes)
+                })
+                .ok_or(format!("couldn't read it, and no copy is kept: {why}"))
+            }
+        }
     }
 
     /// Reads a record's file from the pod, writing its copy when it changed, or confirming the copy when it didn't.
@@ -651,6 +729,7 @@ pub fn to_api(record: &ShownFile) -> api::ShownFile {
         retracted_at: record.retracted_at.map(|t| t.to_rfc3339()),
         retraction_reason: record.retraction_reason.clone(),
         gone: record.gone_at.is_some(),
+        publication: None,
     }
 }
 
@@ -722,7 +801,7 @@ pub fn respond_with(served: Served, serve: Serve, policy: &str) -> Response {
 }
 
 /// `attachment; filename*=UTF-8''<name>`, the name percent-encoded, with an ASCII fallback.
-fn attachment(name: &str) -> String {
+pub fn attachment(name: &str) -> String {
     const SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
         .remove(b'.')
         .remove(b'-')
@@ -749,7 +828,10 @@ pub async fn list_api(
     User(user): User,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<api::Shown>>, ApiError> {
-    Ok(Json(Shown::of(&state).list_all(&user, id).await?))
+    let mut all = Shown::of(&state).list_all(&user, id).await?;
+    let live = sloppod_db::publications::live_of_session(&state.db, id).await?;
+    crate::publications::attach(&state, &mut all, &live);
+    Ok(Json(all))
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -20,6 +20,7 @@ pub mod notices;
 pub mod outbox;
 pub mod owners;
 pub mod previews;
+pub mod publications;
 pub mod pushes;
 pub mod replicas;
 pub mod secrets;

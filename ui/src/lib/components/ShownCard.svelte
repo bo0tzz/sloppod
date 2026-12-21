@@ -1,9 +1,9 @@
 <script lang="ts">
-  import { Icon, ModalBody } from '@immich/ui';
-  import { mdiDownload, mdiFileOutline, mdiImageOutline, mdiLanConnect, mdiOpenInApp } from '@mdi/js';
-  import type { Shown } from '#lib/api.ts';
+  import { Icon, ModalBody, modalManager } from '@immich/ui';
+  import { mdiDownload, mdiEarth, mdiFileOutline, mdiImageOutline, mdiLanConnect, mdiOpenInApp } from '@mdi/js';
+  import { api, type Publication, type Shown } from '#lib/api.ts';
   import { bytes, clockTime } from '#lib/format.ts';
-  import { INLINE_TYPES, isPort, shownUrl, type PaneTarget } from '#lib/shown.ts';
+  import { INLINE_TYPES, isPort, publicLink, shownUrl, type PaneTarget } from '#lib/shown.ts';
   import Dialog from './Dialog.svelte';
 
   /**
@@ -12,6 +12,7 @@
    * downloaded, and with previews on (`onOpen`), open in the pane beside the chat. A port is a card that opens it there.
    * While the session isn't running, or the file is gone from its workspace, what's served of it is the copy kept from the
    * last read, so the card says when that was. A retracted one stays, muted, with the agent's reason, and offers nothing to open.
+   * The owner can publish a file at a public link from here, as it is now, and copy the link of one that's published.
    */
   let { shown, copy = false, onOpen }: { shown: Shown; copy?: boolean; onOpen?: (target: PaneTarget) => void } = $props();
 
@@ -33,6 +34,42 @@
   $effect(() => {
     if (retracted || liveOnly) open = false;
   });
+
+  /** What publishing from this card made, until the records are fetched again. */
+  let publishedHere = $state<Publication | null>(null);
+  const publication = $derived(file?.publication ?? (publishedHere?.shown_id === file?.id ? publishedHere : null) ?? null);
+  let publishing = $state(false);
+  let publishError = $state<string | null>(null);
+  let copied = $state(false);
+
+  async function publish() {
+    if (!file) return;
+    const again = publication !== null;
+    const confirmed = await modalManager.showDialog({
+      title: again ? 'Publish it again?' : 'Publish at a public link?',
+      prompt: again
+        ? 'Its public link will serve the file as it is now.'
+        : 'Anyone with the link can open the file as it is now, without signing in, until you revoke it in Settings.',
+      confirmText: again ? 'Publish again' : 'Publish',
+    });
+    if (confirmed !== true) return;
+    publishing = true;
+    publishError = null;
+    try {
+      publishedHere = await api.publishShown(file.session_id, file.id);
+    } catch (error) {
+      publishError = error instanceof Error ? error.message : String(error);
+    } finally {
+      publishing = false;
+    }
+  }
+
+  async function copyLink() {
+    if (!publication) return;
+    await navigator.clipboard.writeText(publicLink(publication));
+    copied = true;
+    setTimeout(() => (copied = false), 2000);
+  }
 
   function openImage() {
     if (onOpen && file) onOpen({ kind: 'file', file });
@@ -117,7 +154,26 @@
         <Icon icon={mdiDownload} size="1.1em" aria-hidden />
         Download
       </a>
+      {#if publication}
+        <button type="button" class="text-primary flex items-center gap-1 text-sm" onclick={copyLink} data-testid="shown-copy-link">
+          <Icon icon={mdiEarth} size="1.1em" aria-hidden />
+          {copied ? 'Copied' : 'Copy public link'}
+        </button>
+      {/if}
+      <button
+        type="button"
+        class="text-primary flex items-center gap-1 text-sm"
+        onclick={publish}
+        disabled={publishing}
+        data-testid="shown-publish"
+      >
+        {#if !publication}<Icon icon={mdiEarth} size="1.1em" aria-hidden />{/if}
+        {publication ? 'Publish again' : 'Publish'}
+      </button>
     </div>
+    {#if publishError}
+      <p class="text-danger text-sm" data-testid="shown-publish-error">{publishError}</p>
+    {/if}
   {/if}
 </div>
 

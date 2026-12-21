@@ -204,6 +204,12 @@ spec:
             - name: SLOPPOD_PUBLIC_URL
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.publishUrl }}
+            - name: SLOPPOD_PUBLISH_URL
+              value: {{ . | quote }}
+            {{- end }}
+            - name: SLOPPOD_PUBLISH_QUOTA
+              value: {{ .Values.publishQuota | quote }}
             - name: SLOPPOD_OAUTH_CLIENT_NAME
               value: {{ .Values.oauth.clientName | quote }}
             {{- with .Values.auth.allowedOrigins }}

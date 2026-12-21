@@ -8,6 +8,7 @@ import {
   mdiClockOutline,
   mdiCloseCircle,
   mdiConsole,
+  mdiEarth,
   mdiDeleteOutline,
   mdiFileDocumentOutline,
   mdiFileMoveOutline,
@@ -144,6 +145,7 @@ export const proposalKinds: Record<string, { title: string; plural: string; exec
   'sloppod.session.tag': { title: 'Tag', plural: 'Tags', executed: 'Tagged' },
   'sloppod.session.untag': { title: 'Untag', plural: 'Untags', executed: 'Untagged' },
   'sloppod.tag.create': { title: 'New tag', plural: 'New tags', executed: 'Created' },
+  'sloppod.shown.publish': { title: 'Publish a file', plural: 'Publications', executed: 'Published' },
 };
 
 export function proposalStatus(proposal: Proposal): { label: string; color: Color } {
@@ -347,6 +349,15 @@ export function proposalSummary(
         detail: payloadText(payload.instructions) || undefined,
         icon: mdiTagOutline,
         approve: 'Remove tag',
+      };
+    case 'sloppod.shown.publish':
+      return {
+        label: payload.update ? 'Publish again' : 'Publish',
+        title: payload.update
+          ? `Publish ${payloadText(payload.name)} again at its public link`
+          : `Publish ${payloadText(payload.name)} at a public link`,
+        icon: mdiEarth,
+        approve: payload.update ? 'Publish again' : 'Publish',
       };
     default:
       // A kind this UI doesn't know yet reads by the runtime's own summary of it.

@@ -38,6 +38,16 @@ impl BlobKey {
         Self(format!("shown/{session}"))
     }
 
+    /// The bytes a publication of a shown file froze (ADR 34, 2026-12-21): apart from the session's copies.
+    pub fn published(snapshot: Uuid) -> Self {
+        Self(format!("published/{snapshot}"))
+    }
+
+    /// Every publication's snapshot, to sweep those nothing needs.
+    pub fn published_all() -> Self {
+        Self("published".to_owned())
+    }
+
     /// A file uploaded to a session, until its supervisor has written it to the pod (ADR 17).
     pub fn upload(upload: Uuid) -> Self {
         Self(format!("uploads/{upload}"))
