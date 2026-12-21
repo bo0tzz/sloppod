@@ -413,6 +413,8 @@ Each change is kept once in the database, so it's told once across replicas: as 
 The dashboard lists the owner's refused credentials under Needs you (`rejected`, below), and Settings marks each, with a link from one to the other.
 A session that starts with a refused account on its grant says so in a warning notice (`An account was refused`), and `list_grants` says so for its accounts.
 What a provider refused, or took, counts only for the secret it was sent (a credential given a new secret or refreshed since isn't marked by it), and the account a failed turn is about is the one attached to the session's requests as it failed.
+A failed turn or a Claude usage report within 5 minutes after its account was given a new secret counts for neither secret, since it can't be told which one the request carried (`config.replaced_at`).
+The hourly GitHub token read keeps the standing it found in the same transaction as the reach, under its job's lease.
 A Claude account or ChatGPT login is signed in to again by giving it a new secret in place (`PUT /credentials/{id}/secret`), checked as one added would be, so the grants naming it keep it; a ChatGPT login's waits for a refresh going on with the old one.
 Other kinds get `400` and are replaced by adding another: a GitHub token's reach is read and trusted for the token it was read with (ADR 29), and an `oauth` sign-in is renewed by signing in to its server again.
 

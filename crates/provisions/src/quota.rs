@@ -215,6 +215,9 @@ pub async fn seen(
         .used_as_of(&session, CLAUDE, attached)
         .await
     {
+        Ok(Some(credential)) if crate::credentials::replaced_since(&credential, at) => {
+            record(state, None, credential.id, &credential.owner, observation).await
+        }
         Ok(Some(credential)) => {
             // Anthropic answered with the account's limits, so it takes the account.
             state
@@ -301,18 +304,20 @@ async fn read_chatgpt_of(
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
     )
     .then(|| format!("ChatGPT refused the login when reading its limits ({status})"));
-    if let Some(sent) = sent.filter(|_| holds)
-        && (refused.is_some() || status.is_success())
-    {
-        state
-            .credentials
-            .keep_standing(login.id, sent, refused.as_deref())
-            .await;
-    }
+    let sent = sent.filter(|_| holds);
     if let Some(why) = refused {
+        if let Some(sent) = sent {
+            state
+                .credentials
+                .keep_standing(login.id, sent, Some(&why))
+                .await;
+        }
         anyhow::bail!(why);
     }
     let usage: Value = response.error_for_status()?.json().await?;
+    if let Some(sent) = sent {
+        state.credentials.keep_standing(login.id, sent, None).await;
+    }
     match from_codex(&usage, at) {
         // A replica that lost the job while the request was out keeps nothing: the lease is checked where it's kept.
         Ok(Some(observation)) => record(state, lease, login.id, &login.owner, observation).await,

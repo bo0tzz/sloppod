@@ -59,6 +59,8 @@ pub async fn turn_failed(state: &AppState, session: Uuid, error: &str, at: DateT
         .owned(&row.owner, &kind, &attached.to_string())
         .await
     {
+        // Given a new secret around then: the refusal may be the old one's.
+        Ok(Some(used)) if crate::credentials::replaced_since(&used, at) => {}
         Ok(Some(used)) => {
             state
                 .credentials
