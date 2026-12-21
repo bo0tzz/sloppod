@@ -767,8 +767,71 @@
       "id": 19,
       "gridPos": {
         "h": 6,
-        "w": 24,
+        "w": 12,
         "x": 0,
+        "y": 30
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "The runtime's own inference by model",
+      "description": "What the runtime's own model calls cost (the utility session: work items' cost estimates, the turn-end judge), by model, a day at a time. Before #917 the cost estimates alone ran to about $10 a day, whatever the work spent.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "interval": "1d",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.model) ((sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=\"utility\", sloppod.temporality=\"delta\"}[$__interval]) or sum_over_time(claude_code.token.usage{sloppod.model=~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=\"utility\", sloppod.temporality=\"delta\"}[$__interval]) * on (sloppod.model, type) group_left () max by (sloppod.model, type) (last_over_time(sloppod.endpoint.price[1d]))))",
+          "refId": "A",
+          "legendFormat": "{{sloppod.model}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "min": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "lineWidth": 1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "barAlignment": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "sum"
+          ],
+          "sortBy": "Total",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 30,
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
         "y": 30
       }
     },

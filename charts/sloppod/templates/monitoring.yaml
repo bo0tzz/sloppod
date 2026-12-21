@@ -104,6 +104,26 @@ spec:
           annotations:
             summary: >-
               Session {{`{{ $labels.session }}`}} ({{`{{ $labels.owner }}`}}) spent ${{`{{ $value | printf "%.2f" }}`}} in {{ .idleSpend.window }} without a commit
+        {{- /* Defaulted here too, for --reuse-values. */}}
+        {{- $inference := .runtimeInference | default dict }}
+        {{- $infWindow := $inference.window | default "1d" }}
+        {{- $infSpent := printf `sum by (sloppod.session.owner) (sum_over_time(claude_code.cost.usage{sloppod.session.kind="utility", sloppod.model!~"endpoint:.*", sloppod.temporality="delta"}[%s]))` $infWindow }}
+        {{- $workSpent := printf `sum by (sloppod.session.owner) (sum_over_time(claude_code.cost.usage{sloppod.session.kind=~"work|sub-session", sloppod.model!~"endpoint:.*", sloppod.temporality="delta"}[%s]))` $infWindow }}
+        # The runtime's own model calls (cost estimates, the turn-end judge) spending more than they should beside the work
+        # they serve: before #917 the cost estimates re-asked every open item several times a day, about $10 a day,
+        # even on days the work spent $2.
+        - alert: SloppodRuntimeInferenceSpend
+          expr: |-
+            label_move(
+              {{ $infSpent }} >= {{ $inference.dollars | default 5 }}
+                unless on (sloppod.session.owner) {{ $workSpent }} * {{ $inference.share | default 0.1 }} > on (sloppod.session.owner) {{ $infSpent }},
+              "sloppod.session.owner", "owner"
+            )
+          labels:
+            severity: info
+          annotations:
+            summary: >-
+              The runtime's own model calls for {{`{{ $labels.owner }}`}} cost ${{`{{ $value | printf "%.2f" }}`}} over {{ $infWindow }}, more than {{ mulf ($inference.share | default 0.1) 100 }}% of what their sessions' work cost
         - alert: SloppodPodUnschedulable
           expr: |-
             max by (namespace, pod) (kube_pod_status_unschedulable{namespace="{{ $.Release.Namespace }}", pod=~"sloppod-[0-9a-f]{8}-[0-9a-f-]{27}"}) == 1
