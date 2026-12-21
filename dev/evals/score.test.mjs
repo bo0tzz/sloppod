@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { baselineRefusal, judgeReply, reviewReply, scoreAgent, scoreReview } from './score.mjs';
+import { judgeReply, reviewReply, scoreAgent, scoreReview } from './score.mjs';
 
 test('an expected call passes a run, ending without one fails it, and the step limit leaves it undecided', () => {
   const expect = { calls: ['ask_user'] };
@@ -50,12 +50,6 @@ test("a judgement's reply is read as the runtime reads it", () => {
   });
   assert.throws(() => judgeReply(output('Sure! Here you go.')));
   assert.throws(() => judgeReply(JSON.stringify({ is_error: true, result: 'rate limited' })));
-});
-
-test("a run with failed requests or only some cases doesn't save a baseline", () => {
-  assert.equal(baselineRefusal({ only: undefined, errors: 0 }), null);
-  assert.match(baselineRefusal({ only: undefined, errors: 3 }), /3 runs failed/);
-  assert.match(baselineRefusal({ only: 'judge/', errors: 0 }), /--only/);
 });
 
 test('an expected call given with its input passes only on a call whose input matches', () => {

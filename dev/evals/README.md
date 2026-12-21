@@ -8,12 +8,26 @@ What they run on:
 - **Agent cases** run as a session's agent runs: Claude Code itself (`agent.mjs`), in stream-json mode as the adapter runs it, with the session prompt appended to its system prompt, so on the same account as the judge cases and with no API key. sloppod's tools are served by a stand-in MCP server (`sloppod-mcp.mjs`), and Claude Code's own tools (`Bash`, `Read`, `Edit`, `Write`) are played by a PreToolUse hook (`simulate.mjs`) that has another model answer each call and points the call at that answer, so nothing in the real workspace runs or changes.
 
 ```sh
-mise run evals                        # every case, 5 runs each, on claude-haiku-5-5
-mise run evals -- --only highlight/   # the cases whose id contains this
+mise run evals                        # the cases whose inputs changed, 5 runs each, on claude-haiku-5-5
+mise run evals -- --all               # every case, e.g. on a new release of Claude Code or the model
+mise run evals -- --only highlight/   # of those, the cases whose id contains this
 mise run evals -- --runs 10 --verbose # more runs, with every run's calls and reply
 mise run evals -- --model claude-sonnet-5-5
-mise run evals -- --save-baseline     # store these pass rates as the baseline
+mise run evals -- --save-baseline     # store the pass rates of the cases that ran as their baseline
 ```
+
+## Which cases run
+
+A full run is long (each agent case takes up to 8 replies, with a second model answering each simulated call), so by default a run runs only the cases whose inputs changed since their baseline. Each case's entry in `baseline.json` keeps its pass rate, how many runs it was saved from, and a hash of its inputs (`baseline.mjs`):
+
+- a judge case's rendered judge prompt; a review case's rendered round prompt and the reviewer's instructions; an agent case's session prompt (the one without a repository for `"repository": false`), every tool's text and the notice it ends with, if it has one;
+- the case's own JSON;
+- the models: the case's `model`, `--model`, `--sim-model` and the judge's;
+- the eval code that runs and scores it (`agent.mjs`, `baseline.mjs`, `run.mjs`, `score.mjs`, `simulate.mjs`, `sloppod-mcp.mjs`).
+
+Every agent case gets the whole session prompt and every tool, so a change to any of them runs every agent case: picking cases by the tool they're about would hide the knock-on regressions a run is there to catch. A judge or review case runs only when its own prompt changes. A case with no baseline entry (a new one) always runs. The report says how many cases it skipped as unchanged. What the hashes can't see (a new release of Claude Code, a model changing behind the same name) takes `--all`; `--only` filters either selection.
+
+`--save-baseline` writes the entries of the cases that ran and keeps every other entry as it is, so a run of one new case, or of `--only`, saves just those. `--save-hashes` runs nothing: it stores each case's current hash and keeps its rate, for a change to the eval code known to leave the results as they were (a comment, a refactor). It's how the hashes were first seeded; don't use it to skip a run a change to the texts needs.
 
 `dev/evals/evals.sh` first renders the live texts from the runtime's code (`writes_the_texts_for_the_evals` in `crates/runtime/src/evals.rs`, an ignored test, so it reaches the crate's private parts) into `target/eval-texts.json`, then `run.mjs` runs each case on them. The texts are what a fully granted work session gets, not on autopilot. The judge's prompt is rendered for each judge case from its message and what's in flight. A review case's round prompt is rendered from its `review`: the first round's, or with `previous` (the last round's `head_sha` and `findings`) and the author's `replies`, the second's.
 
@@ -29,7 +43,7 @@ A new case reproduces a mistake an agent really made, and fails on the texts fro
 
 ## Reading the report
 
-Each line is a case's pass rate, its baseline in `baseline.json`, and the case. A case more than 0.2 below its baseline is marked `WORSE`, and the run exits 1. A few runs on a small model are noisy: run it again, or with `--runs 10`, before trusting a drop. A pull request that changes the session prompt, a tool's description, the judge's prompt or the reviewer's puts its report in its description. If the change improves a case, or adds cases, it updates the baseline with `--save-baseline` in the same pull request. A run where any request failed doesn't save one.
+Each line is a case's pass rate, its baseline in `baseline.json`, and the case. It's printed as soon as the case's runs finish, with the runs that failed under it, so a run cut short keeps what it printed; at the end the lines come again in the cases' order. A case more than 0.2 below its baseline is marked `WORSE`, and the run exits 1. A few runs on a small model are noisy: run it again, or with `--runs 10`, before trusting a drop. A pull request that changes the session prompt, a tool's description, the judge's prompt or the reviewer's puts its report in its description. If the change improves a case, or adds cases, it updates the baseline with `--save-baseline` in the same pull request, which saves only the cases that ran. A run where any request failed doesn't save one.
 
 Agent cases run in Claude Code, so they get its system prompt and tools as a session does, but not all of a session: no user instructions, repository instructions, memory, skills or plugins, the tools are fewer and simulated, and a hook of the eval's own decides which tools run. What a case shows is how the texts steer a model, not how a session behaves end to end.
 

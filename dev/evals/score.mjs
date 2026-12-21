@@ -48,14 +48,6 @@ export function judgeReply(output) {
   return JSON.parse(text.trim());
 }
 
-// What a run of rates writes as the baseline, or why it doesn't: a run that failed to reach the model says nothing
-// about the texts, and would replace a case's score with an outage.
-export function baselineRefusal({ only, errors }) {
-  if (only) return "it needs every case: don't pass --only";
-  if (errors) return `${errors} runs failed to reach the model`;
-  return null;
-}
-
 // A review case's run, from the arguments its reviewer would give `submit_review`: with `expect.raises`, it passes if
 // a finding whose title or explanation matches `matching` (a regular expression) has one of the severities `at`; with
 // `expect.not_raises`, if none does. Findings it reports again from the last round count as well as new ones. With
