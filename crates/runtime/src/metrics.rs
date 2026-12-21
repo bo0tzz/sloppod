@@ -344,6 +344,18 @@ fn register_paces(meter: &Meter, held: Held) {
         "1",
         |p| p.need,
     );
+    gauge(
+        "sloppod.autopilot.fit.per_dollar",
+        "How much of the five-hour window a dollar an autopilot run's account's sessions spend takes, by its last pass's fit",
+        "1/USD",
+        |p| p.per_dollar,
+    );
+    gauge(
+        "sloppod.autopilot.fit.baseline",
+        "How much of the five-hour window an hour an autopilot run's account's use outside sloppod takes, by its last pass's fit",
+        "1/h",
+        |p| p.baseline,
+    );
 }
 
 fn pace_attributes(run: Uuid, paced: &crate::autopilot::pace::Paced) -> Vec<KeyValue> {
@@ -952,6 +964,8 @@ pub(crate) mod tests {
         assert_eq!(of_run("sloppod.autopilot.others"), [0.03]);
         assert_eq!(of_run("sloppod.autopilot.target"), [3.0]);
         assert_eq!(of_run("sloppod.autopilot.need"), [0.05]);
+        assert_eq!(of_run("sloppod.autopilot.fit.per_dollar"), [0.01]);
+        assert_eq!(of_run("sloppod.autopilot.fit.baseline"), [0.02]);
     }
 
     #[test]

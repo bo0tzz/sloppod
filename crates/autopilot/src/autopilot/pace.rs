@@ -511,6 +511,10 @@ pub struct Pace {
     pub target: Option<i64>,
     /// How much of the window a session takes to see it through ([`Measure::need`]).
     pub need: Option<f64>,
+    /// The account's fit the pass went by ([`Fit`]): five-hour utilization per dollar its sessions spend, and per hour
+    /// its use outside sloppod takes, once fitted.
+    pub per_dollar: Option<f64>,
+    pub baseline: Option<f64>,
     /// Whether the window running now is the run's last.
     pub last_window: bool,
     /// Why it starts nothing now, when it doesn't.
@@ -594,6 +598,8 @@ pub fn decide(
         others: measure.others,
         target,
         need: measure.need,
+        per_dollar: measure.basis.fit.map(|(_, fit)| fit.per_dollar),
+        baseline: measure.basis.fit.map(|(_, fit)| fit.baseline),
         last_window,
         waiting,
         waiting_for,
@@ -625,6 +631,8 @@ struct Kept {
     others: Option<f64>,
     target: Option<i64>,
     need: Option<f64>,
+    per_dollar: Option<f64>,
+    baseline: Option<f64>,
     last_window: bool,
     waiting: Option<String>,
 }
@@ -641,6 +649,8 @@ impl From<Kept> for Pace {
             others: kept.others,
             target: kept.target,
             need: kept.need,
+            per_dollar: kept.per_dollar,
+            baseline: kept.baseline,
             last_window: kept.last_window,
             waiting: kept.waiting,
             waiting_for: None,
@@ -757,6 +767,8 @@ impl Pass {
                 others: None,
                 target: None,
                 need: None,
+                per_dollar: None,
+                baseline: None,
                 last_window: false,
                 waiting: Some(why),
                 waiting_for: Some("unmeasurable"),
