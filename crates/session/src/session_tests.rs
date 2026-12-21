@@ -9066,3 +9066,31 @@ async fn a_sweep_on_another_replica_cant_undo_a_wake(db: sqlx::PgPool) {
     assert_eq!(late, None);
     assert_eq!(*enforcer.0.lock().unwrap(), ["remove", "apply"]);
 }
+
+/// A Stop made before the link that takes over a running turn (as when the session was handed here) cancels that turn
+/// once it's taken over, and answers what the turn waits on as cancelled, as a Stop with the agent here does.
+#[tokio::test]
+async fn a_stop_made_before_a_turn_is_taken_over_answers_its_permission_requests() {
+    let turn = json!({"jsonrpc": "2.0", "id": 7, "method": "session/prompt",
+        "params": {"sessionId": "agent-session"}});
+    let permission = json!({"jsonrpc": "2.0", "id": "p-1", "method": "session/request_permission", "params": {
+        "sessionId": "agent-session", "toolCall": {"toolCallId": "t1"},
+        "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
+    }});
+    let mut h = Harness::starting().await;
+    h.hub.cancel(h.id, "a test").await;
+    let mut running = running(vec![turn]);
+    running.waiting = vec![permission];
+    h.hub.adopt_agent(h.id, &h.agent, running).await;
+
+    let (mut cancelled, mut answered) = (false, false);
+    while !cancelled || !answered {
+        let message = h.next().await;
+        if message["method"] == "session/cancel" {
+            cancelled = true;
+        } else if message["id"] == "p-1" {
+            assert_eq!(message["result"]["outcome"]["outcome"], "cancelled");
+            answered = true;
+        }
+    }
+}

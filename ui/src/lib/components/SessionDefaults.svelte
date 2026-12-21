@@ -68,7 +68,7 @@
 <section class="flex flex-col gap-3" data-testid="session-defaults" aria-labelledby="session-defaults-title">
   <div class="flex flex-col gap-1">
     <Heading tag="h2" size="tiny" id="session-defaults-title">Defaults for new sessions</Heading>
-    <Text color="muted" size="small">Sessions run without permission prompts; their sandbox and grants bound what they can do.</Text>
+    <Text color="muted" size="small">Sessions skip routine permission prompts, though the agent can still ask to confirm some actions; their sandbox and grants bound what they can do.</Text>
   </div>
 
   {#if loadError}
