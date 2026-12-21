@@ -413,7 +413,9 @@ Each change is kept once in the database, so it's told once across replicas: as 
 The dashboard lists the owner's refused credentials under Needs you (`rejected`, below), and Settings marks each, with a link from one to the other.
 The dashboard's link (`/settings?replace={id}#credential-{id}`) opens the credential's form for a new secret in Settings, and every credential there has a "Replace" action for one.
 A session that starts with a refused account on its grant says so in a warning notice (`An account was refused`), and `list_grants` says so for its accounts.
-What a provider refused, or took, counts only for the secret it was sent (a credential given a new secret or refreshed since isn't marked by it), and the account a failed turn is about is the one attached to the session's requests as it failed.
+The runtime's own checks (a ChatGPT refresh or usage read, a GitHub token's reach read) count only for the exact secret they sent: a credential given a new secret or refreshed since isn't marked or cleared by them.
+What a session's agent reports (a failed turn, a Claude usage report) is about the account attached to the session's requests as it came, with the secret it has then, since the runtime doesn't keep which secret each request carried; so one that comes within 5 minutes after the account was given a new secret (`config.replaced_at`) counts for neither, even when it was the new secret's, and the account's standing waits for the next report or check.
+The hourly GitHub token read keeps the standing it found in the same transaction as the reach, under its job's lease.
 Any credential but an `oauth` sign-in is signed in to again by giving it a new secret in place (`PUT /credentials/{id}/secret`), so the grants naming it, its default and what's known of its limits stay with it.
 The new secret is checked as one added would be, with the credential's config (what's derived from the secret read again); a ChatGPT login's waits for a refresh going on with the old one.
 A GitHub token's reach is read again with the new token, which must be the same GitHub user's (`400` otherwise): the grants naming it chose to act as that user (ADR 29).

@@ -166,6 +166,54 @@ pub fn rejected(row: &CredentialRow) -> Option<Rejected> {
     serde_json::from_value(row.config.get(REJECTED)?.clone()).ok()
 }
 
+/// Keeps that a credential's provider refused it (`refused`, why) or took it, while it still has `checked`, the sealed
+/// secret the provider was sent: the row and what's kept now, if that changed. Told by [`Credentials::tell`] once it's
+/// committed.
+async fn set_standing(
+    db: impl sqlx::PgExecutor<'_>,
+    id: Uuid,
+    checked: &[u8],
+    refused: Option<&str>,
+) -> sqlx::Result<Option<(CredentialRow, Option<Rejected>)>> {
+    let Some(reason) = refused else {
+        let row: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "update credentials set config = config - '{REJECTED}' \
+             where id = $1 and secret = $2 and config ? '{REJECTED}' returning {COLUMNS}"
+        )))
+        .bind(id)
+        .bind(checked)
+        .fetch_optional(db)
+        .await?;
+        return Ok(row.map(|row| (row, None)));
+    };
+    let rejected = Rejected {
+        at: Utc::now().to_rfc3339(),
+        reason: reason.chars().take(500).collect(),
+    };
+    let row: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "update credentials set config = config || jsonb_build_object('{REJECTED}', $2::jsonb) \
+         where id = $1 and secret = $3 and kind <> '{OAUTH}' and config->'{REJECTED}' is null returning {COLUMNS}"
+    )))
+    .bind(id)
+    .bind(serde_json::to_value(&rejected).expect("serializes"))
+    .bind(checked)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|row| (row, Some(rejected))))
+}
+
+/// Where a model account's config keeps when it was last given a new secret in place.
+const REPLACED_AT: &str = "replaced_at";
+
+/// Whether a model account was given a new secret in place around `at` or since, within the time a request sent then
+/// with its old secret could still be answering: what a session's agent says of its requests then can't be told apart
+/// for the two secrets, so it counts for neither.
+pub fn replaced_since(row: &CredentialRow, at: DateTime<Utc>) -> bool {
+    row.config(REPLACED_AT)
+        .and_then(|replaced| DateTime::parse_from_rfc3339(replaced).ok())
+        .is_some_and(|replaced| replaced.with_timezone(&Utc) > at - chrono::TimeDelta::minutes(5))
+}
+
 /// A credential that its provider came to refuse, or that works again (`rejected: None`), as one replica saw it
 /// change: the change is made once in the database, so it's told once across replicas.
 #[derive(Debug, Clone)]
@@ -428,45 +476,32 @@ impl Credentials {
     /// last worked is the one told ([`Self::standing`]). Only while it still has `checked`, the (sealed) secret the
     /// provider refused: one replaced or refreshed since isn't the one refused. Says whether it was news.
     pub async fn reject(&self, id: Uuid, checked: &[u8], reason: &str) -> sqlx::Result<bool> {
-        let reason: String = reason.chars().take(500).collect();
-        let rejected = Rejected {
-            at: Utc::now().to_rfc3339(),
-            reason,
+        let changed = set_standing(&self.db, id, checked, Some(reason)).await?;
+        Ok(self.tell(changed))
+    }
+
+    /// Tells of a change [`set_standing`] made, once it's committed. Says whether there was one.
+    fn tell(&self, changed: Option<(CredentialRow, Option<Rejected>)>) -> bool {
+        let Some((row, rejected)) = changed else {
+            return false;
         };
-        let row: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "update credentials set config = config || jsonb_build_object('{REJECTED}', $2::jsonb) \
-             where id = $1 and secret = $3 and kind <> '{OAUTH}' and config->'{REJECTED}' is null returning {COLUMNS}"
-        )))
-        .bind(id)
-        .bind(serde_json::to_value(&rejected).expect("serializes"))
-        .bind(checked)
-        .fetch_optional(&self.db)
-        .await?;
-        let Some(row) = row else {
-            return Ok(false);
-        };
-        tracing::warn!(owner = %row.owner, credential = %row.id, kind = %row.kind, reason = %rejected.reason, "a credential's provider refused it; it needs signing in again");
-        self.announce(&row, Some(rejected));
-        Ok(true)
+        match &rejected {
+            Some(rejected) => {
+                tracing::warn!(owner = %row.owner, credential = %row.id, kind = %row.kind, reason = %rejected.reason, "a credential's provider refused it; it needs signing in again")
+            }
+            None => {
+                tracing::info!(owner = %row.owner, credential = %row.id, kind = %row.kind, "a credential its provider refused works again")
+            }
+        }
+        self.announce(&row, rejected);
+        true
     }
 
     /// Keeps that a credential worked with `checked`, the (sealed) secret the provider took, clearing a refusal kept
     /// of it. Says whether there was one.
     pub async fn accept(&self, id: Uuid, checked: &[u8]) -> sqlx::Result<bool> {
-        let row: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "update credentials set config = config - '{REJECTED}' \
-             where id = $1 and secret = $2 and config ? '{REJECTED}' returning {COLUMNS}"
-        )))
-        .bind(id)
-        .bind(checked)
-        .fetch_optional(&self.db)
-        .await?;
-        let Some(row) = row else {
-            return Ok(false);
-        };
-        tracing::info!(owner = %row.owner, credential = %row.id, kind = %row.kind, "a credential its provider refused works again");
-        self.announce(&row, None);
-        Ok(true)
+        let changed = set_standing(&self.db, id, checked, None).await?;
+        Ok(self.tell(changed))
     }
 
     /// [`Self::reject`] or [`Self::accept`], by whether the provider refused it, logging a failure to keep it.
@@ -599,7 +634,7 @@ impl Credentials {
             config,
             secret: secret.to_owned(),
         };
-        let (stored_config, mut secret) = match self.checked(&new).await? {
+        let (mut stored_config, mut secret) = match self.checked(&new).await? {
             Ok(checked) => checked,
             Err(why) => return Ok(Some(Err(why.into()))),
         };
@@ -640,6 +675,7 @@ impl Credentials {
                 }
             }
         }
+        stored_config[REPLACED_AT] = Value::from(Utc::now().to_rfc3339());
         let sealed = self.vault.encrypt(secret.as_bytes())?;
         // Not while a refresh is out with the old login, whose answer it would store over this one.
         let _refreshing = sloppod_base::locks::LOCKS
@@ -1373,22 +1409,27 @@ impl Credentials {
             return Ok(None);
         };
         let secret = self.vault.decrypt_string(&row.secret)?;
-        let config = match self.inspect_user_token(&secret).await? {
-            Ok(config) => config,
-            Err(why) => {
-                self.keep_standing(id, &row.secret, Some(&why.0)).await;
-                return Ok(Some(Err(why)));
-            }
-        };
-        self.keep_standing(id, &row.secret, None).await;
+        let inspected = self.inspect_user_token(&secret).await?;
+        // What GitHub said is kept, its standing with it, only while the replica still holds the job.
         let mut tx = self.db.begin().await?;
         if let Some(lease) = lease
             && !lease.fence(&mut tx).await?
         {
             return Ok(None);
         }
+        let refused = inspected.as_ref().err().map(|why| why.0.as_str());
+        let changed = set_standing(&mut *tx, id, &row.secret, refused).await?;
+        let config = match inspected {
+            Ok(config) => config,
+            Err(why) => {
+                tx.commit().await?;
+                self.tell(changed);
+                return Ok(Some(Err(why)));
+            }
+        };
         let updated: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "update credentials set config = $3 where id = $1 and owner = $2 and kind = $4 and secret = $5 returning {COLUMNS}"
+            "update credentials set config = $3 where id = $1 and owner = $2 and kind = $4 and secret = $5 \
+             returning {COLUMNS}"
         )))
         .bind(id)
         .bind(owner)
@@ -1398,6 +1439,7 @@ impl Credentials {
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
+        self.tell(changed);
         // Given a new token meanwhile (`replace_secret`), whose reach was read with it: what this read was of the old one.
         if updated.is_none() {
             return Ok(self.github_user(owner, &id.to_string()).await?.map(Ok));
@@ -2315,7 +2357,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(credentials.reveal(&replaced).unwrap(), "new-key");
-        assert_eq!(replaced.config, endpoint.config);
+        assert_eq!(
+            (&replaced.config["url"], &replaced.config["models"]),
+            (&endpoint.config["url"], &endpoint.config["models"])
+        );
 
         // A GitHub App keeps its app_id, and its new key has to parse.
         let app = Uuid::now_v7();
@@ -2423,6 +2468,13 @@ mod tests {
         assert_eq!(replaced.id, account.id);
         assert!(rejected(&replaced).is_none());
         assert_eq!(credentials.reveal(&replaced).unwrap(), "sk-new");
+        // What a session says of its requests around a replacement counts for neither secret.
+        assert!(replaced_since(&replaced, Utc::now()));
+        assert!(!replaced_since(
+            &replaced,
+            Utc::now() + chrono::TimeDelta::minutes(6)
+        ));
+        assert!(!replaced_since(&account, Utc::now()));
         // A refusal of the old secret that comes after doesn't mark the new one.
         assert!(
             !credentials
