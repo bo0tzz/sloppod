@@ -822,6 +822,7 @@ async fn main() -> anyhow::Result<()> {
     let mut sessions = tokio::spawn(closing::serve(sessions_listener, sessions, closed));
     let previewing = config.preview_domain.is_some();
     let mut runs_stopped = true;
+    let mut close_by = tokio::time::Instant::now() + closing::CLOSE;
     // A server that ends before the close has failed; the replica exits rather than serving without it.
     tokio::select! {
         result = &mut http => anyhow::bail!("the HTTP server stopped: {:?}", result?),
@@ -829,11 +830,15 @@ async fn main() -> anyhow::Result<()> {
         result = &mut previews, if previewing => anyhow::bail!("the previews' server stopped: {:?}", result?),
         result = &mut authz => anyhow::bail!("the authorizer stopped: {:?}", result?),
         () = peer_link => {}
-        stopped = stopping(&state, embedding.clone()) => runs_stopped = stopped,
+        (stopped, signalled) = stopping(&state, embedding.clone()) => {
+            runs_stopped = stopped;
+            close_by = closing::close_by(signalled);
+        }
     }
-    // Bounded, so the rest of the stop fits in the pod's grace period; what's still open after it is cut.
+    // Waited for within a bound, so the rest of the stop fits in the pod's grace period; what's still open then goes on
+    // until the process exits.
     close.close();
-    if tokio::time::timeout(closing::CLOSE, async {
+    if tokio::time::timeout_at(close_by, async {
         let _ = tokio::join!(&mut http, &mut sessions, &mut previews, &mut authz);
     })
     .await
@@ -841,7 +846,7 @@ async fn main() -> anyhow::Result<()> {
     {
         // Envoy's access log streams don't end by themselves, so this is the usual case with any open.
         tracing::info!(
-            "connections still open after the servers closed; they're cut as the replica exits"
+            "connections still open after the servers closed; they go on until the replica exits"
         );
     }
     // The heartbeat stops first, or it would write the row again after it was deleted.
@@ -952,14 +957,14 @@ async fn stop_embedding(embedding: &Embedding) {
 /// Waits for the runtime to be told to stop, then lets model answers in flight finish (#461): a deploy would otherwise
 /// cut every one of them. The agents try a cut answer again, but that costs the tokens already spent on it. New ones
 /// are refused meanwhile, and the agents try those again against the next runtime.
-async fn stopping(state: &AppState, embedding: Embedding) -> bool {
+async fn stopping(state: &AppState, embedding: Embedding) -> (bool, tokio::time::Instant) {
     let mut terminate = match tokio::signal::unix::signal(
         tokio::signal::unix::SignalKind::terminate(),
     ) {
         Ok(signal) => signal,
         Err(e) => {
             tracing::warn!(error = %e, "listening for SIGTERM; a stop won't wait for model answers");
-            return std::future::pending::<bool>().await;
+            return std::future::pending().await;
         }
     };
     tokio::select! {
@@ -1065,7 +1070,7 @@ async fn stopping(state: &AppState, embedding: Embedding) -> bool {
     let stopped = handoff.await.unwrap_or(false);
     // The proxies in front may still send it requests until its endpoint's removal reaches them.
     tokio::time::sleep_until(signalled + closing::LINGER).await;
-    stopped
+    (stopped, signalled)
 }
 
 /// How long nothing needs a session before the hub drops its live state (ADR 38).
