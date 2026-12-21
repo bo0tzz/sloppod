@@ -125,6 +125,14 @@ impl Gated {
     }
 }
 
+/// What a command run in the pod fails with once the link has gone.
+const GONE: &str = "the session's pod disconnected";
+
+/// Something for the agent refused unsent, because this link was redirected as its replica hands the session off
+/// (ADR 38): it's the next owner's to send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Redirected;
+
 /// JSON-RPC to the agent, carried over the supervisor link.
 pub struct AgentConn {
     tx: Gated,
@@ -561,14 +569,28 @@ impl AgentConn {
         input: String,
         timeout: Duration,
     ) -> Result<String, String> {
-        const GONE: &str = "the session's pod disconnected";
+        self.try_run(command, env, input, timeout)
+            .await
+            .unwrap_or_else(|Redirected| Err(GONE.to_owned()))
+    }
+
+    /// [`AgentConn::run`], telling apart a command refused unsent because the link was redirected ([`Redirected`]):
+    /// that one never reached the pod, so it can run at the session's next owner. One sent and then cut off by the link
+    /// going fails as disconnected, since it may have run.
+    pub async fn try_run(
+        &self,
+        command: Vec<String>,
+        env: Vec<(String, String)>,
+        input: String,
+        timeout: Duration,
+    ) -> Result<Result<String, String>, Redirected> {
         let id = self.next_run.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
             // Under the lock `close` clears runs with, so a run is either refused here or failed there.
             let mut runs = self.runs.lock().expect("runs lock");
             if self.is_closed() {
-                return Err(GONE.to_owned());
+                return self.unsent();
             }
             runs.insert(id, tx);
         }
@@ -581,9 +603,18 @@ impl AgentConn {
         });
         if sent.is_err() {
             self.runs.lock().expect("runs lock").remove(&id);
-            return Err(GONE.to_owned());
+            return self.unsent();
         }
-        rx.await.unwrap_or_else(|_| Err(GONE.to_owned()))
+        Ok(rx.await.unwrap_or_else(|_| Err(GONE.to_owned())))
+    }
+
+    /// What a command that wasn't sent comes to: [`Redirected`] on a redirected link, else disconnected.
+    fn unsent(&self) -> Result<Result<String, String>, Redirected> {
+        if self.redirected() {
+            Err(Redirected)
+        } else {
+            Ok(Err(GONE.to_owned()))
+        }
     }
 
     pub fn run_result(&self, id: u64, output: Option<String>, error: Option<String>) {
