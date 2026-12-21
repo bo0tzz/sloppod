@@ -122,6 +122,7 @@ Everything else is added in the UI, under Settings, after the first login:
 - **A GitHub App:** its app ID and private key (PEM).
   Sessions act through it, commit as its bot user (`<slug>[bot]`), and it opens approved pull requests and files approved issues, so it needs **Contents: read & write**, **Pull requests: read & write**, **Issues: read & write** and **Metadata: read**, installed on every repository sessions may work on.
   With **Workflows: read & write** as well, sessions can also push changes to `.github/workflows`; without it, GitHub refuses those pushes.
+  With **Actions: read & write**, sessions can re-run failed jobs of workflow runs on branches they may push, such as a flaky check; without it, the authorizer refuses those re-runs.
   The repositories a first message can pick from are its installations.
   (`sl0pz`, the app sloppod itself is developed with, has these on `bo0tzz/sloppod`.)
 - **The GitHub App's webhook, optionally** ([#204](https://github.com/bo0tzz/sloppod/issues/204)): without it, the runtime polls GitHub for what changes on the pull requests it opened, every minute (every 30 seconds for those waiting to merge).
