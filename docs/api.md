@@ -1971,7 +1971,7 @@ It then files a `sloppod.shown.publish` proposal for it, with the payload `{show
 The kind's own tool (`propose_publish.prepared`) refuses every call, so only the runtime makes a payload that names a snapshot.
 A standing approval never approves one, and it isn't reviewed.
 The proposal's detail has `previous_snapshot`, the snapshot the file's live link serves now, or `null`.
-Approving it takes one edit, `expires_at` (RFC 3339, in the future), when the link ends; carrying it out publishes the snapshot it names, never a later read, and fails when the agent has retracted the file since.
+Approving it takes one edit, `expires_at` (RFC 3339, in the future), when the link ends; carrying it out publishes the snapshot it names, never a later read, and fails when the agent has retracted the file since, or its session was archived or deleted.
 Its result says it's published, and doesn't carry the link.
 
 A snapshot counts towards its owner's quota (`SLOPPOD_PUBLISH_QUOTA`, 500 MiB by default) until it's deleted, and a proposal or publication that would go past it is refused.
@@ -1992,7 +1992,7 @@ Publication: {id, session_id, shown_id, name: string, url: string, content_type:
 
 `ShownFile` has `publication`, its live `Publication`, when it has one.
 Publishing a file that has a live link, by proposal or directly, keeps the link and replaces the snapshot behind it (`updated_at`), deleting the old one.
-After a revocation, publishing makes a new link.
+After a revocation, or once the link has expired (even before the hourly job revokes it), publishing makes a new link.
 Retracting the file (`retract_shown`, whose answer then says its public link is revoked too), and deleting or archiving its session, revoke its publication.
 
 `url` is `<base>/public/<token>/<name>`: `<base>` is `SLOPPOD_PUBLISH_URL`, else `SLOPPOD_PUBLIC_URL`, else empty, a path on the UI's own origin.
@@ -2001,7 +2001,7 @@ The token is 32 random bytes, URL-safe base64; the runtime finds a publication b
 `name` is the file's own name, percent-encoded.
 
 `/public/{token}/{name}` is on the main `http` listener and needs no login (`docs/deploy.md` routes it past the authenticating proxy).
-An unknown, revoked, expired or misnamed link gets the same plain `404`.
+An unknown, revoked, expired or misnamed link, or one whose file is retracted or whose session is archived or deleted, gets the same plain `404`.
 Raster images, SVG, HTML, PDF and JSON go with their own type, other text as `text/plain; charset=utf-8`, anything else as `application/octet-stream` with `attachment`.
 Every response carries `Content-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox`, `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`, `X-Content-Type-Options: nosniff` and `Cache-Control: private, max-age=300`; the snapshot route the same, with `Cache-Control: no-store`.
 Each client address (the last `X-Forwarded-For` entry, else the connection's) may make 120 requests a minute of each replica, and gets `429` past that.

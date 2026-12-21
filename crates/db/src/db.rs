@@ -2200,15 +2200,25 @@ pub async fn set_archived(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
 
 /// A session placed again after its archive, or before an archive it was asked for, is an ordinary one again.
 pub async fn set_unarchived(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    // Archiving revoked its public links (ADR 34); one a release without them archived past is revoked here, before
+    // waking would make it serve again.
+    sqlx::query(
+        "update publications set revoked_at = now() where session_id = $1 and revoked_at is null \
+         and exists (select 1 from sessions where id = $1 and archived_at is not null)",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "update sessions set archived_at = null, archive_requested_at = null, archive_started_at = null \
          where id = $1 \
          and (archived_at is not null or archive_requested_at is not null or archive_started_at is not null)",
     )
     .bind(id)
-    .execute(db)
-    .await
-    .map(|_| ())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 /// Notes that the session's agent is being nudged to push the work of its checkouts in the state `nudged` stands for,
