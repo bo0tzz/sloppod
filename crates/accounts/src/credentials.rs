@@ -182,7 +182,6 @@ pub struct Standing {
 pub fn is_refusal(error: &str) -> bool {
     const SAID: &[&str] = &[
         "authentication_error",
-        "permission_error",
         "401 unauthorized",
         "status 401",
         "api error: 401",
@@ -404,8 +403,9 @@ impl Credentials {
     }
 
     /// Keeps that a credential's provider refused it, and why, unless it's kept already: the first refusal since it
-    /// last worked is the one told ([`Self::standing`]). Says whether it was news.
-    pub async fn reject(&self, id: Uuid, reason: &str) -> sqlx::Result<bool> {
+    /// last worked is the one told ([`Self::standing`]). Only while it still has `checked`, the (sealed) secret the
+    /// provider refused: one replaced or refreshed since isn't the one refused. Says whether it was news.
+    pub async fn reject(&self, id: Uuid, checked: &[u8], reason: &str) -> sqlx::Result<bool> {
         let reason: String = reason.chars().take(500).collect();
         let rejected = Rejected {
             at: Utc::now().to_rfc3339(),
@@ -413,10 +413,11 @@ impl Credentials {
         };
         let row: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "update credentials set config = config || jsonb_build_object('{REJECTED}', $2::jsonb) \
-             where id = $1 and kind <> '{OAUTH}' and config->'{REJECTED}' is null returning {COLUMNS}"
+             where id = $1 and secret = $3 and kind <> '{OAUTH}' and config->'{REJECTED}' is null returning {COLUMNS}"
         )))
         .bind(id)
         .bind(serde_json::to_value(&rejected).expect("serializes"))
+        .bind(checked)
         .fetch_optional(&self.db)
         .await?;
         let Some(row) = row else {
@@ -427,13 +428,15 @@ impl Credentials {
         Ok(true)
     }
 
-    /// Keeps that a credential worked, clearing a refusal kept of it. Says whether there was one.
-    pub async fn accept(&self, id: Uuid) -> sqlx::Result<bool> {
+    /// Keeps that a credential worked with `checked`, the (sealed) secret the provider took, clearing a refusal kept
+    /// of it. Says whether there was one.
+    pub async fn accept(&self, id: Uuid, checked: &[u8]) -> sqlx::Result<bool> {
         let row: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "update credentials set config = config - '{REJECTED}' \
-             where id = $1 and config ? '{REJECTED}' returning {COLUMNS}"
+             where id = $1 and secret = $2 and config ? '{REJECTED}' returning {COLUMNS}"
         )))
         .bind(id)
+        .bind(checked)
         .fetch_optional(&self.db)
         .await?;
         let Some(row) = row else {
@@ -445,10 +448,10 @@ impl Credentials {
     }
 
     /// [`Self::reject`] or [`Self::accept`], by whether the provider refused it, logging a failure to keep it.
-    pub async fn keep_standing(&self, id: Uuid, refused: Option<&str>) {
+    pub async fn keep_standing(&self, id: Uuid, checked: &[u8], refused: Option<&str>) {
         let kept = match refused {
-            Some(reason) => self.reject(id, reason).await,
-            None => self.accept(id).await,
+            Some(reason) => self.reject(id, checked, reason).await,
+            None => self.accept(id, checked).await,
         };
         if let Err(e) = kept {
             tracing::warn!(credential = %id, error = %e, "keeping whether a credential's provider refuses it");
@@ -546,9 +549,12 @@ impl Credentials {
         let Some(row) = self.get(owner, id).await? else {
             return Ok(None);
         };
-        if row.kind == OAUTH {
+        // The model accounts only: a GitHub token or App's reach is read and trusted per credential (ADR 29), which a
+        // secret changed in place would leave behind; those are replaced by adding another.
+        if row.kind != CLAUDE && row.kind != CHATGPT {
             return Ok(Some(Err(Invalid(
-                "a sign-in is renewed by signing in to its server again, from its capability in Settings".into(),
+                "only a Claude account or a ChatGPT login is given a new secret in place; add another credential instead"
+                    .into(),
             ))));
         }
         if secret.trim().is_empty() {
@@ -567,6 +573,10 @@ impl Credentials {
             Err(why) => return Ok(Some(Err(why))),
         };
         let sealed = self.vault.encrypt(secret.as_bytes())?;
+        // Not while a refresh is out with the old login, whose answer it would store over this one.
+        let _refreshing = sloppod_base::locks::LOCKS
+            .lock(&self.db, &format!("sloppod.chatgpt_refresh:{id}"))
+            .await?;
         let replaced: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "update credentials set secret = $3, config = $4 where id = $1 and owner = $2 returning {COLUMNS}"
         )))
@@ -579,7 +589,6 @@ impl Credentials {
         let Some(replaced) = replaced else {
             return Ok(None);
         };
-        self.github.lock().await.remove(&id);
         if rejected(&row).is_some() {
             self.announce(&replaced, None);
         }
@@ -1059,18 +1068,23 @@ impl Credentials {
     /// A ChatGPT login's access token and account id, refreshed first when it's about to expire. `None` if it was
     /// deleted meanwhile. A refresh the token endpoint refuses marks the login refused ([`Self::reject`]).
     pub async fn chatgpt(&self, login: &CredentialRow) -> anyhow::Result<Option<ChatGptTokens>> {
-        let tokens = self.chatgpt_refreshed(login).await;
+        let mut sent = None;
+        let tokens = self.chatgpt_refreshed(login, &mut sent).await;
         if let Err(e) = &tokens
+            && let Some(sent) = sent
             && is_refusal(&e.to_string())
         {
-            self.keep_standing(login.id, Some(&e.to_string())).await;
+            self.keep_standing(login.id, &sent, Some(&e.to_string()))
+                .await;
         }
         tokens
     }
 
+    /// [`Self::chatgpt`]; `sent` is the sealed login whose refresh token went to the token endpoint, if one did.
     async fn chatgpt_refreshed(
         &self,
         login: &CredentialRow,
+        sent: &mut Option<Vec<u8>>,
     ) -> anyhow::Result<Option<ChatGptTokens>> {
         let tokens: ChatGptTokens = serde_json::from_str(&self.reveal(login)?)?;
         if !tokens.expires_soon() {
@@ -1095,6 +1109,7 @@ impl Credentials {
         if !tokens.expires_soon() {
             return Ok(Some(tokens));
         }
+        *sent = Some(row.secret.clone());
         let response = self
             .http
             .post(CHATGPT_TOKEN_URL)
@@ -1282,11 +1297,11 @@ impl Credentials {
         let config = match self.inspect_user_token(&secret).await? {
             Ok(config) => config,
             Err(why) => {
-                self.keep_standing(id, Some(&why.0)).await;
+                self.keep_standing(id, &row.secret, Some(&why.0)).await;
                 return Ok(Some(Err(why)));
             }
         };
-        self.keep_standing(id, None).await;
+        self.keep_standing(id, &row.secret, None).await;
         let mut tx = self.db.begin().await?;
         if let Some(lease) = lease
             && !lease.fence(&mut tx).await?
@@ -2057,14 +2072,15 @@ mod tests {
                 .is_some_and(|r| r.reason.contains("GitHub refused"))
         );
         assert!(rejected(&row(&tokens[1]).await.unwrap().unwrap()).is_none());
-        let replaced = credentials
-            .replace_secret("dev", tokens[0].id, "github_pat_good")
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(rejected(&replaced).is_none());
-        assert_eq!(replaced.config["repositories"].as_array().unwrap().len(), 3);
+        // A token isn't given a new secret in place: its reach is read and trusted for the token it was read with.
+        assert!(
+            credentials
+                .replace_secret("dev", tokens[0].id, "github_pat_good")
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
@@ -2073,15 +2089,28 @@ mod tests {
         let mut standing = credentials.standing();
         let account = add(&credentials, "dev", claude("work")).await;
         assert!(account.to_api().rejected.is_none());
+        let sent = account.secret.as_slice();
 
+        // What was said of a secret it no longer has isn't about it.
+        assert!(
+            !credentials
+                .reject(account.id, b"older", "401")
+                .await
+                .unwrap()
+        );
         assert!(
             credentials
-                .reject(account.id, "API Error: 401 authentication_error")
+                .reject(account.id, sent, "API Error: 401 authentication_error")
                 .await
                 .unwrap()
         );
         // Refused again: nothing new to tell, and the first refusal is the one kept.
-        assert!(!credentials.reject(account.id, "a later 401").await.unwrap());
+        assert!(
+            !credentials
+                .reject(account.id, sent, "a later 401")
+                .await
+                .unwrap()
+        );
         let told = standing.try_recv().unwrap();
         assert_eq!((told.id, told.owner.as_str()), (account.id, "dev"));
         assert!(
@@ -2105,14 +2134,15 @@ mod tests {
         assert_eq!(credentials.rejected("dev").await.unwrap().len(), 1);
         assert!(credentials.rejected("other").await.unwrap().is_empty());
 
-        assert!(credentials.accept(account.id).await.unwrap());
-        assert!(!credentials.accept(account.id).await.unwrap());
+        assert!(!credentials.accept(account.id, b"older").await.unwrap());
+        assert!(credentials.accept(account.id, sent).await.unwrap());
+        assert!(!credentials.accept(account.id, sent).await.unwrap());
         assert!(standing.try_recv().unwrap().rejected.is_none());
         assert!(credentials.rejected("dev").await.unwrap().is_empty());
 
         // A new secret mends one, and keeps its id for the grants that name it.
         credentials
-            .reject(account.id, "invalid x-api-key")
+            .reject(account.id, sent, "invalid x-api-key")
             .await
             .unwrap();
         let replaced = credentials
@@ -2124,6 +2154,13 @@ mod tests {
         assert_eq!(replaced.id, account.id);
         assert!(rejected(&replaced).is_none());
         assert_eq!(credentials.reveal(&replaced).unwrap(), "sk-new");
+        // A refusal of the old secret that comes after doesn't mark the new one.
+        assert!(
+            !credentials
+                .reject(account.id, sent, "invalid x-api-key")
+                .await
+                .unwrap()
+        );
         assert!(
             credentials
                 .replace_secret("other", account.id, "sk-x")

@@ -9,7 +9,7 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::credentials::{CHATGPT, CLAUDE, CredentialRow};
+use crate::credentials::{CHATGPT, CLAUDE, ChatGptTokens, CredentialRow};
 use crate::events::{self, Event};
 use crate::{AppState, db};
 
@@ -217,7 +217,10 @@ pub async fn seen(
     {
         Ok(Some(credential)) => {
             // Anthropic answered with the account's limits, so it takes the account.
-            state.credentials.keep_standing(credential.id, None).await;
+            state
+                .credentials
+                .keep_standing(credential.id, &credential.secret, None)
+                .await;
             record(state, None, credential.id, &credential.owner, observation).await
         }
         Ok(None) => {}
@@ -280,16 +283,36 @@ async fn read_chatgpt_of(
         .send()
         .await?;
     let status = response.status();
-    if matches!(
+    // What ChatGPT said is about the login as it was read, unless a refresh just now changed it (and so worked), and only
+    // while this replica still holds the polling job (ADR 38).
+    let sent = state
+        .credentials
+        .reveal(login)
+        .ok()
+        .and_then(|secret| serde_json::from_str::<ChatGptTokens>(&secret).ok())
+        .is_some_and(|stored| stored.access_token == tokens.access_token)
+        .then_some(login.secret.as_slice());
+    let holds = match lease {
+        Some(lease) => lease.check().await?,
+        None => true,
+    };
+    let refused = matches!(
         status,
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-    ) {
-        let why = format!("ChatGPT refused the login when reading its limits ({status})");
-        state.credentials.keep_standing(login.id, Some(&why)).await;
+    )
+    .then(|| format!("ChatGPT refused the login when reading its limits ({status})"));
+    if let Some(sent) = sent.filter(|_| holds)
+        && (refused.is_some() || status.is_success())
+    {
+        state
+            .credentials
+            .keep_standing(login.id, sent, refused.as_deref())
+            .await;
+    }
+    if let Some(why) = refused {
         anyhow::bail!(why);
     }
     let usage: Value = response.error_for_status()?.json().await?;
-    state.credentials.keep_standing(login.id, None).await;
     match from_codex(&usage, at) {
         // A replica that lost the job while the request was out keeps nothing: the lease is checked where it's kept.
         Ok(Some(observation)) => record(state, lease, login.id, &login.owner, observation).await,

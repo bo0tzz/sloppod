@@ -377,8 +377,9 @@ async fn main() -> anyhow::Result<()> {
     }));
     let failed = state.clone();
     state.hub.set_turn_failed(Arc::new(move |id, error| {
-        let state = failed.clone();
-        Box::pin(async move { limits::turn_failed(&state, id, &error).await })
+        // When it failed is taken as it's told: which account it's about is the one attached then.
+        let (state, at) = (failed.clone(), chrono::Utc::now());
+        Box::pin(async move { limits::turn_failed(&state, id, &error, at).await })
     }));
     let mut standing = state.credentials.standing();
     let told = state.clone();

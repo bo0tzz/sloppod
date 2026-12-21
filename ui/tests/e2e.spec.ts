@@ -10326,17 +10326,18 @@ test('the owner publishes a shown file from its card, and revokes it in Settings
 
 test('a credential its provider refused needs the owner on the dashboard, and replacing its secret in Settings mends it', async ({ page }) => {
   const added: { id: string } = await (
-    await page.request.post('/api/v1/credentials', { data: { kind: 'token', name: 'refused-token', config: {}, secret: 'old-token' } })
+    await page.request.post('/api/v1/credentials', { data: { kind: 'claude', name: 'refused-account', config: {}, secret: 'old-token' } })
   ).json();
   try {
     await page.request.post('/_mock/reject', { data: { credential: added.id } });
     await page.goto('/');
     const refused = page.getByTestId('dashboard-refused').getByTestId('dashboard-refused-credential');
-    await expect(refused).toContainText('refused-token');
+    await expect(refused).toContainText('refused-account');
     await expect(refused).toContainText('401 Unauthorized');
     await refused.getByRole('link').click();
     await expect(page).toHaveURL(new RegExp(`/settings#credential-${added.id}$`));
     const row = page.locator(`#credential-${added.id}`);
+    await expect(row).toBeInViewport();
     await expect(row.getByTestId('rejected-badge')).toBeVisible();
     await expect(row.getByTestId('credential-rejected')).toContainText('Refused by its provider');
     await row.getByRole('button', { name: 'Replace token' }).click();

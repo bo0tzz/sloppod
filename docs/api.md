@@ -412,7 +412,9 @@ It's cleared once it works again: a ChatGPT login whose limits are read, a Claud
 Each change is kept once in the database, so it's told once across replicas: as the `sloppod.credential.rejected` or `.accepted` event (docs/deploy.md), and a `warn` in the runtime's log.
 The dashboard lists the owner's refused credentials under Needs you (`rejected`, below), and Settings marks each, with a link from one to the other.
 A session that starts with a refused account on its grant says so in a warning notice (`An account was refused`), and `list_grants` says so for its accounts.
-Signing in again is giving it a new secret in place (`PUT /credentials/{id}/secret`), checked as one added would be (a ChatGPT login's `auth.json`, a GitHub token read from GitHub), so the grants naming it keep it; an `oauth` sign-in gets `400`, since it's renewed by signing in to its server again.
+What a provider refused, or took, counts only for the secret it was sent (a credential given a new secret or refreshed since isn't marked by it), and the account a failed turn is about is the one attached to the session's requests as it failed.
+A Claude account or ChatGPT login is signed in to again by giving it a new secret in place (`PUT /credentials/{id}/secret`), checked as one added would be, so the grants naming it keep it; a ChatGPT login's waits for a refresh going on with the old one.
+Other kinds get `400` and are replaced by adding another: a GitHub token's reach is read and trusted for the token it was read with (ADR 29), and an `oauth` sign-in is renewed by signing in to its server again.
 
 **Own capabilities** ([ADR 2](adr/0002-capabilities.md)): the user defines capabilities sloppod passes through without knowing what they are.
 So far that's an MCP server, e.g. their VictoriaLogs or VictoriaMetrics one.
@@ -512,7 +514,7 @@ GET    /api/v1/credentials                -> Credential[]
 POST   /api/v1/credentials                -> Credential   body: NewCredential
 POST   /api/v1/credentials/{id}/default   -> Credential   makes it the default for its kind
 POST   /api/v1/credentials/{id}/refresh   -> Credential   reads a github-user token's reach again from GitHub (above)
-PUT    /api/v1/credentials/{id}/secret    -> Credential   body: {secret: string}; gives it a new secret in place, clearing a refusal (above); 400 for one that doesn't check out, or an oauth sign-in; 404 for one that isn't the user's
+PUT    /api/v1/credentials/{id}/secret    -> Credential   body: {secret: string}; gives a Claude account or ChatGPT login a new secret in place, clearing a refusal (above); 400 for one that doesn't check out, or another kind; 404 for one that isn't the user's
 PUT    /api/v1/credentials/{id}/webhook-secret -> Credential   body: {secret: string | null}; sets a GitHub App's webhook secret, or clears it with null; 400 for an empty one, 404 for one that isn't one of the user's GitHub Apps
 DELETE /api/v1/credentials/{id}           -> 204
 ```

@@ -4189,16 +4189,11 @@ async function handleCredentials(req, res, parts) {
   }
   if (parts.length === 3 && parts[2] === 'secret' && method === 'PUT') {
     // A new secret in place, which mends a refusal (refused credentials).
-    if (credential.kind === 'oauth') return json(res, 400, { error: 'a sign-in is renewed by signing in to its server again' });
-    const body = await readBody(req);
-    const secret = String(body.secret ?? '').trim();
-    if (!secret) return json(res, 400, { error: 'a secret is required' });
-    if (credential.kind === 'github-user') {
-      const inspected = inspectUserToken(secret);
-      if (inspected.error) return json(res, 400, { error: inspected.error });
-      credential.config = inspected.config;
-      tokenSecrets.set(credential.id, secret);
+    if (credential.kind !== 'claude' && credential.kind !== 'chatgpt') {
+      return json(res, 400, { error: 'only a Claude account or a ChatGPT login is given a new secret in place; add another credential instead' });
     }
+    const body = await readBody(req);
+    if (!String(body.secret ?? '').trim()) return json(res, 400, { error: 'a secret is required' });
     delete credential.rejected;
     return json(res, 200, credential);
   }

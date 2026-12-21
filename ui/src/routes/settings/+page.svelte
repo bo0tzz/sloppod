@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Alert, Button, Heading, LoadingSpinner } from '@immich/ui';
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { account } from '#lib/account.svelte.ts';
   import { api, type Credential } from '#lib/api.ts';
   import ChatHeader from '#lib/components/ChatHeader.svelte';
@@ -36,7 +36,12 @@
 
   onMount(() => {
     account.load();
-    void refresh();
+    void refresh().then(async () => {
+      // A link to one credential (the dashboard's to one refused) lands on it once the rows are there.
+      if (!location.hash.startsWith('#credential-')) return;
+      await tick();
+      document.getElementById(location.hash.slice(1))?.scrollIntoView({ block: 'center' });
+    });
   });
 
   /** The sections, grouped, so ten of them in one scroll aren't a page you have to hunt through (#370). */

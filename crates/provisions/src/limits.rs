@@ -21,10 +21,10 @@ async fn of_session(state: &AppState, session: Uuid) -> Option<(String, SessionC
     Some((kind, row.context()))
 }
 
-/// After a session's turn failed: when the error is the model's provider refusing the account the session sent
-/// ([`crate::credentials::is_refusal`]), the account last attached to its requests is kept as refused. An endpoint's
-/// model's errors aren't about the owner's accounts (#461).
-pub async fn turn_failed(state: &AppState, session: Uuid, error: &str) {
+/// After a session's turn failed at `at`: when the error is the model's provider refusing the account the session sent
+/// ([`crate::credentials::is_refusal`]), the account attached to its requests then is kept as refused, and none if
+/// that isn't known. An endpoint's model's errors aren't about the owner's accounts (#461).
+pub async fn turn_failed(state: &AppState, session: Uuid, error: &str, at: DateTime<Utc>) {
     if !crate::credentials::is_refusal(error) {
         return;
     }
@@ -42,8 +42,29 @@ pub async fn turn_failed(state: &AppState, session: Uuid, error: &str) {
     let Some(kind) = state.agents.get(&row.agent).map(|a| a.credential().kind) else {
         return;
     };
-    match state.credentials.used(&row.context(), &kind).await {
-        Ok(Some(used)) => state.credentials.keep_standing(used.id, Some(error)).await,
+    let attached = match state
+        .credentials
+        .attached_as_of(&session.to_string(), &kind, at)
+        .await
+    {
+        Ok(Some(attached)) => attached,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(%session, error = %e, "finding the account a failed turn used");
+            return;
+        }
+    };
+    match state
+        .credentials
+        .owned(&row.owner, &kind, &attached.to_string())
+        .await
+    {
+        Ok(Some(used)) => {
+            state
+                .credentials
+                .keep_standing(used.id, &used.secret, Some(error))
+                .await
+        }
         Ok(None) => {}
         Err(e) => tracing::warn!(%session, error = %e, "finding the account a failed turn used"),
     }

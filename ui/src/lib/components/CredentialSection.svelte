@@ -118,6 +118,8 @@
     }
   }
 
+  /** The model accounts take a new secret in place; other kinds are replaced by adding another. */
+  const replaceable = $derived(spec.kind === 'claude' || spec.kind === 'chatgpt');
   let replacingFor = $state<string | null>(null);
   let newSecret = $state('');
   let replaceError = $state<string | null>(null);
@@ -191,7 +193,7 @@
             {#if credential.rejected}
               <span class="text-danger text-xs" data-testid="credential-rejected" title={absoluteTime(credential.rejected.at)}>
                 Refused by its provider since {absoluteTime(credential.rejected.at)}: {credential.rejected.reason}. Sign in again and
-                replace its {spec.secret.label.toLowerCase()}.
+                {replaceable ? `replace its ${spec.secret.label.toLowerCase()}` : 'add it again'}.
               </span>
             {/if}
             {#if spec.kind === 'github-user'}
@@ -220,15 +222,21 @@
             {/if}
           </div>
           <div class="flex items-center gap-1">
-            <Button
-              size="small"
-              shape="round"
-              variant={credential.rejected ? 'filled' : 'ghost'}
-              color={credential.rejected ? 'primary' : 'secondary'}
-              onclick={() => (replacingFor = credential.id)}
-            >
-              Replace {spec.secret.label.toLowerCase()}
-            </Button>
+            {#if replaceable}
+              <Button
+                size="small"
+                shape="round"
+                variant={credential.rejected ? 'filled' : 'ghost'}
+                color={credential.rejected ? 'primary' : 'secondary'}
+                disabled={replacing}
+                onclick={() => {
+                  closeReplace();
+                  replacingFor = credential.id;
+                }}
+              >
+                Replace {spec.secret.label.toLowerCase()}
+              </Button>
+            {/if}
             {#if spec.kind === 'github-app'}
               <Button size="small" shape="round" variant="ghost" color="secondary" onclick={() => (webhookFor = credential.id)}>
                 {credential.config.webhook ? 'Change webhook secret' : 'Set webhook secret'}
