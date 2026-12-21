@@ -318,8 +318,8 @@ async fn spent(db: &PgPool, graph: Uuid) -> sqlx::Result<HashMap<Uuid, Spent>> {
          ), roots as ( \
              select t.root, sum(coalesce(sp.dollars, 0) + coalesce(e.dollars, 0)) as dollars, \
                bool_and(coalesce(sp.whole, false) and sp.read_to >= s.active_at and p.tokens_to >= s.active_at \
-                 and s.phase in ('parked', 'stopped') and priced) as whole, \
-               bool_and(coalesce(sp.whole, false) and priced) as pending \
+                 and s.phase in ('parked', 'stopped') and q.priced) as whole, \
+               bool_and(coalesce(sp.whole, false) and q.priced) as pending \
              from tree t join sessions s on s.id = t.id left join session_costs sp on sp.session_id = t.id \
              left join endpoint e on e.session_id = t.id \
              cross join lateral (select coalesce(sp.tokens_to, \

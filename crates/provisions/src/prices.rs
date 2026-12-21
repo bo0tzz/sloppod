@@ -94,7 +94,8 @@ pub async fn store(db: &PgPool, id: &str, prices: &Prices, at: DateTime<Utc>) ->
 
 /// Every model's prices as kept, by id.
 pub async fn all(db: &PgPool) -> sqlx::Result<Vec<(String, Prices)>> {
-    let rows: Vec<(String, Option<f64>, Option<f64>, Option<f64>, Option<f64>)> = sqlx::query_as(
+    type Row = (String, Option<f64>, Option<f64>, Option<f64>, Option<f64>);
+    let rows: Vec<Row> = sqlx::query_as(
         "select model, input, output, cache_read, cache_creation from endpoint_prices order by model",
     )
     .fetch_all(db)
