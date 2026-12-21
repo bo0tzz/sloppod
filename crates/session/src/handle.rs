@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use tokio::sync::{broadcast, mpsc};
 
-use crate::agent::RpcError;
+use crate::agent::{Redirected, RpcError};
 use crate::session::{Hub, Replay, UiEvent};
 use sloppod_base::api_error::ErrorKind;
 use sloppod_db::notices::{Producer, Receipt};
@@ -303,7 +303,11 @@ impl RpcError {
 pub(crate) const OWNED_ELSEWHERE: &str = "another runtime replica owns the session";
 
 /// How many times a call finds the session's owner again when it moves while the call is on its way.
-const TRIES: usize = 3;
+pub(crate) const TRIES: usize = 3;
+
+/// How long a call that needs a session's agent holds for its link while the session is handed to this replica
+/// ([`Hub::await_link`]).
+const LINK_WAIT: Duration = Duration::from_secs(10);
 
 tokio::task_local! {
     /// The session whose call the current task runs for another replica that forwarded it here: it runs here, or is
@@ -433,17 +437,51 @@ impl Hub {
             timeout_secs: timeout.as_secs(),
             judgement: false,
         };
-        Some(match self.at_owner(id, call).await {
-            Ok(Some(ran)) => serde_json::from_value(ran).unwrap_or_else(|e| Err(e.to_string())),
-            Ok(None) => {
-                self.agent(id)
-                    .await?
-                    .run(command, env, input, timeout)
-                    .await
+        for _ in 0..TRIES {
+            return Some(match self.at_owner(id, call).await {
+                Ok(Some(ran)) => serde_json::from_value(ran).unwrap_or_else(|e| Err(e.to_string())),
+                Ok(None) => {
+                    self.await_link(id, true).await;
+                    let agent = self.agent(id).await?;
+                    match agent
+                        .try_run(command.clone(), env.clone(), input.clone(), timeout)
+                        .await
+                    {
+                        Ok(ran) => ran,
+                        // Refused unsent as this replica hands the session off: it runs at the next owner.
+                        Err(Redirected) if self.wait_out_hand_off(id).await => continue,
+                        Err(Redirected) => Err(MOVED.to_owned()),
+                    }
+                }
+                Err(e) if e.is_no_agent() => return None,
+                Err(e) => Err(e.message),
+            });
+        }
+        Some(Err(MOVED.to_owned()))
+    }
+
+    /// Holds a call that needs session `id`'s agent while the session's link is on its way here (ADR 38, "Deploys"),
+    /// for up to [`LINK_WAIT`]: the database says this replica owns the session, as another handed it here, but it has
+    /// yet to claim it as its supervisor links; and with `adopted`, also while that link takes over the agent it found
+    /// running ([`Hub::adopting`]). Returns at once otherwise, as when the session's link is down.
+    pub(crate) async fn await_link(&self, id: Uuid, adopted: bool) {
+        let (Some(me), Some(_)) = (self.replica(), self.peers()) else {
+            return;
+        };
+        let until = tokio::time::Instant::now() + LINK_WAIT;
+        loop {
+            let waits = if adopted && self.is_adopting(id) {
+                true
+            } else if self.holds(id).await {
+                false
+            } else {
+                matches!(self.store.session_owner(id).await, Ok(Some((owner, _))) if owner == me)
+            };
+            if !waits || tokio::time::Instant::now() >= until {
+                return;
             }
-            Err(e) if e.is_no_agent() => return None,
-            Err(e) => Err(e.message),
-        })
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// Where a UI on this replica follows session `id`'s updates (ADR 38, "/acp"): here if this replica owns it or
@@ -562,18 +600,26 @@ impl Hub {
     /// others ([`Call::Acp`], [`Call::Park`], [`Call::Wake`], [`Call::OpenStream`], [`Call::FollowGrants`] and
     /// [`Call::DeliverSealed`]) itself.
     pub async fn serve(self: &Arc<Self>, id: Uuid, call: Call) -> Result<Value, RpcError> {
-        if let Call::Run {
-            judgement: false, ..
-        } = &call
-        {
-            self.held_for_call(id).await?;
+        match &call {
+            Call::Cancel { .. } => self.await_link(id, false).await,
+            Call::Run { judgement, .. } => {
+                self.await_link(id, true).await;
+                if !judgement {
+                    self.held_for_call(id).await?;
+                }
+            }
+            _ => {}
         }
         self.forwarded(id, || async move {
             Ok(match call {
-                Call::Cancel { by } => {
-                    self.cancel(id, &by).await;
-                    Value::Null
-                }
+                // One this replica's redirected link refuses waits for the lease to move, and the sender sends it on.
+                Call::Cancel { by } => match self.cancel_here(id, &by).await {
+                    Ok(()) => Value::Null,
+                    Err(Redirected) => {
+                        self.wait_out_hand_off(id).await;
+                        return Err(moved());
+                    }
+                },
                 Call::Answer {
                     request,
                     question,
@@ -655,11 +701,17 @@ impl Hub {
                 } => {
                     let agent = self.agent(id).await.ok_or_else(no_agent)?;
                     let ran = agent
-                        .run(command, env, input, Duration::from_secs(timeout_secs))
+                        .try_run(command, env, input, Duration::from_secs(timeout_secs))
                         .await;
                     match ran {
-                        Ok(output) => serde_json::json!({ "Ok": output }),
-                        Err(why) => serde_json::json!({ "Err": why }),
+                        Ok(Ok(output)) => serde_json::json!({ "Ok": output }),
+                        Ok(Err(why)) => serde_json::json!({ "Err": why }),
+                        // Refused unsent: it's run at the next owner, which the sender finds once the lease has moved.
+                        // One sent and then cut off isn't, as it may have run.
+                        Err(Redirected) => {
+                            self.wait_out_hand_off(id).await;
+                            return Err(moved());
+                        }
                     }
                 }
                 Call::Acp { .. }
