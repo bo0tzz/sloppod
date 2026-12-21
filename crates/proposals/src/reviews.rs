@@ -273,6 +273,23 @@ fn judged(rounds: Vec<db::ReviewRow>) -> Vec<db::ReviewRow> {
         .collect()
 }
 
+/// Why a `request_review` of an `unchanged` proposal is refused, if it is: without `replies` there's nothing for a round
+/// to look at, and after the last round there's no round to take them, so they'd only mark the reviewed version as
+/// unreviewed.
+fn nothing_new(unchanged: bool, replies: bool, past_cap: bool) -> Option<&'static str> {
+    match (unchanged, replies, past_cap) {
+        (false, _, _) => None,
+        (true, _, true) => Some(
+            "nothing new: that was the last review round, so replies go nowhere and it already waits for the user as \
+             reviewed. Push a change, or `update` its description with what the user should know",
+        ),
+        (true, false, false) => Some(
+            "nothing new: push your fixes or update the proposal first, or reply to the findings you think don't apply",
+        ),
+        (true, true, false) => None,
+    }
+}
+
 /// Decides about a round after a check: `ended` is how the last reviewer turn ended, if one ended since the last
 /// check; `retries` counts failed turns carried on after.
 fn stall(ended: Option<&TurnEnd>, retries: u32, nudged: bool, timed_out: bool) -> Stall {
@@ -1482,61 +1499,58 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
     // to GitHub (a merge commit on its branch), which a proposal withdrawn meanwhile mustn't get. One that waited for
     // the user and was held for its author meanwhile is taken all the same.
     // Past the last round it goes to the user as it is, marked as no review covering it in the same write.
-    let locked = db::follow_while_undecided_marking(&state.db, id, past_cap, |current| async move {
-        let held_meanwhile = was == ProposalStatus::Pending
-            && current.status == ProposalStatus::ChangesRequested;
-        if current.status != was && !held_meanwhile {
-            return Ok(None);
-        }
-        let edited = kind_ref
-            .edit(&current.payload, &arguments["update"])
-            .map_err(|e| ApiError::invalid(format!("`update`: {}", e.0)))?;
-        // A base that merged meanwhile is followed first, and the reviewer told.
-        let (payload, moved) = match crate::proposals::followed(kind_ref, &context, &edited)
-            .await
-            .map_err(|e| ApiError::invalid(e.0))?
-        {
-            Some((payload, followed)) => {
-                if let Some(found) = followed.conflict {
-                    let base = payload["base"].as_str().unwrap_or_default().to_owned();
-                    *conflict_ref.lock().unwrap() = Some((base, found));
-                    return Ok(None);
-                }
-                if let Some(why) = followed.held {
-                    return Err(ApiError::invalid(why).into());
-                }
-                (payload, Some(followed.note))
+    let locked =
+        db::follow_while_undecided_marking(&state.db, id, past_cap, |current| async move {
+            let held_meanwhile = was == ProposalStatus::Pending
+                && current.status == ProposalStatus::ChangesRequested;
+            if current.status != was && !held_meanwhile {
+                return Ok(None);
             }
-            None => (
-                crate::proposals::prepared(kind_ref, &context, edited)
-                    .await
-                    .map_err(|e| ApiError::invalid(e.0))?,
-                None,
-            ),
-        };
-        let subject = kind_ref
-            .review_subject(&payload)
-            .ok_or_else(|| ApiError::invalid("this proposal can't be reviewed"))?;
-        // What the last round reviewed, by its commit: one held after following a merged base already pins its new head.
-        let unchanged = payload == current.payload
-            && reviewed_at == Some(subject.head_sha.as_str())
-            && !edited_last;
-        if replies.is_none() && unchanged {
-            return Err(ApiError::invalid(
-                "nothing new: push your fixes or update the proposal first, or reply to the findings you think don't \
-                 apply",
-            )
-            .into());
-        }
-        let to = if past_cap {
-            ProposalStatus::Pending
-        } else {
-            ProposalStatus::InReview
-        };
-        Ok(Some((to, payload, (subject, moved))))
-    })
-    .await
-    .map_err(failure_message)?;
+            let edited = kind_ref
+                .edit(&current.payload, &arguments["update"])
+                .map_err(|e| ApiError::invalid(format!("`update`: {}", e.0)))?;
+            // A base that merged meanwhile is followed first, and the reviewer told.
+            let (payload, moved) = match crate::proposals::followed(kind_ref, &context, &edited)
+                .await
+                .map_err(|e| ApiError::invalid(e.0))?
+            {
+                Some((payload, followed)) => {
+                    if let Some(found) = followed.conflict {
+                        let base = payload["base"].as_str().unwrap_or_default().to_owned();
+                        *conflict_ref.lock().unwrap() = Some((base, found));
+                        return Ok(None);
+                    }
+                    if let Some(why) = followed.held {
+                        return Err(ApiError::invalid(why).into());
+                    }
+                    (payload, Some(followed.note))
+                }
+                None => (
+                    crate::proposals::prepared(kind_ref, &context, edited)
+                        .await
+                        .map_err(|e| ApiError::invalid(e.0))?,
+                    None,
+                ),
+            };
+            let subject = kind_ref
+                .review_subject(&payload)
+                .ok_or_else(|| ApiError::invalid("this proposal can't be reviewed"))?;
+            // What the last round reviewed, by its commit: one held after following a merged base already pins its new head.
+            let unchanged = payload == current.payload
+                && reviewed_at == Some(subject.head_sha.as_str())
+                && !edited_last;
+            if let Some(refused) = nothing_new(unchanged, replies.is_some(), past_cap) {
+                return Err(ApiError::invalid(refused).into());
+            }
+            let to = if past_cap {
+                ProposalStatus::Pending
+            } else {
+                ProposalStatus::InReview
+            };
+            Ok(Some((to, payload, (subject, moved))))
+        })
+        .await
+        .map_err(failure_message)?;
     if let Some((base, found)) = conflict.into_inner().unwrap() {
         // Told in the reply, not as news on top of it.
         return match crate::proposals::withdraw_for_conflict(state, id, &base, found).await {
@@ -2400,6 +2414,18 @@ mod tests {
         assert!(check_findings(&json!([finding(json!({}))]), REGRESSIONS_FROM, &[]).is_ok());
         let carried = json!([finding(json!({"severity": "p2", "prior": "2.1"}))]);
         assert!(check_findings(&carried, MAX_ROUNDS, &["2.1"]).is_ok());
+    }
+
+    #[test]
+    fn after_the_last_round_replies_alone_are_nothing_new() {
+        assert!(nothing_new(false, false, true).is_none());
+        assert!(
+            nothing_new(true, true, false).is_none(),
+            "replies start a round"
+        );
+        assert!(nothing_new(true, false, false).is_some());
+        let refused = nothing_new(true, true, true).expect("no round takes them");
+        assert!(refused.contains("`update` its description"));
     }
 
     #[test]
