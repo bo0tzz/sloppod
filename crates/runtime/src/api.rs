@@ -65,6 +65,19 @@ pub fn routes() -> Router<AppState> {
         .route("/sessions/{id}/highlights", get(list_highlights))
         .route("/sessions/{id}/shown", get(crate::shown::list_api))
         .route("/sessions/{id}/shown/{shown}", get(crate::shown::open_api))
+        .route(
+            "/sessions/{id}/shown/{shown}/publish",
+            post(crate::publications::publish_api),
+        )
+        .route("/publications", get(crate::publications::list_api))
+        .route(
+            "/publications/{id}",
+            delete(crate::publications::revoke_api),
+        )
+        .route(
+            "/publications/snapshots/{id}",
+            get(crate::publications::snapshot_api),
+        )
         .route("/sessions/{id}/waits", get(crate::waits::list_api))
         .route("/sessions/{id}/waits/{wait}", delete(crate::waits::end_api))
         .route(

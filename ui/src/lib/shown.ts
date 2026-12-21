@@ -1,5 +1,5 @@
 import { sloppodTool, type ToolItem, type TranscriptItem } from './acp/transcript.svelte.ts';
-import type { Shown, ShownFile, ShownPort } from './api.ts';
+import type { Publication, Shown, ShownFile, ShownPort } from './api.ts';
 import { resultId } from './highlights.ts';
 
 /** The raster images that show inline in the chat; any other kind is a card with a download (ADR 34). */
@@ -59,3 +59,9 @@ export const paneTitle = (target: PaneTarget) =>
 /** What to mint a one-time login for, as the API takes it, for what the pane shows. */
 export const paneLogin = (target: PaneTarget) =>
   target.kind === 'port' ? { port: target.port.port } : { files: true as const, path: filesPath(target.file) };
+
+/** A publication's link as it's shared: absolute, on this origin when the runtime gave only a path. */
+export const publicLink = (publication: Publication) => new URL(publication.url, window.location.origin).href;
+
+/** Where a publication's snapshot is served to its owner, to review before it's published. */
+export const snapshotUrl = (snapshot: string) => `/api/v1/publications/snapshots/${encodeURIComponent(snapshot)}`;

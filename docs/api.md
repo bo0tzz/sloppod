@@ -69,6 +69,10 @@ GET    /api/v1/sessions/{id}/work-done -> WorkDone[]  the issues and pull reques
 GET    /api/v1/sessions/{id}/highlights -> Highlight[]  what the agent highlighted for the user in this session (#439), oldest first, the ones marked seen included
 GET    /api/v1/sessions/{id}/shown -> (ShownFile | ShownPort)[]  the files and ports the agent showed with `show_user` (ADR 34), oldest first, retracted ones included; see Shown files
 GET    /api/v1/sessions/{id}/shown/{shown}[?download] -> the file's bytes  a shown PNG, JPEG, GIF or WebP inline, or any shown file with `?download`; see Shown files
+POST   /api/v1/sessions/{id}/shown/{shown}/publish {expires_at?} -> Publication  the owner publishes a shown file at a public link; see Published files
+GET    /api/v1/publications -> Publication[]  the owner's published files; see Published files
+DELETE /api/v1/publications/{id} -> 204  revokes a public link; see Published files
+GET    /api/v1/publications/snapshots/{id} -> the snapshot's bytes  a publish proposal's snapshot, for its owner; see Published files
 POST   /api/v1/sessions/{id}/highlights/{highlight}/seen -> Highlight  the user marks it seen; that's all it does: no turn starts and the agent isn't told. Marking one seen again changes nothing
 POST   /api/v1/sessions/{id}/highlights/{highlight}/snooze -> Highlight  body: {until: string}; the user puts it off until then (#467), an RFC 3339 time: it stops counting in `waiting.highlights` until then, and the runtime brings it back at that time itself (below). 400 for a time that isn't one, 404 when it isn't the session's open highlight, or the agent has taken it back
 GET    /api/v1/sessions/{id}/waits -> Wait[]  the session's open waits (#72), the soonest timer first (see "Waits" below)
@@ -1951,6 +1955,57 @@ The new tab is opened at once on the click, cut off from the UI (`opener` cleare
 On a screen at least 900 px wide it's a column beside the chat, widened or narrowed by dragging its edge (or its arrow keys) within the room beside the chat (480 px left for the chat, and the docked sidebar's), its width kept in `localStorage`; on a narrower one it covers the chat.
 Only Firefox's PDF viewer runs in the sandboxed frame (Chromium's refuses any sandboxed frame, whatever its flags), so a PDF is framed only in Firefox with its viewer on; any other browser gets a button to open it in a new tab instead.
 An image in a tool's output (the agent's own Read tool reading a screenshot, say) stays inside the tool call, shown when the call is opened, like the rest of its output.
+
+### Published files
+
+A shown file can be published at a public link, for people with no sloppod login ([ADR 34](adr/0034-reaching-what-a-session-serves.md), its 2026-12-21 notes).
+Each publication is the owner's decision on exactly the bytes that go out.
+
+The agent proposes one with `propose_publish {shown}`, the shown id of a file it showed, or shows and proposes at once with `show_user {path, publish: true}` (a port can't be published).
+The runtime reads the file once, as `show_user` does (live while the pod is up, its copy while it's down; never one over 25 MB), and freezes it as a snapshot in the blob store (`published/<snapshot id>`).
+It then files a `sloppod.shown.publish` proposal for it, with the payload `{shown, snapshot, name, content_type, size, update}`; `update` says the file has a live link already.
+The kind's own tool (`propose_publish.prepared`) refuses every call, so only the runtime makes a payload that names a snapshot.
+A standing approval never approves one, and it isn't reviewed.
+The proposal's detail has `previous_snapshot`, the snapshot the file's live link serves now, or `null`.
+Approving it takes one edit, `expires_at` (RFC 3339, in the future), when the link ends; carrying it out publishes the snapshot it names, never a later read, and fails when the agent has retracted the file since.
+Its result says it's published, and doesn't carry the link.
+
+A snapshot counts towards its owner's quota (`SLOPPOD_PUBLISH_QUOTA`, 500 MiB by default) until it's deleted, and a proposal or publication that would go past it is refused.
+The hourly `shown_copies` job also revokes expired publications and deletes the snapshots no live publication serves and no undecided proposal names.
+
+```
+GET    /api/v1/publications -> Publication[]  the owner's publications, live ones first, newest first
+DELETE /api/v1/publications/{id} -> 204  revokes it for good and deletes its snapshot
+POST   /api/v1/sessions/{id}/shown/{shown}/publish {expires_at?} -> Publication  the owner publishes a shown file as it is now, with no proposal
+GET    /api/v1/publications/snapshots/{id} -> the snapshot's bytes  for its owner, to review a proposal
+GET    /public/{token}/{name} -> the snapshot's bytes  without a user; HEAD too
+```
+
+```
+Publication: {id, session_id, shown_id, name: string, url: string, content_type: string, size: number, created_at: string, updated_at: string,
+ expires_at?: string, last_served_at?: string, revoked_at?: string}
+```
+
+`ShownFile` has `publication`, its live `Publication`, when it has one.
+Publishing a file that has a live link, by proposal or directly, keeps the link and replaces the snapshot behind it (`updated_at`), deleting the old one.
+After a revocation, publishing makes a new link.
+Retracting the file (`retract_shown`, whose answer then says its public link is revoked too), and deleting or archiving its session, revoke its publication.
+
+`url` is `<base>/public/<token>/<name>`: `<base>` is `SLOPPOD_PUBLISH_URL`, else `SLOPPOD_PUBLIC_URL`, else empty, a path on the UI's own origin.
+It's empty once revoked.
+The token is 32 random bytes, URL-safe base64; the runtime finds a publication by the token's SHA-256 and keeps the token sealed with the master key, to give the owner the link again.
+`name` is the file's own name, percent-encoded.
+
+`/public/{token}/{name}` is on the main `http` listener and needs no login (`docs/deploy.md` routes it past the authenticating proxy).
+An unknown, revoked, expired or misnamed link gets the same plain `404`.
+Raster images, SVG, HTML, PDF and JSON go with their own type, other text as `text/plain; charset=utf-8`, anything else as `application/octet-stream` with `attachment`.
+Every response carries `Content-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox`, `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`, `X-Content-Type-Options: nosniff` and `Cache-Control: private, max-age=300`; the snapshot route the same, with `Cache-Control: no-store`.
+Each client address (the last `X-Forwarded-For` entry, else the connection's) may make 120 requests a minute of each replica, and gets `429` past that.
+`last_served_at` is when the link was last served, to the minute.
+
+In the UI, a shown file's card has Publish, which asks first and publishes the file as it is now, and, once it's published, Copy public link and Publish again.
+A publish proposal's review shows the snapshot (a raster image inline, other types the pane shows in a frame with an empty `sandbox`, the rest as a download), beside what the link serves now when it updates one, and a first publication offers how long the link lasts.
+Settings lists the live publications, with when each was last opened, to copy or revoke.
 
 ### Waits
 

@@ -1147,6 +1147,12 @@ spec:
 For OAuth sign-ins (above), give `GET /oauth/client` the same treatment: add a rule to that HTTPRoute matching `{type: Exact, value: /oauth/client}` with `method: GET`.
 It serves only sloppod's public client metadata document and acts as no user.
 
+For published files ([ADR 34](adr/0034-reaching-what-a-session-serves.md), 2026-12-21), give `/public/` the same treatment: a rule matching `{type: PathPrefix, value: /public/}`, with no method (the runtime answers only `GET` and `HEAD` there).
+Anyone with a link reads the file it publishes, without signing in: a link is a capability, and the runtime ignores `Host` on this path and serves nothing else there.
+To share links outside a UI that's only on an internal gateway, route `/public/` on another host, say on an external gateway, and set `publishUrl` to that host's `https` address, so the links the owner copies point there; unset, links are on `publicUrl`, or without it on the UI's own origin.
+Each client address may make 120 requests a minute there, of each replica: have the gateway append the client's address to `X-Forwarded-For`, which the runtime reads (the last entry), or every request counts as the gateway's.
+`publishQuota` caps what one owner's published files' snapshots hold together (default `500Mi`).
+
 Route only port 8080 (`http`), and 8082 (`previews`) for the preview hosts (below).
 Port 8081 (`sessions`) serves the supervisor link and the MCP endpoint for session pods, which can reach nothing else on the runtime; port 9001 is Envoy's authorizer and its listeners' access log.
 Port 8083 (`peers`) is the peer link between the runtime's replicas ([ADR 38](adr/0038-several-runtime-replicas.md)), mutual TLS from the runtime's CA: one replica forwards calls on a session another owns there, and follows the session's updates there for its UIs.
