@@ -44,6 +44,8 @@ struct Readings {
     limited: Vec<Reading>,
     in_turn: Vec<Reading>,
     slots_taken: Vec<Reading>,
+    /// Each endpoint model's price per token of each type, as its endpoint publishes it.
+    prices: Vec<Reading>,
     storage: Storage,
 }
 
@@ -262,6 +264,12 @@ fn register(meter: &Meter, readings: Arc<Mutex<Readings>>, held: Held) {
         |r| &r.slots_taken,
     );
     gauge(
+        "sloppod.endpoint.price",
+        "What an endpoint model costs per token of a type of Claude Code's token counter, in dollars, as its endpoint publishes it",
+        "USD",
+        |r| &r.prices,
+    );
+    gauge(
         "sloppod.sessions",
         "How many sessions have a volume, by phase and what holds a parked one from being archived",
         "{session}",
@@ -369,7 +377,31 @@ async fn read(state: &AppState) -> anyhow::Result<Readings> {
     .into_iter()
     .map(|(account, taken)| (account, taken as u64))
     .collect();
-    Ok(readings(&quotas, &in_turn, &slots_taken))
+    Ok(Readings {
+        prices: prices(&crate::prices::all(&state.db).await?),
+        ..readings(&quotas, &in_turn, &slots_taken)
+    })
+}
+
+/// The price gauge's values: each priced model's price for each token type, by `sloppod.model` (its id) and `type`,
+/// as Claude Code's token counter labels its series, so a query multiplies one by the other. An unpriced model has
+/// none.
+fn prices(models: &[(String, crate::prices::Prices)]) -> Vec<Reading> {
+    let mut readings = Vec::new();
+    for (model, prices) in models {
+        for kind in crate::prices::KINDS {
+            if let Some(price) = prices.of(kind) {
+                readings.push(Reading {
+                    attributes: vec![
+                        KeyValue::new("sloppod.model", model.clone()),
+                        KeyValue::new("type", kind),
+                    ],
+                    value: price,
+                });
+            }
+        }
+    }
+    readings
 }
 
 /// The gauges' values from each owner's quotas, the number of sessions in a turn on each account, and the slots taken
@@ -616,6 +648,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_priced_model_has_a_price_per_token_type_and_an_unpriced_one_none() {
+        let priced = crate::prices::Prices {
+            input: Some(2.7e-7),
+            output: Some(1.1e-6),
+            cache_read: Some(7e-8),
+            cache_creation: None,
+        };
+        let unpriced = crate::prices::Prices {
+            input: Some(1e-6),
+            ..Default::default()
+        };
+        let read = prices(&[
+            ("endpoint:litellm/ai/main:flash".into(), priced),
+            ("endpoint:litellm/ai/main:free".into(), unpriced),
+        ]);
+        let found: Vec<(String, String, f64)> = read
+            .iter()
+            .map(|r| {
+                (
+                    r.attributes[0].value.to_string(),
+                    r.attributes[1].value.to_string(),
+                    r.value,
+                )
+            })
+            .collect();
+        let flash = "endpoint:litellm/ai/main:flash".to_owned();
+        assert_eq!(
+            found,
+            vec![
+                (flash.clone(), "input".into(), 2.7e-7),
+                (flash.clone(), "output".into(), 1.1e-6),
+                (flash.clone(), "cacheRead".into(), 7e-8),
+                (flash, "cacheCreation".into(), 2.7e-7),
+            ]
+        );
+    }
+
+    #[test]
     fn the_gauges_are_reported_only_while_the_job_is_confirmed_and_not_once_stopping() {
         let mut holding = Holding::default();
         assert!(!holding.reports(), "never confirmed");
@@ -739,7 +809,10 @@ pub(crate) mod tests {
         slots_taken: &HashMap<Uuid, u64>,
     ) -> HashMap<String, Points> {
         let quotas = quota::all(db, Utc::now()).await.unwrap();
-        let read = Arc::new(Mutex::new(readings(&quotas, in_turn, slots_taken)));
+        let read = Arc::new(Mutex::new(Readings {
+            prices: prices(&crate::prices::all(db).await.unwrap()),
+            ..readings(&quotas, in_turn, slots_taken)
+        }));
         let exporter = InMemoryMetricExporter::default();
         let provider = SdkMeterProvider::builder()
             .with_reader(PeriodicReader::builder(exporter.clone()).build())
@@ -753,6 +826,18 @@ pub(crate) mod tests {
     pub(crate) async fn emitted(db: &PgPool) -> Vec<(String, Vec<String>)> {
         let (credential, _) = reported(db).await;
         crate::autopilot::pace::test_util::a_pace_going();
+        crate::prices::store(
+            db,
+            "endpoint:litellm/ai/main:glm-5.2",
+            &crate::prices::Prices {
+                input: Some(6e-7),
+                output: Some(2.2e-6),
+                ..Default::default()
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
         let mut emitted: Vec<(String, Vec<String>)> =
             gauges(db, &HashMap::new(), &HashMap::from([(credential, 1)]))
                 .await
