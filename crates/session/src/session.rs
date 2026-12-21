@@ -6246,7 +6246,7 @@ impl Hub {
         if params["configId"] == "mode" {
             return Err(RpcError::of(
                 ErrorKind::Invalid,
-                "sessions always run in auto mode",
+                "a session's mode is fixed",
             ));
         }
         let (agent, agent_session_id) = self.agent_for(id).await?;
