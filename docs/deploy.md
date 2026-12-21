@@ -391,12 +391,7 @@ Sessions get it as `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, and Claude Code's auto-comp
 A model without one keeps Claude Code's default and its warning about it.
 A manual endpoint that is a LiteLLM proxy isn't asked for its `/model/info`; give the windows by hand.
 
-**Auto mode on an endpoint model.**
-In auto mode Claude Code asks Anthropic's API to classify tool calls on the server, with the `auto-mode-classifier` beta (the change behind [auto-mode classifier billing](https://code.claude.com/docs/en/auto-mode-classifier-billing)).
-An endpoint that isn't Anthropic's answers without a verdict, so Claude Code would fall back to classifying with its own requests and warn that the session "isn't eligible because your requests go through 127.0.0.1:7811".
-There's nothing for the runtime's `/inference` route to implement there: the verdict comes from Anthropic's model, and the endpoint's model classifies anyway.
-So sessions on an endpoint model run with `CLAUDE_CODE_AUTO_MODE_SERVER=0`, which has Claude Code classify locally, on the endpoint's model, from the start, without the warning.
-Sessions on a Claude account reach Anthropic's API directly (through the egress proxy, not `/inference`), so the server classifier works for them and they don't see it.
+Sessions run Claude Code in `bypassPermissions` (docs/api.md), so it makes no auto mode classifier requests, to an endpoint or to Anthropic's API.
 
 ### With the LiteLLM operator
 
