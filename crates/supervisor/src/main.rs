@@ -1511,12 +1511,7 @@ async fn prepare(
             } else if let Some(store) = &store {
                 tools_from_store(store, &env, Path::new(&home), repo, sink).await
             } else {
-                // Only locked versions, verified against the lockfile's checksums and provenance (ADR 12). Only for
-                // this install: the agent may still add tools and lock them.
-                let mut install_env = env.clone();
-                install_env.push(("MISE_LOCKED".into(), "1".into()));
-                install_env.push(("MISE_LOCKED_VERIFY_PROVENANCE".into(), "1".into()));
-                run_cmd(&install_env, &repo.path, "mise", &["install"])
+                run_cmd(&locked_install_env(&env), &repo.path, "mise", &["install"])
                     .await
                     .err()
                     .map(|e| format!("mise install failed: {e:#}"))
@@ -1557,7 +1552,8 @@ async fn prepare(
 const STORE_WAIT: Duration = Duration::from_secs(60 * 60);
 
 /// Asks the runtime's installer for the repository's locked tools (ADR 12), and makes shims for what the store holds;
-/// why any tool isn't there, if one isn't. Nothing is installed into the session's own volume instead.
+/// the tools the store doesn't take by design install into the session's own volume, locked and verified as without
+/// a store. Why any tool isn't there, if one isn't: tools refused for cause aren't installed into the volume instead.
 async fn tools_from_store(
     store: &Path,
     env: &[(String, String)],
@@ -1575,7 +1571,7 @@ async fn tools_from_store(
         return Some(format!("asking the tool store failed: {e:#}"));
     }
     let (outcomes, error) = waiting.answer(STORE_WAIT).await;
-    let hidden = stale_entries(store, env, repo, &outcomes).await;
+    let hidden = hidden_entries(store, env, repo, &outcomes).await;
     if let Err(e) = tools::build_view(store, home, &hidden) {
         tracing::warn!(
             error = format!("{e:#}"),
@@ -1589,18 +1585,66 @@ async fn tools_from_store(
             "linking the tool store's rust toolchains"
         );
     }
+    let local = tools::local_installs(&outcomes);
+    let mut local_failures = HashMap::new();
+    if !local.is_empty() {
+        let _ = send(
+            sink,
+            &FromSupervisor::Status {
+                message:
+                    "installing the tools the tool store doesn't take into the session's volume"
+                        .into(),
+            },
+        )
+        .await;
+        // `mise install tool@version` still applies the tool's options from the repository's `mise.toml`.
+        let install_env = locked_install_env(env);
+        for spec in local {
+            if let Err(e) = run_cmd(&install_env, &repo.path, "mise", &["install", &spec]).await {
+                local_failures.insert(spec, format!("{e:#}"));
+            }
+        }
+    }
     if let Err(e) = run_cmd(env, &repo.path, "mise", &["reshim"]).await {
         tracing::warn!(
             error = format!("{e:#}"),
             "making shims for the tool store's tools"
         );
     }
-    tools::report(&outcomes, error.as_deref())
+    tools::report(&outcomes, error.as_deref(), &local_failures)
 }
 
-/// Where in the store (`<tool dir>/<version>`) the entries are that the installer refused as differing from upstream,
-/// as mise finds them there: the session's view of the store leaves them out.
-async fn stale_entries(
+/// `env` for installing the repository's tools: only locked versions, verified against the lockfile's checksums and
+/// provenance (ADR 12). Only for that install: the agent may still add tools and lock them.
+fn locked_install_env(env: &[(String, String)]) -> Vec<(String, String)> {
+    let mut env = env.to_vec();
+    env.push(("MISE_LOCKED".into(), "1".into()));
+    env.push(("MISE_LOCKED_VERIFY_PROVENANCE".into(), "1".into()));
+    env
+}
+
+/// Whether the session's view of the store leaves out the store's entry for `outcome`'s tool, if it has one: an entry
+/// the installer refused as differing from upstream, or the build without options of a tool the store doesn't take
+/// because it has options, which then installs into the session's volume rather than resolving to that build. Rust
+/// stays: the session's rust toolchains link to the store's whatever the view holds.
+fn hidden_in_view(outcome: &sloppod_protocol::tool_store::ToolOutcome) -> bool {
+    use sloppod_protocol::tool_store::{Refusal, ToolResult};
+    match &outcome.result {
+        ToolResult::Refused {
+            reason: Refusal::StoreDiffers,
+            ..
+        } => true,
+        ToolResult::Refused {
+            reason: Refusal::Unsupported,
+            ..
+        } => !matches!(outcome.tool.as_str(), "rust" | "core:rust"),
+        _ => false,
+    }
+}
+
+/// Where in the store (`<tool dir>/<version>`) the entries are that [`hidden_in_view`] leaves out of the session's
+/// view, as mise finds them there.
+async fn hidden_entries(
     store: &Path,
     env: &[(String, String)],
     repo: &Repo,
@@ -1613,16 +1657,20 @@ async fn stale_entries(
     ));
     let mut hidden = Vec::new();
     for outcome in outcomes {
-        let (
+        let Some(version) = &outcome.version else {
+            continue;
+        };
+        if !hidden_in_view(outcome) {
+            continue;
+        }
+        // A tool the store doesn't take is usually not in it at all, or only in the session's own volume.
+        let expected = matches!(
+            outcome.result,
             sloppod_protocol::tool_store::ToolResult::Refused {
                 reason: sloppod_protocol::tool_store::Refusal::StoreDiffers,
                 ..
-            },
-            Some(version),
-        ) = (&outcome.result, &outcome.version)
-        else {
-            continue;
-        };
+            }
+        );
         let spec = format!("{}@{version}", outcome.tool);
         let found = Command::new("mise")
             .args(["where", &spec])
@@ -1636,14 +1684,16 @@ async fn stale_entries(
                 let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
                 match Path::new(&path).strip_prefix(store) {
                     Ok(entry) => hidden.push(entry.to_owned()),
-                    Err(_) => {
+                    Err(_) if expected => {
                         tracing::warn!(%spec, %path, "a refused store entry isn't in the store")
                     }
+                    Err(_) => {}
                 }
             }
-            Ok(output) => {
+            Ok(output) if expected => {
                 tracing::warn!(%spec, stderr = %String::from_utf8_lossy(&output.stderr), "finding a refused store entry")
             }
+            Ok(_) => {}
             Err(e) => tracing::warn!(%spec, error = %e, "running mise where"),
         }
     }

@@ -125,7 +125,7 @@ pub fn plan(request: &InstallRequest) -> Result<Plan, String> {
                     version,
                     Refusal::Unsupported,
                     "it has tool options, which change the build mise installs but not where: the store holds \
-                     only each version's build without options, so it installs into the session's own volume"
+                     only each version's build without options, so the session installs it into its own volume"
                         .to_owned(),
                 ));
             } else if entry.backend != RUST && entry.url.is_none() {
@@ -207,13 +207,12 @@ pub fn plan(request: &InstallRequest) -> Result<Plan, String> {
 
 fn unsupported(kind: &str) -> String {
     if kind == "packslip" {
-        return "only packslip tools from GitHub (`packslip:github.com/...`) are in the tool store, so it wasn't \
-                installed; `mise install` in the session installs it into the session's own volume"
+        return "only packslip tools from GitHub (`packslip:github.com/...`) are in the tool store, so the \
+                session installs it into its own volume"
             .to_owned();
     }
     format!(
-        "{kind} tools aren't in the tool store yet, so it wasn't installed; `mise install` in the session installs it \
-         into the session's own volume"
+        "{kind} tools aren't in the tool store yet, so the session installs it into its own volume"
     )
 }
 
