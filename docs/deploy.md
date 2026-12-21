@@ -385,6 +385,9 @@ A session whose supervisor is still preparing its pod or agent, or whose agent t
 Then it closes its UIs' `/acp` connections with "going away" (1001), and they reconnect to another replica.
 With no other replica to take them (a Deployment that stops its one replica before starting the next, as `Recreate` does), its sessions with a link stay where they are until it exits, and their supervisors reconnect to the next runtime as before; those without one are released as above.
 Sessions on Claude or Codex aren't affected: they reach their providers through the egress listener, not the runtime.
+Meanwhile it lets the model answers in flight on its endpoint proxy finish, for up to 60 seconds, and refuses new ones.
+Its servers (the UI and API, the sessions' port, the authorizer and the previews) keep accepting all along, and for at least 8 seconds after `SIGTERM`: its endpoint's removal takes about that long to reach Envoy Gateway and Cilium, which send it requests until then.
+Only once the drain is done and those seconds have passed do they stop accepting; the requests in flight then have up to 5 seconds to finish (the authorizer's connections get a GOAWAY, so Envoy opens new ones to another replica), and what's still open after that, such as Envoy's access log streams, is cut as the replica exits.
 
 **Context windows.**
 Claude Code doesn't know an endpoint's models, so without a window it assumes its default and compacts against that, often far too early.

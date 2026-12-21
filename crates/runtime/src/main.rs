@@ -2,6 +2,7 @@ mod acp;
 mod api;
 mod authz;
 mod blobs;
+mod closing;
 mod costs;
 #[cfg(test)]
 mod credentials_tests;
@@ -714,7 +715,14 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
-    let authz = tokio::spawn(authz::serve(config.authz_listen, state.clone(), meters));
+    // The servers keep accepting until the replica has drained, then let their requests in flight finish.
+    let (close, closed) = closing::channel();
+    let mut authz = tokio::spawn(authz::serve(
+        config.authz_listen,
+        state.clone(),
+        meters,
+        closed.clone(),
+    ));
     // Calls on sessions another replica owns go there, and theirs on this one's come here (ADR 38).
     let peer_tls = peers::Tls::new(&state.ca)?;
     let peer_listener = tokio::net::TcpListener::bind(config.peer_listen).await?;
@@ -788,7 +796,7 @@ async fn main() -> anyhow::Result<()> {
     // Only now may draining replicas hand it sessions (ADR 38, "Deploys"): their supervisors can link here.
     replicas::listening(&state.db, state.replica, &state.hub).await;
     // Preview hosts on a port of their own (ADR 34), only when there's a domain for them.
-    let previews = match &config.preview_domain {
+    let mut previews = match &config.preview_domain {
         Some(domain) => {
             let app = previews::Previews::new(
                 domain.clone(),
@@ -799,9 +807,9 @@ async fn main() -> anyhow::Result<()> {
             .router();
             let listener = tokio::net::TcpListener::bind(config.previews_listen).await?;
             tracing::info!(listen = %config.previews_listen, %domain, "serving previews");
-            futures::future::Either::Left(async move { axum::serve(listener, app).await })
+            tokio::spawn(closing::serve(listener, app, closed.clone()))
         }
-        None => futures::future::Either::Right(std::future::pending()),
+        None => tokio::spawn(async { Ok(()) }),
     };
     tracing::info!(
         listen = %config.listen,
@@ -810,22 +818,31 @@ async fn main() -> anyhow::Result<()> {
         peers = %config.peer_listen,
         "sloppod runtime up"
     );
-    let http = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    );
-    let sessions = axum::serve(
-        sessions_listener,
-        sessions.into_make_service_with_connect_info::<SocketAddr>(),
-    );
+    let mut http = tokio::spawn(closing::serve(listener, app, closed.clone()));
+    let mut sessions = tokio::spawn(closing::serve(sessions_listener, sessions, closed));
+    let previewing = config.preview_domain.is_some();
     let mut runs_stopped = true;
+    // A server that ends before the close has failed; the replica exits rather than serving without it.
     tokio::select! {
-        result = http => result?,
-        result = sessions => result?,
-        result = previews => result?,
-        result = authz => result??,
+        result = &mut http => anyhow::bail!("the HTTP server stopped: {:?}", result?),
+        result = &mut sessions => anyhow::bail!("the sessions' server stopped: {:?}", result?),
+        result = &mut previews, if previewing => anyhow::bail!("the previews' server stopped: {:?}", result?),
+        result = &mut authz => anyhow::bail!("the authorizer stopped: {:?}", result?),
         () = peer_link => {}
         stopped = stopping(&state, embedding.clone()) => runs_stopped = stopped,
+    }
+    // Bounded, so the rest of the stop fits in the pod's grace period; what's still open after it is cut.
+    close.close();
+    if tokio::time::timeout(closing::CLOSE, async {
+        let _ = tokio::join!(&mut http, &mut sessions, &mut previews, &mut authz);
+    })
+    .await
+    .is_err()
+    {
+        // Envoy's access log streams don't end by themselves, so this is the usual case with any open.
+        tracing::info!(
+            "connections still open after the servers closed; they're cut as the replica exits"
+        );
     }
     // The heartbeat stops first, or it would write the row again after it was deleted.
     stop_embedding(&embedding).await;
@@ -949,6 +966,7 @@ async fn stopping(state: &AppState, embedding: Embedding) -> bool {
         _ = terminate.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
+    let signalled = tokio::time::Instant::now();
     // The drain (ADR 38, "Deploys"), alongside, so a slow database doesn't eat into the time model answers have to
     // finish. Draining first, so the replica takes no job, row or session back, and fails its readiness; its job runs
     // and claimed work stop before their leases and claims go, so the next holder's don't overlap them.
@@ -1044,7 +1062,10 @@ async fn stopping(state: &AppState, embedding: Embedding) -> bool {
         );
     }
     // Before the replica deregisters, which frees its leases too.
-    handoff.await.unwrap_or(false)
+    let stopped = handoff.await.unwrap_or(false);
+    // The proxies in front may still send it requests until its endpoint's removal reaches them.
+    tokio::time::sleep_until(signalled + closing::LINGER).await;
+    stopped
 }
 
 /// How long nothing needs a session before the hub drops its live state (ADR 38).
