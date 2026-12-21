@@ -1790,7 +1790,7 @@ pub fn watch_stack(state: &AppState, proposal: &db::ProposalRow) {
                             break 'step false;
                         };
                         if let Err(e) = app
-                            .disable_pull_auto_merge_in(&repo, &top_node_id)
+                            .disable_pull_auto_merge_in(&repo, &top_node_id, true)
                             .instrument(span.clone())
                             .await
                         {
