@@ -21,7 +21,7 @@ impl FakePods {
         self.files
             .lock()
             .unwrap()
-            .insert(path.to_owned(), (bytes.to_vec(), mtime));
+            .insert(format!("work/{path}"), (bytes.to_vec(), mtime));
     }
 }
 
