@@ -241,13 +241,13 @@ jobs:
             --set session.priorityClassName=sessions)
           grep -q 'priorityClassName: "runtime-high"' <<< "$out"
           grep -A1 'name: SLOPPOD_SESSION_PRIORITY_CLASS' <<< "$out" | grep -q 'value: "sessions"'
-      # The tool installer's egress policy (ADR 12): with the store and network policies on, and only then.
-      - name: The chart holds the tool installer's egress with the store on
+      # The tool installer's egress policy (ADR 12): with the store on, and only then; and the runtime's always.
+      - name: The chart holds the runtime's ingress, and the tool installer's egress with the store on
         run: |
           base="--set database.existingSecret=db --set masterKey.existingSecret=key --set blobs.s3.bucket=b --set blobs.s3.existingSecret=s3"
           if helm template charts/sloppod $base | grep -q 'sloppod-tool-installer$'; then exit 1; fi
-          if helm template charts/sloppod $base --set toolStore.enabled=true --set networkPolicy.enabled=false \
-            | grep -q 'sloppod-tool-installer$'; then exit 1; fi
+          helm template charts/sloppod $base | grep -q 'name: release-name-sloppod-runtime$'
+          helm template charts/sloppod $base --set networkPolicy.enabled=false | grep -q 'name: release-name-sloppod-runtime$'
           out=$(helm template charts/sloppod $base --set toolStore.enabled=true)
           grep -A3 'endpointSelector:' <<< "$out" | grep -q 'app.kubernetes.io/component: sloppod-tool-installer'
           grep -q 'except: \[0.0.0.0/8, 10.0.0.0/8' <<< "$out"
