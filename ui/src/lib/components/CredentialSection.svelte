@@ -124,29 +124,34 @@
   let newSecret = $state('');
   let replaceError = $state<string | null>(null);
   let replacing = $state(false);
-  /** Why the runtime wants the owner to confirm the new secret: a ChatGPT login for another account. */
-  let otherAccount = $state<string | null>(null);
+  /**
+   * Why the runtime wants the owner to confirm a new secret (a ChatGPT login for another account), with the secret it was
+   * about: offered only while the field still holds that one.
+   */
+  let otherAccountFor = $state<{ why: string; secret: string } | null>(null);
+  const otherAccount = $derived(otherAccountFor && otherAccountFor.secret === newSecret.trim() ? otherAccountFor.why : null);
 
   function closeReplace() {
     replacingFor = null;
     newSecret = '';
     replaceError = null;
-    otherAccount = null;
+    otherAccountFor = null;
   }
 
   /** Gives the credential a new secret in place, so the sessions and grants naming it keep it. */
   async function replaceSecret(credential: Credential, otherAccountToo = false) {
-    if (newSecret.trim() === '' || replacing) return;
+    const secret = newSecret.trim();
+    if (secret === '' || replacing) return;
     replacing = true;
     replaceError = null;
-    otherAccount = null;
+    otherAccountFor = null;
     try {
-      await api.replaceCredentialSecret(credential.id, newSecret.trim(), otherAccountToo);
+      await api.replaceCredentialSecret(credential.id, secret, otherAccountToo);
       toastManager.success(`Replaced ${credential.name}'s ${spec.secret.label.toLowerCase()}`);
       closeReplace();
       await onChanged();
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409) otherAccount = e.message;
+      if (e instanceof ApiError && e.status === 409) otherAccountFor = { why: e.message, secret };
       else replaceError = errorMessage(e);
     } finally {
       replacing = false;

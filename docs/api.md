@@ -419,8 +419,9 @@ The hourly GitHub token read keeps the standing it found in the same transaction
 Any credential but an `oauth` sign-in is signed in to again by giving it a new secret in place (`PUT /credentials/{id}/secret`), so the grants naming it, its default and what's known of its limits stay with it.
 The new secret is checked as one added would be, with the credential's config (what's derived from the secret read again); a ChatGPT login's waits for a refresh going on with the old one.
 A GitHub token's reach is read again with the new token, which must be the same GitHub user's (`400` otherwise): the grants naming it chose to act as that user (ADR 29).
-A reach read with the old token that ends after the replacement isn't kept, and each replica builds its client for a GitHub App or token again from the new secret.
-A ChatGPT login is refreshed with ChatGPT's token endpoint before it's kept, so one already spent or revoked gets `400` (one ChatGPT can't be asked about is kept, for the next refresh to check); one for another ChatGPT account than the credential's gets `409` unless the body says `other_account: true`, since what's known of its limits is the old account's.
+The user is told by GitHub's number for them (`config.user_id`), which a rename keeps; a token added before that was kept is told by its login.
+A reach read with the old token that ends after the replacement isn't kept, each replica builds its client for a GitHub App or token again from the new secret, and a GraphQL read allowed on a token's reach carries the token that reach was read for, not one given since.
+A ChatGPT login is refreshed with ChatGPT's token endpoint before it's kept, so one already spent or revoked gets `400` (one ChatGPT can't be asked about is kept, for the next refresh to check), as does one whose refresh ChatGPT took but answered unreadably, leaving the credential as it was; one for another ChatGPT account than the credential's gets `409` unless the body says `other_account: true`, since what's known of its limits is the old account's.
 An `oauth` sign-in gets `400`: it's renewed by signing in to its server again.
 
 **Own capabilities** ([ADR 2](adr/0002-capabilities.md)): the user defines capabilities sloppod passes through without knowing what they are.

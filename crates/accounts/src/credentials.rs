@@ -257,6 +257,11 @@ pub fn is_refusal(error: &str) -> bool {
 #[error("{0}")]
 pub struct Invalid(pub String);
 
+/// ChatGPT took a refresh, but its answer couldn't be read: the refresh token it was sent may be spent.
+#[derive(Debug, thiserror::Error)]
+#[error("ChatGPT took the refresh but its answer couldn't be read: {0}")]
+struct UnreadRefresh(String);
+
 /// Why a credential isn't given a new secret in place ([`Credentials::replace_secret`]).
 #[derive(Debug)]
 pub enum NotReplaced {
@@ -640,10 +645,20 @@ impl Credentials {
         };
         let was = |key: &str| row.config(key).unwrap_or_default().to_owned();
         let is = |key: &str| stored_config[key].as_str().unwrap_or_default().to_owned();
-        if row.kind == GITHUB_USER && is("login") != was("login") {
+        // By GitHub's number for the user, which a rename keeps and nobody else is given; a token added before it was
+        // kept is known only by its login.
+        let same_user = match (
+            row.config["user_id"].as_u64(),
+            stored_config["user_id"].as_u64(),
+        ) {
+            (Some(before), after) => after == Some(before),
+            (None, _) => is("login") == was("login"),
+        };
+        if row.kind == GITHUB_USER && !same_user {
             return Ok(Some(Err(Invalid(format!(
-                "this token is {}'s, not {}'s; add it as another token instead",
+                "this token is another GitHub user's ({}) than {}'s ({}); add it as another token instead",
                 is("login"),
+                row.name,
                 was("login")
             ))
             .into())));
@@ -666,6 +681,12 @@ impl Credentials {
                 Err(e) if is_refusal(&e.to_string()) => {
                     return Ok(Some(Err(Invalid(format!(
                         "ChatGPT refused this login: {e:#}. Sign in with `codex login` again and paste the new auth.json without using that login elsewhere"
+                    ))
+                    .into())));
+                }
+                Err(e) if e.downcast_ref::<UnreadRefresh>().is_some() => {
+                    return Ok(Some(Err(Invalid(format!(
+                        "{e:#}, so this login may be spent already; the credential is left as it was. Sign in with `codex login` again and paste the new auth.json"
                     ))
                     .into())));
                 }
@@ -1255,7 +1276,10 @@ impl Credentials {
         if !status.is_success() {
             anyhow::bail!("refreshing the ChatGPT login failed ({status}); try again later");
         }
-        let refreshed: Value = response.json().await?;
+        let refreshed: Value = response
+            .json()
+            .await
+            .map_err(|e| UnreadRefresh(e.to_string()))?;
         let field = |name: &str| refreshed[name].as_str().map(str::to_owned);
         if let Some(access) = field("access_token") {
             tokens.access_token = access;
@@ -1306,6 +1330,12 @@ impl Credentials {
             .with_context(|| {
                 format!("the GitHub token {credential} this session acts with is gone")
             })?;
+        self.github_user_client(&row).await
+    }
+
+    /// The client acting with a `github-user` token row as read: what a check of the row's config, such as its reach,
+    /// holds for, even if the token was given a new secret since.
+    pub async fn github_user_client(&self, row: &CredentialRow) -> anyhow::Result<Arc<GitHubApp>> {
         let mut cache = self.github.lock().await;
         if let Some((built_from, client)) = cache.get(&row.id)
             && *built_from == row.secret
@@ -1375,6 +1405,7 @@ impl Credentials {
             match sloppod_github::inspect_user_token(&self.http, &self.github_api, token).await? {
                 Ok(token) => Ok(serde_json::json!({
                     "login": token.login,
+                    "user_id": token.user_id,
                     "expires_at": token.expires_at.map(|at| at.to_rfc3339()),
                     "repositories": token.repositories,
                     "writable": token.writable,
@@ -2228,7 +2259,7 @@ mod tests {
 
         // Another GitHub user's token isn't: the grants naming it chose to act as its user (ADR 29).
         sqlx::query(
-            "update credentials set config = config || '{\"login\": \"ada\"}' where id = $1",
+            "update credentials set config = config || '{\"login\": \"ada\", \"user_id\": 1}' where id = $1",
         )
         .bind(tokens[0].id)
         .execute(&db)
@@ -2240,8 +2271,21 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            matches!(refused, Err(NotReplaced::Invalid(Invalid(why))) if why.contains("octo's, not ada's"))
+            matches!(refused, Err(NotReplaced::Invalid(Invalid(why))) if why.contains("another GitHub user's (octo)"))
         );
+        // The same user, renamed since: told by GitHub's number for them, not the login.
+        sqlx::query("update credentials set config = config || '{\"login\": \"octo-was\", \"user_id\": 583231}' where id = $1")
+            .bind(tokens[0].id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let renamed = credentials
+            .replace_secret("dev", tokens[0].id, "github_pat_good", false)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(renamed.config["login"], "octo");
     }
 
     /// A fake ChatGPT token endpoint: `good` is refreshed into `fresh`, any other refresh token refused.

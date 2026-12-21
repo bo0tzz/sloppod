@@ -10378,6 +10378,10 @@ test('any credential takes a new secret in place, and a ChatGPT login for anothe
     await form.getByRole('button', { name: 'Save' }).click();
     const confirm = form.getByTestId('replace-other-account');
     await expect(confirm).toContainText('another ChatGPT account (acct-2)');
+    // Confirming is for the login it was about: another one pasted since isn't offered it.
+    await form.locator('textarea').fill(auth('acct-3'));
+    await expect(confirm).toBeHidden();
+    await form.locator('textarea').fill(auth('acct-2'));
     await confirm.getByRole('button', { name: 'Replace it anyway' }).click();
     await expect(form).toBeHidden();
     const stored: { config: { account_id: string } }[] = await (await page.request.get('/api/v1/credentials')).json();
