@@ -698,8 +698,7 @@ fn client(headers: &HeaderMap, peer: SocketAddr) -> String {
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
         .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .next_back()
+        .rfind(|v| !v.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| peer.ip().to_string())
 }
