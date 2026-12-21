@@ -391,12 +391,7 @@ Sessions get it as `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, and Claude Code's auto-comp
 A model without one keeps Claude Code's default and its warning about it.
 A manual endpoint that is a LiteLLM proxy isn't asked for its `/model/info`; give the windows by hand.
 
-**Auto mode on an endpoint model.**
-In auto mode Claude Code asks Anthropic's API to classify tool calls on the server, with the `auto-mode-classifier` beta (the change behind [auto-mode classifier billing](https://code.claude.com/docs/en/auto-mode-classifier-billing)).
-An endpoint that isn't Anthropic's answers without a verdict, so Claude Code would fall back to classifying with its own requests and warn that the session "isn't eligible because your requests go through 127.0.0.1:7811".
-There's nothing for the runtime's `/inference` route to implement there: the verdict comes from Anthropic's model, and the endpoint's model classifies anyway.
-So sessions on an endpoint model run with `CLAUDE_CODE_AUTO_MODE_SERVER=0`, which has Claude Code classify locally, on the endpoint's model, from the start, without the warning.
-Sessions on a Claude account reach Anthropic's API directly (through the egress proxy, not `/inference`), so the server classifier works for them and they don't see it.
+Sessions run Claude Code in `bypassPermissions` (docs/api.md), so it makes no auto mode classifier requests, to an endpoint or to Anthropic's API.
 
 ### With the LiteLLM operator
 
@@ -615,6 +610,8 @@ A tool upstream won't lock is refused on its own, without the rest of the sessio
 It takes aqua, `github:`, `gitlab:`, `forgejo:`, packslip (for projects on GitHub) and core tools (node, rust and the like) without tool options.
 Sessions mount the store read-only.
 At start, a session on a repository with a `mise.lock` asks the installer for the repository's tools instead of installing them into its own volume, and mise runs them from the store (`MISE_SHARED_INSTALL_DIRS`).
+A session keeps an answer with no tool refused for cause on its volume, and when it starts again (a wake) with the same request, and the store still records each tool it served as installed, it goes on from that answer without asking again; an answer that refused a tool as one the store doesn't take holds only until the runtime is upgraded, since which tools the store takes changes with it.
+So a wake doesn't wait on the installer when the tools haven't changed, and a session that already had a tool keeps its build until its request changes, even if upstream has since replaced that version's asset.
 A store entry the installer refuses because upstream has since replaced it is left out of the session's view of the store, so the old build doesn't run.
 A tool the store doesn't take (an `npm:`, `cargo:`, `go:` or `pipx:` tool, one with tool options) installs into the session's own volume instead, only at its locked version and verified against the lockfile, as without the store; the store's build of such a tool without its options is left out of the session's view.
 A tool the installer refuses for cause (a lock that disagrees with upstream, a store entry upstream has replaced, a failed download) isn't installed into the session's volume: the session starts without it, and its status says why, per tool.
