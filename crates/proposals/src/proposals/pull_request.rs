@@ -11,9 +11,7 @@ use sloppod_contracts::{
 
 use super::{branch_detail, err, head_branch, target_repo};
 use crate::credentials::Credentials;
-use crate::github::{
-    AutoMerge, GitHubApp, Held, MergeTarget, PushLog, StackMerge, UnreviewedMerge,
-};
+use crate::github::{AutoMerge, GitHubApp, Held, MergeTarget, PushLog, StackMerge};
 
 /// Why auto-merge isn't set with a pull request from `head`, if it isn't: the push guard keeps auto-merge to the
 /// reviewed change only for pushes through sloppod, and a branch granted to the session (ADR 2, 2026-12-09) takes
@@ -901,7 +899,6 @@ impl ProposalKind for Stack {
             ),
         };
         let mut auto_merge = false;
-        let mut merged = false;
         // An edit can ask for it with a granted branch in the stack: it isn't set all the same.
         let granted = target_repo(session, Some(repo)).ok().and_then(|own| {
             layers.iter().find_map(|l| {
@@ -936,20 +933,9 @@ impl ProposalKind for Stack {
                     )
                     .await
                 {
-                    Ok(AutoMerge::Set) => {
+                    Ok(()) => {
                         auto_merge = true;
                         " The stack merges once its required checks pass.".to_owned()
-                    }
-                    Ok(AutoMerge::Merged) => {
-                        merged = true;
-                        " Every layer's required checks had already passed, so the stack was merged now.".to_owned()
-                    }
-                    Err(e) if e.downcast_ref::<UnreviewedMerge>().is_some() => {
-                        merged = true;
-                        format!(
-                            " Every layer's required checks had already passed, so the stack was merged now, but {e}. {}",
-                            crate::pulls::TELL_THE_USER
-                        )
                     }
                     Err(e) => format!(
                         " Auto-merge couldn't be turned on ({e}), so it needs merging by hand. {}",
@@ -963,7 +949,6 @@ impl ProposalKind for Stack {
             "pull_requests": pulls,
             "stack": linked.ok(),
             "auto_merge": auto_merge,
-            "merged": merged,
             "message": message,
         }))
     }

@@ -162,10 +162,6 @@ where
     Ok(all)
 }
 
-/// How long a stack merged now is waited on to merge, and how often its merge is looked at meanwhile.
-const ASYNC_MERGE_WAIT: Duration = Duration::from_secs(120);
-const ASYNC_MERGE_POLL: Duration = Duration::from_secs(2);
-
 /// How long a push the authorizer let through may take to land, for work that needs branches to hold still.
 const PUSH_SETTLE: Duration = Duration::from_secs(10 * 60);
 
@@ -174,29 +170,17 @@ const PUSH_SETTLE: Duration = Duration::from_secs(10 * 60);
 pub enum AutoMerge {
     /// Auto-merge is on: it merges once its required checks pass.
     Set,
-    /// Its required checks had passed, so it was merged now (or put in its branch's merge queue, for a stack).
+    /// Its required checks had passed, so it was merged now.
     Merged,
 }
 
-/// A stack merged at once, but a layer merged at another commit than the one proposed, as this says.
-#[derive(Debug)]
-pub struct UnreviewedMerge(pub String);
-
-impl std::fmt::Display for UnreviewedMerge {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for UnreviewedMerge {}
-
 /// What [`GitHubApp::enable_auto_merge_held`] sets to merge.
 #[derive(Debug, Clone, Copy)]
-pub enum MergeTarget<'a> {
+pub enum MergeTarget {
     /// A pull request on its own; with `merge_if_clean`, one whose required checks have passed is merged now.
     Pull { merge_if_clean: bool },
-    /// A stack's top pull request, for the whole stack, whose pull requests these are, bottom to top.
-    Stack(&'a [u64]),
+    /// A stack's top pull request, for the whole stack.
+    Stack,
 }
 
 /// What [`GitHubApp::enable_auto_merge_held`] did.
@@ -1745,24 +1729,6 @@ impl GitHubApp {
         path: &str,
         payload: Option<&Value>,
     ) -> anyhow::Result<Value> {
-        let (status, body) = self.repo_exchange(method, repo, path, payload).await?;
-        if !status.is_success() {
-            bail!(
-                "GitHub refused it ({status}): {}",
-                body["message"].as_str().unwrap_or("no message")
-            );
-        }
-        Ok(body)
-    }
-
-    /// A write to the repository's REST API with its installation's token, with the status GitHub answered.
-    async fn repo_exchange(
-        &self,
-        method: reqwest::Method,
-        repo: &str,
-        path: &str,
-        payload: Option<&Value>,
-    ) -> anyhow::Result<(reqwest::StatusCode, Value)> {
         let token = self.token_for(repo).await?;
         self.audit(method.as_str(), &format!("/repos/{repo}{path}"));
         let mut request = self
@@ -1776,7 +1742,13 @@ impl GitHubApp {
         let response = request.send().await?;
         let status = response.status();
         let body: Value = response.json().await.unwrap_or(Value::Null);
-        Ok((status, body))
+        if !status.is_success() {
+            bail!(
+                "GitHub refused it ({status}): {}",
+                body["message"].as_str().unwrap_or("no message")
+            );
+        }
+        Ok(body)
     }
 
     pub async fn create_pull(&self, repo: &str, payload: &Value) -> anyhow::Result<Value> {
@@ -1926,107 +1898,30 @@ impl GitHubApp {
 
     /// Has a stack merge itself once its required checks pass: auto-merge on its top pull request `node_id`, covering
     /// every layer below it (`includeStack`; GitHub refuses auto-merge on a stacked pull request alone), with the top
-    /// pinned at the last of `layers`. `pulls` are the stack's, bottom to top, as `layers` are its branches and the
-    /// commits they were proposed at. No commit message is given: it would be the top's, on every layer's commit, so
-    /// GitHub's own is kept for each.
+    /// pinned at `top_sha`. No commit message is given: it would be the top's, on every layer's commit, so GitHub's own
+    /// is kept for each.
     ///
-    /// GitHub won't set it on a stack whose every layer can merge already ("not needed"): that one is merged now
-    /// instead, through the asynchronous merge (the only one that merges a stack), with the top pinned at its commit
-    /// as auto-merge would; the layers below aren't pinned, so once it has merged each one's merged head is checked
-    /// against the commit it was proposed at.
+    /// GitHub won't set it on a stack whose every layer can merge already ("not needed"). That one isn't merged now:
+    /// the only merge that takes a stack (`merge-async`) pins the top's head alone, so a layer below pushed to
+    /// meanwhile would merge unreviewed. It's refused, saying it needs merging by hand.
     pub async fn enable_stack_auto_merge(
         &self,
         repo: &str,
         node_id: &str,
-        pulls: &[u64],
-        layers: &[(&str, &str)],
-    ) -> anyhow::Result<AutoMerge> {
-        let (Some(&top), Some(&bottom), Some((_, top_sha))) =
-            (pulls.last(), pulls.first(), layers.last())
-        else {
-            bail!("the stack has no layers");
-        };
-        if pulls.len() != layers.len() {
-            bail!(
-                "the stack has {} pull requests but {} layers",
-                pulls.len(),
-                layers.len()
-            );
-        }
-        let (info, method) = self.merge_method(repo).await?;
-        let refused = match self
+        top_sha: &str,
+    ) -> anyhow::Result<()> {
+        let (_, method) = self.merge_method(repo).await?;
+        match self
             .arm_auto_merge(repo, node_id, method, top_sha, None, true)
             .await
         {
-            Ok(_) => return Ok(AutoMerge::Set),
-            Err(e) if e.to_string().contains("not needed") => e,
-            Err(e) => return Err(e),
-        };
-        tracing::info!(%repo, top, reason = %refused, "merging a stack now that every layer can merge");
-        // As with a single pull request merged now: the bottom's base is read just before, since nothing pins it.
-        let default = info["default_branch"].as_str().unwrap_or_default();
-        let base = self.pull(repo, bottom).await?["base"]["ref"].clone();
-        if base.as_str() != Some(default) {
-            bail!(
-                "#{bottom} is onto `{}` now, not `{default}`, so the stack wasn't merged",
-                base.as_str().unwrap_or_default()
-            );
-        }
-        let path = format!("/pulls/{top}/merge-async");
-        let payload = json!({"sha": top_sha, "merge_method": method.to_lowercase()});
-        let (status, mut result) = self
-            .repo_exchange(reqwest::Method::PUT, repo, &path, Some(&payload))
-            .await?;
-        match status.as_u16() {
-            200 | 202 => {}
-            // One asked for already, by an earlier attempt: it's ours if it's pinned to the same head.
-            409 if result["details"]["expected_head_sha"].as_str() == Some(*top_sha) => {}
-            _ => bail!(
-                "GitHub refused to merge the stack ({status}): {}",
-                result["details"]["message"]
-                    .as_str()
-                    .or(result["message"].as_str())
-                    .unwrap_or("no message")
+            Ok(_) => Ok(()),
+            Err(e) if e.to_string().contains("not needed") => bail!(
+                "every layer's required checks have already passed, so GitHub won't set it to merge ({e}), and \
+                 sloppod doesn't merge a stack itself, since GitHub's merge of a stack pins only its top"
             ),
+            Err(e) => Err(e),
         }
-        let deadline = Instant::now() + ASYNC_MERGE_WAIT;
-        while result["status"] == "pending" {
-            if Instant::now() >= deadline {
-                bail!(
-                    "GitHub was still merging the stack after {}s: check whether #{top} merged",
-                    ASYNC_MERGE_WAIT.as_secs()
-                );
-            }
-            let uuid = result["details"]["uuid"]
-                .as_str()
-                .context("GitHub didn't say which merge request it is")?
-                .to_owned();
-            tokio::time::sleep(ASYNC_MERGE_POLL).await;
-            result = self.repo_json(repo, &format!("{path}/{uuid}")).await?;
-        }
-        match result["status"].as_str() {
-            Some("merged") => {}
-            // Queued to merge, pinned as a merge now is: the queue merges what it was given.
-            Some("enqueued") => return Ok(AutoMerge::Merged),
-            _ => bail!(
-                "GitHub couldn't merge the stack: {}",
-                result["details"]["message"]
-                    .as_str()
-                    .unwrap_or("no reason given")
-            ),
-        }
-        for (number, (_, sha)) in pulls.iter().zip(layers) {
-            let pull = self.pull(repo, *number).await?;
-            let merged = pull["head"]["sha"].as_str().unwrap_or_default();
-            if merged != *sha {
-                return Err(UnreviewedMerge(format!(
-                    "#{number} merged at {merged}, not at {sha}, the commit it was proposed at: what merged wasn't \
-                     all reviewed"
-                ))
-                .into());
-            }
-        }
-        Ok(AutoMerge::Merged)
     }
 
     /// An open pull request from `head` into `base`, if there is one, in `create_pull`'s result shape.
@@ -2107,9 +2002,8 @@ impl GitHubApp {
     }
 
     /// Has a stack merge itself once its required checks pass, through auto-merge on its top pull request covering the
-    /// whole stack ([`Self::enable_stack_auto_merge`]), at `top_sha`; one whose every layer can merge already is merged
-    /// now ([`AutoMerge::Merged`]). Refused unless the stack holds exactly `pulls`, bottom to top: others in it would
-    /// merge unreviewed.
+    /// whole stack ([`Self::enable_stack_auto_merge`]), at `top_sha`. Refused unless the stack holds exactly `pulls`,
+    /// bottom to top: others in it would merge unreviewed.
     ///
     /// `layers` are each layer's branch and the commit it was proposed at, bottom to top. After turning auto-merge
     /// on, every layer must still be there with no push let through to it since `since`, or it's turned off again:
@@ -2120,7 +2014,7 @@ impl GitHubApp {
         merge: &StackMerge<'_>,
         pushes: &dyn PushLog,
         since: DateTime<Utc>,
-    ) -> anyhow::Result<AutoMerge> {
+    ) -> anyhow::Result<()> {
         let StackMerge {
             stack,
             pulls,
@@ -2142,12 +2036,11 @@ impl GitHubApp {
                 top_sha,
                 pushes,
                 since,
-                MergeTarget::Stack(pulls),
+                MergeTarget::Stack,
             )
             .await?
         {
-            Held::Enabled => Ok(AutoMerge::Set),
-            Held::Merged => Ok(AutoMerge::Merged),
+            Held::Enabled | Held::Merged => Ok(()),
             Held::Unsettled(why) => bail!("{why}"),
         }
     }
@@ -2159,7 +2052,7 @@ impl GitHubApp {
     /// given one), and one let through or landed while it went on turns it off again. GitHub can't merge
     /// commits before their required checks pass, so turning it off in time is enough. Any doubt turns it off.
     /// With [`MergeTarget::Pull`]'s `merge_if_clean`, one whose required checks have already passed is merged now instead
-    /// ([`Held::Merged`]), as a stack's top always is ([`MergeTarget::Stack`]).
+    /// ([`Held::Merged`]); a stack never is.
     #[allow(clippy::too_many_arguments)]
     pub async fn enable_auto_merge_held(
         &self,
@@ -2169,7 +2062,7 @@ impl GitHubApp {
         sha: &str,
         pushes: &dyn PushLog,
         since: DateTime<Utc>,
-        target: MergeTarget<'_>,
+        target: MergeTarget,
     ) -> anyhow::Result<Held> {
         let names: Vec<&str> = branches.iter().map(|(branch, _)| *branch).collect();
         // The authorizer sees a push start, not land, so a push it let through lately may still be on its way. Only one
@@ -2194,9 +2087,9 @@ impl GitHubApp {
                 self.enable_auto_merge(repo, node_id, sha, merge_if_clean)
                     .await?
             }
-            MergeTarget::Stack(pulls) => {
-                self.enable_stack_auto_merge(repo, node_id, pulls, branches)
-                    .await?
+            MergeTarget::Stack => {
+                self.enable_stack_auto_merge(repo, node_id, sha).await?;
+                AutoMerge::Set
             }
         };
         if armed == AutoMerge::Merged {
@@ -2218,7 +2111,7 @@ impl GitHubApp {
         let Some(doubt) = doubt else {
             return Ok(Held::Enabled);
         };
-        let stacked = matches!(target, MergeTarget::Stack(_));
+        let stacked = matches!(target, MergeTarget::Stack);
         match self
             .disable_pull_auto_merge_in(repo, node_id, stacked)
             .await
@@ -2767,12 +2660,6 @@ pub mod tests {
         clean: Mutex<Vec<u64>>,
         /// Each pull request merged at once (its number) and what the merge asked for.
         merged_now: Mutex<Vec<(u64, Value)>>,
-        /// Each stack merged in the background (its top's number) and what the merge asked for.
-        merged_async: Mutex<Vec<(u64, Value)>>,
-        /// A branch moved to a commit as a stack is merged in the background, once.
-        moves_on_merge: Mutex<Option<(String, String)>>,
-        /// Merges in the background fail.
-        async_merge_fails: bool,
         /// The App is installed nowhere: its installations are an empty list.
         pub uninstalled: bool,
         /// Whether each read of a user came with a token.
@@ -3124,43 +3011,6 @@ pub mod tests {
         Json(json!({"data": {}}))
     }
 
-    /// Merges a stack, the pull request named and those below it, in the background; its result is merged once
-    /// asked for (`merge_result`), unless [`Fake::async_merge_fails`].
-    async fn merge_async(
-        State(fake): State<Arc<Fake>>,
-        Path((_, _, number)): Path<(String, String, u64)>,
-        Json(body): Json<Value>,
-    ) -> (StatusCode, Json<Value>) {
-        fake.merged_async
-            .lock()
-            .unwrap()
-            .push((number, body.clone()));
-        if let Some((branch, sha)) = fake.moves_on_merge.lock().unwrap().take() {
-            fake.set_head(&branch, &sha);
-        }
-        let covered = fake.stack_below(number).unwrap_or(vec![number]);
-        fake.merged.lock().unwrap().extend(covered);
-        (
-            StatusCode::ACCEPTED,
-            Json(json!({"status": "pending", "details": {
-                "message": "Merge request enqueued.",
-                "uuid": format!("u{number}"),
-                "merge_method": body["merge_method"],
-                "merge_action": "default",
-                "expected_head_sha": body["sha"],
-            }})),
-        )
-    }
-
-    async fn merge_result(State(fake): State<Arc<Fake>>) -> Json<Value> {
-        if fake.async_merge_fails {
-            return Json(
-                json!({"status": "failed", "details": {"message": "Required status checks are failing"}}),
-            );
-        }
-        Json(json!({"status": "merged", "details": {"message": "Merged", "sha": "m"}}))
-    }
-
     /// Merges a pull request at once.
     async fn merge_now(
         State(fake): State<Arc<Fake>>,
@@ -3256,14 +3106,6 @@ pub mod tests {
             .route("/repos/{owner}/{name}/pulls", get(pulls))
             .route("/repos/{owner}/{name}/pulls/{number}", get(pull))
             .route("/repos/{owner}/{name}/pulls/{number}/merge", put(merge_now))
-            .route(
-                "/repos/{owner}/{name}/pulls/{number}/merge-async",
-                put(merge_async),
-            )
-            .route(
-                "/repos/{owner}/{name}/pulls/{number}/merge-async/{uuid}",
-                get(merge_result),
-            )
             .route("/repos/{owner}/{name}/stacks", get(stacks))
             .route("/repos/{owner}/{name}/stacks/{number}", get(stack))
             .route("/repos/{owner}/{name}/branches/{*branch}", get(branch))
@@ -3430,12 +3272,9 @@ pub mod tests {
                 .is_err()
         );
         assert!(auto_merging(&fake).is_empty());
-        assert_eq!(
-            app.auto_merge_stack("o/r", &merge(&[1, 2, 3]), &pushes, since)
-                .await
-                .unwrap(),
-            AutoMerge::Set
-        );
+        app.auto_merge_stack("o/r", &merge(&[1, 2, 3]), &pushes, since)
+            .await
+            .unwrap();
         // Set on the top for the whole stack.
         assert_eq!(auto_merging(&fake), [1, 2, 3]);
     }
@@ -3485,83 +3324,9 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn a_stack_whose_layers_can_all_merge_is_merged_now_at_the_proposed_top() {
+    async fn a_stack_whose_layers_can_all_merge_already_is_left_to_merge_by_hand() {
         let (fake, app) = serve(Fake {
             clean: Mutex::new(vec![1, 2, 3]),
-            ..unmerged()
-        })
-        .await;
-        assert_eq!(
-            app.auto_merge_stack(
-                "o/r",
-                &merge(&[1, 2, 3]),
-                &LocalPushes::default(),
-                Utc::now()
-            )
-            .await
-            .unwrap(),
-            AutoMerge::Merged
-        );
-        assert!(fake.auto_merges.lock().unwrap().is_empty());
-        assert!(fake.merged_now.lock().unwrap().is_empty());
-        assert_eq!(
-            *fake.merged_async.lock().unwrap(),
-            [(3, json!({"sha": "c", "merge_method": "squash"}))]
-        );
-        assert_eq!(*fake.merged.lock().unwrap(), [1, 2, 3]);
-    }
-
-    #[tokio::test]
-    async fn a_stack_with_a_layer_still_waiting_on_its_checks_is_set_to_merge() {
-        let (fake, app) = serve(Fake {
-            clean: Mutex::new(vec![2, 3]),
-            ..unmerged()
-        })
-        .await;
-        assert_eq!(
-            app.auto_merge_stack(
-                "o/r",
-                &merge(&[1, 2, 3]),
-                &LocalPushes::default(),
-                Utc::now()
-            )
-            .await
-            .unwrap(),
-            AutoMerge::Set
-        );
-        assert!(fake.merged_async.lock().unwrap().is_empty());
-        assert_eq!(auto_merging(&fake), [1, 2, 3]);
-    }
-
-    #[tokio::test]
-    async fn a_lower_layer_that_merged_at_another_commit_is_told() {
-        let (fake, app) = serve(Fake {
-            clean: Mutex::new(vec![1, 2, 3]),
-            moves_on_merge: Mutex::new(Some(("s-1".into(), "a2".into()))),
-            ..unmerged()
-        })
-        .await;
-        let told = app
-            .auto_merge_stack(
-                "o/r",
-                &merge(&[1, 2, 3]),
-                &LocalPushes::default(),
-                Utc::now(),
-            )
-            .await
-            .unwrap_err();
-        assert!(told.downcast_ref::<UnreviewedMerge>().is_some());
-        let told = told.to_string();
-        assert!(told.contains("#1 merged at a2"), "{told}");
-        assert!(told.contains("wasn't all reviewed"), "{told}");
-        assert_eq!(*fake.merged.lock().unwrap(), [1, 2, 3]);
-    }
-
-    #[tokio::test]
-    async fn a_stack_github_couldn_t_merge_says_why() {
-        let (_, app) = serve(Fake {
-            clean: Mutex::new(vec![1, 2, 3]),
-            async_merge_fails: true,
             ..unmerged()
         })
         .await;
@@ -3575,10 +3340,30 @@ pub mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(
-            told.contains("Required status checks are failing"),
-            "{told}"
-        );
+        assert!(told.contains("already passed"), "{told}");
+        assert!(told.contains("not needed"), "{told}");
+        assert!(fake.auto_merges.lock().unwrap().is_empty());
+        assert!(fake.merged_now.lock().unwrap().is_empty());
+        assert!(fake.merged.lock().unwrap().is_empty());
+        assert!(auto_merging(&fake).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stack_with_a_layer_still_waiting_on_its_checks_is_set_to_merge() {
+        let (fake, app) = serve(Fake {
+            clean: Mutex::new(vec![2, 3]),
+            ..unmerged()
+        })
+        .await;
+        app.auto_merge_stack(
+            "o/r",
+            &merge(&[1, 2, 3]),
+            &LocalPushes::default(),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(auto_merging(&fake), [1, 2, 3]);
     }
 
     #[tokio::test]
