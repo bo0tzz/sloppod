@@ -65,17 +65,22 @@ The session reaches the API server for it through its kube listener ([ADR 11](00
   A pod that sets its own is held to the quota as it is.
 - **More or less through a proposal, in place.** The session asks with `request_grant` (`namespace`, `{quota}`) while it holds one, and that's a raise of the grant it holds, as a `branch` grant is raised to force-push (ADR 2, 2026-12-09) or a `work` grant to a higher level: the same row, approved like a new grant, with its new quota shown beside the one it has.
   Lowering counts the same, so a session that's done with a big database can give the room back.
-  Approving it patches the ResourceQuota, and nothing else changes: the namespace, its workloads, the session's binding and its kube listener stay as they are, since the quota isn't part of what the binding was made for (`params_hash`).
+  Approving it patches the ResourceQuota, and nothing else changes: the namespace, its workloads, the session's binding and its kube listener stay as they are.
+  A binding is recorded with `params_hash`, which hashes only what it binds (`level`, `cluster_role`, `rules_hash`, `namespaces`, `cluster`, `rules`), not the rest of the grant's params, so a new quota leaves it the same binding.
   A quota lowered below what's in use stops new pods and claims until enough are gone; Kubernetes doesn't evict what runs.
   The owner can do the same from the grants list, granting `namespace` again with another quota.
 - **One namespace per session, named by its whole id**: `sloppod-s-<session id>` (46 characters), not ADR 2's `sloppod-s-<id8>`.
   Session ids are UUIDv7, whose first 8 hex digits are their creation time in units of about 65 seconds, so two sessions started a minute apart would share one.
   A session holds at most one `namespace` grant; a sub-session never inherits it and asks for its own, as with `kube`.
-- **It lives as long as the grant, and parking keeps it.** It's made when the grant is, and deleted when the grant ends: revoked, run out, or with the session when it's deleted.
+- **It lives as long as the grant, and parking keeps it.** It's made when the grant is, and deleted when the grant ends: revoked, run out, or with the session when it's purged.
+  Deleting a session keeps it, as it keeps the session's volume, until the purge a week later ([ADR 25](0025-session-lifecycle.md)), so a session restored meanwhile has its workloads back with its work.
   Parking keeps it and what runs there, so a database the session filled is still there when it wakes; its pods keep their share of the cluster meanwhile, held to the quota.
   Archiving deletes it, as it deletes the session's volume ([ADR 25](0025-session-lifecycle.md)): the grant stays, and resuming the session makes a new, empty namespace, as it makes a new workspace.
   The runtime makes and deletes it while reconciling the session's Kubernetes access (ADR 11's 2026-12-10 note), under the session's egress lock: its binding's record is what says the namespace exists, so a deletion that fails is tried again, after a restart too, until the API server says it's gone.
-- **Its level isn't tied to the rules approved.** The level is the chart's `<release>-namespace` ClusterRole: the chart's `write` rules for Kubernetes' built-in API groups, without NetworkPolicy writes (it still reads them), with no aggregation.
+- **Its level isn't tied to the rules approved.** The level is the chart's `<release>-namespace` ClusterRole: the chart's `write` rules for Kubernetes' built-in API groups, without NetworkPolicy or Ingress writes (it still reads them), with no aggregation.
+  Nothing it makes there should reach past the namespace through a controller, which its network policy can't see: an Ingress, or a Service of type `LoadBalancer` or `NodePort` or with `externalIPs`, asks an ingress or load-balancer controller for outside exposure.
+  So Ingress writes are left out, and a ValidatingAdmissionPolicy on requests from sessions' ServiceAccounts (`sloppod-session-*` in sloppod's namespace) in `sloppod-s-*` namespaces refuses a Service that isn't a plain `ClusterIP` one (headless included) without `externalIPs`.
+  What else it can make stays inside the namespace: pods, claims (bounded by the quota's storage), Services, ConfigMaps, Secrets, Jobs and the like.
   It's bound, by a RoleBinding in the namespace, to the session's ServiceAccount, and the authorizer judges requests against it as for any `kube` grant.
   Unlike a `kube` grant, a `namespace` grant doesn't record its level's rules and isn't revoked when they change.
   What that tie guards against is a grant approved as a read starting to write; this grant writes everything its level allows from the start, in a namespace that holds only the session's own workloads.
