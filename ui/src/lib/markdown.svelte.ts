@@ -131,9 +131,12 @@ function svgImage(svg: string): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(new XMLSerializer().serializeToString(root))}`;
 }
 
+// Wrapped so `Markdown.svelte` can give the block a copy button that stays put while the code scrolls sideways.
+const codeBlock = (pre: string) => `<div class="code-block">${pre}</div>`;
+
 function code({ text, lang }: Tokens.Code): string {
   const language = /^[\w+#-]+/.exec(lang ?? "")?.[0];
-  if (!language) return `<pre><code>${escape(text)}</code></pre>`;
+  if (!language) return codeBlock(`<pre><code>${escape(text)}</code></pre>`);
   if (language === "mermaid" && drawDiagrams) {
     const image = diagram(text);
     if (image) return `<p><img class="mermaid-diagram" src="${escape(image)}" alt="Diagram"></p>`;
@@ -141,9 +144,9 @@ function code({ text, lang }: Tokens.Code): string {
   if (language !== "mermaid") needHighlighter();
   if (hljs?.getLanguage(language)) {
     const html = hljs.highlight(text, { language, ignoreIllegals: true }).value;
-    return `<pre><code class="hljs language-${language}">${html}</code></pre>`;
+    return codeBlock(`<pre><code class="hljs language-${language}">${html}</code></pre>`);
   }
-  return `<pre><code class="language-${language}">${escape(text)}</code></pre>`;
+  return codeBlock(`<pre><code class="language-${language}">${escape(text)}</code></pre>`);
 }
 
 function tex(source: string, raw: string, displayMode: boolean): string {
@@ -253,6 +256,7 @@ const ALLOWED_TAGS = [
   "br",
   "code",
   "del",
+  "div",
   "em",
   "h1",
   "h2",
@@ -296,6 +300,8 @@ function allowedClass(node: Element, name: string): boolean {
       return /^hljs-[\w-]+$|^[a-z]+_+$|^katex(-[\w-]+)?$/.test(name) || inKatex(node);
     case "IMG":
       return name === "mermaid-diagram";
+    case "DIV":
+      return name === "code-block";
     default:
       return false;
   }
