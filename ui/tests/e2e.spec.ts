@@ -9876,8 +9876,8 @@ test('comments on lines of a pull request go to its agent with the rejection (#5
   await card.getByRole('button', { name: 'Review' }).click();
   const code = detail.getByTestId('diff').filter({ hasText: 'ui/src/lib/acp/connection.ts' });
   const composer = detail.getByTestId('comment-composer');
-  await expect(detail.getByTestId('proposal-approve')).toHaveClass(/(^|\s)bg-success(\s|$)/);
-  await expect(detail.getByTestId('proposal-reject')).toHaveClass(/border-danger/);
+  await expect(page.getByTestId('proposal-approve')).toHaveClass(/(^|\s)bg-success(\s|$)/);
+  await expect(page.getByTestId('proposal-reject')).toHaveClass(/border-danger/);
 
   // One line, from the button beside it.
   await code.getByRole('button', { name: 'Comment on line 1', exact: true }).click();
@@ -9931,10 +9931,10 @@ test('comments on lines of a pull request go to its agent with the rejection (#5
   await expect(detail.getByTestId('line-comment')).toHaveCount(2);
 
   // While there are comments, Reject is the prominent button; approving, which drops them, recedes but still works.
-  const approve = detail.getByTestId('proposal-approve');
+  const approve = page.getByTestId('proposal-approve');
   await expect(approve).toBeEnabled();
   await expect(approve).toHaveClass(/border-success/);
-  await expect(detail.getByTestId('proposal-reject')).toHaveClass(/(^|\s)bg-danger(\s|$)/);
+  await expect(page.getByTestId('proposal-reject')).toHaveClass(/(^|\s)bg-danger(\s|$)/);
 
   // Reject carries the comments with its reason.
   await page.getByRole('button', { name: 'Reject (2)…' }).click();
