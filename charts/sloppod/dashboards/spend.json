@@ -1746,7 +1746,7 @@
     {
       "type": "timeseries",
       "title": "Autopilot: the fit against the window's rise",
-      "description": "Whether pacing's fit holds, over each 30 minutes up to a time while a run on the account goes: what the fit predicts the five-hour window rose (per dollar × what the account's sessions spent, plus the baseline × 0.5 h; sloppod.autopilot.fit.*, by the run's last pass) beside how much it did (left out over a reset). Predicted above actual overestimates the account's use, which leaves room untaken.",
+      "description": "Whether pacing's fit holds, over each 30 minutes up to a time while a run on the account goes: what the fit predicts the five-hour window rose (per dollar × what the account's sessions spent, plus the baseline × 0.5 h; sloppod.autopilot.fit.per_dollar and sloppod.autopilot.fit.baseline, by the run's last pass) beside how much it did (left out over a reset). Predicted above actual overestimates the account's use, which leaves room untaken.",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
