@@ -18,7 +18,7 @@ const PREFIX = 'mcp__sloppod__';
 // How many replies of the agent's a case runs to at most, unless it says (`steps`): enough to look around before it acts.
 export const STEPS = 8;
 // Claude Code's own tools a case's agent has, besides sloppod's: what sessions mostly use, all of them simulated.
-const TOOLS = 'Bash,Read,Edit,Write,ToolSearch';
+const TOOLS = 'Bash,Read,Edit,Write,ToolSearch,WebSearch,WebFetch';
 // The calls the hook leaves as they are: sloppod's tools, served by the stand-in, and ToolSearch, which only lists tools.
 const passesThrough = (tool) => tool.startsWith('mcp__') || tool === 'ToolSearch';
 

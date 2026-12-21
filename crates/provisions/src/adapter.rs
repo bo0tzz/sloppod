@@ -54,6 +54,7 @@ pub fn session_prompt(context: &AgentContext, subagents: bool, memory: bool) -> 
              and one that starts without a repository may get one later. Work the way the request calls for; what \
              follows about branches and pull requests applies when there's code to change.\n",
         );
+        prompt.push_str(&research(context, subagents));
     }
     if matches!(role, SessionRole::Work) {
         prompt.push_str(
@@ -126,6 +127,33 @@ pub fn session_prompt(context: &AgentContext, subagents: bool, memory: bool) -> 
         prompt.push_str(FEEDBACK);
     }
     prompt.trim_end().to_owned()
+}
+
+/// That a question on outside facts is researched, not answered from memory, and with which tools: the agent's own
+/// web tools (Claude Code's WebSearch is a server tool of Anthropic's API, so not on an endpoint) and Context7's,
+/// whose own instructions tell agents to prefer it over the web.
+fn research(context: &AgentContext, claude_code: bool) -> String {
+    let web = match (claude_code, context.inference.is_none()) {
+        (true, true) => "WebSearch and WebFetch",
+        (true, false) => "WebFetch",
+        (false, _) => "`curl`",
+    };
+    let docs = context
+        .session
+        .grants
+        .iter()
+        .any(|g| g.capability == capability::DOCS);
+    let tools = if docs {
+        format!("Context7 (`docs`) is for a library's API, {web} for the rest")
+    } else {
+        format!("Use {web}")
+    };
+    format!(
+        "A question that turns on facts beyond the repository and your training (current versions, how other tools \
+         behave, recent events, comparisons) is researched before it's answered, as part of the task, not an extra \
+         to offer: several searches, the pages that matter read, sources cited. {tools}. Reading pages takes \
+         `web:read`: without it, ask for it with `request_grant` rather than answer from memory.\n"
+    )
 }
 
 /// What a session that names its own branches on `repo` is told about them (ADR 2, 2026-12-10), and which it holds.
