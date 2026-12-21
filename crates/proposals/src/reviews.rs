@@ -137,7 +137,7 @@ pub async fn start(
         }
         _ => None,
     };
-    let earlier = db::reviews(&state.db, proposal.id).await?;
+    let earlier = judged(db::reviews(&state.db, proposal.id).await?);
     let round = db::start_review_round(&state.db, proposal.id, &subject.head_sha, replies).await?;
     let prompt = match earlier.last() {
         Some(_) if proposal.review_session_id.is_some() => {
@@ -259,6 +259,14 @@ fn ends_review(verdict: &str, round: i32) -> bool {
 /// not after the last round (`last` is its number).
 fn another_round(last: Option<i32>) -> bool {
     last.is_none_or(|round| round < MAX_ROUNDS)
+}
+
+/// The rounds that came to a verdict: one that stalled judged nothing, so what's open is what the last verdict left.
+fn judged(rounds: Vec<db::ReviewRow>) -> Vec<db::ReviewRow> {
+    rounds
+        .into_iter()
+        .filter(|round| round.verdict.is_some())
+        .collect()
 }
 
 /// Decides about a round after a check: `ended` is how the last reviewer turn ended, if one ended since the last
@@ -839,7 +847,7 @@ fn history_text(earlier: &[db::ReviewRow]) -> String {
         .iter()
         .map(|(id, f)| {
             let state = if open.contains(id) {
-                "still open (in full below)".to_owned()
+                "still open (given in full with the last round's findings)".to_owned()
             } else if let Some((_, round)) = resolved_in.iter().rev().find(|(r, _)| r == id) {
                 format!("resolved in round {round}: fixed or answered")
             } else {
@@ -1148,12 +1156,11 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
     let rounds = db::reviews(&state.db, proposal.id)
         .await
         .map_err(failure_message)?;
-    let (Some(current), previous) = (
-        rounds.last(),
-        rounds.len().checked_sub(2).map(|i| &rounds[i]),
-    ) else {
+    let Some((current, before)) = rounds.split_last() else {
         return Err("no review round is running".into());
     };
+    // The last round with a verdict: one that stalled since judged nothing.
+    let previous = before.iter().rev().find(|round| round.verdict.is_some());
     let open = previous
         .map(|p| finding_ids(&p.findings))
         .unwrap_or_default();
@@ -1274,6 +1281,14 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
                 ),
             )
             .await;
+        if round >= MAX_ROUNDS {
+            finish(state, session);
+            return Ok(
+                "Review recorded. What it was proposed on moved during the round, so it went back to its author. That \
+                 was the last round, so this review is over."
+                    .into(),
+            );
+        }
         rest(state, session, proposal.id);
         return Ok(
             "Review recorded. What it was proposed on moved during the round, so it went back to its author, whose \
@@ -2325,7 +2340,9 @@ mod tests {
             )
         );
         assert!(late.contains("- [1.2] p1: Leaks a lock: resolved in round 3: fixed or answered"));
-        assert!(late.contains("- [3.1] p1: Retries forever: still open (in full below)"));
+        assert!(late.contains(
+            "- [3.1] p1: Retries forever: still open (given in full with the last round's findings)"
+        ));
         // The last round's open finding, in full, for `prior`.
         assert!(late.contains("Your findings from the last round:\n\n- [3.1]"));
 
@@ -2338,6 +2355,20 @@ mod tests {
             )
         );
         assert!(!replacement_prompt(&subject, 2, &earlier[..1], None, None).contains("regression"));
+    }
+
+    #[test]
+    fn a_stalled_round_leaves_the_last_verdicts_findings_open() {
+        let mut second = round("b00", "changes");
+        second.round = 2;
+        second.findings = json!([finding(json!({"id": "2.1", "title": "Leaks a lock"}))]);
+        let mut stalled = round("c00", "changes");
+        stalled.round = 3;
+        stalled.verdict = None;
+        let earlier = judged(vec![round("a00", "changes"), second, stalled]);
+        assert_eq!(earlier.len(), 2);
+        assert_eq!(last_findings(&earlier)[0]["id"], "2.1");
+        assert!(history_text(&earlier).contains("- [2.1] p1: Leaks a lock: still open"));
     }
 
     #[test]
