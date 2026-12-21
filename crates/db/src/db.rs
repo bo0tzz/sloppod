@@ -4263,6 +4263,18 @@ pub async fn move_proposal(
     .await
 }
 
+/// Moves a proposal in review whose round got no verdict to `pending`, marked as no review covering it (ADR 24), in one
+/// write, so it's never pending unmarked. `None` if it left review meanwhile.
+pub async fn send_on_unreviewed(db: &PgPool, id: Uuid) -> sqlx::Result<Option<ProposalRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "update proposals set status = 'pending', review_skipped = true where id = $1 and status = 'in_review' \
+         returning {PROPOSAL_COLUMNS}"
+    )))
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
 /// Replaces the payload of a proposal in review, if it's still `before` and its round has no verdict yet, and marks
 /// the round edited: an author's update during a round, which mustn't overwrite what the runtime pinned meanwhile, or
 /// slip in after a verdict for what it said before. `None` if it's no longer in review, its round has a verdict, or
@@ -4790,6 +4802,21 @@ where
     F: FnOnce(ProposalRow) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<Option<(ProposalStatus, Value, T)>>>,
 {
+    follow_while_undecided_marking(db, id, false, work).await
+}
+
+/// As [`follow_while_undecided`], and with `unreviewed`, a move to `pending` also marks it as no review covering it
+/// (ADR 24), in the same write: an author's version sent on after the last review round.
+pub async fn follow_while_undecided_marking<T, F, Fut>(
+    db: &PgPool,
+    id: Uuid,
+    unreviewed: bool,
+    work: F,
+) -> anyhow::Result<Option<(ProposalRow, ProposalStatus, T)>>
+where
+    F: FnOnce(ProposalRow) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<(ProposalStatus, Value, T)>>>,
+{
     let mut tx = db.begin().await?;
     let row: Option<ProposalRow> = sqlx::query_as(AssertSqlSafe(format!(
         "select {PROPOSAL_COLUMNS} from proposals where id = $1 and status in ('pending', 'changes_requested') \
@@ -4806,11 +4833,13 @@ where
         return Ok(None);
     };
     let moved: ProposalRow = sqlx::query_as(AssertSqlSafe(format!(
-        "update proposals set status = $2, payload = $3 where id = $1 returning {PROPOSAL_COLUMNS}"
+        "update proposals set status = $2, payload = $3, \
+         review_skipped = review_skipped or ($4 and $2 = 'pending') where id = $1 returning {PROPOSAL_COLUMNS}"
     )))
     .bind(id)
     .bind(to.as_str())
     .bind(&payload)
+    .bind(unreviewed)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;

@@ -481,21 +481,11 @@ async fn give_up(
     session: Uuid,
     round: i32,
 ) -> anyhow::Result<()> {
-    let Some(mut row) = db::move_proposal(
-        &state.db,
-        proposal,
-        ProposalStatus::InReview,
-        ProposalStatus::Pending,
-        None,
-    )
-    .await?
-    else {
+    // Marked in the same write, so the user sees that no verdict covers it.
+    let Some(row) = db::send_on_unreviewed(&state.db, proposal).await? else {
         // It left review meanwhile, which settles it too.
         return Ok(());
     };
-    // The user sees that no verdict covers it.
-    db::set_review_skipped(&state.db, proposal, true).await?;
-    row.review_skipped = true;
     state.hub.broadcast_proposal(&row.to_api());
     state.events.emit(
         row.session_id,
@@ -1485,19 +1475,14 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
     let kind_ref = kind.as_ref();
     let was = proposal.status;
     let reviewed_at = reviewed_at.as_deref();
-    // Past the last round it goes to the user as it is, marked before it moves so that no moment shows it as reviewed.
-    if past_cap {
-        db::set_review_skipped(&state.db, id, true)
-            .await
-            .map_err(failure_message)?;
-    }
     // A base it moved onto that doesn't merge with it: it's withdrawn instead of reviewed (#535).
     let conflict = std::sync::Mutex::new(None);
     let conflict_ref = &conflict;
     // Under the proposal's lock, and only while it's as it was: following a base that merged meanwhile (#141) can write
     // to GitHub (a merge commit on its branch), which a proposal withdrawn meanwhile mustn't get. One that waited for
     // the user and was held for its author meanwhile is taken all the same.
-    let locked = db::follow_while_undecided(&state.db, id, |current| async move {
+    // Past the last round it goes to the user as it is, marked as no review covering it in the same write.
+    let locked = db::follow_while_undecided_marking(&state.db, id, past_cap, |current| async move {
         let held_meanwhile = was == ProposalStatus::Pending
             && current.status == ProposalStatus::ChangesRequested;
         if current.status != was && !held_meanwhile {

@@ -4280,3 +4280,80 @@ async fn session_storage_names_what_holds_each_parked_session_from_archiving(db:
         }]
     );
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_proposal_is_marked_unreviewed_only_with_the_move_that_sends_it_on(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let insert = |status| {
+        let db = db.clone();
+        async move {
+            db::insert_proposal(&db, s, "github.pr.create", status, &json!({"title": "a"}))
+                .await
+                .unwrap()
+                .id
+        }
+    };
+    let skipped = |id| {
+        let db = db.clone();
+        async move {
+            db::get_proposal(&db, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .review_skipped
+        }
+    };
+
+    // An author's request past the last round that's refused (nothing new) leaves the reviewed version unmarked.
+    let pending = insert(ProposalStatus::Pending).await;
+    let refused = db::follow_while_undecided_marking(&db, pending, true, |_row| async {
+        Err::<Option<(ProposalStatus, Value, ())>, _>(anyhow::anyhow!("nothing new"))
+    })
+    .await;
+    assert!(refused.is_err());
+    assert!(!skipped(pending).await);
+
+    // One that sends a new version on marks it in the same write.
+    let (row, _, ()) = db::follow_while_undecided_marking(&db, pending, true, |_row| async {
+        Ok(Some((ProposalStatus::Pending, json!({"title": "b"}), ())))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(row.review_skipped);
+
+    // Following without marking keeps the mark as it was, and a held one isn't marked.
+    let held = insert(ProposalStatus::ChangesRequested).await;
+    let (row, _, ()) = db::follow_while_undecided_marking(&db, held, true, |_row| async {
+        Ok(Some((
+            ProposalStatus::ChangesRequested,
+            json!({"title": "c"}),
+            (),
+        )))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!row.review_skipped);
+
+    // A stalled round sends it on marked, and only while it's in review.
+    let in_review = insert(ProposalStatus::InReview).await;
+    let row = db::send_on_unreviewed(&db, in_review)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (row.status, row.review_skipped),
+        (ProposalStatus::Pending, true)
+    );
+    assert!(
+        db::send_on_unreviewed(&db, in_review)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // A round starting clears it.
+    db::set_review_skipped(&db, in_review, false).await.unwrap();
+    assert!(!skipped(in_review).await);
+}
