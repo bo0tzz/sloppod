@@ -3066,6 +3066,8 @@ pub struct ProposalRow {
     pub review_session_id: Option<Uuid>,
     /// What carrying it out waits on, while it does.
     pub progress: Option<Value>,
+    /// Why it reached its owner without the review it was to have, until a round starts again.
+    pub unreviewed: Option<String>,
 }
 
 impl ProposalRow {
@@ -3089,6 +3091,7 @@ impl ProposalRow {
                 .progress
                 .clone()
                 .and_then(|progress| serde_json::from_value(progress).ok()),
+            unreviewed: self.unreviewed.clone(),
         }
     }
 }
@@ -3211,7 +3214,7 @@ pub async fn matching_standing_approval(
     .await
 }
 
-pub(crate) const PROPOSAL_COLUMNS: &str = "id, session_id, kind, status, payload, result, error, reason, created_at, decided_at, decided_by, review_session_id, progress";
+pub(crate) const PROPOSAL_COLUMNS: &str = "id, session_id, kind, status, payload, result, error, reason, created_at, decided_at, decided_by, review_session_id, progress, unreviewed";
 
 /// A new proposal, `pending` a human's review or `in_review` by a review session first (ADR 24).
 pub async fn insert_proposal(
@@ -3640,6 +3643,28 @@ pub async fn session_grant(db: &PgPool, session: Uuid, id: Uuid) -> sqlx::Result
     .fetch_optional(db)
     .await?;
     Ok(row.map(|(capability, params)| Grant::new(&capability, params)))
+}
+
+/// Takes `credential` off the accounts a session's grant of `capability` names (ADR 29), so it acts with the next one,
+/// unless it's the only one left. How many it names now, if it was taken off.
+pub async fn drop_grant_credential(
+    db: &PgPool,
+    session: Uuid,
+    capability: &str,
+    credential: &str,
+) -> sqlx::Result<Option<i32>> {
+    sqlx::query_scalar(
+        "update session_grants set params = jsonb_set(params, '{credentials}', (params->'credentials') - $3) \
+         where session_id = $1 and capability = $2 and jsonb_typeof(params->'credentials') = 'array' \
+           and params->'credentials' ? $3 and jsonb_array_length(params->'credentials') > 1 \
+           and (expires_at is null or expires_at > now()) \
+         returning jsonb_array_length(params->'credentials')",
+    )
+    .bind(session)
+    .bind(capability)
+    .bind(credential)
+    .fetch_optional(db)
+    .await
 }
 
 /// Changes one of a session's grants in one transaction: new params (e.g. narrowed), a new expiry (`Some(None)`: never),
@@ -4497,6 +4522,26 @@ pub async fn insert_highlight(
     .await
 }
 
+/// [`insert_highlight`], unless the session has an open highlight that says the same already: one the runtime makes
+/// each time something happens (a review that can't run) is said once until the user has seen it.
+pub async fn insert_highlight_once(
+    db: impl sqlx::PgExecutor<'_>,
+    session: Uuid,
+    text: &str,
+) -> sqlx::Result<Option<HighlightRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "insert into highlights (id, session_id, text) select $1, $2, $3 \
+         where not exists (select 1 from highlights where session_id = $2 and text = $3 \
+           and seen_at is null and retracted_at is null) \
+         returning {HIGHLIGHT_COLUMNS}"
+    )))
+    .bind(Uuid::new_v4())
+    .bind(session)
+    .bind(text)
+    .fetch_optional(db)
+    .await
+}
+
 /// One of a session's highlights.
 pub async fn get_highlight(
     db: &PgPool,
@@ -5048,7 +5093,7 @@ pub async fn unpause_review(
     .map(|_| ())
 }
 
-/// Starts the next review round of a proposal; returns its number.
+/// Starts the next review round of a proposal, which is no longer unreviewed then; returns its number.
 pub async fn start_review_round(
     db: &PgPool,
     proposal: Uuid,
@@ -5056,13 +5101,71 @@ pub async fn start_review_round(
     replies: Option<&str>,
 ) -> sqlx::Result<i32> {
     sqlx::query_scalar(
-        "insert into reviews (proposal_id, round, head_sha, replies) \
+        "with reviewed as (update proposals set unreviewed = null where id = $1 and unreviewed is not null) \
+         insert into reviews (proposal_id, round, head_sha, replies) \
          values ($1, coalesce((select max(round) from reviews where proposal_id = $1), 0) + 1, $2, $3) \
          returning round",
     )
     .bind(proposal)
     .bind(head_sha)
     .bind(replies)
+    .fetch_one(db)
+    .await
+}
+
+/// Says why a proposal reached its owner without the review it was to have; `None` if it's gone.
+pub async fn set_unreviewed(
+    db: &PgPool,
+    proposal: Uuid,
+    reason: &str,
+) -> sqlx::Result<Option<ProposalRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "update proposals set unreviewed = $2 where id = $1 returning {PROPOSAL_COLUMNS}"
+    )))
+    .bind(proposal)
+    .bind(reason)
+    .fetch_optional(db)
+    .await
+}
+
+/// Keeps a review round that ended without a verdict, and why, for [`review_stall_streak`].
+pub async fn record_review_stall(
+    db: &PgPool,
+    proposal: Uuid,
+    round: i32,
+    owner: &str,
+    reason: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "insert into review_stalls (proposal_id, round, owner, reason) values ($1, $2, $3, $4) \
+         on conflict do nothing",
+    )
+    .bind(proposal)
+    .bind(round)
+    .bind(owner)
+    .bind(reason)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// How many of the owner's latest review rounds in a row ended without a verdict, looking at no more than `up_to`:
+/// counted back from the newest until one that passed or asked for changes.
+pub async fn review_stall_streak(db: &PgPool, owner: &str, up_to: i64) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "with ended as ( \
+           (select r.finished_at as at, false as stalled from reviews r \
+              join proposals p on p.id = r.proposal_id join sessions s on s.id = p.session_id \
+              where s.owner = $1 and r.verdict is not null and r.finished_at is not null \
+              order by r.finished_at desc limit $2) \
+           union all \
+           (select created_at, true from review_stalls where owner = $1 order by created_at desc limit $2)), \
+         latest as (select at, stalled from ended order by at desc limit $2) \
+         select count(*) from (select bool_and(stalled) over (order by at desc) as unbroken from latest) l \
+         where unbroken",
+    )
+    .bind(owner)
+    .bind(up_to)
     .fetch_one(db)
     .await
 }

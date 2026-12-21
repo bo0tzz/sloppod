@@ -4280,3 +4280,173 @@ async fn session_storage_names_what_holds_each_parked_session_from_archiving(db:
         }]
     );
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_proposal_says_why_it_is_unreviewed_until_a_round_starts_again(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let p = db::insert_proposal(
+        &db,
+        s,
+        "github.pr.create",
+        ProposalStatus::Pending,
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(p.to_api().unreviewed, None);
+    let marked = db::set_unreviewed(&db, p.id, "the round took over 30 minutes")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        marked.to_api().unreviewed.as_deref(),
+        Some("the round took over 30 minutes")
+    );
+    db::start_review_round(&db, p.id, "aaa", None)
+        .await
+        .unwrap();
+    let again = db::get_proposal(&db, p.id).await.unwrap().unwrap();
+    assert_eq!(again.unreviewed, None);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_streak_of_stalled_review_rounds_is_counted_back_to_the_last_verdict(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let elsewhere = session(&db, "someone").await;
+    let proposal = |session| {
+        let db = db.clone();
+        async move {
+            db::insert_proposal(
+                &db,
+                session,
+                "github.pr.create",
+                ProposalStatus::InReview,
+                &json!({}),
+            )
+            .await
+            .unwrap()
+            .id
+        }
+    };
+    let streak = || db::review_stall_streak(&db, "dev", 4);
+    assert_eq!(streak().await.unwrap(), 0);
+
+    let passed = proposal(s).await;
+    db::start_review_round(&db, passed, "aaa", None)
+        .await
+        .unwrap();
+    db::finish_review_round(&db, passed, "pass", "Fine.", &json!([]), &json!([]))
+        .await
+        .unwrap();
+    assert_eq!(streak().await.unwrap(), 0);
+
+    for n in 1..=3 {
+        let p = proposal(s).await;
+        db::start_review_round(&db, p, "aaa", None).await.unwrap();
+        db::record_review_stall(&db, p, 1, "dev", "the round took over 30 minutes")
+            .await
+            .unwrap();
+        // Recorded once a round.
+        db::record_review_stall(&db, p, 1, "dev", "again")
+            .await
+            .unwrap();
+        assert_eq!(streak().await.unwrap(), n);
+    }
+    // Another owner's rounds are theirs.
+    let theirs = proposal(elsewhere).await;
+    db::record_review_stall(&db, theirs, 1, "someone", "x")
+        .await
+        .unwrap();
+    db::start_review_round(&db, theirs, "aaa", None)
+        .await
+        .unwrap();
+    db::finish_review_round(&db, theirs, "pass", "Fine.", &json!([]), &json!([]))
+        .await
+        .unwrap();
+    assert_eq!(streak().await.unwrap(), 3);
+    // Counted only as far as asked.
+    for _ in 0..3 {
+        let p = proposal(s).await;
+        db::record_review_stall(&db, p, 1, "dev", "x")
+            .await
+            .unwrap();
+    }
+    assert_eq!(streak().await.unwrap(), 4);
+
+    // A verdict breaks it.
+    let changes = proposal(s).await;
+    db::start_review_round(&db, changes, "aaa", None)
+        .await
+        .unwrap();
+    db::finish_review_round(&db, changes, "changes", "Fix.", &json!([]), &json!([]))
+        .await
+        .unwrap();
+    assert_eq!(streak().await.unwrap(), 0);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_refused_login_comes_off_a_grant_unless_it_is_the_last(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let (a, b) = (Uuid::now_v7().to_string(), Uuid::now_v7().to_string());
+    let id = db::grant(
+        &db,
+        s,
+        &sloppod_contracts::Grant::new("codex", json!({"credentials": [a, b]})),
+        None,
+    )
+    .await
+    .unwrap();
+    let accounts = || async {
+        db::session_grant(&db, s, id).await.unwrap().unwrap().params["credentials"].clone()
+    };
+    assert_eq!(
+        db::drop_grant_credential(&db, s, "codex", &a)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    assert_eq!(accounts().await, json!([b]));
+    // One it doesn't name, or the last one left, stays.
+    assert_eq!(
+        db::drop_grant_credential(&db, s, "codex", &a)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        db::drop_grant_credential(&db, s, "codex", &b)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(accounts().await, json!([b]));
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_highlight_the_runtime_repeats_is_said_once_until_seen(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let text = "Reviews can't run.";
+    let first = db::insert_highlight_once(&db, s, text).await.unwrap();
+    assert!(first.is_some());
+    assert!(
+        db::insert_highlight_once(&db, s, text)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db::insert_highlight_once(&db, s, "Something else.")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    db::mark_highlight_seen(&db, s, first.unwrap().id)
+        .await
+        .unwrap();
+    assert!(
+        db::insert_highlight_once(&db, s, text)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}

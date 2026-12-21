@@ -4833,6 +4833,7 @@ async fn a_change_to_what_the_session_waits_on_is_told_to_its_owners_uis() {
         summary: None,
         version: None,
         progress: None,
+        unreviewed: None,
     };
     // Made, then decided: each moves the proposals the session waits on.
     h.hub.broadcast_proposal(&proposal);

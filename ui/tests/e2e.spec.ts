@@ -1263,6 +1263,23 @@ test('a proposal made with the user\'s own GitHub token says so', async ({ page 
   await expect(page.getByTestId('proposal-detail').getByTestId('proposal-acts-as')).toHaveText('Acts as bo0tzz');
 });
 
+test('a proposal that reached the user without its review says so, and why', async ({ page }) => {
+  // As the runtime reports a proposal whose reviewer couldn't run.
+  const why = 'the reviewer couldn\'t run: the ChatGPT login "main" was refused (Authentication required), and no other ChatGPT login was left to try';
+  await page.route('**/api/v1/proposals?*', async (route) => {
+    const response = await route.fetch();
+    const proposals: Proposal[] = await response.json();
+    await route.fulfill({ response, json: proposals.map((p) => ({ ...p, unreviewed: why })) });
+  });
+  await createSession(page, 'Propose a PR for sloppod');
+  await finishTurn(page);
+  await page.reload();
+
+  const card = page.getByTestId('proposal-card');
+  await expect(card.getByTestId('proposal-unreviewed-badge')).toHaveText('Unreviewed');
+  await expect(card.getByTestId('proposal-unreviewed')).toHaveText(`Not reviewed: ${why}`);
+});
+
 test('a proposal held off while it is carried out says why, and until when', async ({ page }) => {
   const id = await quietSession(page, 'a merge waiting on a push');
   const until = new Date(Date.now() + 15 * 60_000).toISOString();

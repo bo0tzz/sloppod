@@ -806,6 +806,8 @@ async fn file(
     let context = session.context();
     may_propose(&context, kind.as_ref(), kind.target(&payload).as_deref()).map_err(|e| e.0)?;
     let mut subject = kind.review_subject(&payload).filter(|_| asked || required);
+    // Why a proposal that was to be reviewed isn't, for its card.
+    let mut unreviewed = None;
     if asked && subject.is_none() {
         return Err("proposals of this kind aren't reviewed; propose it without review".into());
     }
@@ -827,6 +829,9 @@ async fn file(
                     .into(),
             );
         }
+        unreviewed = Some(
+            "this session's review policy asks for a review, but there's no ChatGPT login in Settings to run it",
+        );
         subject = None;
     }
     let carried = match (&from_sub_session, &subject) {
@@ -848,6 +853,13 @@ async fn file(
     let row = db::insert_proposal(&state.db, session_id, &kind.kind(), status, &payload)
         .await
         .map_err(|e| e.to_string())?;
+    let row = match unreviewed {
+        Some(reason) => db::set_unreviewed(&state.db, row.id, reason)
+            .await
+            .map_err(|e| e.to_string())?
+            .unwrap_or(row),
+        None => row,
+    };
     if let Some(trace_parent) = &trace_parent
         && let Err(e) = db::set_proposal_trace(&state.db, row.id, trace_parent).await
     {
@@ -887,6 +899,15 @@ async fn file(
         .await
         .map_err(|e| e.to_string())?
         .ok_or("the proposal changed meanwhile")?;
+        let reason = format!("the review couldn't start ({e})");
+        let row = match db::set_unreviewed(&state.db, row.id, &reason).await {
+            Ok(Some(marked)) => marked,
+            Ok(None) => row,
+            Err(e) => {
+                tracing::warn!(proposal = %row.id, error = %e, "saying why a proposal is unreviewed");
+                row
+            }
+        };
         state.hub.broadcast_proposal(&row.to_api());
         if !kind.outward() {
             settle(
@@ -894,7 +915,7 @@ async fn file(
                 session,
                 kind.as_ref(),
                 row.to_api(),
-                Some(json!({"verdict": "stalled"})),
+                Some(json!({"verdict": "stalled", "reason": reason})),
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -2551,6 +2572,7 @@ mod tests {
             summary: None,
             version: None,
             progress: None,
+            unreviewed: None,
         };
         assert_eq!(
             kinds
@@ -2582,6 +2604,7 @@ mod tests {
             summary: None,
             version: None,
             progress: None,
+            unreviewed: None,
         };
         assert!(outcome_wakes(&outcome(
             Some(json!({"message": "m", "grants_changed": true})),

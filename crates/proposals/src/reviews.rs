@@ -12,8 +12,10 @@ use uuid::Uuid;
 
 use crate::session::TurnEnd;
 use crate::{AppState, db, events, lifecycle, proposals};
+use sloppod_accounts::credentials::CHATGPT;
 use sloppod_base::api_error::{ApiError, failure_message};
 pub use sloppod_lifecycle::reviewer::INSTRUCTIONS;
+use sloppod_session::limits;
 
 /// After this many rounds with changes requested, the proposal goes to the human with the open findings.
 pub const MAX_ROUNDS: i32 = 3;
@@ -238,12 +240,90 @@ enum Stall {
     /// A turn failed (e.g. the model API answered with an error): ask the reviewer to carry on. Doesn't count as
     /// the reviewer stopping, up to [`FAILED_TURN_RETRIES`] times.
     Retry,
+    /// A turn failed because the provider refused the reviewer's login, or it had none: trying again won't mend that,
+    /// so the reviewer goes on with the owner's next login, or the round is given up if there's none.
+    Replace,
     /// It won't finish: hand the proposal to the user unreviewed.
     GiveUp,
 }
 
 /// How many failed reviewer turns a round carries on after.
 const FAILED_TURN_RETRIES: u32 = 3;
+
+/// How many of an owner's review rounds in a row that end without a verdict alert them, whatever the cause: by then
+/// reviews aren't working, and every proposal asking for one reaches them unreviewed.
+const STALL_STREAK: i64 = 3;
+
+/// Why a round got no verdict, as its author, the proposal's card and its owner are told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Cause {
+    TimedOut,
+    /// The reviewer ended its turns without calling `submit_review`, after the reminder too.
+    NoVerdict,
+    /// Its turns kept failing, the last with this error.
+    Failing(String),
+    /// The provider refused the reviewer's login (named, if it had one), and none of the owner's others was left to
+    /// try: reviews can't run until the owner signs in again.
+    Login {
+        name: Option<String>,
+        error: String,
+    },
+}
+
+/// The most of an error a reason quotes.
+const QUOTED_ERROR: usize = 300;
+
+fn quoted(error: &str) -> String {
+    let error = error.trim();
+    match error.char_indices().nth(QUOTED_ERROR) {
+        Some((at, _)) => format!("{}…", &error[..at]),
+        None => error.to_owned(),
+    }
+}
+
+impl Cause {
+    /// How the round ended, for the author and the proposal's card.
+    fn reason(&self) -> String {
+        match self {
+            Cause::TimedOut => format!(
+                "the round took over {} minutes",
+                ROUND_TIMEOUT.as_secs() / 60
+            ),
+            Cause::NoVerdict => {
+                "the reviewer ended its turn without a verdict, again after a reminder".into()
+            }
+            Cause::Failing(error) => {
+                format!("the reviewer's turns kept failing ({})", quoted(error))
+            }
+            Cause::Login { name, error } => format!(
+                "the reviewer couldn't run: {} ({}), and no other ChatGPT login was left to try",
+                Self::login(name.as_deref()),
+                quoted(error)
+            ),
+        }
+    }
+
+    fn login(name: Option<&str>) -> String {
+        match name {
+            Some(name) => format!("the ChatGPT login \"{name}\" was refused"),
+            None => "there was no ChatGPT login to run it with".into(),
+        }
+    }
+
+    /// What the owner is told at once, when the cause is one only they can mend. It says nothing that changes from one
+    /// round to the next, so it's said once until they've seen it.
+    fn owner_alert(&self) -> Option<String> {
+        let Cause::Login { name, .. } = self else {
+            return None;
+        };
+        Some(format!(
+            "Reviews can't run: {}. Until you fix it, proposals that ask for a review reach you unreviewed, each \
+             card saying why. Sign in again (`CODEX_HOME=$(mktemp -d) codex login`) and add its `auth.json` as a \
+             ChatGPT login in [Settings](/settings#credentials).",
+            Self::login(name.as_deref())
+        ))
+    }
+}
 
 /// Whether a round's verdict ends the review, sending the proposal on (to the user, or to be carried out), rather than
 /// back to its author with changes requested.
@@ -259,9 +339,19 @@ fn stall(ended: Option<&TurnEnd>, retries: u32, nudged: bool, timed_out: bool) -
     }
     match ended {
         None | Some(TurnEnd::Limited) => Stall::Wait,
+        Some(TurnEnd::Failed(error)) if limits::is_credential_failure(error) => Stall::Replace,
         Some(TurnEnd::Failed(_)) if retries < FAILED_TURN_RETRIES => Stall::Retry,
         Some(_) if nudged => Stall::GiveUp,
         Some(_) => Stall::Nudge,
+    }
+}
+
+/// Why a round [`stall`] gives up on got no verdict.
+fn cause(ended: Option<&TurnEnd>, timed_out: bool) -> Cause {
+    match ended {
+        _ if timed_out => Cause::TimedOut,
+        Some(TurnEnd::Failed(error)) => Cause::Failing(error.clone()),
+        _ => Cause::NoVerdict,
     }
 }
 
@@ -324,6 +414,8 @@ fn watch_round(state: &AppState, proposal: Uuid, session: Uuid, round: i32) {
     tokio::spawn(async move {
         let _watching = watching;
         let (mut nudged, mut retries) = (false, 0);
+        // A round given up on that couldn't be handed over yet, and why.
+        let mut giving_up: Option<Cause> = None;
         // The turns this replica's entry for the session had counted when it last looked; `None` while it doesn't own
         // it, as a new entry counts afresh.
         let mut seen = match state.hub.owns(session).await {
@@ -378,27 +470,34 @@ fn watch_round(state: &AppState, proposal: Uuid, session: Uuid, round: i32) {
             let (count, last) = state.hub.turns_ended(session).await;
             let ended = last.filter(|_| count > *seen);
             *seen = count;
-            match stall(ended.as_ref(), retries, nudged, timed_out) {
+            let failed = match &ended {
+                Some(TurnEnd::Failed(error)) => error.clone(),
+                _ => String::new(),
+            };
+            let next = match giving_up {
+                Some(_) => Stall::GiveUp,
+                None => stall(ended.as_ref(), retries, nudged, timed_out),
+            };
+            match next {
                 Stall::Wait => {}
                 Stall::Retry => {
                     retries += 1;
-                    let error = match ended {
-                        Some(TurnEnd::Failed(error)) => error,
-                        _ => String::new(),
-                    };
-                    tracing::info!(%proposal, round, %error, "a review turn failed; carrying on");
-                    state
-                        .hub
-                        .notify(
-                            session,
-                            format!(
-                                "sloppod: your last turn failed ({}). Carry on with this review round where you \
-                                 left off, and finish it by calling the `submit_review` tool.",
-                                error
-                            ),
-                        )
-                        .await;
+                    tracing::info!(%proposal, round, error = %failed, "a review turn failed; carrying on");
+                    carry_on(&state, session, &failed).await;
                 }
+                Stall::Replace => match switch_login(&state, session, &failed).await {
+                    Ok(None) => {}
+                    Ok(Some(cause)) => {
+                        if hand_over(&state, proposal, session, &this, &cause).await {
+                            return;
+                        }
+                        giving_up = Some(cause);
+                    }
+                    Err(e) => {
+                        tracing::warn!(%proposal, error = %e, "switching a reviewer whose login was refused to another");
+                        carry_on(&state, session, &failed).await;
+                    }
+                },
                 Stall::Nudge => {
                     nudged = true;
                     state
@@ -411,18 +510,99 @@ fn watch_round(state: &AppState, proposal: Uuid, session: Uuid, round: i32) {
                         )
                         .await;
                 }
-                Stall::GiveUp => match give_up(&state, proposal, session, round).await {
-                    Ok(()) => {
-                        trace_round(&state, proposal, &this, "stalled").await;
+                Stall::GiveUp => {
+                    let cause = giving_up
+                        .take()
+                        .unwrap_or_else(|| cause(ended.as_ref(), timed_out));
+                    if hand_over(&state, proposal, session, &this, &cause).await {
                         return;
                     }
-                    Err(e) => {
-                        tracing::warn!(%proposal, error = %e, "handing a stalled review to the user")
-                    }
-                },
+                    // Tried again at the next check, with the same cause.
+                    giving_up = Some(cause);
+                }
             }
         }
     });
+}
+
+/// Asks a reviewer whose turn failed with `error` to carry on with its round.
+async fn carry_on(state: &AppState, session: Uuid, error: &str) {
+    state
+        .hub
+        .notify(
+            session,
+            format!(
+                "sloppod: your last turn failed ({error}). Carry on with this review round where you left off, and \
+                 finish it by calling the `submit_review` tool."
+            ),
+        )
+        .await;
+}
+
+/// Moves a reviewer whose login the provider refused (`error`) on to the owner's next login of the kind, by taking the
+/// refused one off its grant (ADR 29), and has it carry on. When it has no other left, the round can't go on: why.
+async fn switch_login(
+    state: &AppState,
+    session: Uuid,
+    error: &str,
+) -> anyhow::Result<Option<Cause>> {
+    let reviewer = db::get_session(&state.db, session)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the review session is gone"))?;
+    let kind = state
+        .agents
+        .get(&reviewer.agent)
+        .map(|agent| agent.credential().kind.clone())
+        .unwrap_or_else(|| CHATGPT.to_owned());
+    let refused = state.credentials.used(&reviewer.context(), &kind).await?;
+    let switched = match &refused {
+        Some(login) => {
+            db::drop_grant_credential(&state.db, session, capability::CODEX, &login.id.to_string())
+                .await?
+        }
+        None => None,
+    };
+    let name = refused.map(|login| login.name);
+    if switched.is_none() {
+        return Ok(Some(Cause::Login {
+            name,
+            error: error.to_owned(),
+        }));
+    }
+    tracing::warn!(%session, login = ?name, %error, "a reviewer's login was refused; going on with the next one");
+    lifecycle::follow_grants(state, session).await;
+    state
+        .hub
+        .notify(
+            session,
+            format!(
+                "sloppod: your last turn failed because the provider refused your login ({error}); sloppod switched \
+                 you to another one. Carry on with this review round where you left off, and finish it by calling \
+                 the `submit_review` tool."
+            ),
+        )
+        .await;
+    Ok(None)
+}
+
+/// Gives a round up ([`give_up`]) for `cause`; whether that's done, or to be tried again at the next check.
+async fn hand_over(
+    state: &AppState,
+    proposal: Uuid,
+    session: Uuid,
+    round: &db::ReviewRow,
+    cause: &Cause,
+) -> bool {
+    match give_up(state, proposal, session, round.round, cause).await {
+        Ok(()) => {
+            trace_round(state, proposal, round, "stalled").await;
+            true
+        }
+        Err(e) => {
+            tracing::warn!(%proposal, error = %e, "handing a stalled review to the user");
+            false
+        }
+    }
 }
 
 /// Watches the review rounds still running that this process doesn't watch yet: after the runtime restarted, and
@@ -452,14 +632,16 @@ pub async fn resume_round_watches(state: &AppState) {
 }
 
 /// Hands a proposal whose review stalled on, unreviewed: to the user, as no standing approval matches it then, or,
-/// for one that isn't outward, to be carried out.
+/// for one that isn't outward, to be carried out. Its card, its author and, where only they can mend it or reviews
+/// keep stalling, its owner are told why (`cause`).
 async fn give_up(
     state: &AppState,
     proposal: Uuid,
     session: Uuid,
     round: i32,
+    cause: &Cause,
 ) -> anyhow::Result<()> {
-    let Some(row) = db::move_proposal(
+    let Some(moved) = db::move_proposal(
         &state.db,
         proposal,
         ProposalStatus::InReview,
@@ -471,11 +653,25 @@ async fn give_up(
         // It left review meanwhile, which settles it too.
         return Ok(());
     };
+    let reason = cause.reason();
+    tracing::warn!(%proposal, round, %reason, "a review round got no verdict; the proposal goes on unreviewed");
+    let row = match db::set_unreviewed(&state.db, proposal, &reason).await {
+        Ok(Some(row)) => row,
+        Ok(None) => moved,
+        Err(e) => {
+            tracing::warn!(%proposal, error = %e, "saying why a proposal is unreviewed");
+            moved
+        }
+    };
     state.hub.broadcast_proposal(&row.to_api());
     state.events.emit(
         row.session_id,
         events::proposal_reviewed(proposal, &row.kind, round, "stalled", &[]),
     );
+    let author = db::get_session(&state.db, row.session_id).await?;
+    if let Some(author) = &author {
+        alert_owner(state, author, proposal, round, cause).await;
+    }
     let Some(kind) = state.proposals.get(&row.kind).cloned() else {
         finish(state, session);
         return Ok(());
@@ -484,7 +680,7 @@ async fn give_up(
     let went = if kind.is_review() {
         "That's the end of it."
     } else if kind.outward() {
-        "It went to the user unreviewed."
+        "It went to the user unreviewed, its card saying why."
     } else {
         "It's being carried out unreviewed."
     };
@@ -493,22 +689,85 @@ async fn give_up(
         .notify_info(
             row.session_id,
             format!(
-                "sloppod: the review of your proposal ({about}) didn't finish: round {round} got no verdict. {went}"
+                "sloppod: the review of your proposal ({about}) didn't finish: round {round} got no verdict, because \
+                 {reason}. {went}"
             ),
         )
         .await;
     finish(state, session);
-    if let Some(author) = db::get_session(&state.db, row.session_id).await? {
+    if let Some(author) = author {
         proposals::settle(
             state,
             &author,
             kind.as_ref(),
             row.to_api(),
-            Some(json!({"verdict": "stalled"})),
+            Some(json!({"verdict": "stalled", "reason": reason})),
         )
         .await?;
     }
     Ok(())
+}
+
+/// Tells the owner of `author` that a round of their review stalled, where they need to know: at once when only they
+/// can mend the cause, and otherwise once [`STALL_STREAK`] of their rounds in a row have stalled, the cause known or
+/// not. The highlight goes on the author's root session, the one they talk to (ADR 4).
+async fn alert_owner(
+    state: &AppState,
+    author: &db::SessionRow,
+    proposal: Uuid,
+    round: i32,
+    cause: &Cause,
+) {
+    let reason = cause.reason();
+    if let Err(e) =
+        db::record_review_stall(&state.db, proposal, round, &author.owner, &reason).await
+    {
+        tracing::warn!(%proposal, error = %e, "keeping a stalled review round");
+    }
+    // The streak is only counted when the cause doesn't tell the owner by itself.
+    let streak = match cause.owner_alert() {
+        Some(_) => 0,
+        None => match db::review_stall_streak(&state.db, &author.owner, STALL_STREAK + 1).await {
+            Ok(streak) => streak,
+            Err(e) => {
+                tracing::warn!(owner = %author.owner, error = %e, "counting stalled review rounds");
+                return;
+            }
+        },
+    };
+    let Some(text) = alert(cause, streak) else {
+        return;
+    };
+    let made = async {
+        let root = db::root_of(&state.db, author.id).await?;
+        db::insert_highlight_once(&state.db, root, &text).await
+    }
+    .await;
+    match made {
+        Ok(Some(row)) => state.hub.broadcast_highlight(&row.to_api()),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(owner = %author.owner, error = %e, "telling the owner reviews aren't running")
+        }
+    }
+}
+
+/// What the owner of a round that stalled for `cause` is told, if anything, with `streak` of their rounds in a row
+/// stalled by then: a cause only they can mend at once, and otherwise the round that makes a streak of [`STALL_STREAK`],
+/// not the ones after it.
+fn alert(cause: &Cause, streak: i64) -> Option<String> {
+    cause
+        .owner_alert()
+        .or_else(|| (streak == STALL_STREAK).then(|| stall_streak_alert(&cause.reason())))
+}
+
+/// What the owner is told when [`STALL_STREAK`] of their review rounds in a row stalled, the latest for `reason`.
+fn stall_streak_alert(reason: &str) -> String {
+    format!(
+        "Reviews aren't working: your last {STALL_STREAK} review rounds ended without a verdict, so those proposals \
+         reached you unreviewed. The latest stalled because {reason}. Each card says why; until reviews work again, \
+         check unreviewed proposals yourself."
+    )
 }
 
 /// Finding categories, as kritika has them.
@@ -2210,6 +2469,86 @@ mod tests {
         );
         // The round's time limit still holds.
         assert_eq!(stall(failed, 0, false, true), Stall::GiveUp);
+    }
+
+    #[test]
+    fn a_refused_login_is_not_retried_but_replaced() {
+        // What every review turn failed with once the owner's ChatGPT login was signed out (Dec 2026): retried three
+        // times as if it would pass, nudged, then given up with nobody told why.
+        let refused = TurnEnd::Failed("Internal error: Authentication required".into());
+        let refused = Some(&refused);
+        assert_eq!(stall(refused, 0, false, false), Stall::Replace);
+        assert_eq!(
+            stall(refused, FAILED_TURN_RETRIES, true, false),
+            Stall::Replace
+        );
+        assert_eq!(stall(refused, 0, false, true), Stall::GiveUp);
+    }
+
+    #[test]
+    fn a_round_given_up_says_why() {
+        let failed = TurnEnd::Failed("upstream 503".into());
+        assert_eq!(cause(None, true), Cause::TimedOut);
+        assert_eq!(cause(Some(&failed), true), Cause::TimedOut);
+        assert_eq!(cause(Some(&TurnEnd::Ended), false), Cause::NoVerdict);
+        assert_eq!(
+            cause(Some(&failed), false),
+            Cause::Failing("upstream 503".into())
+        );
+        assert_eq!(
+            Cause::Failing("upstream 503".into()).reason(),
+            "the reviewer's turns kept failing (upstream 503)"
+        );
+        let refused = Cause::Login {
+            name: Some("main".into()),
+            error: "Authentication required".into(),
+        };
+        assert_eq!(
+            refused.reason(),
+            "the reviewer couldn't run: the ChatGPT login \"main\" was refused (Authentication required), and no \
+             other ChatGPT login was left to try"
+        );
+        let none = Cause::Login {
+            name: None,
+            error: "no ChatGPT login configured".into(),
+        };
+        assert!(
+            none.reason()
+                .contains("there was no ChatGPT login to run it with")
+        );
+        // A long error is cut, so the card and the notice stay readable.
+        let long = Cause::Failing("x".repeat(1000)).reason();
+        assert!(long.chars().count() < QUOTED_ERROR + 60, "{long}");
+    }
+
+    #[test]
+    fn the_owner_hears_at_once_of_a_refused_login_and_of_a_streak_of_stalls() {
+        let refused = Cause::Login {
+            name: Some("main".into()),
+            error: "Authentication required".into(),
+        };
+        // A refused login only the owner can mend: told at once, the same each time, so it's said once.
+        let told = alert(&refused, 0).expect("told");
+        assert!(
+            told.contains("the ChatGPT login \"main\" was refused"),
+            "{told}"
+        );
+        assert!(told.contains("/settings#credentials"), "{told}");
+        assert!(!told.contains("Authentication required"), "{told}");
+        assert_eq!(alert(&refused, STALL_STREAK), Some(told));
+        // Any other cause: only the round that makes a streak, not the ones before or after it.
+        for streak in [0, 1, STALL_STREAK - 1, STALL_STREAK + 1] {
+            assert_eq!(alert(&Cause::TimedOut, streak), None, "{streak}");
+        }
+        let told = alert(&Cause::NoVerdict, STALL_STREAK).expect("told");
+        assert!(
+            told.contains("your last 3 review rounds ended without a verdict"),
+            "{told}"
+        );
+        assert!(
+            told.contains("without a verdict, again after a reminder"),
+            "{told}"
+        );
     }
 
     #[test]
