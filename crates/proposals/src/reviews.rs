@@ -256,13 +256,9 @@ fn ends_review(verdict: &str, round: i32) -> bool {
 }
 
 /// Whether an author's `request_review` starts a round, rather than sending the proposal back to the user as it is:
-/// never after the last round (`last` is the last round's number); after the user's request for changes (`asked`), only
-/// if it was reviewed and its reviewer's model is still there (`reviewer`).
-fn another_round(last: Option<i32>, asked: bool, reviewer: bool) -> bool {
-    if last.is_some_and(|round| round >= MAX_ROUNDS) {
-        return false;
-    }
-    !asked || (last.is_some() && reviewer)
+/// not after the last round (`last` is its number).
+fn another_round(last: Option<i32>) -> bool {
+    last.is_none_or(|round| round < MAX_ROUNDS)
 }
 
 /// Decides about a round after a check: `ended` is how the last reviewer turn ended, if one ended since the last
@@ -1408,25 +1404,7 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
         .await
         .map_err(failure_message)?
         .pop();
-    // The user's request for changes it's held for, rather than a review's (#52).
-    let asked = match proposal.status {
-        ProposalStatus::ChangesRequested => db::open_change_request(&state.db, id)
-            .await
-            .map_err(failure_message)?,
-        _ => None,
-    };
-    let last_round = last.as_ref().map(|round| round.round);
-    let past_cap = !another_round(last_round, false, false);
-    let review_again = another_round(
-        last_round,
-        asked.is_some(),
-        asked.is_some()
-            && !past_cap
-            && last.is_some()
-            && available(state, &author.owner)
-                .await
-                .map_err(failure_message)?,
-    );
+    let past_cap = !another_round(last.as_ref().map(|round| round.round));
     match proposal.status {
         ProposalStatus::ChangesRequested => {}
         ProposalStatus::InReview => {
@@ -1473,8 +1451,6 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
     let kind_ref = kind.as_ref();
     let was = proposal.status;
     let reviewed_at = reviewed_at.as_deref();
-    // The version the user asked changes to: what they saw, whatever following a merged base has saved since.
-    let asked_version = asked.as_ref().map(|asked| asked.version.as_str());
     // A base it moved onto that doesn't merge with it: it's withdrawn instead of reviewed (#535).
     let conflict = std::sync::Mutex::new(None);
     let conflict_ref = &conflict;
@@ -1517,27 +1493,17 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
             .review_subject(&payload)
             .ok_or_else(|| ApiError::invalid("this proposal can't be reviewed"))?;
         // What the last round reviewed, by its commit: one held after following a merged base already pins its new head.
-        // After the user's request, what they saw.
-        let unchanged = if let Some(version) = asked_version {
-            db::proposal_version(&payload) == version
-        } else {
-            payload == current.payload
-                && reviewed_at == Some(subject.head_sha.as_str())
-                && !edited_last
-        };
+        let unchanged = payload == current.payload
+            && reviewed_at == Some(subject.head_sha.as_str())
+            && !edited_last;
         if replies.is_none() && unchanged {
-            let what = if asked_version.is_some() {
-                "the user's comments"
-            } else {
-                "the findings"
-            };
-            return Err(ApiError::invalid(format!(
-                "nothing new: push your fixes or update the proposal first, or reply to {what} you think don't apply"
-            ))
+            return Err(ApiError::invalid(
+                "nothing new: push your fixes or update the proposal first, or reply to the findings you think don't \
+                 apply",
+            )
             .into());
         }
-        // Only a change the user hasn't seen is reviewed before it goes back to them.
-        let to = if !review_again || (asked_version.is_some() && unchanged) {
+        let to = if past_cap {
             ProposalStatus::Pending
         } else {
             ProposalStatus::InReview
@@ -1557,13 +1523,8 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
     let Some((mut row, _, (subject, moved))) = locked else {
         return Err("the proposal changed meanwhile".into());
     };
-    if let Some(asked) = &asked {
-        db::answer_change_request(&state.db, asked.id, replies)
-            .await
-            .map_err(failure_message)?;
-    }
     state.hub.broadcast_proposal(&row.to_api());
-    if row.status == ProposalStatus::Pending && past_cap && asked.is_none() {
+    if row.status == ProposalStatus::Pending {
         let mut answer = format!(
             "It's back with the user as it is, unreviewed: there are no review rounds after round {MAX_ROUNDS}, so they \
              decide with the last round's findings."
@@ -1578,13 +1539,6 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
         }
         return Ok(answer);
     }
-    if row.status == ProposalStatus::Pending {
-        return Ok(match (moved, replies) {
-            (Some(moved), _) => format!("It's back with the user, and meanwhile {moved}."),
-            (None, Some(_)) => "It's back with the user, with your replies.".into(),
-            (None, None) => "It's back with the user.".into(),
-        });
-    }
     // A reviewer that ended with the review (a pass) is replaced by one that reviews it whole.
     if let Some(reviewer) = row.review_session_id
         && !db::claim_reviewer(&state.db, row.id, reviewer)
@@ -1593,8 +1547,6 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
     {
         row.review_session_id = None;
     }
-    // Replies to the user's comments are for the user; the reviewer judges what changed.
-    let replies = if asked.is_some() { None } else { replies };
     start(state, &row, &subject, replies, None, moved.as_deref())
         .await
         .map_err(failure_message)?;
@@ -2405,14 +2357,9 @@ mod tests {
         assert!(!ends_review("changes", MAX_ROUNDS - 1));
         assert!(ends_review("changes", MAX_ROUNDS));
         // The author's next version is reviewed up to the last round, and after it goes to the user as it is.
-        assert!(another_round(Some(MAX_ROUNDS - 1), false, false));
-        assert!(!another_round(Some(MAX_ROUNDS), false, true));
-        assert!(!another_round(Some(MAX_ROUNDS + 3), false, true));
-        // After the user's request for changes, as before, and never past the last round either.
-        assert!(another_round(Some(2), true, true));
-        assert!(!another_round(Some(2), true, false));
-        assert!(!another_round(None, true, true));
-        assert!(!another_round(Some(MAX_ROUNDS), true, true));
+        assert!(another_round(Some(MAX_ROUNDS - 1)));
+        assert!(!another_round(Some(MAX_ROUNDS)));
+        assert!(!another_round(Some(MAX_ROUNDS + 3)));
     }
 
     #[test]

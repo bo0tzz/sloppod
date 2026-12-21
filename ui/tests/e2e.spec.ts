@@ -8370,6 +8370,41 @@ test('messages render highlighted code, maths and diagrams, in light and dark', 
   await expect.poll(() => diagramSvg(diagram)).not.toBe(light.diagram);
 });
 
+test('code blocks have a button that copies their code', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  const id = await createSession(page, 'Look at sloppod');
+  await finishTurn(page);
+  const text = `Run this:\n\n${FENCE}rust\nfn main() {\n    let a = 1 < 2 && "x" != "y";\n}\n${FENCE}\n\n${FENCE}\nplain & simple\n${FENCE}`;
+  await page.request.post(`/_mock/say?session=${id}&text=${encodeURIComponent(text)}`);
+  const markdown = agentMessages(page).last().locator('.markdown');
+  await expect(markdown.locator('code.hljs.language-rust')).toBeVisible();
+  const blocks = markdown.locator('.code-block');
+  await expect(blocks).toHaveCount(2);
+
+  // Out of the way until the block is hovered.
+  const first = blocks.first().getByRole('button', { name: 'Copy code' });
+  await page.mouse.move(0, 0);
+  await expect(first).toHaveCSS('opacity', '0');
+  await blocks.first().hover();
+  await expect(first).toHaveCSS('opacity', '1');
+  await first.click();
+  await expect(blocks.first().getByRole('button', { name: 'Copied' })).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('fn main() {\n    let a = 1 < 2 && "x" != "y";\n}');
+
+  await blocks.last().hover();
+  await blocks.last().getByRole('button', { name: 'Copy code' }).click();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('plain & simple');
+  // The copied text is the code alone, and the button adds none to the message.
+  await expect(markdown).not.toContainText('Copy');
+
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = () => Promise.reject(new DOMException('Denied', 'NotAllowedError'));
+  });
+  await blocks.last().getByRole('button', { name: 'Copy code' }).click();
+  await expect(blocks.last().getByRole('button', { name: "Couldn't copy" })).toBeVisible();
+  await expect(blocks.last().getByRole('button', { name: 'Copy code' })).toBeVisible({ timeout: 5000 });
+});
+
 test('code, maths and diagrams stay inert with hostile input', async ({ page }) => {
   const hostile = [
     `${FENCE}html\n<b>raw</b></code><script>window.pwned = 1</script><img src=x onerror="window.pwned = 2">\n${FENCE}`,
@@ -9876,6 +9911,8 @@ test('comments on lines of a pull request go to its agent with the rejection (#5
   await card.getByRole('button', { name: 'Review' }).click();
   const code = detail.getByTestId('diff').filter({ hasText: 'ui/src/lib/acp/connection.ts' });
   const composer = detail.getByTestId('comment-composer');
+  await expect(page.getByTestId('proposal-approve')).toHaveClass(/(^|\s)bg-success(\s|$)/);
+  await expect(page.getByTestId('proposal-reject')).toHaveClass(/border-danger/);
 
   // One line, from the button beside it.
   await code.getByRole('button', { name: 'Comment on line 1', exact: true }).click();
@@ -9927,6 +9964,12 @@ test('comments on lines of a pull request go to its agent with the rejection (#5
   await expect(detail.getByTestId('line-comment')).toHaveCount(3);
   await test_.getByTestId('line-comment').getByRole('button', { name: 'Delete' }).click();
   await expect(detail.getByTestId('line-comment')).toHaveCount(2);
+
+  // While there are comments, Reject is the prominent button; approving, which drops them, recedes but still works.
+  const approve = page.getByTestId('proposal-approve');
+  await expect(approve).toBeEnabled();
+  await expect(approve).toHaveClass(/border-success/);
+  await expect(page.getByTestId('proposal-reject')).toHaveClass(/(^|\s)bg-danger(\s|$)/);
 
   // Reject carries the comments with its reason.
   await page.getByRole('button', { name: 'Reject (2)…' }).click();

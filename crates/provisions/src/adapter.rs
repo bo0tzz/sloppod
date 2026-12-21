@@ -13,6 +13,9 @@ pub use sloppod_state::adapter::{Agents, PLACEHOLDER};
 
 const OAUTH_PLACEHOLDER: &str = "sk-ant-oat01-sloppod-placeholder";
 const MEMINI_PLUGIN: &str = "/opt/sloppod/plugins/memini";
+/// Lists Claude Code's WebSearch with the tools loaded at the start, rather than deferred behind ToolSearch, where
+/// agents rarely reach for it (`plugins/web-search`).
+const WEB_SEARCH_PLUGIN: &str = "/opt/sloppod/plugins/web-search";
 /// Claude Code's hook for shell commands: the supervisor, which is on every session image, reading the call (#339).
 const GUARD: &str = "sloppod-supervisor guard";
 /// Sessions run Claude Code without its permission checks: the pod boundary and the session's grants bound what it
@@ -264,7 +267,9 @@ const OUTWARD: &str = "\n# Acting outside the pod\n\
     branches with `gh stack` (`init`, `add`, `rebase`, `push`) and propose them together with `propose_stack` \
     rather than `gh stack submit`. To file issues, call `propose_issues`; to comment on, edit or close existing \
     ones, `propose_issue_updates`, and open pull requests, `propose_pull_request_updates` (also to mark a draft \
-    ready). Direct writes to GitHub (gh pr create, gh issue create, comments, API POSTs) are refused.\n\
+    ready). Direct writes to GitHub (gh pr create, gh issue create, comments, API POSTs) are refused, except \
+    re-running failed jobs on a branch you may push (`gh run rerun <id> --failed`): do that for a flaky check \
+    rather than push an empty commit, which turns auto-merge off.\n\
     - A pull request or stack proposed onto another branch follows it when that branch's pull request merges, \
     while it waits: sloppod moves it onto the branch that one merged into (merging that into your branch if it was \
     squashed) and tells you what moved. Don't withdraw and propose it again for that. Once open, a pull request onto \
@@ -529,6 +534,14 @@ impl AgentAdapter for ClaudeCode {
             (None, _) => {}
         }
         let mut plugins = Vec::new();
+        let mut disallowed = DISALLOWED_TOOLS.to_vec();
+        // WebSearch is a server tool of Anthropic's API, which Claude Code offers whatever its base URL; an endpoint
+        // has no web search behind it, so a session there isn't offered one that fails.
+        if context.inference.is_some() {
+            disallowed.push("WebSearch");
+        } else {
+            plugins.push(json!({"type": "local", "path": WEB_SEARCH_PLUGIN}));
+        }
         if let Some(memory) = &context.memory {
             env.extend([
                 (
@@ -569,7 +582,8 @@ impl AgentAdapter for ClaudeCode {
         });
 
         let mcp_servers = mcp_servers(context);
-        let meta = json!({"claudeCode": {"options": {"plugins": plugins, "disallowedTools": DISALLOWED_TOOLS}}});
+        let meta =
+            json!({"claudeCode": {"options": {"plugins": plugins, "disallowedTools": disallowed}}});
         let system_prompt = json!({"mode": "append", "content": [{"type": "text", "text": session_prompt(context, true, context.memory.is_some())}]});
         let session_params =
             json!({"mcpServers": mcp_servers, "systemPrompt": system_prompt, "_meta": meta});
@@ -1284,6 +1298,32 @@ mod tests {
             ],
         });
         context
+    }
+
+    #[test]
+    fn claude_code_has_web_search_up_front_on_claude_and_none_on_an_endpoint() {
+        let options = |context: &AgentContext| {
+            ClaudeCode.launch(context).new_session["_meta"]["claudeCode"]["options"].clone()
+        };
+        let plugin = json!({"type": "local", "path": WEB_SEARCH_PLUGIN});
+        let disallows = |options: &Value| {
+            options["disallowedTools"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("WebSearch"))
+        };
+        let on_claude = options(&context());
+        assert!(on_claude["plugins"].as_array().unwrap().contains(&plugin));
+        assert!(!disallows(&on_claude));
+        let mut on_endpoint = context();
+        on_endpoint.inference = Some(sloppod_contracts::InferenceContext {
+            base_url: "http://127.0.0.1:7071/inference".into(),
+            model: "qwen3-coder".into(),
+            context_window: None,
+        });
+        let on_endpoint = options(&on_endpoint);
+        assert!(!on_endpoint["plugins"].as_array().unwrap().contains(&plugin));
+        assert!(disallows(&on_endpoint));
     }
 
     #[test]
