@@ -289,6 +289,91 @@ pub fn report(tools: &[ToolOutcome], error: Option<&str>) -> Option<String> {
     })
 }
 
+/// Where the session keeps the last answer it was given whole, for [`kept`].
+fn answer_path(home: &Path) -> PathBuf {
+    home.join(".local/share/sloppod/tool-answer.json")
+}
+
+/// A [`settled`] answer, with the request it answered.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeptAnswer {
+    request: InstallRequest,
+    tools: Vec<ToolOutcome>,
+}
+
+/// Whether the same request would get the same answer: every tool served from the store, or refused as one the store
+/// doesn't take, which depends on the request alone. Any other refusal may go another way when asked again.
+fn settled(tools: &[ToolOutcome]) -> bool {
+    tools.iter().all(|t| {
+        matches!(
+            t.result,
+            ToolResult::Installed
+                | ToolResult::InStore
+                | ToolResult::Refused {
+                    reason: Refusal::Unsupported,
+                    ..
+                }
+        )
+    })
+}
+
+/// Keeps the answer to `request` on the session's volume when it's [`settled`], so a wake with the same request needn't
+/// ask again ([`kept`]); otherwise forgets any kept one, so the next start asks.
+pub fn keep(home: &Path, request: &InstallRequest, tools: &[ToolOutcome], error: Option<&str>) {
+    let path = answer_path(home);
+    let kept = (error.is_none() && settled(tools)).then(|| KeptAnswer {
+        request: request.clone(),
+        tools: tools.to_vec(),
+    });
+    let written = match kept {
+        Some(kept) => serde_json::to_vec(&kept)
+            .map_err(anyhow::Error::from)
+            .and_then(|json| {
+                std::fs::create_dir_all(path.parent().expect("in a directory"))?;
+                let partial = path.with_extension("json.partial");
+                std::fs::write(&partial, json)?;
+                std::fs::rename(&partial, &path)?;
+                Ok(())
+            }),
+        None => match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        },
+    };
+    if let Err(e) = written {
+        tracing::warn!(error = format!("{e:#}"), "keeping the tool store's answer");
+    }
+}
+
+/// The answer an earlier start was given to this same `request`, when it was [`settled`] and the store at `store` still
+/// records each tool it served as installed. A wake then needn't wait on the runtime, nor on its installer when the
+/// installer's kept locks have aged (ADR 12, 2026-12-21): the session keeps the tools it was served, which the store
+/// never removes or replaces.
+pub fn kept(home: &Path, store: &Path, request: &InstallRequest) -> Option<Vec<ToolOutcome>> {
+    let kept: KeptAnswer = serde_json::from_slice(&std::fs::read(answer_path(home)).ok()?).ok()?;
+    if &kept.request != request || !settled(&kept.tools) {
+        return None;
+    }
+    let entries =
+        sloppod_protocol::tool_store::lock_entries(&request.mise_lock, &request.platform).ok()?;
+    let recorded = kept
+        .tools
+        .iter()
+        .filter(|outcome| matches!(outcome.result, ToolResult::Installed | ToolResult::InStore))
+        .all(|outcome| {
+            entries
+                .get(&outcome.tool)
+                .into_iter()
+                .flatten()
+                .filter_map(|raw| raw.entry())
+                .find(|entry| Some(&entry.version) == outcome.version.as_ref())
+                .is_some_and(|entry| {
+                    sloppod_protocol::tool_store::record_path(store, &entry).is_file()
+                })
+        });
+    recorded.then_some(kept.tools)
+}
+
 fn reason_text(reason: Refusal) -> &'static str {
     match reason {
         Refusal::NotLocked => "not locked",
@@ -701,5 +786,109 @@ mod tests {
         assert!(error.unwrap().starts_with("no answer from the runtime"));
         answered(id, Vec::new(), None);
         assert!(!WAITING.lock().unwrap().contains_key(&id));
+    }
+
+    fn jq_request(version: &str) -> InstallRequest {
+        InstallRequest {
+            mise_toml: "[tools]\njq = \"1\"\n".to_owned(),
+            mise_lock: format!(
+                "[[tools.jq]]\nversion = \"{version}\"\nbackend = \"aqua:jqlang/jq\"\n\
+                 [tools.jq.\"platforms.linux-x64\"]\nchecksum = \"sha256:aaa\"\nurl = \"https://example.com/jq\"\n"
+            ),
+            platform: "linux-x64".to_owned(),
+            rust_toolchain: None,
+        }
+    }
+
+    fn jq(version: &str, result: ToolResult) -> Vec<ToolOutcome> {
+        vec![ToolOutcome {
+            tool: "jq".to_owned(),
+            version: Some(version.to_owned()),
+            result,
+        }]
+    }
+
+    /// A store whose installer recorded jq `version` as installed.
+    fn store_with_jq(root: &Path, version: &str) -> PathBuf {
+        let store = root.join("store");
+        let request = jq_request(version);
+        let entry = sloppod_protocol::tool_store::lock_entries(&request.mise_lock, "linux-x64")
+            .unwrap()["jq"][0]
+            .entry()
+            .unwrap();
+        let record = sloppod_protocol::tool_store::record_path(&store, &entry);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, "{}").unwrap();
+        store
+    }
+
+    #[test]
+    fn a_wake_with_the_same_request_reuses_the_answer_that_served_every_tool() {
+        let root = scratch();
+        let (home, store) = (root.join("home"), store_with_jq(&root, "1.7.1"));
+        let request = jq_request("1.7.1");
+        assert_eq!(kept(&home, &store, &request), None, "nothing kept yet");
+
+        keep(&home, &request, &jq("1.7.1", ToolResult::InStore), None);
+        assert_eq!(
+            kept(&home, &store, &request),
+            Some(jq("1.7.1", ToolResult::InStore))
+        );
+        assert_eq!(
+            kept(&home, &store, &jq_request("1.8.0")),
+            None,
+            "the repository's lock changed"
+        );
+        assert_eq!(
+            kept(&home, &root.join("another-store"), &request),
+            None,
+            "the store doesn't record it"
+        );
+    }
+
+    #[test]
+    fn an_answer_that_refused_a_tool_or_failed_isnt_kept_and_forgets_the_last() {
+        let root = scratch();
+        let (home, store) = (root.join("home"), store_with_jq(&root, "1.7.1"));
+        let request = jq_request("1.7.1");
+        keep(&home, &request, &jq("1.7.1", ToolResult::Installed), None);
+        assert!(kept(&home, &store, &request).is_some());
+
+        let refused = jq(
+            "1.7.1",
+            ToolResult::Refused {
+                reason: Refusal::Failed,
+                detail: "no".to_owned(),
+            },
+        );
+        keep(&home, &request, &refused, None);
+        assert_eq!(kept(&home, &store, &request), None);
+
+        keep(&home, &request, &jq("1.7.1", ToolResult::InStore), None);
+        keep(&home, &request, &[], Some("no answer from the runtime"));
+        assert_eq!(kept(&home, &store, &request), None);
+    }
+
+    #[test]
+    fn a_tool_the_store_doesnt_take_is_kept_as_refused_without_a_record() {
+        let root = scratch();
+        let (home, store) = (root.join("home"), store_with_jq(&root, "1.7.1"));
+        let request = jq_request("1.7.1");
+        let mut tools = jq("1.7.1", ToolResult::InStore);
+        tools.push(ToolOutcome {
+            tool: "npm:prettier".to_owned(),
+            version: Some("3.0.0".to_owned()),
+            result: ToolResult::Refused {
+                reason: Refusal::Unsupported,
+                detail: "npm".to_owned(),
+            },
+        });
+        keep(&home, &request, &tools, None);
+        let again = kept(&home, &store, &request).expect("kept");
+        assert_eq!(again, tools);
+        assert!(
+            report(&again, None).is_some(),
+            "the wake still says it's missing"
+        );
     }
 }

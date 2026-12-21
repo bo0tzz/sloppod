@@ -1556,8 +1556,9 @@ async fn prepare(
 /// How long a session waits for the tool store's installer, which may first wait for other sessions' installs.
 const STORE_WAIT: Duration = Duration::from_secs(60 * 60);
 
-/// Asks the runtime's installer for the repository's locked tools (ADR 12), and makes shims for what the store holds;
-/// why any tool isn't there, if one isn't. Nothing is installed into the session's own volume instead.
+/// Asks the runtime's installer for the repository's locked tools (ADR 12), unless an earlier start was served them all
+/// for the same request ([`tools::kept`]), and makes shims for what the store holds; why any tool isn't there, if one
+/// isn't. Nothing is installed into the session's own volume instead.
 async fn tools_from_store(
     store: &Path,
     env: &[(String, String)],
@@ -1569,12 +1570,30 @@ async fn tools_from_store(
         Ok(request) => request,
         Err(e) => return Some(format!("the repository's tools weren't installed: {e:#}")),
     };
-    let id = uuid::Uuid::new_v4();
-    let waiting = tools::expect(id);
-    if let Err(e) = send(sink, &FromSupervisor::InstallTools { id, request }).await {
-        return Some(format!("asking the tool store failed: {e:#}"));
-    }
-    let (outcomes, error) = waiting.answer(STORE_WAIT).await;
+    let (outcomes, error) = match tools::kept(home, store, &request) {
+        Some(outcomes) => {
+            tracing::info!("the tools are as at the last start; not asking the tool store again");
+            (outcomes, None)
+        }
+        None => {
+            let id = uuid::Uuid::new_v4();
+            let waiting = tools::expect(id);
+            if let Err(e) = send(
+                sink,
+                &FromSupervisor::InstallTools {
+                    id,
+                    request: request.clone(),
+                },
+            )
+            .await
+            {
+                return Some(format!("asking the tool store failed: {e:#}"));
+            }
+            let (outcomes, error) = waiting.answer(STORE_WAIT).await;
+            tools::keep(home, &request, &outcomes, error.as_deref());
+            (outcomes, error)
+        }
+    };
     let hidden = stale_entries(store, env, repo, &outcomes).await;
     if let Err(e) = tools::build_view(store, home, &hidden) {
         tracing::warn!(

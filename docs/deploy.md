@@ -610,6 +610,8 @@ A tool upstream won't lock is refused on its own, without the rest of the sessio
 It takes aqua, `github:`, packslip (for projects on GitHub) and core tools (node, rust and the like) without tool options.
 Sessions mount the store read-only.
 At start, a session on a repository with a `mise.lock` asks the installer for the repository's tools instead of installing them into its own volume, and mise runs them from the store (`MISE_SHARED_INSTALL_DIRS`).
+A session that was served every tool keeps that answer on its volume, and when it starts again (a wake) with the same request, and the store still records each of those tools as installed, it uses them without asking again.
+So a wake doesn't wait on the installer when the tools haven't changed, and an asset upstream replaces under the same version reaches a session that already had the tool only once its request changes.
 A store entry the installer refuses because upstream has since replaced it is left out of the session's view of the store, so the old build doesn't run.
 A tool the installer refuses (one it doesn't take, a lock that disagrees with upstream, a failed download) isn't installed into the session's volume either: the session starts without it, and its status says why, per tool.
 Tools the agent adds later, and versions the store lacks, install into the session's own volume as before.
