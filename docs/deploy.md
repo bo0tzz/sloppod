@@ -613,7 +613,8 @@ It takes aqua, `github:`, packslip (for projects on GitHub) and core tools (node
 Sessions mount the store read-only.
 At start, a session on a repository with a `mise.lock` asks the installer for the repository's tools instead of installing them into its own volume, and mise runs them from the store (`MISE_SHARED_INSTALL_DIRS`).
 A store entry the installer refuses because upstream has since replaced it is left out of the session's view of the store, so the old build doesn't run.
-A tool the installer refuses (one it doesn't take, a lock that disagrees with upstream, a failed download) isn't installed into the session's volume either: the session starts without it, and its status says why, per tool.
+A tool the store doesn't take (an `npm:`, `cargo:`, `go:` or `pipx:` tool, one with tool options) installs into the session's own volume instead, only at its locked version and verified against the lockfile, as without the store; the store's build of such a tool without its options is left out of the session's view.
+A tool the installer refuses for cause (a lock that disagrees with upstream, a store entry upstream has replaced, a failed download) isn't installed into the session's volume: the session starts without it, and its status says why, per tool.
 Tools the agent adds later, and versions the store lacks, install into the session's own volume as before.
 Rust toolchains in the store are linked into each session's own `RUSTUP_HOME`, so a toolchain the store lacks still installs there.
 Without the store, sessions install their locked tools into their own volume.
