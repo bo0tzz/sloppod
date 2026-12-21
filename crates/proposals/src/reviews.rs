@@ -137,18 +137,21 @@ pub async fn start(
         }
         _ => None,
     };
-    let earlier = judged(db::reviews(&state.db, proposal.id).await?);
+    let all = db::reviews(&state.db, proposal.id).await?;
+    let reviewed_before = !all.is_empty();
+    let earlier = judged(all);
     let round = db::start_review_round(&state.db, proposal.id, &subject.head_sha, replies).await?;
-    let prompt = match earlier.last() {
-        Some(_) if proposal.review_session_id.is_some() => {
-            next_round_prompt(subject, round, &earlier, replies, moved)
-        }
-        // A reviewer that's gone (the proposal passed, then changed) is replaced by one that reviews it whole.
-        Some(_) => replacement_prompt(subject, round, &earlier, replies, moved),
-        _ => match carried {
+    let prompt = if !reviewed_before {
+        match carried {
             Some(carried) => carried_over_prompt(subject, carried),
             None => first_round_prompt(subject),
-        },
+        }
+    } else if proposal.review_session_id.is_some() && !earlier.is_empty() {
+        next_round_prompt(subject, round, &earlier, replies, moved)
+    } else {
+        // A reviewer that's gone (the proposal passed, then changed, or a round stalled) is replaced by one that
+        // reviews it whole.
+        replacement_prompt(subject, round, &earlier, replies, moved)
     };
     if let Some(session) = carried.map(|c| c.reviewer).or(proposal.review_session_id) {
         db::set_repo_commit(&state.db, session, &subject.repo, &subject.head_sha).await?;
@@ -706,9 +709,11 @@ fn replacement_prompt(
     }
     if round >= REGRESSIONS_FROM {
         prompt.push_str(&format!(
-            "\n\nThis is round {round} of {MAX_ROUNDS}, the change's last rounds: {REGRESSIONS_ONLY}\n\n{}",
-            history_text(earlier)
+            "\n\nThis is round {round} of {MAX_ROUNDS}, the change's last rounds: {REGRESSIONS_ONLY}"
         ));
+        if !earlier.is_empty() {
+            prompt.push_str(&format!("\n\n{}", history_text(earlier)));
+        }
     }
     if let Some(replies) = replies {
         prompt.push_str(&format!(
@@ -2355,6 +2360,10 @@ mod tests {
             )
         );
         assert!(!replacement_prompt(&subject, 2, &earlier[..1], None, None).contains("regression"));
+        // After rounds that all stalled, the round's rules still hold, with no history to give.
+        let after_stalls = replacement_prompt(&subject, REGRESSIONS_FROM, &[], None, None);
+        assert!(after_stalls.contains("raise as new only a regression the fixes caused"));
+        assert!(!after_stalls.contains("Every finding of the earlier rounds"));
     }
 
     #[test]
