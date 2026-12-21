@@ -1437,7 +1437,8 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
     match proposal.status {
         ProposalStatus::ChangesRequested => {}
         ProposalStatus::InReview => {
-            return update_during_round(state, &proposal, kind.as_ref(), arguments).await;
+            let round = last.as_ref().map(|round| round.round);
+            return update_during_round(state, &proposal, kind.as_ref(), arguments, round).await;
         }
         // A reviewed one waiting for the user that its author changed: they say it's the version they mean.
         ProposalStatus::Pending if past_cap => {}
@@ -1590,6 +1591,7 @@ async fn update_during_round(
     proposal: &db::ProposalRow,
     kind: &dyn sloppod_contracts::ProposalKind,
     arguments: &Value,
+    round: Option<i32>,
 ) -> Result<String, String> {
     if arguments["replies"]
         .as_str()
@@ -1619,12 +1621,7 @@ async fn update_during_round(
         .map_err(failure_message)?
         .ok_or("the proposal changed meanwhile; check it with get_proposal and try again")?;
     state.hub.broadcast_proposal(&row.to_api());
-    let round = db::reviews(&state.db, proposal.id)
-        .await
-        .map_err(failure_message)?
-        .last()
-        .map_or(0, |round| round.round);
-    let next = if another_round(Some(round)) {
+    let next = if another_round(round) {
         "reviews it as it now is"
     } else {
         "sends it to the user as it now is, unreviewed: this is the last round"
