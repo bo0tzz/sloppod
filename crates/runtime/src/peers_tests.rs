@@ -1158,3 +1158,141 @@ async fn a_turn_waiting_on_a_permission_request_runs_as_the_other_replica_sees_i
     assert!(a.hub.turn_running(s).await);
     assert!(b.hub.turn_running(s).await);
 }
+
+/// A Stop and a command run in the pod made on a third replica while the session is handed off (ADR 38, "Deploys") reach
+/// the agent from its new owner: the old owner's redirected link refuses them unsent, and they wait for the lease to
+/// move; the new owner holds them until its link has taken over the agent, and the Stop cancels the turn it took over.
+async fn stopped_and_run_during_a_hand_off(db: PgPool, after_the_lease_moved: bool) {
+    use sloppod_protocol::link::{AgentReady, RunningAgent, ToSupervisor};
+
+    let (a, b, c, s) = three(&db).await;
+    let (agent, mut to_a) = link();
+    a.hub.attach_agent(s, agent.clone()).await;
+    let ready = AgentReady {
+        agent_session_id: "agent-session".into(),
+        capabilities: json!({}),
+        mcp_servers: None,
+        missing: Vec::new(),
+    };
+    a.hub
+        .agent_ready(s, &agent, ready.agent_session_id.clone(), json!({}), None)
+        .await;
+    let _turn = {
+        let hub = a.hub.clone();
+        let params = json!({"sessionId": s, "prompt": [{"type": "text", "text": "Work"}]});
+        tokio::spawn(async move { hub.prompt(s, params).await })
+    };
+    let request = sent(&mut to_a, |m| {
+        acp(m).filter(|m| m["method"] == "session/prompt")
+    })
+    .await;
+
+    // `c` stops taking sessions too, so `b` is the one `a` hands it to; it still takes calls.
+    replicas::drain(&db, c.id).await.unwrap();
+    a.hub.drain();
+    replicas::drain(&db, a.id).await.unwrap();
+    let handing = {
+        let hub = a.hub.clone();
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+            hub.hand_off_all(|at| Some(format!("http://{at}:8081")), until)
+                .await
+        })
+    };
+    sent(&mut to_a, |m| {
+        matches!(m, ToSupervisor::Redirect { .. }).then_some(())
+    })
+    .await;
+    let calls = || {
+        let hub = c.hub.clone();
+        let stop = tokio::spawn(async move { hub.cancel(s, "a test").await });
+        let hub = c.hub.clone();
+        let run = tokio::spawn(async move {
+            hub.run_in_pod(
+                s,
+                vec!["sync".into()],
+                Vec::new(),
+                String::new(),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        });
+        (stop, run)
+    };
+    let early = (!after_the_lease_moved).then(calls);
+    // They reach `a` while it still holds the lease.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(owner(&db, s).await, Some(a.id));
+
+    // The supervisor ends its link, and the lease moves to `b`.
+    agent.close();
+    drop(sloppod_session::agent::LinkOver(agent.clone()));
+    assert_eq!(handing.await.unwrap().handed, 1);
+    assert_eq!(owner(&db, s).await, Some(b.id));
+    while let Ok(message) = to_a.try_recv() {
+        assert!(
+            !matches!(message, ToSupervisor::Acp { .. } | ToSupervisor::Run { .. }),
+            "nothing is sent to the agent after the redirect: {message:?}"
+        );
+    }
+    let (stop, run) = match early {
+        Some(early) => early,
+        None => calls(),
+    };
+    // They reach `b` before its supervisor has linked there.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!stop.is_finished(), "the Stop waits for the link at `b`");
+    assert!(!run.is_finished(), "the command waits for the agent at `b`");
+
+    // The supervisor links to `b`, its agent still in the turn, and `b` takes it over.
+    let adopting = b.hub.adopting(s);
+    let (agent, mut to_b) = link();
+    b.hub.claim(s).await.unwrap();
+    b.hub.attach_agent(s, agent.clone()).await;
+    b.hub
+        .adopt_agent(
+            s,
+            &agent,
+            RunningAgent {
+                ready,
+                open: vec![request.clone()],
+                waiting: Vec::new(),
+            },
+        )
+        .await;
+    drop(adopting);
+
+    let (mut cancelled, mut ran) = (false, None);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !cancelled || ran.is_none() {
+            match to_b.recv().await.expect("the link closed") {
+                ToSupervisor::Acp { message } if message["method"] == "session/cancel" => {
+                    assert_eq!(message["params"]["sessionId"], "agent-session");
+                    cancelled = true;
+                }
+                ToSupervisor::Run { id, .. } => ran = Some(id),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the Stop and the command reach the agent at `b`");
+    agent.run_result(ran.unwrap(), Some("flushed".into()), None);
+    assert_eq!(run.await.unwrap(), Some(Ok("flushed".into())));
+    stop.await.unwrap();
+    // The turn it took over ends stopped.
+    let end = json!({"jsonrpc": "2.0", "id": request["id"], "result": {"stopReason": "cancelled"}});
+    sloppod_session::agent::from_agent(&b.hub, s, &agent, end).await;
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_stop_and_a_command_made_as_the_owner_hands_the_session_off_reach_the_next_owners_agent(
+    db: PgPool,
+) {
+    stopped_and_run_during_a_hand_off(db, false).await;
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_stop_and_a_command_made_before_the_next_owner_takes_the_agent_over_reach_it(db: PgPool) {
+    stopped_and_run_during_a_hand_off(db, true).await;
+}
