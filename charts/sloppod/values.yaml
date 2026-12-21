@@ -292,7 +292,9 @@ telemetry:
       window: 2h
       dollars: 5
     # The runtime's own model calls (the utility session: cost estimates, the turn-end judge) costing at least `dollars`
-    # over `window` for an owner, and more than `share` of what that owner's work sessions and sub-sessions cost then.
+    # over `window` for an owner, and more than `share` of what that owner's work sessions and sub-sessions cost on
+    # Claude models then
+    # (work on endpoint models isn't counted).
     runtimeInference:
       window: 1d
       dollars: 5
