@@ -36,6 +36,16 @@ A request the API can't take as it is (a body that isn't the JSON the route read
 The codes for `unauthenticated` and `not_found` are ACP's own; JSON-RPC's protocol errors (parse error, method not found) keep their codes.
 An answer that doesn't come from the runtime (a proxy in front of it, say) may not have this shape, so a client falls back to the status.
 
+#### Which errors to retry
+
+During a rolling deploy (ADR 38) a call can fail for a moment: the replica it reached forwards a call on a session to the replica that owns it, and while the session moves that answers `503` (`unavailable`), "can't be reached; try again" or "the link ... dropped; the call may not have been made".
+A replica that's stopping answers `503` with `retry-after`, and the gateway in front may answer `502`, `503` or `504`, or drop the connection.
+A client tries a call again on `503`, `504`, a `502` that isn't the runtime's own `upstream`, or a network error before the answer's headers, but only a call that's safe to repeat: `GET`, `HEAD`, `PUT` (except `PUT /credentials/{id}/secret`, which checks a ChatGPT login by spending its refresh token), and a `POST` that only reads (`/kube/check`, `/skills/fetch`, `/image-link`).
+Any other `POST`, every `PATCH` and every `DELETE` is sent once, since it may have been carried out before it failed (a `DELETE` repeated after it went through answers `404`); its error goes to the user.
+The web UI waits 250 ms, then 1 s, then 2 s (three more tries), or what `retry-after` says when that's at most 10 s; an error after the last try, or a longer `retry-after`, is shown.
+The web UI repeats nothing over `/acp` by itself: a `session/load` that fails is tried again with the connection's own backoff, as on a reconnect, and a call cut off by the socket closing fails, since the runtime may have received it.
+`502` `upstream` and the other codes are the runtime's answer about something else (GitHub refusing, say), which trying again at once doesn't mend.
+
 ### Sessions
 
 ```

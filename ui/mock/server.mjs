@@ -4254,6 +4254,11 @@ function serveStatic(res, url) {
   const root = path.resolve(args.static);
   let file = path.join(root, decodeURIComponent(url.pathname));
   if (!file.startsWith(root) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+    // As the runtime does (crates/runtime/src/csp.rs): a missing build file is a 404, a page route gets the page.
+    if (url.pathname.startsWith('/_app/')) {
+      res.writeHead(404, { 'content-security-policy': contentSecurityPolicy(root) });
+      return res.end();
+    }
     file = path.join(root, 'index.html');
   }
   res.writeHead(200, {
