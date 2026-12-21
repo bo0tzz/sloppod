@@ -2,7 +2,7 @@
 # End-to-end tests on the kind cluster from up.sh + deploy.sh, against a scripted model (#477): no Claude account,
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on
 # it, and has the session go through what the mock scripts (after the chart's Helm test: egress through the canary):
-# answering, egress with and without a grant, a request the
+# answering, the guard hook refusing a command, egress with and without a grant, a request the
 # authorizer decides (ext_authz, through the session's Envoy listener) and its access log, a proposal
 # decided, a sub-session's report, an uploaded file read at its link, parking and waking, a port it serves opened
 # through its preview host (ADR 34; in Chromium too, by dev/e2e-browser.mjs: no service worker registers there), a file
@@ -188,6 +188,14 @@ done
 grep -q 'url = "https://' <<<"$out" && grep -q 'checksum = "sha256:' <<<"$out" ||
   fail "glab didn't lock with a URL and checksum through the installer's policy"
 grep -q 'glab .*1\.138\.0' <<<"$out" || fail "glab didn't install through the installer's policy"
+
+# Claude Code runs without its permission checks (bypassPermissions), but sloppod's hook still refuses before a command
+# runs (ADR 17, 2026-12-21).
+step "the guard refuses a command"
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'guard {result}' "$(bash_tool 'pkill -f e2e-nothing-to-kill; echo ran-$((40 + 2))')")" --allow)
+echo "$out" | tail -3
+grep -q 'sloppod refused this command' <<<"$out" && ! grep -q 'ran-42' <<<"$out" ||
+  fail "the guard didn't refuse pkill"
 
 # The URL is put together in the shell: one in the message itself would be a link the user sent, which the session
 # may fetch without a grant (#507).
