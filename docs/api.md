@@ -1271,6 +1271,8 @@ type AutopilotPace = {
   others: number | null;      // five-hour utilization per hour the account's other use takes, when the rate is by the run's sessions' spend
   target: number | null;      // how many sessions the window has room for, capped by the slots, once there's a rate
   need: number | null;        // five-hour utilization a session takes to see it through (Pacing), once known
+  per_dollar: number | null;  // the account's fit the pass went by (Pacing), once fitted: five-hour utilization per dollar its sessions spend
+  baseline: number | null;    // and per hour, what its use outside sloppod takes; both absent from a runtime before them
   last_window: boolean;       // the window running now is the run's last
   waiting: string | null;     // why it starts nothing now, when it doesn't: "nothing it may start is ready" when it had room and nothing to start (Nothing ready)
 };
