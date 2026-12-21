@@ -154,7 +154,9 @@ pub fn routes() -> Router<AppState> {
 fn decide_error(e: DecideError) -> ApiError {
     match e {
         DecideError::Invalid(message) => bad_request(message),
-        DecideError::Decided | DecideError::Moved => ApiError::conflict(e.to_string()),
+        DecideError::Decided | DecideError::Moved | DecideError::Stale(_) => {
+            ApiError::conflict(e.to_string())
+        }
         DecideError::Failed(e) => e.into(),
     }
 }
