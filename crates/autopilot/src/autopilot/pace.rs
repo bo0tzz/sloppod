@@ -915,6 +915,10 @@ pub(super) const SLOTS_TAKEN: &str = "sloppod[._]autopilot[._]slots[._]taken";
 /// naming, with its unit and `_total`).
 const COST: &str = "claude_code[._]cost[._]usage(_USD)?(_total)?";
 
+/// Claude Code's counter of the tokens a session used, by `type` (`input`, `output`, `cacheRead`, `cacheCreation`), under
+/// either spelling.
+const TOKENS: &str = "claude_code[._]token[._]usage(_tokens)?(_total)?";
+
 /// The most readings of a series a range query asks for.
 const MOST_READINGS: i64 = 1000;
 
@@ -964,6 +968,21 @@ pub struct Spent {
     pub endpoint: Option<String>,
     /// When, and how many dollars since the reading before.
     pub steps: Vec<Reading>,
+}
+
+/// What one series of Claude Code's token counter on an endpoint model says was used: the model's id
+/// (`endpoint:<location>:<model>`), the tokens' type, and how many since the reading before.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tokens {
+    pub model: String,
+    pub kind: String,
+    pub steps: Vec<Reading>,
+}
+
+impl Tokens {
+    pub fn total(&self) -> f64 {
+        self.steps.iter().map(|(_, tokens)| tokens).sum()
+    }
 }
 
 impl Spent {
@@ -1079,8 +1098,7 @@ impl Query<'_> {
     }
 
     /// What every session spent from `start` to `end`, or only `session` if it says which, by Claude Code's cost
-    /// counter, a series at a time. Sessions export it as deltas, stamped so ([`TEMPORALITY`]); what's left of it from
-    /// before was cumulative, and is read as such.
+    /// counter, a series at a time.
     pub async fn spent(
         &self,
         session: Option<Uuid>,
@@ -1090,42 +1108,85 @@ impl Query<'_> {
         let uuid = |metric: &serde_json::Map<String, Value>, name| {
             label(metric, name).and_then(|id| Uuid::parse_str(id).ok())
         };
-        let delta =
-            |metric: &serde_json::Map<String, Value>| label(metric, TEMPORALITY) == Some("delta");
         let endpoint = |metric: &serde_json::Map<String, Value>| {
             label(metric, "sloppod.model")
                 .and_then(|model| model.strip_prefix("endpoint:"))
                 .map(|rest| rest.split_once(':').map_or(rest, |(at, _)| at).to_owned())
         };
-        let deltas = self
-            .series(COST, true, session, start, end)
+        Ok(self
+            .counter(COST, session, start, end)
             .await?
             .into_iter()
-            .filter(|(metric, _)| delta(metric))
-            .map(|(metric, readings)| Spent {
+            .map(|(metric, steps)| Spent {
                 session: uuid(&metric, SESSION),
                 account: uuid(&metric, "sloppod.credential.id"),
                 endpoint: endpoint(&metric),
+                steps,
+            })
+            .collect())
+    }
+
+    /// The tokens `session` used on endpoint models from `start` to `end`, by Claude Code's token counter, a series at
+    /// a time: the series stamped with an endpoint model (`sloppod.model` = `endpoint:<location>:<model>`).
+    pub async fn endpoint_tokens(
+        &self,
+        session: Uuid,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<Tokens>> {
+        Ok(self
+            .counter(TOKENS, Some(session), start, end)
+            .await?
+            .into_iter()
+            .filter_map(|(metric, steps)| {
+                let model =
+                    label(&metric, "sloppod.model").filter(|m| m.starts_with("endpoint:"))?;
+                Some(Tokens {
+                    model: model.to_owned(),
+                    kind: label(&metric, "type").unwrap_or_default().to_owned(),
+                    steps,
+                })
+            })
+            .collect())
+    }
+
+    /// How much each series of a counter rose from `start` to `end`, or only `session`'s if it says which, between
+    /// readings. Sessions export counters as deltas, stamped so ([`TEMPORALITY`]); what's left from before was
+    /// cumulative, and is read as such: a reading below the one before is a process that started over, so all of it
+    /// was spent since.
+    async fn counter(
+        &self,
+        name: &str,
+        session: Option<Uuid>,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<Series>> {
+        let delta =
+            |metric: &serde_json::Map<String, Value>| label(metric, TEMPORALITY) == Some("delta");
+        let deltas = self
+            .series(name, true, session, start, end)
+            .await?
+            .into_iter()
+            .filter(|(metric, _)| delta(metric))
+            .map(|(metric, readings)| {
                 // The first reading sums what came before `start`.
-                steps: readings
+                let steps = readings
                     .into_iter()
                     .filter(|(at, _)| {
                         *at > start.timestamp() as f64 && *at <= end.timestamp() as f64
                     })
-                    .collect(),
+                    .collect();
+                (metric, steps)
             });
         let cumulative = self
-            .series(COST, false, session, start, end)
+            .series(name, false, session, start, end)
             .await?
             .into_iter()
             .filter(|(metric, _)| !delta(metric))
-            .map(|(metric, readings)| Spent {
-                session: uuid(&metric, SESSION),
-                account: uuid(&metric, "sloppod.credential.id"),
-                endpoint: endpoint(&metric),
-                // A series whose first reading comes after `start` began within the span: its process started there, from
-                // nothing, so all of that first reading was spent in it.
-                steps: readings
+            .map(|(metric, readings)| {
+                // A series whose first reading comes after `start` began within the span: its process started there,
+                // from nothing, so all of that first reading was spent in it.
+                let steps = readings
                     .first()
                     .filter(|(at, _)| *at > start.timestamp() as f64)
                     .copied()
@@ -1134,7 +1195,8 @@ impl Query<'_> {
                         let (before, now) = (pair[0].1, pair[1].1);
                         (pair[1].0, if now < before { now } else { now - before })
                     }))
-                    .collect(),
+                    .collect();
+                (metric, steps)
             });
         Ok(deltas.chain(cumulative).collect())
     }
@@ -1670,7 +1732,7 @@ pub mod test_util {
                 kept.lock().unwrap().push(params["query"].clone());
                 async move {
                     let kind = |name: &str| {
-                        ["utilization", "turn", "slots", "cost"]
+                        ["utilization", "turn", "slots", "cost", "token"]
                             .into_iter()
                             .find(|kind| name.contains(kind))
                     };

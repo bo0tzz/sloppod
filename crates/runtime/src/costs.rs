@@ -199,17 +199,31 @@ async fn earliest(query: &Query<'_>, now: DateTime<Utc>) -> anyhow::Result<Optio
     Ok(first(rough - step * 2, rough).await?.or(Some(rough)))
 }
 
-/// A session due to be read: its id, when it started, its agent, and how far it was read and whether whole.
+/// A session due to be read: its id, when it started, its agent, how far it was read and whether whole, how far its
+/// tokens on endpoint models were read (`tokens_to`), and where reading them goes on from (`None`: its start).
 type Due = (
     Uuid,
     DateTime<Utc>,
     String,
     Option<DateTime<Utc>>,
     Option<bool>,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
 );
+
+/// How far a read from `from` goes before `end`, in whole steps: a range query evaluates every step from `from` up
+/// to `end`, so what it counts stops at its last evaluation. A later pass reads on from there.
+fn read_until(from: DateTime<Utc>, end: DateTime<Utc>) -> DateTime<Utc> {
+    let step = pace::step(from, end);
+    from + chrono::Duration::seconds((end - from).num_seconds().max(0) / step * step)
+}
 
 /// One pass: notes the estimates of items whose work has just started, reads what up to [`AT_ONCE`] quiet sessions
 /// spent since it was last read, and keeps the fits that show estimates as a share of a window fresh.
+///
+/// What a session spent is Claude Code's cost counter, less its series on endpoint models, which it prices at Opus's
+/// rates whatever the model: for those it keeps the tokens by model and type (`session_tokens`), which
+/// `sloppod_work::costs` prices with what the endpoint publishes (`endpoint_prices`).
 pub(crate) async fn pass(
     db: &PgPool,
     query: &Query<'_>,
@@ -217,51 +231,61 @@ pub(crate) async fn pass(
     since: &mut Since,
 ) -> anyhow::Result<()> {
     costs::note_started(db, now - STARTED_WITHIN).await?;
+    // A session read before its tokens were (`tokens_to` null) whose cost counter named no endpoint had none to read.
     let due: Vec<Due> = sqlx::query_as(
         "with recursive tree (id) as ( \
              select session_id from work_session_items \
              union \
              select c.id from tree t join sessions c on c.parent_id = t.id \
          ) \
-         select s.id, s.created_at, s.agent, sp.read_to, sp.whole from tree t join sessions s on s.id = t.id \
+         select s.id, s.created_at, s.agent, sp.read_to, sp.whole, sp.tokens_to, tk.tokens_from \
+         from tree t join sessions s on s.id = t.id \
          left join session_costs sp on sp.session_id = s.id \
+         cross join lateral (select coalesce(sp.tokens_to, \
+           case when cardinality(sp.endpoint_locations) = 0 then sp.read_to end) as tokens_from) tk \
          where s.phase in ('parked', 'stopped') and s.active_at < $1 \
-           and (sp.read_to is null or sp.read_to < s.active_at) \
+           and (sp.read_to is null or sp.read_to < s.active_at \
+             or tk.tokens_from is null or tk.tokens_from < s.active_at) \
          order by s.active_at limit $2",
     )
     .bind(now - QUIET)
     .bind(AT_ONCE)
     .fetch_all(db)
     .await?;
-    for (session, created_at, agent, read_to, whole) in due {
+    for (session, created_at, agent, read_to, whole, tokens_to, tokens_from) in due {
         // In whole seconds, as the query sends them, so the boundary worked out here is the one it evaluates to.
-        let from = read_to.unwrap_or(created_at).trunc_subsecs(0);
-        // A range query evaluates every step from `from` up to `end`, so what it counts stops at its last evaluation,
-        // which is how far the session is read: a later pass reads on from there, the rest of a long span included.
         let end = (now - LAG).trunc_subsecs(0);
-        let step = pace::step(from, end);
-        let to = from + chrono::Duration::seconds((end - from).num_seconds().max(0) / step * step);
-        if to <= from {
+        let from = read_to.unwrap_or(created_at).trunc_subsecs(0);
+        let to = read_until(from, end).max(from);
+        let tokens_start = tokens_from.unwrap_or(created_at).trunc_subsecs(0);
+        let tokens_end = read_until(tokens_start, end).max(tokens_start);
+        if to <= from && tokens_end <= tokens_start {
             continue;
         }
-        let (dollars, whole, locations) = if agent != CLAUDE_CODE {
-            (0.0, false, Vec::new())
+        let (dollars, whole, locations, tokens) = if agent != CLAUDE_CODE {
+            (0.0, false, Vec::new(), HashMap::new())
         } else {
             let store = since.get(query, now).await?;
-            let whole = whole.unwrap_or(true)
-                && store.is_some_and(|store| {
-                    // A session's first read needs its whole life in the store; a later one only that it hasn't
-                    // dropped what came since.
+            // A read from a session's start needs its whole life in the store; a later one only that it hasn't dropped
+            // what came since.
+            let kept = |from: DateTime<Utc>, from_start: bool| {
+                store.is_some_and(|store| {
                     from >= store
-                        + if read_to.is_none() {
+                        + if from_start {
                             MARGIN
                         } else {
                             chrono::Duration::zero()
                         }
-                });
-            let spent = query.spent(Some(session), from, end).await?;
-            // What it spent on an endpoint model is what the endpoint recorded (`endpoint_spend`), which
-            // `sloppod_work::costs` adds in, if it recorded it for every endpoint kept here.
+                })
+            };
+            let whole = whole.unwrap_or(true)
+                && kept(from, read_to.is_none())
+                && kept(tokens_start, tokens_from.is_none());
+            let spent = if to > from {
+                query.spent(Some(session), from, end).await?
+            } else {
+                Vec::new()
+            };
             let dollars: f64 = spent
                 .iter()
                 .filter(|series| series.endpoint.is_none())
@@ -273,27 +297,56 @@ pub(crate) async fn pass(
                 .collect();
             locations.sort();
             locations.dedup();
-            (dollars, whole, locations)
+            let mut tokens: HashMap<(String, String), f64> = HashMap::new();
+            if tokens_end > tokens_start {
+                for series in query.endpoint_tokens(session, tokens_start, end).await? {
+                    *tokens
+                        .entry((series.model.clone(), series.kind.clone()))
+                        .or_default() += series.total();
+                }
+            }
+            (dollars, whole, locations, tokens)
         };
-        sqlx::query(
-            "insert into session_costs (session_id, dollars, read_to, whole, endpoint_locations) \
-             values ($1, $2, $3, $4, $5) \
+        let mut tx = db.begin().await?;
+        let kept = sqlx::query(
+            "insert into session_costs (session_id, dollars, read_to, whole, endpoint_locations, tokens_to) \
+             values ($1, $2, $3, $4, $5, $6) \
              on conflict (session_id) do update set \
                dollars = session_costs.dollars + excluded.dollars, \
                read_to = excluded.read_to, whole = excluded.whole, \
                endpoint_locations = array(select distinct l \
-                 from unnest(session_costs.endpoint_locations || excluded.endpoint_locations) l order by l) \
-             where session_costs.read_to = $6",
+                 from unnest(session_costs.endpoint_locations || excluded.endpoint_locations) l order by l), \
+               tokens_to = excluded.tokens_to \
+             where session_costs.read_to = $7 and session_costs.tokens_to is not distinct from $8",
         )
         .bind(session)
         .bind(dollars)
         .bind(to)
         .bind(whole)
         .bind(locations)
+        .bind(tokens_end)
         // Only on top of the read this one follows, so two passes reading a session at once count it once.
         .bind(read_to)
-        .execute(db)
-        .await?;
+        .bind(tokens_to)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if kept {
+            for ((model, kind), count) in tokens {
+                sqlx::query(
+                    "insert into session_tokens (session_id, model, type, tokens) values ($1, $2, $3, $4) \
+                     on conflict (session_id, model, type) do update set tokens = session_tokens.tokens + excluded.tokens",
+                )
+                .bind(session)
+                .bind(model)
+                .bind(kind)
+                .bind(count)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
     }
     costs::settle(db).await?;
     for account in shown_accounts(db).await? {

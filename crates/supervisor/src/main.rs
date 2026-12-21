@@ -1509,7 +1509,15 @@ async fn prepare(
             {
                 Some(format!("mise install failed: {e:#}"))
             } else if let Some(store) = &store {
-                tools_from_store(store, &env, Path::new(&home), repo, sink).await
+                tools_from_store(
+                    store,
+                    &env,
+                    Path::new(&home),
+                    repo,
+                    launch.runtime_build.as_deref(),
+                    sink,
+                )
+                .await
             } else {
                 run_cmd(&locked_install_env(&env), &repo.path, "mise", &["install"])
                     .await
@@ -1551,26 +1559,46 @@ async fn prepare(
 /// How long a session waits for the tool store's installer, which may first wait for other sessions' installs.
 const STORE_WAIT: Duration = Duration::from_secs(60 * 60);
 
-/// Asks the runtime's installer for the repository's locked tools (ADR 12), and makes shims for what the store holds;
-/// the tools the store doesn't take by design install into the session's own volume, locked and verified as without
-/// a store. Why any tool isn't there, if one isn't: tools refused for cause aren't installed into the volume instead.
+/// Asks the runtime's installer for the repository's locked tools (ADR 12), unless an earlier start was given a settled
+/// answer to the same request ([`tools::kept`]), and makes shims for what the store holds; the tools the store doesn't
+/// take by design install into the session's own volume, locked and verified as without a store. Why any tool isn't
+/// there, if one isn't: tools refused for cause aren't installed into the volume instead.
 async fn tools_from_store(
     store: &Path,
     env: &[(String, String)],
     home: &Path,
     repo: &Repo,
+    build: Option<&str>,
     sink: &mut Sink,
 ) -> Option<String> {
     let request = match tools::request(Path::new(&repo.path), &tool_store::platform()) {
         Ok(request) => request,
         Err(e) => return Some(format!("the repository's tools weren't installed: {e:#}")),
     };
-    let id = uuid::Uuid::new_v4();
-    let waiting = tools::expect(id);
-    if let Err(e) = send(sink, &FromSupervisor::InstallTools { id, request }).await {
-        return Some(format!("asking the tool store failed: {e:#}"));
-    }
-    let (outcomes, error) = waiting.answer(STORE_WAIT).await;
+    let (outcomes, error) = match tools::kept(home, store, &request, build) {
+        Some(outcomes) => {
+            tracing::info!("the tools are as at the last start; not asking the tool store again");
+            (outcomes, None)
+        }
+        None => {
+            let id = uuid::Uuid::new_v4();
+            let waiting = tools::expect(id);
+            if let Err(e) = send(
+                sink,
+                &FromSupervisor::InstallTools {
+                    id,
+                    request: request.clone(),
+                },
+            )
+            .await
+            {
+                return Some(format!("asking the tool store failed: {e:#}"));
+            }
+            let (outcomes, error) = waiting.answer(STORE_WAIT).await;
+            tools::keep(home, &request, build, &outcomes, error.as_deref());
+            (outcomes, error)
+        }
+    };
     let hidden = hidden_entries(store, env, repo, &outcomes).await;
     if let Err(e) = tools::build_view(store, home, &hidden) {
         tracing::warn!(
