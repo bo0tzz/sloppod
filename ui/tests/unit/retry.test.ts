@@ -1,7 +1,7 @@
 // Unit tests of trying requests again (src/lib/retry.ts), run in Node: `npm run test:unit`.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fetchRetrying, idempotent, retryAfterMs, retrying, unavailableRpc } from '../../src/lib/retry.ts';
+import { fetchRetrying, idempotent, retryAfterMs } from '../../src/lib/retry.ts';
 
 type Answer = Response | Error;
 
@@ -59,9 +59,9 @@ test('a POST is sent once, whatever it fails with', async () => {
   assert.equal(calls.length, 1);
 });
 
-test('only idempotent methods are repeatable by default', () => {
-  for (const method of ['GET', 'HEAD', 'PUT', 'DELETE', 'get']) assert.ok(idempotent(method), method);
-  for (const method of ['POST', 'PATCH']) assert.ok(!idempotent(method), method);
+test('only methods safe to repeat are repeatable by default', () => {
+  for (const method of ['GET', 'HEAD', 'PUT', 'get']) assert.ok(idempotent(method), method);
+  for (const method of ['POST', 'PATCH', 'DELETE']) assert.ok(!idempotent(method), method);
 });
 
 test('retry-after is waited out, in seconds or as a date', async () => {
@@ -114,44 +114,4 @@ test('an aborted request is not tried again', async () => {
   const { calls, fetcher, sleep } = scripted(new DOMException('aborted', 'AbortError'), ok());
   await assert.rejects(fetchRetrying(fetcher, '/x', { method: 'GET', signal: controller.signal }, { repeatable: true, sleep }));
   assert.equal(calls.length, 1);
-});
-
-test('a repeatable call over /acp is tried again while it fails unavailable, and its last error surfaces', async () => {
-  const waits: number[] = [];
-  const sleep = async (ms: number) => void waits.push(ms);
-  let tries = 0;
-  const result = await retrying(
-    async () => {
-      if (++tries < 3) throw Object.assign(new Error('dropped'), { transient: true });
-      return 'page';
-    },
-    (error) => (error as { transient?: boolean }).transient === true,
-    { sleep },
-  );
-  assert.equal(result, 'page');
-  assert.deepEqual(waits, [250, 1_000]);
-
-  tries = 0;
-  await assert.rejects(
-    retrying(
-      async () => {
-        tries++;
-        throw Object.assign(new Error(`try ${tries}`), { transient: true });
-      },
-      () => true,
-      { sleep },
-    ),
-    { message: 'try 4' },
-  );
-  tries = 0;
-  await assert.rejects(retrying(async () => { tries++; throw new Error('conflict'); }, () => false, { sleep }), { message: 'conflict' });
-  assert.equal(tries, 1);
-});
-
-test("what over /acp counts as unavailable: the runtime's code, or its name in data", () => {
-  assert.ok(unavailableRpc({ code: -32006, message: 'the link dropped' }));
-  assert.ok(unavailableRpc({ code: -32000, message: 'x', data: { code: 'unavailable' } }));
-  assert.ok(!unavailableRpc({ code: -32004, data: { code: 'conflict' } }));
-  assert.ok(!unavailableRpc(new Error('Not connected')));
-  assert.ok(!unavailableRpc(undefined));
 });

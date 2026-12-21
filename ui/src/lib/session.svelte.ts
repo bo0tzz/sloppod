@@ -462,7 +462,7 @@ export class SessionView {
 
   /** A page of the session's history before `before`, as `session/load`'s boundary says to ask for it. */
   async #historyPage(before: number) {
-    return app.requestRepeatable<{ updates: SessionUpdate[]; at?: string[]; seqs: number[]; before: number | null }>('_sloppod/history', {
+    return app.request<{ updates: SessionUpdate[]; at?: string[]; seqs: number[]; before: number | null }>('_sloppod/history', {
       sessionId: this.id,
       before,
     });

@@ -14,8 +14,9 @@ export const MAX_RETRY_AFTER_MS = 10_000;
 
 const TRANSIENT = new Set([502, 503, 504]);
 
-/** HTTP's idempotent methods, which the API keeps idempotent: repeating one does no more than doing it once. */
-const IDEMPOTENT = new Set(['GET', 'HEAD', 'OPTIONS', 'PUT', 'DELETE']);
+/** Methods whose repeat does no more than doing them once and answers as the first would. Not `DELETE`: a repeat of one
+ * that went through answers `404`, which would show a success as a failure. */
+const IDEMPOTENT = new Set(['GET', 'HEAD', 'OPTIONS', 'PUT']);
 
 export function idempotent(method: string): boolean {
   return IDEMPOTENT.has(method.toUpperCase());
@@ -94,35 +95,4 @@ export async function fetchRetrying(
     await response.body?.cancel().catch(() => {});
     await wait(after ?? delays[attempt], signal);
   }
-}
-
-/**
- * A call tried again while `transient` says its failure was for a moment, for calls that are safe to repeat (such as
- * a JSON-RPC read over `/acp` that failed `unavailable`).
- */
-export async function retrying<T>(
-  call: () => Promise<T>,
-  transient: (error: unknown) => boolean,
-  options: { delays?: readonly number[]; sleep?: (ms: number) => Promise<void> } = {},
-): Promise<T> {
-  const delays = options.delays ?? RETRY_DELAYS_MS;
-  const wait = options.sleep ?? sleep;
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await call();
-    } catch (error) {
-      if (attempt >= delays.length || !transient(error)) throw error;
-      await wait(delays[attempt]);
-    }
-  }
-}
-
-/** The runtime's JSON-RPC code for `unavailable` (docs/api.md, "Errors"). */
-const UNAVAILABLE_RPC = -32006;
-
-/** Whether a JSON-RPC error over `/acp` is the runtime's `unavailable`: for now, as while a session changes replica. */
-export function unavailableRpc(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) return false;
-  const { code, data } = error as { code?: unknown; data?: { code?: unknown } };
-  return code === UNAVAILABLE_RPC || data?.code === 'unavailable';
 }

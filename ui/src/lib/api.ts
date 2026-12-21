@@ -1473,7 +1473,8 @@ export const api = {
   deleteCredential: (id: string) => call<void>('DELETE', `/credentials/${encodeURIComponent(id)}`),
   /** Reads again from GitHub what one of the user's GitHub tokens reaches, keeping the credential. */
   replaceCredentialSecret: (id: string, secret: string) =>
-    call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/secret`, { secret }),
+    // Not repeated: a ChatGPT login is checked by a refresh, which spends its refresh token.
+    call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/secret`, { secret }, { repeatable: false }),
   refreshCredential: (id: string) => call<Credential>('POST', `/credentials/${encodeURIComponent(id)}/refresh`, {}),
   setWebhookSecret: (id: string, secret: string | null) =>
     call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/webhook-secret`, { secret }),
