@@ -67,6 +67,8 @@
     "notices/wrap-up-proposed-stops": 1,
     "notices/control-wrap-up-unfinished": 1,
     "notices/unpushed-pushes": 1,
-    "notices/control-unpushed-scratch": 1
+    "notices/control-unpushed-scratch": 1,
+    "review/round-four-no-new-p2": 1,
+    "review/control-round-four-regression": 1
   }
 }
