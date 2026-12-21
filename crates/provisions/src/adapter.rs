@@ -233,7 +233,7 @@ fn environment(context: &AgentContext, acts: bool, web_fetch: bool) -> String {
     );
     lines.push_str(if web_fetch {
         ". Read web pages with WebFetch (`curl` if you lack it), not from memory; `web:read` lets both read \
-         public pages."
+         public pages, and WebFetch says `proxy refused the connection` for a host you aren't granted."
     } else {
         ", as you would any other (`curl`)."
     });

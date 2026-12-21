@@ -9,7 +9,8 @@
 // `"hold": true`, the first answer to the script is held until `POST /e2e/release`; `GET /e2e/held` says how many
 // answers are held, and their ids (`ids`), which stay unique across releases. A tool is
 // named as Claude Code knows it or by its MCP name alone (`spawn_session` for `mcp__sloppod__spawn_session`).
-// Anything else, such as Claude Code's own side requests, gets a short answer; its auto-mode classifier is told
+// Anything else, such as Claude Code's own side requests, gets a short answer (WebFetch's over a page, when its prompt
+// says `e2e-webfetch`, the request's text back); its auto-mode classifier is told
 // that nothing is blocked. It also fakes the little of GitHub's REST API the runtime needs to wait on a webhook event and
 // propose a pull request (`/github`, below).
 
@@ -65,7 +66,12 @@ function answer(body) {
       break;
     }
   }
-  if (start < 0) return { text: "ok" };
+  if (start < 0) {
+    // WebFetch's own call over the page it fetched carries no script: the answer echoes what it was given, so the
+    // tool's result shows the page.
+    const last = messages.length ? texts(messages[messages.length - 1].content).join("\n") : "";
+    return { text: JSON.stringify(body).includes("e2e-webfetch") ? last.slice(0, 4000) : "ok" };
+  }
   const script = scriptOf(messages[start]);
   const steps = script.tools || [];
   const tools = body.tools || [];
