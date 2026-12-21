@@ -3056,6 +3056,8 @@ pub struct ProposalRow {
     pub review_session_id: Option<Uuid>,
     /// What carrying it out waits on, while it does.
     pub progress: Option<Value>,
+    /// Whether it waits for the user at a version no review covers (ADR 24).
+    pub review_skipped: bool,
 }
 
 impl ProposalRow {
@@ -3073,6 +3075,7 @@ impl ProposalRow {
             decided_at: self.decided_at.map(|d| d.to_rfc3339()),
             decided_by: self.decided_by.clone(),
             review_session_id: self.review_session_id,
+            review_skipped: self.review_skipped,
             summary: None,
             version: Some(proposal_version(&self.payload)),
             progress: self
@@ -3201,7 +3204,7 @@ pub async fn matching_standing_approval(
     .await
 }
 
-pub(crate) const PROPOSAL_COLUMNS: &str = "id, session_id, kind, status, payload, result, error, reason, created_at, decided_at, decided_by, review_session_id, progress";
+pub(crate) const PROPOSAL_COLUMNS: &str = "id, session_id, kind, status, payload, result, error, reason, created_at, decided_at, decided_by, review_session_id, progress, review_skipped";
 
 /// A new proposal, `pending` a human's review or `in_review` by a review session first (ADR 24).
 pub async fn insert_proposal(
@@ -4393,6 +4396,16 @@ pub async fn set_review_session(db: &PgPool, proposal: Uuid, session: Uuid) -> s
     sqlx::query("update proposals set review_session_id = $2 where id = $1")
         .bind(proposal)
         .bind(session)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Marks whether a proposal waits for the user at a version no review covers (ADR 24).
+pub async fn set_review_skipped(db: &PgPool, proposal: Uuid, skipped: bool) -> sqlx::Result<()> {
+    sqlx::query("update proposals set review_skipped = $2 where id = $1")
+        .bind(proposal)
+        .bind(skipped)
         .execute(db)
         .await?;
     Ok(())

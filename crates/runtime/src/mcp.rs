@@ -1827,6 +1827,7 @@ mod tests {
             decided_at: Some("2026-12-04T21:00:00Z".into()),
             decided_by: Some("dev".into()),
             review_session_id: None,
+            review_skipped: false,
             summary: Some("Open a pull request on o/r".into()),
             version: None,
             progress: None,

@@ -802,6 +802,9 @@ export type Proposal = {
   decided_by?: string;
   /** The session reviewing it, or that did. */
   review_session_id?: string;
+  /** It waits for the user at a version no review covers: sent on after the last review round, or after a round that
+   * got no verdict. The rounds shown are of an earlier version, or unfinished. */
+  review_skipped?: boolean;
   /** What it does, in a line: the runtime's summary of its kind, for kinds this UI doesn't render. */
   summary?: string;
   /** A digest of its payload, which changes as an undecided proposal follows its branch; an approval sends it back as

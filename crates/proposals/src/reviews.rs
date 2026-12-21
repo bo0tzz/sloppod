@@ -141,6 +141,7 @@ pub async fn start(
     let reviewed_before = !all.is_empty();
     let earlier = judged(all);
     let round = db::start_review_round(&state.db, proposal.id, &subject.head_sha, replies).await?;
+    db::set_review_skipped(&state.db, proposal.id, false).await?;
     let prompt = if !reviewed_before {
         match carried {
             Some(carried) => carried_over_prompt(subject, carried),
@@ -480,7 +481,7 @@ async fn give_up(
     session: Uuid,
     round: i32,
 ) -> anyhow::Result<()> {
-    let Some(row) = db::move_proposal(
+    let Some(mut row) = db::move_proposal(
         &state.db,
         proposal,
         ProposalStatus::InReview,
@@ -492,6 +493,9 @@ async fn give_up(
         // It left review meanwhile, which settles it too.
         return Ok(());
     };
+    // The user sees that no verdict covers it.
+    db::set_review_skipped(&state.db, proposal, true).await?;
+    row.review_skipped = true;
     state.hub.broadcast_proposal(&row.to_api());
     state.events.emit(
         row.session_id,
@@ -1481,6 +1485,12 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
     let kind_ref = kind.as_ref();
     let was = proposal.status;
     let reviewed_at = reviewed_at.as_deref();
+    // Past the last round it goes to the user as it is, marked before it moves so that no moment shows it as reviewed.
+    if past_cap {
+        db::set_review_skipped(&state.db, id, true)
+            .await
+            .map_err(failure_message)?;
+    }
     // A base it moved onto that doesn't merge with it: it's withdrawn instead of reviewed (#535).
     let conflict = std::sync::Mutex::new(None);
     let conflict_ref = &conflict;
