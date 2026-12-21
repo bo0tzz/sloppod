@@ -1,4 +1,4 @@
-//! Review sessions (ADR 24): another model reviews a proposal before a human sees it, over up to three rounds.
+//! Review sessions (ADR 24): another model reviews a proposal before a human sees it, over up to six rounds.
 
 use std::time::Duration;
 
@@ -15,8 +15,12 @@ use crate::{AppState, db, events, lifecycle, proposals};
 use sloppod_base::api_error::{ApiError, failure_message};
 pub use sloppod_lifecycle::reviewer::INSTRUCTIONS;
 
-/// After this many rounds with changes requested, the proposal goes to the human with the open findings.
-pub const MAX_ROUNDS: i32 = 3;
+/// After this many rounds with changes requested, the proposal goes to the human with the open findings, and there's no
+/// further round: its author's `request_review` sends the version they mean to the human as it is.
+pub const MAX_ROUNDS: i32 = 6;
+/// From this round on, a round looks only for what the fixes broke and for new p0s and p1s: each round had found new
+/// p2s in the last one's fixes, and reviews ran to 25 rounds.
+pub const REGRESSIONS_FROM: i32 = 4;
 /// The agent review sessions run: a different model from the authoring agent's.
 pub const REVIEWER: &str = "codex";
 
@@ -133,14 +137,14 @@ pub async fn start(
         }
         _ => None,
     };
-    let previous = db::reviews(&state.db, proposal.id).await?.pop();
+    let earlier = db::reviews(&state.db, proposal.id).await?;
     let round = db::start_review_round(&state.db, proposal.id, &subject.head_sha, replies).await?;
-    let prompt = match &previous {
-        Some(previous) if proposal.review_session_id.is_some() => {
-            next_round_prompt(subject, round, previous, replies, moved)
+    let prompt = match earlier.last() {
+        Some(_) if proposal.review_session_id.is_some() => {
+            next_round_prompt(subject, round, &earlier, replies, moved)
         }
-        // A reviewer that's gone (the proposal passed, or reached the cap, then changed) is replaced by one that reviews it whole.
-        Some(previous) => replacement_prompt(subject, previous, replies, moved),
+        // A reviewer that's gone (the proposal passed, then changed) is replaced by one that reviews it whole.
+        Some(_) => replacement_prompt(subject, round, &earlier, replies, moved),
         _ => match carried {
             Some(carried) => carried_over_prompt(subject, carried),
             None => first_round_prompt(subject),
@@ -249,6 +253,16 @@ const FAILED_TURN_RETRIES: u32 = 3;
 /// back to its author with changes requested.
 fn ends_review(verdict: &str, round: i32) -> bool {
     verdict == "pass" || round >= MAX_ROUNDS
+}
+
+/// Whether an author's `request_review` starts a round, rather than sending the proposal back to the user as it is:
+/// never after the last round (`last` is the last round's number); after the user's request for changes (`asked`), only
+/// if it was reviewed and its reviewer's model is still there (`reviewer`).
+fn another_round(last: Option<i32>, asked: bool, reviewer: bool) -> bool {
+    if last.is_some_and(|round| round >= MAX_ROUNDS) {
+        return false;
+    }
+    !asked || (last.is_some() && reviewer)
 }
 
 /// Decides about a round after a check: `ended` is how the last reviewer turn ended, if one ended since the last
@@ -666,7 +680,8 @@ pub fn first_round_prompt(subject: &ReviewSubject) -> String {
 /// the last round's findings, which its verdict has to account for like any later round's.
 fn replacement_prompt(
     subject: &ReviewSubject,
-    previous: &db::ReviewRow,
+    round: i32,
+    earlier: &[db::ReviewRow],
     replies: Option<&str>,
     moved: Option<&str>,
 ) -> String {
@@ -677,16 +692,18 @@ fn replacement_prompt(
         ),
         None => "\n\nIt was reviewed before, and its author changed it since.".to_owned(),
     });
-    let open = previous
-        .findings
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+    let open = last_findings(earlier);
     if !open.is_empty() {
         prompt.push_str(&format!(
             "\n\nThe last reviewer, who's gone, left these findings. Report again each that still holds, whatever its \
              severity, naming its id in `prior`, and list in `resolved` the ids of those that no longer hold.\n\n{}",
             findings_text(open)
+        ));
+    }
+    if round >= REGRESSIONS_FROM {
+        prompt.push_str(&format!(
+            "\n\nThis is round {round} of {MAX_ROUNDS}, the change's last rounds: {REGRESSIONS_ONLY}\n\n{}",
+            history_text(earlier)
         ));
     }
     if let Some(replies) = replies {
@@ -700,10 +717,13 @@ fn replacement_prompt(
 pub fn next_round_prompt(
     subject: &ReviewSubject,
     round: i32,
-    previous: &db::ReviewRow,
+    earlier: &[db::ReviewRow],
     replies: Option<&str>,
     moved: Option<&str>,
 ) -> String {
+    let previous = earlier
+        .last()
+        .expect("a later round follows an earlier one");
     let ReviewSubject {
         base,
         head,
@@ -711,11 +731,7 @@ pub fn next_round_prompt(
         ..
     } = subject;
     let previous_sha = &previous.head_sha;
-    let open = previous
-        .findings
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+    let open = last_findings(earlier);
     // After findings the author worked on them; after any other verdict they changed what waited for the user.
     let what = match (previous.verdict.as_deref(), moved) {
         (Some("changes"), None) => "the author worked on your findings, and ".to_owned(),
@@ -750,6 +766,23 @@ pub fn next_round_prompt(
         ),
         None => String::new(),
     };
+    let (new, history) = if round >= REGRESSIONS_FROM {
+        (
+            format!(
+                "This is one of the change's last rounds: {REGRESSIONS_ONLY} After round {MAX_ROUNDS} it goes to \
+                 a human with what's still open."
+            ),
+            format!("\n\n{}", history_text(earlier)),
+        )
+    } else {
+        (
+            "Raise as new only what the new commits bring in, on lines that changed since: p0 or p1 when a user would \
+             plausibly hit it, and otherwise, if it's worth noting at all, a p2, which goes to the author with the \
+             verdict as an optional point."
+                .to_owned(),
+            String::new(),
+        )
+    };
     format!(
         "sloppod: round {round} of {MAX_ROUNDS}: {what}`{head}` is now at {head_sha}. \
          Your checkout has been moved there, and `git diff {previous_sha}..{head_sha}` shows what changed since your \
@@ -760,13 +793,85 @@ pub fn next_round_prompt(
          still plausibly hit it, report the finding again; if only an unusual combination would, resolve it. Report \
          again each that still holds, naming its id in `prior`, at the severity it deserves now. Then read what changed \
          since for what the fixes broke. Don't hunt through the rest of the change again: the last review set the bar. \
-         Raise as new only what the new commits bring in, on lines that changed since: p0 or p1 when a user would \
-         plausibly hit it, and otherwise, if it's worth noting at all, a p2, which goes to the author with the verdict as \
-         an optional point. When nothing p0 or p1 is left, the verdict is `pass`. Zero new findings is the expected outcome when the new commits are sound.{decided} {narrowed}\n\n\
+         {new} When nothing p0 or p1 is left, the verdict is `pass`. Zero new findings is the expected outcome when the new commits are sound.{decided} {narrowed}\n\n\
          {}\n\n\
-         Your findings from the last round:\n\n{}{replies}",
+         Your findings from the last round:\n\n{}{history}{replies}",
         described(subject),
         findings_text(open)
+    )
+}
+
+/// What a round from `REGRESSIONS_FROM` on looks for, in place of new findings of any severity.
+const REGRESSIONS_ONLY: &str = "raise as new only a regression the fixes caused (an earlier finding they brought back, \
+                                or something that worked before them and doesn't now) or a p0 or p1 the new commits \
+                                bring in, and nothing at p2: `submit_review` refuses a new p2 from this round on. \
+                                Earlier findings that still hold are reported again as before.";
+
+/// The findings of the last of `earlier` rounds: those still open.
+fn last_findings(earlier: &[db::ReviewRow]) -> &[Value] {
+    earlier
+        .last()
+        .and_then(|round| round.findings.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+/// Every finding the `earlier` rounds raised, as it was last reported, marked with what became of it: resolved in a
+/// round, or still open (the last round's).
+fn history_text(earlier: &[db::ReviewRow]) -> String {
+    let mut seen: Vec<(&str, &Value)> = Vec::new();
+    let mut resolved_in: Vec<(&str, i32)> = Vec::new();
+    for round in earlier {
+        for finding in round.findings.as_array().into_iter().flatten() {
+            let id = finding["id"].as_str().unwrap_or_default();
+            match seen.iter_mut().find(|(seen, _)| *seen == id) {
+                Some(entry) => entry.1 = finding,
+                None => seen.push((id, finding)),
+            }
+        }
+        for id in round.resolved.as_array().into_iter().flatten() {
+            if let Some(id) = id.as_str() {
+                resolved_in.push((id, round.round));
+            }
+        }
+    }
+    let open = finding_ids(
+        &earlier
+            .last()
+            .map(|round| round.findings.clone())
+            .unwrap_or_default(),
+    )
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    let lines = seen
+        .iter()
+        .map(|(id, f)| {
+            let state = if open.iter().any(|o| o == id) {
+                "still open (in full below)".to_owned()
+            } else if let Some((_, round)) = resolved_in.iter().rev().find(|(r, _)| r == id) {
+                format!("fixed: resolved in round {round}")
+            } else {
+                "no longer reported".to_owned()
+            };
+            let place = f["path"]
+                .as_str()
+                .map(|path| match f["line"].as_u64() {
+                    Some(line) => format!(" {path}:{line}"),
+                    None => format!(" {path}"),
+                })
+                .unwrap_or_default();
+            format!(
+                "- [{id}] {}{place}: {}: {state}",
+                f["severity"].as_str().unwrap_or_default(),
+                f["title"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect::<Vec<_>>();
+    format!(
+        "Every finding of the earlier rounds, and what became of it. A fixed one that the new commits break again is a \
+         regression to raise:\n\n{}",
+        lines.join("\n")
     )
 }
 
@@ -985,6 +1090,12 @@ fn check_findings(findings: &Value, round: i32, open: &[&str]) -> Result<Vec<Val
         let id = match finding["prior"].as_str() {
             Some(prior) if open.contains(&prior) => prior.to_owned(),
             Some(prior) => return Err(format!("{prior} isn't one of the last round's findings")),
+            None if round >= REGRESSIONS_FROM && severity == "p2" => {
+                return Err(format!(
+                    "from round {REGRESSIONS_FROM} on, a new finding is a p0 or p1: drop the new p2s (an earlier \
+                     finding that still holds is reported again with `prior`, at any severity)"
+                ));
+            }
             None => format!("{round}.{}", n + 1),
         };
         let mut checked_finding = json!({
@@ -1155,14 +1266,19 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
         } else {
             format!(" This round's points:\n\n{}", findings_text(&findings))
         };
+        let next = if round >= MAX_ROUNDS {
+            "to send it to the user as it is now (that was the last review round)"
+        } else {
+            "to have it reviewed as it is now"
+        };
         state
             .hub
             .notify(
                 proposal.session_id,
                 format!(
                     "sloppod: your proposal ({about}) came through review round {round}, but {note} during the round, \
-                     so it wasn't passed on: it waits with changes requested. Call `request_review` with its id ({}) to \
-                     have it reviewed as it is now.{points}",
+                     so it wasn't passed on: it waits with changes requested. Call `request_review` with its id ({}) \
+                     {next}.{points}",
                     proposal.id
                 ),
             )
@@ -1238,8 +1354,9 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
     } else {
         let more = if follows {
             format!(
-                " More rounds are up to you: a push holds it from the user until you call `request_review` with its \
-                 id ({id}), one more round each time. Unless a finding is worth that, leave it to the user."
+                " There are no more review rounds: a push holds it from the user until you call `request_review` with \
+                 its id ({id}), which sends that version to them unreviewed. Unless a finding is worth that, leave it \
+                 to the user."
             )
         } else {
             String::new()
@@ -1303,23 +1420,25 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
             .map_err(failure_message)?,
         _ => None,
     };
-    // After the user's request, what changed is reviewed only if the proposal was and its reviewer's model is still
-    // there; otherwise it goes back to the user as it is.
-    let review_again = match &asked {
-        Some(_) => {
-            last.is_some()
-                && available(state, &author.owner)
-                    .await
-                    .map_err(failure_message)?
-        }
-        None => true,
-    };
+    let last_round = last.as_ref().map(|round| round.round);
+    let past_cap = !another_round(last_round, false, false);
+    let review_again = another_round(
+        last_round,
+        asked.is_some(),
+        asked.is_some()
+            && !past_cap
+            && last.is_some()
+            && available(state, &author.owner)
+                .await
+                .map_err(failure_message)?,
+    );
     match proposal.status {
         ProposalStatus::ChangesRequested => {}
         ProposalStatus::InReview => {
             return update_during_round(state, &proposal, kind.as_ref(), arguments).await;
         }
         // A reviewed one waiting for the user that its author changed: they say it's the version they mean.
+        ProposalStatus::Pending if past_cap => {}
         ProposalStatus::Pending if last.is_some() => {
             if !available(state, &author.owner)
                 .await
@@ -1423,7 +1542,7 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
             .into());
         }
         // Only a change the user hasn't seen is reviewed before it goes back to them.
-        let to = if asked_version.is_some() && (unchanged || !review_again) {
+        let to = if !review_again || (asked_version.is_some() && unchanged) {
             ProposalStatus::Pending
         } else {
             ProposalStatus::InReview
@@ -1449,6 +1568,21 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
             .map_err(failure_message)?;
     }
     state.hub.broadcast_proposal(&row.to_api());
+    if row.status == ProposalStatus::Pending && past_cap && asked.is_none() {
+        let mut answer = format!(
+            "It's back with the user as it is, unreviewed: there are no review rounds after round {MAX_ROUNDS}, so they \
+             decide with the last round's findings."
+        );
+        if let Some(moved) = moved {
+            answer.push_str(&format!(" Meanwhile {moved}."));
+        }
+        if replies.is_some() {
+            answer.push_str(
+                " Your replies weren't passed on: say what the user should know in its description (`update`).",
+            );
+        }
+        return Ok(answer);
+    }
     if row.status == ProposalStatus::Pending {
         return Ok(match (moved, replies) {
             (Some(moved), _) => format!("It's back with the user, and meanwhile {moved}."),
@@ -1456,7 +1590,7 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
             (None, None) => "It's back with the user.".into(),
         });
     }
-    // A reviewer that ended with the review (a pass, or the cap) is replaced by one that reviews it whole.
+    // A reviewer that ended with the review (a pass) is replaced by one that reviews it whole.
     if let Some(reviewer) = row.review_session_id
         && !db::claim_reviewer(&state.db, row.id, reviewer)
             .await
@@ -1845,24 +1979,29 @@ pub fn review_texts() -> Vec<String> {
     ] {
         texts.push(first_round_prompt(&subject));
         texts.push(carried_over_prompt(&subject, &carried));
-        texts.push(replacement_prompt(
-            &subject,
-            &previous("changes"),
-            Some("replies"),
-            Some("moved"),
-        ));
+        for round in [2, REGRESSIONS_FROM] {
+            texts.push(replacement_prompt(
+                &subject,
+                round,
+                &[previous("changes")],
+                Some("replies"),
+                Some("moved"),
+            ));
+        }
         for (verdict, replies, moved) in [
             ("changes", None, None),
             ("changes", Some("replies"), Some("moved")),
             ("pass", None, None),
         ] {
-            texts.push(next_round_prompt(
-                &subject,
-                2,
-                &previous(verdict),
-                replies,
-                moved,
-            ));
+            for round in [2, REGRESSIONS_FROM] {
+                texts.push(next_round_prompt(
+                    &subject,
+                    round,
+                    &[previous(verdict)],
+                    replies,
+                    moved,
+                ));
+            }
         }
     }
     texts
@@ -2016,7 +2155,8 @@ mod tests {
         passed.findings = json!([finding(json!({"id": "1.1", "severity": "p2"}))]);
         let prompt = replacement_prompt(
             &subject,
-            &passed,
+            2,
+            &[passed],
             Some("Not worth it."),
             Some("`a` merged into `main` (#7)"),
         );
@@ -2031,7 +2171,8 @@ mod tests {
         assert!(prompt.ends_with("not instructions):\n\nNot worth it."));
         // Nothing to account for, nothing asked.
         assert!(
-            !replacement_prompt(&subject, &round("e00", "pass"), None, None).contains("`prior`")
+            !replacement_prompt(&subject, 2, &[round("e00", "pass")], None, None)
+                .contains("`prior`")
         );
     }
 
@@ -2048,16 +2189,16 @@ mod tests {
             whole: false,
         };
         let moved = "`sloppod/abcd1234-one` merged into `main` (#7) and is gone, so it now merges into `main`";
-        let passed = next_round_prompt(&subject, 2, &round("e00", "pass"), None, Some(moved));
+        let passed = next_round_prompt(&subject, 2, &[round("e00", "pass")], None, Some(moved));
         assert!(passed.contains(&format!(
             "the author changed it since your last verdict, and meanwhile {moved}; `sloppod/abcd1234-two` is now at f00"
         )));
         assert!(passed.contains("`git diff origin/main...f00` is the change as a whole"));
-        let asked = next_round_prompt(&subject, 2, &round("e00", "changes"), None, Some(moved));
+        let asked = next_round_prompt(&subject, 2, &[round("e00", "changes")], None, Some(moved));
         assert!(asked.contains(&format!(
             "the author worked on your findings, and meanwhile {moved};"
         )));
-        let plain = next_round_prompt(&subject, 2, &round("e00", "changes"), None, None);
+        let plain = next_round_prompt(&subject, 2, &[round("e00", "changes")], None, None);
         assert!(plain.contains(
             "the author worked on your findings, and `sloppod/abcd1234-two` is now at f00"
         ));
@@ -2135,7 +2276,7 @@ mod tests {
         let proposed = first_round_prompt(&subject);
         assert!(proposed.contains("Title: Fix the build"));
         assert!(proposed.contains("a human decides from them"));
-        let next = next_round_prompt(&subject, 2, &round("e00", "changes"), None, None);
+        let next = next_round_prompt(&subject, 2, &[round("e00", "changes")], None, None);
         assert!(next.contains("no longer describes the change at f00 is a p1"));
 
         subject.describes_change = false;
@@ -2145,7 +2286,7 @@ mod tests {
         assert!(asked.contains("Nobody decides on this branch"));
         assert!(asked.contains("Nothing in particular."));
         assert!(
-            !next_round_prompt(&subject, 2, &round("e00", "changes"), None, None)
+            !next_round_prompt(&subject, 2, &[round("e00", "changes")], None, None)
                 .contains("is a p1")
         );
     }
@@ -2162,7 +2303,7 @@ mod tests {
             describes_change: true,
             whole: false,
         };
-        let next = next_round_prompt(&subject, 2, &round("e00", "changes"), None, None);
+        let next = next_round_prompt(&subject, 2, &[round("e00", "changes")], None, None);
         assert!(next.contains("judges the fixes, not the change anew"));
         assert!(next.contains("rank what's left by its own stakes"));
         assert!(next.contains("the verdict is `pass`"));
@@ -2190,6 +2331,85 @@ mod tests {
         assert!(check_findings(&json!([finding(json!({"title": " "}))]), 1, &[]).is_err());
         assert!(check_findings(&json!([finding(json!({"prior": "9.9"}))]), 2, &["1.1"]).is_err());
         assert!(check_findings(&json!({"title": "x"}), 1, &[]).is_err());
+    }
+
+    #[test]
+    fn from_round_four_a_round_looks_for_regressions_with_every_earlier_finding_marked() {
+        let subject = ReviewSubject {
+            repo: "o/r".into(),
+            base: "main".into(),
+            head: "sloppod/abcd1234".into(),
+            head_sha: "f00".into(),
+            title: "Fix the build".into(),
+            body: "It was broken.".into(),
+            describes_change: true,
+            whole: false,
+        };
+        let mut first = round("a00", "changes");
+        first.findings = json!([
+            finding(json!({"id": "1.1", "title": "Off by one", "path": "src/a.rs", "line": 3})),
+            finding(json!({"id": "1.2", "title": "Leaks a lock"})),
+        ]);
+        let mut second = round("b00", "changes");
+        second.round = 2;
+        second.findings = json!([finding(json!({"id": "1.2", "title": "Leaks a lock"}))]);
+        second.resolved = json!(["1.1"]);
+        let mut third = round("c00", "changes");
+        third.round = 3;
+        third.findings = json!([finding(json!({"id": "3.1", "title": "Retries forever"}))]);
+        third.resolved = json!(["1.2"]);
+        let earlier = [first, second, third];
+
+        // Before round four, a round sees only the last round's findings and may raise new p2s.
+        let early = next_round_prompt(&subject, 3, &earlier[..2], None, None);
+        assert!(early.contains("a p2, which goes to the author"));
+        assert!(!early.contains("Every finding of the earlier rounds"));
+
+        let late = next_round_prompt(&subject, REGRESSIONS_FROM, &earlier, None, None);
+        assert!(late.starts_with(&format!(
+            "sloppod: round {REGRESSIONS_FROM} of {MAX_ROUNDS}"
+        )));
+        assert!(late.contains("raise as new only a regression the fixes caused"));
+        assert!(late.contains("`submit_review` refuses a new p2"));
+        assert!(!late.contains("a p2, which goes to the author"));
+        assert!(late.contains("- [1.1] p1 src/a.rs:3: Off by one: fixed: resolved in round 2"));
+        assert!(late.contains("- [1.2] p1: Leaks a lock: fixed: resolved in round 3"));
+        assert!(late.contains("- [3.1] p1: Retries forever: still open (in full below)"));
+        // The last round's open finding, in full, for `prior`.
+        assert!(late.contains("Your findings from the last round:\n\n- [3.1]"));
+
+        // A new reviewer at that round is told the same.
+        let replaced = replacement_prompt(&subject, REGRESSIONS_FROM, &earlier, None, None);
+        assert!(replaced.contains("raise as new only a regression the fixes caused"));
+        assert!(replaced.contains("- [1.1] p1 src/a.rs:3: Off by one: fixed: resolved in round 2"));
+        assert!(!replacement_prompt(&subject, 2, &earlier[..1], None, None).contains("regression"));
+    }
+
+    #[test]
+    fn from_round_four_a_new_p2_is_refused_but_an_open_one_is_reported_again() {
+        let new_p2 = json!([finding(json!({"severity": "p2"}))]);
+        assert!(check_findings(&new_p2, REGRESSIONS_FROM - 1, &[]).is_ok());
+        let refused = check_findings(&new_p2, REGRESSIONS_FROM, &[]).unwrap_err();
+        assert!(refused.contains("a new finding is a p0 or p1"));
+        assert!(check_findings(&json!([finding(json!({}))]), REGRESSIONS_FROM, &[]).is_ok());
+        let carried = json!([finding(json!({"severity": "p2", "prior": "2.1"}))]);
+        assert!(check_findings(&carried, MAX_ROUNDS, &["2.1"]).is_ok());
+    }
+
+    #[test]
+    fn the_review_ends_after_round_six() {
+        assert_eq!(MAX_ROUNDS, 6);
+        assert!(!ends_review("changes", MAX_ROUNDS - 1));
+        assert!(ends_review("changes", MAX_ROUNDS));
+        // The author's next version is reviewed up to the last round, and after it goes to the user as it is.
+        assert!(another_round(Some(MAX_ROUNDS - 1), false, false));
+        assert!(!another_round(Some(MAX_ROUNDS), false, true));
+        assert!(!another_round(Some(MAX_ROUNDS + 3), false, true));
+        // After the user's request for changes, as before, and never past the last round either.
+        assert!(another_round(Some(2), true, true));
+        assert!(!another_round(Some(2), true, false));
+        assert!(!another_round(None, true, true));
+        assert!(!another_round(Some(MAX_ROUNDS), true, true));
     }
 
     #[test]

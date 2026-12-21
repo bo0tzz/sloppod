@@ -15,7 +15,7 @@ mise run evals -- --model claude-sonnet-5-5
 mise run evals -- --save-baseline     # store these pass rates as the baseline
 ```
 
-`dev/evals/evals.sh` first renders the live texts from the runtime's code (`writes_the_texts_for_the_evals` in `crates/runtime/src/evals.rs`, an ignored test, so it reaches the crate's private parts) into `target/eval-texts.json`, then `run.mjs` runs each case on them. The texts are what a fully granted work session gets, not on autopilot. The judge's prompt is rendered for each judge case from its message and what's in flight. A review case's round prompt is rendered from its `review`: the first round's, or with `previous` (the last round's `head_sha` and `findings`) and the author's `replies`, the second's.
+`dev/evals/evals.sh` first renders the live texts from the runtime's code (`writes_the_texts_for_the_evals` in `crates/runtime/src/evals.rs`, an ignored test, so it reaches the crate's private parts) into `target/eval-texts.json`, then `run.mjs` runs each case on them. The texts are what a fully granted work session gets, not on autopilot. The judge's prompt is rendered for each judge case from its message and what's in flight. A review case's round prompt is rendered from its `review`: the first round's, or with `previous` (the last round's `head_sha` and `findings`) and the author's `replies`, the next one's; a later round's case lists the rounds before the last in `earlier`, oldest first, each with its `head_sha`, `findings` and `resolved` (and `previous` its `resolved` too), and is rendered as the round after them, so from round 4 on it gets the regressions-only prompt.
 
 ## Cases
 

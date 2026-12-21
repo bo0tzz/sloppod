@@ -198,7 +198,8 @@ fn notice(case: &Value) -> Option<String> {
 }
 
 /// The round's prompt for a review case (ADR 24): the first round's, or, given `previous` (the last round's head and
-/// findings) and the author's `replies`, the second's.
+/// findings) and the author's `replies`, the next one's. A later round's case gives the rounds before the last as
+/// `earlier`, oldest first, each with its `findings` and `resolved`.
 fn review_prompt(case: &Value) -> String {
     let id = &case["id"];
     let review = &case["review"];
@@ -228,21 +229,35 @@ fn review_prompt(case: &Value) -> String {
             .is_some_and(|f| !f.is_empty()),
         "review case {id}: the previous round has findings"
     );
-    let previous = crate::db::ReviewRow {
-        round: 1,
-        head_sha: text(previous, "head_sha"),
-        replies: None,
-        verdict: Some("changes".into()),
-        summary: Some(String::new()),
-        findings: previous["findings"].clone(),
-        resolved: json!([]),
-        created_at: chrono::DateTime::UNIX_EPOCH,
-        finished_at: None,
-        paused_seconds: 0,
-        paused_since: None,
-        edited: false,
-    };
-    crate::reviews::next_round_prompt(&subject, 2, &previous, review["replies"].as_str(), None)
+    // The rounds before the last, for a later round's case, then the last, numbered from 1.
+    let rounds: Vec<_> = review["earlier"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain([previous])
+        .zip(1..)
+        .map(|(round, number)| crate::db::ReviewRow {
+            round: number,
+            head_sha: text(round, "head_sha"),
+            replies: None,
+            verdict: Some("changes".into()),
+            summary: Some(String::new()),
+            findings: round["findings"].clone(),
+            resolved: round.get("resolved").cloned().unwrap_or(json!([])),
+            created_at: chrono::DateTime::UNIX_EPOCH,
+            finished_at: None,
+            paused_seconds: 0,
+            paused_since: None,
+            edited: false,
+        })
+        .collect();
+    crate::reviews::next_round_prompt(
+        &subject,
+        rounds.len() as i32 + 1,
+        &rounds,
+        review["replies"].as_str(),
+        None,
+    )
 }
 
 /// Writes the texts to `$SLOPPOD_EVAL_TEXTS` for `dev/evals/run.mjs`; `mise run evals` runs it.
