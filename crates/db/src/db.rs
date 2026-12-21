@@ -4588,7 +4588,7 @@ pub async fn insert_highlight_once(
     let row = sqlx::query_as(AssertSqlSafe(format!(
         "insert into highlights (id, session_id, text) select $1, $2, $3 \
          where not exists (select 1 from highlights h join sessions s on s.id = h.session_id \
-           where s.owner = (select owner from sessions where id = $2) and h.text = $3 \
+           where s.owner = (select owner from sessions where id = $2) and s.deleted_at is null and h.text = $3 \
            and h.seen_at is null and h.retracted_at is null) \
          returning {HIGHLIGHT_COLUMNS}"
     )))

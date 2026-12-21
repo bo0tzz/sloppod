@@ -4473,6 +4473,18 @@ async fn a_highlight_the_runtime_repeats_is_said_once_until_seen(db: PgPool) {
             .unwrap()
             .is_some()
     );
+    // One on a session deleted since doesn't count: the user can't see it there.
+    let gone = session(&db, "gone").await;
+    let shown = db::insert_highlight_once(&db, gone, text).await.unwrap();
+    assert!(shown.is_some());
+    db::mark_deleted(&db, gone).await.unwrap();
+    let active = session(&db, "gone").await;
+    assert!(
+        db::insert_highlight_once(&db, active, text)
+            .await
+            .unwrap()
+            .is_some()
+    );
     db::mark_highlight_seen(&db, s, first.unwrap().id)
         .await
         .unwrap();
