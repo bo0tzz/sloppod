@@ -3554,6 +3554,7 @@ pub mod tests {
         let told = told.to_string();
         assert!(told.contains("#1 merged at a2"), "{told}");
         assert!(told.contains("wasn't all reviewed"), "{told}");
+        assert_eq!(*fake.merged.lock().unwrap(), [1, 2, 3]);
     }
 
     #[tokio::test]
