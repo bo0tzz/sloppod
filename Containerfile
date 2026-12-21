@@ -97,6 +97,7 @@ RUN test -x /usr/local/lib/node_modules/@agentclientprotocol/claude-agent-acp/no
     && ln -s /usr/local/lib/node_modules/@agentclientprotocol/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude \
         /usr/local/bin/claude
 COPY --from=memini /memini/plugin /opt/sloppod/plugins/memini
+COPY plugins/web-search /opt/sloppod/plugins/web-search
 COPY --from=build /out/sloppod-supervisor /usr/local/bin/sloppod-supervisor
 # The node image's `node` user is uid 1000, which session pods run as.
 USER 1000:1000

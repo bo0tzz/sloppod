@@ -926,7 +926,7 @@ export type LineComment = {
   head?: string;
 };
 
-/** A user's request for changes to a proposal that waited for them, and how its agent answered. */
+/** Comments the user left on a proposal's lines: a rejection's, or an earlier request for changes and how its agent answered. */
 export type ChangeRequest = {
   id: string;
   /** The proposal's `version` the comments are on. */

@@ -1296,24 +1296,6 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
         .await
         .map_err(failure_message)?
         .pop();
-    // The user's request for changes it's held for, rather than a review's (#52).
-    let asked = match proposal.status {
-        ProposalStatus::ChangesRequested => db::open_change_request(&state.db, id)
-            .await
-            .map_err(failure_message)?,
-        _ => None,
-    };
-    // After the user's request, what changed is reviewed only if the proposal was and its reviewer's model is still
-    // there; otherwise it goes back to the user as it is.
-    let review_again = match &asked {
-        Some(_) => {
-            last.is_some()
-                && available(state, &author.owner)
-                    .await
-                    .map_err(failure_message)?
-        }
-        None => true,
-    };
     match proposal.status {
         ProposalStatus::ChangesRequested => {}
         ProposalStatus::InReview => {
@@ -1359,8 +1341,6 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
     let kind_ref = kind.as_ref();
     let was = proposal.status;
     let reviewed_at = reviewed_at.as_deref();
-    // The version the user asked changes to: what they saw, whatever following a merged base has saved since.
-    let asked_version = asked.as_ref().map(|asked| asked.version.as_str());
     // A base it moved onto that doesn't merge with it: it's withdrawn instead of reviewed (#535).
     let conflict = std::sync::Mutex::new(None);
     let conflict_ref = &conflict;
@@ -1403,32 +1383,17 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
             .review_subject(&payload)
             .ok_or_else(|| ApiError::invalid("this proposal can't be reviewed"))?;
         // What the last round reviewed, by its commit: one held after following a merged base already pins its new head.
-        // After the user's request, what they saw.
-        let unchanged = if let Some(version) = asked_version {
-            db::proposal_version(&payload) == version
-        } else {
-            payload == current.payload
-                && reviewed_at == Some(subject.head_sha.as_str())
-                && !edited_last
-        };
+        let unchanged = payload == current.payload
+            && reviewed_at == Some(subject.head_sha.as_str())
+            && !edited_last;
         if replies.is_none() && unchanged {
-            let what = if asked_version.is_some() {
-                "the user's comments"
-            } else {
-                "the findings"
-            };
-            return Err(ApiError::invalid(format!(
-                "nothing new: push your fixes or update the proposal first, or reply to {what} you think don't apply"
-            ))
+            return Err(ApiError::invalid(
+                "nothing new: push your fixes or update the proposal first, or reply to the findings you think don't \
+                 apply",
+            )
             .into());
         }
-        // Only a change the user hasn't seen is reviewed before it goes back to them.
-        let to = if asked_version.is_some() && (unchanged || !review_again) {
-            ProposalStatus::Pending
-        } else {
-            ProposalStatus::InReview
-        };
-        Ok(Some((to, payload, (subject, moved))))
+        Ok(Some((ProposalStatus::InReview, payload, (subject, moved))))
     })
     .await
     .map_err(failure_message)?;
@@ -1443,19 +1408,7 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
     let Some((mut row, _, (subject, moved))) = locked else {
         return Err("the proposal changed meanwhile".into());
     };
-    if let Some(asked) = &asked {
-        db::answer_change_request(&state.db, asked.id, replies)
-            .await
-            .map_err(failure_message)?;
-    }
     state.hub.broadcast_proposal(&row.to_api());
-    if row.status == ProposalStatus::Pending {
-        return Ok(match (moved, replies) {
-            (Some(moved), _) => format!("It's back with the user, and meanwhile {moved}."),
-            (None, Some(_)) => "It's back with the user, with your replies.".into(),
-            (None, None) => "It's back with the user.".into(),
-        });
-    }
     // A reviewer that ended with the review (a pass, or the cap) is replaced by one that reviews it whole.
     if let Some(reviewer) = row.review_session_id
         && !db::claim_reviewer(&state.db, row.id, reviewer)
@@ -1464,8 +1417,6 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
     {
         row.review_session_id = None;
     }
-    // Replies to the user's comments are for the user; the reviewer judges what changed.
-    let replies = if asked.is_some() { None } else { replies };
     start(state, &row, &subject, replies, None, moved.as_deref())
         .await
         .map_err(failure_message)?;
