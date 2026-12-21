@@ -1,11 +1,11 @@
 <script lang="ts">
   import { Badge, Heading, Icon, Text } from '@immich/ui';
-  import { mdiAlertCircleOutline, mdiCheckCircleOutline, mdiCommentQuestionOutline, mdiFileTreeOutline, mdiLoginVariant, mdiRobotOutline, mdiSourceMerge } from '@mdi/js';
+  import { mdiAlertCircleOutline, mdiCheckCircleOutline, mdiCommentQuestionOutline, mdiFileTreeOutline, mdiKeyAlertOutline, mdiLoginVariant, mdiRobotOutline, mdiSourceMerge } from '@mdi/js';
   import { api, type Dashboard, type DashboardProposal, type Proposal } from '#lib/api.ts';
   import { isNew, reviewOrder } from '#lib/dashboard.ts';
   import { absoluteTime, clockTime, timeAgo } from '#lib/format.ts';
   import { presence } from '#lib/presence.svelte.ts';
-  import { proposalSummary } from '#lib/presentation.ts';
+  import { credentialKinds, proposalSummary } from '#lib/presentation.ts';
   import { sessions } from '#lib/sessions.svelte.ts';
   import AutopilotRunView from './AutopilotRunView.svelte';
   import ProposalCard from './ProposalCard.svelte';
@@ -79,6 +79,8 @@
   const carriedOut = $derived(proposals.filter((p) => p.status === 'executed').reverse());
   const questions = $derived(data?.questions ?? []);
   const signIns = $derived(data?.sign_ins ?? []);
+  const refused = $derived(data?.rejected ?? []);
+  const nounOf = (kind: string) => credentialKinds.find((spec) => spec.kind === kind)?.noun ?? 'credential';
   const since = $derived(data?.since);
   const newToReview = $derived(toReview.filter((p) => isNew(p.created_at, since)).length);
   const newToAnswer = $derived(questions.filter((q) => isNew(q.asked_at, since)).length);
@@ -240,7 +242,29 @@
         </ul>
       </div>
     {/if}
-    {#if !waitingSessions && !toReview.length && !questions.length && !failedProposals.length && !signIns.length}
+    {#if refused.length}
+      <div class="flex flex-col gap-2">
+        <Text size="tiny" color="muted" fontWeight="semi-bold">Refused by their provider ({refused.length})</Text>
+        <ul class="flex flex-col gap-2" data-testid="dashboard-refused">
+          {#each refused as credential (credential.id)}
+            <li class="border-light-200 flex items-start gap-3 rounded-2xl border px-4 py-3" data-testid="dashboard-refused-credential">
+              <Icon icon={mdiKeyAlertOutline} size="1.3em" class="text-danger mt-0.5 shrink-0" aria-hidden />
+              <div class="flex min-w-0 grow flex-col gap-1">
+                <a class="text-sm font-medium hover:underline" href="/settings#credential-{credential.id}">
+                  The {nounOf(credential.kind)} <span class="font-mono">{credential.name}</span> was refused: sign in again
+                </a>
+                {#if credential.rejected}
+                  <span class="text-muted text-xs" title={absoluteTime(credential.rejected.at)}>
+                    Refused {timeAgo(credential.rejected.at)}: {credential.rejected.reason}
+                  </span>
+                {/if}
+              </div>
+            </li>
+          {/each}
+        </ul>
+      </div>
+    {/if}
+    {#if !waitingSessions && !toReview.length && !questions.length && !failedProposals.length && !signIns.length && !refused.length}
       <Text size="small" color="muted" data-testid="dashboard-nothing-needs-you">Nothing needs you.</Text>
     {/if}
   </section>

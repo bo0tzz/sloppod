@@ -10,7 +10,7 @@ use sloppod_base::memini::MeminiAdmin;
 use sloppod_base::vault::Vault;
 use sloppod_contracts::{Grant, SessionContext, SessionRole};
 use sloppod_github::GitHubApp;
-use sloppod_protocol::api::{Credential, NewCredential};
+use sloppod_protocol::api::{Credential, NewCredential, Rejected};
 use sqlx::{FromRow, PgPool};
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -125,6 +125,9 @@ impl CredentialRow {
         if self.kind == GITHUB_APP {
             config["webhook"] = Value::Bool(self.webhook_secret.is_some());
         }
+        if let Some(config) = config.as_object_mut() {
+            config.remove(REJECTED);
+        }
         Credential {
             id: self.id,
             kind: self.kind.clone(),
@@ -132,6 +135,7 @@ impl CredentialRow {
             config,
             default: self.is_default,
             created_at: self.created_at.to_rfc3339(),
+            rejected: rejected(self),
         }
     }
 
@@ -153,6 +157,101 @@ pub enum Account {
     None,
 }
 
+/// Where a credential's config keeps that its provider refused it: `{at, reason}`.
+const REJECTED: &str = "rejected";
+
+/// When and why a credential's provider last refused it, if it has since it last worked: a ChatGPT login whose refresh
+/// was refused, a token the API answers `401` for. Only the owner signing in again, or giving it a new secret, mends it.
+pub fn rejected(row: &CredentialRow) -> Option<Rejected> {
+    serde_json::from_value(row.config.get(REJECTED)?.clone()).ok()
+}
+
+/// Keeps that a credential's provider refused it (`refused`, why) or took it, while it still has `checked`, the sealed
+/// secret the provider was sent: the row and what's kept now, if that changed. Told by [`Credentials::tell`] once it's
+/// committed.
+async fn set_standing(
+    db: impl sqlx::PgExecutor<'_>,
+    id: Uuid,
+    checked: &[u8],
+    refused: Option<&str>,
+) -> sqlx::Result<Option<(CredentialRow, Option<Rejected>)>> {
+    let Some(reason) = refused else {
+        let row: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "update credentials set config = config - '{REJECTED}' \
+             where id = $1 and secret = $2 and config ? '{REJECTED}' returning {COLUMNS}"
+        )))
+        .bind(id)
+        .bind(checked)
+        .fetch_optional(db)
+        .await?;
+        return Ok(row.map(|row| (row, None)));
+    };
+    let rejected = Rejected {
+        at: Utc::now().to_rfc3339(),
+        reason: reason.chars().take(500).collect(),
+    };
+    let row: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "update credentials set config = config || jsonb_build_object('{REJECTED}', $2::jsonb) \
+         where id = $1 and secret = $3 and kind <> '{OAUTH}' and config->'{REJECTED}' is null returning {COLUMNS}"
+    )))
+    .bind(id)
+    .bind(serde_json::to_value(&rejected).expect("serializes"))
+    .bind(checked)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|row| (row, Some(rejected))))
+}
+
+/// Where a model account's config keeps when it was last given a new secret in place.
+const REPLACED_AT: &str = "replaced_at";
+
+/// Whether a model account was given a new secret in place around `at` or since, within the time a request sent then
+/// with its old secret could still be answering: what a session's agent says of its requests then can't be told apart
+/// for the two secrets, so it counts for neither.
+pub fn replaced_since(row: &CredentialRow, at: DateTime<Utc>) -> bool {
+    row.config(REPLACED_AT)
+        .and_then(|replaced| DateTime::parse_from_rfc3339(replaced).ok())
+        .is_some_and(|replaced| replaced.with_timezone(&Utc) > at - chrono::TimeDelta::minutes(5))
+}
+
+/// A credential that its provider came to refuse, or that works again (`rejected: None`), as one replica saw it
+/// change: the change is made once in the database, so it's told once across replicas.
+#[derive(Debug, Clone)]
+pub struct Standing {
+    pub owner: String,
+    pub id: Uuid,
+    pub kind: String,
+    pub name: String,
+    pub rejected: Option<Rejected>,
+}
+
+/// What a failed request or turn said, when it's a model provider refusing the account it was sent with, rather than
+/// something passing (an overload, a limit) or sloppod refusing it before it left (`sloppod: …`, its own words).
+pub fn is_refusal(error: &str) -> bool {
+    const SAID: &[&str] = &[
+        "authentication_error",
+        "401 unauthorized",
+        "status 401",
+        "api error: 401",
+        "invalid api key",
+        "invalid x-api-key",
+        "invalid bearer token",
+        "oauth token has expired",
+        "oauth token has been revoked",
+        "token_expired",
+        "token_revoked",
+        "refresh token has expired",
+        "refresh token was already used",
+        "refresh token was revoked",
+    ];
+    let error = error.to_lowercase();
+    // sloppod's own words, but passing on the provider's refusal.
+    if error.contains("chatgpt login was refused") {
+        return true;
+    }
+    !error.contains("sloppod:") && SAID.iter().any(|said| error.contains(said))
+}
+
 /// A credential request that can't be stored, with a reason for the user.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -171,6 +270,8 @@ pub struct Credentials {
     http: reqwest::Client,
     /// GitHub's REST API, as the GitHub Apps and tokens call it: a fake one for end-to-end tests (`SLOPPOD_GITHUB_API`).
     github_api: String,
+    /// Each credential that its provider came to refuse, or that works again ([`Standing`]).
+    standing: tokio::sync::broadcast::Sender<Standing>,
 }
 
 fn has_userinfo(url: &str) -> bool {
@@ -326,11 +427,80 @@ impl Credentials {
             github: Mutex::default(),
             reach_tries: Default::default(),
             github_api: sloppod_github::API.to_owned(),
+            standing: tokio::sync::broadcast::channel(64).0,
             // The refresh runs while a session's request waits on the authorizer, which Envoy gives 10 s.
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(5))
                 .build()?,
         })
+    }
+
+    /// Each credential that its provider comes to refuse, or that works again, as this replica sees it change.
+    pub fn standing(&self) -> tokio::sync::broadcast::Receiver<Standing> {
+        self.standing.subscribe()
+    }
+
+    fn announce(&self, row: &CredentialRow, rejected: Option<Rejected>) {
+        let _ = self.standing.send(Standing {
+            owner: row.owner.clone(),
+            id: row.id,
+            kind: row.kind.clone(),
+            name: row.name.clone(),
+            rejected,
+        });
+    }
+
+    /// Keeps that a credential's provider refused it, and why, unless it's kept already: the first refusal since it
+    /// last worked is the one told ([`Self::standing`]). Only while it still has `checked`, the (sealed) secret the
+    /// provider refused: one replaced or refreshed since isn't the one refused. Says whether it was news.
+    pub async fn reject(&self, id: Uuid, checked: &[u8], reason: &str) -> sqlx::Result<bool> {
+        let changed = set_standing(&self.db, id, checked, Some(reason)).await?;
+        Ok(self.tell(changed))
+    }
+
+    /// Tells of a change [`set_standing`] made, once it's committed. Says whether there was one.
+    fn tell(&self, changed: Option<(CredentialRow, Option<Rejected>)>) -> bool {
+        let Some((row, rejected)) = changed else {
+            return false;
+        };
+        match &rejected {
+            Some(rejected) => {
+                tracing::warn!(owner = %row.owner, credential = %row.id, kind = %row.kind, reason = %rejected.reason, "a credential's provider refused it; it needs signing in again")
+            }
+            None => {
+                tracing::info!(owner = %row.owner, credential = %row.id, kind = %row.kind, "a credential its provider refused works again")
+            }
+        }
+        self.announce(&row, rejected);
+        true
+    }
+
+    /// Keeps that a credential worked with `checked`, the (sealed) secret the provider took, clearing a refusal kept
+    /// of it. Says whether there was one.
+    pub async fn accept(&self, id: Uuid, checked: &[u8]) -> sqlx::Result<bool> {
+        let changed = set_standing(&self.db, id, checked, None).await?;
+        Ok(self.tell(changed))
+    }
+
+    /// [`Self::reject`] or [`Self::accept`], by whether the provider refused it, logging a failure to keep it.
+    pub async fn keep_standing(&self, id: Uuid, checked: &[u8], refused: Option<&str>) {
+        let kept = match refused {
+            Some(reason) => self.reject(id, checked, reason).await,
+            None => self.accept(id, checked).await,
+        };
+        if let Err(e) = kept {
+            tracing::warn!(credential = %id, error = %e, "keeping whether a credential's provider refuses it");
+        }
+    }
+
+    /// The owner's credentials whose provider refuses them, for the dashboard.
+    pub async fn rejected(&self, owner: &str) -> sqlx::Result<Vec<CredentialRow>> {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "select {COLUMNS} from credentials where owner = $1 and config ? '{REJECTED}' order by created_at"
+        )))
+        .bind(owner)
+        .fetch_all(&self.db)
+        .await
     }
 
     /// Calls GitHub's REST API at `api` rather than GitHub's own, e.g. a fake one in end-to-end tests.
@@ -356,14 +526,6 @@ impl Credentials {
         new: NewCredential,
     ) -> anyhow::Result<Result<CredentialRow, Invalid>> {
         let name = new.name.trim().to_owned();
-        let mut secret = new.secret.trim().to_owned();
-        let config = |key: &str| {
-            new.config
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or_default()
-        };
         if new.kind == OAUTH {
             return Ok(Err(Invalid(
                 "an oauth credential is made by signing in to its server, from its capability in Settings".into(),
@@ -376,9 +538,112 @@ impl Credentials {
                 KINDS.join(", ")
             ))));
         }
-        if name.is_empty() || secret.is_empty() {
+        if name.is_empty() || new.secret.trim().is_empty() {
             return Ok(Err(Invalid("a name and a secret are required".into())));
         }
+        let (stored_config, secret) = match self.checked(&new).await? {
+            Ok(checked) => checked,
+            Err(why) => return Ok(Err(why)),
+        };
+        let sealed = self.vault.encrypt(secret.as_bytes())?;
+        let mut tx = self.db.begin().await?;
+        lock_kind(&mut tx, owner, &new.kind).await?;
+        let row: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "insert into credentials (id, owner, kind, name, config, secret, is_default) \
+             values ($1, $2, $3, $4, $5, $6, not exists (select 1 from credentials where owner = $2 and kind = $3 and is_default)) \
+             on conflict (owner, kind, name) do nothing returning {COLUMNS}"
+        )))
+        .bind(Uuid::now_v7())
+        .bind(owner)
+        .bind(&new.kind)
+        .bind(&name)
+        .bind(&stored_config)
+        .bind(&sealed)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let Some(row) = row else {
+            return Ok(Err(Invalid(format!(
+                "there's already a {} credential named {name}",
+                new.kind
+            ))));
+        };
+        Ok(Ok(row))
+    }
+
+    /// Gives one of the owner's credentials a new secret in place, e.g. a ChatGPT login signed in to again or a Claude
+    /// token made anew, so the grants naming it keep it: checked as one added would be, with the config it has (what's
+    /// derived from the secret read again), and no longer refused. `None` if it isn't one of theirs; an `oauth`
+    /// sign-in is renewed by signing in again instead.
+    pub async fn replace_secret(
+        &self,
+        owner: &str,
+        id: Uuid,
+        secret: &str,
+    ) -> anyhow::Result<Option<Result<CredentialRow, Invalid>>> {
+        let Some(row) = self.get(owner, id).await? else {
+            return Ok(None);
+        };
+        // The model accounts only: a GitHub token or App's reach is read and trusted per credential (ADR 29), which a
+        // secret changed in place would leave behind; those are replaced by adding another.
+        if row.kind != CLAUDE && row.kind != CHATGPT {
+            return Ok(Some(Err(Invalid(
+                "only a Claude account or a ChatGPT login is given a new secret in place; add another credential instead"
+                    .into(),
+            ))));
+        }
+        if secret.trim().is_empty() {
+            return Ok(Some(Err(Invalid("a secret is required".into()))));
+        }
+        let mut config = row.config.as_object().cloned().unwrap_or_default();
+        config.remove(REJECTED);
+        let new = NewCredential {
+            kind: row.kind.clone(),
+            name: row.name.clone(),
+            config,
+            secret: secret.to_owned(),
+        };
+        let (mut stored_config, secret) = match self.checked(&new).await? {
+            Ok(checked) => checked,
+            Err(why) => return Ok(Some(Err(why))),
+        };
+        stored_config[REPLACED_AT] = Value::from(Utc::now().to_rfc3339());
+        let sealed = self.vault.encrypt(secret.as_bytes())?;
+        // Not while a refresh is out with the old login, whose answer it would store over this one.
+        let _refreshing = sloppod_base::locks::LOCKS
+            .lock(&self.db, &format!("sloppod.chatgpt_refresh:{id}"))
+            .await?;
+        let replaced: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "update credentials set secret = $3, config = $4 where id = $1 and owner = $2 returning {COLUMNS}"
+        )))
+        .bind(id)
+        .bind(owner)
+        .bind(&sealed)
+        .bind(&stored_config)
+        .fetch_optional(&self.db)
+        .await?;
+        let Some(replaced) = replaced else {
+            return Ok(None);
+        };
+        if rejected(&row).is_some() {
+            self.announce(&replaced, None);
+        }
+        Ok(Some(Ok(replaced)))
+    }
+
+    /// What a new credential keeps, checked: its config as stored and its secret, or why it can't be kept.
+    async fn checked(
+        &self,
+        new: &NewCredential,
+    ) -> anyhow::Result<Result<(Value, String), Invalid>> {
+        let mut secret = new.secret.trim().to_owned();
+        let config = |key: &str| {
+            new.config
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+        };
         let stored_config = match new.kind.as_str() {
             GITHUB_APP => {
                 let app_id = config("app_id");
@@ -476,30 +741,7 @@ impl Credentials {
             },
             _ => serde_json::json!({}),
         };
-        let sealed = self.vault.encrypt(secret.as_bytes())?;
-        let mut tx = self.db.begin().await?;
-        lock_kind(&mut tx, owner, &new.kind).await?;
-        let row: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "insert into credentials (id, owner, kind, name, config, secret, is_default) \
-             values ($1, $2, $3, $4, $5, $6, not exists (select 1 from credentials where owner = $2 and kind = $3 and is_default)) \
-             on conflict (owner, kind, name) do nothing returning {COLUMNS}"
-        )))
-        .bind(Uuid::now_v7())
-        .bind(owner)
-        .bind(&new.kind)
-        .bind(&name)
-        .bind(&stored_config)
-        .bind(&sealed)
-        .fetch_optional(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        let Some(row) = row else {
-            return Ok(Err(Invalid(format!(
-                "there's already a {} credential named {name}",
-                new.kind
-            ))));
-        };
-        Ok(Ok(row))
+        Ok(Ok((stored_config, secret)))
     }
 
     pub async fn set_default(&self, owner: &str, id: Uuid) -> sqlx::Result<Option<CredentialRow>> {
@@ -860,8 +1102,26 @@ impl Credentials {
     }
 
     /// A ChatGPT login's access token and account id, refreshed first when it's about to expire. `None` if it was
-    /// deleted meanwhile.
+    /// deleted meanwhile. A refresh the token endpoint refuses marks the login refused ([`Self::reject`]).
     pub async fn chatgpt(&self, login: &CredentialRow) -> anyhow::Result<Option<ChatGptTokens>> {
+        let mut sent = None;
+        let tokens = self.chatgpt_refreshed(login, &mut sent).await;
+        if let Err(e) = &tokens
+            && let Some(sent) = sent
+            && is_refusal(&e.to_string())
+        {
+            self.keep_standing(login.id, &sent, Some(&e.to_string()))
+                .await;
+        }
+        tokens
+    }
+
+    /// [`Self::chatgpt`]; `sent` is the sealed login whose refresh token went to the token endpoint, if one did.
+    async fn chatgpt_refreshed(
+        &self,
+        login: &CredentialRow,
+        sent: &mut Option<Vec<u8>>,
+    ) -> anyhow::Result<Option<ChatGptTokens>> {
         let tokens: ChatGptTokens = serde_json::from_str(&self.reveal(login)?)?;
         if !tokens.expires_soon() {
             return Ok(Some(tokens));
@@ -885,6 +1145,7 @@ impl Credentials {
         if !tokens.expires_soon() {
             return Ok(Some(tokens));
         }
+        *sent = Some(row.secret.clone());
         let response = self
             .http
             .post(CHATGPT_TOKEN_URL)
@@ -1069,27 +1330,38 @@ impl Credentials {
             return Ok(None);
         };
         let secret = self.vault.decrypt_string(&row.secret)?;
-        let config = match self.inspect_user_token(&secret).await? {
-            Ok(config) => config,
-            Err(why) => return Ok(Some(Err(why))),
-        };
+        let inspected = self.inspect_user_token(&secret).await?;
+        // What GitHub said is kept, its standing with it, only while the replica still holds the job.
         let mut tx = self.db.begin().await?;
         if let Some(lease) = lease
             && !lease.fence(&mut tx).await?
         {
             return Ok(None);
         }
-        let row: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "update credentials set config = $3 where id = $1 and owner = $2 and kind = $4 returning {COLUMNS}"
+        let refused = inspected.as_ref().err().map(|why| why.0.as_str());
+        let changed = set_standing(&mut *tx, id, &row.secret, refused).await?;
+        let config = match inspected {
+            Ok(config) => config,
+            Err(why) => {
+                tx.commit().await?;
+                self.tell(changed);
+                return Ok(Some(Err(why)));
+            }
+        };
+        let updated: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "update credentials set config = $3 where id = $1 and owner = $2 and kind = $4 and secret = $5 \
+             returning {COLUMNS}"
         )))
         .bind(id)
         .bind(owner)
         .bind(&config)
         .bind(GITHUB_USER)
+        .bind(&row.secret)
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(row.map(Ok))
+        self.tell(changed);
+        Ok(updated.map(Ok))
     }
 
     /// Reads every owner's GitHub tokens' reach again ([`Credentials::refresh_github_user`]), under the job's `lease`,
@@ -1836,6 +2108,148 @@ mod tests {
         };
         assert_eq!(reach(&tokens[0]).await, 1);
         assert_eq!(reach(&tokens[1]).await, 3);
+        // The revoked one is kept as refused, and a new token in its place mends it.
+        let row = async |token: &CredentialRow| credentials.get(&token.owner, token.id).await;
+        assert!(
+            rejected(&row(&tokens[0]).await.unwrap().unwrap())
+                .is_some_and(|r| r.reason.contains("GitHub refused"))
+        );
+        assert!(rejected(&row(&tokens[1]).await.unwrap().unwrap()).is_none());
+        // A token isn't given a new secret in place: its reach is read and trusted for the token it was read with.
+        assert!(
+            credentials
+                .replace_secret("dev", tokens[0].id, "github_pat_good")
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_refused_credential_is_told_once_and_cleared_when_it_works_again(db: PgPool) {
+        let credentials = credentials(db).await;
+        let mut standing = credentials.standing();
+        let account = add(&credentials, "dev", claude("work")).await;
+        assert!(account.to_api().rejected.is_none());
+        let sent = account.secret.as_slice();
+
+        // What was said of a secret it no longer has isn't about it.
+        assert!(
+            !credentials
+                .reject(account.id, b"older", "401")
+                .await
+                .unwrap()
+        );
+        assert!(
+            credentials
+                .reject(account.id, sent, "API Error: 401 authentication_error")
+                .await
+                .unwrap()
+        );
+        // Refused again: nothing new to tell, and the first refusal is the one kept.
+        assert!(
+            !credentials
+                .reject(account.id, sent, "a later 401")
+                .await
+                .unwrap()
+        );
+        let told = standing.try_recv().unwrap();
+        assert_eq!((told.id, told.owner.as_str()), (account.id, "dev"));
+        assert!(
+            told.rejected
+                .unwrap()
+                .reason
+                .contains("authentication_error")
+        );
+        assert!(standing.try_recv().is_err());
+
+        let row = credentials.get("dev", account.id).await.unwrap().unwrap();
+        let api = row.to_api();
+        assert!(
+            api.rejected
+                .unwrap()
+                .reason
+                .contains("authentication_error")
+        );
+        // Shown on its own, not in the config.
+        assert!(api.config.get(REJECTED).is_none());
+        assert_eq!(credentials.rejected("dev").await.unwrap().len(), 1);
+        assert!(credentials.rejected("other").await.unwrap().is_empty());
+
+        assert!(!credentials.accept(account.id, b"older").await.unwrap());
+        assert!(credentials.accept(account.id, sent).await.unwrap());
+        assert!(!credentials.accept(account.id, sent).await.unwrap());
+        assert!(standing.try_recv().unwrap().rejected.is_none());
+        assert!(credentials.rejected("dev").await.unwrap().is_empty());
+
+        // A new secret mends one, and keeps its id for the grants that name it.
+        credentials
+            .reject(account.id, sent, "invalid x-api-key")
+            .await
+            .unwrap();
+        let replaced = credentials
+            .replace_secret("dev", account.id, "sk-new")
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(replaced.id, account.id);
+        assert!(rejected(&replaced).is_none());
+        assert_eq!(credentials.reveal(&replaced).unwrap(), "sk-new");
+        // What a session says of its requests around a replacement counts for neither secret.
+        assert!(replaced_since(&replaced, Utc::now()));
+        assert!(!replaced_since(
+            &replaced,
+            Utc::now() + chrono::TimeDelta::minutes(6)
+        ));
+        assert!(!replaced_since(&account, Utc::now()));
+        // A refusal of the old secret that comes after doesn't mark the new one.
+        assert!(
+            !credentials
+                .reject(account.id, sent, "invalid x-api-key")
+                .await
+                .unwrap()
+        );
+        assert!(
+            credentials
+                .replace_secret("other", account.id, "sk-x")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            credentials
+                .replace_secret("dev", account.id, " ")
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn tells_a_provider_refusing_an_account_from_other_failures() {
+        for refused in [
+            "API Error: 401 {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}",
+            "Failed to authenticate. API Error: 401 {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"OAuth token has expired.\"}}",
+            "unexpected status 401 Unauthorized: {\"detail\":\"Could not parse your authentication token\"}",
+            "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.",
+            "unexpected status 503 Service Unavailable: sloppod: the chatgpt.com policy failed: the ChatGPT login was refused when refreshing it (400 Bad Request); sign in again with `codex login` and replace the credential",
+        ] {
+            assert!(is_refusal(refused), "{refused}");
+        }
+        for passing in [
+            "Internal error: API Error: 529 Overloaded",
+            "unexpected status 503 Service Unavailable",
+            "Internal error: You've hit your limit · resets 3pm (UTC)",
+            "refreshing the ChatGPT login failed (503 Service Unavailable); try again later",
+            // sloppod's own refusals aren't the provider's.
+            "unexpected status 403 Forbidden: sloppod: dev has no ChatGPT login configured; add one in sloppod's settings.",
+            "API Error: 403 sloppod: this session has no model access.",
+        ] {
+            assert!(!is_refusal(passing), "{passing}");
+        }
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]

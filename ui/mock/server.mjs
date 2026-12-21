@@ -3625,6 +3625,7 @@ function dashboard(sinceParam, runId) {
     summaries,
     runs: autopilotStopped(since),
     sign_ins: lapsedSignIns(),
+    rejected: credentials.filter((c) => c.rejected),
     ...(anchored ? { run: runView(anchored, scope) } : {}),
   };
 }
@@ -4186,6 +4187,16 @@ async function handleCredentials(req, res, parts) {
     credential.config = inspected.config;
     return json(res, 200, credential);
   }
+  if (parts.length === 3 && parts[2] === 'secret' && method === 'PUT') {
+    // A new secret in place, which mends a refusal (refused credentials).
+    if (credential.kind !== 'claude' && credential.kind !== 'chatgpt') {
+      return json(res, 400, { error: 'only a Claude account or a ChatGPT login is given a new secret in place; add another credential instead' });
+    }
+    const body = await readBody(req);
+    if (!String(body.secret ?? '').trim()) return json(res, 400, { error: 'a secret is required' });
+    delete credential.rejected;
+    return json(res, 200, credential);
+  }
   if (parts.length === 3 && parts[2] === 'webhook-secret' && method === 'PUT') {
     if (credential.kind !== 'github-app') return json(res, 404, { error: 'credential not found' });
     const body = await readBody(req);
@@ -4378,6 +4389,14 @@ const server = http.createServer(async (req, res) => {
       if (!signIn) return json(res, 404, { error: 'not signed in' });
       signIn.config.signed_out = { at: now(), reason: body.reason ?? 'the authorization server refused its refresh token: invalid_grant' };
       return json(res, 200, signIn);
+    }
+    if (url.pathname === '/_mock/reject' && req.method === 'POST') {
+      // A credential's provider refused it, as the runtime keeps that: `{credential, reason}`.
+      const body = await readBody(req);
+      const credential = credentials.find((c) => c.id === body.credential);
+      if (!credential) return json(res, 404, { error: 'credential not found' });
+      credential.rejected = { at: now(), reason: body.reason ?? 'the ChatGPT login was refused when refreshing it (401 Unauthorized)' };
+      return json(res, 200, credential);
     }
     if (url.pathname === '/_mock/visit' && req.method === 'POST') {
       // When the user's last visit ended (#137): `{last_visit}`, null for none; they're seen now.

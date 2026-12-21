@@ -9,7 +9,7 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::credentials::{CHATGPT, CLAUDE, CredentialRow};
+use crate::credentials::{CHATGPT, CLAUDE, ChatGptTokens, CredentialRow};
 use crate::events::{self, Event};
 use crate::{AppState, db};
 
@@ -215,7 +215,15 @@ pub async fn seen(
         .used_as_of(&session, CLAUDE, attached)
         .await
     {
+        Ok(Some(credential)) if crate::credentials::replaced_since(&credential, at) => {
+            record(state, None, credential.id, &credential.owner, observation).await
+        }
         Ok(Some(credential)) => {
+            // Anthropic answered with the account's limits, so it takes the account.
+            state
+                .credentials
+                .keep_standing(credential.id, &credential.secret, None)
+                .await;
             record(state, None, credential.id, &credential.owner, observation).await
         }
         Ok(None) => {}
@@ -269,17 +277,47 @@ async fn read_chatgpt_of(
     };
     // When the request goes out, as for LiteLLM's spend: of two reads whose answers cross, the later sent is newer.
     let at = Utc::now();
-    let usage: Value = state
+    let response = state
         .quotas
         .http
         .get(CHATGPT_USAGE_URL)
         .bearer_auth(&tokens.access_token)
         .header("chatgpt-account-id", &tokens.account_id)
         .send()
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
+    let status = response.status();
+    // What ChatGPT said is about the login as it was read, unless a refresh just now changed it (and so worked), and only
+    // while this replica still holds the polling job (ADR 38).
+    let sent = state
+        .credentials
+        .reveal(login)
+        .ok()
+        .and_then(|secret| serde_json::from_str::<ChatGptTokens>(&secret).ok())
+        .is_some_and(|stored| stored.access_token == tokens.access_token)
+        .then_some(login.secret.as_slice());
+    let holds = match lease {
+        Some(lease) => lease.check().await?,
+        None => true,
+    };
+    let refused = matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    )
+    .then(|| format!("ChatGPT refused the login when reading its limits ({status})"));
+    let sent = sent.filter(|_| holds);
+    if let Some(why) = refused {
+        if let Some(sent) = sent {
+            state
+                .credentials
+                .keep_standing(login.id, sent, Some(&why))
+                .await;
+        }
+        anyhow::bail!(why);
+    }
+    let usage: Value = response.error_for_status()?.json().await?;
+    if let Some(sent) = sent {
+        state.credentials.keep_standing(login.id, sent, None).await;
+    }
     match from_codex(&usage, at) {
         // A replica that lost the job while the request was out keeps nothing: the lease is checked where it's kept.
         Ok(Some(observation)) => record(state, lease, login.id, &login.owner, observation).await,

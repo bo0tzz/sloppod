@@ -1438,6 +1438,9 @@ async fn list_grants_text(state: &AppState, session: Uuid) -> Result<String, Str
                     tracing::warn!(%session, error = %e, "listing a session's lapsed sign-ins")
                 }
             }
+            for line in sloppod_provisions::limits::refused_accounts(state, &row).await {
+                text.push_str(&format!("\n{line}"));
+            }
             Ok(text)
         }
         _ => Err("couldn't load the session".into()),

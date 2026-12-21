@@ -406,6 +406,18 @@ The first credential of a kind becomes the default for it; deleting the default 
 The default is what new grants get first (above) and what the runtime's judgements use; a running session uses the accounts its grants name.
 An invalid credential (unknown kind, a private key that doesn't parse, a URL without a host) gets `400` with `{error}`.
 
+**A credential its provider refuses** is kept as refused (`rejected: {at, reason}`), so the owner hears of it rather than sessions failing turn by turn: a ChatGPT login whose refresh the token endpoint refuses (a `4xx` other than `429`), or whose limits ChatGPT won't read (`401`, `403`); a GitHub token GitHub refuses when its reach is read again; and the account a session's turn used when the turn fails with the provider refusing it (`401`, `authentication_error`, an expired or revoked token; not sloppod's own refusals, which say `sloppod:`, nor an endpoint's model's errors).
+`at` is the first refusal since it last worked, and `reason` what the provider said then (up to 500 characters).
+It's cleared once it works again: a ChatGPT login whose limits are read, a Claude account whose limits a session's agent reports, a GitHub token read again, or a new secret given to it.
+Each change is kept once in the database, so it's told once across replicas: as the `sloppod.credential.rejected` or `.accepted` event (docs/deploy.md), and a `warn` in the runtime's log.
+The dashboard lists the owner's refused credentials under Needs you (`rejected`, below), and Settings marks each, with a link from one to the other.
+A session that starts with a refused account on its grant says so in a warning notice (`An account was refused`), and `list_grants` says so for its accounts.
+The runtime's own checks (a ChatGPT refresh or usage read, a GitHub token's reach read) count only for the exact secret they sent: a credential given a new secret or refreshed since isn't marked or cleared by them.
+What a session's agent reports (a failed turn, a Claude usage report) is about the account attached to the session's requests as it came, with the secret it has then, since the runtime doesn't keep which secret each request carried; so one that comes within 5 minutes after the account was given a new secret (`config.replaced_at`) counts for neither, even when it was the new secret's, and the account's standing waits for the next report or check.
+The hourly GitHub token read keeps the standing it found in the same transaction as the reach, under its job's lease.
+A Claude account or ChatGPT login is signed in to again by giving it a new secret in place (`PUT /credentials/{id}/secret`), checked as one added would be, so the grants naming it keep it; a ChatGPT login's waits for a refresh going on with the old one.
+Other kinds get `400` and are replaced by adding another: a GitHub token's reach is read and trusted for the token it was read with (ADR 29), and an `oauth` sign-in is renewed by signing in to its server again.
+
 **Own capabilities** ([ADR 2](adr/0002-capabilities.md)): the user defines capabilities sloppod passes through without knowing what they are.
 So far that's an MCP server, e.g. their VictoriaLogs or VictoriaMetrics one.
 A definition is theirs alone, and is granted like a built-in, by its name, through `POST /api/v1/sessions/{id}/grants`; it's in no starting set.
@@ -504,6 +516,7 @@ GET    /api/v1/credentials                -> Credential[]
 POST   /api/v1/credentials                -> Credential   body: NewCredential
 POST   /api/v1/credentials/{id}/default   -> Credential   makes it the default for its kind
 POST   /api/v1/credentials/{id}/refresh   -> Credential   reads a github-user token's reach again from GitHub (above)
+PUT    /api/v1/credentials/{id}/secret    -> Credential   body: {secret: string}; gives a Claude account or ChatGPT login a new secret in place, clearing a refusal (above); 400 for one that doesn't check out, or another kind; 404 for one that isn't the user's
 PUT    /api/v1/credentials/{id}/webhook-secret -> Credential   body: {secret: string | null}; sets a GitHub App's webhook secret, or clears it with null; 400 for an empty one, 404 for one that isn't one of the user's GitHub Apps
 DELETE /api/v1/credentials/{id}           -> 204
 ```
@@ -528,6 +541,7 @@ type Credential = {
   config: Record<string, string>;
   default: boolean;
   created_at: string;
+  rejected?: { at: string; reason: string };  // its provider refuses it (above): when it first did since it last worked, and what it said
 };
 ```
 
@@ -1685,6 +1699,8 @@ type Dashboard = {
           digest: boolean }[];
   // Your sign-ins to MCP servers that have lapsed (ADR 21), each listed until you sign in again or delete it.
   sign_ins: { credential: string; definition: string; name: string; signed_out: { at: string; reason: string } }[];
+  // Your credentials whose provider refuses them (Credentials, above), oldest first, until they work again or get a new secret.
+  rejected: Credential[];
   run?: DashboardRun;         // with ?run=
 };
 
@@ -1711,7 +1727,7 @@ The web UI's home page has the shape of the other pages, the session list in the
 Below `md`, where there's no sidebar, the list follows the dashboard as "Other sessions", less the waiting and working sessions the dashboard has as cards (so its tag filter narrows only the rest); a run's view keeps the whole list, since its dashboard has only the run's sessions.
 The dashboard's sections:
 
-- **Needs you:** sessions waiting on the user (a question, a permission request, a highlight) as live cards; proposals to review in review order (oldest first, but a pull request whose base is another pending one's head after it; a stack's pull requests bottom-up), each with its review's verdict and its session's summary (below `sm`, only its title: its card, above, says the same), opening the review in place; and failed proposals.
+- **Needs you:** sessions waiting on the user (a question, a permission request, a highlight) as live cards; proposals to review in review order (oldest first, but a pull request whose base is another pending one's head after it; a stack's pull requests bottom-up), each with its review's verdict and its session's summary (below `sm`, only its title: its card, above, says the same), opening the review in place; failed proposals; lapsed sign-ins; and credentials their provider refuses (`rejected`), each linking to it in Settings to sign in again.
   Questions are answered in their session.
 - **Running:** working sessions as live cards (`doing`, `queued`, `plan`, `status`; their sub-sessions folded under them), and proposals in review.
 - **Since you were last here,** counting from `since`: how many proposals to review and questions to answer came since (each also marked new above), then unfinished items with their notes, failed sessions, and what's done (pull requests merged, proposals carried out, items done, and sessions whose agents declared them done since, with their `finished` summary), each with its session's summary.
