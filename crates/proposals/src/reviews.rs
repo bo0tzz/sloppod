@@ -699,6 +699,15 @@ fn replacement_prompt(
         ),
         None => "\n\nIt was reviewed before, and its author changed it since.".to_owned(),
     });
+    if round >= REGRESSIONS_FROM
+        && let Some(last) = earlier.last()
+    {
+        prompt.push_str(&format!(
+            "\n\nThe last verdict was on {}: `git diff {}..{}` shows what changed since, which is where a regression or \
+             a new finding has to be.",
+            last.head_sha, last.head_sha, subject.head_sha
+        ));
+    }
     let open = last_findings(earlier);
     if !open.is_empty() {
         prompt.push_str(&format!(
@@ -1610,12 +1619,21 @@ async fn update_during_round(
         .map_err(failure_message)?
         .ok_or("the proposal changed meanwhile; check it with get_proposal and try again")?;
     state.hub.broadcast_proposal(&row.to_api());
-    Ok(
+    let round = db::reviews(&state.db, proposal.id)
+        .await
+        .map_err(failure_message)?
+        .last()
+        .map_or(0, |round| round.round);
+    let next = if another_round(Some(round)) {
+        "reviews it as it now is"
+    } else {
+        "sends it to the user as it now is, unreviewed: this is the last round"
+    };
+    Ok(format!(
         "Updated. This round judged what the proposal said before, so its verdict won't send it on: it comes back to \
-         you, and your next `request_review` reviews it as it now is. A round that ends without a verdict sends it to \
-         the user unreviewed, as always."
-            .into(),
-    )
+         you, and your next `request_review` {next}. A round that ends without a verdict sends it to the user \
+         unreviewed, as always."
+    ))
 }
 
 async fn turn_ended(state: &AppState, session: Uuid) {
@@ -2354,6 +2372,7 @@ mod tests {
         // A new reviewer at that round is told the same.
         let replaced = replacement_prompt(&subject, REGRESSIONS_FROM, &earlier, None, None);
         assert!(replaced.contains("raise as new only a regression the fixes caused"));
+        assert!(replaced.contains("The last verdict was on c00: `git diff c00..f00`"));
         assert!(
             replaced.contains(
                 "- [1.1] p1 src/a.rs:3: Off by one: resolved in round 2: fixed or answered"
