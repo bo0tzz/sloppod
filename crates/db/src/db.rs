@@ -4567,8 +4567,9 @@ pub async fn insert_highlight(
     .await
 }
 
-/// [`insert_highlight`], unless the session has an open highlight that says the same already: one the runtime makes
-/// each time something happens (a review that can't run) is said once until the user has seen it.
+/// [`insert_highlight`], unless one that says the same is open on any of the session's owner's sessions: one the
+/// runtime makes each time something happens (a review that can't run) is said once until the user has seen it,
+/// however many of their sessions it happens in.
 pub async fn insert_highlight_once(
     db: &PgPool,
     session: Uuid,
@@ -4576,15 +4577,19 @@ pub async fn insert_highlight_once(
 ) -> sqlx::Result<Option<HighlightRow>> {
     let mut tx = db.begin().await?;
     // Two made at once would each miss the other's uncommitted row.
-    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1::text || $2, 0))")
-        .bind(session)
-        .bind(text)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "select pg_advisory_xact_lock(hashtextextended( \
+           (select owner from sessions where id = $1) || ':' || $2, 0))",
+    )
+    .bind(session)
+    .bind(text)
+    .execute(&mut *tx)
+    .await?;
     let row = sqlx::query_as(AssertSqlSafe(format!(
         "insert into highlights (id, session_id, text) select $1, $2, $3 \
-         where not exists (select 1 from highlights where session_id = $2 and text = $3 \
-           and seen_at is null and retracted_at is null) \
+         where not exists (select 1 from highlights h join sessions s on s.id = h.session_id \
+           where s.owner = (select owner from sessions where id = $2) and h.text = $3 \
+           and h.seen_at is null and h.retracted_at is null) \
          returning {HIGHLIGHT_COLUMNS}"
     )))
     .bind(Uuid::new_v4())
@@ -5184,16 +5189,26 @@ pub async fn start_review_round(
     .await
 }
 
-/// Keeps a review round that ended without a verdict, and why, for [`review_stall_streak`]: when it was kept, or `None`
-/// if it was already.
+/// Keeps a review round that ended without a verdict, and why, and says how many of the owner's review rounds in a row
+/// had then ended without one, looking at no more than `up_to`: counted back from it until one that passed or asked
+/// for changes. `None` if it was kept already. Kept and counted under a lock of the owner's, so two stalls at once
+/// each count the streak they make.
 pub async fn record_review_stall(
     db: &PgPool,
     proposal: Uuid,
     round: i32,
     owner: &str,
     reason: &str,
-) -> sqlx::Result<Option<DateTime<Utc>>> {
-    sqlx::query_scalar(
+    up_to: i64,
+) -> sqlx::Result<Option<i64>> {
+    let mut tx = db.begin().await?;
+    sqlx::query(
+        "select pg_advisory_xact_lock(hashtextextended('sloppod.review_stalls:' || $1, 0))",
+    )
+    .bind(owner)
+    .execute(&mut *tx)
+    .await?;
+    let kept: Option<DateTime<Utc>> = sqlx::query_scalar(
         "insert into review_stalls (proposal_id, round, owner, reason, created_at) \
          values ($1, $2, $3, $4, clock_timestamp()) on conflict do nothing returning created_at",
     )
@@ -5201,20 +5216,12 @@ pub async fn record_review_stall(
     .bind(round)
     .bind(owner)
     .bind(reason)
-    .fetch_optional(db)
-    .await
-}
-
-/// How many of the owner's review rounds in a row ended without a verdict as of the stall kept `at`, looking at no
-/// more than `up_to`: counted back from it until one that passed or asked for changes. Rounds that ended after `at`
-/// don't count, so two stalls kept at once each see the streak they make.
-pub async fn review_stall_streak(
-    db: &PgPool,
-    owner: &str,
-    at: DateTime<Utc>,
-    up_to: i64,
-) -> sqlx::Result<i64> {
-    sqlx::query_scalar(
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(at) = kept else {
+        return Ok(None);
+    };
+    let streak = sqlx::query_scalar(
         "with ended as ( \
            (select r.finished_at as at, false as stalled from reviews r \
               join proposals p on p.id = r.proposal_id join sessions s on s.id = p.session_id \
@@ -5230,8 +5237,10 @@ pub async fn review_stall_streak(
     .bind(owner)
     .bind(up_to)
     .bind(at)
-    .fetch_one(db)
-    .await
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(streak))
 }
 
 /// Records the verdict of a proposal's running review round; `None` if no round is running.

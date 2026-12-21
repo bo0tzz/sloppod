@@ -4350,70 +4350,56 @@ async fn a_streak_of_stalled_review_rounds_is_counted_back_to_the_last_verdict(d
             .id
         }
     };
+    let verdict = |session, verdict: &'static str| {
+        let db = db.clone();
+        let proposal = proposal(session);
+        async move {
+            let p = proposal.await;
+            db::start_review_round(&db, p, "aaa", None).await.unwrap();
+            db::finish_review_round(&db, p, verdict, "Fine.", &json!([]), &json!([]))
+                .await
+                .unwrap();
+        }
+    };
+    // The streak this stall makes, looking at no more than 4.
     let stall = |owner: &'static str, session| {
         let db = db.clone();
         let proposal = proposal(session);
         async move {
             let p = proposal.await;
-            let at = db::record_review_stall(&db, p, 1, owner, "the round took over 30 minutes")
-                .await
-                .unwrap()
-                .expect("kept");
+            let streak =
+                db::record_review_stall(&db, p, 1, owner, "the round took over 30 minutes", 4)
+                    .await
+                    .unwrap()
+                    .expect("kept");
             // Kept once a round.
             assert_eq!(
-                db::record_review_stall(&db, p, 1, owner, "again")
+                db::record_review_stall(&db, p, 1, owner, "again", 4)
                     .await
                     .unwrap(),
                 None
             );
-            at
+            streak
         }
     };
-    let streak = |at| db::review_stall_streak(&db, "dev", at, 4);
-    assert_eq!(streak(Utc::now()).await.unwrap(), 0);
 
-    let passed = proposal(s).await;
-    db::start_review_round(&db, passed, "aaa", None)
-        .await
-        .unwrap();
-    db::finish_review_round(&db, passed, "pass", "Fine.", &json!([]), &json!([]))
-        .await
-        .unwrap();
-    assert_eq!(streak(Utc::now()).await.unwrap(), 0);
-
-    let first = stall("dev", s).await;
-    assert_eq!(streak(first).await.unwrap(), 1);
-    let second = stall("dev", s).await;
+    verdict(s, "pass").await;
+    assert_eq!(stall("dev", s).await, 1);
+    assert_eq!(stall("dev", s).await, 2);
     // Another owner's rounds are theirs.
-    stall("someone", elsewhere).await;
-    let theirs = proposal(elsewhere).await;
-    db::start_review_round(&db, theirs, "aaa", None)
-        .await
-        .unwrap();
-    db::finish_review_round(&db, theirs, "pass", "Fine.", &json!([]), &json!([]))
-        .await
-        .unwrap();
-    assert_eq!(streak(second).await.unwrap(), 2);
-    // A third and a fourth kept before either is counted: each sees the streak it makes, so the third alerts.
-    let third = stall("dev", s).await;
-    let fourth = stall("dev", s).await;
-    assert_eq!(streak(third).await.unwrap(), 3);
+    assert_eq!(stall("someone", elsewhere).await, 1);
+    verdict(elsewhere, "pass").await;
+    // A third and a fourth at once: each counts the streak it makes, so one of them is the third.
+    let (a, b) = tokio::join!(tokio::spawn(stall("dev", s)), tokio::spawn(stall("dev", s)));
+    let mut made = [a.unwrap(), b.unwrap()];
+    made.sort();
+    assert_eq!(made, [3, 4]);
     // Counted only as far as asked.
-    stall("dev", s).await;
-    let sixth = stall("dev", s).await;
-    assert_eq!(streak(fourth).await.unwrap(), 4);
-    assert_eq!(streak(sixth).await.unwrap(), 4);
+    assert_eq!(stall("dev", s).await, 4);
 
     // A verdict breaks it.
-    let changes = proposal(s).await;
-    db::start_review_round(&db, changes, "aaa", None)
-        .await
-        .unwrap();
-    db::finish_review_round(&db, changes, "changes", "Fix.", &json!([]), &json!([]))
-        .await
-        .unwrap();
-    assert_eq!(streak(Utc::now()).await.unwrap(), 0);
-    assert_eq!(streak(third).await.unwrap(), 3);
+    verdict(s, "changes").await;
+    assert_eq!(stall("dev", s).await, 1);
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
@@ -4468,6 +4454,21 @@ async fn a_highlight_the_runtime_repeats_is_said_once_until_seen(db: PgPool) {
     );
     assert!(
         db::insert_highlight_once(&db, s, "Something else.")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Nor on another of the owner's sessions; another owner hears it themselves.
+    let mine = session(&db, "dev").await;
+    assert!(
+        db::insert_highlight_once(&db, mine, text)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let theirs = session(&db, "someone").await;
+    assert!(
+        db::insert_highlight_once(&db, theirs, text)
             .await
             .unwrap()
             .is_some()

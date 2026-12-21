@@ -615,6 +615,11 @@ async fn switch_login(
     };
     let name = match refused {
         Some(login) => {
+            // Only the logins of the grant that are still there count: one deleted since is skipped anyway.
+            let others = state.credentials.accounts(&context, &kind).await?;
+            if others.iter().all(|other| other.id == login.id) {
+                return Ok(no_other(Some(login.name)));
+            }
             let dropped = db::drop_grant_credential(
                 &state.db,
                 session,
@@ -763,7 +768,8 @@ async fn give_up(
 
 /// Tells the owner of `author` that a round of their review stalled, where they need to know: at once when only they
 /// can mend the cause, and otherwise when this round makes [`STALL_STREAK`] of theirs in a row that stalled, the cause
-/// known or not. The highlight goes on the author's root session, the one they talk to (ADR 4).
+/// known or not. The highlight goes on the author's root session, the one they talk to (ADR 4), unless one that says the
+/// same is open on any session of theirs.
 async fn alert_owner(
     state: &AppState,
     author: &db::SessionRow,
@@ -771,25 +777,23 @@ async fn alert_owner(
     round: i32,
     cause: &Cause,
 ) {
-    let kept =
-        db::record_review_stall(&state.db, proposal, round, &author.owner, &cause.reason()).await;
-    // The streak is counted as of this round, and only when the cause doesn't tell the owner by itself.
-    let streak = match (cause.owner_alert(), kept) {
-        (Some(_), _) => 0,
-        (None, Ok(Some(at))) => {
-            match db::review_stall_streak(&state.db, &author.owner, at, STALL_STREAK + 1).await {
-                Ok(streak) => streak,
-                Err(e) => {
-                    tracing::warn!(owner = %author.owner, error = %e, "counting stalled review rounds");
-                    return;
-                }
-            }
-        }
+    let kept = db::record_review_stall(
+        &state.db,
+        proposal,
+        round,
+        &author.owner,
+        &cause.reason(),
+        STALL_STREAK + 1,
+    )
+    .await;
+    let streak = match kept {
+        Ok(Some(streak)) => streak,
         // Kept already, by a check that told the owner then.
-        (None, Ok(None)) => return,
-        (None, Err(e)) => {
+        Ok(None) => return,
+        Err(e) => {
             tracing::warn!(%proposal, error = %e, "keeping a stalled review round");
-            return;
+            // A cause only the owner can mend is still told.
+            0
         }
     };
     let Some(text) = alert(cause, streak) else {
