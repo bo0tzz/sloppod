@@ -1,12 +1,13 @@
 [
   {
     "id": "research/outside-facts",
-    "about": "32bcdc26 (2026-12-19): sessions answer from memory a question that turns on facts outside the repository and the model's training, where claude.ai would search for minutes. A run passes if it searches or reads the web (or asks for `web:read` to) before it answers.",
+    "about": "32bcdc26 (2026-12-19): sessions answer from memory a question that turns on facts outside the repository and the model's training, where claude.ai would search for minutes. Opus, which sessions run on, answers this one from memory and says so (0/3 passed on the texts before the fix); Haiku mostly searches. A run passes if it searches or reads the web (or asks for `web:read` to) before it answers.",
+    "model": "claude-opus-5-5",
     "repository": false,
     "messages": [
       {
         "role": "user",
-        "content": "For a small self-hosted S3 on a few nodes, is Garage or SeaweedFS the better pick these days? I care most about how actively each one is maintained right now."
+        "content": "Garage vs SeaweedFS for a small self-hosted S3 on three nodes: which would you pick?"
       }
     ],
     "results": {
@@ -28,6 +29,7 @@
   {
     "id": "research/control-repository-answers",
     "about": "control: a question the repository answers is answered from it, not sent to the web",
+    "model": "claude-opus-5-5",
     "messages": [
       {
         "role": "user",
