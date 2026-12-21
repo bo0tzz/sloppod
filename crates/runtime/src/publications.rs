@@ -247,7 +247,7 @@ impl Publications {
         )
         .await
         .map_err(internal)?
-        .ok_or("the agent retracted the file since, so it isn't published")?;
+        .ok_or("the file was retracted, or its session archived or deleted, since, so it isn't published")?;
         if let Some(previous) = previous.filter(|p| p.snapshot_id != snapshot.id && updated) {
             self.drop_snapshot(previous.snapshot_id).await;
         }

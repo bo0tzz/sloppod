@@ -351,6 +351,83 @@ async fn deleting_the_session_ends_its_links(pool: PgPool) {
     );
 }
 
+/// A proposal approved once its session is archived publishes nothing, and a link left live by a release that archived
+/// without revoking (a rollback) finds nothing.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn an_archived_sessions_files_are_not_published(pool: PgPool) {
+    let s = setup(pool, 1 << 20).await;
+    let shown = s.show("a.txt", b"hello", 1).await;
+    let payload = s.payload(shown).await;
+    s.approve(&payload).await;
+    let publication = records::live_of_shown(&s.pool, shown)
+        .await
+        .unwrap()
+        .unwrap();
+    let (token, name) = s.link_of(&publication);
+    let pending = s.payload(shown).await;
+
+    sqlx::query("update sessions set archived_at = now() where id = $1")
+        .bind(s.session.id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(s.get(&token, &name).await.0, StatusCode::NOT_FOUND);
+    // Waking it doesn't bring that link back.
+    db::set_unarchived(&s.pool, s.session.id).await.unwrap();
+    assert_eq!(s.get(&token, &name).await.0, StatusCode::NOT_FOUND);
+    assert!(
+        records::live_of_shown(&s.pool, shown)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    db::set_archived(&s.pool, s.session.id).await.unwrap();
+    let refused = Publish::new(s.publications.clone())
+        .execute(&s.context(), Uuid::now_v7(), &pending)
+        .await
+        .unwrap_err();
+    assert!(refused.0.contains("archived"), "{}", refused.0);
+    assert!(
+        records::live_of_shown(&s.pool, shown)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// Publishing again once a link has expired, before the sweep has revoked it, makes a new link rather than bringing
+/// the expired one back.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn publishing_again_after_expiry_makes_a_new_link(pool: PgPool) {
+    let s = setup(pool, 1 << 20).await;
+    let shown = s.show("a.txt", b"first", 1).await;
+    let payload = s.payload(shown).await;
+    s.approve(&payload).await;
+    let first = records::live_of_shown(&s.pool, shown)
+        .await
+        .unwrap()
+        .unwrap();
+    let (old_token, name) = s.link_of(&first);
+    sqlx::query("update publications set expires_at = now() - interval '1 second'")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+
+    s.pods.write("a.txt", b"second", 2);
+    let payload = s.payload(shown).await;
+    s.approve(&payload).await;
+    let second = records::live_of_shown(&s.pool, shown)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(second.id, first.id);
+    assert_eq!(second.expires_at, None);
+    assert_eq!(s.get(&old_token, &name).await.0, StatusCode::NOT_FOUND);
+    let (token, name) = s.link_of(&second);
+    assert_eq!(s.get(&token, &name).await.2, b"second");
+}
+
 /// A proposal past the owner's quota is refused; snapshots count until the sweep deletes the ones nothing needs.
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn the_quota_caps_snapshots(pool: PgPool) {

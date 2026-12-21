@@ -123,14 +123,33 @@ pub struct New<'a> {
 }
 
 /// Publishes `snapshot` at the live link its shown file has, or at a new one; the publication, and whether it was
-/// already live. `None` once the shown file is retracted: the row is held until the publication is in, so a retraction
-/// meanwhile waits and revokes it.
+/// already live. `None` once the shown file is retracted or its session archived or deleted: the row and the session's
+/// lock are held until the publication is in, so a retraction, archive or deletion meanwhile waits and revokes it.
 pub async fn publish(
     db: &PgPool,
     snapshot: &Snapshot,
     new: New<'_>,
 ) -> sqlx::Result<Option<(Publication, bool)>> {
     let mut tx = db.begin().await?;
+    crate::db::lock_session_previews(&mut tx, snapshot.session_id).await?;
+    let session: Option<(Uuid,)> = sqlx::query_as(
+        "select id from sessions where id = $1 and deleted_at is null and archived_at is null",
+    )
+    .bind(snapshot.session_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if session.is_none() {
+        return Ok(None);
+    }
+    // A link past its expiry the sweep hasn't revoked yet ends here: publishing again makes a new link rather than
+    // bringing that one back. Expired by the clock now, after waiting for the locks, not when the transaction began.
+    sqlx::query(
+        "update publications set revoked_at = expires_at \
+         where shown_id = $1 and revoked_at is null and expires_at <= clock_timestamp()",
+    )
+    .bind(snapshot.shown_id)
+    .execute(&mut *tx)
+    .await?;
     let shown: Option<(Uuid,)> = sqlx::query_as(
         "select id from shown_files where id = $1 and retracted_at is null for share",
     )
@@ -199,11 +218,15 @@ pub async fn live_of_session(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<Pub
     .await
 }
 
-/// The publication a public link's token finds, while it's live and unexpired.
+/// The publication a public link's token finds, while it's live and unexpired, and its shown file and session are
+/// still there: a release without publications that retracts, archives or deletes them leaves the row live.
 pub async fn by_token(db: &PgPool, token_hash: &[u8]) -> sqlx::Result<Option<Publication>> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "select {COLUMNS} from publications where token_hash = $1 and revoked_at is null \
-         and (expires_at is null or expires_at > now())"
+        "select {COLUMNS} from publications p where token_hash = $1 and revoked_at is null \
+         and (expires_at is null or expires_at > now()) \
+         and exists (select 1 from sessions s where s.id = p.session_id \
+           and s.deleted_at is null and s.archived_at is null) \
+         and exists (select 1 from shown_files f where f.id = p.shown_id and f.retracted_at is null)"
     )))
     .bind(token_hash)
     .fetch_optional(db)
