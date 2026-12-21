@@ -9,8 +9,9 @@
   const lines = (c: { line: number; end_line?: number }) => (c.end_line ? `${c.line}–${c.end_line}` : `${c.line}`);
 </script>
 
-<!-- The changes the user asked for before (#52), and what the agent replied: open while the last one is unanswered. -->
-<details class="group rounded-xl border border-light-200" open={!requests.at(-1)?.answered_at} data-testid="change-requests">
+<!-- The changes the user asked for before Reject took line comments (#52), with what the agent replied, and the comments
+     rejections carried. Nothing waits on any of them now. -->
+<details class="group rounded-xl border border-light-200" data-testid="change-requests">
   <summary class="flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-sm font-medium">
     <Icon icon={mdiChevronRight} size="1.1rem" class="transition-transform group-open:rotate-90" aria-hidden />
     Changes you asked for ({requests.length})
@@ -43,8 +44,6 @@
             <Text size="tiny" color="muted">The agent's replies</Text>
             <p class="whitespace-pre-wrap" data-testid="change-request-replies">{request.replies}</p>
           </div>
-        {:else if !request.answered_at}
-          <Text size="tiny" color="muted">With the agent.</Text>
         {/if}
       </section>
     {/each}

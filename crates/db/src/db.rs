@@ -3519,44 +3519,6 @@ impl ChangeRequestRow {
 const CHANGE_REQUEST_COLUMNS: &str =
     "id, proposal_id, version, note, comments, requested_by, created_at, answered_at, replies";
 
-/// Sends a proposal waiting for the user back to its author with `note` and `comments` (#52): `changes_requested`,
-/// only while it's `pending` with `payload` (what the user commented on). `None` when it isn't any more.
-pub async fn request_changes(
-    db: &PgPool,
-    id: Uuid,
-    payload: &Value,
-    note: Option<&str>,
-    comments: &Value,
-    requested_by: &str,
-) -> sqlx::Result<Option<(ProposalRow, ChangeRequestRow)>> {
-    let mut tx = db.begin().await?;
-    let row: Option<ProposalRow> = sqlx::query_as(AssertSqlSafe(format!(
-        "update proposals set status = 'changes_requested' where id = $1 and status = 'pending' and payload = $2 \
-         returning {PROPOSAL_COLUMNS}"
-    )))
-    .bind(id)
-    .bind(payload)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let request: ChangeRequestRow = sqlx::query_as(AssertSqlSafe(format!(
-        "insert into change_requests (id, proposal_id, version, note, comments, requested_by) \
-         values ($1, $2, $3, $4, $5, $6) returning {CHANGE_REQUEST_COLUMNS}"
-    )))
-    .bind(Uuid::now_v7())
-    .bind(id)
-    .bind(proposal_version(payload))
-    .bind(note)
-    .bind(comments)
-    .bind(requested_by)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(Some((row, request)))
-}
-
 /// Rejects a proposal waiting for the user with `reason` and their line `comments`, only while it's `pending` with
 /// `payload` (what they commented on), and keeps the comments with it as a request already answered, so they're there to
 /// read whatever becomes of the notice. `None` when it isn't any more.
@@ -3598,7 +3560,8 @@ pub async fn reject_with_comments(
     Ok(Some(row))
 }
 
-/// A proposal's requests for changes by its user, first to last.
+/// What the user said on a proposal's lines: the comments rejections carried, and requests for changes from before
+/// Reject took them (#52); first to last.
 pub async fn change_requests(db: &PgPool, proposal: Uuid) -> sqlx::Result<Vec<ChangeRequestRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select {CHANGE_REQUEST_COLUMNS} from change_requests where proposal_id = $1 order by created_at, id"
@@ -3606,35 +3569,6 @@ pub async fn change_requests(db: &PgPool, proposal: Uuid) -> sqlx::Result<Vec<Ch
     .bind(proposal)
     .fetch_all(db)
     .await
-}
-
-/// The user's request for changes its author hasn't answered yet, if the proposal waits on one.
-pub async fn open_change_request(
-    db: &PgPool,
-    proposal: Uuid,
-) -> sqlx::Result<Option<ChangeRequestRow>> {
-    sqlx::query_as(AssertSqlSafe(format!(
-        "select {CHANGE_REQUEST_COLUMNS} from change_requests c where proposal_id = $1 and answered_at is null \
-         and exists (select 1 from proposals p where p.id = c.proposal_id and p.status = 'changes_requested') \
-         order by created_at desc, id desc limit 1"
-    )))
-    .bind(proposal)
-    .fetch_optional(db)
-    .await
-}
-
-/// Records that the author sent the proposal back after a request for changes, with their replies.
-pub async fn answer_change_request(
-    db: &PgPool,
-    id: Uuid,
-    replies: Option<&str>,
-) -> sqlx::Result<()> {
-    sqlx::query("update change_requests set answered_at = now(), replies = $2 where id = $1")
-        .bind(id)
-        .bind(replies)
-        .execute(db)
-        .await?;
-    Ok(())
 }
 
 /// Grants a session `grant` until `expires_at`, if it runs out; returns its id.

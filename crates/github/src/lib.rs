@@ -286,6 +286,20 @@ impl TokenScope {
     }
 }
 
+/// A workflow run, or one job of one, by its id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunRef {
+    Run(u64),
+    Job(u64),
+}
+
+/// Where a workflow run ran: its head branch, in `repo` (`owner/name`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunHead {
+    pub branch: String,
+    pub repo: String,
+}
+
 /// Repository names for a token's `repositories`, which are relative to the installation's account.
 fn repository_names<'a>(repos: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut names: Vec<String> = repos
@@ -927,6 +941,73 @@ impl GitHubApp {
         })
         .await?
         .with_context(|| format!("the GitHub App's installation on {repo} keeps disappearing"))
+    }
+
+    /// A session's token for re-running workflow runs' jobs on `repo`: that repository only, with `actions: write`.
+    /// `None` when the installation hasn't that permission, since asking for it would get the token refused.
+    pub async fn rerun_token(&self, repo: &str) -> anyhow::Result<Option<String>> {
+        if let Some(token) = self.user_token() {
+            return Ok(Some(token));
+        }
+        let installation = self.installation_for(repo).await?;
+        let writes = self
+            .installation_permissions(installation)
+            .await?
+            .is_some_and(|p| p.get("actions").is_some_and(|level| level == "write"));
+        if !writes {
+            return Ok(None);
+        }
+        self.mint_scoped(|| async move {
+            Ok(Some(TokenScope {
+                installation: self.installation_for(repo).await?,
+                repositories: Some(repository_names([repo])),
+                permissions: Some(BTreeMap::from([
+                    ("actions".to_owned(), "write".to_owned()),
+                    ("metadata".to_owned(), "read".to_owned()),
+                ])),
+            }))
+        })
+        .await
+    }
+
+    /// Where a workflow run of `repo` ran, or the run of one of its jobs: its head branch and the repository that
+    /// branch is in (a fork's, for a pull request from one). `None` when there's no such run or job.
+    pub async fn run_head(&self, repo: &str, run: RunRef) -> anyhow::Result<Option<RunHead>> {
+        let run = match run {
+            RunRef::Run(id) => id,
+            RunRef::Job(id) => {
+                let response = self
+                    .repo_get(
+                        repo,
+                        &format!("/actions/jobs/{id}"),
+                        "application/vnd.github+json",
+                    )
+                    .await?;
+                if response.status() == reqwest::StatusCode::NOT_FOUND {
+                    return Ok(None);
+                }
+                let job: Value = response.error_for_status()?.json().await?;
+                job["run_id"].as_u64().context("job without run_id")?
+            }
+        };
+        let response = self
+            .repo_get(
+                repo,
+                &format!("/actions/runs/{run}"),
+                "application/vnd.github+json",
+            )
+            .await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let run: Value = response.error_for_status()?.json().await?;
+        Ok(Some(RunHead {
+            branch: run["head_branch"].as_str().unwrap_or_default().to_owned(),
+            repo: run["head_repository"]["full_name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        }))
     }
 
     /// A token from any of the app's installations, for the runtime's reads that aren't tied to one repository. Fails
@@ -2485,6 +2566,12 @@ pub mod tests {
         pub more_private: usize,
         /// Commits on GitHub, each with its parents, which comparisons walk; any other commit isn't there.
         pub commits: Mutex<HashMap<String, Vec<String>>>,
+        /// Workflow runs of `o/r` by id: their head branch and the repository it's in.
+        pub runs: Mutex<HashMap<u64, (String, String)>>,
+        /// Jobs of `o/r` by id, with the run each is part of.
+        pub jobs: Mutex<HashMap<u64, u64>>,
+        /// The installations have `actions: write`.
+        pub actions: std::sync::atomic::AtomicBool,
     }
 
     impl Fake {
@@ -2818,14 +2905,41 @@ pub mod tests {
             ("o", "other") => OTHER,
             _ => return Err(StatusCode::NOT_FOUND),
         };
-        let permissions = json!({
+        let mut permissions = json!({
             "contents": "write",
             "issues": "write",
             "metadata": "read",
             "pull_requests": "write",
             "workflows": "write",
         });
+        if fake.actions.load(Ordering::SeqCst) {
+            permissions["actions"] = json!("write");
+        }
         Ok(Json(json!({"id": id, "permissions": permissions})))
+    }
+
+    async fn workflow_run(
+        State(fake): State<Arc<Fake>>,
+        Path((_, _, id)): Path<(String, String, u64)>,
+    ) -> Result<Json<Value>, StatusCode> {
+        let runs = fake.runs.lock().unwrap();
+        let (branch, repo) = runs.get(&id).ok_or(StatusCode::NOT_FOUND)?;
+        Ok(Json(
+            json!({"id": id, "head_branch": branch, "head_repository": {"full_name": repo}}),
+        ))
+    }
+
+    async fn workflow_job(
+        State(fake): State<Arc<Fake>>,
+        Path((_, _, id)): Path<(String, String, u64)>,
+    ) -> Result<Json<Value>, StatusCode> {
+        let run = *fake
+            .jobs
+            .lock()
+            .unwrap()
+            .get(&id)
+            .ok_or(StatusCode::NOT_FOUND)?;
+        Ok(Json(json!({"id": id, "run_id": run})))
     }
 
     async fn mint(
@@ -2872,6 +2986,8 @@ pub mod tests {
             .route("/repos/{owner}/{name}/commits/{*reference}", get(commit))
             .route("/repos/{owner}/{name}/issues/{number}", get(issue))
             .route("/repos/{owner}/{name}/compare/{*range}", get(compare))
+            .route("/repos/{owner}/{name}/actions/runs/{id}", get(workflow_run))
+            .route("/repos/{owner}/{name}/actions/jobs/{id}", get(workflow_job))
             .route("/graphql", post(graphql))
             .route("/user", get(user))
             .route("/app", get(app))

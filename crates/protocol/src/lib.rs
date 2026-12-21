@@ -1006,7 +1006,8 @@ pub mod api {
         pub finished_at: Option<String>,
     }
 
-    /// A user's request for changes to a proposal waiting for them (#52), which goes to its author.
+    /// Comments the user left on a proposal's lines: a rejection's, or a request for changes from before Reject carried
+    /// them (#52), which went to its author.
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct ChangeRequest {
         pub id: Uuid,

@@ -173,6 +173,8 @@
     return new LineComments(id, version);
   });
   const drafted = $derived(comments?.drafts.length ?? 0);
+  // Line comments go only with a rejection; approving drops them, so Reject takes the emphasis while there are some.
+  const commenting = $derived(drafted > 0 || !!comments?.composing);
   // The reviewer's findings on this version, at their lines: the last finished round's, if it reviewed this commit.
   $effect(() => {
     const lines = comments;
@@ -729,7 +731,7 @@
           {/if}
           <Button
             color="danger"
-            variant="outline"
+            variant={commenting ? 'filled' : 'outline'}
             shape="round"
             disabled={busy !== null}
             onclick={startRejecting}
@@ -744,10 +746,13 @@
           {/if}
           <Button
             color="success"
+            variant={commenting ? 'outline' : 'filled'}
             shape="round"
+            title={commenting ? 'Approving drops your line comments: they go only with Reject' : undefined}
             loading={busy === 'approve'}
             disabled={!detail || busy === 'reject' || (issues !== null && filing === 0) || (issueUpdates !== null && making === 0)}
             onclick={approve}
+            data-testid="proposal-approve"
           >
             {proposalSummary(shown, issues ? filing : issueUpdates ? making : undefined).approve}
           </Button>
