@@ -1846,6 +1846,19 @@ async fn a_busy_session_keeps_its_pod() {
 }
 
 #[tokio::test]
+async fn a_question_from_ask_user_doesnt_keep_the_pod() {
+    // The runtime keeps the question and its answer reaches the agent in the new pod, so a session waiting days on
+    // its user isn't held on an old image.
+    let h = Harness::ready().await;
+    let questions = json!([{"question": "Which backoff?", "options": [{"label": "Exponential"}, {"label": "Fixed"}]}]);
+    h.hub.ask(h.id, questions).await.unwrap();
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    assert_eq!(h.hub.busy(h.id).await, Some(false));
+    assert!(h.hub.replace_pod(h.id, || async { Ok(()) }).await.unwrap());
+    assert_eq!(h.hub.open_questions(h.id).await, 1);
+}
+
+#[tokio::test]
 async fn a_command_run_in_the_pod_gets_its_own_result() {
     let mut h = Harness::ready().await;
     let run = |input: &str| {

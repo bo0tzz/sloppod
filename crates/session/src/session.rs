@@ -3194,14 +3194,14 @@ impl Hub {
             .collect()
     }
 
-    /// Whether anything is going on in the session: a turn, messages waiting, a question or permission request the
-    /// user hasn't answered, or commands of the agent's still running. `None` when its supervisor doesn't say
-    /// what's running, so only the rest is known.
+    /// Whether anything is going on in the session: a turn, messages waiting, a permission request the agent is
+    /// blocked on, or commands of the agent's still running. `None` when its supervisor doesn't say what's running,
+    /// so only the rest is known. An open `ask_user` question isn't: the runtime keeps it, and its answer reaches the
+    /// agent in whichever pod it runs by then.
     pub async fn busy(&self, id: Uuid) -> Option<bool> {
         let live = self.live(id);
         let state = live.state.lock().await;
-        let busy =
-            state.turn_running || asks_for_agent(&state.queue) || !state.permissions.is_empty();
+        let busy = state.turn_running || asks_for_agent(&state.queue) || agent_blocked(&state);
         match live.running_commands() {
             _ if busy => Some(true),
             Some(running) => Some(running > 0),
@@ -7153,7 +7153,7 @@ impl Hub {
             let mut state = live.state.lock().await;
             let busy = state.turn_running
                 || asks_for_agent(&state.queue)
-                || !state.permissions.is_empty()
+                || agent_blocked(&state)
                 || live.running_commands().is_some_and(|running| running > 0)
                 || state.background.holds_park(Instant::now());
             let unsettled = settled
@@ -7563,6 +7563,14 @@ fn answer_outcome(result: &Result<Value, RpcError>) -> String {
         },
         Err(e) => format!("error {}: {}", e.code, e.message),
     }
+}
+
+/// Whether the agent waits on a permission request of its own, which goes with its connection.
+fn agent_blocked(state: &LiveState) -> bool {
+    state
+        .permissions
+        .values()
+        .any(|p| matches!(p.asker, Asker::Agent { .. }))
 }
 
 /// Removes the agent's permission requests, whose agent connection is gone: their ids and tool calls.

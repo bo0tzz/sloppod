@@ -1840,6 +1840,7 @@ async fn a_runs_pace_is_read_back_by_any_replica_while_it_goes(db: PgPool) {
     let read = pace::last(&db, run.id).await.unwrap().unwrap();
     assert_eq!(read, kept);
     assert_eq!(read.rate_by, Some("spend"));
+    assert_eq!((read.per_dollar, read.baseline), (Some(0.01), Some(0.02)));
     pace::load(&db).await.unwrap();
     assert!(
         pace::paces()
