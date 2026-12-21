@@ -1989,6 +1989,19 @@ test('the version says when the page is older than the runtime, and reloads on c
  * and error page (0 and 1), which the error page itself needs. */
 const ROUTE_CODE = /\/_app\/immutable\/nodes\/([2-9]|\d{2,})\.[^/]*\.js$/;
 
+/** Whether SvelteKit's error page was drawn in any document of the page, from now, however briefly. */
+async function errorPage(page: Page) {
+  const error = { shown: false };
+  await page.exposeFunction('errorPageShown', () => (error.shown = true));
+  await page.addInitScript(() => {
+    new MutationObserver(() => {
+      const shown = document.body?.textContent?.includes('Internal Error');
+      if (shown) (window as unknown as { errorPageShown: () => void }).errorPageShown();
+    }).observe(document, { childList: true, subtree: true, characterData: true });
+  });
+  return error;
+}
+
 /** How many times the page has been loaded in full, from now: a reload before the first load finished counts too. */
 function pageLoads(page: Page) {
   const loads = { count: 0 };
@@ -1999,13 +2012,15 @@ function pageLoads(page: Page) {
 }
 
 test('a page whose code a replica lacks reloads once rather than showing the error page', async ({ page }) => {
+  // The error page is never drawn, not even in the first document before it reloads.
+  const error = await errorPage(page);
   const loads = pageLoads(page);
   // The first load asks a replica of another build for the page's code (its preload and its import), which has none.
   await page.route(ROUTE_CODE, (route) => (loads.count === 1 ? route.fulfill({ status: 404 }) : route.continue()));
   await page.goto('/settings');
   await expect(page.getByTestId('settings-group-defaults-heading')).toBeVisible();
   await expect.poll(() => loads.count).toBe(2);
-  await expect(page.getByText('Internal Error')).toBeHidden();
+  expect(error.shown).toBe(false);
 });
 
 test('a navigation to a page whose code a replica lacks loads that page in full, once', async ({ page }) => {
@@ -2036,10 +2051,12 @@ test("SvelteKit's own entry missing on a replica reloads once too", async ({ pag
 
 test('code still missing after the reload shows the error rather than reloading again', async ({ page }) => {
   const loads = pageLoads(page);
+  const error = await errorPage(page);
   await page.route(ROUTE_CODE, (route) => route.fulfill({ status: 404 }));
   await page.goto('/settings');
   await expect(page.getByText('Internal Error')).toBeVisible();
   await expect.poll(() => loads.count).toBe(2);
+  expect(error.shown).toBe(true);
 });
 
 test('a message written while reconnecting is sent once the connection is back', async ({ page }) => {
