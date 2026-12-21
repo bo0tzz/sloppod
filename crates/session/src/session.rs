@@ -2856,7 +2856,6 @@ impl Hub {
 
     /// Tells the UIs here that a proposal changed, as another replica said it did.
     pub fn proposal_elsewhere(&self, proposal: &Proposal) {
-        self.touched_elsewhere(proposal.session_id);
         self.proposal_here(proposal);
     }
 

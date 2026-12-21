@@ -139,6 +139,7 @@ Why not the others:
 - **REST reads.** `Hub::session_api` adds live-only fields to a session's row: open permission requests and questions, the agent's commands, and `doing`. The owner writes them to Postgres instead, at most once a second, as the push to UIs already gathers them. So a read needs no hub. Questions are already stored.
 - **Pushes that aren't one session's updates go through Postgres `LISTEN/NOTIFY`.** These are sessions `touched` (the dashboard), quota and spend changes, webhook hints, grant changes for `/mcp` tool lists, lease claims, and changed proposals, highlights and secret requests for the UIs following their sessions.
   - Each replica holds one listening connection and feeds what it hears into the in-process channels it has now. Payloads are ids only.
+  - A changed proposal's notification carries its id. The receiving replicas read the proposal's row, then tell the UIs following its session there. The sending replica also signals the session as `touched`, so receiving the proposal doesn't touch it again.
   - A notification missed while the listener reconnects counts as "everything changed" for the replica's UIs, which then read again, as they do on reconnecting.
   - `work_session_moved` already works this way.
 - **The authorizer ([ADR 11](0011-enforcement-at-the-pod-boundary.md))** serves from every replica, unchanged in what it decides.
