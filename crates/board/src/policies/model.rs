@@ -10,11 +10,12 @@ use sloppod_base::capabilities::{Part, Provider, holds};
 
 const INFERENCE: &[&str] = &["/v1/messages", "/v1/messages/count_tokens"];
 
+/// The account's organization policy, which Claude Code reads at start even with nonessential traffic off. Some of its
+/// keys fail closed: without an answer, Claude Code leaves WebFetch out of the session's tools (ADR 11, 2026-12-21).
+const POLICY_LIMITS: &str = "/api/claude_code/policy_limits";
+
 /// Claude Code's own calls that go out even with nonessential traffic off, and that it gets past when refused (ADR 11).
-const TOLERATED: &[&str] = &[
-    "/api/claude_code/settings",
-    "/api/claude_code/policy_limits",
-];
+const TOLERATED: &[&str] = &["/api/claude_code/settings", POLICY_LIMITS];
 
 /// A model grant whose account was deleted: it isn't replaced by another behind the owner's back (ADR 29).
 const GONE: &str = "sloppod: the Claude account this session's model grant names was deleted; the user can switch the grant to another account in the session's grants list.\n";
@@ -32,6 +33,11 @@ impl ModelPolicy {
 
 pub(crate) fn is_inference(request: &HttpRequest) -> bool {
     request.method == "POST" && INFERENCE.contains(&request.path_only())
+}
+
+/// What the model policy sends on with the account's credential: inference, and the account's policy limits.
+fn is_allowed(request: &HttpRequest) -> bool {
+    is_inference(request) || (request.method == "GET" && request.path_only() == POLICY_LIMITS)
 }
 
 /// A refusal of `request`: one ADR 11 lists as tolerated is refused as expected, so it doesn't bury the refusals worth
@@ -61,7 +67,7 @@ impl RequestPolicy for ModelPolicy {
                 "sloppod: this session has no model access.\n".into(),
             ));
         }
-        if !is_inference(request) {
+        if !is_allowed(request) {
             return Ok(refuse(
                 request,
                 format!(
@@ -145,10 +151,20 @@ mod tests {
         };
         let with_model = session(vec![Grant::new("model", serde_json::json!({}))]);
         let without = session(Vec::new());
+        let decision = policy
+            .decide(
+                &without,
+                &request("GET", "/api/claude_code/policy_limits?x=1"),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(decision, Decision::Deny { expected: true, .. }),
+            "{decision:?}"
+        );
         for context in [&with_model, &without] {
             for (method, path, expected) in [
                 ("GET", "/api/claude_code/settings", true),
-                ("GET", "/api/claude_code/policy_limits?x=1", true),
                 ("POST", "/api/claude_code/settings", false),
                 ("GET", "/api/claude_cli/bootstrap", false),
                 ("POST", "/api/event_logging/v2/batch", false),
@@ -208,6 +224,15 @@ mod tests {
                 Vec::new()
             )
         );
+        // The account's own policy limits, without which Claude Code leaves WebFetch out (ADR 11, 2026-12-21).
+        let decision = policy
+            .decide(
+                &session,
+                &request("GET", "/api/claude_code/policy_limits?b=1"),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(decision, Decision::Allow { .. }), "{decision:?}");
         credentials.delete("dev", work).await.unwrap();
         let decision = policy
             .decide(&session, &request("POST", "/v1/messages"))

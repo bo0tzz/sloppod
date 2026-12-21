@@ -59,7 +59,8 @@ pub fn session_prompt(context: &AgentContext, subagents: bool, memory: bool) -> 
         );
     }
     prompt.push_str("\n# Your environment\n");
-    prompt.push_str(&environment(context, acts));
+    // Claude Code is the agent with subagents, and the one with WebFetch.
+    prompt.push_str(&environment(context, acts, subagents));
     prompt.push_str(if acts { MESSAGES } else { REVIEW_MESSAGES });
     if let SessionRole::SubSession { parent } = role {
         prompt.push_str(&format!(
@@ -146,7 +147,7 @@ fn named_branches(session: &sloppod_contracts::SessionContext, repo: &str) -> St
 }
 
 /// Where the agent works and what it can reach.
-fn environment(context: &AgentContext, acts: bool) -> String {
+fn environment(context: &AgentContext, acts: bool, web_fetch: bool) -> String {
     let session = &context.session;
     let dir = &context.repo_dir;
     let repo = context.repo.as_deref();
@@ -217,13 +218,21 @@ fn environment(context: &AgentContext, acts: bool) -> String {
             workdir = context.workdir
         ));
     }
-    lines.push_str(&format!(
+    lines.push_str(
         "- Network access is limited to what this session is granted; the `list_grants` tool lists it. Other hosts \
          don't resolve, so a DNS lookup failure (e.g. `EAI_FAIL`, `ENOTFOUND`) means the host is blocked, not down; \
          don't retry it. A link the user sends you can be fetched for a day though its host isn't granted: a `GET` \
-         of exactly that `https` URL (or its `.md` version), as you would any other (`curl`, WebFetch). Credentials \
-         are attached outside the pod, so the tokens you see in the environment are placeholders; don't try to use \
-         or replace them.\n\
+         of exactly that `https` URL (or its `.md` version)",
+    );
+    lines.push_str(if web_fetch {
+        ". Read a web page with WebFetch rather than `curl` or what you remember: with `web:read` it reaches any \
+         public host, and without it such a link."
+    } else {
+        ", as you would any other (`curl`)."
+    });
+    lines.push_str(&format!(
+        " Credentials are attached outside the pod, so the tokens you see in the environment are placeholders; \
+         don't try to use or replace them.\n\
          - Install tools through mise (`mise use`, `mise install`, `mise exec`) rather than apt or curl-to-shell.\n\
          - `{}/{RUNTIME_INFO}` says which sloppod runtime build your pod is connected to; it's rewritten whenever \
          the pod reconnects, e.g. after a deploy. Your session image only changes when your pod is recreated.\n",
@@ -646,6 +655,9 @@ impl AgentAdapter for ClaudeCode {
                 // The authorizer only lets pushes through to the session's own branches, so force pushes there
                 // are the agent's call; without this, auto mode blocks them as destructive.
                 "permissions": {"allow": ["Bash(git push:*)"]},
+                // WebFetch would first send each hostname to api.anthropic.com, which the model policy refuses;
+                // web:read's rule, at the pod's proxy, is what decides which pages it reads.
+                "skipWebFetchPreflight": true,
                 "autoMode": {"environment": auto_mode_environment(context)},
                 // Refuses a few shell commands that go wrong unnoticed, saying what to do instead (#339).
                 "hooks": {"PreToolUse": [{
