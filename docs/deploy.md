@@ -369,7 +369,9 @@ One whose row was forgotten writes it again as no such target, and becomes one a
 Its supervisor is sent there first (`Redirect`): it stops reading the agent and ends the link, so what it sent before is recorded by the old owner, and what the agent says after waits for the new one.
 The old owner sends nothing on the link after the `Redirect`.
 A queued message it would have sent as the next turn goes back to the queue, and the new owner sends it once its link is up.
-A command run in the pod then fails at once, as on a link that went, and a Stop made then doesn't reach the agent: the turn carries on at the new owner.
+A Stop or a command run in the pod that the link refuses then waits for the lease to move (up to 15 seconds), and goes to the new owner, on whichever replica it was made.
+A command already sent to the pod isn't sent again: it fails as on a link that went.
+The new owner holds such a command, up to 10 seconds, until its link has taken over the agent; a Stop made before then cancels the turn it takes over (up to 15 seconds after the Stop).
 A permission answer doesn't reach the agent, whose supervisor still has the request waiting: the new owner asks it again.
 Once the link's handler has finished with it (or after 5 seconds, when the replica drops it; a handler still busy 2 seconds after that keeps the session), and a turn or steer answered on it has stored what that settled, the session's lease moves in one statement (a session where that takes over 3 seconds stays).
 The new owner's link waits up to 10 seconds for that lease rather than taking the session over, and is refused, to try again, if the old owner still has it by then.
@@ -610,10 +612,11 @@ A tool upstream won't lock is refused on its own, without the rest of the sessio
 It takes aqua, `github:`, packslip (for projects on GitHub) and core tools (node, rust and the like) without tool options.
 Sessions mount the store read-only.
 At start, a session on a repository with a `mise.lock` asks the installer for the repository's tools instead of installing them into its own volume, and mise runs them from the store (`MISE_SHARED_INSTALL_DIRS`).
-A session that was served every tool keeps that answer on its volume, and when it starts again (a wake) with the same request, and the store still records each of those tools as installed, it uses them without asking again.
-So a wake doesn't wait on the installer when the tools haven't changed, and an asset upstream replaces under the same version reaches a session that already had the tool only once its request changes.
+A session keeps an answer with no tool refused for cause on its volume, and when it starts again (a wake) with the same request, and the store still records each tool it served as installed, it goes on from that answer without asking again.
+So a wake doesn't wait on the installer when the tools haven't changed, and a session that already had a tool keeps its build until its request changes, even if upstream has since replaced that version's asset.
 A store entry the installer refuses because upstream has since replaced it is left out of the session's view of the store, so the old build doesn't run.
-A tool the installer refuses (one it doesn't take, a lock that disagrees with upstream, a failed download) isn't installed into the session's volume either: the session starts without it, and its status says why, per tool.
+A tool the store doesn't take (an `npm:`, `cargo:`, `go:` or `pipx:` tool, one with tool options) installs into the session's own volume instead, only at its locked version and verified against the lockfile, as without the store; the store's build of such a tool without its options is left out of the session's view.
+A tool the installer refuses for cause (a lock that disagrees with upstream, a store entry upstream has replaced, a failed download) isn't installed into the session's volume: the session starts without it, and its status says why, per tool.
 Tools the agent adds later, and versions the store lacks, install into the session's own volume as before.
 Rust toolchains in the store are linked into each session's own `RUSTUP_HOME`, so a toolchain the store lacks still installs there.
 Without the store, sessions install their locked tools into their own volume.

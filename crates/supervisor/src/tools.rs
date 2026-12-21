@@ -1,7 +1,8 @@
 //! A session's tools from the tool store (ADR 12): the store is mounted read-only, mise finds its versions through
 //! `MISE_SHARED_INSTALL_DIRS`, and at start the supervisor asks the runtime's installer for the repository's locked
-//! tools rather than installing them into the session's volume. Tools the installer refuses aren't installed at all:
-//! the session is told why, per tool.
+//! tools rather than installing them into the session's volume. Tools the store doesn't take by design (other backends,
+//! tool options) install into the session's own volume instead, locked and verified; tools refused for cause aren't
+//! installed at all, and the session is told why, per tool.
 //!
 //! Rust can't use the store's `RUSTUP_HOME` as it is: rustup writes into it even for a toolchain it has. So the session
 //! has its own `RUSTUP_HOME` with links to the store's toolchains, and its own `CARGO_HOME` (at the path the installer
@@ -261,30 +262,68 @@ fn tool_versions(file: &str) -> toml::Table {
     tools
 }
 
+/// How mise is given `outcome`'s tool on the command line: `tool@version`, or the tool alone (the versions its config
+/// names) when the outcome has no version.
+pub fn spec(outcome: &ToolOutcome) -> String {
+    match &outcome.version {
+        Some(version) => format!("{}@{version}", outcome.tool),
+        None => outcome.tool.clone(),
+    }
+}
+
+/// The tools the store doesn't take by design (`Refusal::Unsupported`: other backends, tool options), which install
+/// into the session's own volume instead, as [`spec`]s, each once. Tools refused for cause aren't among them: most
+/// would fail there too, and a broken store should show (ADR 12).
+pub fn local_installs(tools: &[ToolOutcome]) -> Vec<String> {
+    let mut specs = Vec::new();
+    for outcome in tools {
+        if let ToolResult::Refused {
+            reason: Refusal::Unsupported,
+            ..
+        } = outcome.result
+        {
+            let spec = spec(outcome);
+            if !specs.contains(&spec) {
+                specs.push(spec);
+            }
+        }
+    }
+    specs
+}
+
 /// What the session is told of an answer: nothing when every tool is there, else why each that isn't, isn't.
-pub fn report(tools: &[ToolOutcome], error: Option<&str>) -> Option<String> {
+/// `local_failures` are the [`local_installs`] that failed, by spec, with why; the others installed.
+pub fn report(
+    tools: &[ToolOutcome],
+    error: Option<&str>,
+    local_failures: &HashMap<String, String>,
+) -> Option<String> {
     if let Some(error) = error {
         return Some(format!(
             "the tool store didn't install the repository's tools, so the session starts without them: {error}"
         ));
     }
-    let refused: Vec<_> = tools
-        .iter()
-        .filter_map(|outcome| match &outcome.result {
-            ToolResult::Refused { reason, detail } => {
-                let tool = match &outcome.version {
-                    Some(version) => format!("{}@{version}", outcome.tool),
-                    None => outcome.tool.clone(),
-                };
-                Some(format!("{tool}: {} ({detail})", reason_text(*reason)))
-            }
-            ToolResult::Installed | ToolResult::InStore => None,
-        })
-        .collect();
-    (!refused.is_empty()).then(|| {
+    let mut missing: Vec<String> = Vec::new();
+    for outcome in tools {
+        let ToolResult::Refused { reason, detail } = &outcome.result else {
+            continue;
+        };
+        let spec = spec(outcome);
+        let line = match reason {
+            Refusal::Unsupported => match local_failures.get(&spec) {
+                Some(e) => format!("{spec}: installing it into the session's volume failed: {e}"),
+                None => continue,
+            },
+            _ => format!("{spec}: {} ({detail})", reason_text(*reason)),
+        };
+        if !missing.contains(&line) {
+            missing.push(line);
+        }
+    }
+    (!missing.is_empty()).then(|| {
         format!(
-            "the tool store refused some of the repository's tools, so the session starts without them: {}",
-            refused.join("; ")
+            "some of the repository's tools weren't installed, so the session starts without them: {}",
+            missing.join("; ")
         )
     })
 }
@@ -741,7 +780,8 @@ mod tests {
                 result: ToolResult::Installed,
             },
         ];
-        assert_eq!(report(&tools, None), None);
+        let none = HashMap::new();
+        assert_eq!(report(&tools, None, &none), None);
 
         let mut refused = tools.clone();
         refused.push(ToolOutcome::refused(
@@ -756,16 +796,74 @@ mod tests {
             Refusal::Unsupported,
             "npm tools aren't in the store",
         ));
+        refused.push(ToolOutcome::refused(
+            "github:kubevirt/kubevirt",
+            Some("1.10.0"),
+            Refusal::Unsupported,
+            "it has tool options",
+        ));
+        // The store doesn't take npm:prettier or kubevirt; they installed into the session's volume.
         assert_eq!(
-            report(&refused, None).unwrap(),
-            "the tool store refused some of the repository's tools, so the session starts without them: \
+            report(&refused, None, &none).unwrap(),
+            "some of the repository's tools weren't installed, so the session starts without them: \
              github:cli/cli@2.62.0: its lock disagrees with upstream (checksum: the session's lock has sha256:a, \
-             upstream sha256:b); npm:prettier: the store doesn't take it (npm tools aren't in the store)"
+             upstream sha256:b)"
         );
+        let failed = HashMap::from([(
+            "github:kubevirt/kubevirt@1.10.0".to_owned(),
+            "mise install failed: no lock entry".to_owned(),
+        )]);
         assert_eq!(
-            report(&[], Some("the tool installer gave no answer")).unwrap(),
+            report(&refused, None, &failed).unwrap(),
+            "some of the repository's tools weren't installed, so the session starts without them: \
+             github:cli/cli@2.62.0: its lock disagrees with upstream (checksum: the session's lock has sha256:a, \
+             upstream sha256:b); github:kubevirt/kubevirt@1.10.0: installing it into the session's volume failed: \
+             mise install failed: no lock entry"
+        );
+        assert_eq!(report(&refused[3..], None, &none), None);
+        assert_eq!(
+            report(&[], Some("the tool installer gave no answer"), &none).unwrap(),
             "the tool store didn't install the repository's tools, so the session starts without them: the tool \
              installer gave no answer"
+        );
+    }
+
+    #[test]
+    fn only_tools_the_store_doesnt_take_install_into_the_sessions_volume() {
+        let refused = |tool: &str, version: Option<&str>, reason| {
+            ToolOutcome::refused(tool, version, reason, "why")
+        };
+        let tools = vec![
+            ToolOutcome {
+                tool: "node".into(),
+                version: Some("26.15.0".into()),
+                result: ToolResult::InStore,
+            },
+            ToolOutcome {
+                tool: "jq".into(),
+                version: Some("1.7.1".into()),
+                result: ToolResult::Installed,
+            },
+            refused("npm:prettier", None, Refusal::Unsupported),
+            refused(
+                "github:kubevirt/kubevirt",
+                Some("1.10.0"),
+                Refusal::Unsupported,
+            ),
+            refused("rust", Some("1.90.0"), Refusal::Unsupported),
+            refused("rust", Some("1.90.0"), Refusal::Unsupported),
+            refused("ripgrep", None, Refusal::NotLocked),
+            refused("github:cli/cli", Some("2.62.0"), Refusal::LockDisagrees),
+            refused("gh", Some("2.62.0"), Refusal::StoreDiffers),
+            refused("fd", Some("10.2.0"), Refusal::Failed),
+        ];
+        assert_eq!(
+            local_installs(&tools),
+            [
+                "npm:prettier",
+                "github:kubevirt/kubevirt@1.10.0",
+                "rust@1.90.0"
+            ]
         );
     }
 
@@ -870,7 +968,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_the_store_doesnt_take_is_kept_as_refused_without_a_record() {
+    fn a_tool_the_store_doesnt_take_is_kept_and_still_installs_into_the_volume() {
         let root = scratch();
         let (home, store) = (root.join("home"), store_with_jq(&root, "1.7.1"));
         let request = jq_request("1.7.1");
@@ -886,9 +984,10 @@ mod tests {
         keep(&home, &request, &tools, None);
         let again = kept(&home, &store, &request).expect("kept");
         assert_eq!(again, tools);
-        assert!(
-            report(&again, None).is_some(),
-            "the wake still says it's missing"
+        assert_eq!(
+            local_installs(&again),
+            ["npm:prettier@3.0.0"],
+            "the wake still installs it into the volume"
         );
     }
 }

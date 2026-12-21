@@ -142,11 +142,13 @@ async fn run_at_owner(
                 return ran.map_err(anyhow::Error::msg);
             }
             Ok(None) => {
-                if let Some(agent) = state.hub.agent(session).await {
-                    return agent
-                        .run(command, env, prompt.to_owned(), RUN_TIMEOUT)
+                // One refused unsent, as this replica hands the session off, is tried again at the next owner.
+                if let Some(agent) = state.hub.agent(session).await
+                    && let Ok(ran) = agent
+                        .try_run(command.clone(), env.clone(), prompt.to_owned(), RUN_TIMEOUT)
                         .await
-                        .map_err(anyhow::Error::msg);
+                {
+                    return ran.map_err(anyhow::Error::msg);
                 }
             }
             Err(e) if e.is_no_agent() => {}
