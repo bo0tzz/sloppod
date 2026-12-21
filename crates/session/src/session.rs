@@ -1153,6 +1153,11 @@ pub type Waker = Arc<
 /// Called when a turn the hub sent ends well, e.g. to check what it ended on (ADR 26).
 pub type TurnEnded = Arc<dyn Fn(Uuid) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+/// Called with the error of each turn the hub sent that failed, e.g. to keep that the model's provider refused the
+/// account it was sent with.
+pub type TurnFailed =
+    Arc<dyn Fn(Uuid, String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 /// Called with each `usage_update` an agent sends, e.g. to keep the rate limits it reports (#140).
 pub type UsageSeen =
     Arc<dyn Fn(Uuid, Value) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
@@ -1257,6 +1262,7 @@ pub struct Hub {
     /// The proposal kinds, for the summary each proposal goes out with.
     proposal_kinds: StdMutex<Option<crate::proposal_kinds::ProposalKinds>>,
     turn_ended: StdMutex<Option<TurnEnded>>,
+    turn_failed: StdMutex<Option<TurnFailed>>,
     usage_seen: StdMutex<Option<UsageSeen>>,
     /// How long a turn may stay silent after its last model call before the hub cancels it (#633); `None` never does.
     settle_silent_after: StdMutex<Option<std::time::Duration>>,
@@ -1402,6 +1408,7 @@ impl Hub {
             waker: StdMutex::default(),
             proposal_kinds: StdMutex::default(),
             turn_ended: StdMutex::default(),
+            turn_failed: StdMutex::default(),
             usage_seen: StdMutex::default(),
             settle_silent_after: StdMutex::default(),
             force_settled: StdMutex::default(),
@@ -1581,6 +1588,10 @@ impl Hub {
 
     pub fn set_turn_ended(&self, turn_ended: TurnEnded) {
         *self.turn_ended.lock().unwrap() = Some(turn_ended);
+    }
+
+    pub fn set_turn_failed(&self, turn_failed: TurnFailed) {
+        *self.turn_failed.lock().unwrap() = Some(turn_failed);
     }
 
     pub fn set_usage_seen(&self, usage_seen: UsageSeen) {
@@ -6632,10 +6643,14 @@ impl Hub {
             TurnEnd::Ended | TurnEnd::Limited => None,
         };
         if let Some((severity, title, description)) = marker {
-            if let TurnEnd::Failed(error) = &end
-                && let Err(e) = self.store.record_failure(id, title, Some(error)).await
-            {
-                tracing::warn!(session = %id, error = %e, "keeping the session's failure");
+            if let TurnEnd::Failed(error) = &end {
+                if let Err(e) = self.store.record_failure(id, title, Some(error)).await {
+                    tracing::warn!(session = %id, error = %e, "keeping the session's failure");
+                }
+                let turn_failed = self.turn_failed.lock().unwrap().clone();
+                if let Some(turn_failed) = turn_failed {
+                    tokio::spawn(turn_failed(id, error.clone()));
+                }
             }
             self.record(
                 id,

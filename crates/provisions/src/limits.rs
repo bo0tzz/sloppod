@@ -21,6 +21,101 @@ async fn of_session(state: &AppState, session: Uuid) -> Option<(String, SessionC
     Some((kind, row.context()))
 }
 
+/// After a session's turn failed at `at`: when the error is the model's provider refusing the account the session sent
+/// ([`crate::credentials::is_refusal`]), the account attached to its requests then is kept as refused, and none if
+/// that isn't known. An endpoint's model's errors aren't about the owner's accounts (#461).
+pub async fn turn_failed(state: &AppState, session: Uuid, error: &str, at: DateTime<Utc>) {
+    if !crate::credentials::is_refusal(error) {
+        return;
+    }
+    let row = match db::get_session(&state.db, session).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(%session, error = %e, "finding the account a failed turn used");
+            return;
+        }
+    };
+    if crate::endpoint::EndpointModel::parse(row.model.as_deref().unwrap_or_default()).is_some() {
+        return;
+    }
+    let Some(kind) = state.agents.get(&row.agent).map(|a| a.credential().kind) else {
+        return;
+    };
+    let attached = match state
+        .credentials
+        .attached_as_of(&session.to_string(), &kind, at)
+        .await
+    {
+        Ok(Some(attached)) => attached,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(%session, error = %e, "finding the account a failed turn used");
+            return;
+        }
+    };
+    match state
+        .credentials
+        .owned(&row.owner, &kind, &attached.to_string())
+        .await
+    {
+        // Given a new secret around then: the refusal may be the old one's.
+        Ok(Some(used)) if crate::credentials::replaced_since(&used, at) => {}
+        Ok(Some(used)) => {
+            state
+                .credentials
+                .keep_standing(used.id, &used.secret, Some(error))
+                .await
+        }
+        Ok(None) => {}
+        Err(e) => tracing::warn!(%session, error = %e, "finding the account a failed turn used"),
+    }
+}
+
+/// A line for each account the session's agent would use that its provider refuses ([`crate::credentials::rejected`]),
+/// for the session's start and `list_grants`: turns on it fail until the owner mends it.
+pub async fn refused_accounts(state: &AppState, session: &db::SessionRow) -> Vec<String> {
+    if crate::endpoint::EndpointModel::parse(session.model.as_deref().unwrap_or_default()).is_some()
+    {
+        return Vec::new();
+    }
+    let Some(kind) = state
+        .agents
+        .get(&session.agent)
+        .map(|a| a.credential().kind)
+    else {
+        return Vec::new();
+    };
+    let accounts = match state.credentials.accounts(&session.context(), &kind).await {
+        Ok(accounts) => accounts,
+        Err(e) => {
+            tracing::warn!(session = %session.id, error = %e, "listing a session's accounts");
+            return Vec::new();
+        }
+    };
+    accounts
+        .iter()
+        .filter_map(|account| {
+            let refused = crate::credentials::rejected(account)?;
+            Some(format!(
+                "The {} {} was refused by its provider at {} ({}): requests with it fail until the owner signs in again \
+                 and replaces its secret in sloppod's Settings, or puts another account first on this session's grant.",
+                noun(&kind),
+                account.name,
+                refused.at,
+                refused.reason
+            ))
+        })
+        .collect()
+}
+
+fn noun(kind: &str) -> &'static str {
+    match kind {
+        CHATGPT => "ChatGPT login",
+        _ => "Claude account",
+    }
+}
+
 /// How long the limit of a session's accounts lasts.
 #[derive(Debug, PartialEq)]
 pub enum Lasts {
@@ -74,13 +169,11 @@ async fn wait_for(
 
 /// The notice a session that moved to another account carries on with.
 fn fallback_notice(kind: &str, from: &CredentialRow, to: &CredentialRow) -> String {
-    let noun = match kind {
-        CHATGPT => "ChatGPT login",
-        _ => "Claude account",
-    };
     format!(
-        "sloppod: this session's {noun} {} hit its usage limit; carrying on with {}. Carry on where you left off.",
-        from.name, to.name
+        "sloppod: this session's {} {} hit its usage limit; carrying on with {}. Carry on where you left off.",
+        noun(kind),
+        from.name,
+        to.name
     )
 }
 

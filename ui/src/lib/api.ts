@@ -849,6 +849,8 @@ export type Dashboard = {
   runs: { id: string; graph_id: string; graph: string; started_at: string; stopped_at: string; stop_reason: string | null; digest: boolean }[];
   /** The user's sign-ins to MCP servers that have lapsed (ADR 21), until they sign in again or delete them. */
   sign_ins?: LapsedSignIn[];
+  /** The user's credentials whose provider refuses them. */
+  rejected?: Credential[];
   /** The run it's anchored on, with `?run=`. */
   run?: DashboardRun;
 };
@@ -1005,6 +1007,8 @@ export type Credential = {
   config: Record<string, unknown>;
   default: boolean;
   created_at: string;
+  /** When its provider first refused it since it last worked, and what was said: it needs signing in again. */
+  rejected?: { at: string; reason: string };
 };
 
 /** What the runtime learned of a GitHub token when it was added, or last read it again. */
@@ -1455,6 +1459,8 @@ export const api = {
   makeDefaultCredential: (id: string) => call<Credential>('POST', `/credentials/${encodeURIComponent(id)}/default`, {}),
   deleteCredential: (id: string) => call<void>('DELETE', `/credentials/${encodeURIComponent(id)}`),
   /** Reads again from GitHub what one of the user's GitHub tokens reaches, keeping the credential. */
+  replaceCredentialSecret: (id: string, secret: string) =>
+    call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/secret`, { secret }),
   refreshCredential: (id: string) => call<Credential>('POST', `/credentials/${encodeURIComponent(id)}/refresh`, {}),
   setWebhookSecret: (id: string, secret: string | null) =>
     call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/webhook-secret`, { secret }),
