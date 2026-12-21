@@ -338,32 +338,58 @@ fn answer_path(home: &Path) -> PathBuf {
 struct KeptAnswer {
     request: InstallRequest,
     tools: Vec<ToolOutcome>,
+    /// The runtime's build that gave it, when it refused a tool as not taken: which tools the store takes changes with
+    /// the runtime, so such an answer holds only under that build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    build: Option<String>,
 }
 
-/// Whether the same request would get the same answer: every tool served from the store, or refused as one the store
-/// doesn't take, which depends on the request alone. Any other refusal may go another way when asked again.
+fn not_taken(outcome: &ToolOutcome) -> bool {
+    matches!(
+        outcome.result,
+        ToolResult::Refused {
+            reason: Refusal::Unsupported,
+            ..
+        }
+    )
+}
+
+/// Whether the same request would get the same answer from the same runtime: every tool served from the store, or
+/// refused as one the store doesn't take, which depends on the request and the runtime's rules alone. Any other refusal
+/// may go another way when asked again.
 fn settled(tools: &[ToolOutcome]) -> bool {
-    tools.iter().all(|t| {
-        matches!(
-            t.result,
-            ToolResult::Installed
-                | ToolResult::InStore
-                | ToolResult::Refused {
-                    reason: Refusal::Unsupported,
-                    ..
-                }
-        )
-    })
+    tools
+        .iter()
+        .all(|t| not_taken(t) || matches!(t.result, ToolResult::Installed | ToolResult::InStore))
 }
 
-/// Keeps the answer to `request` on the session's volume when it's [`settled`], so a wake with the same request needn't
-/// ask again ([`kept`]); otherwise forgets any kept one, so the next start asks.
-pub fn keep(home: &Path, request: &InstallRequest, tools: &[ToolOutcome], error: Option<&str>) {
+/// The build a kept answer with `tools` is bound to, under the runtime's `build`: none when it refused nothing as not
+/// taken. `Err` when it has to be bound to one and there's none to bind it to.
+fn bound_to(tools: &[ToolOutcome], build: Option<&str>) -> Result<Option<String>, ()> {
+    if !tools.iter().any(not_taken) {
+        return Ok(None);
+    }
+    build.map(|b| Some(b.to_owned())).ok_or(())
+}
+
+/// Keeps the answer the runtime of build `build` gave to `request` on the session's volume when it's [`settled`], so a
+/// wake with the same request needn't ask again ([`kept`]); otherwise forgets any kept one, so the next start asks.
+pub fn keep(
+    home: &Path,
+    request: &InstallRequest,
+    build: Option<&str>,
+    tools: &[ToolOutcome],
+    error: Option<&str>,
+) {
     let path = answer_path(home);
-    let kept = (error.is_none() && settled(tools)).then(|| KeptAnswer {
-        request: request.clone(),
-        tools: tools.to_vec(),
-    });
+    let kept = match bound_to(tools, build) {
+        Ok(build) if error.is_none() && settled(tools) => Some(KeptAnswer {
+            request: request.clone(),
+            tools: tools.to_vec(),
+            build,
+        }),
+        _ => None,
+    };
     let written = match kept {
         Some(kept) => serde_json::to_vec(&kept)
             .map_err(anyhow::Error::from)
@@ -384,13 +410,21 @@ pub fn keep(home: &Path, request: &InstallRequest, tools: &[ToolOutcome], error:
     }
 }
 
-/// The answer an earlier start was given to this same `request`, when it was [`settled`] and the store at `store` still
-/// records each tool it served as installed. A wake then needn't wait on the runtime, nor on its installer when the
-/// installer's kept locks have aged (ADR 12, 2026-12-21): the session keeps the tools it was served, which the store
-/// never removes or replaces.
-pub fn kept(home: &Path, store: &Path, request: &InstallRequest) -> Option<Vec<ToolOutcome>> {
+/// The answer an earlier start was given to this same `request`, when it was [`settled`], it refused nothing as not
+/// taken or the runtime is still of the build that gave it (`build`), and the store at `store` still records each tool
+/// it served as installed. A wake then needn't wait on the runtime, nor on its installer when the installer's kept locks
+/// have aged (ADR 12, 2026-12-21): the session keeps the tools it was served, which the store never removes or replaces.
+pub fn kept(
+    home: &Path,
+    store: &Path,
+    request: &InstallRequest,
+    build: Option<&str>,
+) -> Option<Vec<ToolOutcome>> {
     let kept: KeptAnswer = serde_json::from_slice(&std::fs::read(answer_path(home)).ok()?).ok()?;
-    if &kept.request != request || !settled(&kept.tools) {
+    if &kept.request != request
+        || !settled(&kept.tools)
+        || bound_to(&kept.tools, build).ok()? != kept.build
+    {
         return None;
     }
     let entries =
@@ -925,20 +959,30 @@ mod tests {
         let root = scratch();
         let (home, store) = (root.join("home"), store_with_jq(&root, "1.7.1"));
         let request = jq_request("1.7.1");
-        assert_eq!(kept(&home, &store, &request), None, "nothing kept yet");
-
-        keep(&home, &request, &jq("1.7.1", ToolResult::InStore), None);
         assert_eq!(
-            kept(&home, &store, &request),
+            kept(&home, &store, &request, Some("1")),
+            None,
+            "nothing kept yet"
+        );
+
+        keep(
+            &home,
+            &request,
+            Some("1"),
+            &jq("1.7.1", ToolResult::InStore),
+            None,
+        );
+        assert_eq!(
+            kept(&home, &store, &request, Some("1")),
             Some(jq("1.7.1", ToolResult::InStore))
         );
         assert_eq!(
-            kept(&home, &store, &jq_request("1.8.0")),
+            kept(&home, &store, &jq_request("1.8.0"), Some("1")),
             None,
             "the repository's lock changed"
         );
         assert_eq!(
-            kept(&home, &root.join("another-store"), &request),
+            kept(&home, &root.join("another-store"), &request, Some("1")),
             None,
             "the store doesn't record it"
         );
@@ -949,8 +993,14 @@ mod tests {
         let root = scratch();
         let (home, store) = (root.join("home"), store_with_jq(&root, "1.7.1"));
         let request = jq_request("1.7.1");
-        keep(&home, &request, &jq("1.7.1", ToolResult::Installed), None);
-        assert!(kept(&home, &store, &request).is_some());
+        keep(
+            &home,
+            &request,
+            Some("1"),
+            &jq("1.7.1", ToolResult::Installed),
+            None,
+        );
+        assert!(kept(&home, &store, &request, Some("1")).is_some());
 
         let refused = jq(
             "1.7.1",
@@ -959,12 +1009,24 @@ mod tests {
                 detail: "no".to_owned(),
             },
         );
-        keep(&home, &request, &refused, None);
-        assert_eq!(kept(&home, &store, &request), None);
+        keep(&home, &request, Some("1"), &refused, None);
+        assert_eq!(kept(&home, &store, &request, Some("1")), None);
 
-        keep(&home, &request, &jq("1.7.1", ToolResult::InStore), None);
-        keep(&home, &request, &[], Some("no answer from the runtime"));
-        assert_eq!(kept(&home, &store, &request), None);
+        keep(
+            &home,
+            &request,
+            Some("1"),
+            &jq("1.7.1", ToolResult::InStore),
+            None,
+        );
+        keep(
+            &home,
+            &request,
+            Some("1"),
+            &[],
+            Some("no answer from the runtime"),
+        );
+        assert_eq!(kept(&home, &store, &request, Some("1")), None);
     }
 
     #[test]
@@ -981,13 +1043,42 @@ mod tests {
                 detail: "npm".to_owned(),
             },
         });
-        keep(&home, &request, &tools, None);
-        let again = kept(&home, &store, &request).expect("kept");
+        keep(&home, &request, Some("1"), &tools, None);
+        let again = kept(&home, &store, &request, Some("1")).expect("kept");
         assert_eq!(again, tools);
         assert_eq!(
             local_installs(&again),
             ["npm:prettier@3.0.0"],
             "the wake still installs it into the volume"
         );
+        assert_eq!(
+            kept(&home, &store, &request, Some("2")),
+            None,
+            "another runtime may take it into the store"
+        );
+        assert_eq!(kept(&home, &store, &request, None), None);
+
+        keep(&home, &request, None, &tools, None);
+        assert_eq!(
+            kept(&home, &store, &request, None),
+            None,
+            "not kept without a build to bind it to"
+        );
+    }
+
+    #[test]
+    fn an_answer_that_served_every_tool_holds_across_runtime_builds() {
+        let root = scratch();
+        let (home, store) = (root.join("home"), store_with_jq(&root, "1.7.1"));
+        let request = jq_request("1.7.1");
+        keep(
+            &home,
+            &request,
+            Some("1"),
+            &jq("1.7.1", ToolResult::InStore),
+            None,
+        );
+        assert!(kept(&home, &store, &request, Some("2")).is_some());
+        assert!(kept(&home, &store, &request, None).is_some());
     }
 }

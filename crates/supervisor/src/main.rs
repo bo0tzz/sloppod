@@ -1509,7 +1509,15 @@ async fn prepare(
             {
                 Some(format!("mise install failed: {e:#}"))
             } else if let Some(store) = &store {
-                tools_from_store(store, &env, Path::new(&home), repo, sink).await
+                tools_from_store(
+                    store,
+                    &env,
+                    Path::new(&home),
+                    repo,
+                    launch.runtime_build.as_deref(),
+                    sink,
+                )
+                .await
             } else {
                 run_cmd(&locked_install_env(&env), &repo.path, "mise", &["install"])
                     .await
@@ -1560,13 +1568,14 @@ async fn tools_from_store(
     env: &[(String, String)],
     home: &Path,
     repo: &Repo,
+    build: Option<&str>,
     sink: &mut Sink,
 ) -> Option<String> {
     let request = match tools::request(Path::new(&repo.path), &tool_store::platform()) {
         Ok(request) => request,
         Err(e) => return Some(format!("the repository's tools weren't installed: {e:#}")),
     };
-    let (outcomes, error) = match tools::kept(home, store, &request) {
+    let (outcomes, error) = match tools::kept(home, store, &request, build) {
         Some(outcomes) => {
             tracing::info!("the tools are as at the last start; not asking the tool store again");
             (outcomes, None)
@@ -1586,7 +1595,7 @@ async fn tools_from_store(
                 return Some(format!("asking the tool store failed: {e:#}"));
             }
             let (outcomes, error) = waiting.answer(STORE_WAIT).await;
-            tools::keep(home, &request, &outcomes, error.as_deref());
+            tools::keep(home, &request, build, &outcomes, error.as_deref());
             (outcomes, error)
         }
     };

@@ -11,15 +11,17 @@ use serde_json::Value;
 
 /// The backends whose tools the store takes: they lock a URL and checksum per platform from a source the session
 /// doesn't choose (packslip also the signer the project committed to, and only for projects on GitHub: see
-/// [`PACKSLIP`]), or (rust) a version rustup checks against its channel manifest. Others keep installing into the
-/// session's own volume: `gitlab:` and `forgejo:` (a release's links can point anywhere, and locking fetches them),
-/// `http:` and `s3:` (the session gives the source), `conda:` (its dependencies are locked outside the tool's entry),
-/// `vfox:` and asdf plugins (plugin code runs to install), and `npm:`, `pypi:`, `cargo:`, `go:` and the like (they lock
-/// only a version or a dependency graph).
-pub const BACKENDS: &[&str] = &["aqua", "github", "packslip", "core"];
+/// [`PACKSLIP`]), or (rust) a version rustup checks against its channel manifest. A `gitlab:` or `forgejo:` release's
+/// links can point to any host, which locking fetches, so the chart holds the installer's egress to public addresses.
+/// Others keep installing into the session's own volume: `http:` and `s3:` (the session gives the source), `conda:`
+/// (its dependencies are locked outside the tool's entry), `vfox:` and asdf plugins (plugin code runs to install), and
+/// `npm:`, `pypi:`, `cargo:`, `go:` and the like (they lock only a version or a dependency graph).
+pub const BACKENDS: &[&str] = &["aqua", "github", "gitlab", "forgejo", "packslip", "core"];
 
 /// The packslip projects the store takes: a packslip project names the host mise fetches its release list from, and
-/// on GitHub everything locking fetches is GitHub's.
+/// on GitHub everything locking fetches is GitHub's. The installer's egress policy would hold a project elsewhere to
+/// public addresses too; this stays as defence in depth, with [`download_out_of_reach`], which needs a forge whose
+/// release downloads it knows.
 pub const PACKSLIP: &str = "packslip:github.com/";
 
 /// Rust's backend: its lock entry is only a version, and the installer also adds the components and targets the
@@ -648,12 +650,12 @@ repository_ids = { repository = "474521466" }
         assert!(supported_backend("github:cli/cli"));
         assert!(supported_backend("core:node"));
         assert!(supported_backend("packslip:github.com/helmfile/helmfile"));
+        assert!(supported_backend("gitlab:gitlab-org/cli"));
+        assert!(supported_backend("forgejo:forgejo/forgejo"));
         for backend in [
             "npm:prettier",
             "cargo:ripgrep",
             "http:tool",
-            "gitlab:gitlab-org/cli",
-            "forgejo:forgejo/forgejo",
             "packslip:example.com/tool",
             "packslip:gitlab.com/group/tool",
             "s3:tool",

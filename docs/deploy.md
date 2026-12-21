@@ -92,6 +92,9 @@ Each image records what it was built from, and the runtime reports it: a page's 
   - the runtime → the Kubernetes API, GitHub, Postgres and the bucket
 
   sloppod writes its own CiliumNetworkPolicy per session pod.
+  The chart always applies its own: the runtime's ingress (the ports above, and `networkPolicy.httpFrom` to the API, by default `[cluster, ingress]`) and, with the tool store, its installer's egress (below).
+  There's no value that turns them off.
+  **Upgrading from a release that had `networkPolicy.enabled`:** a deployment that set it to `false` gets both policies on upgrade, so check that `httpFrom` covers whatever reaches the API (an ingress controller in the cluster is `cluster`; one outside it needs `world` or its own entity), and drop the stale value.
 - **Room for session pods:** each session pod requests its `session.memory` (and CPU) at the same priority as the others, so Kubernetes doesn't preempt one for another.
   `session.priorityClassName` sets that priority for all of them, and `priorityClassName` the runtime pod's, so a busy cluster doesn't preempt what every session depends on; the chart doesn't create either PriorityClass, so it has to exist already.
   A session pod already running keeps the priority it was placed with, so changing `session.priorityClassName` mixes old and new until each is placed again, and a new session at a higher class can preempt a running one meanwhile: park the live sessions before changing it (they take the new class when they wake), or give the new class `preemptionPolicy: Never`.
@@ -609,10 +612,10 @@ Within that day, it doesn't lock a tool upstream again when the store has it ins
 The runtime mounts the store read-only and makes the same check itself, so it answers for such tools without starting a Job, and starts one only for the rest.
 Once a kept lock is a day old, the next request for that tool locks it upstream again, so an asset upstream replaced under the same version is found then, if that lock succeeds.
 A tool upstream won't lock is refused on its own, without the rest of the session's tools.
-It takes aqua, `github:`, packslip (for projects on GitHub) and core tools (node, rust and the like) without tool options.
+It takes aqua, `github:`, `gitlab:`, `forgejo:`, packslip (for projects on GitHub) and core tools (node, rust and the like) without tool options.
 Sessions mount the store read-only.
 At start, a session on a repository with a `mise.lock` asks the installer for the repository's tools instead of installing them into its own volume, and mise runs them from the store (`MISE_SHARED_INSTALL_DIRS`).
-A session keeps an answer with no tool refused for cause on its volume, and when it starts again (a wake) with the same request, and the store still records each tool it served as installed, it goes on from that answer without asking again.
+A session keeps an answer with no tool refused for cause on its volume, and when it starts again (a wake) with the same request, and the store still records each tool it served as installed, it goes on from that answer without asking again; an answer that refused a tool as one the store doesn't take holds only until the runtime is upgraded, since which tools the store takes changes with it.
 So a wake doesn't wait on the installer when the tools haven't changed, and a session that already had a tool keeps its build until its request changes, even if upstream has since replaced that version's asset.
 A store entry the installer refuses because upstream has since replaced it is left out of the session's view of the store, so the old build doesn't run.
 A tool the store doesn't take (an `npm:`, `cargo:`, `go:` or `pipx:` tool, one with tool options) installs into the session's own volume instead, only at its locked version and verified against the lockfile, as without the store; the store's build of such a tool without its options is left out of the session's view.
@@ -636,8 +639,9 @@ toolStore:
 
 The chart then makes both claims and grants the runtime `get`, `list`, `create` and `delete` on Jobs and `get` on `pods/log` in its namespace, where it reads each installer's answer.
 It also mounts the store's claim read-only in the runtime's pods.
-With `networkPolicy.enabled` (the default), the chart holds the installer's pods (`app.kubernetes.io/component: sloppod-tool-installer`) to DNS and public addresses on ports 443 and 80, never the cluster or a private network: a session can name a packslip project whose signed resources point anywhere.
-They need GitHub, the tools' download hosts (e.g. `nodejs.org`, `static.rust-lang.org`) and mise's aqua registry; a proxy or mirror on a private address needs that policy widened.
+The chart always holds the installer's pods (`app.kubernetes.io/component: sloppod-tool-installer`) to DNS and public addresses on ports 443 and 80, never the cluster or a private network: a session can name a GitLab or Forgejo project whose release links, or a packslip project whose signed resources, point anywhere.
+They need GitHub, GitLab and Forgejo hosts for their tools, the tools' download hosts (e.g. `nodejs.org`, `static.rust-lang.org`) and mise's aqua registry.
+A proxy or mirror on a private address needs a CiliumNetworkPolicy of your own that also selects those pods and allows it: Cilium adds up the policies that select a pod.
 If the namespace has other default-deny policies, allow them that egress too.
 
 ## Kubernetes access (optional)
