@@ -286,92 +286,6 @@
       }
     },
     {
-      "type": "table",
-      "title": "Misfires by judge version",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${metrics}"
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${metrics}"
-          },
-          "expr": "sum by (sloppod.prompt.judge) (increase(sloppod.events{event.name=\"sloppod.turn_end.answered\", sloppod.session.owner=~\"$owner\"}[$__range]))",
-          "refId": "A",
-          "legendFormat": "__auto",
-          "range": false,
-          "instant": true,
-          "format": "table"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${metrics}"
-          },
-          "expr": "sum by (sloppod.prompt.judge) (increase(sloppod.events{event.name=\"sloppod.turn_end.answered\", sloppod.session.owner=~\"$owner\", sloppod.judgement.answer=\"nothing_started\"}[$__range])) / sum by (sloppod.prompt.judge) (increase(sloppod.events{event.name=\"sloppod.turn_end.answered\", sloppod.session.owner=~\"$owner\"}[$__range]))",
-          "refId": "B",
-          "legendFormat": "__auto",
-          "range": false,
-          "instant": true,
-          "format": "table"
-        }
-      ],
-      "transformations": [
-        {
-          "id": "merge",
-          "options": {}
-        },
-        {
-          "id": "organize",
-          "options": {
-            "excludeByName": {
-              "Time": true
-            },
-            "renameByName": {
-              "Value #A": "Nudges answered",
-              "Value #B": "Misfired",
-              "sloppod.prompt.judge": "Judge version"
-            }
-          }
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "custom": {
-            "align": "auto"
-          },
-          "decimals": 2
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "Misfired"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "percentunit"
-              }
-            ]
-          }
-        ]
-      },
-      "options": {
-        "showHeader": true,
-        "cellHeight": "sm"
-      },
-      "id": 4,
-      "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 16,
-        "y": 1
-      }
-    },
-    {
       "type": "timeseries",
       "title": "Turns settled for silence",
       "description": "Turns the runtime cancelled because the agent went silent after the turn's last model call, with nothing in flight (#633). answered: the turn ended with the cancel; unanswered: the agent ignored the cancel too, and the turn waits for a Stop.",
@@ -430,8 +344,8 @@
       "gridPos": {
         "h": 8,
         "w": 8,
-        "x": 0,
-        "y": 9
+        "x": 16,
+        "y": 1
       }
     },
     {
@@ -442,7 +356,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 17
+        "y": 9
       },
       "collapsed": false,
       "panels": []
@@ -506,12 +420,13 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 18
+        "y": 10
       }
     },
     {
       "type": "table",
-      "title": "By reviewer version",
+      "title": "Review rounds by round",
+      "description": "Each round's verdicts by its number: how often a proposal's review passes at its first round, and whether later rounds converge. A review ends at the third round (reviews.rs, MAX_ROUNDS).",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -522,7 +437,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum by (sloppod.prompt.review) (increase(sloppod.events{event.name=\"sloppod.proposal.reviewed\", sloppod.session.owner=~\"$owner\"}[$__range]))",
+          "expr": "sum by (sloppod.review.round) (increase(sloppod.events{event.name=\"sloppod.proposal.reviewed\", sloppod.session.owner=~\"$owner\"}[$__range]))",
           "refId": "A",
           "legendFormat": "__auto",
           "range": false,
@@ -534,7 +449,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum by (sloppod.prompt.review) (increase(sloppod.events{event.name=\"sloppod.proposal.reviewed\", sloppod.session.owner=~\"$owner\", sloppod.review.verdict=\"pass\"}[$__range])) / sum by (sloppod.prompt.review) (increase(sloppod.events{event.name=\"sloppod.proposal.reviewed\", sloppod.session.owner=~\"$owner\"}[$__range]))",
+          "expr": "sum by (sloppod.review.round) (increase(sloppod.events{event.name=\"sloppod.proposal.reviewed\", sloppod.session.owner=~\"$owner\", sloppod.review.verdict=\"pass\"}[$__range])) / sum by (sloppod.review.round) (increase(sloppod.events{event.name=\"sloppod.proposal.reviewed\", sloppod.session.owner=~\"$owner\"}[$__range]))",
           "refId": "B",
           "legendFormat": "__auto",
           "range": false,
@@ -546,7 +461,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum by (sloppod.prompt.review) (increase(sloppod.events{event.name=\"sloppod.proposal.reviewed\", sloppod.session.owner=~\"$owner\", sloppod.review.verdict=\"stalled\"}[$__range])) / sum by (sloppod.prompt.review) (increase(sloppod.events{event.name=\"sloppod.proposal.reviewed\", sloppod.session.owner=~\"$owner\"}[$__range]))",
+          "expr": "sum by (sloppod.review.round) (increase(sloppod.events{event.name=\"sloppod.proposal.reviewed\", sloppod.session.owner=~\"$owner\", sloppod.review.verdict=\"stalled\"}[$__range])) / sum by (sloppod.review.round) (increase(sloppod.events{event.name=\"sloppod.proposal.reviewed\", sloppod.session.owner=~\"$owner\"}[$__range]))",
           "refId": "C",
           "legendFormat": "__auto",
           "range": false,
@@ -569,8 +484,29 @@
               "Value #A": "Rounds",
               "Value #B": "Passed",
               "Value #C": "Stalled",
-              "sloppod.prompt.review": "Reviewer version"
+              "sloppod.review.round": "Round"
             }
+          }
+        },
+        {
+          "id": "convertFieldType",
+          "options": {
+            "conversions": [
+              {
+                "targetField": "Round",
+                "destinationType": "number"
+              }
+            ]
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
+              {
+                "field": "Round"
+              }
+            ]
           }
         }
       ],
@@ -605,6 +541,30 @@
                 "value": "percentunit"
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Round"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Rounds"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
           }
         ]
       },
@@ -612,12 +572,12 @@
         "showHeader": true,
         "cellHeight": "sm"
       },
-      "id": 7,
+      "id": 36,
       "gridPos": {
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 18
+        "y": 10
       }
     },
     {
@@ -680,7 +640,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 18
+        "y": 10
       }
     },
     {
@@ -691,7 +651,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 26
+        "y": 18
       },
       "collapsed": false,
       "panels": []
@@ -755,7 +715,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 27
+        "y": 19
       }
     },
     {
@@ -817,7 +777,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 27
+        "y": 19
       }
     },
     {
@@ -879,7 +839,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 27
+        "y": 19
       }
     },
     {
@@ -932,7 +892,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 35
+        "y": 27
       }
     },
     {
@@ -985,7 +945,7 @@
         "h": 4,
         "w": 6,
         "x": 6,
-        "y": 35
+        "y": 27
       }
     },
     {
@@ -1038,7 +998,7 @@
         "h": 4,
         "w": 6,
         "x": 12,
-        "y": 35
+        "y": 27
       }
     },
     {
@@ -1091,7 +1051,7 @@
         "h": 4,
         "w": 6,
         "x": 18,
-        "y": 35
+        "y": 27
       }
     },
     {
@@ -1102,7 +1062,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 39
+        "y": 31
       },
       "collapsed": false,
       "panels": []
@@ -1167,7 +1127,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 40
+        "y": 32
       }
     },
     {
@@ -1221,7 +1181,7 @@
         "h": 4,
         "w": 4,
         "x": 8,
-        "y": 40
+        "y": 32
       }
     },
     {
@@ -1275,7 +1235,7 @@
         "h": 4,
         "w": 4,
         "x": 12,
-        "y": 40
+        "y": 32
       }
     },
     {
@@ -1349,7 +1309,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 40
+        "y": 32
       }
     },
     {
@@ -1360,7 +1320,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 48
+        "y": 40
       },
       "collapsed": false,
       "panels": []
@@ -1424,7 +1384,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 49
+        "y": 41
       }
     },
     {
@@ -1486,7 +1446,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 49
+        "y": 41
       }
     },
     {
@@ -1548,7 +1508,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 49
+        "y": 41
       }
     },
     {
@@ -1611,7 +1571,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 57
+        "y": 49
       }
     },
     {
@@ -1673,7 +1633,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 57
+        "y": 49
       }
     },
     {
@@ -1735,7 +1695,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 57
+        "y": 49
       }
     },
     {
@@ -1797,7 +1757,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 74
+        "y": 66
       },
       "description": "Requests from sessions that the authorizer's decision refused (sloppod.egress.denied), by host, leaving out the refusals its policies expect (Claude Code's own settings calls). Why each was refused is sloppod.egress.reason on the event in the logs."
     },
@@ -1811,7 +1771,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 65
+        "y": 57
       }
     },
     {
@@ -1880,7 +1840,7 @@
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 66
+        "y": 58
       }
     },
     {
@@ -1937,7 +1897,7 @@
         "h": 8,
         "w": 6,
         "x": 6,
-        "y": 66
+        "y": 58
       }
     },
     {
@@ -2030,7 +1990,7 @@
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 66
+        "y": 58
       }
     },
     {
@@ -2087,7 +2047,306 @@
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 66
+        "y": 58
+      }
+    },
+    {
+      "type": "row",
+      "title": "sloppod's MCP tools",
+      "id": 37,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 74
+      },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Tool calls by outcome",
+      "description": "Calls to sloppod's own MCP tools, by how they ended: ok, error (the tool answered with an error), unlisted (a tool the session hasn't) or no_session (the session couldn't be read).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "interval": "5m",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.tool.outcome) (increase(sloppod.events{event.name=\"sloppod.tool.called\", sloppod.session.owner=~\"$owner\"}[$__interval]))",
+          "refId": "A",
+          "legendFormat": "{{sloppod.tool.outcome}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "lineWidth": 1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "barAlignment": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "sum"
+          ],
+          "sortBy": "Total",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 38,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 75
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Tool errors by tool",
+      "description": "Calls to sloppod's own MCP tools that didn't answer ok, by tool.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "interval": "5m",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.tool.name) (increase(sloppod.events{event.name=\"sloppod.tool.called\", sloppod.session.owner=~\"$owner\", sloppod.tool.outcome!=\"ok\"}[$__interval]))",
+          "refId": "A",
+          "legendFormat": "{{sloppod.tool.name}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "lineWidth": 1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "barAlignment": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "sum"
+          ],
+          "sortBy": "Total",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 39,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 75
+      }
+    },
+    {
+      "type": "table",
+      "title": "By tool",
+      "description": "Calls to sloppod's own MCP tools over the range (sloppod.tool.called), the share that answered with an error (a refusal, a bad argument and a failure alike), and how long they took. Claude Code's own tool_result events don't name MCP tools.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.tool.name) (increase(sloppod.events{event.name=\"sloppod.tool.called\", sloppod.session.owner=~\"$owner\"}[$__range]))",
+          "refId": "A",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.tool.name) (increase(sloppod.events{event.name=\"sloppod.tool.called\", sloppod.session.owner=~\"$owner\", sloppod.tool.outcome!=\"ok\"}[$__range])) / sum by (sloppod.tool.name) (increase(sloppod.events{event.name=\"sloppod.tool.called\", sloppod.session.owner=~\"$owner\"}[$__range]))",
+          "refId": "B",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (sloppod.tool.name, le) (increase(sloppod.event.duration_bucket{event.name=\"sloppod.tool.called\", sloppod.session.owner=~\"$owner\"}[$__range])))",
+          "refId": "C",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "histogram_quantile(0.9, sum by (sloppod.tool.name, le) (increase(sloppod.event.duration_bucket{event.name=\"sloppod.tool.called\", sloppod.session.owner=~\"$owner\"}[$__range])))",
+          "refId": "D",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "Value #A": "Calls",
+              "Value #B": "Not ok",
+              "Value #C": "Median",
+              "Value #D": "90th percentile",
+              "sloppod.tool.name": "Tool"
+            }
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
+              {
+                "field": "Calls",
+                "desc": true
+              }
+            ]
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto"
+          },
+          "decimals": 2
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Not ok"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Median"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "90th percentile"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Calls"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "id": 40,
+      "gridPos": {
+        "h": 16,
+        "w": 8,
+        "x": 16,
+        "y": 75
       }
     }
   ]
