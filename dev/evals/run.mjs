@@ -9,7 +9,7 @@
 // instructions; agent cases as a session's agent runs (`agent.mjs`).
 
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -36,7 +36,12 @@ const { values: args } = parseArgs({
   },
 });
 if (!args.texts) throw new Error('--texts or SLOPPOD_EVAL_TEXTS names the rendered texts');
-const texts = JSON.parse(readFileSync(args.texts, 'utf8'));
+// A copy of the texts for this run alone, which the agents' stand-in MCP servers read: the hashes and every run of a case
+// see the same texts even if the file is rendered again or edited meanwhile.
+const textsRaw = readFileSync(args.texts, 'utf8');
+const texts = JSON.parse(textsRaw);
+const textsPath = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'sloppod-texts-')), 'texts.json');
+writeFileSync(textsPath, textsRaw);
 const runs = Number(args.runs ?? 5);
 const judgeModel = args['judge-model'] ?? texts.judge_model;
 
@@ -52,12 +57,15 @@ const hashes = Object.fromEntries(
   cases.map((c) => [c.id, caseHash(c, texts, { model: args.model, simModel: args['sim-model'], judgeModel, code })]),
 );
 const ids = cases.map((c) => c.id);
-// Merges into the baseline as it is when saving, not as it was when the run began, so another run's save meanwhile stays.
+// Merges into the baseline as it is when saving, not as it was when the run began, so another run's save meanwhile stays
+// (two saves at the same instant can still race), and replaces it whole, so no one reads it half written.
 // Leaves the file as it is when that changes nothing.
 function saveBaseline(entries) {
   const now = readFileSync(baselinePath, 'utf8');
   const next = `${JSON.stringify({ cases: mergeBaseline(JSON.parse(now).cases, entries, ids) }, null, 2)}\n`;
-  if (next !== now) writeFileSync(baselinePath, next);
+  if (next === now) return;
+  writeFileSync(`${baselinePath}.tmp`, next);
+  renameSync(`${baselinePath}.tmp`, baselinePath);
 }
 
 // Stores each case's hash as it is now, keeping its rate, without running anything: for a change known to leave the
@@ -83,7 +91,7 @@ if (!ran.length) {
 // One run of an agent case, scored: it passes if it calls one of `expect.calls`, or none of `expect.not_calls`, or
 // ends its turn writing `expect.says` after its last call. A run still looking around at the step limit is undecided (`scoreAgent`).
 async function agentCase(c) {
-  const run = await runAgent(c, { texts, textsPath: args.texts, model: args.model, simModel: args['sim-model'] });
+  const run = await runAgent(c, { texts, textsPath, model: args.model, simModel: args['sim-model'] });
   const shown = run.calls.map((c) => (c.input?.command ? `${c.name}(${c.input.command.slice(0, 80)})` : c.name));
   const said = run.final.trim().slice(0, 300);
   return { ...scoreAgent(c.expect, run.calls, run.ended, run.final), detail: `calls [${shown.join(', ')}]; said: ${said}` };
