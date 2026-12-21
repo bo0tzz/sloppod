@@ -170,8 +170,10 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
   // Every call of Claude Code's own tools went through the hook, which records each one it pointed at the copy. One it
   // didn't record ran unsimulated, or was refused for want of the hook's permission (it failed to start, or timed out),
   // and the run says nothing about the agent. Claude Code turns down a malformed edit or write (of a file not read yet,
-  // or with text the file doesn't have) before any hook runs: that one is the agent's. A read it doesn't check first, so
-  // a failed read without a record is one that ran on the real workspace.
+  // or with text the file doesn't have) before any hook runs: that one is the agent's. So is a command it blocks before
+  // any hook runs (a `sleep` before another command), which it marks as a `tool_use_error`, where one that ran and
+  // failed comes back with its exit code. A read it doesn't check first, so a failed read without a record is one that
+  // ran on the real workspace.
   const refused = new Map();
   for (const e of events) {
     if (e.type !== 'user' || !Array.isArray(e.message?.content)) continue;
@@ -180,11 +182,18 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
       refused.set(b.tool_use_id, typeof b.content === 'string' ? b.content : JSON.stringify(b.content));
     }
   }
-  const turnedDown = (c) => (c.tool === 'Edit' || c.tool === 'Write') && refused.has(c.id) && !/permission/i.test(refused.get(c.id));
+  const turnedDown = (c) => {
+    const why = refused.get(c.id);
+    if (why === undefined || /permission/i.test(why)) return false;
+    return c.tool === 'Edit' || c.tool === 'Write' || (c.tool === 'Bash' && why.startsWith('<tool_use_error>'));
+  };
   const unsimulated = calls.filter(
     (c) => !passesThrough(c.tool) && !turnedDown(c) && !existsSync(join(mirror, '.simulated', c.id)),
   );
-  if (unsimulated.length) throw new Error(`calls the simulated workspace didn't answer: ${unsimulated.map((c) => c.name).join(', ')}`);
+  if (unsimulated.length) {
+    const shown = unsimulated.map((c) => `${c.name} ${JSON.stringify(c.input).slice(0, 200)} => ${(refused.get(c.id) ?? 'ran').slice(0, 200)}`);
+    throw new Error(`calls the simulated workspace didn't answer: ${shown.join('; ')}`);
+  }
   const init = events.find((e) => e.type === 'system' && e.subtype === 'init');
   const server = init?.mcp_servers?.find((m) => m.name === 'sloppod');
   if (server?.status !== 'connected') throw new Error(`sloppod's stand-in MCP server isn't connected: ${JSON.stringify(server)}`);

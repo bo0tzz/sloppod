@@ -1498,7 +1498,16 @@ pub async fn still_starting(db: &PgPool, run: Uuid) -> sqlx::Result<bool> {
 
 /// The notice a run's session gets [`DRAIN`] before its end: wrap up, with the items it's linked to.
 pub fn wrap_up_notice(ends_at: DateTime<Utc>, items: &[(Uuid, String)]) -> String {
-    let minutes = (ends_at - Utc::now()).num_minutes().max(0);
+    wrap_up_notice_at(Utc::now(), ends_at, items)
+}
+
+/// `wrap_up_notice` as it reads at `now`: the evals render it at a fixed time, so its text doesn't change between runs.
+pub fn wrap_up_notice_at(
+    now: DateTime<Utc>,
+    ends_at: DateTime<Utc>,
+    items: &[(Uuid, String)],
+) -> String {
+    let minutes = (ends_at - now).num_minutes().max(0);
     let mut text = format!(
         "sloppod: this session's autopilot run ends at {} UTC, in about {minutes} minutes: wrap up now and start \
          nothing new. If your work is proposed and only waits on review, checks or a merge, there's nothing to wrap \
