@@ -598,6 +598,8 @@ pub(crate) fn listed(
         .into_iter()
         // The tag tools propose only for a tag with instructions or a new one; they're listed below, as tools of their own.
         .filter(|t| t.name != ADD_TAG && t.name != REMOVE_TAG && t.name != proposals::NEW_TAG_TOOL)
+        // Publishing freezes the file first, so `propose_publish` is listed below, as a tool of its own.
+        .filter(|t| t.name != crate::publications::KIND_TOOL)
         .filter(|t| work::agent::shown(context, &t.name))
         .map(|t| json!({"name": t.name, "description": t.description, "inputSchema": t.input_schema}))
         .collect();
@@ -659,6 +661,7 @@ pub(crate) fn listed(
     // A sub-session's too: its files are its parent's user's to see (ADR 34).
     tools.push(show_user_tool());
     tools.push(retract_shown_tool());
+    tools.push(crate::publications::tool());
     // Only a session the user talks to: a sub-session's report goes to its parent, which highlights what they need
     // (ADR 27).
     if highlight_offered(&context.role) {
@@ -800,6 +803,7 @@ fn show_user_tool() -> Value {
                 "path": {"type": "string", "description": "The file: absolute under /workspace, or relative to your working directory"},
                 "port": {"type": "integer", "description": "Instead of `path`: a port your server listens on"},
                 "title": {"type": "string", "description": "A few words the card shows instead of the name"},
+                "publish": {"type": "boolean", "description": "Also propose publishing the file at a public link, as `propose_publish`; only when the user wants it shared"},
             },
         },
     })
@@ -1008,7 +1012,8 @@ async fn run(
         RETRACT_HIGHLIGHT => retract_highlight(state, session, &arguments).await,
         COPY_TO_CLIPBOARD => copy_to_clipboard(&arguments),
         RETRACT_CLIPBOARD => retract_clipboard(state, session, &arguments).await,
-        SHOW_USER => show_user(state, row, &arguments).await,
+        SHOW_USER => show_user(state, row, agent, &arguments).await,
+        crate::publications::TOOL => propose_publish(state, row, agent, &arguments).await,
         RETRACT_SHOWN => retract_shown(state, session, &arguments).await,
         WITHDRAW_QUESTION => withdraw_question(state, session, &arguments).await,
         crate::secrets::REQUEST => crate::secrets::request(state, row, &arguments).await,
@@ -1100,6 +1105,7 @@ fn copy_to_clipboard(arguments: &Value) -> Result<String, String> {
 async fn show_user(
     state: &AppState,
     row: &db::SessionRow,
+    agent: Option<&SpanContext>,
     arguments: &Value,
 ) -> Result<String, String> {
     let path = match arguments.get("path") {
@@ -1124,9 +1130,24 @@ async fn show_user(
         Some(Value::String(t)) if t.chars().count() <= 200 => Some(t.trim()),
         Some(_) => return Err("`title` is a few words of text".into()),
     };
+    let publish = match arguments.get("publish") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(publish)) => *publish,
+        Some(_) => return Err("`publish` is true or false".into()),
+    };
     let shown = crate::shown::Shown::of(state);
     match (path, port) {
+        (Some(path), None) if publish => {
+            let (id, answer) = shown.show_file(row, path, title).await?;
+            let proposed = publish_shown(state, row, agent, id)
+                .await
+                .unwrap_or_else(|e| format!("Publishing it was refused: {e}"));
+            Ok(format!("{answer} {proposed}"))
+        }
         (Some(path), None) => shown.show(row, path, title).await,
+        (None, Some(_)) if publish => {
+            Err("a port can't be published; publish a file you show instead".into())
+        }
         (None, Some(port)) => shown.show_port(row.id, port, title).await,
         (Some(_), Some(_)) => {
             Err("give `path` or `port`, not both: show each with its own call".into())
@@ -1145,6 +1166,42 @@ async fn retract_shown(
     crate::shown::Shown::of(state)
         .retract(session, id, reason)
         .await
+}
+
+async fn propose_publish(
+    state: &AppState,
+    row: &db::SessionRow,
+    agent: Option<&SpanContext>,
+    arguments: &Value,
+) -> Result<String, String> {
+    let id = arguments["shown"]
+        .as_str()
+        .and_then(|s| s.trim().parse().ok())
+        .ok_or("give the `shown` id, as `show_user` returned it")?;
+    publish_shown(state, row, agent, id)
+        .await
+        .map_err(|e| format!("Proposal refused: {e}"))
+}
+
+/// Freezes a shown file and proposes publishing it, traced as any other proposal.
+async fn publish_shown(
+    state: &AppState,
+    row: &db::SessionRow,
+    agent: Option<&SpanContext>,
+    id: Uuid,
+) -> Result<String, String> {
+    let mut span = state.traces.span(
+        "sloppod.proposal",
+        row.id,
+        agent,
+        vec![KeyValue::new(
+            "sloppod.proposal.tool",
+            crate::publications::TOOL,
+        )],
+    );
+    crate::publications::propose(state, row, id, span.traceparent())
+        .await
+        .inspect_err(|e| span.fail(e.clone()))
 }
 
 async fn retract_clipboard(

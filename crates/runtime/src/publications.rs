@@ -1,0 +1,765 @@
+//! Shown files published at public links (ADR 34, 2026-12-21), for people with no sloppod login.
+//!
+//! Each publication is the owner's decision on exactly the bytes that go out: the agent proposes one
+//! (`propose_publish`, or `show_user {publish: true}`), which freezes the file as a snapshot in the blob store
+//! (`published/<snapshot>`), and approving it publishes that snapshot, never a later read. The owner can also publish a
+//! shown file from its card. Publishing the same file again moves its live link onto the new snapshot; revoking ends
+//! the link for good. The link is `/public/<token>/<name>`: the token is 32 random bytes, found by its SHA-256 and kept
+//! sealed with the master key so the owner can copy the link again.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sloppod_contracts::blob::{BlobKey, BlobStore};
+use sloppod_contracts::{Error, Manifest, ProposalKind, SessionContext, ToolSpec};
+use sloppod_db::publications::{self as records, Publication, Snapshot, Which};
+use sloppod_protocol::api;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::api::ApiError;
+use crate::credentials::Credentials;
+use crate::users::User;
+use crate::{AppState, db};
+
+pub const KIND: &str = "sloppod.shown.publish";
+/// The agent's tool, which the MCP server lists and handles itself: it freezes the file before proposing it.
+pub const TOOL: &str = "propose_publish";
+/// The kind's own tool, never listed: its `prepare` refuses, since only the runtime makes the snapshot a payload names.
+pub const KIND_TOOL: &str = "propose_publish.prepared";
+/// The path public links are under, on the main `http` listener.
+pub const PREFIX: &str = "/public";
+/// The policy a published file is served with: no scripts, no requests, an opaque origin; images inline and inline
+/// styles only, for display.
+pub const CSP: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox";
+/// How long a snapshot nothing names yet is kept: it's recorded just before the proposal that names it.
+const SNAPSHOT_GRACE: chrono::Duration = chrono::Duration::hours(1);
+/// Requests a client address may make of public links in a window, on each replica.
+const RATE: u32 = 120;
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+
+/// A new link's token: 32 random bytes, URL-safe base64.
+fn new_token() -> String {
+    URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
+}
+
+fn token_hash(token: &str) -> Vec<u8> {
+    Sha256::digest(token.as_bytes()).to_vec()
+}
+
+/// Where public links point: `SLOPPOD_PUBLISH_URL`, else `SLOPPOD_PUBLIC_URL`, else the UI's own origin (empty: the
+/// link is a path).
+fn base(config: &crate::config::Config) -> &str {
+    config
+        .publish_url
+        .as_deref()
+        .or(config.public_url.as_deref())
+        .unwrap_or("")
+        .trim_end_matches('/')
+}
+
+/// A publication's link, from its sealed token.
+fn link(
+    base: &str,
+    credentials: &Credentials,
+    publication: &Publication,
+) -> anyhow::Result<String> {
+    let token = credentials
+        .vault()
+        .decrypt_string(&publication.sealed_token)?;
+    const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'.')
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'~');
+    Ok(format!(
+        "{base}{PREFIX}/{token}/{}",
+        percent_encoding::utf8_percent_encode(&publication.name, SEGMENT)
+    ))
+}
+
+pub fn to_api(
+    base: &str,
+    credentials: &Credentials,
+    publication: &Publication,
+) -> api::Publication {
+    let url = match publication.revoked_at {
+        Some(_) => String::new(),
+        None => link(base, credentials, publication).unwrap_or_else(|e| {
+            tracing::warn!(publication = %publication.id, error = %e, "unsealing a publication's token");
+            String::new()
+        }),
+    };
+    api::Publication {
+        id: publication.id,
+        session_id: publication.session_id,
+        shown_id: publication.shown_id,
+        name: publication.name.clone(),
+        url,
+        content_type: publication.content_type.clone(),
+        size: publication.size as u64,
+        created_at: publication.created_at.to_rfc3339(),
+        updated_at: publication.updated_at.to_rfc3339(),
+        expires_at: publication.expires_at.map(|t| t.to_rfc3339()),
+        last_served_at: publication.last_served_at.map(|t| t.to_rfc3339()),
+        revoked_at: publication.revoked_at.map(|t| t.to_rfc3339()),
+    }
+}
+
+/// Publications: their snapshots, links and revocations.
+#[derive(Clone)]
+pub struct Publications {
+    db: PgPool,
+    blobs: Arc<dyn BlobStore>,
+    credentials: Arc<Credentials>,
+    quota: u64,
+}
+
+impl Publications {
+    pub fn new(
+        db: PgPool,
+        blobs: Arc<dyn BlobStore>,
+        credentials: Arc<Credentials>,
+        quota: u64,
+    ) -> Self {
+        Self {
+            db,
+            blobs,
+            credentials,
+            quota,
+        }
+    }
+
+    pub fn of(state: &AppState) -> Self {
+        Self::new(
+            state.db.clone(),
+            state.blobs.clone(),
+            state.credentials.clone(),
+            state.config.publish_quota,
+        )
+    }
+
+    /// Freezes a session's shown file as a snapshot, within its owner's quota.
+    pub async fn freeze(
+        &self,
+        shown: &crate::shown::Shown,
+        session: &db::SessionRow,
+        id: Uuid,
+    ) -> Result<Snapshot, String> {
+        let (record, content_type, bytes) = shown.frozen(session.id, id).await?;
+        let held = records::snapshots_size(&self.db, &session.owner)
+            .await
+            .map_err(internal)?;
+        if held as u64 + bytes.len() as u64 > self.quota {
+            return Err(format!(
+                "publishing it would take its owner's published files past their quota of {} MiB; they can revoke \
+                 publications they no longer need in Settings",
+                self.quota / (1024 * 1024)
+            ));
+        }
+        let snapshot = Snapshot {
+            id: Uuid::now_v7(),
+            owner: session.owner.clone(),
+            session_id: session.id,
+            shown_id: record.id,
+            name: record
+                .path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&record.path)
+                .to_owned(),
+            content_type,
+            size: bytes.len() as i64,
+            created_at: Utc::now(),
+        };
+        // Recorded before it's stored, so the sweep never takes a stored snapshot for one nothing recorded.
+        records::add_snapshot(&self.db, &snapshot)
+            .await
+            .map_err(internal)?;
+        if let Err(e) = self
+            .blobs
+            .put(&BlobKey::published(snapshot.id), bytes.to_vec())
+            .await
+        {
+            tracing::warn!(session = %session.id, error = %e, "storing a publication's snapshot");
+            let _ = records::delete_snapshot(&self.db, snapshot.id).await;
+            return Err("sloppod couldn't store it; try again".into());
+        }
+        Ok(snapshot)
+    }
+
+    /// Publishes a snapshot: at its shown file's live link, or a new one. Fails once the file is retracted.
+    pub async fn publish(
+        &self,
+        snapshot: &Snapshot,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<(Publication, bool), String> {
+        let shown = sloppod_db::shown::get(&self.db, snapshot.session_id, snapshot.shown_id)
+            .await
+            .map_err(internal)?
+            .ok_or("the shown file is gone")?;
+        if shown.retracted_at.is_some() {
+            return Err("the agent retracted the file since, so it isn't published".into());
+        }
+        let session = db::get_session(&self.db, snapshot.session_id)
+            .await
+            .map_err(internal)?
+            .filter(|s| s.deleted_at.is_none())
+            .ok_or("its session is deleted")?;
+        if session.owner != snapshot.owner {
+            return Err("not the session's owner".into());
+        }
+        let previous = records::live_of_shown(&self.db, snapshot.shown_id)
+            .await
+            .map_err(internal)?;
+        let token = new_token();
+        let sealed = self
+            .credentials
+            .vault()
+            .encrypt(token.as_bytes())
+            .map_err(|e| {
+                tracing::warn!(error = %e, "sealing a publication's token");
+                "sloppod couldn't seal its link".to_owned()
+            })?;
+        let (publication, updated) = records::publish(
+            &self.db,
+            snapshot,
+            records::New {
+                id: Uuid::now_v7(),
+                token_hash: &token_hash(&token),
+                sealed_token: &sealed,
+                expires_at,
+            },
+        )
+        .await
+        .map_err(internal)?
+        .ok_or("the agent retracted the file since, so it isn't published")?;
+        if let Some(previous) = previous.filter(|p| p.snapshot_id != snapshot.id && updated) {
+            self.drop_snapshot(previous.snapshot_id).await;
+        }
+        Ok((publication, updated))
+    }
+
+    /// Revokes publications and deletes the snapshots they served; how many it revoked.
+    pub async fn revoke(&self, which: Which) -> sqlx::Result<usize> {
+        revoke(&self.db, self.blobs.as_ref(), which).await
+    }
+
+    async fn drop_snapshot(&self, id: Uuid) {
+        drop_snapshot(&self.db, self.blobs.as_ref(), id).await
+    }
+
+    /// Revokes expired publications and deletes the snapshots nothing needs, and blobs under `published/` with no
+    /// record; how many snapshots it deleted.
+    pub async fn sweep(&self) -> anyhow::Result<usize> {
+        for publication in records::revoke_expired(&self.db).await? {
+            self.drop_snapshot(publication.snapshot_id).await;
+        }
+        let mut removed = 0;
+        for id in records::unneeded_snapshots(&self.db, SNAPSHOT_GRACE).await? {
+            self.drop_snapshot(id).await;
+            removed += 1;
+        }
+        let entries = self.blobs.list(&BlobKey::published_all()).await?;
+        let mut keyed = Vec::new();
+        for entry in entries {
+            let mut parts = entry.key.as_str().split('/').skip(1);
+            match (
+                parts.next().and_then(|s| s.parse::<Uuid>().ok()),
+                parts.next(),
+            ) {
+                (Some(id), None) => keyed.push((id, entry.key)),
+                _ => {
+                    tracing::warn!(key = %entry.key, "a blob under published/ that isn't a snapshot")
+                }
+            }
+        }
+        let ids: Vec<Uuid> = keyed.iter().map(|(id, _)| *id).collect();
+        let recorded: std::collections::HashSet<Uuid> = records::recorded_snapshots(&self.db, &ids)
+            .await?
+            .into_iter()
+            .collect();
+        for (id, key) in keyed {
+            if !recorded.contains(&id) {
+                self.blobs.delete(&key).await?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+}
+
+/// Revokes publications and deletes the snapshots they served; how many it revoked.
+pub async fn revoke(db: &PgPool, blobs: &dyn BlobStore, which: Which) -> sqlx::Result<usize> {
+    let revoked = records::revoke(db, which).await?;
+    for publication in &revoked {
+        drop_snapshot(db, blobs, publication.snapshot_id).await;
+    }
+    Ok(revoked.len())
+}
+
+/// Deletes a snapshot, its bytes first, so one whose delete failed is still found by the sweep.
+async fn drop_snapshot(db: &PgPool, blobs: &dyn BlobStore, id: Uuid) {
+    if let Err(e) = blobs.delete(&BlobKey::published(id)).await {
+        tracing::warn!(snapshot = %id, error = %e, "deleting a publication's snapshot");
+        return;
+    }
+    if let Err(e) = records::delete_snapshot(db, id).await {
+        tracing::warn!(snapshot = %id, error = %e, "forgetting a publication's snapshot");
+    }
+}
+
+/// Puts each shown file's live publication on it, for its owner.
+pub fn attach(state: &AppState, shown: &mut [api::Shown], live: &[Publication]) {
+    let base = base(&state.config);
+    for item in shown {
+        if let api::Shown::File(file) = item {
+            file.publication = live
+                .iter()
+                .find(|p| p.shown_id == file.id)
+                .map(|p| Box::new(to_api(base, &state.credentials, p)));
+        }
+    }
+}
+
+fn internal(e: sqlx::Error) -> String {
+    tracing::warn!(error = %e, "a publication's record");
+    "sloppod couldn't record it; try again".into()
+}
+
+/// The `publish` proposal kind: approving it publishes the snapshot its payload names.
+pub struct Publish {
+    publications: Publications,
+}
+
+impl Publish {
+    pub fn new(publications: Publications) -> Self {
+        Self { publications }
+    }
+}
+
+fn expiry(value: &Value) -> Result<Option<DateTime<Utc>>, Error> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(at) => {
+            let at = DateTime::parse_from_rfc3339(at)
+                .map_err(|_| Error::new("`expires_at` is a time, RFC 3339"))?
+                .with_timezone(&Utc);
+            if at <= Utc::now() {
+                return Err(Error::new("`expires_at` has to be in the future"));
+            }
+            Ok(Some(at))
+        }
+        _ => Err(Error::new("`expires_at` is a time, RFC 3339")),
+    }
+}
+
+#[async_trait]
+impl ProposalKind for Publish {
+    fn manifest(&self) -> Manifest {
+        Manifest::builtin("sloppod")
+    }
+
+    fn kind(&self) -> String {
+        KIND.into()
+    }
+
+    /// Each publication is the owner's own decision on the bytes that go out.
+    fn standing_approvable(&self) -> bool {
+        false
+    }
+
+    fn summary(&self, payload: &Value) -> String {
+        let name = payload["name"].as_str().unwrap_or_default();
+        if payload["update"].as_bool() == Some(true) {
+            format!("publishing {name} again at its public link")
+        } else {
+            format!("publishing {name} at a public link")
+        }
+    }
+
+    fn tool(&self) -> ToolSpec {
+        ToolSpec {
+            name: KIND_TOOL.into(),
+            description: "Listed by the MCP server itself as `propose_publish`, which freezes the file first.".into(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    async fn prepare(
+        &self,
+        _session: &SessionContext,
+        _arguments: Value,
+    ) -> sloppod_contracts::Result<Value> {
+        Err(Error::new(format!("propose it with `{TOOL}`")))
+    }
+
+    async fn prepare_again(
+        &self,
+        _session: &SessionContext,
+        payload: Value,
+    ) -> sloppod_contracts::Result<sloppod_contracts::Repinned> {
+        Ok(sloppod_contracts::Repinned::Pinned(payload))
+    }
+
+    fn proposed_note(&self, payload: &Value) -> Option<String> {
+        Some(match payload["update"].as_bool() {
+            Some(true) => "Once approved, its public link serves the file as it is now.".into(),
+            _ => "The file is frozen as it is now: approving it publishes these bytes, not a later version.".into(),
+        })
+    }
+
+    async fn detail(
+        &self,
+        _session: &SessionContext,
+        payload: &Value,
+    ) -> sloppod_contracts::Result<Value> {
+        let shown: Uuid = payload["shown"]
+            .as_str()
+            .unwrap_or_default()
+            .parse()
+            .map_err(|_| Error::new("no shown file"))?;
+        let previous = records::live_of_shown(&self.publications.db, shown)
+            .await
+            .map_err(|e| Error::new(e.to_string()))?;
+        Ok(json!({
+            "snapshot": payload["snapshot"],
+            "previous_snapshot": previous.map(|p| p.snapshot_id),
+        }))
+    }
+
+    fn edit(&self, payload: &Value, edits: &Value) -> sloppod_contracts::Result<Value> {
+        let Some(edits) = edits.as_object().filter(|e| !e.is_empty()) else {
+            return Ok(payload.clone());
+        };
+        if edits.keys().any(|k| k != "expires_at") {
+            return Err(Error::new("only `expires_at` can be set on publishing"));
+        }
+        expiry(&edits["expires_at"])?;
+        let mut payload = payload.clone();
+        payload["expires_at"] = edits["expires_at"].clone();
+        Ok(payload)
+    }
+
+    async fn execute(
+        &self,
+        session: &SessionContext,
+        _proposal: Uuid,
+        payload: &Value,
+    ) -> sloppod_contracts::Result<Value> {
+        let id: Uuid = payload["snapshot"]
+            .as_str()
+            .unwrap_or_default()
+            .parse()
+            .map_err(|_| Error::new("no snapshot"))?;
+        let snapshot = records::snapshot(&self.publications.db, id)
+            .await
+            .map_err(|e| Error::new(e.to_string()))?
+            .filter(|s| s.owner == session.owner && s.session_id.to_string() == session.session_id)
+            .ok_or_else(|| Error::new("its snapshot is gone"))?;
+        let expires_at = match &payload["expires_at"] {
+            Value::String(at) => DateTime::parse_from_rfc3339(at)
+                .ok()
+                .map(|t| t.with_timezone(&Utc)),
+            _ => None,
+        };
+        let (publication, updated) = self
+            .publications
+            .publish(&snapshot, expires_at)
+            .await
+            .map_err(Error::new)?;
+        // The link isn't in the result, which the database keeps in the clear: the owner copies it from the card.
+        let message = match updated {
+            true => format!(
+                "{} is published again: its public link now serves the file as it was proposed.",
+                publication.name
+            ),
+            false => format!(
+                "{} is published at a public link (publication {}); the user copies it from the file's card or Settings.",
+                publication.name, publication.id
+            ),
+        };
+        Ok(json!({"message": message, "publication": publication.id}))
+    }
+}
+
+/// `propose_publish {shown}` and `show_user {path, publish: true}`: freezes the file and proposes publishing it.
+pub async fn propose(
+    state: &AppState,
+    row: &db::SessionRow,
+    shown: Uuid,
+    trace_parent: Option<String>,
+) -> Result<String, String> {
+    let publications = Publications::of(state);
+    let snapshot = publications
+        .freeze(&crate::shown::Shown::of(state), row, shown)
+        .await?;
+    let live = records::live_of_shown(&state.db, shown)
+        .await
+        .map_err(internal)?;
+    let payload = json!({
+        "shown": shown,
+        "snapshot": snapshot.id,
+        "name": snapshot.name,
+        "content_type": snapshot.content_type,
+        "size": snapshot.size,
+        "update": live.is_some(),
+    });
+    let proposal =
+        crate::proposals::propose_prepared(state, row.id, KIND, payload, trace_parent).await?;
+    let what = if live.is_some() {
+        "to publish it again at its public link"
+    } else {
+        "to publish it at a public link"
+    };
+    Ok(format!(
+        "Proposal {} created {what}, waiting for the user. The file is frozen as it is now: approving it publishes \
+         these bytes, not a later version, so change the file and propose again if it has to differ. Check its status \
+         with get_proposal.",
+        proposal.id
+    ))
+}
+
+/// The tool's definition, as the MCP server lists it.
+pub fn tool() -> Value {
+    json!({
+        "name": TOOL,
+        "description": "Propose publishing a file you showed with `show_user` at a public link anyone can open without a sloppod login, for the user to share; `show_user {path, publish: true}` shows and proposes at once. The file is frozen now, and approving publishes exactly those bytes. Proposing a published file again updates what its link serves. Only when the user wants it shared: anyone with the link reads it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "shown": {"type": "string", "description": "The shown id, from `show_user`'s result"},
+            },
+            "required": ["shown"],
+        },
+    })
+}
+
+// The owner's API.
+
+/// `GET /api/v1/publications`: the owner's publications, live ones first.
+pub async fn list_api(
+    State(state): State<AppState>,
+    User(user): User,
+) -> Result<Json<Vec<api::Publication>>, ApiError> {
+    let base = base(&state.config);
+    Ok(Json(
+        records::list(&state.db, &user)
+            .await?
+            .iter()
+            .map(|p| to_api(base, &state.credentials, p))
+            .collect(),
+    ))
+}
+
+/// `DELETE /api/v1/publications/{id}`: revokes it and deletes its snapshot.
+pub async fn revoke_api(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    records::get(&state.db, &user, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("no such publication"))?;
+    Publications::of(&state).revoke(Which::One(id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PublishBody {
+    #[serde(default)]
+    expires_at: Option<String>,
+}
+
+/// `POST /api/v1/sessions/{id}/shown/{shown}/publish`: the owner publishes a shown file as it is now, with no
+/// proposal; again, it updates what its link serves.
+pub async fn publish_api(
+    State(state): State<AppState>,
+    User(user): User,
+    Path((id, shown)): Path<(Uuid, Uuid)>,
+    body: Option<Json<PublishBody>>,
+) -> Result<Json<api::Publication>, ApiError> {
+    let row = db::owned_session(&state.db, id, &user)
+        .await?
+        .filter(|s| s.deleted_at.is_none())
+        .ok_or_else(|| ApiError::not_found("no such session"))?;
+    let expires_at = match body.and_then(|Json(b)| b.expires_at) {
+        Some(at) => expiry(&Value::String(at)).map_err(|e| ApiError::invalid(e.0))?,
+        None => None,
+    };
+    let publications = Publications::of(&state);
+    let snapshot = publications
+        .freeze(&crate::shown::Shown::of(&state), &row, shown)
+        .await
+        .map_err(ApiError::invalid)?;
+    let (publication, _) = publications
+        .publish(&snapshot, expires_at)
+        .await
+        .map_err(ApiError::invalid)?;
+    Ok(Json(to_api(
+        base(&state.config),
+        &state.credentials,
+        &publication,
+    )))
+}
+
+/// `GET /api/v1/publications/snapshots/{id}`: a snapshot, for its owner to review before it's published.
+pub async fn snapshot_api(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    let snapshot = records::snapshot(&state.db, id)
+        .await?
+        .filter(|s| s.owner == user)
+        .ok_or_else(|| ApiError::not_found("no such snapshot"))?;
+    let bytes = state
+        .blobs
+        .get(&BlobKey::published(id))
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("no such snapshot"))?;
+    let mut response = respond(&snapshot.name, &snapshot.content_type, bytes.into());
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+/// A published file's response: its type where a browser shows it, else an attachment, under [`CSP`].
+fn respond(name: &str, content_type: &str, body: Body) -> Response {
+    let (content_type, disposition) = match crate::shown::pane_type(content_type) {
+        Some(ty) => (ty.to_owned(), "inline".to_owned()),
+        None => (
+            "application/octet-stream".to_owned(),
+            crate::shown::attachment(name),
+        ),
+    };
+    let mut response = body.into_response();
+    let headers = response.headers_mut();
+    let value = |v: &str| HeaderValue::from_str(v).unwrap_or(HeaderValue::from_static("invalid"));
+    headers.insert(header::CONTENT_TYPE, value(&content_type));
+    headers.insert(header::CONTENT_DISPOSITION, value(&disposition));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CSP),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert("x-robots-tag", HeaderValue::from_static("noindex"));
+    response
+}
+
+// The public route.
+
+/// Requests each client address made in the current window.
+static RATES: LazyLock<Mutex<HashMap<String, (Instant, u32)>>> = LazyLock::new(Default::default);
+
+/// Whether `client` may make another request now.
+fn within_rate(client: &str) -> bool {
+    let now = Instant::now();
+    let mut rates = RATES.lock().unwrap_or_else(|e| e.into_inner());
+    if rates.len() > 10_000 {
+        rates.retain(|_, (start, _)| now.duration_since(*start) < RATE_WINDOW);
+    }
+    let entry = rates.entry(client.to_owned()).or_insert((now, 0));
+    if now.duration_since(entry.0) >= RATE_WINDOW {
+        *entry = (now, 0);
+    }
+    entry.1 += 1;
+    entry.1 <= RATE
+}
+
+/// The client's address: the last one the gateway added to `X-Forwarded-For`, else the connection's.
+fn client(headers: &HeaderMap, peer: SocketAddr) -> String {
+    headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .next_back()
+        .map(str::to_owned)
+        .unwrap_or_else(|| peer.ip().to_string())
+}
+
+fn not_found() -> Response {
+    let mut response = (StatusCode::NOT_FOUND, "not found").into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// `GET` (and `HEAD`) `/public/{token}/{name}`, without a user: the snapshot a live publication serves. An unknown,
+/// revoked, expired or misnamed link gets the same plain `404`.
+pub async fn serve(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((token, name)): Path<(String, String)>,
+) -> Response {
+    if !within_rate(&client(&headers, peer)) {
+        return (StatusCode::TOO_MANY_REQUESTS, "too many requests").into_response();
+    }
+    Publications::of(&state).serve(&token, &name).await
+}
+
+impl Publications {
+    /// A public link's response.
+    pub async fn serve(&self, token: &str, name: &str) -> Response {
+        let publication = match records::by_token(&self.db, &token_hash(token)).await {
+            Ok(Some(p)) if p.name == name => p,
+            Ok(_) => return not_found(),
+            Err(e) => {
+                tracing::warn!(error = %e, "finding a publication");
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        };
+        let bytes = match self
+            .blobs
+            .get(&BlobKey::published(publication.snapshot_id))
+            .await
+        {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return not_found(),
+            Err(e) => {
+                tracing::warn!(publication = %publication.id, error = %e, "reading a publication's snapshot");
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        };
+        if let Err(e) = records::served(&self.db, publication.id).await {
+            tracing::warn!(publication = %publication.id, error = %e, "noting a publication served");
+        }
+        let mut response = respond(&publication.name, &publication.content_type, bytes.into());
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=300"),
+        );
+        response
+    }
+}
+
+#[cfg(test)]
+mod tests;

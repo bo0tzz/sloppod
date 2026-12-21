@@ -218,6 +218,26 @@ export type ShownFile = {
   created_at: string;
   retracted_at?: string;
   retraction_reason?: string;
+  /** Its live public link, when it's published (ADR 34, 2026-12-21). */
+  publication?: Publication;
+};
+
+/** A shown file published at a public link: anyone with `url` reads the snapshot, without signing in. */
+export type Publication = {
+  id: string;
+  session_id: string;
+  shown_id: string;
+  name: string;
+  /** Absolute when the runtime knows where `/public/` is routed, else a path on this origin; empty once revoked. */
+  url: string;
+  content_type: string;
+  size: number;
+  created_at: string;
+  /** When its snapshot was last replaced, by publishing the file again. */
+  updated_at: string;
+  expires_at?: string;
+  last_served_at?: string;
+  revoked_at?: string;
 };
 
 /** A port the agent showed the user with `show_user {port}` (ADR 34): it opens on the preview domain. */
@@ -748,7 +768,7 @@ export type ProposalEdits = {
   updates?: IssueUpdate[];
   /** `sloppod.repo.act_as_owner`: which of the user's GitHub tokens to act with. */
   credential?: string;
-  /** `sloppod.grant.request`: when the grant runs out, or `null` for never. */
+  /** `sloppod.grant.request`: when the grant runs out, or `null` for never; `sloppod.shown.publish`: when the link does. */
   expires_at?: string | null;
   /** `sloppod.grant.request` for a `host`: this session, or all the user's sessions. */
   scope?: 'session' | 'owner';
@@ -954,6 +974,8 @@ export type ProposalDetail = Proposal & {
   interdiff?: string;
   /** Why that couldn't be shown. */
   interdiff_error?: string;
+  /** `sloppod.shown.publish` of a file published already: the snapshot its link serves now. */
+  previous_snapshot?: string | null;
 };
 
 /** Pull requests that build on each other, bottom first; each merges into the one below it. */
@@ -1404,6 +1426,15 @@ export const api = {
   listCredentials: () => call<Credential[]>('GET', '/credentials'),
   listQuotas: () => call<Quota[]>('GET', '/quotas'),
   getSpend: () => call<Spend>('GET', '/spend'),
+  listPublications: () => call<Publication[]>('GET', '/publications'),
+  revokePublication: (id: string) => call<void>('DELETE', `/publications/${encodeURIComponent(id)}`),
+  /** The owner publishes a shown file as it is now, or again at its link, with no proposal. */
+  publishShown: (session: string, shown: string, expiresAt?: string) =>
+    call<Publication>(
+      'POST',
+      `/sessions/${encodeURIComponent(session)}/shown/${encodeURIComponent(shown)}/publish`,
+      expiresAt ? { expires_at: expiresAt } : {},
+    ),
   listStandingApprovals: () => call<StandingApproval[]>('GET', '/standing-approvals'),
   createStandingApproval: (approval: NewStandingApproval) =>
     call<StandingApproval>('POST', '/standing-approvals', approval),

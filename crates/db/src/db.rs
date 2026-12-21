@@ -1108,10 +1108,18 @@ pub async fn deleted_sessions(db: &PgPool, owner: &str) -> sqlx::Result<Vec<Sess
     .map(readable_rows)
 }
 
-/// Ends a session's preview logins and the tokens not yet used (ADR 34), in the transaction that deletes or archives
-/// it, under the lock trading a token takes for the session: they go with the change, or neither does.
+/// Ends a session's preview logins, the tokens not yet used and its public links (ADR 34), in the transaction that
+/// deletes or archives it, under the lock trading a token takes for the session: they go with the change, or neither
+/// does.
 async fn end_previews(tx: &mut sqlx::PgConnection, id: Uuid) -> sqlx::Result<()> {
     lock_session_previews(&mut *tx, id).await?;
+    // Its public links end with it (ADR 34, 2026-12-21); the sweep deletes their snapshots.
+    sqlx::query(
+        "update publications set revoked_at = now() where session_id = $1 and revoked_at is null",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("delete from preview_tokens where session_id = $1")
         .bind(id)
         .execute(&mut *tx)

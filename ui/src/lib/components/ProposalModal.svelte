@@ -38,7 +38,8 @@
   import { diffStats, diffTexts, parseUnifiedDiff } from '#lib/diff.ts';
   import { readStored, writeStored } from '#lib/storage.ts';
   import { workHref, workTitle } from '#lib/work-refs.svelte.ts';
-  import { absoluteTime } from '#lib/format.ts';
+  import { absoluteTime, bytes } from '#lib/format.ts';
+  import { INLINE_TYPES, snapshotUrl } from '#lib/shown.ts';
   import {
     actingAs,
     planChanges,
@@ -145,6 +146,13 @@
   const plan = $derived(shown.kind === 'sloppod.work.plan' ? planChanges(shown) : null);
   const skill = $derived(shown.kind === 'sloppod.skill.save' ? (shown.payload as SkillProposalPayload) : null);
   const newTag = $derived(shown.kind === 'sloppod.tag.create' ? (shown.payload as { name: string; reason?: string | null }) : null);
+  const publishing = $derived(
+    shown.kind === 'sloppod.shown.publish'
+      ? (shown.payload as { snapshot: string; name: string; content_type: string; size: number; update?: boolean; expires_at?: string | null })
+      : null,
+  );
+  /** For publishing: how long the link lasts, in days, or never. */
+  let publishFor = $state<'never' | '1' | '7' | '30'>('never');
   // The titles of the items a plan's moves point at, from the graph as it is now.
   let planTitles = $state(new Map<string, string>());
   $effect(() => {
@@ -268,6 +276,7 @@
     if (issueUpdates) edits.updates = updateDrafts.filter((draft) => draft.make).map(({ make: _make, ...update }) => update);
     if (pr && autoMerge !== (pr.auto_merge === true)) edits.auto_merge = autoMerge;
     if (stack && autoMerge !== (stack.auto_merge === true)) edits.auto_merge = autoMerge;
+    if (publishing && publishFor !== 'never') edits.expires_at = new Date(Date.now() + Number(publishFor) * 86_400_000).toISOString();
     try {
       applyResult(await api.approveProposal(detail.id, edits, detail.version));
       editing = false;
@@ -587,6 +596,38 @@
               {/if}
             </Text>
           </div>
+        {:else if publishing}
+          <div class="flex flex-col gap-3" data-testid="proposal-publish">
+            <Heading tag="h2" size="tiny" data-testid="proposal-title">{summary.title}</Heading>
+            <Text color="muted" size="small">
+              {bytes(publishing.size)} · {publishing.content_type.split(';')[0]}. This is the file as it was when the agent proposed
+              it: approving publishes exactly these bytes, which anyone with the link can open without signing in, until you
+              revoke it in Settings.
+            </Text>
+            <div class="grid gap-3 {detail?.previous_snapshot ? 'md:grid-cols-2' : ''}">
+              {#if detail?.previous_snapshot}
+                <div class="flex flex-col gap-1">
+                  <Text size="small" fontWeight="semi-bold">Published now</Text>
+                  {@render snapshotView(detail.previous_snapshot, publishing.content_type, 'proposal-publish-previous')}
+                </div>
+              {/if}
+              <div class="flex flex-col gap-1">
+                {#if detail?.previous_snapshot}<Text size="small" fontWeight="semi-bold">Proposed</Text>{/if}
+                {@render snapshotView(publishing.snapshot, publishing.content_type, 'proposal-publish-snapshot')}
+              </div>
+            </div>
+            {#if pending && !publishing.update}
+              <label class="flex items-center gap-2 text-sm">
+                The link lasts
+                <select class="bg-light-100 rounded-lg px-2 py-1" bind:value={publishFor} data-testid="proposal-publish-expiry">
+                  <option value="never">until you revoke it</option>
+                  <option value="1">a day</option>
+                  <option value="7">a week</option>
+                  <option value="30">30 days</option>
+                </select>
+              </label>
+            {/if}
+          </div>
         {:else if newTag}
           <div class="flex flex-col gap-3">
             <Heading tag="h2" size="tiny" data-testid="proposal-title">{summary.title}</Heading>
@@ -715,6 +756,24 @@
     </div>
   </ModalFooter>
 </Dialog>
+
+{#snippet snapshotView(snapshot: string, type: string, testid: string)}
+  {#if INLINE_TYPES.includes(type)}
+    <img src={snapshotUrl(snapshot)} alt="The snapshot" class="border-light-200 max-h-96 max-w-full self-start rounded-lg border" data-testid={testid} />
+  {:else if /^(text\/|image\/svg\+xml|application\/(pdf|json))/.test(type)}
+    <!-- Served sandboxed, with no scripts and no requests of its own (ADR 34). -->
+    <iframe
+      src={snapshotUrl(snapshot)}
+      title="The snapshot"
+      sandbox=""
+      referrerpolicy="no-referrer"
+      class="border-light-200 h-96 w-full rounded-lg border bg-white"
+      data-testid={testid}
+    ></iframe>
+  {:else}
+    <a href={snapshotUrl(snapshot)} download class="text-primary text-sm" data-testid={testid}>Download the snapshot</a>
+  {/if}
+{/snippet}
 
 {#snippet issueList()}
   <div class="flex flex-col gap-3">

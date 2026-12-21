@@ -683,6 +683,36 @@ pub mod api {
         /// the next read that finds it clears it.
         #[serde(default)]
         pub gone: bool,
+        /// Its live public link, when the owner published it (ADR 34, 2026-12-21).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub publication: Option<Box<Publication>>,
+    }
+
+    /// A shown file published at a public link (ADR 34, 2026-12-21): anyone with `url` reads the snapshot it serves,
+    /// without signing in, until it's revoked or expires.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct Publication {
+        pub id: Uuid,
+        pub session_id: Uuid,
+        pub shown_id: Uuid,
+        /// The file's name, the link's last segment.
+        pub name: String,
+        /// The public link: absolute when the runtime knows where `/public/` is routed (`SLOPPOD_PUBLISH_URL`, else
+        /// `SLOPPOD_PUBLIC_URL`), else a path on the UI's own origin. Empty once revoked.
+        pub url: String,
+        pub content_type: String,
+        /// The snapshot's size, in bytes.
+        pub size: u64,
+        pub created_at: String,
+        /// When its snapshot was last replaced, by publishing the file again.
+        pub updated_at: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub expires_at: Option<String>,
+        /// When the link was last served, to the minute.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub last_served_at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub revoked_at: Option<String>,
     }
 
     /// A port the agent showed the user with `show_user {port}` (ADR 34): the UI opens it on the preview domain, with a
