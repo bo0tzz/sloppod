@@ -6,7 +6,8 @@ sloppod ships as an OCI Helm chart, `oci://ghcr.io/bo0tzz/charts/sloppod`, publi
 - `ghcr.io/bo0tzz/sloppod-session`: the session image with the supervisor, the Claude Code adapter, mise and the memini plugin.
   A new session image reaches running sessions as they go quiet: a session idle for 15 minutes, with no turn, nothing queued, no open request and none of its agent's commands running, whose pod runs another image, gets a new pod, and its agent resumes the conversation.
   While any session pod can't be placed for lack of resources, no pod is replaced (#454).
-  A session whose agent was asked to make room for the image (its pod over a day old) gets one once it has been quiet for a minute, checked every minute.
+  An open `ask_user` question doesn't hold it up: the runtime keeps it, and its answer reaches the agent in the new pod.
+  A session whose agent was asked to make room (once its pod is over a day old, and once per pod: every merge to main publishes an image) gets one once it has been quiet for a minute, checked every minute.
   A session whose supervisor predates reporting its commands waits for 2 hours of quiet instead
 
 Releases are `v<version>` tags: chart `<version>` on images tagged `v<version>` (and `latest`).
