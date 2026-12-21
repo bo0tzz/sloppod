@@ -71,7 +71,7 @@ impl RequestPolicy for ModelPolicy {
             return Ok(refuse(
                 request,
                 format!(
-                    "sloppod: sessions may only call the model API's inference endpoint (POST /v1/messages); {} {} was refused.\n",
+                    "sloppod: sessions may only call the model API's inference endpoint (POST /v1/messages) and read their account's policy limits (GET {POLICY_LIMITS}); {} {} was refused.\n",
                     request.method,
                     request.path_only()
                 ),
@@ -232,7 +232,27 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(matches!(decision, Decision::Allow { .. }), "{decision:?}");
+        assert_eq!(
+            decision,
+            Decision::allow_with(
+                vec![("authorization".into(), "Bearer sk-work".into())],
+                Vec::new()
+            )
+        );
+        for (method, path) in [
+            ("POST", "/api/claude_code/policy_limits"),
+            ("GET", "/api/claude_code/policy_limits/x"),
+            ("GET", "/api/claude_code/policy_limit"),
+        ] {
+            let decision = policy
+                .decide(&session, &request(method, path))
+                .await
+                .unwrap();
+            assert!(
+                matches!(&decision, Decision::Deny { .. }),
+                "{method} {path}: {decision:?}"
+            );
+        }
         credentials.delete("dev", work).await.unwrap();
         let decision = policy
             .decide(&session, &request("POST", "/v1/messages"))

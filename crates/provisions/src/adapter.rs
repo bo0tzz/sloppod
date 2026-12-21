@@ -232,8 +232,8 @@ fn environment(context: &AgentContext, acts: bool, web_fetch: bool) -> String {
          of exactly that `https` URL (or its `.md` version)",
     );
     lines.push_str(if web_fetch {
-        ". Read a web page with WebFetch, not `curl` or what you remember; with `web:read` it reaches any public \
-         host."
+        ". Read web pages with WebFetch (`curl` if you lack it), not from memory; `web:read` lets both read \
+         public pages."
     } else {
         ", as you would any other (`curl`)."
     });
