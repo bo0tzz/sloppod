@@ -11,7 +11,7 @@ What they run on:
 mise run evals                        # the cases whose inputs changed, 5 runs each, on claude-haiku-5-5
 mise run evals -- --all               # every case, e.g. on a new release of Claude Code or the model
 mise run evals -- --only highlight/   # of those, the cases whose id contains this
-mise run evals -- --runs 10 --verbose # more runs, with every run's calls and reply
+mise run evals -- --runs 10 --verbose # every case, 10 runs each, with every run's calls and reply
 mise run evals -- --model claude-sonnet-5-5
 mise run evals -- --save-baseline     # store the pass rates of the cases that ran as their baseline
 ```
@@ -22,12 +22,12 @@ A full run is long (each agent case takes up to 8 replies, with a second model a
 
 - a judge case's rendered judge prompt; a review case's rendered round prompt and the reviewer's instructions; an agent case's session prompt (the one without a repository for `"repository": false`), every tool's text and the notice it ends with, if it has one;
 - the case's own JSON;
-- the models: the case's `model`, `--model`, `--sim-model` and the judge's;
+- the models it runs on: a judge case's the judge's, a review case's its `model` or `--model`, an agent case's its `model` or `--model`, and `--sim-model`;
 - the eval code that runs and scores it (`agent.mjs`, `baseline.mjs`, `run.mjs`, `score.mjs`, `simulate.mjs`, `sloppod-mcp.mjs`).
 
-Every agent case gets the whole session prompt and every tool, so a change to any of them runs every agent case: picking cases by the tool they're about would hide the knock-on regressions a run is there to catch. A judge or review case runs only when its own prompt changes. A case with no baseline entry (a new one) always runs. The report says how many cases it skipped as unchanged. What the hashes can't see (a new release of Claude Code, a model changing behind the same name) takes `--all`; `--only` filters either selection.
+Every agent case gets the whole session prompt and every tool, so a change to any of them runs every agent case: picking cases by the tool they're about would hide the knock-on regressions a run is there to catch. A judge or review case runs only when its own prompt changes. A case with no baseline entry (a new one) always runs. The report says how many cases it skipped as unchanged. What the hashes can't see (a new release of Claude Code, a model changing behind the same name) takes `--all`, as does a run that asks for more samples: an explicit `--runs` runs every case too. `--only` filters either selection.
 
-`--save-baseline` writes the entries of the cases that ran and keeps every other entry as it is, so a run of one new case, or of `--only`, saves just those. `--save-hashes` runs nothing: it stores each case's current hash and keeps its rate, for a change to the eval code known to leave the results as they were (a comment, a refactor). It's how the hashes were first seeded; don't use it to skip a run a change to the texts needs.
+`--save-baseline` writes the entries of the cases that ran and keeps every other entry as it is, so a run of one new case, or of `--only`, saves just those. It merges into the file as it is when it saves, so two runs of different cases can both save, and it drops the entries of cases that are gone even when nothing ran. `--save-hashes` runs nothing: it stores each case's current hash and keeps its rate, for a change to the eval code known to leave the results as they were (a comment, a refactor). It's how the hashes were first seeded; don't use it to skip a run a change to the texts needs.
 
 `dev/evals/evals.sh` first renders the live texts from the runtime's code (`writes_the_texts_for_the_evals` in `crates/runtime/src/evals.rs`, an ignored test, so it reaches the crate's private parts) into `target/eval-texts.json`, then `run.mjs` runs each case on them. The texts are what a fully granted work session gets, not on autopilot. The judge's prompt is rendered for each judge case from its message and what's in flight. A review case's round prompt is rendered from its `review`: the first round's, or with `previous` (the last round's `head_sha` and `findings`) and the author's `replies`, the second's.
 

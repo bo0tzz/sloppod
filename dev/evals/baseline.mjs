@@ -32,19 +32,28 @@ function caseTexts(c, texts) {
   };
 }
 
-// The hash of a case's inputs: its texts, the case itself, the models (the case's own, `--model`, `--sim-model` and
-// the judge's) and the eval code (`code`, from `codeHash`). What it can't see, such as a new release of Claude Code or
+// The models a case runs on: a judge case the judge's; a review case its own or `--model`; an agent case its own or
+// `--model`, and `--sim-model` for its simulated tools.
+function caseModels(c, { model, simModel, judgeModel }) {
+  if (c.message) return [judgeModel];
+  if (c.review) return [c.model ?? model];
+  return [c.model ?? model, simModel];
+}
+
+// The hash of a case's inputs: its texts, the case itself, the models it runs on and the eval code (`code`, from
+// `codeHash`). What it can't see, such as a new release of Claude Code or
 // a model behind the same name, takes `--all`.
 export function caseHash(c, texts, { model, simModel, judgeModel, code }) {
-  const inputs = { case: c, texts: caseTexts(c, texts), models: [c.model ?? null, model, simModel, judgeModel], code };
+  const inputs = { case: c, texts: caseTexts(c, texts), models: caseModels(c, { model, simModel, judgeModel }), code };
   return createHash('sha256').update(JSON.stringify(inputs)).digest('hex').slice(0, 16);
 }
 
-// The cases a run runs: with `all`, every case; otherwise those with no baseline entry or whose hash differs from the
-// stored one. `only` filters either. `skipped` counts the cases left out as unchanged.
-export function selectCases(cases, entries, hashes, { all = false, only } = {}) {
+// The cases a run runs: with `all`, or `runs` given (asking for more samples, or fewer, of the same inputs), every
+// case; otherwise those with no baseline entry or whose hash differs from the stored one. `only` filters either.
+// `skipped` counts the cases left out as unchanged.
+export function selectCases(cases, entries, hashes, { all = false, only, runs } = {}) {
   const wanted = cases.filter((c) => !only || c.id.includes(only));
-  const run = wanted.filter((c) => all || entries[c.id]?.hash !== hashes[c.id]);
+  const run = wanted.filter((c) => all || runs !== undefined || entries[c.id]?.hash !== hashes[c.id]);
   return { run, skipped: wanted.length - run.length };
 }
 

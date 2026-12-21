@@ -50,16 +50,21 @@ test("a judge or review case runs when its own prompt changes, not another's", (
   assert.deepEqual(ran({ ...texts, review_instructions: 'Changed.' }), ['review/a']);
 });
 
-test('a change to the eval code or a model runs every case', () => {
+test('a change to the eval code runs every case, and a change of model the cases that run on it', () => {
   assert.equal(ran(texts, { ...options, code: 'c1' }).length, 5);
-  assert.equal(ran(texts, { ...options, model: 'claude-sonnet-5-5' }).length, 5);
-  assert.equal(ran(texts, { ...options, simModel: 'claude-sonnet-5-5' }).length, 5);
-  assert.equal(ran(texts, { ...options, judgeModel: 'claude-sonnet-5-5' }).length, 5);
+  assert.deepEqual(ran(texts, { ...options, model: 'claude-sonnet-5-5' }), ['ask/a', 'ask/bare', 'review/a']);
+  assert.deepEqual(ran(texts, { ...options, simModel: 'claude-sonnet-5-5' }), ['ask/a', 'ask/bare']);
+  assert.deepEqual(ran(texts, { ...options, judgeModel: 'claude-sonnet-5-5' }), ['judge/a', 'judge/b']);
+  const own = [agent, bare, judgeA, judgeB, { ...review, model: 'claude-sonnet-5-5' }];
+  const before = saved(hashes(texts, options, own));
+  const after = hashes(texts, { ...options, model: 'claude-opus-5-5' }, own);
+  assert.deepEqual(selectCases(own, before, after).run.map((c) => c.id), ['ask/a', 'ask/bare']);
 });
 
-test('--all runs every case and --only filters either selection', () => {
+test('--all or an explicit --runs runs every case, and --only filters either selection', () => {
   const entries = saved(hashes());
   assert.equal(selectCases(cases, entries, hashes(), { all: true }).run.length, 5);
+  assert.equal(selectCases(cases, entries, hashes(), { runs: '10' }).run.length, 5);
   assert.deepEqual(selectCases(cases, entries, hashes(), { all: true, only: 'judge/' }), { run: [judgeA, judgeB], skipped: 0 });
   const changed = hashes({ ...texts, session: 'Changed.' });
   assert.deepEqual(selectCases(cases, entries, changed, { only: 'ask/' }), { run: [agent], skipped: 1 });

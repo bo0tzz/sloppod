@@ -26,7 +26,7 @@ const { values: args } = parseArgs({
     model: { type: 'string', default: 'claude-haiku-5-5' },
     'judge-model': { type: 'string' },
     'sim-model': { type: 'string', default: 'claude-haiku-5-5' },
-    runs: { type: 'string', default: '5' },
+    runs: { type: 'string' },
     only: { type: 'string' },
     all: { type: 'boolean', default: false },
     'save-hashes': { type: 'boolean', default: false },
@@ -37,7 +37,7 @@ const { values: args } = parseArgs({
 });
 if (!args.texts) throw new Error('--texts or SLOPPOD_EVAL_TEXTS names the rendered texts');
 const texts = JSON.parse(readFileSync(args.texts, 'utf8'));
-const runs = Number(args.runs);
+const runs = Number(args.runs ?? 5);
 const judgeModel = args['judge-model'] ?? texts.judge_model;
 
 const cases = readdirSync(join(here, 'cases'))
@@ -52,7 +52,13 @@ const hashes = Object.fromEntries(
   cases.map((c) => [c.id, caseHash(c, texts, { model: args.model, simModel: args['sim-model'], judgeModel, code })]),
 );
 const ids = cases.map((c) => c.id);
-const saveBaseline = (entries) => writeFileSync(baselinePath, `${JSON.stringify({ cases: mergeBaseline(baseline.cases, entries, ids) }, null, 2)}\n`);
+// Merges into the baseline as it is when saving, not as it was when the run began, so another run's save meanwhile stays.
+// Leaves the file as it is when that changes nothing.
+function saveBaseline(entries) {
+  const now = readFileSync(baselinePath, 'utf8');
+  const next = `${JSON.stringify({ cases: mergeBaseline(JSON.parse(now).cases, entries, ids) }, null, 2)}\n`;
+  if (next !== now) writeFileSync(baselinePath, next);
+}
 
 // Stores each case's hash as it is now, keeping its rate, without running anything: for a change known to leave the
 // results as they were, such as one to the eval code's comments. Cases with no baseline entry stay without one.
@@ -65,9 +71,11 @@ if (args['save-hashes']) {
   process.exit(0);
 }
 
-const { run: ran, skipped } = selectCases(cases, baseline.cases, hashes, { all: args.all, only: args.only });
+const { run: ran, skipped } = selectCases(cases, baseline.cases, hashes, { all: args.all, only: args.only, runs: args.runs });
 const unchanged = skipped ? `${skipped} cases skipped as unchanged since the baseline (--all runs them)` : '';
 if (!ran.length) {
+  // Still takes out the entries of cases that are gone.
+  if (args['save-baseline']) saveBaseline({});
   console.log(`nothing to run: ${unchanged || 'no case matches'}`);
   process.exit(0);
 }
