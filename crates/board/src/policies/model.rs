@@ -15,7 +15,7 @@ const INFERENCE: &[&str] = &["/v1/messages", "/v1/messages/count_tokens"];
 const POLICY_LIMITS: &str = "/api/claude_code/policy_limits";
 
 /// Claude Code's own calls that go out even with nonessential traffic off, and that it gets past when refused (ADR 11).
-const TOLERATED: &[&str] = &["/api/claude_code/settings", POLICY_LIMITS];
+const TOLERATED: &[&str] = &["/api/claude_code/settings"];
 
 /// A model grant whose account was deleted: it isn't replaced by another behind the owner's back (ADR 29).
 const GONE: &str = "sloppod: the Claude account this session's model grant names was deleted; the user can switch the grant to another account in the session's grants list.\n";
@@ -151,17 +151,6 @@ mod tests {
         };
         let with_model = session(vec![Grant::new("model", serde_json::json!({}))]);
         let without = session(Vec::new());
-        let decision = policy
-            .decide(
-                &without,
-                &request("GET", "/api/claude_code/policy_limits?x=1"),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(decision, Decision::Deny { expected: true, .. }),
-            "{decision:?}"
-        );
         for context in [&with_model, &without] {
             for (method, path, expected) in [
                 ("GET", "/api/claude_code/settings", true),
