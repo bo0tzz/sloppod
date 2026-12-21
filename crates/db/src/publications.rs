@@ -142,10 +142,10 @@ pub async fn publish(
         return Ok(None);
     }
     // A link past its expiry the sweep hasn't revoked yet ends here: publishing again makes a new link rather than
-    // bringing that one back.
+    // bringing that one back. Expired by the clock now, after waiting for the locks, not when the transaction began.
     sqlx::query(
         "update publications set revoked_at = expires_at \
-         where shown_id = $1 and revoked_at is null and expires_at <= now()",
+         where shown_id = $1 and revoked_at is null and expires_at <= clock_timestamp()",
     )
     .bind(snapshot.shown_id)
     .execute(&mut *tx)

@@ -372,6 +372,15 @@ async fn an_archived_sessions_files_are_not_published(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(s.get(&token, &name).await.0, StatusCode::NOT_FOUND);
+    // Waking it doesn't bring that link back.
+    db::set_unarchived(&s.pool, s.session.id).await.unwrap();
+    assert_eq!(s.get(&token, &name).await.0, StatusCode::NOT_FOUND);
+    assert!(
+        records::live_of_shown(&s.pool, shown)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     db::set_archived(&s.pool, s.session.id).await.unwrap();
     let refused = Publish::new(s.publications.clone())
