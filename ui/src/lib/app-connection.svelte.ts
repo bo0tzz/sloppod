@@ -1,6 +1,7 @@
 import { AcpConnection, acpUrl, type ConnectionState, type RequestId } from './acp/connection.ts';
 import type { InitializeResponse } from './acp/types.ts';
 import { account } from './account.svelte.ts';
+import { retrying, unavailableRpc } from './retry.ts';
 
 /** What shares the app's connection: the session list, the usage meters, an open session. */
 export type Consumer = {
@@ -79,6 +80,14 @@ class AppConnection {
   request<T = unknown>(method: string, params: unknown): Promise<T> {
     if (!this.#conn) return Promise.reject(new Error('Not connected'));
     return this.#conn.request<T>(method, params);
+  }
+
+  /**
+   * A request that's safe to repeat (one that only reads), tried again while it fails `unavailable`, as while a rolling
+   * deploy hands the session to another replica. Any other goes through `request`, once.
+   */
+  requestRepeatable<T = unknown>(method: string, params: unknown): Promise<T> {
+    return retrying(() => this.request<T>(method, params), unavailableRpc);
   }
 
   notify(method: string, params: unknown) {

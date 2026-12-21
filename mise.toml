@@ -13,11 +13,12 @@ age = "1.4.0"
 go = "1.27.5"
 
 [tasks."ui:check"]
-description = "UI type check, the sops sealer's tests, and end-to-end tests against the mock runtime"
+description = "UI type check, unit tests, the sops sealer's tests, and end-to-end tests against the mock runtime"
 dir = "ui"
 run = [
   "npm ci",
   "npm run check",
+  "npm run test:unit",
   "go -C sealers/sops vet ./... && go -C sealers/sops test ./...",
   "npm run test:e2e",
 ]

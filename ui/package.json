@@ -12,6 +12,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+    "test:unit": "node --test tests/unit/",
     "mock": "node mock/server.mjs",
     "sealers": "sealers/sops/build.sh static/sealers",
     "test:e2e": "npm run sealers && SLOPPOD_BUILD=e2e vite build && playwright test --project=e2e",

@@ -92,6 +92,7 @@ jobs:
           cache_save: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/ui-deps
       - run: npm run check
+      - run: npm run test:unit
       # The sops sealer's browser half (ADR 36), tested natively against the real sops.
       - run: test -z "$(gofmt -l .)" && go vet ./... && go test ./...
         working-directory: ui/sealers/sops
