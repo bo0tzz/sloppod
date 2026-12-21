@@ -1,4 +1,3 @@
-{{- if .Values.networkPolicy.enabled }}
 # The authorizer trusts the source address Envoy reports, and its answers carry credentials, so only Cilium's
 # Envoy (on the host network) may reach it.
 apiVersion: cilium.io/v2
@@ -42,11 +41,11 @@ spec:
         - ports:
             - port: "8083"
               protocol: TCP
-{{- end }}
-{{- if and .Values.networkPolicy.enabled .Values.toolStore.enabled }}
+{{- if .Values.toolStore.enabled }}
 ---
-# The tool store's installer (ADR 12) fetches from hosts a session's chosen project names (a packslip's resources), so
-# it reaches only DNS and public addresses, never the cluster or a private network.
+# The tool store's installer (ADR 12) fetches from hosts a session's chosen project names (a GitLab or Forgejo
+# release's links, a packslip's resources), so it reaches only DNS and public addresses, never the cluster or a private
+# network.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:

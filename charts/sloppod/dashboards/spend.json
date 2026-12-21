@@ -154,7 +154,7 @@
     {
       "type": "stat",
       "title": "Estimated cost",
-      "description": "Claude Code's own estimate of what its requests would cost at API prices, whether or not they ran on a subscription. Claude models only: Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (where the endpoint is LiteLLM, what it says they spent shows on their sessions in the UI).",
+      "description": "Claude Code's own estimate of what its requests to Claude would cost at API prices, whether or not they ran on a subscription, and what requests to endpoint models cost. Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -165,7 +165,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum(sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\", sloppod.temporality=\"delta\"}[$__range]))",
+          "expr": "sum((sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\", sloppod.temporality=\"delta\"}[$__range]) or sum_over_time(claude_code.token.usage{sloppod.model=~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\", sloppod.temporality=\"delta\"}[$__range]) * on (sloppod.model, type) group_left () max by (sloppod.model, type) (last_over_time(sloppod.endpoint.price[1d]))))",
           "refId": "A",
           "legendFormat": "__auto",
           "range": false,
@@ -315,7 +315,7 @@
     {
       "type": "stat",
       "title": "Cost per merged pull request",
-      "description": "All spend in the range, over the pull requests merged in it. Claude models only, spend and merges alike (a merge counts for the session that proposed it): Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (where the endpoint is LiteLLM, what it says they spent shows on their sessions in the UI).",
+      "description": "All spend in the range, over the pull requests merged in it. Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -326,7 +326,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum(sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\", sloppod.temporality=\"delta\"}[$__range])) / sum (increase(sloppod.events{event.name=\"sloppod.pull_request.merged\", sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\"}[$__range]))",
+          "expr": "sum((sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\", sloppod.temporality=\"delta\"}[$__range]) or sum_over_time(claude_code.token.usage{sloppod.model=~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\", sloppod.temporality=\"delta\"}[$__range]) * on (sloppod.model, type) group_left () max by (sloppod.model, type) (last_over_time(sloppod.endpoint.price[1d])))) / sum (increase(sloppod.events{event.name=\"sloppod.pull_request.merged\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\"}[$__range]))",
           "refId": "A",
           "legendFormat": "__auto",
           "range": false,
@@ -370,7 +370,7 @@
     {
       "type": "timeseries",
       "title": "Cost by owner",
-      "description": "Claude models only: Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (where the endpoint is LiteLLM, what it says they spent shows on their sessions in the UI).",
+      "description": "Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -382,7 +382,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum by (sloppod.session.owner) (sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\", sloppod.temporality=\"delta\"}[$__interval]))",
+          "expr": "sum by (sloppod.session.owner) ((sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\", sloppod.temporality=\"delta\"}[$__interval]) or sum_over_time(claude_code.token.usage{sloppod.model=~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\", sloppod.temporality=\"delta\"}[$__interval]) * on (sloppod.model, type) group_left () max by (sloppod.model, type) (last_over_time(sloppod.endpoint.price[1d]))))",
           "refId": "A",
           "legendFormat": "{{sloppod.session.owner}}",
           "range": true,
@@ -433,7 +433,7 @@
     {
       "type": "timeseries",
       "title": "Cost by model",
-      "description": "The model Claude Code names on each request, which includes the small model it uses for chores. Claude models only: Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (where the endpoint is LiteLLM, what it says they spent shows on their sessions in the UI).",
+      "description": "The model Claude Code names on each request, which includes the small model it uses for chores. Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -445,7 +445,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum by (model) (sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\", sloppod.temporality=\"delta\"}[$__interval]))",
+          "expr": "sum by (model) ((sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\", sloppod.temporality=\"delta\"}[$__interval]) or sum_over_time(claude_code.token.usage{sloppod.model=~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\", sloppod.temporality=\"delta\"}[$__interval]) * on (sloppod.model, type) group_left () max by (sloppod.model, type) (last_over_time(sloppod.endpoint.price[1d]))))",
           "refId": "A",
           "legendFormat": "{{model}}",
           "range": true,
@@ -496,7 +496,7 @@
     {
       "type": "timeseries",
       "title": "Cost by session kind",
-      "description": "Claude models only: Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (where the endpoint is LiteLLM, what it says they spent shows on their sessions in the UI).",
+      "description": "Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -508,7 +508,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum by (sloppod.session.kind) (sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\", sloppod.temporality=\"delta\"}[$__interval]))",
+          "expr": "sum by (sloppod.session.kind) ((sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\", sloppod.temporality=\"delta\"}[$__interval]) or sum_over_time(claude_code.token.usage{sloppod.model=~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\", sloppod.temporality=\"delta\"}[$__interval]) * on (sloppod.model, type) group_left () max by (sloppod.model, type) (last_over_time(sloppod.endpoint.price[1d]))))",
           "refId": "A",
           "legendFormat": "{{sloppod.session.kind}}",
           "range": true,
@@ -621,7 +621,7 @@
     {
       "type": "table",
       "title": "Sessions that spent most",
-      "description": "Claude models only: Claude Code prices every model at Anthropic's rates, so sessions on endpoint models are left out (where the endpoint is LiteLLM, what it says they spent shows on their sessions in the UI).",
+      "description": "Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -632,7 +632,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "topk(25, sum by (sloppod.session.id, sloppod.session.owner, sloppod.session.kind, sloppod.model) (sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\", sloppod.temporality=\"delta\"}[$__range])))",
+          "expr": "topk(25, sum by (sloppod.session.id, sloppod.session.owner, sloppod.session.kind, sloppod.model) ((sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\", sloppod.temporality=\"delta\"}[$__range]) or sum_over_time(claude_code.token.usage{sloppod.model=~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\", sloppod.temporality=\"delta\"}[$__range]) * on (sloppod.model, type) group_left () max by (sloppod.model, type) (last_over_time(sloppod.endpoint.price[1d])))))",
           "refId": "A",
           "legendFormat": "__auto",
           "range": false,
@@ -703,6 +703,76 @@
       }
     },
     {
+      "type": "table",
+      "title": "Endpoint tokens with no price",
+      "description": "Tokens used on endpoint models whose endpoint publishes no price for them (or none for that type of token), by model and type. Their spend is left out of the cost panels above rather than counted as free or at Opus's rates, and work items whose sessions used them have no cost. The runtime reads prices from LiteLLM's model info every 5 minutes while a session is on the model; set the model's input_cost_per_token and output_cost_per_token there for it to be priced.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.model, type) (sum_over_time(claude_code.token.usage{sloppod.model=~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.session.kind=~\"$kind\", sloppod.temporality=\"delta\"}[$__range]) unless on (sloppod.model, type) max by (sloppod.model, type) (last_over_time(sloppod.endpoint.price[1d])))",
+          "refId": "A",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "Value #A": "Tokens",
+              "sloppod.model": "Model",
+              "type": "Type"
+            }
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
+              {
+                "field": "Tokens",
+                "desc": true
+              }
+            ]
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto"
+          },
+          "decimals": 0,
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "id": 19,
+      "gridPos": {
+        "h": 6,
+        "w": 24,
+        "x": 0,
+        "y": 30
+      }
+    },
+    {
       "type": "row",
       "title": "Quota",
       "id": 10,
@@ -710,7 +780,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 30
+        "y": 36
       },
       "collapsed": false,
       "panels": []
@@ -780,7 +850,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 31
+        "y": 37
       }
     },
     {
@@ -842,7 +912,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 31
+        "y": 37
       }
     },
     {
@@ -905,7 +975,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 39
+        "y": 45
       }
     },
     {
@@ -1005,7 +1075,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 39
+        "y": 45
       }
     },
     {
@@ -1087,7 +1157,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 47
+        "y": 53
       }
     },
     {
@@ -1330,7 +1400,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 47
+        "y": 53
       }
     },
     {
@@ -1405,7 +1475,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 55
+        "y": 61
       }
     },
     {
@@ -1492,7 +1562,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 55
+        "y": 61
       }
     }
   ]

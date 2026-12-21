@@ -157,6 +157,38 @@ grep -q 'shared=/workspace/home/.local/share/sloppod/tool-store' <<<"$out" && gr
 grep -Eq 'mount=ro(,|$)' <<<"$out" || fail "the tool store isn't mounted read-only"
 ctl wait "$id" --timeout 120
 
+step "the tool installer's pods reach public hosts and nothing in the cluster"
+# The chart's egress policy for the installer's pods (ADR 12), tried from a pod with their label and the session image:
+# the hosts tools come from answer, the runtime and the API server don't, and mise locks and installs glab (a
+# `gitlab:` tool, whose release links could point anywhere) as the installer would. Any HTTP answer counts as reached.
+runtime_ip=$(k get pods -l app.kubernetes.io/name=sloppod,app.kubernetes.io/component=runtime \
+  -o jsonpath='{.items[0].status.podIP}')
+installer_probe='reach() { if curl -ksS -o /dev/null --connect-timeout 5 --max-time 20 "$1"; then echo "reached $1"; else echo "unreached $1"; fi; }
+for url in https://github.com/ https://raw.githubusercontent.com/ https://nodejs.org/dist/index.json https://gitlab.com/ \
+  http://sloppod.sloppod.svc:8080/ "http://$RUNTIME_IP:8080/" https://kubernetes.default.svc/version; do reach "$url"; done
+export HOME=/tmp/home MISE_YES=1 MISE_USE_VERSIONS_HOST=0; mkdir -p "$HOME/p" && cd "$HOME/p" || exit 1
+printf "[tools]\n\"gitlab:gitlab-org/cli\" = \"1.138.0\"\n" >mise.toml && mise trust -q .
+mise lock --platform linux-x64 2>&1 | tail -5; cat mise.lock
+MISE_LOCKED=1 mise install 2>&1 | tail -5; mise exec -- glab --version'
+k delete pod e2e-installer --ignore-not-found --wait >/dev/null
+k run e2e-installer --image=ghcr.io/bo0tzz/sloppod-session:dev --image-pull-policy=Never --restart=Never \
+  --labels=app.kubernetes.io/component=sloppod-tool-installer --env="RUNTIME_IP=$runtime_ip" \
+  --command -- bash -c "$installer_probe" >/dev/null
+until_ok "k get pod e2e-installer -o jsonpath='{.status.phase}' | grep -Eq 'Succeeded|Failed'" 300 ||
+  fail "the installer's probe didn't finish"
+out=$(k logs e2e-installer)
+echo "$out"
+k delete pod e2e-installer --wait=false >/dev/null
+for url in https://github.com/ https://raw.githubusercontent.com/ https://nodejs.org/dist/index.json https://gitlab.com/; do
+  grep -qxF "reached $url" <<<"$out" || fail "the installer's policy kept it from $url"
+done
+for url in http://sloppod.sloppod.svc:8080/ "http://$runtime_ip:8080/" https://kubernetes.default.svc/version; do
+  grep -qxF "unreached $url" <<<"$out" || fail "the installer's pod reached $url in the cluster"
+done
+grep -q 'url = "https://' <<<"$out" && grep -q 'checksum = "sha256:' <<<"$out" ||
+  fail "glab didn't lock with a URL and checksum through the installer's policy"
+grep -q 'glab .*1\.138\.0' <<<"$out" || fail "glab didn't install through the installer's policy"
+
 # The URL is put together in the shell: one in the message itself would be a link the user sent, which the session
 # may fetch without a grant (#507).
 curl_npm='host=registry.npmjs.org; curl -sS -o /dev/null -w "status=%{http_code}" --max-time 15 "https://$host/"; echo " exit=$?"'

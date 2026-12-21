@@ -188,10 +188,10 @@ tolerations: []
 # Empty spreads the replicas across nodes where it can (preferred anti-affinity), so one node going down takes one.
 affinity: {}
 
+# The chart always restricts the runtime's ingress (the authorizer port only from Cilium's Envoy, the API from these
+# entities), and with the tool store on, its installer's egress to DNS and public addresses over HTTP(S). There's no
+# switch for them: sloppod needs Cilium anyway, for its sessions' policies and listeners.
 networkPolicy:
-  # Restrict the runtime's ingress (the authorizer port only from Cilium's Envoy, the API from these entities), and with
-  # the tool store on, its installer's egress to DNS and public addresses over HTTP(S).
-  enabled: true
   httpFrom: [cluster, ingress]
 
 # `helm test`, which Flux runs after an upgrade with `spec.test.enable` and rolls back on failure (docs/deploy.md,

@@ -1,7 +1,7 @@
 //! What a session is given and spends: the agents it runs (`adapter`), the MCP servers its owner defines and where
 //! they find them (`definitions`, `sources`), what its grants let it do (`grants`), its owner's skills (`skills`),
 //! what's left of its accounts' usage limits and carrying on when one runs out (`quota`, `limits`), what it spends on
-//! endpoint models (`spend`), the work only in its workspace (`checkouts`), memini through the runtime (`memory`), and
+//! endpoint models (`spend`, priced by `prices`), the work only in its workspace (`checkouts`), memini through the runtime (`memory`), and
 //! the runtime's own fetches of URLs a user gives it (`fetch`).
 
 pub mod adapter;
@@ -11,6 +11,7 @@ pub mod fetch;
 pub mod grants;
 pub mod limits;
 pub mod memory;
+pub mod prices;
 pub mod quota;
 pub mod skills;
 pub mod sources;

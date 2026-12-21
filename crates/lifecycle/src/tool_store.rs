@@ -491,9 +491,11 @@ backend = "core:rust"
     }
 
     #[test]
-    fn sends_packslip_tools_from_github_with_what_their_locks_pin() {
-        let mut request =
-            request("[tools]\nhelmfile = \"1.9.0\"\nglab = \"1.138.0\"\nelsewhere = \"1.0.0\"\n");
+    fn sends_packslip_tools_from_github_and_gitlab_and_forgejo_tools_with_what_their_locks_pin() {
+        let mut request = request(
+            "[tools]\nhelmfile = \"1.9.0\"\nglab = \"1.138.0\"\n\"forgejo:forgejo/forgejo\" = \"17.0.3\"\n\
+             elsewhere = \"1.0.0\"\n",
+        );
         request.mise_lock = r#"
 [[tools.helmfile]]
 version = "1.9.0"
@@ -510,6 +512,14 @@ backend = "gitlab:gitlab-org/cli"
 [tools.glab."platforms.linux-x64"]
 checksum = "sha256:ddd"
 url = "https://gitlab.com/gitlab-org/cli/-/releases/v1.138.0/downloads/glab"
+url_api = "https://gitlab.com/api/v4/projects/34675721/releases/v1.138.0/assets/links/1"
+
+[[tools."forgejo:forgejo/forgejo"]]
+version = "17.0.3"
+backend = "forgejo:forgejo/forgejo"
+[tools."forgejo:forgejo/forgejo"."platforms.linux-x64"]
+checksum = "sha256:fff"
+url = "https://codeberg.org/forgejo/forgejo/releases/download/v17.0.3/forgejo-17.0.3-linux-amd64"
 
 [[tools.elsewhere]]
 version = "1.0.0"
@@ -520,31 +530,35 @@ url = "https://example.com/elsewhere"
 "#
         .into();
         let plan = plan(&request).unwrap();
-        let [helmfile] = &plan.job.tools[..] else {
-            panic!("{:?}", plan.job.tools)
-        };
-        assert_eq!(helmfile.tool, "helmfile");
+        let mut sent: Vec<_> = plan
+            .job
+            .tools
+            .iter()
+            .map(|w| (w.tool.as_str(), w.entry.backend.as_str()))
+            .collect();
+        sent.sort();
         assert_eq!(
-            helmfile.entry.backend,
-            "packslip:github.com/helmfile/helmfile"
-        );
-        assert!(helmfile.entry.signer.is_some() && helmfile.entry.repository_id.is_some());
-        let mut refused = reasons(&plan);
-        refused.sort_by_key(|(tool, _)| *tool);
-        assert_eq!(
-            refused,
+            sent,
             [
-                ("elsewhere", Refusal::Unsupported),
-                ("glab", Refusal::Unsupported)
+                ("forgejo:forgejo/forgejo", "forgejo:forgejo/forgejo"),
+                ("glab", "gitlab:gitlab-org/cli"),
+                ("helmfile", "packslip:github.com/helmfile/helmfile"),
             ]
         );
-        let detail =
-            |tool: &str| match &plan.refused.iter().find(|o| o.tool == tool).unwrap().result {
-                ToolResult::Refused { detail, .. } => detail.clone(),
-                other => panic!("{other:?}"),
-            };
-        assert!(detail("elsewhere").contains("only packslip tools from GitHub"));
-        assert!(detail("glab").starts_with("gitlab tools aren't in the tool store"));
+        let helmfile = plan
+            .job
+            .tools
+            .iter()
+            .find(|w| w.tool == "helmfile")
+            .unwrap();
+        assert!(helmfile.entry.signer.is_some() && helmfile.entry.repository_id.is_some());
+        let glab = plan.job.tools.iter().find(|w| w.tool == "glab").unwrap();
+        assert_eq!(glab.entry.checksum.as_deref(), Some("sha256:ddd"));
+        assert_eq!(reasons(&plan), [("elsewhere", Refusal::Unsupported)]);
+        let ToolResult::Refused { detail, .. } = &plan.refused[0].result else {
+            panic!("{:?}", plan.refused)
+        };
+        assert!(detail.contains("only packslip tools from GitHub"));
     }
 
     #[test]

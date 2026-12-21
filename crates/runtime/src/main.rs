@@ -63,7 +63,8 @@ use sloppod_lifecycle::{
 use sloppod_observe::{config, events, traces};
 use sloppod_proposals::{proposals, reviews};
 use sloppod_provisions::{
-    adapter, checkouts, definitions, fetch, grants, limits, memory, quota, skills, sources, spend,
+    adapter, checkouts, definitions, fetch, grants, limits, memory, prices, quota, skills, sources,
+    spend,
 };
 use sloppod_session::session;
 use sloppod_state::{identity, users};

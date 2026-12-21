@@ -92,6 +92,9 @@ Each image records what it was built from, and the runtime reports it: a page's 
   - the runtime → the Kubernetes API, GitHub, Postgres and the bucket
 
   sloppod writes its own CiliumNetworkPolicy per session pod.
+  The chart always applies its own: the runtime's ingress (the ports above, and `networkPolicy.httpFrom` to the API, by default `[cluster, ingress]`) and, with the tool store, its installer's egress (below).
+  There's no value that turns them off.
+  **Upgrading from a release that had `networkPolicy.enabled`:** a deployment that set it to `false` gets both policies on upgrade, so check that `httpFrom` covers whatever reaches the API (an ingress controller in the cluster is `cluster`; one outside it needs `world` or its own entity), and drop the stale value.
 - **Room for session pods:** each session pod requests its `session.memory` (and CPU) at the same priority as the others, so Kubernetes doesn't preempt one for another.
   `session.priorityClassName` sets that priority for all of them, and `priorityClassName` the runtime pod's, so a busy cluster doesn't preempt what every session depends on; the chart doesn't create either PriorityClass, so it has to exist already.
   A session pod already running keeps the priority it was placed with, so changing `session.priorityClassName` mixes old and new until each is placed again, and a new session at a higher class can preempt a running one meanwhile: park the live sessions before changing it (they take the new class when they wake), or give the new class `preemptionPolicy: Never`.
@@ -609,7 +612,7 @@ Within that day, it doesn't lock a tool upstream again when the store has it ins
 The runtime mounts the store read-only and makes the same check itself, so it answers for such tools without starting a Job, and starts one only for the rest.
 Once a kept lock is a day old, the next request for that tool locks it upstream again, so an asset upstream replaced under the same version is found then, if that lock succeeds.
 A tool upstream won't lock is refused on its own, without the rest of the session's tools.
-It takes aqua, `github:`, packslip (for projects on GitHub) and core tools (node, rust and the like) without tool options.
+It takes aqua, `github:`, `gitlab:`, `forgejo:`, packslip (for projects on GitHub) and core tools (node, rust and the like) without tool options.
 Sessions mount the store read-only.
 At start, a session on a repository with a `mise.lock` asks the installer for the repository's tools instead of installing them into its own volume, and mise runs them from the store (`MISE_SHARED_INSTALL_DIRS`).
 A store entry the installer refuses because upstream has since replaced it is left out of the session's view of the store, so the old build doesn't run.
@@ -634,8 +637,9 @@ toolStore:
 
 The chart then makes both claims and grants the runtime `get`, `list`, `create` and `delete` on Jobs and `get` on `pods/log` in its namespace, where it reads each installer's answer.
 It also mounts the store's claim read-only in the runtime's pods.
-With `networkPolicy.enabled` (the default), the chart holds the installer's pods (`app.kubernetes.io/component: sloppod-tool-installer`) to DNS and public addresses on ports 443 and 80, never the cluster or a private network: a session can name a packslip project whose signed resources point anywhere.
-They need GitHub, the tools' download hosts (e.g. `nodejs.org`, `static.rust-lang.org`) and mise's aqua registry; a proxy or mirror on a private address needs that policy widened.
+The chart always holds the installer's pods (`app.kubernetes.io/component: sloppod-tool-installer`) to DNS and public addresses on ports 443 and 80, never the cluster or a private network: a session can name a GitLab or Forgejo project whose release links, or a packslip project whose signed resources, point anywhere.
+They need GitHub, GitLab and Forgejo hosts for their tools, the tools' download hosts (e.g. `nodejs.org`, `static.rust-lang.org`) and mise's aqua registry.
+A proxy or mirror on a private address needs a CiliumNetworkPolicy of your own that also selects those pods and allows it: Cilium adds up the policies that select a pod.
 If the namespace has other default-deny policies, allow them that egress too.
 
 ## Kubernetes access (optional)
@@ -843,8 +847,12 @@ A run on a Claude account can't start without one, and starts nothing new while 
 It also reads a week of them to estimate what a run it suggests before an account's weekly reset could spend; without a query API it suggests none.
 Work items' costs and estimates ([ADR 37](adr/0037-cost-estimates.md)) come from the same counter: the runtime reads what each session linked to an item spent once it has gone quiet, a few sessions a minute, and keeps it, so it no longer depends on the store's retention; without a query API there are none.
 After the upgrade to the release that leaves endpoint models out, the runtime reads every session again from its start, a few a minute, into a table of its own (`session_costs`; the release before keeps `session_spend`, so a rollback and its return don't mix the two): until its sessions are read, an item shows no cost, and a session whose start the store no longer has leaves its items uncosted.
+After the upgrade to the release that prices endpoint models from their tokens, the runtime reads the tokens of each session that was on one from its start, a few a minute (`session_tokens`); until then, and for a session whose start the store no longer has, its items show no cost.
 A session that started before the store's earliest data, or within 30 minutes of it, leaves its items without a cost.
 The runtime reads the gauges back by name either as exported (`sloppod.quota.utilization`, label `sloppod.credential.id`) or as converted to Prometheus' naming (`sloppod_quota_utilization_ratio`, `sloppod_credential_id`, as VictoriaMetrics' `-opentelemetry.usePrometheusNaming` has it), so either setting works.
+
+Each endpoint model with a price has `sloppod.endpoint.price`, in dollars per token, by `sloppod.model` (the model's id, `endpoint:<location>:<model>`, as sessions' telemetry has it) and `type` (`input`, `output`, `cacheRead`, `cacheCreation`, as Claude Code's `claude_code.token.usage` labels them), so a query multiplies one by the other.
+It's what the endpoint publishes (LiteLLM's model info), read every 5 minutes with the key of a session on the model, with the input price for a cache price the model doesn't have; a model with no input or output price has none.
 
 What the runtime keeps of sessions has gauges too, read again from the database every 5 minutes, so how much storage sessions hold, and why parked ones aren't archived (ADR 25), can be answered from the metrics store without its database.
 Each counts the sessions whose volume is still there (not archived, removed or purged), by `sloppod.session.phase` and `sloppod.session.hold`:
@@ -1003,7 +1011,7 @@ telemetry:
     kind: VMRule
 ```
 
-- **sloppod: Spend**: Claude Code's estimated cost and tokens by owner, model and session kind, the sessions that spent most, cost per merged pull request, each account's quota windows, sessions in a turn and refusals, where its weekly window is on course to be when it resets (at this week's pace and at the last day's, and when the last day's would run it out first), and each autopilot run's pace over time (rate, others, need, target, slots taken).
+- **sloppod: Spend**: Claude Code's estimated cost (endpoint models priced from their tokens) and tokens by owner, model and session kind, the endpoint tokens with no price, the sessions that spent most, cost per merged pull request, each account's quota windows, sessions in a turn and refusals, where its weekly window is on course to be when it resets (at this week's pace and at the last day's, and when the last day's would run it out first), and each autopilot run's pace over time (rate, others, need, target, slots taken).
 - **sloppod: Work**: cost, tokens and sessions by work item, next to its review rounds, checks and merges; one item followed by its id; the pull requests merged, with the session that proposed them; models compared on real work (cost per merge, share of proposals merged, review rounds per proposal, first rounds passed, sub-sessions' reviews passed, nudges per judged turn, and review findings by severity), by `sloppod.model` and session kind; a session's turns and the questions it asked the user (how long it waited on them) as traces; and autopilot runs that stopped.
 - **sloppod: Health**: the turn-end judge's verdicts, nudges and misfires by its version, review rounds and findings by the reviewer's version, proposals made, decided and carried out and how long that took, pull requests' checks (passed, failed, flaky) and merges, and sessions parking, waking, restarting, waiting for room and growing their volumes, and the requests sessions were denied, by host; and sessions' egress: the authorizer's p50 and p99 and its checks per second by what decided them, and requests' p99 through the listeners beside the authorizer's and the upstream's, and by new or reused upstream connection.
 
@@ -1017,8 +1025,9 @@ Each export, about once a minute, is labelled with the items linked to the sessi
 The Spend by work item panel counts each export once under its whole label, so a session linked to several items counts under all of them together (`a|b`), not under each, and one whose links changed over the range counts under each label it had; the panels for one selected item match any label containing it.
 Work items' costs (ADR 37) don't depend on the labels: they count each linked session's whole spend, from before its link too, split evenly between the items it was ever linked to.
 Cost is Claude Code's own estimate at API prices, sessions on a subscription included; Codex reports none.
-Claude Code prices every model at Anthropic's rates, endpoint models too, so the dashboards and the alert below count it for Claude models only (`sloppod.model!~"endpoint:.*"`); where the endpoint is LiteLLM, what it says an endpoint session spent shows on the session in the UI.
-Work items' costs (`docs/api.md`, "Work") leave the same series out and take what LiteLLM recorded for an endpoint session instead.
+Claude Code prices a model it doesn't know at Opus's rates, endpoint models too, so the dashboards count its cost for Claude models only (`sloppod.model!~"endpoint:.*"`), and price endpoint models from their tokens instead: `claude_code.token.usage` on an endpoint model times the runtime's `sloppod.endpoint.price` of that model and token type.
+An endpoint model with no price is left out of the cost panels, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price; set the model's `input_cost_per_token` and `output_cost_per_token` in LiteLLM for it to be priced.
+Work items' costs (`docs/api.md`, "Work") are priced the same way; the idle-spend alert below still counts Claude models only.
 
 The queries are MetricsQL on the names as sent (`sloppod.events{event.name="…"}`, `claude_code.cost.usage`), which is how VictoriaMetrics keeps OTLP metrics unless it's told otherwise: leave `-opentelemetry.usePrometheusNaming` and `-usePromCompatibleNaming` off.
 Claude Code exports its counters as deltas (`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`, its default), which VictoriaMetrics (v1.132 or later) keeps as they come, so the dashboards add them up with `sum_over_time` over `sloppod.temporality="delta"`; don't turn on deduplication or downsampling for them, which loses points.
