@@ -815,6 +815,16 @@ pub mod api {
         pub config: Value,
         pub default: bool,
         pub created_at: String,
+        /// When and why its provider last refused it, if it has since it last worked: it needs signing in again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub rejected: Option<Rejected>,
+    }
+
+    /// That a credential's provider refused it: when it was first refused since it last worked, and what was said.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct Rejected {
+        pub at: String,
+        pub reason: String,
     }
 
     /// An MCP server a definition source offers every user (ADR 2, #405), to add as one of their own definitions.

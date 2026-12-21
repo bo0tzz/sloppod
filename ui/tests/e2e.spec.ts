@@ -10323,3 +10323,31 @@ test('the owner publishes a shown file from its card, and revokes it in Settings
   const shown: { publication?: unknown }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
   expect(shown[0].publication).toBeUndefined();
 });
+
+test('a credential its provider refused needs the owner on the dashboard, and replacing its secret in Settings mends it', async ({ page }) => {
+  const added: { id: string } = await (
+    await page.request.post('/api/v1/credentials', { data: { kind: 'token', name: 'refused-token', config: {}, secret: 'old-token' } })
+  ).json();
+  try {
+    await page.request.post('/_mock/reject', { data: { credential: added.id } });
+    await page.goto('/');
+    const refused = page.getByTestId('dashboard-refused').getByTestId('dashboard-refused-credential');
+    await expect(refused).toContainText('refused-token');
+    await expect(refused).toContainText('401 Unauthorized');
+    await refused.getByRole('link').click();
+    await expect(page).toHaveURL(new RegExp(`/settings#credential-${added.id}$`));
+    const row = page.locator(`#credential-${added.id}`);
+    await expect(row.getByTestId('rejected-badge')).toBeVisible();
+    await expect(row.getByTestId('credential-rejected')).toContainText('Refused by its provider');
+    await row.getByRole('button', { name: 'Replace token' }).click();
+    const form = row.getByTestId('replace-secret-form');
+    await form.locator('input').fill('new-token');
+    await form.getByRole('button', { name: 'Save' }).click();
+    await expect(form).toBeHidden();
+    await expect(row.getByTestId('rejected-badge')).toBeHidden();
+    await page.goto('/');
+    await expect(page.getByTestId('dashboard-refused')).toBeHidden();
+  } finally {
+    await page.request.delete(`/api/v1/credentials/${added.id}`);
+  }
+});

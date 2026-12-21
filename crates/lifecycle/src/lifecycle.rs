@@ -242,6 +242,16 @@ async fn record_and_place(
     let row = db::get_session(&state.db, id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("session {id} vanished"))?;
+    // Said at the start, rather than found turn by turn.
+    for refused in sloppod_provisions::limits::refused_accounts(state, &row).await {
+        state
+            .hub
+            .record(
+                id,
+                json!({"sessionUpdate": "notice", "severity": "warning", "title": "An account was refused", "description": refused}),
+            )
+            .await;
+    }
     if let Err(e) = crate::board::session_started(&state.db, &state.hub, &row, new.work_item).await
     {
         tracing::warn!(session = %id, error = ?e, "posting a session on the board");

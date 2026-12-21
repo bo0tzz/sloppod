@@ -216,6 +216,8 @@ pub async fn seen(
         .await
     {
         Ok(Some(credential)) => {
+            // Anthropic answered with the account's limits, so it takes the account.
+            state.credentials.keep_standing(credential.id, None).await;
             record(state, None, credential.id, &credential.owner, observation).await
         }
         Ok(None) => {}
@@ -269,17 +271,25 @@ async fn read_chatgpt_of(
     };
     // When the request goes out, as for LiteLLM's spend: of two reads whose answers cross, the later sent is newer.
     let at = Utc::now();
-    let usage: Value = state
+    let response = state
         .quotas
         .http
         .get(CHATGPT_USAGE_URL)
         .bearer_auth(&tokens.access_token)
         .header("chatgpt-account-id", &tokens.account_id)
         .send()
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
+    let status = response.status();
+    if matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) {
+        let why = format!("ChatGPT refused the login when reading its limits ({status})");
+        state.credentials.keep_standing(login.id, Some(&why)).await;
+        anyhow::bail!(why);
+    }
+    let usage: Value = response.error_for_status()?.json().await?;
+    state.credentials.keep_standing(login.id, None).await;
     match from_codex(&usage, at) {
         // A replica that lost the job while the request was out keeps nothing: the lease is checked where it's kept.
         Ok(Some(observation)) => record(state, lease, login.id, &login.owner, observation).await,

@@ -375,6 +375,28 @@ async fn main() -> anyhow::Result<()> {
             next
         })
     }));
+    let failed = state.clone();
+    state.hub.set_turn_failed(Arc::new(move |id, error| {
+        let state = failed.clone();
+        Box::pin(async move { limits::turn_failed(&state, id, &error).await })
+    }));
+    let mut standing = state.credentials.standing();
+    let told = state.clone();
+    tokio::spawn(async move {
+        loop {
+            match standing.recv().await {
+                Ok(change) => told.events.emit_unattached(events::credential_standing(
+                    &change.owner,
+                    change.id,
+                    &change.kind,
+                    &change.name,
+                    change.rejected.as_ref().map(|r| r.reason.as_str()),
+                )),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
     limits::follow_quotas(&state);
     quota::announce_resets(&state);
     let settled = state.clone();

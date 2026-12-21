@@ -140,6 +140,8 @@ struct Dashboard {
     run: Option<RunView>,
     /// The owner's sign-ins to MCP servers that have lapsed (ADR 21, 2026-12-08), until they sign in again.
     sign_ins: Vec<Value>,
+    /// The owner's credentials whose provider refuses them, until they work again or are given a new secret.
+    rejected: Vec<sloppod_protocol::api::Credential>,
     /// The owner's autopilot runs that stopped since, to open each's view.
     runs: Vec<StoppedRun>,
 }
@@ -306,6 +308,13 @@ async fn dashboard(
     };
     let runs = stopped_runs(db, &user, since).await?;
     let sign_ins = crate::oauth::lapsed(&state, &user).await?;
+    let rejected = state
+        .credentials
+        .rejected(&user)
+        .await?
+        .iter()
+        .map(|row| row.to_api())
+        .collect();
 
     Ok(Json(Dashboard {
         since,
@@ -320,6 +329,7 @@ async fn dashboard(
         run,
         runs,
         sign_ins,
+        rejected,
     }))
 }
 

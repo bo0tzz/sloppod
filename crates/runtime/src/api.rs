@@ -121,6 +121,7 @@ pub fn routes() -> Router<AppState> {
         .route("/credentials/{id}/default", post(default_credential))
         .route("/credentials/{id}/webhook-secret", put(set_webhook_secret))
         .route("/credentials/{id}/refresh", post(refresh_credential))
+        .route("/credentials/{id}/secret", put(replace_secret))
         .route("/quotas", get(list_quotas))
         .route("/spend", get(get_spend))
         .route(
@@ -1911,6 +1912,36 @@ async fn refresh_credential(
 ) -> ApiResult<impl IntoResponse> {
     match state.credentials.refresh_github_user(&user, id).await? {
         Some(Ok(row)) => Ok(Json(row.to_api())),
+        Some(Err(invalid)) => Err(bad_request(invalid.0)),
+        None => Err(not_found()),
+    }
+}
+
+#[derive(Deserialize)]
+struct NewSecret {
+    secret: String,
+}
+
+/// Gives one of the user's credentials a new secret in place, e.g. signing in again to an account its provider
+/// refused, so the grants naming it keep it.
+async fn replace_secret(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(id): Path<Uuid>,
+    Json(body): Json<NewSecret>,
+) -> ApiResult<impl IntoResponse> {
+    match state
+        .credentials
+        .replace_secret(&user, id, &body.secret)
+        .await?
+    {
+        Some(Ok(row)) => {
+            if row.kind == crate::credentials::CHATGPT {
+                let (state, login) = (state.clone(), row.clone());
+                tokio::spawn(async move { quota::read_chatgpt_login(&state, &login).await });
+            }
+            Ok(Json(row.to_api()))
+        }
         Some(Err(invalid)) => Err(bad_request(invalid.0)),
         None => Err(not_found()),
     }

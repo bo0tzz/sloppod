@@ -1,7 +1,7 @@
 //! What only sloppod knows, as it happens (#487): turn-end judgements, proposals and their reviews, pull requests'
 //! checks and merges, sub-sessions' reports, and sessions parking, waking, restarting, waiting for room and growing
 //! their volumes, autopilot's pacing at each pass, and accounts' quota windows starting over and their limits starting
-//! and ending, requests from sessions the authorizer refused, sessions' calls to sloppod's own tools, and the runtime starting. Each is an OTel log event to where the deployment collects
+//! and ending, accounts their providers came to refuse or take again, requests from sessions the authorizer refused, sessions' calls to sloppod's own tools, and the runtime starting. Each is an OTel log event to where the deployment collects
 //! logs, carrying the attributes of the session it's about (the same keys its agent's telemetry has), and a count in `sloppod.events` to where it collects
 //! metrics, by the event's name and its few-valued attributes. Postgres keeps proposals, reviews and transcripts
 //! already, so nothing here is stored twice.
@@ -331,6 +331,22 @@ pub fn quota_limited(
             "sloppod.quota.resets_at",
             resets_at.map(|at| at.to_rfc3339()),
         )
+}
+
+/// An account's provider came to refuse it (`sloppod.credential.rejected`, with what it said), so it needs signing in
+/// again, or took it again (`sloppod.credential.accepted`). Each is told once, as the change is kept.
+pub fn credential_standing(
+    owner: &str,
+    id: Uuid,
+    kind: &str,
+    account: &str,
+    rejected: Option<&str>,
+) -> Event {
+    match rejected {
+        Some(reason) => about_account("sloppod.credential.rejected", owner, id, kind, account)
+            .detail("sloppod.credential.reason", reason.to_owned()),
+        None => about_account("sloppod.credential.accepted", owner, id, kind, account),
+    }
 }
 
 /// A session moved to another of its accounts because its own hit the usage limit.
