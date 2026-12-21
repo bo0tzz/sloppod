@@ -28,6 +28,17 @@
         "options": []
       },
       {
+        "type": "datasource",
+        "name": "logs",
+        "label": "Logs",
+        "query": "victoriametrics-logs-datasource",
+        "current": {},
+        "hide": 0,
+        "refresh": 1,
+        "regex": "",
+        "options": []
+      },
+      {
         "type": "query",
         "name": "owner",
         "label": "Owner",
@@ -1564,6 +1575,313 @@
         "x": 12,
         "y": 61
       }
+    },
+    {
+      "type": "timeseries",
+      "title": "Autopilot: others to the reset against what's left",
+      "description": "By each autopilot run's last pass: the account's other use as it projects it over what's left of the five-hour window (others × hours to the reset), beside what's left of the window (1 − its utilization). Most of the window going to others is what holds a run at its target (waiting for room); a projection well above what's left early in a window that ends well under its limit is others read from a burst, as on 2026-12-06 (docs/findings/2026-12-06-autopilot-pacing.md).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "max by (sloppod.credential.owner, sloppod.credential.id, sloppod.autopilot.run.id) (sloppod.autopilot.others{sloppod.credential.owner=~\"$owner\"}) * on (sloppod.credential.owner, sloppod.credential.id) group_left () (clamp_min(max by (sloppod.credential.owner, sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"five_hour\", sloppod.credential.owner=~\"$owner\"}) - time(), 60) / 3600)",
+          "refId": "A",
+          "legendFormat": "others to the reset {{sloppod.autopilot.run.id}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "1 - max by (sloppod.credential.owner, sloppod.credential.id) (sloppod.quota.utilization{sloppod.quota.window=\"five_hour\", sloppod.credential.owner=~\"$owner\"}) and on (sloppod.credential.owner, sloppod.credential.id) max by (sloppod.credential.owner, sloppod.credential.id) (sloppod.autopilot.others{sloppod.credential.owner=~\"$owner\"})",
+          "refId": "B",
+          "legendFormat": "left of the window {{sloppod.credential.id}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "lineInterpolation": "stepAfter",
+            "showPoints": "never"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 69
+      },
+      "id": 20
+    },
+    {
+      "type": "table",
+      "title": "Autopilot: passes waiting for room, by window",
+      "description": "Each five-hour window autopilot passes measured, by account and when it resets: how many passes waited for room (sloppod.pace.waiting_for room) of all of them, and the utilization the last one read, which is where the window ended when a run went on to its reset. Passes waiting for room in a window that ends well under its limit are room the run didn't take: on 2026-12-06 a run waited for room at 1% used in a window that ended at 0.59 (docs/findings/2026-12-06-autopilot-pacing.md).",
+      "datasource": {
+        "type": "victoriametrics-logs-datasource",
+        "uid": "${logs}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "victoriametrics-logs-datasource",
+            "uid": "${logs}"
+          },
+          "expr": "_msg:=\"sloppod.autopilot.paced\" \"sloppod.credential.owner\":~\"${owner:regex}\" \"sloppod.pace.resets_at\":* | stats by (sloppod.credential.id, sloppod.pace.resets_at) count() if (\"sloppod.pace.waiting_for\":=\"room\") as room, count() as passes, max(sloppod.pace.used) as used, max(_time) as last_pass",
+          "refId": "A",
+          "queryType": "stats"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "labelsToFields",
+          "options": {
+            "mode": "columns",
+            "valueLabel": "__name__"
+          }
+        },
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "sloppod.credential.id": "Account",
+              "sloppod.pace.resets_at": "Window resets",
+              "room": "Waiting for room",
+              "passes": "Passes",
+              "used": "Used at the last pass",
+              "last_pass": "Last pass"
+            }
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
+              {
+                "field": "Window resets",
+                "desc": true
+              }
+            ]
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Used at the last pass"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 69
+      },
+      "id": 21
+    },
+    {
+      "type": "timeseries",
+      "title": "Autopilot: the fit against the window's rise",
+      "description": "Whether pacing's fit holds, over each 30 minutes up to a time while a run on the account goes: what the fit predicts the five-hour window rose (per dollar × what the account's sessions spent, plus the baseline × 0.5 h; sloppod.autopilot.fit.*, by the run's last pass) beside how much it did (left out over a reset). Predicted above actual overestimates the account's use, which leaves room untaken.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "(max by (sloppod.credential.id) (sloppod.autopilot.fit.per_dollar{sloppod.credential.owner=~\"$owner\"}) * on (sloppod.credential.id) (sum by (sloppod.credential.id) (sum_over_time(claude_code.cost.usage{sloppod.credential.id!=\"\", sloppod.temporality=\"delta\"}[30m])) or on (sloppod.credential.id) max by (sloppod.credential.id) (sloppod.autopilot.fit.per_dollar{sloppod.credential.owner=~\"$owner\"}) * 0) + on (sloppod.credential.id) max by (sloppod.credential.id) (sloppod.autopilot.fit.baseline{sloppod.credential.owner=~\"$owner\"}) * 0.5) and on (sloppod.credential.id) (abs(max by (sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"five_hour\", sloppod.credential.owner=~\"$owner\"}) - max by (sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"five_hour\", sloppod.credential.owner=~\"$owner\"} offset 30m)) < 600)",
+          "refId": "A",
+          "legendFormat": "predicted {{sloppod.credential.id}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "(max by (sloppod.credential.id) (sloppod.quota.utilization{sloppod.quota.window=\"five_hour\", sloppod.credential.owner=~\"$owner\"}) - max by (sloppod.credential.id) (sloppod.quota.utilization{sloppod.quota.window=\"five_hour\", sloppod.credential.owner=~\"$owner\"} offset 30m)) and on (sloppod.credential.id) (abs(max by (sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"five_hour\", sloppod.credential.owner=~\"$owner\"}) - max by (sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"five_hour\", sloppod.credential.owner=~\"$owner\"} offset 30m)) < 600) and on (sloppod.credential.id) max by (sloppod.credential.id) (sloppod.autopilot.fit.per_dollar{sloppod.credential.owner=~\"$owner\"})",
+          "refId": "B",
+          "legendFormat": "actual {{sloppod.credential.id}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "lineInterpolation": "stepAfter",
+            "showPoints": "never"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 16,
+        "x": 0,
+        "y": 77
+      },
+      "id": 22
+    },
+    {
+      "type": "stat",
+      "title": "Autopilot: fit, predicted over actual",
+      "description": "The fit's predicted rise of the five-hour window over its actual rise, summed over consecutive 30-minute spans across the dashboard's range while a run on the account went (the panel beside it). 1 is a fit that holds; on 2026-12-06 it came to 1.09, an overestimate of about 10% (docs/findings/2026-12-06-autopilot-pacing.md).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.credential.id) (sum_over_time(((max by (sloppod.credential.id) (sloppod.autopilot.fit.per_dollar{sloppod.credential.owner=~\"$owner\"}) * on (sloppod.credential.id) (sum by (sloppod.credential.id) (sum_over_time(claude_code.cost.usage{sloppod.credential.id!=\"\", sloppod.temporality=\"delta\"}[30m])) or on (sloppod.credential.id) max by (sloppod.credential.id) (sloppod.autopilot.fit.per_dollar{sloppod.credential.owner=~\"$owner\"}) * 0) + on (sloppod.credential.id) max by (sloppod.credential.id) (sloppod.autopilot.fit.baseline{sloppod.credential.owner=~\"$owner\"}) * 0.5) and on (sloppod.credential.id) (abs(max by (sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"five_hour\", sloppod.credential.owner=~\"$owner\"}) - max by (sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"five_hour\", sloppod.credential.owner=~\"$owner\"} offset 30m)) < 600))[$__range:30m])) / sum by (sloppod.credential.id) (sum_over_time(((max by (sloppod.credential.id) (sloppod.quota.utilization{sloppod.quota.window=\"five_hour\", sloppod.credential.owner=~\"$owner\"}) - max by (sloppod.credential.id) (sloppod.quota.utilization{sloppod.quota.window=\"five_hour\", sloppod.credential.owner=~\"$owner\"} offset 30m)) and on (sloppod.credential.id) (abs(max by (sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"five_hour\", sloppod.credential.owner=~\"$owner\"}) - max by (sloppod.credential.id) (sloppod.quota.resets_at{sloppod.quota.window=\"five_hour\", sloppod.credential.owner=~\"$owner\"} offset 30m)) < 600) and on (sloppod.credential.id) max by (sloppod.credential.id) (sloppod.autopilot.fit.per_dollar{sloppod.credential.owner=~\"$owner\"}))[$__range:30m]))",
+          "refId": "A",
+          "legendFormat": "{{sloppod.credential.id}}",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 2,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "orange",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 0.9
+              },
+              {
+                "color": "orange",
+                "value": 1.1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 77
+      },
+      "id": 23
     }
   ]
 }

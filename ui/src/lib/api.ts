@@ -641,6 +641,9 @@ export type AutopilotPace = {
   target: number | null;
   /** Utilization of the five-hour window a session takes to see it through, once known. */
   need?: number | null;
+  /** The account's fit the pass went by, once fitted: utilization per dollar its sessions spend, and per hour its use outside sloppod takes. */
+  per_dollar?: number | null;
+  baseline?: number | null;
   last_window: boolean;
   waiting: string | null;
 };
