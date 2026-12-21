@@ -226,12 +226,15 @@ impl From<Invalid> for NotReplaced {
 const COLUMNS: &str =
     "id, owner, kind, name, config, secret, is_default, created_at, webhook_secret";
 
+/// A client, with the sealed secret it was built from.
+type Built = (Vec<u8>, Arc<GitHubApp>);
+
 pub struct Credentials {
     db: PgPool,
     vault: Vault,
     /// Clients built from GitHub Apps' keys and GitHub tokens, each with the sealed secret it was built from: a secret
     /// given in place on another replica (`replace_secret`) makes this one build it again.
-    github: Mutex<HashMap<Uuid, (Vec<u8>, Arc<GitHubApp>)>>,
+    github: Mutex<HashMap<Uuid, Built>>,
     /// When this replica last started reading each `github-user` token's reach again for a miss, whether or not it
     /// succeeded: a refused token or GitHub being down records no `checked_at`, and concurrent misses would each read it.
     reach_tries: std::sync::Mutex<HashMap<Uuid, DateTime<Utc>>>,
