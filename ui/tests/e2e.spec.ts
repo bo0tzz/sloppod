@@ -1985,6 +1985,63 @@ test('the version says when the page is older than the runtime, and reloads on c
   }
 });
 
+/** A page's code, as SvelteKit builds it: files a rolling deploy's replica of another build lacks. Not the root layout
+ * and error page (0 and 1), which the error page itself needs. */
+const ROUTE_CODE = /\/_app\/immutable\/nodes\/([2-9]|\d{2,})\.[^/]*\.js$/;
+
+/** How many times the page has been loaded in full, from now: a reload before the first load finished counts too. */
+function pageLoads(page: Page) {
+  const loads = { count: 0 };
+  page.on('request', (request) => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) loads.count++;
+  });
+  return loads;
+}
+
+test('a page whose code a replica lacks reloads once rather than showing the error page', async ({ page }) => {
+  const loads = pageLoads(page);
+  // The first load asks a replica of another build for the page's code (its preload and its import), which has none.
+  await page.route(ROUTE_CODE, (route) => (loads.count === 1 ? route.fulfill({ status: 404 }) : route.continue()));
+  await page.goto('/settings');
+  await expect(page.getByTestId('settings-group-defaults-heading')).toBeVisible();
+  await expect.poll(() => loads.count).toBe(2);
+  await expect(page.getByText('Internal Error')).toBeHidden();
+});
+
+test('a navigation to a page whose code a replica lacks loads that page in full, once', async ({ page }) => {
+  await page.goto('/settings');
+  await expect(page.getByTestId('settings-group-defaults-heading')).toBeVisible();
+  const loads = pageLoads(page);
+  await page.route(ROUTE_CODE, (route) => (loads.count === 0 ? route.fulfill({ status: 404 }) : route.continue()));
+  await page.evaluate(() => {
+    const link = Object.assign(document.createElement('a'), { href: '/work' });
+    document.body.append(link);
+    link.click();
+  });
+  await expect(page).toHaveTitle('Work · sloppod');
+  await expect.poll(() => loads.count).toBe(1);
+  await expect(page.getByText('Internal Error')).toBeHidden();
+});
+
+test("SvelteKit's own entry missing on a replica reloads once too", async ({ page }) => {
+  const loads = pageLoads(page);
+  // Every request for it from the first load, its preload as well as its import.
+  await page.route(/\/_app\/immutable\/entry\/app\.[^/]*\.js$/, (route) =>
+    loads.count === 1 ? route.fulfill({ status: 404 }) : route.continue(),
+  );
+  await page.goto('/settings');
+  await expect(page.getByTestId('settings-group-defaults-heading')).toBeVisible();
+  await expect.poll(() => loads.count).toBe(2);
+});
+
+test('code still missing after the reload shows the error rather than reloading again', async ({ page }) => {
+  const loads = pageLoads(page);
+  await page.route(ROUTE_CODE, (route) => route.fulfill({ status: 404 }));
+  await page.goto('/settings');
+  await expect(page.getByText('Internal Error')).toBeVisible();
+  await expect.poll(() => loads.count).toBe(2);
+});
+
 test('a message written while reconnecting is sent once the connection is back', async ({ page }) => {
   await createSession(page, 'Reconnect me in sloppod');
   await finishTurn(page);
