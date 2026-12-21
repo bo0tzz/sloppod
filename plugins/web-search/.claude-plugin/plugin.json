@@ -1,0 +1,5 @@
+{
+  "name": "sloppod-web-search",
+  "version": "0.1.0",
+  "description": "Keeps Claude Code's WebSearch loaded up front rather than deferred behind ToolSearch"
+}
