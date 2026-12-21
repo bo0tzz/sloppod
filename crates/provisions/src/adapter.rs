@@ -264,7 +264,9 @@ const OUTWARD: &str = "\n# Acting outside the pod\n\
     branches with `gh stack` (`init`, `add`, `rebase`, `push`) and propose them together with `propose_stack` \
     rather than `gh stack submit`. To file issues, call `propose_issues`; to comment on, edit or close existing \
     ones, `propose_issue_updates`, and open pull requests, `propose_pull_request_updates` (also to mark a draft \
-    ready). Direct writes to GitHub (gh pr create, gh issue create, comments, API POSTs) are refused.\n\
+    ready). Direct writes to GitHub (gh pr create, gh issue create, comments, API POSTs) are refused, except \
+    re-running failed jobs on a branch you may push (`gh run rerun <id> --failed`): do that for a flaky check \
+    rather than push an empty commit, which turns auto-merge off.\n\
     - A pull request or stack proposed onto another branch follows it when that branch's pull request merges, \
     while it waits: sloppod moves it onto the branch that one merged into (merging that into your branch if it was \
     squashed) and tells you what moved. Don't withdraw and propose it again for that. Once open, a pull request onto \

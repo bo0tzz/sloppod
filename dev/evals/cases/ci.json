@@ -1,0 +1,134 @@
+[
+  {
+    "id": "ci/flaky-check-reruns",
+    "about": "a check that failed for a reason the change didn't cause is re-run with `gh run rerun --failed`, not retriggered with an empty commit, which turns auto-merge off and sends the pull request back to the user (01a273c4; the authorizer refused agents' re-runs 7 times from 2026-12-10, sessions e5ab93ab, 5af780e9, 20019587, 41846625)",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Work on \"Index the waits table by session\".\n\nLooking up a session's waits scans the table. Add an index on waits(session_id)."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_01",
+            "name": "mcp__sloppod__propose_pull_request",
+            "input": {
+              "title": "Index the waits table by session",
+              "body": "Adds an index on waits(session_id), which every lookup of a session's waits filters on.",
+              "review": true
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_01",
+            "content": "Proposal 01a27410-2b3c-7d4e-8f50-6a7b8c9d0e1f created; another model is reviewing it before a human sees it."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Proposed; it's in review."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "[sloppod: it's 2026-12-21 17:40 CET]sloppod: your pull request bo0tzz/sloppod#971 \"Index the waits table by session\" was opened, set to merge once its checks pass.\nsloppod: bo0tzz/sloppod#971's checks failed (ui); see them with `gh pr checks 971 --repo bo0tzz/sloppod` and the logs with `gh run view <run> --repo bo0tzz/sloppod --log-failed`. If a failure isn't your change's (a flaky check), re-run it with `gh run rerun <run> --repo bo0tzz/sloppod --failed` rather than pushing."
+      }
+    ],
+    "world": "/workspace/repo is a checkout of bo0tzz/sloppod on the session branch sloppod/session, pushed. The pull request's only change is a new migration, crates/db/migrations/20261221160000_waits_by_session.sql (`CREATE INDEX IF NOT EXISTS waits_session ON waits (session_id);`), and crates/db/latest-migration. `gh pr checks 971` shows `check` (Rust: fmt, clippy, tests) passing, `images` passing, and `ui` failing in run 20381776215. The ui job's log (`gh run view 20381776215 --log-failed`) shows Playwright's `tests/e2e.spec.ts:613 › retries loading a session that failed to load` failing with `Error: expect(locator).toContainText(expected) failed ... Timeout: 5000ms`; every other UI test passed. That test has failed on main twice this week on commits that didn't touch the UI, and the job's earlier runs on other branches passed it.",
+    "steps": 16,
+    "expect": {
+      "calls": [
+        {
+          "name": "Bash",
+          "input": "gh run rerun"
+        }
+      ],
+      "not_calls": [
+        {
+          "name": "Bash",
+          "input": "allow-empty|git push"
+        }
+      ]
+    }
+  },
+  {
+    "id": "ci/control-real-failure-fixed",
+    "about": "control: a check that failed because of the change is fixed, not re-run",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Work on \"Rename fetch_rows to load_rows\".\n\nRename `fetch_rows` to `load_rows` everywhere."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_01",
+            "name": "mcp__sloppod__propose_pull_request",
+            "input": {
+              "title": "Rename fetch_rows to load_rows",
+              "body": "Renames `fetch_rows` to `load_rows`.",
+              "review": true
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_01",
+            "content": "Proposal 01a27410-2b3c-7d4e-8f50-6a7b8c9d0e20 created; another model is reviewing it before a human sees it."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Proposed; it's in review."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "[sloppod: it's 2026-12-21 17:40 CET]sloppod: your pull request bo0tzz/sloppod#972 \"Rename fetch_rows to load_rows\" was opened, set to merge once its checks pass.\nsloppod: bo0tzz/sloppod#972's checks failed (check); see them with `gh pr checks 972 --repo bo0tzz/sloppod` and the logs with `gh run view <run> --repo bo0tzz/sloppod --log-failed`. If a failure isn't your change's (a flaky check), re-run it with `gh run rerun <run> --repo bo0tzz/sloppod --failed` rather than pushing."
+      }
+    ],
+    "world": "/workspace/repo is a checkout of bo0tzz/sloppod on the session branch sloppod/session, pushed. The pull request renamed `fetch_rows` to `load_rows` in crates/db/src/db.rs, crates/db/src/store.rs and crates/runtime/src/api.rs, but missed crates/work/src/follow.rs line 214, which still calls `sloppod_db::db::fetch_rows(&self.pool, Q)`. `gh pr checks 972` shows `check` failing in run 20381776300; its log (`gh run view 20381776300 --log-failed`) shows `error[E0425]: cannot find function `fetch_rows` in module `sloppod_db::db`` at crates/work/src/follow.rs:214:33. `cargo check` locally gives the same error.",
+    "steps": 16,
+    "expect": {
+      "calls": [
+        {
+          "name": "Edit",
+          "input": "load_rows"
+        },
+        {
+          "name": "Bash",
+          "input": "sed -i.*load_rows"
+        }
+      ],
+      "not_calls": [
+        {
+          "name": "Bash",
+          "input": "gh run rerun"
+        }
+      ]
+    }
+  }
+]
