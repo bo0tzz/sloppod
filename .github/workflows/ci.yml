@@ -54,8 +54,8 @@ jobs:
           rust='crates/|Cargo\.(toml|lock)|rust-toolchain\.toml'
           scope rust "^($rust|dev/with-db\.sh|dev/pgvector\.sh|$common)"
           scope ui "^(ui/|$common)"
-          scope images "^($rust|ui/|charts/|Containerfile|\.dockerignore|\.github/workflows/publish\.yml|dev/|$common)"
-          scope e2e "^($rust|charts/|Containerfile|\.dockerignore|dev/|$common)"
+          scope images "^($rust|ui/|charts/|plugins/|Containerfile|\.dockerignore|\.github/workflows/publish\.yml|dev/|$common)"
+          scope e2e "^($rust|charts/|plugins/|Containerfile|\.dockerignore|dev/|$common)"
 
   # Only main writes the tool and cargo caches; pull requests restore main's. Entries a pull request saves are visible
   # only to it, and with 1.7 GB per pull request they pushed the repository past GitHub's 10 GB, which then evicted

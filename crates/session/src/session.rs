@@ -3332,6 +3332,7 @@ impl Hub {
             }
         }
         .unwrap_or_else(|| json!({}));
+        let mut stopped_before_link = false;
         match turn {
             // An agent that came up but never got its first message (the link dropped before it ran) gets it now.
             None => {
@@ -3406,6 +3407,7 @@ impl Hub {
                             json!({"sessionId": state.agent_session_id}),
                         );
                         state.stopped_prompt = Some((agent.clone(), request));
+                        stopped_before_link = true;
                     }
                     // The same turn goes on: the link coming back isn't word from the agent.
                     if let Err(e) = self.save_phase_as(id, Phase::Working, false).await {
@@ -3436,6 +3438,11 @@ impl Hub {
         }
         for request in running.waiting {
             self.on_agent_request(id, agent, request).await;
+        }
+        // The Stop answers what the turn it cancelled waits on, as it would have at the replica it was made on.
+        if stopped_before_link {
+            self.answer_cancelled(id, "a Stop made before the link")
+                .await;
         }
     }
 
