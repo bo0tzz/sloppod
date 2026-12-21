@@ -835,22 +835,17 @@ fn history_text(earlier: &[db::ReviewRow]) -> String {
             }
         }
     }
-    let open = finding_ids(
-        &earlier
-            .last()
-            .map(|round| round.findings.clone())
-            .unwrap_or_default(),
-    )
-    .into_iter()
-    .map(str::to_owned)
-    .collect::<Vec<_>>();
+    let open: Vec<&str> = last_findings(earlier)
+        .iter()
+        .filter_map(|f| f["id"].as_str())
+        .collect();
     let lines = seen
         .iter()
         .map(|(id, f)| {
-            let state = if open.iter().any(|o| o == id) {
+            let state = if open.contains(id) {
                 "still open (in full below)".to_owned()
             } else if let Some((_, round)) = resolved_in.iter().rev().find(|(r, _)| r == id) {
-                format!("fixed: resolved in round {round}")
+                format!("resolved in round {round}: fixed or answered")
             } else {
                 "no longer reported".to_owned()
             };
@@ -2372,8 +2367,12 @@ mod tests {
         assert!(late.contains("raise as new only a regression the fixes caused"));
         assert!(late.contains("`submit_review` refuses a new p2"));
         assert!(!late.contains("a p2, which goes to the author"));
-        assert!(late.contains("- [1.1] p1 src/a.rs:3: Off by one: fixed: resolved in round 2"));
-        assert!(late.contains("- [1.2] p1: Leaks a lock: fixed: resolved in round 3"));
+        assert!(
+            late.contains(
+                "- [1.1] p1 src/a.rs:3: Off by one: resolved in round 2: fixed or answered"
+            )
+        );
+        assert!(late.contains("- [1.2] p1: Leaks a lock: resolved in round 3: fixed or answered"));
         assert!(late.contains("- [3.1] p1: Retries forever: still open (in full below)"));
         // The last round's open finding, in full, for `prior`.
         assert!(late.contains("Your findings from the last round:\n\n- [3.1]"));
@@ -2381,7 +2380,11 @@ mod tests {
         // A new reviewer at that round is told the same.
         let replaced = replacement_prompt(&subject, REGRESSIONS_FROM, &earlier, None, None);
         assert!(replaced.contains("raise as new only a regression the fixes caused"));
-        assert!(replaced.contains("- [1.1] p1 src/a.rs:3: Off by one: fixed: resolved in round 2"));
+        assert!(
+            replaced.contains(
+                "- [1.1] p1 src/a.rs:3: Off by one: resolved in round 2: fixed or answered"
+            )
+        );
         assert!(!replacement_prompt(&subject, 2, &earlier[..1], None, None).contains("regression"));
     }
 
