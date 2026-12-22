@@ -310,19 +310,45 @@ fn said(body: &str) -> Option<String> {
 #[error("{0}")]
 pub struct Invalid(pub String);
 
+/// ChatGPT took a refresh, but its answer couldn't be read: the refresh token it was sent may be spent.
+#[derive(Debug, thiserror::Error)]
+#[error("ChatGPT took the refresh but its answer couldn't be read: {0}")]
+struct UnreadRefresh(String);
+
+/// Why a credential isn't given a new secret in place ([`Credentials::replace_secret`]).
+#[derive(Debug)]
+pub enum NotReplaced {
+    Invalid(Invalid),
+    /// A ChatGPT login for another account than the credential's, which the owner has to confirm.
+    OtherAccount(String),
+}
+
+impl From<Invalid> for NotReplaced {
+    fn from(invalid: Invalid) -> Self {
+        Self::Invalid(invalid)
+    }
+}
+
 const COLUMNS: &str =
     "id, owner, kind, name, config, secret, is_default, created_at, webhook_secret";
+
+/// A client, with the sealed secret it was built from.
+type Built = (Vec<u8>, Arc<GitHubApp>);
 
 pub struct Credentials {
     db: PgPool,
     vault: Vault,
-    github: Mutex<HashMap<Uuid, Arc<GitHubApp>>>,
+    /// Clients built from GitHub Apps' keys and GitHub tokens, each with the sealed secret it was built from: a secret
+    /// given in place on another replica (`replace_secret`) makes this one build it again.
+    github: Mutex<HashMap<Uuid, Built>>,
     /// When this replica last started reading each `github-user` token's reach again for a miss, whether or not it
     /// succeeded: a refused token or GitHub being down records no `checked_at`, and concurrent misses would each read it.
     reach_tries: std::sync::Mutex<HashMap<Uuid, DateTime<Utc>>>,
     http: reqwest::Client,
     /// GitHub's REST API, as the GitHub Apps and tokens call it: a fake one for end-to-end tests (`SLOPPOD_GITHUB_API`).
     github_api: String,
+    /// Where ChatGPT logins are refreshed: a fake endpoint in tests.
+    chatgpt_token_url: String,
     /// Each credential that its provider came to refuse, or that works again ([`Standing`]).
     standing: tokio::sync::broadcast::Sender<Standing>,
 }
@@ -480,6 +506,7 @@ impl Credentials {
             github: Mutex::default(),
             reach_tries: Default::default(),
             github_api: sloppod_github::API.to_owned(),
+            chatgpt_token_url: CHATGPT_TOKEN_URL.to_owned(),
             standing: tokio::sync::broadcast::channel(64).0,
             // The refresh runs while a session's request waits on the authorizer, which Envoy gives 10 s.
             http: reqwest::Client::builder()
@@ -564,6 +591,12 @@ impl Credentials {
         self
     }
 
+    #[cfg(test)]
+    fn with_chatgpt_token_url(mut self, url: String) -> Self {
+        self.chatgpt_token_url = url;
+        self
+    }
+
     pub async fn list(&self, owner: &str) -> sqlx::Result<Vec<CredentialRow>> {
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "select {COLUMNS} from credentials where owner = $1 order by kind, created_at"
@@ -624,29 +657,32 @@ impl Credentials {
         Ok(Ok(row))
     }
 
-    /// Gives one of the owner's credentials a new secret in place, e.g. a ChatGPT login signed in to again or a Claude
-    /// token made anew, so the grants naming it keep it: checked as one added would be, with the config it has (what's
-    /// derived from the secret read again), and no longer refused. `None` if it isn't one of theirs; an `oauth`
-    /// sign-in is renewed by signing in again instead.
+    /// Gives one of the owner's credentials a new secret in place, e.g. a ChatGPT login signed in to again or a token
+    /// made anew, so the grants naming it, its default and what's known of its limits stay with it: checked as one
+    /// added would be, with the config it has (what's derived from the secret read again, like a GitHub token's
+    /// reach), and no longer refused. A GitHub token must be the same GitHub user's, since its grants chose that
+    /// identity (ADR 29); a ChatGPT login is refreshed first, so one that's dead already isn't kept, and must be the
+    /// same account unless `other_account`. `None` if it isn't one of theirs; an `oauth` sign-in is renewed by
+    /// signing in again instead.
     pub async fn replace_secret(
         &self,
         owner: &str,
         id: Uuid,
         secret: &str,
-    ) -> anyhow::Result<Option<Result<CredentialRow, Invalid>>> {
+        other_account: bool,
+    ) -> anyhow::Result<Option<Result<CredentialRow, NotReplaced>>> {
         let Some(row) = self.get(owner, id).await? else {
             return Ok(None);
         };
-        // The model accounts only: a GitHub token or App's reach is read and trusted per credential (ADR 29), which a
-        // secret changed in place would leave behind; those are replaced by adding another.
-        if row.kind != CLAUDE && row.kind != CHATGPT {
+        if row.kind == OAUTH {
             return Ok(Some(Err(Invalid(
-                "only a Claude account or a ChatGPT login is given a new secret in place; add another credential instead"
+                "an oauth sign-in is renewed by signing in to its server again, from its capability in Settings"
                     .into(),
-            ))));
+            )
+            .into())));
         }
         if secret.trim().is_empty() {
-            return Ok(Some(Err(Invalid("a secret is required".into()))));
+            return Ok(Some(Err(Invalid("a secret is required".into()).into())));
         }
         let mut config = row.config.as_object().cloned().unwrap_or_default();
         config.remove(REJECTED);
@@ -656,10 +692,63 @@ impl Credentials {
             config,
             secret: secret.to_owned(),
         };
-        let (mut stored_config, secret) = match self.checked(&new).await? {
+        let (mut stored_config, mut secret) = match self.checked(&new).await? {
             Ok(checked) => checked,
-            Err(why) => return Ok(Some(Err(why))),
+            Err(why) => return Ok(Some(Err(why.into()))),
         };
+        let was = |key: &str| row.config(key).unwrap_or_default().to_owned();
+        let is = |key: &str| stored_config[key].as_str().unwrap_or_default().to_owned();
+        // By GitHub's number for the user, which a rename keeps and nobody else is given; a token added before it was
+        // kept is known only by its login.
+        let same_user = match (
+            row.config["user_id"].as_u64(),
+            stored_config["user_id"].as_u64(),
+        ) {
+            (Some(before), after) => after == Some(before),
+            (None, _) => is("login") == was("login"),
+        };
+        if row.kind == GITHUB_USER && !same_user {
+            return Ok(Some(Err(Invalid(format!(
+                "this token is another GitHub user's ({}) than {}'s ({}); add it as another token instead",
+                is("login"),
+                row.name,
+                was("login")
+            ))
+            .into())));
+        }
+        if row.kind == CHATGPT {
+            if !other_account
+                && !was("account_id").is_empty()
+                && is("account_id") != was("account_id")
+            {
+                return Ok(Some(Err(NotReplaced::OtherAccount(format!(
+                    "this login is for another ChatGPT account ({}) than {}'s ({}), so what's known of its limits would be the old account's",
+                    is("account_id"),
+                    row.name,
+                    was("account_id")
+                )))));
+            }
+            let mut tokens: ChatGptTokens = serde_json::from_str(&secret)?;
+            match self.refresh_chatgpt_tokens(&mut tokens).await {
+                Ok(()) => secret = serde_json::to_string(&tokens)?,
+                Err(e) if is_refusal(&e.to_string()) => {
+                    return Ok(Some(Err(Invalid(format!(
+                        "ChatGPT refused this login: {e:#}. Sign in with `codex login` again and paste the new auth.json without using that login elsewhere"
+                    ))
+                    .into())));
+                }
+                Err(e) if e.downcast_ref::<UnreadRefresh>().is_some() => {
+                    return Ok(Some(Err(Invalid(format!(
+                        "{e:#}, so this login may be spent already; the credential is left as it was. Sign in with `codex login` again and paste the new auth.json"
+                    ))
+                    .into())));
+                }
+                // ChatGPT couldn't be asked: kept as given, for the next refresh to check.
+                Err(e) => {
+                    tracing::warn!(owner, credential = %id, error = %e, "checking a new ChatGPT login; kept unchecked");
+                }
+            }
+        }
         stored_config[REPLACED_AT] = Value::from(Utc::now().to_rfc3339());
         let sealed = self.vault.encrypt(secret.as_bytes())?;
         // Not while a refresh is out with the old login, whose answer it would store over this one.
@@ -1199,9 +1288,31 @@ impl Credentials {
             return Ok(Some(tokens));
         }
         *sent = Some(row.secret.clone());
+        let spent = tokens.refresh_token.clone();
+        self.refresh_chatgpt_tokens(&mut tokens).await?;
+        let sealed = self
+            .vault
+            .encrypt(serde_json::to_string(&tokens)?.as_bytes())?;
+        // The old refresh token is spent now, so a login that isn't stored is lost until the user signs in again.
+        if let Err(e) = sqlx::query("update credentials set secret = $2 where id = $1")
+            .bind(row.id)
+            .bind(&sealed)
+            .execute(&self.db)
+            .await
+        {
+            tracing::error!(owner = %row.owner, credential = %row.id, error = %e, "storing a refreshed ChatGPT login; it will need signing in again");
+            return Err(e.into());
+        }
+        tracing::info!(owner = %row.owner, credential = %row.id, rotated = tokens.refresh_token != spent, "refreshed a ChatGPT login");
+        Ok(Some(tokens))
+    }
+
+    /// Spends a ChatGPT login's refresh token with the token endpoint, for new tokens in `tokens`. An error that
+    /// [`is_refusal`] counts as one if the endpoint refused it.
+    async fn refresh_chatgpt_tokens(&self, tokens: &mut ChatGptTokens) -> anyhow::Result<()> {
         let response = self
             .http
-            .post(CHATGPT_TOKEN_URL)
+            .post(&self.chatgpt_token_url)
             .json(&serde_json::json!({
                 "grant_type": "refresh_token",
                 "client_id": CHATGPT_CLIENT_ID,
@@ -1222,7 +1333,10 @@ impl Credentials {
             let refusal = refusal(response).await;
             anyhow::bail!("refreshing the ChatGPT login failed ({refusal}); try again later");
         }
-        let refreshed: Value = response.json().await?;
+        let refreshed: Value = response
+            .json()
+            .await
+            .map_err(|e| UnreadRefresh(e.to_string()))?;
         let field = |name: &str| refreshed[name].as_str().map(str::to_owned);
         if let Some(access) = field("access_token") {
             tokens.access_token = access;
@@ -1233,21 +1347,7 @@ impl Credentials {
         if let Some(id) = field("id_token") {
             tokens.id_token = Some(id);
         }
-        let sealed = self
-            .vault
-            .encrypt(serde_json::to_string(&tokens)?.as_bytes())?;
-        // The old refresh token is spent now, so a login that isn't stored is lost until the user signs in again.
-        if let Err(e) = sqlx::query("update credentials set secret = $2 where id = $1")
-            .bind(row.id)
-            .bind(&sealed)
-            .execute(&self.db)
-            .await
-        {
-            tracing::error!(owner = %row.owner, credential = %row.id, error = %e, "storing a refreshed ChatGPT login; it will need signing in again");
-            return Err(e.into());
-        }
-        tracing::info!(owner = %row.owner, credential = %row.id, rotated = field("refresh_token").is_some(), "refreshed a ChatGPT login");
-        Ok(Some(tokens))
+        Ok(())
     }
 
     pub async fn github(&self, owner: &str) -> anyhow::Result<Arc<GitHubApp>> {
@@ -1256,7 +1356,9 @@ impl Credentials {
             .await?
             .with_context(|| format!("{owner} has no GitHub App configured"))?;
         let mut cache = self.github.lock().await;
-        if let Some(app) = cache.get(&row.id) {
+        if let Some((built_from, app)) = cache.get(&row.id)
+            && *built_from == row.secret
+        {
             return Ok(app.clone());
         }
         let key = self.vault.decrypt(&row.secret)?;
@@ -1265,7 +1367,7 @@ impl Credentials {
             row.config("app_id").unwrap_or_default().to_owned(),
             &key,
         )?);
-        cache.insert(row.id, app.clone());
+        cache.insert(row.id, (row.secret.clone(), app.clone()));
         Ok(app)
     }
 
@@ -1285,8 +1387,16 @@ impl Credentials {
             .with_context(|| {
                 format!("the GitHub token {credential} this session acts with is gone")
             })?;
+        self.github_user_client(&row).await
+    }
+
+    /// The client acting with a `github-user` token row as read: what a check of the row's config, such as its reach,
+    /// holds for, even if the token was given a new secret since.
+    pub async fn github_user_client(&self, row: &CredentialRow) -> anyhow::Result<Arc<GitHubApp>> {
         let mut cache = self.github.lock().await;
-        if let Some(client) = cache.get(&row.id) {
+        if let Some((built_from, client)) = cache.get(&row.id)
+            && *built_from == row.secret
+        {
             return Ok(client.clone());
         }
         let token = self.vault.decrypt_string(&row.secret)?;
@@ -1295,7 +1405,7 @@ impl Credentials {
             token,
             row.config("login").unwrap_or_default().to_owned(),
         )?);
-        cache.insert(row.id, client.clone());
+        cache.insert(row.id, (row.secret.clone(), client.clone()));
         Ok(client)
     }
 
@@ -1352,6 +1462,7 @@ impl Credentials {
             match sloppod_github::inspect_user_token(&self.http, &self.github_api, token).await? {
                 Ok(token) => Ok(serde_json::json!({
                     "login": token.login,
+                    "user_id": token.user_id,
                     "expires_at": token.expires_at.map(|at| at.to_rfc3339()),
                     "repositories": token.repositories,
                     "writable": token.writable,
@@ -1417,6 +1528,10 @@ impl Credentials {
         .await?;
         tx.commit().await?;
         self.tell(changed);
+        // Given a new token meanwhile (`replace_secret`), whose reach was read with it: what this read was of the old one.
+        if updated.is_none() {
+            return Ok(self.github_user(owner, &id.to_string()).await?.map(Ok));
+        }
         Ok(updated.map(Ok))
     }
 
@@ -1596,7 +1711,10 @@ impl Credentials {
         .execute(&self.db)
         .await
         .unwrap();
-        self.github.lock().await.insert(id, Arc::new(client));
+        self.github
+            .lock()
+            .await
+            .insert(id, (Vec::new(), Arc::new(client)));
         id
     }
 }
@@ -2195,14 +2313,212 @@ mod tests {
                 .is_some_and(|r| r.reason.contains("GitHub refused"))
         );
         assert!(rejected(&row(&tokens[1]).await.unwrap().unwrap()).is_none());
-        // A token isn't given a new secret in place: its reach is read and trusted for the token it was read with.
+        // Another replica acting with it caches a client built from the revoked token.
+        let other = super::tests::credentials(db.clone())
+            .await
+            .with_github_api(Some(sloppod_github::tests::user_github(3).await));
+        let id = tokens[0].id.to_string();
+        let before = other.github_as("dev", Some(&id)).await.unwrap();
+        assert_eq!(
+            before.token_for("octo/r0").await.unwrap(),
+            "github_pat_revoked"
+        );
+
+        // A new token of the same GitHub user mends it in place, with its reach read with it.
+        let replaced = credentials
+            .replace_secret("dev", tokens[0].id, "github_pat_good", false)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(replaced.id, tokens[0].id);
+        assert!(rejected(&replaced).is_none());
+        assert_eq!(replaced.config["repositories"].as_array().unwrap().len(), 3);
+        // The other replica builds its client again from the new token.
+        let after = other.github_as("dev", Some(&id)).await.unwrap();
+        assert_eq!(after.token_for("octo/r0").await.unwrap(), "github_pat_good");
+
+        // Another GitHub user's token isn't: the grants naming it chose to act as its user (ADR 29).
+        sqlx::query(
+            "update credentials set config = config || '{\"login\": \"ada\", \"user_id\": 1}' where id = $1",
+        )
+        .bind(tokens[0].id)
+        .execute(&db)
+        .await
+        .unwrap();
+        let refused = credentials
+            .replace_secret("dev", tokens[0].id, "github_pat_good", false)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
-            credentials
-                .replace_secret("dev", tokens[0].id, "github_pat_good")
-                .await
-                .unwrap()
-                .unwrap()
-                .is_err()
+            matches!(refused, Err(NotReplaced::Invalid(Invalid(why))) if why.contains("another GitHub user's (octo)"))
+        );
+        // The same user, renamed since: told by GitHub's number for them, not the login.
+        sqlx::query("update credentials set config = config || '{\"login\": \"octo-was\", \"user_id\": 583231}' where id = $1")
+            .bind(tokens[0].id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let renamed = credentials
+            .replace_secret("dev", tokens[0].id, "github_pat_good", false)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(renamed.config["login"], "octo");
+    }
+
+    /// A fake ChatGPT token endpoint: `good` is refreshed into `fresh`, any other refresh token refused.
+    async fn chatgpt_token_endpoint() -> String {
+        use axum::routing::post;
+        let router = axum::Router::new().route(
+            "/oauth/token",
+            post(|axum::Json(body): axum::Json<Value>| async move {
+                if body["refresh_token"] != "good" {
+                    return Err((axum::http::StatusCode::BAD_REQUEST, "invalid_grant"));
+                }
+                Ok(axum::Json(
+                    json!({"access_token": "a-fresh", "refresh_token": "fresh"}),
+                ))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/oauth/token", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        url
+    }
+
+    fn auth_json(account: &str, refresh: &str) -> String {
+        json!({"tokens": {"access_token": "a", "refresh_token": refresh, "account_id": account}})
+            .to_string()
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_chatgpt_login_is_signed_in_to_again_in_place_once_it_refreshes(db: PgPool) {
+        let credentials = credentials(db)
+            .await
+            .with_chatgpt_token_url(chatgpt_token_endpoint().await);
+        let login = add(
+            &credentials,
+            "dev",
+            NewCredential {
+                kind: CHATGPT.into(),
+                name: "review".into(),
+                config: Default::default(),
+                secret: auth_json("acct-1", "spent"),
+            },
+        )
+        .await;
+        credentials
+            .reject(login.id, &login.secret, "refused when refreshing it")
+            .await
+            .unwrap();
+
+        // One that's dead already isn't kept.
+        let dead = credentials
+            .replace_secret("dev", login.id, &auth_json("acct-1", "used"), false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(dead, Err(NotReplaced::Invalid(Invalid(why))) if why.contains("ChatGPT refused"))
+        );
+        // Another account, only once the owner says so.
+        let other = credentials
+            .replace_secret("dev", login.id, &auth_json("acct-2", "good"), false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(other, Err(NotReplaced::OtherAccount(why)) if why.contains("acct-2")));
+        assert!(rejected(&credentials.get("dev", login.id).await.unwrap().unwrap()).is_some());
+
+        let replaced = credentials
+            .replace_secret("dev", login.id, &auth_json("acct-1", "good"), false)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!((replaced.id, replaced.is_default), (login.id, true));
+        assert!(rejected(&replaced).is_none());
+        // Kept as refreshed: the refresh token it was given is spent.
+        let tokens: ChatGptTokens =
+            serde_json::from_str(&credentials.reveal(&replaced).unwrap()).unwrap();
+        assert_eq!(
+            (tokens.refresh_token.as_str(), tokens.account_id.as_str()),
+            ("fresh", "acct-1")
+        );
+
+        let moved = credentials
+            .replace_secret("dev", login.id, &auth_json("acct-2", "good"), true)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.config["account_id"], "acct-2");
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn every_kind_but_an_oauth_sign_in_takes_a_new_secret_in_place(db: PgPool) {
+        let credentials = credentials(db.clone()).await;
+        let endpoint = add(
+            &credentials,
+            "dev",
+            NewCredential {
+                kind: ENDPOINT.into(),
+                name: "litellm".into(),
+                config: serde_json::from_value(
+                    json!({"url": "http://litellm:4000", "models": "qwen3-coder"}),
+                )
+                .unwrap(),
+                secret: "old-key".into(),
+            },
+        )
+        .await;
+        let replaced = credentials
+            .replace_secret("dev", endpoint.id, "new-key", false)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(credentials.reveal(&replaced).unwrap(), "new-key");
+        assert_eq!(
+            (&replaced.config["url"], &replaced.config["models"]),
+            (&endpoint.config["url"], &endpoint.config["models"])
+        );
+
+        // A GitHub App keeps its app_id, and its new key has to parse.
+        let app = Uuid::now_v7();
+        sqlx::query(
+            "insert into credentials (id, owner, kind, name, config, secret) values ($1, 'dev', 'github-app', 'app', '{\"app_id\": \"123\"}', '')",
+        )
+        .bind(app)
+        .execute(&db)
+        .await
+        .unwrap();
+        let bad_key = credentials
+            .replace_secret("dev", app, "not a key", false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(bad_key, Err(NotReplaced::Invalid(Invalid(why))) if why.contains("private key"))
+        );
+
+        sqlx::query(
+            "insert into credentials (id, owner, kind, name, config, secret) values ($1, 'dev', 'oauth', 'mcp', '{}', '')",
+        )
+        .bind(Uuid::nil())
+        .execute(&db)
+        .await
+        .unwrap();
+        let oauth = credentials
+            .replace_secret("dev", Uuid::nil(), "x", false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(oauth, Err(NotReplaced::Invalid(Invalid(why))) if why.contains("signing in"))
         );
     }
 
@@ -2269,7 +2585,7 @@ mod tests {
             .await
             .unwrap();
         let replaced = credentials
-            .replace_secret("dev", account.id, "sk-new")
+            .replace_secret("dev", account.id, "sk-new", false)
             .await
             .unwrap()
             .unwrap()
@@ -2293,14 +2609,14 @@ mod tests {
         );
         assert!(
             credentials
-                .replace_secret("other", account.id, "sk-x")
+                .replace_secret("other", account.id, "sk-x", false)
                 .await
                 .unwrap()
                 .is_none()
         );
         assert!(
             credentials
-                .replace_secret("dev", account.id, " ")
+                .replace_secret("dev", account.id, " ", false)
                 .await
                 .unwrap()
                 .unwrap()

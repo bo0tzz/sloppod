@@ -2279,6 +2279,8 @@ impl GitHubApp {
 #[derive(Debug, PartialEq)]
 pub struct UserToken {
     pub login: String,
+    /// GitHub's number for the user, which stays when they rename themselves and isn't given to anyone else.
+    pub user_id: Option<u64>,
     pub expires_at: Option<DateTime<Utc>>,
     pub repositories: Vec<String>,
     /// Of those, the ones GitHub says the token's user can push to (`permissions.push`), so a picker can offer them
@@ -2334,10 +2336,12 @@ pub async fn inspect_user_token(
         .get("github-authentication-token-expiration")
         .and_then(|h| h.to_str().ok())
         .and_then(token_expiry);
-    let login = user.json::<Value>().await?["login"]
+    let user: Value = user.json().await?;
+    let login = user["login"]
         .as_str()
         .context("GitHub's /user has no login")?
         .to_owned();
+    let user_id = user["id"].as_u64();
     let mut repositories = Vec::new();
     let mut writable = Vec::new();
     let mut more_repositories = false;
@@ -2367,6 +2371,7 @@ pub async fn inspect_user_token(
     }
     Ok(Ok(UserToken {
         login,
+        user_id,
         expires_at,
         repositories,
         writable,
@@ -2449,7 +2454,7 @@ pub mod tests {
                     "github-authentication-token-expiration",
                     "2026-11-30 12:00:00 UTC",
                 )],
-                Json(json!({"login": "octo"})),
+                Json(json!({"login": "octo", "id": 583231})),
             ))
         }
         let router =

@@ -250,7 +250,7 @@
             <li class="border-light-200 flex items-start gap-3 rounded-2xl border px-4 py-3" data-testid="dashboard-refused-credential">
               <Icon icon={mdiKeyAlertOutline} size="1.3em" class="text-danger mt-0.5 shrink-0" aria-hidden />
               <div class="flex min-w-0 grow flex-col gap-1">
-                <a class="text-sm font-medium hover:underline" href="/settings#credential-{credential.id}">
+                <a class="text-sm font-medium hover:underline" href="/settings?replace={credential.id}#credential-{credential.id}">
                   The {nounOf(credential.kind)} <span class="font-mono">{credential.name}</span> was refused: sign in again
                 </a>
                 {#if credential.rejected}
