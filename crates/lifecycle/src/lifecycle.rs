@@ -295,6 +295,7 @@ pub fn egress_spec(
         kube: false,
         kube_epoch: String::new(),
         web_read: crate::capabilities::holds(&session.context(), &crate::capabilities::Part::Web),
+        workload_namespace: None,
     }
 }
 
@@ -388,6 +389,7 @@ async fn apply_egress_as(state: &AppState, id: Uuid, strict: bool) -> anyhow::Re
                         egress_spec(&session, state.policies.hosts_for(&context), direct, linked);
                     spec.kube = kube.live;
                     spec.kube_epoch = kube.epoch;
+                    spec.workload_namespace = kube.workload_namespace;
                     state
                         .enforcer
                         .apply(&spec)
@@ -2010,6 +2012,8 @@ async fn archive(
         .await?;
     if archived == Some(true) {
         state.events.emit(id, crate::events::archived());
+        // Its own namespace goes with its volume (ADR 13, 2026-12-22): the reconcile under its egress lock sees it archived.
+        reapply_egress(state, id);
         state.hub.broadcast_session(id).await;
     }
     Ok(archived == Some(true))

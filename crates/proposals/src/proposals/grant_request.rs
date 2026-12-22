@@ -220,6 +220,12 @@ impl ProposalKind for GrantRequest {
             // Kubernetes access that writes, or crosses one of sloppod's sensitive namespaces, is approved one grant at
             // a time, by a person who sees what it would get around (ADR 2, 2026-12-10).
             Some(capability::KUBE) => !kube_access::one_at_a_time(&payload["params"]),
+            // A namespace of its own within the deployment's default quota may be standing; past it, a person sees the
+            // amounts (ADR 13, 2026-12-22).
+            Some(capability::NAMESPACE) => sloppod_base::namespaces::within_default(
+                self.kube.settings.own.as_ref(),
+                &payload["params"],
+            ),
             _ => true,
         }
     }
@@ -235,6 +241,21 @@ impl ProposalKind for GrantRequest {
             return format!(
                 "the grant of {capability}{until}: {}",
                 kube_access::describe(params)
+            );
+        }
+        if capability == capability::NAMESPACE {
+            let quota = |params: &Value| {
+                sloppod_base::namespaces::quota(params)
+                    .map_or_else(|| "?".to_owned(), |q| q.words())
+            };
+            let held = match payload.get(HELD_QUOTA) {
+                Some(held) => format!(" in place of {}", quota(&json!({"quota": held}))),
+                None => String::new(),
+            };
+            return format!(
+                "the grant of a namespace of its own ({}) with {}{held}",
+                params["namespace"].as_str().unwrap_or_default(),
+                quota(params)
             );
         }
         if capability == capability::HOST {
@@ -411,6 +432,12 @@ impl ProposalKind for GrantRequest {
             "expires_at": expires_at.map(|at| at.to_rfc3339()),
             "raises": raises,
         });
+        if wanted == capability::NAMESPACE
+            && giving.raises
+            && let Some(held) = session.grants.iter().find(|g| g.capability == wanted)
+        {
+            payload[HELD_QUOTA] = held.params["quota"].clone();
+        }
         if wanted == capability::HOST {
             let host = giving.grant.param("host").unwrap_or_default();
             if self.owner_has(&session.owner, host).await? {
@@ -630,6 +657,16 @@ impl ProposalKind for GrantRequest {
             {
                 return Err(Error::new("the session was granted that host meanwhile"));
             }
+        } else if capability == capability::NAMESPACE && giving.raises {
+            // Another quota for the namespace it holds: the same row, so its binding stays and only the quota moves.
+            if !sloppod_db::kube::replace_namespace_grant(&self.db, id, &giving.grant, expires_at)
+                .await
+                .map_err(err)?
+            {
+                return Err(Error::new(
+                    "the session's namespace grant is gone (revoked or run out) since this was asked for; it can ask again",
+                ));
+            }
         } else if giving.raises {
             db::replace_work_grant(&self.db, id, &giving.grant, expires_at)
                 .await
@@ -649,6 +686,9 @@ const PROPOSAL: &str = "proposal";
 /// The payload's field naming the grant a `branch` request raises to force-push, by its row's id; null for a request
 /// for a new grant.
 const RAISES: &str = "raises";
+
+/// The payload's field with the quota of the `namespace` grant a request changes in place, for whoever approves it.
+const HELD_QUOTA: &str = "held_quota";
 
 /// A carried-out request's result: what the session now has, for its agent, and that its grants changed.
 fn granted(grant: &Grant, expires_at: Option<DateTime<Utc>>) -> Value {

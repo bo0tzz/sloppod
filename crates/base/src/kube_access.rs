@@ -541,6 +541,8 @@ pub struct Settings {
     /// The longest a grant that writes may run before it's extended.
     pub max_write_hours: u32,
     pub sensitive: Sensitive,
+    /// The `namespace` capability's settings, where it's offered (ADR 13, 2026-12-22): its level binds like these.
+    pub own: Option<crate::namespaces::Settings>,
 }
 
 impl Settings {
@@ -550,7 +552,23 @@ impl Settings {
             && (!self.namespaces.is_empty() || self.namespace_selector.is_some() || self.cluster)
     }
 
+    /// Whether the runtime keeps anything of Kubernetes access for sessions: `kube`, or their own namespaces.
+    pub fn active(&self) -> bool {
+        self.enabled() || self.own.is_some()
+    }
+
+    /// The ClusterRole a level binds: one of `levels`, or the `namespace` capability's.
     pub fn cluster_role(&self, level: &str) -> Option<&str> {
+        self.listed_role(level).or_else(|| {
+            self.own
+                .as_ref()
+                .filter(|_| level == crate::namespaces::LEVEL)
+                .map(|own| own.cluster_role.as_str())
+        })
+    }
+
+    /// The ClusterRole of one of `levels`, which a `kube` grant may name.
+    pub fn listed_role(&self, level: &str) -> Option<&str> {
         self.levels
             .iter()
             .find(|(name, _)| name == level)
@@ -623,12 +641,14 @@ impl KubeAccess {
         let levels = settings
             .levels
             .iter()
-            .map(|(name, _)| {
-                (
-                    name.clone(),
-                    Err("its ClusterRole hasn't been read yet".to_owned()),
-                )
-            })
+            .map(|(name, _)| name.clone())
+            .chain(
+                settings
+                    .own
+                    .as_ref()
+                    .map(|_| crate::namespaces::LEVEL.to_owned()),
+            )
+            .map(|name| (name, Err("its ClusterRole hasn't been read yet".to_owned())))
             .collect();
         Arc::new(Self {
             settings,
@@ -704,6 +724,14 @@ impl KubeAccess {
     /// against a request is what was checked against the approval.
     pub fn approved_rules(&self, params: &Value) -> Option<LevelRules> {
         let level = params["level"].as_str().unwrap_or_default();
+        // A `namespace` grant isn't tied to the rules it was approved under (ADR 13, 2026-12-22): its level's rules as
+        // they are now.
+        if own(params) {
+            return match self.scope_held(params) {
+                Some(true) => self.level(level).and_then(Result::ok),
+                _ => None,
+            };
+        }
         if self.scope_held(params) != Some(true) || self.retired(params) {
             return None;
         }
@@ -726,6 +754,9 @@ impl KubeAccess {
     /// since the runtime started, which only keeps the grant from counting until they are. Such a grant is revoked,
     /// so restoring the old rules or scope doesn't bring it back without another approval (ADR 2).
     pub fn changed(&self, params: &Value) -> bool {
+        if own(params) {
+            return self.scope_held(params) == Some(false);
+        }
         let level = params["level"].as_str().unwrap_or_default();
         let hash = params["rules_hash"].as_str().unwrap_or_default();
         let seen_missing = self.observed.read().expect("observed lock").contains(level)
@@ -762,6 +793,9 @@ impl KubeAccess {
     /// until it has, whether the grants of it still stand isn't known, so the bindings they hold are left as they are
     /// (and the authorizer, which goes by [`Self::approved_rules`], refuses their requests meanwhile).
     pub fn pending(&self, params: &Value) -> bool {
+        if own(params) {
+            return false;
+        }
         let level = params["level"].as_str().unwrap_or_default();
         (self.settings.cluster_role(level).is_some()
             && !self.observed.read().expect("observed lock").contains(level))
@@ -774,6 +808,12 @@ impl KubeAccess {
     fn scope_held(&self, params: &Value) -> Option<bool> {
         let level = params["level"].as_str().unwrap_or_default();
         let role_held = self.settings.cluster_role(level) == params["cluster_role"].as_str();
+        if own(params) {
+            let in_own = bound_in(params).is_some_and(|namespaces| {
+                namespaces.len() == 1 && namespaces[0].starts_with(crate::namespaces::PREFIX)
+            });
+            return Some(role_held && in_own && params["cluster"] != true);
+        }
         let cluster_held = params["cluster"] != true || self.settings.cluster;
         if !(role_held && cluster_held) {
             return Some(false);
@@ -823,7 +863,7 @@ impl KubeAccess {
             return Err("Kubernetes access isn't offered on this deployment".into());
         }
         let level = params["level"].as_str().unwrap_or_default();
-        let Some(role) = self.settings.cluster_role(level) else {
+        let Some(role) = self.settings.listed_role(level) else {
             let names: Vec<&str> = self
                 .settings
                 .levels
@@ -1054,7 +1094,13 @@ pub fn watch_levels(access: &Arc<KubeAccess>, client: &kube::Client) {
     use k8s_openapi::api::rbac::v1::ClusterRole;
     use kube::runtime::{WatchStreamExt, watcher};
 
-    for (level, role) in access.settings.levels.clone() {
+    let own = access.settings.own.as_ref().map(|own| {
+        (
+            crate::namespaces::LEVEL.to_owned(),
+            own.cluster_role.clone(),
+        )
+    });
+    for (level, role) in access.settings.levels.clone().into_iter().chain(own) {
         let api: kube::Api<ClusterRole> = kube::Api::all(client.clone());
         let config = watcher::Config::default().fields(&format!("metadata.name={role}"));
         let access = access.clone();
@@ -1149,6 +1195,23 @@ pub fn bounded_expiry(
             "Kubernetes access that writes runs for at most {max_hours} hours at a time; its owner can extend it from \
              the grants list"
         )),
+    }
+}
+
+/// Whether stored params are a `namespace` grant's (ADR 13, 2026-12-22), bound in the session's own namespace and not
+/// tied to the rules approved. Only the runtime writes a grant's params, so a session can't claim it.
+pub fn own(params: &Value) -> bool {
+    params["own"] == true && params["level"] == crate::namespaces::LEVEL
+}
+
+/// Whether a stored grant's binding should be there: a `namespace` grant's while the deployment offers it, whatever
+/// its level's rules are now (the authorizer refuses its requests while they can't be read, but the namespace stays);
+/// a `kube` grant's while it's as approved.
+pub fn holds(access: &KubeAccess, params: &Value) -> bool {
+    if own(params) {
+        access.scope_held(params) == Some(true)
+    } else {
+        access.as_approved(params)
     }
 }
 
@@ -2006,5 +2069,58 @@ mod tests {
             &read.rules,
             &resource("GET", "/api/v1/pods")
         ));
+    }
+
+    #[test]
+    fn a_namespace_grant_follows_its_level_s_rules_as_they_are_and_only_its_scope_revokes_it() {
+        let offered = crate::namespaces::Settings {
+            cluster_role: "sloppod-namespace".into(),
+            default: crate::namespaces::Quota::from_spec("cpu=2,memory=4Gi,storage=10Gi,pods=10").unwrap(),
+            max: crate::namespaces::Quota::from_spec("cpu=8,memory=16Gi,storage=50Gi,pods=50").unwrap(),
+            default_request: json!({}),
+            default_limit: json!({}),
+        };
+        let access = KubeAccess::new(
+            Settings {
+                own: Some(offered.clone()),
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(access.settings.active() && !access.settings.enabled());
+        // Not one of `kube`'s levels, so no `kube` grant names it.
+        assert_eq!(access.settings.listed_role(crate::namespaces::LEVEL), None);
+        let grant = crate::namespaces::check(Some(&offered), "abc", &json!({}), None).unwrap();
+        let params = &grant.params;
+        assert!(own(params) && holds(&access, params));
+        // Unread, its binding stays but nothing is allowed; read, its rules are the level's now, whatever they were.
+        assert!(!access.pending(params) && access.approved_rules(params).is_none());
+        access.set_level(
+            crate::namespaces::LEVEL,
+            Some(&json!({"rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["create"]}]})),
+        );
+        assert!(access.approved_rules(params).is_some());
+        access.set_level(
+            crate::namespaces::LEVEL,
+            Some(&json!({"rules": [{"apiGroups": [""], "resources": ["pods", "services"], "verbs": ["create"]}]})),
+        );
+        assert!(!access.changed(params));
+        let rules = access.approved_rules(params).unwrap();
+        assert!(grant_covers(
+            params,
+            &rules.rules,
+            &resource("POST", "/api/v1/namespaces/sloppod-s-abc/services")
+        ));
+        assert!(!grant_covers(
+            params,
+            &rules.rules,
+            &resource("POST", "/api/v1/namespaces/default/services")
+        ));
+        // Gone from the deployment, or pointed anywhere but a session's namespace, it's revoked.
+        let off = KubeAccess::new(Settings::default(), None);
+        assert!(off.changed(params) && !holds(&off, params));
+        let mut elsewhere = params.clone();
+        elsewhere["namespaces"] = json!(["default"]);
+        assert!(access.changed(&elsewhere) && !holds(&access, &elsewhere));
     }
 }

@@ -1101,6 +1101,10 @@ export type KubeParams = { level: string; namespaces?: string[]; cluster?: boole
 /** A `kube` grant checked but not made. */
 /** `checked` is what it was checked as: given with the grant, the runtime refuses it (409) if that changed since. */
 export type KubeCheck = { description: string; writes: boolean; sensitive: boolean; warnings: string[]; checked: string };
+/** A session namespace's quota (ADR 13): each part a Kubernetes quantity, `pods` a count. */
+export type NamespaceQuota = { cpu: string; memory: string; storage: string; pods: string };
+/** What the deployment offers of `namespace` (ADR 13): the quota a grant gets by default, and the most it may ask for. */
+export type NamespaceOffer = { default: NamespaceQuota; max: NamespaceQuota };
 export type AddOfferedServer = { reference: string; name: string; description: string; credential_id?: string };
 
 export type NewCredential = {
@@ -1326,6 +1330,8 @@ export const api = {
   addOfferedServer: (body: AddOfferedServer) => call<Definition>('POST', '/capabilities/offered', body),
   /** `null` where the deployment doesn't offer Kubernetes access. */
   getKubeOffer: () => call<KubeOffer | null>('GET', '/kube'),
+  /** `null` where the deployment doesn't offer sessions namespaces of their own. */
+  getNamespaceOffer: () => call<NamespaceOffer | null>('GET', '/namespace'),
   /** What a `kube` grant would reach and its warnings, before it's made; refused as granting it would be. */
   checkKube: (params: KubeParams) => call<KubeCheck>('POST', '/kube/check', params, { repeatable: true }),
   /** Renames it (the agent doesn't rename it after this), or pins or unpins it. */
@@ -1354,7 +1360,7 @@ export const api = {
     id: string,
     capability: string,
     expires_at?: string,
-    params?: { graph: string; level: WorkLevel } | { offered: string } | { host: string } | KubeParams,
+    params?: { graph: string; level: WorkLevel } | { offered: string } | { host: string } | KubeParams | { quota: Partial<NamespaceQuota> },
   ) =>
     call<Session>('POST', `/sessions/${encodeURIComponent(id)}/grants`, { capability, expires_at, params }),
   /** The repositories whose boards have posts, with how many sessions each. */

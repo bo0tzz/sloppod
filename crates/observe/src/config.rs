@@ -328,6 +328,43 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_KUBE_MAX_STREAM_SECONDS", default_value_t = 600, value_parser = clap::value_parser!(u32).range(1..))]
     pub kube_max_stream_seconds: u32,
 
+    /// The ClusterRole the `namespace` capability binds in a session's own namespace (ADR 13, 2026-12-22). Unset, sessions
+    /// aren't offered namespaces of their own.
+    #[arg(long, env = "SLOPPOD_NAMESPACE_ROLE")]
+    pub namespace_role: Option<String>,
+
+    /// The quota a `namespace` grant gets for what it leaves out, as `cpu=2,memory=4Gi,storage=10Gi,pods=10`.
+    #[arg(
+        long,
+        env = "SLOPPOD_NAMESPACE_QUOTA_DEFAULT",
+        default_value = "cpu=2,memory=4Gi,storage=10Gi,pods=10"
+    )]
+    pub namespace_quota_default: String,
+
+    /// The most a `namespace` grant may ask for of each part of its quota.
+    #[arg(
+        long,
+        env = "SLOPPOD_NAMESPACE_QUOTA_MAX",
+        default_value = "cpu=8,memory=16Gi,storage=50Gi,pods=50"
+    )]
+    pub namespace_quota_max: String,
+
+    /// What a container in a session's namespace that sets none requests, as `cpu=100m,memory=128Mi`.
+    #[arg(
+        long,
+        env = "SLOPPOD_NAMESPACE_DEFAULT_REQUEST",
+        default_value = "cpu=100m,memory=128Mi,ephemeral-storage=256Mi"
+    )]
+    pub namespace_default_request: String,
+
+    /// The limits of a container in a session's namespace that sets none.
+    #[arg(
+        long,
+        env = "SLOPPOD_NAMESPACE_DEFAULT_LIMIT",
+        default_value = "cpu=500m,memory=512Mi,ephemeral-storage=1Gi"
+    )]
+    pub namespace_default_limit: String,
+
     /// Issue labels the work graphs' sweep leaves alone (#611), separated by commas, e.g. `wontfix`: an open issue with
     /// one of them gets no item in the Inbox. Unset or empty, none.
     #[arg(long, env = "SLOPPOD_WORK_SKIP_LABELS", value_delimiter = ',')]

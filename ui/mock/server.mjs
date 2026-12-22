@@ -543,7 +543,32 @@ const KUBE = {
   max_write_hours: 8,
 };
 /** A `kube` grant checked as the runtime would (`KubeAccess::check`), or why it's refused. */
+/** What the mock offers of `namespace` (ADR 13): the default quota and the most a grant may ask for. */
+const NAMESPACE = {
+  default: { cpu: '2', memory: '4Gi', storage: '10Gi', pods: '10' },
+  max: { cpu: '8', memory: '16Gi', storage: '50Gi', pods: '50' },
+};
+const quantity = (text) => {
+  const m = /^(\d+(?:\.\d+)?)(m|k|M|G|T|Ki|Mi|Gi|Ti)?$/.exec(String(text).trim());
+  if (!m) return NaN;
+  const scale = { m: 1e-3, k: 1e3, M: 1e6, G: 1e9, T: 1e12, Ki: 2 ** 10, Mi: 2 ** 20, Gi: 2 ** 30, Ti: 2 ** 40 }[m[2]] ?? 1;
+  return Number(m[1]) * scale;
+};
+/** A `namespace` grant's quota, checked as the runtime does: the default for what it leaves out, within the max. */
+function checkQuota(asked) {
+  const quota = { ...NAMESPACE.default, ...(asked ?? {}) };
+  for (const part of ['cpu', 'memory', 'storage', 'pods']) {
+    const value = quantity(quota[part]);
+    if (!(value > 0)) return { error: `\`quota.${part}\` is a Kubernetes quantity above none` };
+    if (value > quantity(NAMESPACE.max[part])) return { error: `\`quota.${part}\` is at most ${NAMESPACE.max[part]} on this deployment` };
+  }
+  return { quota };
+}
+const namespaceDescription = (namespace, q) =>
+  `A namespace of its own, ${namespace}, for workloads such as a throwaway database; at most ${q.cpu} CPU, ${q.memory} of memory, ${q.storage} of storage and ${q.pods} pods in all.`;
+
 function checkKube(params) {
+
   const level = KUBE.levels.find((l) => l.name === params?.level && !l.unavailable);
   if (!level) return { error: '`level` is one of read, write' };
   const cluster = params.cluster === true;
@@ -2873,6 +2898,7 @@ async function handleApi(req, res, url) {
     }
   }
   if (parts[0] === 'kube' && parts.length === 1 && method === 'GET') return json(res, 200, KUBE);
+  if (parts[0] === 'namespace' && parts.length === 1 && method === 'GET') return json(res, 200, NAMESPACE);
   if (parts[0] === 'kube' && parts[1] === 'check' && method === 'POST') {
     const { params: _, ...checked } = checkKube(await readBody(req));
     return checked.error ? json(res, 400, { error: checked.error }) : json(res, 200, checked);
@@ -3291,7 +3317,21 @@ async function handleApi(req, res, url) {
         void notifyAgent(session, 'sloppod: the user granted this session work.', 'Thanks, I can see the work graph now.');
         return json(res, 201, session.data);
       }
+      if (body.capability === 'namespace') {
+        const checked = checkQuota(body.params?.quota);
+        if (checked.error) return json(res, 400, { error: checked.error });
+        const namespace = `sloppod-s-${session.data.id}`;
+        const description = namespaceDescription(namespace, checked.quota);
+        const held = session.data.grants.find((grant) => grant.capability === 'namespace');
+        // Another quota for the one it has changes it in place.
+        if (held) Object.assign(held, { params: { ...held.params, quota: checked.quota }, description });
+        else session.data.grants.push(newGrant('namespace', { namespace, quota: checked.quota }, description, body.expires_at));
+        session.broadcast();
+        void notifyAgent(session, 'sloppod: the user granted this session namespace.', 'Thanks, I have a namespace of my own now.');
+        return json(res, 201, session.data);
+      }
       if (body.capability === 'kube') {
+
         const checked = checkKube(body.params);
         if (checked.error) return json(res, 400, { error: checked.error });
         if (body.params.checked && body.params.checked !== checked.checked) {

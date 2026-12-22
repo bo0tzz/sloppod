@@ -109,6 +109,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/capabilities/offered", get(list_offered).post(add_offered))
         .route("/kube", get(kube_offer))
+        .route("/namespace", get(namespace_offer))
         .route("/kube/check", post(kube_check))
         .route(
             "/capabilities/{id}",
@@ -637,6 +638,7 @@ async fn add_grant(
         None => None,
     };
     let defined = adoption.as_ref().map(|a| a.definition.clone());
+    let mut replaces = false;
     let grant = match crate::grants::to_give(
         &state.db,
         &user,
@@ -650,6 +652,11 @@ async fn add_grant(
     .await?
     {
         Ok(giving) if !giving.raises => giving.grant,
+        // Another quota for the session's own namespace changes it in place (ADR 13, 2026-12-22).
+        Ok(giving) if giving.grant.capability == sloppod_contracts::capability::NAMESPACE => {
+            replaces = true;
+            giving.grant
+        }
         Ok(giving) => {
             return Err(ApiError::conflict(format!(
                 "the session already has {}",
@@ -708,6 +715,12 @@ async fn add_grant(
     } else if grant.capability == sloppod_contracts::capability::HOST {
         if !db::grant_host(&state.db, id, &grant, expires_at).await? {
             return Err(ApiError::conflict("the session already reaches that host"));
+        }
+    } else if replaces {
+        if !sloppod_db::kube::replace_namespace_grant(&state.db, id, &grant, expires_at).await? {
+            return Err(ApiError::conflict(
+                "the session's namespace grant is gone since; grant it again",
+            ));
         }
     } else {
         db::grant(&state.db, id, &grant, expires_at).await?;
@@ -1544,6 +1557,17 @@ async fn list_offered(
 /// What the deployment offers of `kube` for the grants list to offer (ADR 2); `null` where it's off.
 async fn kube_offer(State(state): State<AppState>, User(_): User) -> ApiResult<impl IntoResponse> {
     Ok(Json(state.kube_access.offer().await?))
+}
+
+/// What the deployment offers of `namespace` (ADR 13, 2026-12-22): the quota a grant gets by default and the most it
+/// may ask for; `null` where it's off.
+async fn namespace_offer(
+    State(state): State<AppState>,
+    User(_): User,
+) -> ApiResult<impl IntoResponse> {
+    Ok(Json(state.kube_access.settings.own.as_ref().map(
+        |own| serde_json::json!({"default": own.default.to_json(), "max": own.max.to_json()}),
+    )))
 }
 
 /// A `kube` grant checked as granting it would, without making it: what it reaches, whether it writes, and its

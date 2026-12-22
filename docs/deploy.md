@@ -710,6 +710,34 @@ A grant whose level now binds a different ClusterRole, or whose namespace is no 
 The runtime deletes those bindings with the RBAC the chart gives it for that scope, so revoke the grants (or let them run out) and wait for their RoleBindings and ClusterRoleBindings (labelled `sloppod.dev/grant`) to go before you remove a namespace, turn `cluster` off, or turn `kube` off altogether.
 With `kube` off, the runtime no longer touches RBAC: it logs a warning at startup if sessions still hold grants or bindings, and what's left (labelled `sloppod.dev/session`) is yours to delete.
 
+## Namespaces of sessions' own (optional)
+
+The `namespace` grant ([ADR 13](adr/0013-container-workloads.md), 2026-12-22) gives a session a namespace of its own, `sloppod-s-<session id>`, for workloads such as a throwaway Postgres, which it reaches with kubectl through the same listener as the `kube` grant (above), with no token in its pod.
+It needs nothing of `kube.*`, and it's off by default:
+
+```yaml
+namespace:
+  enabled: true
+  quota:
+    default: {cpu: "2", memory: 4Gi, storage: 10Gi, pods: 10}  # what a grant gets for each part it doesn't name
+    max: {cpu: "8", memory: 16Gi, storage: 50Gi, pods: 50}      # the most a grant may ask for
+  limitRange:                                                    # each container's defaults, where it sets none
+    defaultRequest: {cpu: 100m, memory: 128Mi, ephemeral-storage: 256Mi}
+    default: {cpu: 500m, memory: 512Mi, ephemeral-storage: 1Gi}
+```
+
+The grant carries the namespace's quota, which becomes its ResourceQuota: CPU and memory bound both requests and limits, storage bounds both its volume claims and its containers' own disks (`limits.ephemeral-storage`, so with the default 1Gi limit per container, `storage` also caps how many containers run), and `pods` its pods.
+A grant within `quota.default` may be covered by a standing approval; one above it is approved one at a time.
+The session asks for another quota with `request_grant`, and approving it changes the ResourceQuota in place.
+The namespace has PodSecurity `baseline`, and a CiliumNetworkPolicy that lets in only its own pods and the session's pod, and lets its pods reach only each other and cluster DNS for in-cluster names: nothing outside it, the API server included.
+The session's level there, the chart's `<release>-namespace` ClusterRole, is `write`'s rules without NetworkPolicy or Ingress writes; it has no rights to quotas, LimitRanges or Cilium's policies.
+An admission policy refuses any Service there that isn't a plain `ClusterIP` one without `externalIPs`, so nothing in it asks a load balancer or ingress controller for outside exposure.
+The namespace goes when the grant does (revoked or run out), when the session is archived or, after a deletion, purged; parking keeps it, with whatever runs in it.
+
+Making namespaces is cluster-wide, so the chart gives the runtime create, get, patch and delete on `namespaces`, writes to `resourcequotas`, `limitranges`, `ciliumnetworkpolicies` and `rolebindings` in any namespace, and `bind` on the namespace level's ClusterRole.
+A ValidatingAdmissionPolicy (Kubernetes 1.30 or later) keeps those writes to namespaces named `sloppod-s-*` that carry the label `sloppod.dev/session`, and the namespace level's bindings to them.
+Before turning it off, revoke the sessions' `namespace` grants and wait for their namespaces to go: off, the runtime no longer touches them, and what's left (labelled `sloppod.dev/session`) is yours to delete.
+
 ## Work graphs' Inbox
 
 Every few minutes, and as GitHub's `issues` deliveries tell of a change, the runtime sweeps the repositories each work graph's items link issues or pull requests of, as the owner's GitHub App ([#611](https://github.com/bo0tzz/sloppod/issues/611), [ADR 30](adr/0030-work-items.md)).
