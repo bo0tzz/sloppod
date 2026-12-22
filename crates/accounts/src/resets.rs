@@ -140,6 +140,12 @@ mod tests {
                                 .into_response();
                         }
                         fake.seen.push(body.clone());
+                        // A rejection uses nothing: it comes before the reset is, once no answer is left to lose.
+                        if fake.fail == 0
+                            && let Some(status) = fake.then
+                        {
+                            return status.into_response();
+                        }
                         let id = body["redeem_request_id"].as_str().unwrap().to_owned();
                         let answer = if fake.redeemed.contains(&id) {
                             json!({"code": "already_redeemed", "windows_reset": 0})
@@ -155,9 +161,6 @@ mod tests {
                         if fake.fail > 0 {
                             fake.fail -= 1;
                             return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                        }
-                        if let Some(status) = fake.then {
-                            return status.into_response();
                         }
                         Json(answer).into_response()
                     }
@@ -260,7 +263,7 @@ mod tests {
     #[tokio::test]
     async fn a_rejection_is_definite_only_if_no_try_went_unanswered() {
         let http = reqwest::Client::new();
-        let (url, _) = fake(Fake {
+        let (url, rejecting) = fake(Fake {
             then: Some(StatusCode::BAD_REQUEST),
             ..holding(1, 0)
         })
@@ -270,6 +273,7 @@ mod tests {
             matches!(&rejected, Err(UseFailed::Rejected(why)) if why.contains("400")),
             "{rejected:?}"
         );
+        assert_eq!(rejecting.lock().unwrap().credits, 1);
         // The first try used it but its answer was lost: a 400 after that doesn't say none was used.
         let (url, fake) = fake(Fake {
             then: Some(StatusCode::BAD_REQUEST),
