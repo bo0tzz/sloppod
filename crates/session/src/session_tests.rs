@@ -1884,6 +1884,20 @@ async fn a_question_from_ask_user_doesnt_keep_the_session_from_parking_and_its_a
 }
 
 #[tokio::test]
+async fn a_question_from_ask_user_keeps_a_sub_session_from_parking_quietly() {
+    // Its answer's wake can find the tree full, and nothing would wake it once a slot frees.
+    let h = Harness::ready().await;
+    let mut row = h.store.get_session(h.id).await.unwrap().unwrap();
+    row.parent_id = Some(Uuid::new_v4());
+    h.store.add_session(row);
+    let questions = json!([{"question": "Which backoff?", "options": [{"label": "Exponential"}, {"label": "Fixed"}]}]);
+    h.hub.ask(h.id, questions).await.unwrap();
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    let busy = || async { panic!("a sub-session with a question open was parked") };
+    assert!(!h.hub.park_quiet(h.id, busy).await.unwrap());
+}
+
+#[tokio::test]
 async fn a_command_run_in_the_pod_gets_its_own_result() {
     let mut h = Harness::ready().await;
     let run = |input: &str| {

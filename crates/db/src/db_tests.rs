@@ -2668,7 +2668,12 @@ async fn an_idle_work_session_is_due_for_parking_once_quiet_with_no_question_ope
         .await
         .unwrap();
     assert_eq!(idle(db.clone(), later).await, [s]);
+    // A sub-session's does: its answer's wake can find its tree full.
+    let parent = session(&db, "dev").await;
+    db::set_parent(&db, s, parent).await.unwrap();
+    assert!(idle(db.clone(), later).await.is_empty());
     db::forget_question(&db, question).await.unwrap();
+    assert_eq!(idle(db.clone(), later).await, [s]);
 
     // Only work sessions that aren't deleted.
     let reviewer = session_of_kind(&db, "dev", SessionKind::Review).await;

@@ -6907,7 +6907,9 @@ impl Hub {
     {
         let live = self.live(id);
         let _transition = live.transition.lock().await;
-        match self
+        // A sub-session's answer can find its tree full, whose wake then waits for another reason to come, so an
+        // `ask_user` question keeps a sub-session up as the agent's own requests keep any session up.
+        let sub_session = match self
             .store
             .get_session(id)
             .await
@@ -6919,9 +6921,9 @@ impl Hub {
                 return Ok(!quiet);
             }
             Some(row) if quiet && row.phase() != Phase::Idle => return Ok(false),
-            Some(_) => {}
+            Some(row) => row.parent_id.is_some(),
             None => return Err(ParkError::Stopped),
-        }
+        };
         let (agent, agent_session_id) = {
             let mut state = live.state.lock().await;
             if state.turn_running {
@@ -6933,6 +6935,7 @@ impl Hub {
             }
             let busy = asks_for_agent(&state.queue)
                 || agent_blocked(&state)
+                || (sub_session && !state.permissions.is_empty())
                 || live.running_commands().is_none_or(|running| running > 0)
                 || state.background.holds_park(Instant::now());
             if quiet && busy {
