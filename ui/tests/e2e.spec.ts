@@ -10374,6 +10374,8 @@ test('the agent proposes publishing a file: the review shows the frozen snapshot
   const frame = page.frameLocator('[data-testid="proposal-publish-snapshot"]');
   await expect(frame.locator('#served')).toHaveText('report.html');
   await expect(frame.locator('#parent')).toHaveText('unknown');
+  // Its `<script>` won't run at the link either, and the owner hears so before approving.
+  await expect(detail.getByTestId('proposal-publish-scripts-off')).toContainText("which won't run at its public link");
   await expect(detail.getByTestId('proposal-publish-previous')).toHaveCount(0);
   await detail.getByTestId('proposal-publish-expiry').selectOption('7');
   await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
