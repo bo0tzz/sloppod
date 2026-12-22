@@ -1735,6 +1735,7 @@ async fn set_phase_on<'c>(
     sqlx::query_as(AssertSqlSafe(format!(
         "update sessions set phase = $2, updated_at = now(), stopped_at = case when $3 then coalesce(stopped_at, now()) else stopped_at end, \
          settled_at = case when $2 = 'parked' then settled_at end, \
+         last_settled_at = case when $2 = 'parked' and settled_at is not null then settled_at else last_settled_at end, \
          archive_quiet_at = case when $2 in ('working', 'waiting') then null else archive_quiet_at end \
          where id = $1 and (phase <> 'stopped' or $3) returning {SESSION_COLUMNS}"
     )))

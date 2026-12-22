@@ -1644,7 +1644,7 @@ async fn settle_landed(state: &AppState) {
     };
     for session in landed {
         let settled = sqlx::query(
-            "update sessions set settled_at = now(), autopilot_run = null where id = $1 and phase = 'parked'",
+            "update sessions set settled_at = now(), last_settled_at = now(), autopilot_run = null where id = $1 and phase = 'parked'",
         )
         .bind(session.id)
         .execute(&state.db)
