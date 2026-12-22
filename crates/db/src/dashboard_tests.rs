@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::dashboard;
 use crate::db;
 use crate::test_util::*;
+use sloppod_protocol::api::Phase;
 
 async fn proposal(
     db: &PgPool,
@@ -226,6 +227,76 @@ async fn the_dashboard_shows_undecided_failed_and_recently_carried_out_proposals
         (reviews[0].round, reviews[0].verdict.as_deref()),
         (2, Some("pass"))
     );
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_failed_proposal_goes_once_its_session_settles_after_it_or_is_archived(db: PgPool) {
+    // The failure (a day ago) woke the session; one that settled since has dealt with it.
+    let failed = |s| {
+        let db = db.clone();
+        async move {
+            proposal(
+                &db,
+                s,
+                "github.issue.create",
+                "failed",
+                json!({}),
+                None,
+                Duration::days(1),
+            )
+            .await
+        }
+    };
+    let settled_after = session(&db, "dev").await;
+    let after = failed(settled_after).await;
+    let settled_before = session(&db, "dev").await;
+    let before = failed(settled_before).await;
+    let declined = session(&db, "dev").await;
+    let still = failed(declined).await;
+    let archived = session(&db, "dev").await;
+    let gone = failed(archived).await;
+    let awake = session(&db, "dev").await;
+    let open = failed(awake).await;
+    // Settling counts once the session parks on it; a park that was declined takes it back.
+    for s in [settled_after, settled_before, declined] {
+        db::set_phase(&db, s, Phase::Idle).await.unwrap();
+        db::set_settled(&db, s, true).await.unwrap();
+    }
+    for s in [settled_after, settled_before] {
+        db::set_phase(&db, s, Phase::Parked).await.unwrap();
+    }
+    db::set_settled(&db, declined, false).await.unwrap();
+    sqlx::query("update sessions set last_settled_at = now() - interval '2 days' where id = $1")
+        .bind(settled_before)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("update sessions set archived_at = now() where id = $1")
+        .bind(archived)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let shown = |db: PgPool| async move {
+        let mut ids: Vec<Uuid> = dashboard::proposals(&db, "dev", Utc::now(), None)
+            .await
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    let mut expected = vec![before, still, open];
+    expected.sort();
+    assert_eq!(shown(db.clone()).await, expected);
+    assert!(![after, gone].iter().any(|id| expected.contains(id)));
+
+    // Woken again later (which clears `settled_at`), it has still dealt with that failure.
+    db::set_phase(&db, settled_after, Phase::Starting)
+        .await
+        .unwrap();
+    assert_eq!(shown(db.clone()).await, expected);
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
