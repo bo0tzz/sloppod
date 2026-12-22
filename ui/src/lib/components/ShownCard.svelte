@@ -4,7 +4,9 @@
   import { api, type Publication, type Shown } from '#lib/api.ts';
   import { bytes, clockTime } from '#lib/format.ts';
   import { INLINE_TYPES, isPort, publicLink, shownUrl, type PaneTarget } from '#lib/shown.ts';
+  import { Copier, publishCopy, startCopy, type CopyState } from '#lib/copy.svelte.ts';
   import Dialog from './Dialog.svelte';
+  import PublishedLink from './PublishedLink.svelte';
 
   /**
    * A file or port the agent showed with `show_user` (ADR 34). A raster image shows inline, from the runtime's route
@@ -12,7 +14,8 @@
    * downloaded, and with previews on (`onOpen`), open in the pane beside the chat. A port is a card that opens it there.
    * While the session isn't running, or the file is gone from its workspace, what's served of it is the copy kept from the
    * last read, so the card says when that was. A retracted one stays, muted, with the agent's reason, and offers nothing to open.
-   * The owner can publish a file at a public link from here, as it is now, and copy the link of one that's published.
+   * The owner can publish a file at a public link from here, as it is now, which copies the link unless they turned that
+   * off in Settings, and copy the link of one that's published.
    */
   let { shown, copy = false, onOpen }: { shown: Shown; copy?: boolean; onOpen?: (target: PaneTarget) => void } = $props();
 
@@ -37,10 +40,13 @@
 
   /** What publishing from this card made, until the records are fetched again. */
   let publishedHere = $state<Publication | null>(null);
-  const publication = $derived(file?.publication ?? (publishedHere?.shown_id === file?.id ? publishedHere : null) ?? null);
+  // What this card just published is newer than what it was loaded with, which may have expired or been revoked since.
+  const publication = $derived((publishedHere?.shown_id === file?.id ? publishedHere : null) ?? file?.publication ?? null);
   let publishing = $state(false);
   let publishError = $state<string | null>(null);
-  let copied = $state(false);
+  const linkCopier = new Copier();
+  /** What publishing from this card just made, and whether its link went to the clipboard by itself. */
+  let justPublished = $state<{ id: string; link: string; copied: CopyState } | null>(null);
 
   async function publish() {
     if (!file) return;
@@ -55,20 +61,29 @@
     if (confirmed !== true) return;
     publishing = true;
     publishError = null;
+    justPublished = null;
+    // Started now, in what's left of the click on Publish, for browsers that count that strictly.
+    const copy = publishCopy.enabled ? startCopy() : null;
     try {
       publishedHere = await api.publishShown(file.session_id, file.id);
+      if (!publishedHere.url) {
+        copy?.give(null);
+        publishError = "Published, but its link couldn't be loaded: find it in Settings, under Published files.";
+        return;
+      }
+      const link = publicLink(publishedHere);
+      copy?.give(link);
+      justPublished = { id: publishedHere.id, link, copied: copy ? await copy.outcome : 'idle' };
     } catch (error) {
+      copy?.give(null);
       publishError = error instanceof Error ? error.message : String(error);
     } finally {
       publishing = false;
     }
   }
 
-  async function copyLink() {
-    if (!publication) return;
-    await navigator.clipboard.writeText(publicLink(publication));
-    copied = true;
-    setTimeout(() => (copied = false), 2000);
+  function copyLink() {
+    if (publication?.url) void linkCopier.copy(publicLink(publication));
   }
 
   function openImage() {
@@ -154,10 +169,10 @@
         <Icon icon={mdiDownload} size="1.1em" aria-hidden />
         Download
       </a>
-      {#if publication}
+      {#if publication?.url && justPublished?.id !== publication.id}
         <button type="button" class="text-primary flex items-center gap-1 text-sm" onclick={copyLink} data-testid="shown-copy-link">
           <Icon icon={mdiEarth} size="1.1em" aria-hidden />
-          {copied ? 'Copied' : 'Copy public link'}
+          {linkCopier.state === 'copied' ? 'Copied' : linkCopier.state === 'failed' ? "Couldn't copy: the browser refused" : 'Copy public link'}
         </button>
       {/if}
       <!-- A site is published again only through a proposal, where every file it would serve is reviewed. -->
@@ -174,6 +189,9 @@
         </button>
       {/if}
     </div>
+    {#if justPublished && justPublished.id === publication?.id}
+      <PublishedLink link={justPublished.link} copied={justPublished.copied} />
+    {/if}
     {#if publishError}
       <p class="text-danger text-sm" data-testid="shown-publish-error">{publishError}</p>
     {/if}

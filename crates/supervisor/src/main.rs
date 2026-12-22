@@ -9,6 +9,7 @@ mod guard;
 mod input;
 mod kube;
 mod linked;
+mod memory;
 mod proxy;
 mod retries;
 mod sealed;
@@ -411,12 +412,14 @@ async fn run(
             redirect: true,
             streams_to: true,
             listings: true,
+            memory: true,
         },
     )
     .await?;
 
     // The runtime asked for a fresh launch before sending this one.
     let mut relaunch = false;
+    let memory_thresholds;
     loop {
         let message = tokio::time::timeout(LINK_TIMEOUT, stream.next())
             .await
@@ -439,7 +442,9 @@ async fn run(
             ToSupervisor::Attach {
                 runtime_build,
                 address,
+                memory_thresholds: thresholds,
             } => {
+                memory_thresholds = thresholds;
                 if agent.is_none() {
                     bail!("the runtime attached, but no agent is running");
                 }
@@ -452,6 +457,7 @@ async fn run(
             ToSupervisor::Launch(launch) => {
                 // Before preparing, whose transcript fetches go to the replica too.
                 args.runtime.link(launch.address.as_deref());
+                memory_thresholds = launch.memory_thresholds;
                 redirects.linked();
                 if let Some(mut old) = agent.take() {
                     tracing::info!("replacing the running agent");
@@ -507,6 +513,9 @@ async fn run(
     }
     let mut ping = tokio::time::interval(sloppod_protocol::link::COMMANDS_EVERY);
     let mut disk = tokio::time::interval(sloppod_protocol::link::DISK_EVERY);
+    let mut memory_every = memory::interval();
+    let mut memory_reports = memory::Reporter::default();
+    memory_reports.linked(memory_thresholds);
     // What the runtime was last told about the agent's commands; a new link starts out telling it.
     let mut commands_told = None;
     // Whether this link was told that the endpoints the agent started without answer now.
@@ -716,6 +725,14 @@ async fn run(
                         break Event::LinkEnded;
                     }
                     commands_told = Some(lines);
+                }
+            }
+            _ = memory_every.tick() => {
+                if let Some(reading) = memory::read(Path::new(memory::CGROUP)).await
+                    && memory_reports.report(&reading, std::time::Instant::now())
+                    && send(&mut sink, &FromSupervisor::Memory(reading)).await.is_err()
+                {
+                    break Event::LinkEnded;
                 }
             }
             _ = disk.tick() => {
@@ -3173,6 +3190,7 @@ mod redirect_tests {
         let (owner, _) = replica(ToSupervisor::Attach {
             runtime_build: None,
             address: Some("http://10.0.0.5:8081".into()),
+            memory_thresholds: None,
         })
         .await;
         let (service, hello) = replica(ToSupervisor::Redirect {
@@ -3265,6 +3283,7 @@ mod redirect_tests {
             let attach = ToSupervisor::Attach {
                 runtime_build: None,
                 address: None,
+                memory_thresholds: None,
             };
             let big = "x".repeat(64 * 1024);
             let prompts = (0..32).map(|id| ToSupervisor::Acp {

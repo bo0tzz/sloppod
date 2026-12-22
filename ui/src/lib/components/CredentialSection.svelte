@@ -21,6 +21,7 @@
   import { quotas } from '#lib/quotas.svelte.ts';
   import { onMount } from 'svelte';
   import BankedResets from './BankedResets.svelte';
+  import UseReset from './UseReset.svelte';
 
   let {
     spec,
@@ -30,7 +31,8 @@
 
   // The resets an inference account holds show by it, as they do with its limits.
   onMount(() => (spec.kind === 'claude' || spec.kind === 'chatgpt' ? quotas.subscribe() : undefined));
-  const bankedOf = (credential: Credential) => quotas.list.find((quota) => quota.credential_id === credential.id)?.banked_resets;
+  const quotaOf = (credential: Credential) => quotas.list.find((quota) => quota.credential_id === credential.id);
+  const bankedOf = (credential: Credential) => quotaOf(credential)?.banked_resets;
 
   let adding = $state(false);
   let saving = $state(false);
@@ -221,6 +223,10 @@
             </div>
             {#if bankedOf(credential)}
               <div class="text-xs"><BankedResets banked={bankedOf(credential)!} /></div>
+            {/if}
+            {#if spec.kind === 'chatgpt'}
+              <!-- Kept whether or not it holds any: what a use came to stays shown once its last reset is spent. -->
+              <UseReset credentialId={credential.id} quota={quotaOf(credential)} />
             {/if}
             {#if credential.rejected}
               <span class="text-danger text-xs" data-testid="credential-rejected" title={absoluteTime(credential.rejected.at)}>

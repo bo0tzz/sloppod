@@ -324,6 +324,15 @@ pub fn unschedulable(short_of: &[String], reason: String) -> Event {
         .detail("sloppod.room.reason", reason)
 }
 
+/// The kernel ran out of memory in a session's pod (ADR 39): `kind` is `memory.events`' `oom` (it hit its limit with
+/// nothing left to reclaim) or `oom_kill` (it killed a process for it), `count` how many since the last reading; or
+/// `container`, once, for the kubelet's report of the whole container OOM-killed, which its supervisor didn't outlive.
+pub fn out_of_memory(kind: &'static str, count: u64) -> Event {
+    Event::new("sloppod.session.out_of_memory")
+        .label("sloppod.memory.kind", kind)
+        .detail("sloppod.memory.count", count as i64)
+}
+
 /// A session's workspace volume grown, in bytes.
 pub fn volume_grown(from: u64, to: u64) -> Event {
     Event::new("sloppod.session.volume_grown")
@@ -377,6 +386,21 @@ pub fn quota_limited(
             "sloppod.quota.resets_at",
             resets_at.map(|at| at.to_rfc3339()),
         )
+}
+
+/// The owner used one of the resets of an account's limits it holds: `outcome` is what the provider said
+/// (`reset`, `already_redeemed`, `nothing_to_reset`, `no_credit`), or `failed` when it said nothing that's known.
+pub fn quota_reset_used(
+    owner: &str,
+    id: Uuid,
+    kind: &str,
+    account: &str,
+    outcome: &'static str,
+    windows_reset: i64,
+) -> Event {
+    about_account("sloppod.quota.reset_used", owner, id, kind, account)
+        .label("sloppod.quota.outcome", outcome)
+        .label("sloppod.quota.windows_reset", windows_reset.to_string())
 }
 
 /// An account's provider came to refuse it (`sloppod.credential.rejected`, with what it said), so it needs signing in

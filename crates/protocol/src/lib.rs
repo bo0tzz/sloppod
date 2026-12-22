@@ -936,6 +936,38 @@ pub mod api {
         pub use_requires_limit: Option<bool>,
     }
 
+    /// The owner uses one of the resets an account holds (`POST /credentials/{id}/resets/use`).
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct UseReset {
+        /// Made once when the owner confirms and sent again on every retry, so a retry never uses a second reset.
+        pub redeem_request_id: String,
+        /// The reset to use; ChatGPT chooses when absent. A retry sends the same as the first try.
+        #[serde(default)]
+        pub credit_id: Option<String>,
+    }
+
+    /// What the provider said of using a reset.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ResetOutcome {
+        /// It was used, and refilled `windows_reset` windows.
+        Reset,
+        /// This request's reset had been used already: an earlier try got through.
+        AlreadyRedeemed,
+        /// The limits don't allow one now, so none was used.
+        NothingToReset,
+        /// The account holds no such reset (any more).
+        NoCredit,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct UsedReset {
+        pub outcome: ResetOutcome,
+        pub windows_reset: i64,
+        /// The account's quota as read again just after; `None` if it couldn't be.
+        pub quota: Option<Quota>,
+    }
+
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct QuotaWindow {
         /// `five_hour` and `seven_day` for the session and weekly limits; other names for other limits.
@@ -1143,6 +1175,15 @@ pub mod link {
 
     /// How often the supervisor says how much of the workspace volume is used.
     pub const DISK_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+
+    /// How often the supervisor reads its pod's memory cgroup (ADR 39).
+    pub const MEMORY_READ_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// The longest the supervisor goes without reporting its pod's memory (`Memory`), changed or not (ADR 39).
+    pub const MEMORY_REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// How far use moves, in bytes, before the supervisor reports it sooner than [`MEMORY_REPORT_EVERY`] (ADR 39).
+    pub const MEMORY_CHANGE: u64 = 64 << 20;
 
     /// Whether `name` can be a transcript file: a plain `.jsonl` file name, nothing that reaches outside the
     /// transcript directory. Checked when the runtime stores a file and again when a supervisor restores it.
@@ -1428,6 +1469,10 @@ pub mod link {
         /// `~/.kube/config` (ADR 17, 2026-12-10).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub kube: Option<KubeConfig>,
+        /// When to report the pod's memory at once (ADR 39): from a runtime that resizes pods, to a supervisor that
+        /// says `memory`. Without them, it's reported on changes and every [`MEMORY_REPORT_EVERY`] only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub memory_thresholds: Option<MemoryThresholds>,
     }
 
     /// What `~/.kube/config` points kubectl at (ADR 11, 2026-12-10): the API server through the session's kube listener,
@@ -1522,6 +1567,9 @@ pub mod link {
             /// The runtime replica this link is on (`Launch::address`).
             #[serde(default, skip_serializing_if = "Option::is_none")]
             address: Option<String>,
+            /// As `Launch::memory_thresholds`.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            memory_thresholds: Option<MemoryThresholds>,
         },
         /// Another runtime replica owns the session (ADR 38): link to it at `address` instead, at once, and drop this
         /// link. As the answer to the hello, or later, as a replica hands the session over. Only to a supervisor that
@@ -1658,6 +1706,9 @@ pub mod link {
             /// The supervisor lists directories when asked (`StreamTarget::Listing`); older ones don't.
             #[serde(default)]
             listings: bool,
+            /// The supervisor reports its pod's memory (`Memory`, ADR 39); older ones don't.
+            #[serde(default)]
+            memory: bool,
         },
         Status {
             message: String,
@@ -1710,6 +1761,10 @@ pub mod link {
             used: u64,
             size: u64,
         },
+        /// The pod's memory (ADR 39): when use moves by [`MEMORY_CHANGE`] or crosses a threshold (`MemoryThresholds`),
+        /// on a new `oom` or `oom_kill`, and at least every [`MEMORY_REPORT_EVERY`]. Only from a supervisor that says
+        /// `memory`.
+        Memory(Memory),
         /// The state of the session's checkouts (ADR 25), sent with each `Disk`, as the pod stops, and when asked
         /// (`ReportCheckouts`, then with `requested`).
         Checkouts {
@@ -1817,6 +1872,50 @@ pub mod link {
         pub fn has_unpushed_work(&self) -> bool {
             self.uncommitted || self.unpushed > 0 || !self.branches.is_empty() || self.stashes > 0
         }
+    }
+
+    /// A reading of the pod's memory cgroup (ADR 39), in bytes unless said otherwise.
+    #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+    pub struct Memory {
+        /// `memory.max`: the limit as it is now; absent when there's none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub limit: Option<u64>,
+        /// `memory.current`: all of it, page cache included.
+        pub current: u64,
+        /// From `memory.stat`.
+        pub anon: u64,
+        pub file: u64,
+        pub shmem: u64,
+        pub kernel: u64,
+        /// `memory.pressure`'s `some` and `full` `avg10`, in percent; absent where the kernel has no PSI.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub pressure_some: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub pressure_full: Option<f64>,
+        /// `memory.events`' counts, since the cgroup was made.
+        pub events_max: u64,
+        pub events_oom: u64,
+        pub events_oom_kill: u64,
+        /// Which run of the supervisor, and so of its container, took it: new each time the container starts, so a
+        /// reading of `memory.events` is compared only with earlier ones of the same counters.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub container: Option<Uuid>,
+    }
+
+    impl Memory {
+        /// What the kernel can't reclaim: all of it but page cache, with tmpfs counted back in, since it can't be
+        /// dropped.
+        pub fn used(&self) -> u64 {
+            self.current.saturating_sub(self.file) + self.shmem
+        }
+    }
+
+    /// When the supervisor reports its pod's memory at once, besides on a change of [`MEMORY_CHANGE`]: use crossing
+    /// `grow_at` of the limit (a fraction), or `memory.pressure`'s `some avg10` crossing `pressure` (percent).
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+    pub struct MemoryThresholds {
+        pub grow_at: f64,
+        pub pressure: f64,
     }
 
     /// A command the agent started that was still running, foreground or in the background.
