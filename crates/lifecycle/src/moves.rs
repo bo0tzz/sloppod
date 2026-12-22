@@ -190,7 +190,8 @@ pub async fn request(
         let after = if never {
             ""
         } else {
-            " The kubelet keeps trying, and you're told if it goes through."
+            " The kubelet keeps trying while you work, and you're told if it goes through; once the session has been idle \
+             for a minute it's given up, so it doesn't hold room on the node, and you can ask again before the work."
         };
         return Ok(format!(
             "This session's pod has {} of memory, and {why}. Its workspace volume is tied to its node, so it can't \
@@ -343,7 +344,9 @@ async fn carry_on(state: &AppState, wanted: &memory_moves::Move) -> anyhow::Resu
                 .move_pod(id, || async {
                     // Recorded first, so a replica that takes the session over knows the pod after this one is the
                     // moved one, and keeps the move's size when it places the session.
-                    memory_moves::moving(&state.db, id, &uid).await?;
+                    let Some(size) = memory_moves::moving(&state.db, id, &uid).await? else {
+                        anyhow::bail!("the move was forgotten before it began");
+                    };
                     let replaced = async {
                         crate::lifecycle::place_at(state, &session, "memory", Some(size)).await?;
                         if !state.placement.delete_pod(&name, &uid, None).await? {
@@ -369,10 +372,14 @@ async fn carry_on(state: &AppState, wanted: &memory_moves::Move) -> anyhow::Resu
         }
         Next::Placed | Next::Short => {
             let has = pod.and_then(|pod| pod.memory.desired).unwrap_or_default();
-            // Forgotten first, so placing writes the floor again for the pod after this one. The running pod keeps
-            // its size: the Sandbox's controller doesn't touch a running pod's resources.
+            // The floor written back for the pod after this one, named rather than left to placing, which keeps a move's
+            // size while it's recorded; forgotten only once that's done, so a failure is tried again. The running pod
+            // keeps its size: the Sandbox's controller doesn't touch a running pod's resources.
+            let floor = crate::resize::placed_with(&state.config, session.kind)
+                .as_deref()
+                .and_then(sloppod_contracts::storage_bytes);
+            crate::lifecycle::place_at(state, &session, "memory", floor).await?;
             memory_moves::forget(&state.db, id).await?;
-            crate::lifecycle::place(state, &session, "memory").await?;
             let (outcome, text) = if has >= size {
                 (
                     "done",

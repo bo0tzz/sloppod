@@ -53,14 +53,17 @@ pub async fn all(db: &PgPool) -> sqlx::Result<Vec<Move>> {
 
 /// Records that the session's pod `from_pod` (its UID) is about to be replaced for its move: before the Sandbox is
 /// given the move's size and the pod deleted, so a replica that takes the session over after either knows which pod
-/// the move replaces.
-pub async fn moving(db: &PgPool, session: Uuid, from_pod: &str) -> sqlx::Result<()> {
-    sqlx::query("update memory_moves set moved_at = now(), from_pod = $2 where session_id = $1")
-        .bind(session)
-        .bind(from_pod)
-        .execute(db)
-        .await
-        .map(|_| ())
+/// the move replaces. Gives the size it moves for as it stands now, since the agent may have asked for more since it was
+/// read; none when the move is gone.
+pub async fn moving(db: &PgPool, session: Uuid, from_pod: &str) -> sqlx::Result<Option<u64>> {
+    let size: Option<i64> = sqlx::query_scalar(
+        "update memory_moves set moved_at = now(), from_pod = $2 where session_id = $1 returning size",
+    )
+    .bind(session)
+    .bind(from_pod)
+    .fetch_optional(db)
+    .await?;
+    Ok(size.map(|size| size as u64))
 }
 
 /// The move didn't begin after all (placing or deleting failed): it waits for the next quiet moment again.
@@ -105,7 +108,10 @@ mod tests {
         assert_eq!(get(&db, session).await.unwrap().unwrap().size, 3 << 30);
         assert!(!want(&db, session, 4 << 30, 1 << 30).await.unwrap());
         assert_eq!(under_way(&db, session).await.unwrap(), None);
-        moving(&db, session, "pod-uid").await.unwrap();
+        assert_eq!(
+            moving(&db, session, "pod-uid").await.unwrap(),
+            Some(4 << 30)
+        );
         assert_eq!(under_way(&db, session).await.unwrap(), Some(4 << 30));
         assert!(want(&db, session, 5 << 30, 1 << 30).await.unwrap());
         let row = get(&db, session).await.unwrap().unwrap();
