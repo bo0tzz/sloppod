@@ -1591,7 +1591,9 @@ pub async fn wake_queued(state: &AppState, id: Uuid, why: WakeFor) -> anyhow::Re
     };
     match why {
         WakeFor::Message => return wake(state, &session, "a message is queued for it").await,
-        WakeFor::LimitReset => return wake(state, &session, "its wait for a usage limit ended").await,
+        WakeFor::LimitReset => {
+            return wake(state, &session, "its wait for a usage limit ended").await;
+        }
         WakeFor::News | WakeFor::OwnWork => {}
     }
     if session.phase() != sloppod_protocol::api::Phase::Parked || session.deleted_at.is_some() {
