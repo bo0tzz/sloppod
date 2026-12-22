@@ -341,6 +341,7 @@ async fn main() -> anyhow::Result<()> {
     state
         .traces
         .read_sessions_from(state.db.clone(), state.texts.clone());
+    state.traces.count_in(state.events.clone());
     state.hub.set_traces(state.traces.clone());
     state.traces.restore(&state.db).await;
     state.tool_streams.set_tools_changed(Arc::new(|state, id| {
