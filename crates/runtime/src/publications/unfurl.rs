@@ -107,7 +107,9 @@ fn attributes(html: &[u8], mut i: usize) -> (Vec<Attribute<'_>>, usize) {
             return (found, i + 1);
         }
         let start = i;
-        while i < html.len() && !matches!(html[i], b'=' | b'>' | b'/') && !html[i].is_ascii_whitespace()
+        while i < html.len()
+            && !matches!(html[i], b'=' | b'>' | b'/')
+            && !html[i].is_ascii_whitespace()
         {
             i += 1;
         }
@@ -165,7 +167,12 @@ fn meta(html: &[u8], attributes: &[Attribute], page: &Url) -> Option<(usize, usi
     let content = attribute("content")?;
     let value = content.text(html)?;
     let value = value.trim();
-    if value.is_empty() || !matches!(Url::parse(value), Err(url::ParseError::RelativeUrlWithoutBase)) {
+    if value.is_empty()
+        || !matches!(
+            Url::parse(value),
+            Err(url::ParseError::RelativeUrlWithoutBase)
+        )
+    {
         return None;
     }
     let resolved = page.join(value).ok()?;
@@ -242,7 +249,8 @@ mod tests {
     }
 
     fn rewrite(html: &str) -> String {
-        String::from_utf8(absolute(html.as_bytes(), &page()).unwrap_or_else(|| html.into())).unwrap()
+        String::from_utf8(absolute(html.as_bytes(), &page()).unwrap_or_else(|| html.into()))
+            .unwrap()
     }
 
     #[test]
@@ -255,27 +263,47 @@ mod tests {
 <meta property="og:url" content="./">
 </head><body><meta property="og:image" content="late.png"></body></html>"#;
         let out = rewrite(html);
-        assert!(out.contains(r#"<meta property="og:title" content="preview.png">"#), "{out}");
+        assert!(
+            out.contains(r#"<meta property="og:title" content="preview.png">"#),
+            "{out}"
+        );
         assert!(out.contains(r#"<meta property="og:image" content="https://pub.example/public/tok/docs/preview.png">"#), "{out}");
         assert!(out.contains(r#"<META NAME='twitter:image' CONTENT="https://pub.example/public/tok/img/a%20b.png">"#), "{out}");
         // A path from the root resolves on the host, as a browser would: the agent writes relative paths.
-        assert!(out.contains(r#"content="https://pub.example/x.png" property=og:image:secure_url"#), "{out}");
-        assert!(out.contains(r#"<meta property="og:url" content="https://pub.example/public/tok/docs/">"#), "{out}");
-        assert!(out.contains(r#"<meta property="og:image" content="late.png"></body>"#), "{out}");
+        assert!(
+            out.contains(r#"content="https://pub.example/x.png" property=og:image:secure_url"#),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                r#"<meta property="og:url" content="https://pub.example/public/tok/docs/">"#
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#"<meta property="og:image" content="late.png"></body>"#),
+            "{out}"
+        );
     }
 
     #[test]
     fn absolute_values_and_other_markup_stay() {
-        for html in [
-            r#"<head><meta property="og:image" content="https://cdn.example/a.png"></head>"#,
-            r#"<head><meta property="og:image" content="data:image/png;base64,AA"></head>"#,
-            r#"<head><meta property="og:image" content=""></head>"#,
-            r#"<head><!-- <meta property="og:image" content="a.png"> --></head>"#,
-            r#"<head><script>"<meta property='og:image' content='a.png'>"</script></head>"#,
-            r#"<head><meta property="og:image"></head>"#,
-            "<head><meta property=\"og:image\" content=\"\xff.png\"></head>",
-        ] {
-            assert_eq!(absolute(html.as_bytes(), &page()), None, "{html}");
+        let pages: [&[u8]; 7] = [
+            br#"<head><meta property="og:image" content="https://cdn.example/a.png"></head>"#,
+            br#"<head><meta property="og:image" content="data:image/png;base64,AA"></head>"#,
+            br#"<head><meta property="og:image" content=""></head>"#,
+            br#"<head><!-- <meta property="og:image" content="a.png"> --></head>"#,
+            br#"<head><script>"<meta property='og:image' content='a.png'>"</script></head>"#,
+            br#"<head><meta property="og:image"></head>"#,
+            b"<head><meta property=\"og:image\" content=\"\xff.png\"></head>",
+        ];
+        for html in pages {
+            assert_eq!(
+                absolute(html, &page()),
+                None,
+                "{}",
+                String::from_utf8_lossy(html)
+            );
         }
     }
 

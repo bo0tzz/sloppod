@@ -1325,7 +1325,9 @@ async fn a_page_s_preview_image_is_at_an_absolute_url_under_its_link(pool: PgPoo
         .and_then(|rest| rest.split('"').next())
         .unwrap();
     let prefix = format!("https://sloppod.example/public/{token}/");
-    let path = image.strip_prefix(&prefix).unwrap_or_else(|| panic!("{image}"));
+    let path = image
+        .strip_prefix(&prefix)
+        .unwrap_or_else(|| panic!("{image}"));
     let (status, headers, bytes) = s.get(&token, path).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_TYPE], "image/png");
@@ -1334,7 +1336,13 @@ async fn a_page_s_preview_image_is_at_an_absolute_url_under_its_link(pool: PgPoo
     // On a publish URL of their own, links point there whichever host the request came on.
     let elsewhere = s.publications.clone().with_links("https://pub.example/");
     let response = elsewhere
-        .serve(&token, &name, Some("sloppod.example"), None, Some("http://sloppod.example"))
+        .serve(
+            &token,
+            &name,
+            Some("sloppod.example"),
+            None,
+            Some("http://sloppod.example"),
+        )
         .await;
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
