@@ -43,6 +43,7 @@ Approach:
 - [11. Enforcement happens at the pod boundary](docs/adr/0011-enforcement-at-the-pod-boundary.md)
 - [12. Tools come from mise via a trusted installer](docs/adr/0012-tooling-via-mise.md)
 - [13. Container workloads run inside or beside the session pod](docs/adr/0013-container-workloads.md)
+- [39. Session pods start small and grow their memory in place, moving when their node is full](docs/adr/0039-session-memory-grows-in-place.md)
 - [34. The user reaches what a session serves through a preview origin](docs/adr/0034-reaching-what-a-session-serves.md)
 - [19. Repositories come from runtime-managed mirrors](docs/adr/0019-repositories-from-runtime-mirrors.md)
 - [20. Inference accounts can be switched under a running session](docs/adr/0020-switchable-inference-accounts.md)
