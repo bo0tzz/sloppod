@@ -40,7 +40,7 @@ An answer that doesn't come from the runtime (a proxy in front of it, say) may n
 
 During a rolling deploy (ADR 38) a call can fail for a moment: the replica it reached forwards a call on a session to the replica that owns it, and while the session moves that answers `503` (`unavailable`), "can't be reached; try again" or "the link ... dropped; the call may not have been made".
 A replica that's stopping answers `503` with `retry-after`, and the gateway in front may answer `502`, `503` or `504`, or drop the connection.
-A client tries a call again on `503`, `504`, a `502` that isn't the runtime's own `upstream`, or a network error before the answer's headers, but only a call that's safe to repeat: `GET`, `HEAD`, `PUT` (except `PUT /credentials/{id}/secret`, which checks a ChatGPT login by spending its refresh token), and a `POST` that only reads (`/kube/check`, `/skills/fetch`, `/image-link`).
+A client tries a call again on `503`, `504`, a `502` that isn't the runtime's own `upstream`, or a network error before the answer's headers, but only a call that's safe to repeat: `GET`, `HEAD`, `PUT` (except `PUT /credentials/{id}/secret`, which checks a ChatGPT login by spending its refresh token), a `POST` that only reads (`/kube/check`, `/skills/fetch`, `/image-link`), and `POST /credentials/{id}/resets/use`, whose `redeem_request_id` makes it use at most one reset however often it is sent.
 Any other `POST`, every `PATCH` and every `DELETE` is sent once, since it may have been carried out before it failed (a `DELETE` repeated after it went through answers `404`); its error goes to the user.
 The web UI waits 250 ms, then 1 s, then 2 s (three more tries), or what `retry-after` says when that's at most 10 s; an error after the last try, or a longer `retry-after`, is shown.
 The web UI repeats nothing over `/acp` by itself: a `session/load` that fails is tried again with the connection's own backoff, as on a reconnect, and a call cut off by the socket closing fails, since the runtime may have received it.
@@ -549,6 +549,7 @@ GET    /api/v1/credentials                -> Credential[]
 POST   /api/v1/credentials                -> Credential   body: NewCredential
 POST   /api/v1/credentials/{id}/default   -> Credential   makes it the default for its kind
 POST   /api/v1/credentials/{id}/refresh   -> Credential   reads a github-user token's reach again from GitHub (above)
+POST   /api/v1/credentials/{id}/resets/use -> UsedReset   body: UseReset; uses one of the resets of its limits a ChatGPT login holds (Quotas, "Using a reset"); 400 for a credential that isn't a ChatGPT login, 404 for one that isn't the user's, 409 `conflict` when ChatGPT refused the login or the request and none was used, 502 `upstream` when whether one was used isn't known
 PUT    /api/v1/credentials/{id}/secret    -> Credential   body: {secret: string, other_account?: boolean}; gives a credential a new secret in place, clearing a refusal (above); 400 for one that doesn't check out, another GitHub user's token or an oauth sign-in; 409 for a ChatGPT login of another account without other_account; 404 for one that isn't the user's
 PUT    /api/v1/credentials/{id}/webhook-secret -> Credential   body: {secret: string | null}; sets a GitHub App's webhook secret, or clears it with null; 400 for an empty one, 404 for one that isn't one of the user's GitHub Apps
 DELETE /api/v1/credentials/{id}           -> 204
@@ -653,6 +654,28 @@ A `codex_rate_limits` reset refills every window of the login.
 Neither is documented, so a report without the count, or with one this doesn't recognise, counts none, and a list that can't be read or isn't as expected leaves `resets` empty; neither changes the limits themselves.
 A reset whose `expires_at` has passed is dropped, and the count with it.
 The web UI shows "N resets · first expires <date>" with the account's limits, in the sidebar, on the home page and in Settings.
+
+```ts
+type UseReset = {
+  redeem_request_id: string;  // made once when the owner confirms, and sent again on every retry
+  credit_id?: string;         // the reset to use; ChatGPT chooses when absent; a retry sends the same as the first try
+};
+
+type UsedReset = {
+  outcome: 'reset' | 'already_redeemed' | 'nothing_to_reset' | 'no_credit';
+  windows_reset: number;      // how many windows it refilled, as ChatGPT says
+  quota: Quota | null;        // the login's quota, read again just after; null if that read stored nothing
+};
+```
+
+**Using a reset**: the login's owner uses one of its resets themselves, from the web UI (`POST /credentials/{id}/resets/use`); nothing lets an agent or autopilot use one, since a used reset can't be got back.
+The runtime sends ChatGPT's `/wham/rate-limit-reset-credits/consume` (as the Codex CLI does) the request's `redeem_request_id` and `credit_id`, as given: it never chooses one itself, so a retry sends what the first try did. The web UI names the first to expire.
+It tries again, with the same id, up to three times while ChatGPT doesn't answer, and answers `502` if none of them gets an answer, or a refusal comes after a try went unanswered (`409` when ChatGPT refused before any did, which used none); a client trying again after a `502` sends the same request, so however many tries get through, ChatGPT uses one reset, and answers the later ones `already_redeemed`, which is as good as `reset`.
+`nothing_to_reset` means ChatGPT's limits on using one don't allow it now, and none was used: a reset can be used only while one of the login's windows has less than 80% left, or any of it used in the reset's last 48 hours.
+`no_credit` means the login holds no such reset any more.
+Whatever ChatGPT answers, the runtime reads the login's usage again at once: a limit the reset ended ends then, so the login is attached again and the sessions waiting on it carry on, as for any report that a limit ended.
+Each use is recorded (`sloppod.quota.reset_used`, docs/deploy.md).
+The web UI offers "Use a reset" by the resets in Settings, says which it uses, what it refills and when it expires, and asks to confirm; it offers only a reset ChatGPT listed, and while none is listed, or the limits as last read don't allow one, it says so instead.
 
 **Spend** ([#461](https://github.com/bo0tzz/sloppod/issues/461)): what sessions on endpoint models have spent, as the endpoints say.
 An endpoint like LiteLLM prices every call and keeps each key's spend and budget, which the key itself reads (`GET /key/info`), so the runtime reads it every five minutes, for each key a session not stopped or purged uses, the way it reads a ChatGPT login's limits, and once more before a key goes (the session stops or is purged, or moves off the endpoint), and keeps each key's latest.

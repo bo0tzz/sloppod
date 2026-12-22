@@ -165,6 +165,10 @@ const offered = [
 ];
 /** Set by `/_mock/quotas`: what `GET /api/v1/quotas` answers. */
 let quotas = [];
+/** Set by `/_mock/reset-answers`: what using a reset answers, one per request (`{outcome, windows_reset}` or `{status, message}`). */
+let resetAnswers = [];
+/** The bodies of the requests to use a reset, since the answers were last set. */
+let resetUses = [];
 /** Set by `/_mock/suggestions`: what `GET /api/v1/autopilot/suggestions` answers, less the runs suggested on an account a run is going on. */
 let suggested = { suggestions: [], recheck_at: null };
 
@@ -4237,6 +4241,28 @@ async function handleCredentials(req, res, parts) {
     credential.config = inspected.config;
     return json(res, 200, credential);
   }
+  if (parts.length === 4 && parts[2] === 'resets' && parts[3] === 'use' && method === 'POST') {
+    // As the runtime does: ChatGPT logins only; the answers set by `/_mock/reset-answers`, one per request, and each
+    // request kept for `/_mock/reset-uses`. A `reset` takes one of the quota's resets and refills its windows.
+    if (credential.kind !== 'chatgpt') return json(res, 400, { error: "only a ChatGPT login's resets can be used" });
+    const body = await readBody(req);
+    resetUses.push(body);
+    const answer = resetAnswers.shift() ?? { outcome: 'reset', windows_reset: 1 };
+    if (answer.status) return json(res, answer.status, { error: { message: answer.message ?? 'ChatGPT answered 503', code: 'upstream' } });
+    let quota = quotas.find((q) => q.credential_id === credential.id) ?? null;
+    if (quota && answer.outcome === 'reset') {
+      const resets = (quota.banked_resets?.resets ?? []).filter((r) => r.id !== body.credit_id);
+      const count = (quota.banked_resets?.count ?? 1) - 1;
+      quota = {
+        ...quota,
+        limited: false,
+        windows: quota.windows.map((w) => ({ ...w, utilization: 0, status: 'allowed' })),
+        banked_resets: count > 0 ? { ...quota.banked_resets, count, resets } : null,
+      };
+      quotas = quotas.map((q) => (q.credential_id === credential.id ? quota : q));
+    }
+    return json(res, 200, { outcome: answer.outcome, windows_reset: answer.windows_reset ?? 0, quota });
+  }
   if (parts.length === 3 && parts[2] === 'secret' && method === 'PUT') {
     // A new secret in place, which mends a refusal (refused credentials).
     if (credential.kind === 'oauth') return json(res, 400, { error: 'an oauth sign-in is renewed by signing in to its server again' });
@@ -4605,6 +4631,12 @@ const server = http.createServer(async (req, res) => {
       suggested = { recheck_at: null, ...(await readBody(req)) };
       return json(res, 200, {});
     }
+    if (url.pathname === '/_mock/reset-answers' && req.method === 'POST') {
+      resetAnswers = await readBody(req);
+      resetUses = [];
+      return json(res, 200, {});
+    }
+    if (url.pathname === '/_mock/reset-uses' && req.method === 'GET') return json(res, 200, resetUses);
     if (url.pathname === '/_mock/quotas' && req.method === 'POST') {
       const before = quotas;
       quotas = await readBody(req);

@@ -926,6 +926,38 @@ pub mod api {
         pub use_requires_limit: Option<bool>,
     }
 
+    /// The owner uses one of the resets an account holds (`POST /credentials/{id}/resets/use`).
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct UseReset {
+        /// Made once when the owner confirms and sent again on every retry, so a retry never uses a second reset.
+        pub redeem_request_id: String,
+        /// The reset to use; ChatGPT chooses when absent. A retry sends the same as the first try.
+        #[serde(default)]
+        pub credit_id: Option<String>,
+    }
+
+    /// What the provider said of using a reset.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ResetOutcome {
+        /// It was used, and refilled `windows_reset` windows.
+        Reset,
+        /// This request's reset had been used already: an earlier try got through.
+        AlreadyRedeemed,
+        /// The limits don't allow one now, so none was used.
+        NothingToReset,
+        /// The account holds no such reset (any more).
+        NoCredit,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct UsedReset {
+        pub outcome: ResetOutcome,
+        pub windows_reset: i64,
+        /// The account's quota as read again just after; `None` if it couldn't be.
+        pub quota: Option<Quota>,
+    }
+
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct QuotaWindow {
         /// `five_hour` and `seven_day` for the session and weekly limits; other names for other limits.
