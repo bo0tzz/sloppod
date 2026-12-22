@@ -100,13 +100,14 @@ pub fn needs(pending: &[Unschedulable], pods: &[Footprint]) -> Vec<Need> {
         .collect();
     needs.extend(pods.iter().filter(|f| f.live).filter_map(|f| {
         let (desired, allocated) = (f.memory.desired?, f.memory.allocated?);
-        (matches!(f.memory.resize, Some(Resize::Deferred(_))) && desired > allocated).then(|| {
+        let node = f.node.clone()?;
+        (matches!(f.memory.resize, Some(Resize::Deferred(_))) && desired > allocated).then_some(
             Need {
                 session: f.session,
-                node: Some(f.node.clone()?),
+                node: Some(node),
                 memory: desired - allocated,
-            }
-        })
+            },
+        )
     }));
     needs
 }
