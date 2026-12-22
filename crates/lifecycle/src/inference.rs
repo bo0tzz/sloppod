@@ -289,10 +289,17 @@ async fn judge_turn(state: &AppState, session: &db::SessionRow, checked: u64) ->
 /// Reminds the agent to check that its proposals still waiting for a decision (pending, or with changes requested)
 /// still stand, when the turns since the last check did work that may have made them stale: they pushed to a branch
 /// of the session's, or made another proposal. Those turns run from the end of the turn before the first of them
-/// (`Inference::unchecked_since`, which [`check_turn_end`] keeps), so a turn skipped while a replacement was in review
-/// counts at the next check. Only proposals made before them count, and each is reminded of once for each reason. No
-/// model call: what the turns did is in the database.
+/// (`Inference::unchecked_since`, which [`check_turn_end`] keeps), so a turn whose check was skipped while a
+/// replacement was in review counts at the next check. Each is reminded of once for each reason. No model call: what
+/// the turns did is in the database.
 async fn remind_of_proposals(state: &AppState, session: &db::SessionRow, checked: u64) {
+    // A check about a turn the session has moved on from leaves the window to that turn's own check.
+    let (ended, Some(turn_began)) = state.hub.last_turn_after(session.id).await else {
+        return;
+    };
+    if ended != checked {
+        return;
+    }
     let Some(since) = state
         .inference
         .unchecked_since
@@ -322,18 +329,24 @@ async fn remind_of_proposals(state: &AppState, session: &db::SessionRow, checked
         })
         .map(|p| (p.id, p.created_at))
         .collect();
-    let proposed = proposals.iter().any(|p| p.created_at >= since);
-    let pushed = || async {
+    let proposed = proposals
+        .iter()
+        .map(|p| p.created_at)
+        .filter(|at| *at >= since)
+        .max();
+    let pushed = if proposed.is_none() && !undecided.is_empty() {
         let branch = sloppod_github::names::session_branch(session.id);
         sloppod_db::pushes::session_pushed_since(&state.db, session.id, &branch, since)
             .await
-            .unwrap_or(false)
+            .ok()
+            .flatten()
+    } else {
+        None
     };
-    let pushed = !proposed && !undecided.is_empty() && pushed().await;
     let Some((because, due)) = ({
         let mut reminded = state.inference.reminded.lock().unwrap();
         let reminded = reminded.entry(session.id).or_default();
-        proposals_due(&undecided, since, proposed, pushed, reminded)
+        proposals_due(&undecided, turn_began, proposed, pushed, reminded)
     }) else {
         return;
     };
@@ -356,37 +369,48 @@ async fn remind_of_proposals(state: &AppState, session: &db::SessionRow, checked
             proposals_notice(because, &listed),
         )
         .await;
-    if sent {
-        let mut reminded = state.inference.reminded.lock().unwrap();
-        reminded
-            .entry(session.id)
-            .or_default()
-            .extend(due.iter().map(|id| (*id, because)));
+    if !sent {
+        // The session moved on: what these turns did is left for the next check.
         state
-            .events
-            .emit(session.id, events::proposals_reminded(because, due.len()));
+            .inference
+            .unchecked_since
+            .lock()
+            .unwrap()
+            .entry(session.id)
+            .and_modify(|at| *at = (*at).min(since))
+            .or_insert(since);
+        return;
     }
+    let mut reminded = state.inference.reminded.lock().unwrap();
+    reminded
+        .entry(session.id)
+        .or_default()
+        .extend(due.iter().map(|id| (*id, because)));
+    state
+        .events
+        .emit(session.id, events::proposals_reminded(because, due.len()));
 }
 
-/// Which undecided proposals (`undecided`, with when each was made) a reminder names, and why: the turns since `since`
-/// made another proposal or pushed. Only those made before `since`, and not already named for the same reason
-/// (`reminded`, which forgets the decided ones).
+/// Which undecided proposals (`undecided`, with when each was made) a reminder names, and why: since the last check
+/// another proposal was made (`proposed`, when the newest was) or a branch pushed (`pushed`, when last). Those made
+/// before both that and the last turn (`turn_began`): one made in the same turn as the work is fresh in the agent's
+/// mind. Not one already named for the same reason (`reminded`, which forgets the decided ones).
 fn proposals_due(
     undecided: &[(Uuid, chrono::DateTime<chrono::Utc>)],
-    since: chrono::DateTime<chrono::Utc>,
-    proposed: bool,
-    pushed: bool,
+    turn_began: chrono::DateTime<chrono::Utc>,
+    proposed: Option<chrono::DateTime<chrono::Utc>>,
+    pushed: Option<chrono::DateTime<chrono::Utc>>,
     reminded: &mut HashSet<(Uuid, &'static str)>,
 ) -> Option<(&'static str, Vec<Uuid>)> {
     reminded.retain(|(id, _)| undecided.iter().any(|(u, _)| u == id));
-    let because = match (proposed, pushed) {
-        (true, _) => "proposed",
-        (false, true) => "pushed",
-        (false, false) => return None,
+    let (because, at) = match (proposed, pushed) {
+        (Some(at), _) => ("proposed", at),
+        (None, Some(at)) => ("pushed", at),
+        (None, None) => return None,
     };
     let due: Vec<Uuid> = undecided
         .iter()
-        .filter(|(id, at)| *at < since && !reminded.contains(&(*id, because)))
+        .filter(|(id, made)| *made < at.min(turn_began) && !reminded.contains(&(*id, because)))
         .map(|(id, _)| *id)
         .collect();
     (!due.is_empty()).then_some((because, due))
@@ -1056,35 +1080,56 @@ mod tests {
 
     #[test]
     fn a_reminder_after_a_routine_push_leaves_one_for_a_replacement() {
-        let at = |s: i64| chrono::DateTime::from_timestamp(s, 0).unwrap();
+        let at = |s: i64| Some(chrono::DateTime::from_timestamp(s, 0).unwrap());
         let (first, later) = (Uuid::from_u128(1), Uuid::from_u128(2));
         let mut reminded = HashSet::new();
-        let undecided = [(first, at(10))];
+        let undecided = [(first, at(10).unwrap())];
+        let began = at(20).unwrap();
 
         // Nothing done since: no reminder.
         assert_eq!(
-            proposals_due(&undecided, at(20), false, false, &mut reminded),
+            proposals_due(&undecided, began, None, None, &mut reminded),
             None
         );
         // A push to the proposed branch: named once for it.
         assert_eq!(
-            proposals_due(&undecided, at(20), false, true, &mut reminded),
+            proposals_due(&undecided, began, None, at(25), &mut reminded),
             Some(("pushed", vec![first]))
         );
         reminded.insert((first, "pushed"));
         assert_eq!(
-            proposals_due(&undecided, at(30), false, true, &mut reminded),
+            proposals_due(&undecided, at(30).unwrap(), None, at(35), &mut reminded),
             None
         );
         // A replacement proposed later still names it, and not the replacement.
-        let undecided = [(first, at(10)), (later, at(35))];
+        let undecided = [(first, at(10).unwrap()), (later, at(45).unwrap())];
         assert_eq!(
-            proposals_due(&undecided, at(30), true, false, &mut reminded),
+            proposals_due(&undecided, at(40).unwrap(), at(45), None, &mut reminded),
             Some(("proposed", vec![first]))
         );
         // Once it's decided, it's forgotten.
-        proposals_due(&undecided[1..], at(40), false, false, &mut reminded);
+        proposals_due(&undecided[1..], at(50).unwrap(), None, None, &mut reminded);
         assert!(reminded.is_empty());
+    }
+
+    #[test]
+    fn a_proposal_made_in_a_skipped_turn_is_named_when_a_later_turn_replaces_it() {
+        let at = |s: i64| chrono::DateTime::from_timestamp(s, 0).unwrap();
+        let (first, later) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut reminded = HashSet::new();
+        // The first turn (from 10, its check skipped while `first` was in review) proposed it; the next (from 20)
+        // proposed its replacement.
+        let undecided = [(first, at(15)), (later, at(25))];
+        assert_eq!(
+            proposals_due(&undecided, at(20), Some(at(25)), None, &mut reminded),
+            Some(("proposed", vec![first]))
+        );
+        // Two proposals made in one turn: neither is named for the other.
+        let undecided = [(first, at(21)), (later, at(25))];
+        assert_eq!(
+            proposals_due(&undecided, at(20), Some(at(25)), None, &mut reminded),
+            None
+        );
     }
 
     #[test]

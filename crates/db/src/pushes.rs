@@ -102,19 +102,19 @@ pub async fn pushed_since(
         .map(|branch| (*branch).to_owned()))
 }
 
-/// Whether a push was let through since `since` to a branch of `session`'s: its session branch `session_branch` or one
-/// named after it, in any repository, or a branch the board has posted for it (one it names itself, or is granted).
+/// When a push was last let through since `since` to a branch of `session`'s: its session branch `session_branch` or
+/// one named after it, in any repository, or a branch the board has posted for it (one it names itself, or is granted).
 pub async fn session_pushed_since(
     db: &PgPool,
     session: uuid::Uuid,
     session_branch: &str,
     since: DateTime<Utc>,
-) -> sqlx::Result<bool> {
+) -> sqlx::Result<Option<DateTime<Utc>>> {
     sqlx::query_scalar(
-        "select exists (select 1 from branch_pushes p where p.admitted_at >= $3 \
+        "select max(p.admitted_at) from branch_pushes p where p.admitted_at >= $3 \
          and (p.branch = $2 or starts_with(p.branch, $2 || '-') \
            or exists (select 1 from board_posts b where b.session_id = $1 and b.kind = 'branch' \
-             and lower(b.repo) = p.repo and b.branch = p.branch)))",
+             and lower(b.repo) = p.repo and b.branch = p.branch))",
     )
     .bind(session)
     .bind(session_branch)
