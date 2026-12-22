@@ -100,7 +100,7 @@
     },
     {
       "customType": "regex",
-      "description": "mise binary in the session image, with its MISE_SHA256 as the digest: github-release-attachments finds it in the release's SHASUMS256.txt and reads the new version's from there. The version is the full tag (v...), since the datasource looks the release up by it",
+      "description": "mise binary in the session image, with its MISE_SHA256 as the digest: github-release-attachments finds it in the first small release asset that lists it (SHASUMS256.asc, for mise's releases) and reads the new version's from that asset's counterpart. The version is the full tag (v...), since the datasource looks the release up by it",
       "managerFilePatterns": [
         "/(^|/)Containerfile$/"
       ],
