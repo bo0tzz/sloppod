@@ -583,11 +583,7 @@ impl PlacementBackend for AgentSandbox {
         let Some(bound) = claim.spec.and_then(|spec| spec.volume_name) else {
             return Ok(false);
         };
-        let volume = self
-            .persistent_volumes
-            .get_opt(&bound)
-            .await
-            .map_err(err)?;
+        let volume = self.persistent_volumes.get_opt(&bound).await.map_err(err)?;
         Ok(volume.is_some_and(|volume| !tied_to_node(&volume)))
     }
 
@@ -631,9 +627,13 @@ mod tests {
         assert!(tied_to_node(&volume(affinity("topology.topolvm.io/node"))));
         assert!(tied_to_node(&volume(json!({"local": {"path": "/mnt"}}))));
         // Zonal block storage: any node in the zone.
-        assert!(!tied_to_node(&volume(affinity("topology.kubernetes.io/zone"))));
+        assert!(!tied_to_node(&volume(affinity(
+            "topology.kubernetes.io/zone"
+        ))));
         // Network storage with no affinity, such as Ceph RBD.
-        assert!(!tied_to_node(&volume(json!({"csi": {"driver": "rbd.csi.ceph.com", "volumeHandle": "x"}}))));
+        assert!(!tied_to_node(&volume(
+            json!({"csi": {"driver": "rbd.csi.ceph.com", "volumeHandle": "x"}})
+        )));
     }
 
     #[test]

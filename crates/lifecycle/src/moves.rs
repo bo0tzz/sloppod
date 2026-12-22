@@ -10,7 +10,6 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use sloppod_contracts::ResizeAsked;
 use sloppod_db::memory_moves;
-use uuid::Uuid;
 
 use crate::pods::{PodMemory, Resize};
 use crate::resize::{MOVE_COSTS, Sizes};
@@ -75,7 +74,8 @@ pub async fn request(
 ) -> Result<String, String> {
     let Some(sizes) = crate::resize::resized(&state.config, row.kind) else {
         return Err(
-            "this deployment doesn't resize session pods: yours has the memory it was placed with".into(),
+            "this deployment doesn't resize session pods: yours has the memory it was placed with"
+                .into(),
         );
     };
     let asked = arguments["size"]
@@ -98,7 +98,10 @@ pub async fn request(
         return Err("the cluster doesn't say yet how much memory this session's pod has; try again in a moment".into());
     };
     if from >= size {
-        return Ok(format!("This session's pod has {} of memory already.", gib(from)));
+        return Ok(format!(
+            "This session's pod has {} of memory already.",
+            gib(from)
+        ));
     }
     let mut never = None;
     if !pod.memory.desired.is_some_and(|desired| desired >= size) {
@@ -124,7 +127,9 @@ pub async fn request(
                     id,
                     crate::events::memory_resized("grow", "refused", from, size),
                 );
-                return Err(format!("the cluster refused to resize this session's pod: {e}"));
+                return Err(format!(
+                    "the cluster refused to resize this session's pod: {e}"
+                ));
             }
         }
     }
@@ -134,7 +139,10 @@ pub async fn request(
         let now = state.pods.session_pod(id).map(|pod| pod.memory);
         match now.as_ref().and_then(|pod| answer(pod, size)) {
             Some(None) => {
-                return Ok(format!("This session's pod has grown to {} of memory.", gib(size)));
+                return Ok(format!(
+                    "This session's pod has grown to {} of memory.",
+                    gib(size)
+                ));
             }
             Some(cannot) => never = cannot,
             None if tokio::time::Instant::now() >= deadline => {
@@ -218,7 +226,14 @@ fn next(
     let size = wanted.size as u64;
     let Some(moved) = wanted.moved_at else {
         return match pod {
-            Some(pod) if pod.memory.allocated.is_some_and(|allocated| allocated >= size) => Next::Moot,
+            Some(pod)
+                if pod
+                    .memory
+                    .allocated
+                    .is_some_and(|allocated| allocated >= size) =>
+            {
+                Next::Moot
+            }
             Some(_) => Next::Move,
             // No pod to move: it ended, and the next one starts as any other does.
             None => Next::Moot,
@@ -257,7 +272,9 @@ async fn carry_on(state: &AppState, wanted: &memory_moves::Move) -> anyhow::Resu
     let (size, from) = (wanted.size as u64, wanted.from_size as u64);
     let session = db::get_session(&state.db, id).await?;
     let Some(session) = session.filter(|s| {
-        s.deleted_at.is_none() && s.archived_at.is_none() && s.phase() != sloppod_protocol::api::Phase::Parked
+        s.deleted_at.is_none()
+            && s.archived_at.is_none()
+            && s.phase() != sloppod_protocol::api::Phase::Parked
     }) else {
         // Parked or gone: its next pod, if any, starts at the floor.
         memory_moves::forget(&state.db, id).await?;
@@ -268,9 +285,10 @@ async fn carry_on(state: &AppState, wanted: &memory_moves::Move) -> anyhow::Resu
         Next::Wait => {}
         Next::Moot => {
             memory_moves::forget(&state.db, id).await?;
-            state
-                .events
-                .emit(id, crate::events::memory_resized("move", "moot", from, size));
+            state.events.emit(
+                id,
+                crate::events::memory_resized("move", "moot", from, size),
+            );
         }
         Next::Move => {
             // A moved pod waiting for room holds off other moves and image rolls, as a pod short of room does.
@@ -299,9 +317,10 @@ async fn carry_on(state: &AppState, wanted: &memory_moves::Move) -> anyhow::Resu
             // running pod's resources.
             crate::lifecycle::place(state, &session, "memory").await?;
             memory_moves::forget(&state.db, id).await?;
-            state
-                .events
-                .emit(id, crate::events::memory_resized("move", "done", from, size));
+            state.events.emit(
+                id,
+                crate::events::memory_resized("move", "done", from, size),
+            );
             state
                 .hub
                 .notify_info(
@@ -319,9 +338,10 @@ async fn carry_on(state: &AppState, wanted: &memory_moves::Move) -> anyhow::Resu
             state.placement.replace_pod(&id.to_string()).await?;
             memory_moves::forget(&state.db, id).await?;
             tracing::info!(session = %id, from, to = size, "gave up moving a session's pod: no node had room");
-            state
-                .events
-                .emit(id, crate::events::memory_resized("move", "given_up", from, size));
+            state.events.emit(
+                id,
+                crate::events::memory_resized("move", "given_up", from, size),
+            );
             state
                 .hub
                 .notify_info(
@@ -343,6 +363,7 @@ async fn carry_on(state: &AppState, wanted: &memory_moves::Move) -> anyhow::Resu
 mod tests {
     use super::*;
     use crate::pods::SessionPod;
+    use uuid::Uuid;
 
     const GI: u64 = 1 << 30;
 
@@ -380,16 +401,25 @@ mod tests {
         assert_eq!(answer(&at(4 * GI, 4 * GI, None), 4 * GI), Some(None));
         assert_eq!(answer(&at(4 * GI, GI, None), 4 * GI), None);
         assert_eq!(
-            answer(&at(4 * GI, GI, Some(Resize::Deferred("no room".into()))), 4 * GI),
+            answer(
+                &at(4 * GI, GI, Some(Resize::Deferred("no room".into()))),
+                4 * GI
+            ),
             Some(Some(false))
         );
         assert_eq!(
-            answer(&at(4 * GI, GI, Some(Resize::Infeasible("never".into()))), 4 * GI),
+            answer(
+                &at(4 * GI, GI, Some(Resize::Infeasible("never".into()))),
+                4 * GI
+            ),
             Some(Some(true))
         );
         // A pending resize to less than asked isn't this one's answer.
         assert_eq!(
-            answer(&at(2 * GI, GI, Some(Resize::Deferred("no room".into()))), 4 * GI),
+            answer(
+                &at(2 * GI, GI, Some(Resize::Deferred("no room".into()))),
+                4 * GI
+            ),
             None
         );
     }
@@ -415,20 +445,38 @@ mod tests {
             ..SessionPod::default()
         };
         let old = now - chrono::Duration::hours(1);
-        assert_eq!(next(&asked, Some(&pod(GI, old, Some("a"))), now), Next::Move);
-        assert_eq!(next(&asked, Some(&pod(4 * GI, old, Some("a"))), now), Next::Moot);
+        assert_eq!(
+            next(&asked, Some(&pod(GI, old, Some("a"))), now),
+            Next::Move
+        );
+        assert_eq!(
+            next(&asked, Some(&pod(4 * GI, old, Some("a"))), now),
+            Next::Moot
+        );
         assert_eq!(next(&asked, None, now), Next::Moot);
         let moved = memory_moves::Move {
             moved_at: Some(now),
             ..asked
         };
         // The old pod on its way out, then the new one waiting for a node, then on one.
-        assert_eq!(next(&moved, Some(&pod(GI, old, Some("a"))), now), Next::Wait);
+        assert_eq!(
+            next(&moved, Some(&pod(GI, old, Some("a"))), now),
+            Next::Wait
+        );
         let later = now + chrono::Duration::seconds(5);
-        assert_eq!(next(&moved, Some(&pod(4 * GI, later, None)), later), Next::Wait);
+        assert_eq!(
+            next(&moved, Some(&pod(4 * GI, later, None)), later),
+            Next::Wait
+        );
         assert_eq!(next(&moved, None, later), Next::Wait);
-        assert_eq!(next(&moved, Some(&pod(4 * GI, later, Some("b"))), later), Next::Placed);
+        assert_eq!(
+            next(&moved, Some(&pod(4 * GI, later, Some("b"))), later),
+            Next::Placed
+        );
         let late = now + GIVE_UP_AFTER;
-        assert_eq!(next(&moved, Some(&pod(4 * GI, later, None)), late), Next::GiveUp);
+        assert_eq!(
+            next(&moved, Some(&pod(4 * GI, later, None)), late),
+            Next::GiveUp
+        );
     }
 }

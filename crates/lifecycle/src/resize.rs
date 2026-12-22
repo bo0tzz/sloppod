@@ -343,10 +343,7 @@ impl Tracker {
                 } else {
                     self.asked = None;
                 }
-                (
-                    vec![events::memory_resized(name, "asked", from, to)],
-                    None,
-                )
+                (vec![events::memory_resized(name, "asked", from, to)], None)
             }
             Ok(ResizeAsked::TooBig(_)) => {
                 self.held_until = Some(now + HOLD_AFTER_REFUSAL);
