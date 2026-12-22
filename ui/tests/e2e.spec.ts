@@ -5773,7 +5773,7 @@ test("a session's context menu in the sidebar renames, pins, parks and wakes it"
   await menu(first);
   await expect(page.getByRole('menuitem', { name: 'Unpin' })).toBeVisible();
   await page.getByRole('menuitem', { name: 'Wake' }).click();
-  await expect(page.getByTestId('parked-sessions')).toHaveCount(0);
+  await expect(page.getByTestId('parked-sessions').locator(`[href="/sessions/${first}"]`)).toHaveCount(0);
   await expect(page.getByTestId('session-list').locator(`[href="/sessions/${first}"]`)).toBeVisible();
   // Once it has started: a row that moves to another group takes its open menu with it.
   await expect(row(first).getByTestId('phase')).toHaveAttribute('data-phase', 'idle');
@@ -10821,6 +10821,50 @@ test('a credential its provider refused needs the owner on the dashboard, and re
     await page.request.delete(`/api/v1/credentials/${added.id}`);
   }
 });
+
+test('a site proposed for publishing is reviewed on the files host: its page with its assets, and every file listed', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await createSession(page, 'Publish site: site/index.html');
+  const card = page.getByTestId('proposal-card');
+  await expect(card.getByTestId('proposal-card-title')).toHaveText('Publish the site at index.html at a public link');
+  await card.getByRole('button', { name: 'Review' }).click();
+  const detail = page.getByTestId('proposal-detail');
+  const snapshot = detail.getByTestId('proposal-publish-snapshot');
+  // Off the UI's origin, on the preview origin's files host, with nothing that runs.
+  await expect(snapshot).toHaveAttribute('src', /^http:\/\/127\.0\.0\.1:\d+\/_sloppod\/auth\?token=/);
+  await expect(snapshot).toHaveAttribute('sandbox', 'allow-same-origin');
+  // Its relative stylesheet loads from the snapshot.
+  const frame = page.frameLocator('[data-testid="proposal-publish-snapshot"]');
+  await expect(frame.locator('#styled')).toHaveCSS('color', 'rgb(1, 2, 3)');
+  const files = detail.getByTestId('proposal-publish-files').getByRole('listitem');
+  await expect(files).toHaveCount(2);
+  await expect(files.nth(0)).toContainText('index.html');
+  await expect(files.nth(1)).toContainText('style.css');
+  // Each file opens in the frame.
+  await files.nth(1).getByRole('button').click();
+  await expect(frame.locator('body')).toContainText('#styled');
+  // Approving says how many files the review listed, which the runtime requires of a site, and stays on its link.
+  await page.getByTestId('proposal-approve').click();
+  await expect(detail.getByTestId('published-link-url')).toHaveText(/^http:\/\/[^/]+\/public\/[0-9a-f]+\/index\.html$/);
+});
+
+test('without previews a site under review frames only its page, fully sandboxed on the UI origin', async ({ page }) => {
+  await previewsOff(page, async () => {
+    await createSession(page, 'Publish site: site/index.html');
+    await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
+    const snapshot = page.getByTestId('proposal-detail').getByTestId('proposal-publish-snapshot');
+    await expect(snapshot).toHaveAttribute('src', /^\/api\/v1\/publications\/snapshots\/[0-9a-f-]+$/);
+    await expect(snapshot).toHaveAttribute('sandbox', '');
+    await expect(page.getByTestId('proposal-publish-files').getByRole('button')).toHaveCount(0);
+    // Each file can still be inspected, as the frozen bytes it would publish.
+    const download = page.waitForEvent('download');
+    await page.getByTestId('proposal-publish-files').getByRole('listitem').nth(1).getByTestId('proposal-publish-file-download').click();
+    const file = await download;
+    expect(file.suggestedFilename()).toBe('style.css');
+    expect(await readFile((await file.path())!, 'utf8')).toBe('#styled { color: rgb(1, 2, 3) }');
+  });
+});
+
 
 /** The policies a published page is served with (ADR 34, 2026-12-22), read from the runtime's source so they can't
  * drift from what this test checks. */

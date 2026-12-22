@@ -194,16 +194,20 @@
           {linkCopier.state === 'copied' ? 'Copied' : linkCopier.state === 'failed' ? "Couldn't copy: the browser refused" : 'Copy public link'}
         </button>
       {/if}
-      <button
-        type="button"
-        class="text-primary flex items-center gap-1 text-sm"
-        onclick={publish}
-        disabled={publishing}
-        data-testid="shown-publish"
-      >
-        {#if !publication}<Icon icon={mdiEarth} size="1.1em" aria-hidden />{/if}
-        {publication ? 'Publish again' : 'Publish'}
-      </button>
+      <!-- A site is published again only through a proposal, where every file it would serve is reviewed. One past its
+           expiry has ended, so it's published anew. -->
+      {#if !publication?.site}
+        <button
+          type="button"
+          class="text-primary flex items-center gap-1 text-sm"
+          onclick={publish}
+          disabled={publishing}
+          data-testid="shown-publish"
+        >
+          {#if !publication}<Icon icon={mdiEarth} size="1.1em" aria-hidden />{/if}
+          {publication ? 'Publish again' : 'Publish'}
+        </button>
+      {/if}
       {#if publication?.expires_at}
         <span class="text-muted text-sm" title={absoluteTime(publication.expires_at)} data-testid="shown-publication-expiry">
           Its link {expiryText(publication.expires_at, clock.now)}
