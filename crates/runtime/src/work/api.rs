@@ -177,6 +177,7 @@ async fn edit_item(
     let item = super::edit_item(&state.db, owner(&user), id, &edit)
         .await
         .map_err(work_error)?;
+    crate::proposals::withdraw_stale_marks(&state, id).await;
     Ok(Json(item))
 }
 
@@ -322,5 +323,8 @@ async fn undo(
     let event = super::undo(&state.db, owner(&user), id)
         .await
         .map_err(work_error)?;
+    if let Some(item) = event.item_id {
+        crate::proposals::withdraw_stale_marks(&state, item).await;
+    }
     Ok((StatusCode::CREATED, Json(event)))
 }
