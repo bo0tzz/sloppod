@@ -287,7 +287,8 @@ pub fn session_start(
     event
 }
 
-/// Starting or waking a session failed `at`: `place` (placing its pod, which ends the start), or in the pod, where it
+/// Starting or waking a session failed `at`: `runtime` (before its pod came up: what it was asked with, waking it from
+/// the archive, or placing its pod; it ends the start), or in the pod, where it
 /// may be tried again: `supervisor` (preparing the pod or spawning the agent), `launch` (what to launch), `agent` (the
 /// agent's session). Each failure is counted, retries too, and by its session as well, so one that keeps failing stands
 /// out.
@@ -874,7 +875,7 @@ mod tests {
         assert_eq!(start["sloppod.wake.why"], "user_spoke");
         assert_eq!(start["sloppod.start.end"], "failed");
         assert_eq!(start["sloppod.session.owner"], "dev");
-        assert_eq!(failed["sloppod.start.failed_at"], "place");
+        assert_eq!(failed["sloppod.start.failed_at"], "runtime");
         // Nothing in `sloppod.events` is counted by session: its series are shared by every event.
         assert!(!start.contains_key("sloppod.session.id"));
         assert!(!failed.contains_key("sloppod.session.id"));
@@ -906,7 +907,7 @@ mod tests {
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert_eq!(failures[0].1, 1);
         assert_eq!(failures[0].0["sloppod.session.id"], session.to_string());
-        assert_eq!(failures[0].0["sloppod.start.failed_at"], "place");
+        assert_eq!(failures[0].0["sloppod.start.failed_at"], "runtime");
         assert_eq!(failures[0].0["sloppod.session.owner"], "dev");
 
         let AggregatedMetrics::F64(MetricData::Histogram(histogram)) =

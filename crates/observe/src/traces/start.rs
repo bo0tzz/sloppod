@@ -138,7 +138,7 @@ impl Traces {
     /// Ends `session`'s start, if one is under way, as `failed`: starting or waking it failed with `error`, which the
     /// span carries as its status. The failure is counted whether or not a start was under way.
     pub fn start_failed(&self, session: Uuid, error: impl std::fmt::Display) {
-        self.emit(session, crate::events::start_failed("place"));
+        self.emit(session, crate::events::start_failed("runtime"));
         self.end_start(session, "failed", Some(format!("{error:#}")));
     }
 

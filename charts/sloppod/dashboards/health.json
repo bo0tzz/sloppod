@@ -2428,7 +2428,7 @@
     {
       "type": "timeseries",
       "title": "Failed starts by session",
-      "description": "Each session whose start or wake failed, by where: place (placing its pod), supervisor (preparing the pod), launch, agent. Retries are counted too, so one that fails again and again (a wake for news retried every few minutes, or a pod that can't prepare) stands out here.",
+      "description": "Each session whose start or wake failed, by where: runtime (before its pod came up: what it was asked with, waking it from the archive, or placing its pod), supervisor (preparing the pod), launch, agent. Retries are counted too, so one that fails again and again (a wake for news retried every few minutes, or a pod that can't prepare) stands out here.",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
