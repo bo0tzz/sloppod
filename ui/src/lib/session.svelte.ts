@@ -26,6 +26,7 @@ import {
 } from './api.ts';
 import { loadUnconfirmed, saveAnswer, saveUnconfirmed, type Outgoing } from './drafts.ts';
 import { fileLink } from './files.ts';
+import { publishedHere } from './publishing.svelte.ts';
 import { sessions } from './sessions.svelte.ts';
 import { newTraceparent } from './trace.ts';
 
@@ -708,8 +709,11 @@ export class SessionView {
     // Carried out: the item it acted on belongs in the work done.
     if (proposal.status === 'executed' && before !== 'executed' && !this.#listing) {
       this.#fetchWorkDone().catch(() => {});
-      // Published: the side panel lists it once the shown records carry it.
-      if (proposal.kind === 'sloppod.shown.publish') void this.refreshShown();
+      // Published: the side panel lists it once the shown records carry it, marked if this tab approved it.
+      if (proposal.kind === 'sloppod.shown.publish') {
+        if (publishedHere.approved.delete(proposal.id) && proposal.result?.publication) publishedHere.publish(proposal.result.publication);
+        void this.refreshShown();
+      }
     }
   }
 

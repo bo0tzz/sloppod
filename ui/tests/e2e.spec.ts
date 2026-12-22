@@ -10765,6 +10765,20 @@ test("approving a publish proposal lists its link in the session's side panel wi
   await expect((await sessionDetails(page)).getByTestId('session-publication')).toHaveAttribute('data-just', 'false');
 });
 
+test('a publish approved here is marked in the side panel though its review was closed before it was carried out', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await createSession(page, 'Publish: out/report.html');
+  const panel = await sessionDetails(page);
+  await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
+  await expect(page.getByTestId('proposal-detail').getByTestId('proposal-publish-snapshot')).toBeVisible();
+  const release = await holdRequests(page, /\/proposals\/[^/]+\/approve$/);
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('proposal-detail')).toBeHidden();
+  release();
+  await expect(panel.getByTestId('session-publication')).toHaveAttribute('data-just', 'true');
+});
+
 test('publishing from a card picks how long the link lasts, and publishing again keeps it unless changed', async ({ page }) => {
   const id = await createSession(page, 'Show: out/notes.txt');
   const card = page.getByTestId('shown-card');

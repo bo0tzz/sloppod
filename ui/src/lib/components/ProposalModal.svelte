@@ -304,6 +304,7 @@
     if (publishing) {
       linkWait?.copy?.give(null);
       waiting = linkWait = { proposal: detail.id, copy: publishCopy.enabled ? startCopy() : null };
+      publishedHere.approved.add(detail.id);
     }
     try {
       applyResult(await api.approveProposal(detail.id, edits, detail.version), waiting !== null);
@@ -373,8 +374,6 @@
 
   /** Fetches the link of what approving `proposal` published, and copies it if `copy` waits for it. */
   async function lookUpLink(proposal: string, id: string, copy: PendingCopy | null) {
-    // Approved in this tab: its session's side panel marks it as just published.
-    publishedHere.publish(id);
     published = { proposal, id, link: null, copied: 'idle', missing: null };
     lookupCopy = copy;
     const list = await api.listPublications().catch(() => null);

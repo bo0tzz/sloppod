@@ -64,6 +64,8 @@ class PublishedHere {
   /** When each was published here, with what publishing returned, if it did (an approved proposal names only its id). */
   published = new SvelteMap<string, { at: number; publication?: Publication }>();
   revoked = new SvelteSet<string>();
+  /** Publish proposals approved here: what one publishes is marked once it's carried out, wherever this tab hears of it. */
+  approved = new SvelteSet<string>();
 
   publish(id: string, publication?: Publication, at = Date.now()) {
     this.published.set(id, { at, publication });
