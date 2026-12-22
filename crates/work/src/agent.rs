@@ -507,6 +507,20 @@ pub async fn add_unattended(
 /// carrying out its mark then needs only `track`.
 const ADDED: &str = "added_unattended";
 
+/// A plan proposal's marks.
+fn marks(payload: &Value) -> impl Iterator<Item = &Value> {
+    payload["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|change| change["action"] == "mark_unattended")
+}
+
+/// What the payload of a plan proposal marking `item` contains, to find them by (`@>`).
+pub fn marking(item: Uuid) -> Value {
+    json!({"changes": [{"item": item, "action": "mark_unattended"}]})
+}
+
 /// A delay as agents write one: a whole number of minutes, hours, days or weeks, `30m`, `12h`, `7d` or `2w`.
 fn parse_delay(delay: &str) -> std::result::Result<chrono::Duration, String> {
     let refused = || format!("{delay:?} isn't a delay: write one as 30m, 12h, 7d or 2w");
@@ -833,11 +847,7 @@ impl ProposalKind for WorkPlan {
 
     /// Marking an item to run unattended approves running it without the owner, so only they decide it.
     fn standing_approves(&self, payload: &Value) -> bool {
-        !payload["changes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|change| change["action"] == "mark_unattended")
+        marks(payload).next().is_none()
     }
 
     fn summary(&self, payload: &Value) -> String {
@@ -954,6 +964,29 @@ impl ProposalKind for WorkPlan {
             }
         }
         Ok(json!({"current": current}))
+    }
+
+    /// A mark approves the description it was proposed for (`mark_as_described`), so one whose item's description
+    /// changed since would only fail once approved.
+    async fn stale(&self, session: &SessionContext, payload: &Value) -> Result<Option<String>> {
+        for change in marks(payload) {
+            let Some(id) = change["item"].as_str().and_then(|i| i.parse().ok()) else {
+                continue;
+            };
+            let item = super::item(&self.db, &session.owner, id)
+                .await
+                .map_err(|e| Error::new(e.to_string()))?;
+            if let Some(item) = item
+                && Some(item.description.as_str()) != change["description"].as_str()
+            {
+                return Ok(Some(format!(
+                    "the description of \"{}\" changed since its mark was proposed, and a mark approves the \
+                     description it was proposed for",
+                    item.title
+                )));
+            }
+        }
+        Ok(None)
     }
 
     async fn execute(

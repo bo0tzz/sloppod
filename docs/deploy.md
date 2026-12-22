@@ -195,6 +195,9 @@ With release `sloppod`, the runtime Service is `sloppod`, port `http` (8080).
 The runtime runs as `replicas` pods (2 by default) that share the sessions ([ADR 38](adr/0038-several-runtime-replicas.md)): each session is owned by one of them, and the others forward its calls there over the peer link (port 8083).
 A deploy rolls them one at a time (`RollingUpdate`, `maxSurge: 1`, `maxUnavailable: 0`): the new pod is ready before an old one stops, and the stopping one drains, handing its sessions to the others, turns in flight included (below, "What else a stopping runtime does").
 UIs reconnect to another replica and pick up where they were.
+While old and new pods both serve, a page's own files can be asked of a pod of the other build: a file under `/_app/` that a pod lacks is a 404 there (only page routes get `index.html`), and the page loads itself again rather than show an error.
+It tries that once a minute: if the load it tries asks a pod of the other build again, it shows SvelteKit's error page, and a reload then fixes it.
+This needs the release that added it on both sides: in the roll to that release, the old pods still answer a missing file with `index.html`, and pages they served don't reload themselves.
 With more than one replica, the chart adds a PodDisruptionBudget (`maxUnavailable: 1`), so a node drain takes one replica at a time, and prefers to put the replicas on different nodes (pod anti-affinity on `kubernetes.io/hostname`; an `affinity` value of your own replaces it).
 One replica is still supported: it owns every session and nothing is forwarded; a deploy surges a second pod and hands the sessions to it, but a node going down or a crash leaves nothing serving until it is replaced.
 Each replica needs its own Postgres connections (Cluster prerequisites, above), and so do the pods a deploy adds while it rolls.

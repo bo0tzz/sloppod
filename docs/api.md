@@ -36,6 +36,16 @@ A request the API can't take as it is (a body that isn't the JSON the route read
 The codes for `unauthenticated` and `not_found` are ACP's own; JSON-RPC's protocol errors (parse error, method not found) keep their codes.
 An answer that doesn't come from the runtime (a proxy in front of it, say) may not have this shape, so a client falls back to the status.
 
+#### Which errors to retry
+
+During a rolling deploy (ADR 38) a call can fail for a moment: the replica it reached forwards a call on a session to the replica that owns it, and while the session moves that answers `503` (`unavailable`), "can't be reached; try again" or "the link ... dropped; the call may not have been made".
+A replica that's stopping answers `503` with `retry-after`, and the gateway in front may answer `502`, `503` or `504`, or drop the connection.
+A client tries a call again on `503`, `504`, a `502` that isn't the runtime's own `upstream`, or a network error before the answer's headers, but only a call that's safe to repeat: `GET`, `HEAD`, `PUT` (except `PUT /credentials/{id}/secret`, which checks a ChatGPT login by spending its refresh token), and a `POST` that only reads (`/kube/check`, `/skills/fetch`, `/image-link`).
+Any other `POST`, every `PATCH` and every `DELETE` is sent once, since it may have been carried out before it failed (a `DELETE` repeated after it went through answers `404`); its error goes to the user.
+The web UI waits 250 ms, then 1 s, then 2 s (three more tries), or what `retry-after` says when that's at most 10 s; an error after the last try, or a longer `retry-after`, is shown.
+The web UI repeats nothing over `/acp` by itself: a `session/load` that fails is tried again with the connection's own backoff, as on a reconnect, and a call cut off by the socket closing fails, since the runtime may have received it.
+`502` `upstream` and the other codes are the runtime's answer about something else (GitHub refusing, say), which trying again at once doesn't mend.
+
 ### Sessions
 
 ```
@@ -696,6 +706,8 @@ Kinds:
   For a session archived or being archived, which news doesn't wake, the runtime makes a highlight instead, for the owner, on the root of its tree (itself unless it's a sub-session), saying the state it's stuck in now, one at a time; a session archived after it was told gets one at the next check.
   The highlight is retracted once it doesn't say what the pull request is: not stuck any more, stuck in another state or at another head (which gets a new one), merged or closed, watched for another session now, its session resumed and told itself, or nothing watches the pull request any more.
 - `sloppod.work.plan`: plan changes to a work graph ([ADR 30](adr/0030-work-items.md)) from a session whose `work` grant of it is at `plan`; payload `{graph, graph_name, changes: {item, title, action, parent_id?, after?, description?}[], reason, added_unattended?}`, `action` one of `move` (reparent and rank, as `POST /work/items/{id}/move`), `drop`, `reopen` (a dropped item back to open) and `mark_unattended` (marks the item ready to run unattended, #542; `description` is the item's description as it was proposed, which the user approves, and the mark is refused if it has changed by the time it's carried out).
+  A pending mark whose item's description changed is withdrawn rather than left for the user to approve and see fail: at once when the item is edited (`update_work`'s `edit_item`, `PATCH /work/items/{id}`, or an undo through `POST /work/events/{id}/undo`), every minute in the pass that follows undecided proposals, and at approval, which then answers 409.
+  It's withdrawn under its row lock with `decided_by: "sloppod"` and why as its `reason`, and the session is told it's gone and to propose the mark again for the description as it is.
   One with `added_unattended: true` was filed by `update_work`'s `add_item` with `unattended: true`, from `track` or `plan`: it marks only the item just added, and is carried out while the session still holds `track`.
   Its target is the graph's id, so a standing approval for the session and graph approves them, except one with a `mark_unattended` change: that approves running an item without the user, so it always waits for them; the detail adds `current: {id, title, state, parent_id, rank}[]`, the items as they are now.
   Carried out change by change, recorded as the session's; one that fails stops the rest, and the error says which applied.
@@ -905,7 +917,7 @@ The wait survives a runtime restart.
 GET  /api/v1/proposals?session={id}&status={status}  -> Proposal[]   400 for a status that isn't one
 GET  /api/v1/proposals/{id}                          -> ProposalDetail
 GET  /api/v1/proposals/{id}/reviews                  -> Review[]   its review rounds, first to last
-POST /api/v1/proposals/{id}/approve?seen=<version>   -> Proposal   body: {} or edits, per kind (below); 400 for edits that don't apply, 409 once decided, or when `seen` is given and the proposal isn't at that `version` any more; a pull request or stack (which follows its branch while it waits) needs `seen`, 400 without
+POST /api/v1/proposals/{id}/approve?seen=<version>   -> Proposal   body: {} or edits, per kind (below); 400 for edits that don't apply, 409 once decided, when `seen` is given and the proposal isn't at that `version` any more, or when it can't be carried out as approved any more and was withdrawn for that (a mark whose item's description changed); a pull request or stack (which follows its branch while it waits) needs `seen`, 400 without
 POST /api/v1/proposals/{id}/reject?seen=<version>    -> Proposal   body: {reason?: string, comments?}; 409 once decided; comments only on a pull request or stack, with `seen` (Rejecting with comments on lines, above)
 GET  /api/v1/proposals/{id}/change-requests          -> ChangeRequest[]   the user's requests for changes and rejections' comments, first to last
 ```
@@ -922,7 +934,7 @@ type Proposal = {
   reason?: string;                             // when rejected
   created_at: string;
   decided_at?: string;
-  decided_by?: string;                         // the user, "standing-approval:<id>", or "sloppod" for a kind that isn't outward, a proposal withdrawn for a conflict (#535), and one sent back by its review to a session that was archived since
+  decided_by?: string;                         // the user, "standing-approval:<id>", or "sloppod" for a kind that isn't outward, a proposal withdrawn for a conflict (#535) or because what it acts on changed under it, and one sent back by its review to a session that was archived since
   review_session_id?: string;                  // the session reviewing it, or that did
   review_skipped?: boolean;                    // true when it waits for the user at a version no review covers (ADR 24): sent on after the last review round, or after a round that got no verdict; a round starting clears it
   version?: string;                            // a digest of `payload`; it changes as an undecided proposal follows its base or its branch. An approval that gives it as `seen` applies only to the proposal at that version (409 otherwise), and one of a pull request or stack has to give it (400 otherwise; `sloppodctl approve --seen`, with `sloppodctl proposals` listing versions), and every approval, given it or not, only to the payload it read (a rejection without comments keeps whatever payload the proposal has by then; one with comments on lines needs `seen` and applies only at it, see Rejecting with comments on lines): the web UI sends what it showed, and a standing approval what it matched

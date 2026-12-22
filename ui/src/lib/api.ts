@@ -1,4 +1,5 @@
 import type { Attachment } from './images.ts';
+import { fetchRetrying, idempotent } from './retry.ts';
 import { newTraceparent } from './trace.ts';
 
 export type Phase = 'starting' | 'idle' | 'working' | 'waiting' | 'disconnected' | 'parked' | 'stopped';
@@ -1224,11 +1225,13 @@ async function failure(response: Response): Promise<ApiError> {
 /** The image at a link, fetched by the runtime since the browser can't read it across origins (#282); null for a link
  * to something that isn't an image. */
 async function imageLink(url: string): Promise<Blob | null> {
-  const response = await fetch('/api/v1/image-link', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', traceparent: newTraceparent() },
-    body: JSON.stringify({ url }),
-  });
+  // It only reads the image, so it's safe to repeat.
+  const response = await fetchRetrying(
+    fetch,
+    '/api/v1/image-link',
+    { method: 'POST', headers: { 'content-type': 'application/json', traceparent: newTraceparent() }, body: JSON.stringify({ url }) },
+    { repeatable: true },
+  );
   if (!response.ok) {
     const error = await failure(response);
     if (error.code === 'invalid') return null;
@@ -1272,15 +1275,25 @@ function uploadFile(
   });
 }
 
-async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const response = await fetch(`/api/v1${path}`, {
-    method,
-    headers: {
-      traceparent: newTraceparent(),
-      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+/**
+ * A call to the REST API. One that's safe to repeat (an idempotent method, or a `POST` that only reads, marked
+ * `repeatable`) is tried again on a `502`, `503` or `504` or a dropped connection, as during a rolling deploy; any other
+ * is sent once, since it may have been carried out before it failed.
+ */
+async function call<T>(method: string, path: string, body?: unknown, options: { repeatable?: boolean } = {}): Promise<T> {
+  const response = await fetchRetrying(
+    fetch,
+    `/api/v1${path}`,
+    {
+      method,
+      headers: {
+        traceparent: newTraceparent(),
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
     },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+    { repeatable: options.repeatable ?? idempotent(method) },
+  );
   if (!response.ok) throw await failure(response);
   if (response.status === 204) {
     return undefined as T;
@@ -1314,7 +1327,7 @@ export const api = {
   /** `null` where the deployment doesn't offer Kubernetes access. */
   getKubeOffer: () => call<KubeOffer | null>('GET', '/kube'),
   /** What a `kube` grant would reach and its warnings, before it's made; refused as granting it would be. */
-  checkKube: (params: KubeParams) => call<KubeCheck>('POST', '/kube/check', params),
+  checkKube: (params: KubeParams) => call<KubeCheck>('POST', '/kube/check', params, { repeatable: true }),
   /** Renames it (the agent doesn't rename it after this), or pins or unpins it. */
   updateSession: (id: string, change: { title?: string; pinned?: boolean }) =>
     call<Session>('PATCH', `/sessions/${encodeURIComponent(id)}`, change),
@@ -1408,7 +1421,7 @@ export const api = {
   deleteSkill: (id: string) => call<void>('DELETE', `/skills/${encodeURIComponent(id)}`),
   /** Fetches a skill from a repository's directory at `ref` (its default branch when empty), diffed against `skill`. */
   fetchSkill: (body: { repo: string; path?: string; ref?: string; skill?: string }) =>
-    call<FetchedSkill>('POST', '/skills/fetch', body),
+    call<FetchedSkill>('POST', '/skills/fetch', body, { repeatable: true }),
   listTags: () => call<Tag[]>('GET', '/tags'),
   createTag: (body: { name: string; rules?: string[]; instructions?: string | null }) => call<Tag>('POST', '/tags', body),
   editTag: (id: string, body: { name?: string; rules?: string[]; instructions?: string | null }) =>
@@ -1460,7 +1473,8 @@ export const api = {
   deleteCredential: (id: string) => call<void>('DELETE', `/credentials/${encodeURIComponent(id)}`),
   /** Reads again from GitHub what one of the user's GitHub tokens reaches, keeping the credential. */
   replaceCredentialSecret: (id: string, secret: string) =>
-    call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/secret`, { secret }),
+    // Not repeated: a ChatGPT login is checked by a refresh, which spends its refresh token.
+    call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/secret`, { secret }, { repeatable: false }),
   refreshCredential: (id: string) => call<Credential>('POST', `/credentials/${encodeURIComponent(id)}/refresh`, {}),
   setWebhookSecret: (id: string, secret: string | null) =>
     call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/webhook-secret`, { secret }),
