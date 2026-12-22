@@ -111,7 +111,7 @@ struct MemoryReports(tokio::task::JoinHandle<()>);
 
 impl MemoryReports {
     fn start(
-        sink: Sink,
+        mut sink: Sink,
         cgroup: PathBuf,
         thresholds: Option<sloppod_protocol::link::MemoryThresholds>,
     ) -> Self {
@@ -123,7 +123,9 @@ impl MemoryReports {
                 every.tick().await;
                 if let Some(reading) = memory::read(&cgroup).await
                     && reports.report(&reading, std::time::Instant::now())
-                    && send(&sink, &FromSupervisor::Memory(reading)).await.is_err()
+                    && send(&mut sink, &FromSupervisor::Memory(reading))
+                        .await
+                        .is_err()
                 {
                     return;
                 }
@@ -347,7 +349,7 @@ fn link_addr(uri: &tokio_tungstenite::tungstenite::http::Uri) -> anyhow::Result<
     Ok((host.to_owned(), port))
 }
 
-async fn send(sink: &Sink, message: &FromSupervisor) -> anyhow::Result<()> {
+async fn send(sink: &mut Sink, message: &FromSupervisor) -> anyhow::Result<()> {
     let text = serde_json::to_string(message)?;
     sink.send(Message::Text(text.into())).await?;
     Ok(())
