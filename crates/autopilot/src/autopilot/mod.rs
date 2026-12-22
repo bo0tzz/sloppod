@@ -33,9 +33,9 @@ use crate::credentials::{CredentialRow, ENDPOINT};
 use crate::{AppState, db, lifecycle};
 use sloppod_base::locks::{Held, LOCKS, Locks};
 pub use sloppod_db::autopilot::RunStart;
-use sloppod_db::autopilot::{follow_run, hold};
 #[cfg(test)]
 use sloppod_db::autopilot::{adopt, held, release_held};
+use sloppod_db::autopilot::{follow_run, hold};
 
 /// The agent autopilot's sessions run.
 const AGENT: &str = "claude-code";
