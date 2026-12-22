@@ -91,6 +91,8 @@ const SITE_REVIEW: &str = "a site is approved from a review that lists every one
 /// Why the owner's own Publish refuses a live site.
 const SITE_BY_PROPOSAL: &str =
     "a site is published again through a proposal, where each of its files is reviewed";
+/// Publishing again at a link that ended since it was read, keeping its expiry: no link is made.
+pub const LINK_ENDED: &str = "its link ended meanwhile, so it isn't published: publish it again to pick how long a new one lasts";
 /// The most files a site has besides its entry page: a cold load of the whole site stays within one window's [`RATE`].
 pub const SITE_FILES: usize = 99;
 const _: () = assert!(SITE_FILES as u32 + 1 < RATE);
@@ -211,6 +213,15 @@ pub fn to_api(
         site: publication.site,
         files: publication.files.max(1) as u32,
     }
+}
+
+/// What publishing sets a link's expiry to.
+#[derive(Clone, Copy, Debug)]
+pub enum Expiry {
+    /// This time; none keeps a live link's expiry as it is then, and gives a new link none.
+    At(Option<DateTime<Utc>>),
+    /// Publishing again only at this publication, while it's live, keeping the expiry it has then.
+    Keep(Uuid),
 }
 
 /// Publications: their snapshots, links and revocations.
@@ -355,10 +366,11 @@ impl Publications {
 
     /// Publishes a snapshot: at its shown file's live link, or a new one. Fails once the file is retracted, and, for
     /// the owner's own publishing (`direct`), while the link is a live site, checked under the same lock as the update.
+    /// With [`Expiry::Keep`], only at that link while it's live, with the expiry it has then; [`LINK_ENDED`] otherwise.
     pub async fn publish(
         &self,
         snapshot: &Snapshot,
-        expires_at: Option<DateTime<Utc>>,
+        expiry: Expiry,
         direct: bool,
     ) -> Result<(Publication, bool), String> {
         let shown = sloppod_db::shown::get(&self.db, snapshot.session_id, snapshot.shown_id)
@@ -395,8 +407,15 @@ impl Publications {
                 id: Uuid::now_v7(),
                 token_hash: &token_hash(&token),
                 sealed_token: &sealed,
-                expires_at,
+                expires_at: match expiry {
+                    Expiry::At(at) => at,
+                    Expiry::Keep(_) => None,
+                },
                 not_over_site: direct,
+                keep: match expiry {
+                    Expiry::At(_) => None,
+                    Expiry::Keep(id) => Some(id),
+                },
             },
         )
         .await
@@ -411,6 +430,10 @@ impl Publications {
             records::Published::Site => {
                 self.drop_snapshot(snapshot.id).await;
                 return Err(SITE_BY_PROPOSAL.into());
+            }
+            records::Published::Ended => {
+                self.drop_snapshot(snapshot.id).await;
+                return Err(LINK_ENDED.into());
             }
         };
         if let Some(previous) = previous.filter(|p| p.snapshot_id != snapshot.id && updated) {
@@ -715,7 +738,7 @@ impl ProposalKind for Publish {
         };
         let (publication, updated) = self
             .publications
-            .publish(&snapshot, expires_at, false)
+            .publish(&snapshot, Expiry::At(expires_at), false)
             .await
             .map_err(Error::new)?;
         // The link isn't in the result, which the database keeps in the clear: the owner copies it from the card.
@@ -847,10 +870,14 @@ pub async fn revoke_api(
 pub struct PublishBody {
     #[serde(default)]
     expires_at: Option<String>,
+    /// Publishes again only at this live publication, keeping its expiry as it is when the link is updated.
+    #[serde(default)]
+    keep: Option<Uuid>,
 }
 
 /// `POST /api/v1/sessions/{id}/shown/{shown}/publish`: the owner publishes a shown file as it is now, with no
-/// proposal; again, it updates what its link serves. Never a site's: its files are reviewed in a proposal first.
+/// proposal; again, it updates what its link serves. Never a site's: its files are reviewed in a proposal first. With
+/// `keep`, 409 [`LINK_ENDED`] once that publication isn't the live one.
 pub async fn publish_api(
     State(state): State<AppState>,
     User(user): User,
@@ -862,15 +889,27 @@ pub async fn publish_api(
         .filter(|s| s.deleted_at.is_none())
         .ok_or_else(|| ApiError::not_found("no such session"))?;
     let body = body.map(|Json(b)| b).unwrap_or_default();
-    let expires_at = match body.expires_at {
-        Some(at) => expiry(&Value::String(at)).map_err(|e| ApiError::invalid(e.0))?,
-        None => None,
+    let expiry_of = match (body.expires_at, body.keep) {
+        (Some(_), Some(_)) => {
+            return Err(ApiError::invalid("give `expires_at` or `keep`, not both"));
+        }
+        (Some(at), None) => {
+            Expiry::At(expiry(&Value::String(at)).map_err(|e| ApiError::invalid(e.0))?)
+        }
+        (None, Some(id)) => Expiry::Keep(id),
+        (None, None) => Expiry::At(None),
     };
-    if records::live_of_shown(&state.db, shown)
+    let live = records::live_of_shown(&state.db, shown)
         .await?
-        .is_some_and(|p| p.site && p.expires_at.is_none_or(|at| at > chrono::Utc::now()))
-    {
+        .filter(|p| p.expires_at.is_none_or(|at| at > chrono::Utc::now()));
+    if live.as_ref().is_some_and(|p| p.site) {
         return Err(ApiError::invalid(SITE_BY_PROPOSAL));
+    }
+    // Checked again as it publishes; here so an ended link doesn't cost a snapshot.
+    if let Expiry::Keep(id) = expiry_of
+        && live.is_none_or(|p| p.id != id)
+    {
+        return Err(ApiError::conflict(LINK_ENDED));
     }
     let publications = Publications::of(&state);
     let (snapshot, _) = publications
@@ -878,9 +917,12 @@ pub async fn publish_api(
         .await
         .map_err(ApiError::invalid)?;
     let (publication, _) = publications
-        .publish(&snapshot, expires_at, true)
+        .publish(&snapshot, expiry_of, true)
         .await
-        .map_err(ApiError::invalid)?;
+        .map_err(|e| match e == LINK_ENDED {
+            true => ApiError::conflict(e),
+            false => ApiError::invalid(e),
+        })?;
     Ok(Json(to_api(
         base(&state.config),
         &state.credentials,

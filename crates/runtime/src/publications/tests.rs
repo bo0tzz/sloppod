@@ -477,6 +477,140 @@ async fn publishing_again_after_expiry_makes_a_new_link(pool: PgPool) {
     assert_eq!(s.get(&token, &name).await.2, b"second");
 }
 
+/// Publishing again with the expiry kept (the card's Publish again) updates only the link it read, with the expiry
+/// that link has as it's updated: a revocation, a new deadline or an expiry between the read and the write wins, and
+/// no link is made or extended.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn keeping_the_expiry_never_makes_or_extends_a_link(pool: PgPool) {
+    let s = setup(pool, 1 << 20).await;
+    let shown = s.show("a.txt", b"first", 1).await;
+    let soon = Utc::now() + chrono::Duration::hours(1);
+    let (snapshot, _) = s
+        .publications
+        .freeze(&s.shown, &s.session, shown, false)
+        .await
+        .unwrap();
+    let (first, _) = s
+        .publications
+        .publish(&snapshot, Expiry::At(Some(soon)), true)
+        .await
+        .unwrap();
+    let freeze = || async {
+        s.publications
+            .freeze(&s.shown, &s.session, shown, false)
+            .await
+            .unwrap()
+            .0
+    };
+
+    // Kept while it's live: the same link, serving the new bytes, with its expiry.
+    s.pods.write("a.txt", b"second", 2);
+    let snapshot = freeze().await;
+    let (kept, updated) = s
+        .publications
+        .publish(&snapshot, Expiry::Keep(first.id), true)
+        .await
+        .unwrap();
+    assert!(updated);
+    assert_eq!(kept.id, first.id);
+    assert_eq!(kept.snapshot_id, snapshot.id);
+    assert_eq!(
+        kept.expires_at.map(|t| t.timestamp_micros()),
+        Some(soon.timestamp_micros())
+    );
+
+    // Another tab sets a later deadline after the card read the link: keeping keeps that one, not the one read.
+    let snapshot = freeze().await;
+    let later = Utc::now() + chrono::Duration::days(7);
+    let again = freeze().await;
+    let (changed, _) = s
+        .publications
+        .publish(&again, Expiry::At(Some(later)), true)
+        .await
+        .unwrap();
+    let (kept, _) = s
+        .publications
+        .publish(&snapshot, Expiry::Keep(first.id), true)
+        .await
+        .unwrap();
+    assert_eq!(kept.id, first.id);
+    assert_eq!(kept.expires_at, changed.expires_at);
+
+    // Another tab revokes it after the card read it: nothing is published, and its snapshot isn't kept.
+    let snapshot = freeze().await;
+    s.publications.revoke(Which::One(first.id)).await.unwrap();
+    let refused = s
+        .publications
+        .publish(&snapshot, Expiry::Keep(first.id), true)
+        .await
+        .unwrap_err();
+    assert_eq!(refused, LINK_ENDED);
+    assert!(
+        records::live_of_shown(&s.pool, shown)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        records::snapshot(&s.pool, snapshot.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // One that expires after the read isn't brought back either.
+    let snapshot = freeze().await;
+    let (second, _) = s
+        .publications
+        .publish(&snapshot, Expiry::At(Some(soon)), true)
+        .await
+        .unwrap();
+    assert_ne!(second.id, first.id);
+    sqlx::query("update publications set expires_at = now() - interval '1 second' where id = $1")
+        .bind(second.id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let snapshot = freeze().await;
+    assert_eq!(
+        s.publications
+            .publish(&snapshot, Expiry::Keep(second.id), true)
+            .await
+            .unwrap_err(),
+        LINK_ENDED
+    );
+    assert!(
+        records::live_of_shown(&s.pool, shown)
+            .await
+            .unwrap()
+            .is_none_or(|p| p.expires_at.is_some_and(|at| at <= Utc::now()))
+    );
+
+    // Nor is a link that a newer one replaced: keeping names the one it read.
+    let snapshot = freeze().await;
+    let (third, _) = s
+        .publications
+        .publish(&snapshot, Expiry::At(None), true)
+        .await
+        .unwrap();
+    let snapshot = freeze().await;
+    assert_eq!(
+        s.publications
+            .publish(&snapshot, Expiry::Keep(first.id), true)
+            .await
+            .unwrap_err(),
+        LINK_ENDED
+    );
+    assert_eq!(
+        records::live_of_shown(&s.pool, shown)
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot_id,
+        third.snapshot_id
+    );
+}
+
 /// A proposal past the owner's quota is refused; snapshots count until the sweep deletes the ones nothing needs.
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn the_quota_caps_snapshots(pool: PgPool) {
@@ -900,7 +1034,7 @@ async fn a_site_is_replaced_whole_and_revoked_whole(pool: PgPool) {
         .unwrap();
     let refused = s
         .publications
-        .publish(&single, None, true)
+        .publish(&single, Expiry::At(None), true)
         .await
         .unwrap_err();
     assert!(refused.contains("proposal"), "{refused}");
@@ -935,7 +1069,10 @@ async fn a_site_is_replaced_whole_and_revoked_whole(pool: PgPool) {
         .freeze(&s.shown, &s.session, shown, site)
         .await
         .unwrap();
-    publications.publish(&snapshot, None, false).await.unwrap();
+    publications
+        .publish(&snapshot, Expiry::At(None), false)
+        .await
+        .unwrap();
     let second = records::live_of_shown(&s.pool, shown)
         .await
         .unwrap()

@@ -77,12 +77,14 @@ function freezeShown(file) {
 }
 
 /** Publishes a snapshot of a shown file: at its live link, or a new one. */
-function publishSnapshot(file, snapshot, expiresAt) {
+function publishSnapshot(file, snapshot, expiresAt, keep) {
   // A link past its expiry ends here, as the runtime ends it: publishing again makes a new link.
   for (const p of publications.values()) {
     if (p.shown_id === file.id && !p.revoked_at && p.expires_at && Date.parse(p.expires_at) <= Date.now()) p.revoked_at = p.expires_at;
   }
   const live = [...publications.values()].find((p) => p.shown_id === file.id && !p.revoked_at);
+  // Kept, only at that link while it's live, with the expiry it has: none when it ended.
+  if (keep) return live?.id === keep ? Object.assign(live, { snapshot, updated_at: now() }) : null;
   // Again, it keeps the link's expiry unless one is given, as the runtime does.
   if (live) return Object.assign(live, { snapshot, updated_at: now() }, expiresAt ? { expires_at: expiresAt } : {});
   const id = randomUUID();
@@ -3202,7 +3204,12 @@ async function handleApi(req, res, url) {
       if (!file || file.session_id !== session.data.id) return json(res, 400, { error: { code: 'invalid', message: 'no such shown file in this session' } });
       if (file.retracted_at) return json(res, 400, { error: { code: 'invalid', message: "it's retracted" } });
       const body = await readBody(req);
-      return json(res, 200, publicPublication(publishSnapshot(file, freezeShown(file), body.expires_at)));
+      if (body.keep && body.expires_at) return json(res, 400, { error: { code: 'invalid', message: 'give `expires_at` or `keep`, not both' } });
+      const published = publishSnapshot(file, freezeShown(file), body.expires_at, body.keep);
+      if (!published) {
+        return json(res, 409, { error: { code: 'conflict', message: "its link ended meanwhile, so it isn't published: publish it again to pick how long a new one lasts" } });
+      }
+      return json(res, 200, publicPublication(published));
     }
     if (parts.length === 3 && parts[2] === 'previews' && method === 'POST') {
       if (previewsOff) return json(res, 409, { error: { code: 'conflict', message: 'previews are off: the deployment has no preview domain' } });
