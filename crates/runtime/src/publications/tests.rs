@@ -686,6 +686,7 @@ async fn scripts_run_only_on_a_publish_host_of_its_own(pool: PgPool) {
         "sandbox allow-scripts",
         "script-src 'unsafe-inline'",
         "default-src 'none'",
+        "webrtc 'block'",
     ] {
         assert!(SCRIPTED_CSP.contains(directive), "{directive}");
     }
@@ -751,6 +752,9 @@ async fn a_script_that_wont_run_is_told(pool: PgPool) {
         .await;
     let plain = s.show("plain.html", b"<h1>no scripts</h1>", 1).await;
     let text = s.show("notes.txt", b"<script> in prose", 1).await;
+    let lookalike = s
+        .show("words.html", b"<p>a <scripture> reading, <scripts></p>", 1)
+        .await;
     let s = &s;
     let frozen = |id| async move {
         s.publications
@@ -762,15 +766,19 @@ async fn a_script_that_wont_run_is_told(pool: PgPool) {
     assert!(frozen(page).await);
     assert!(!frozen(plain).await);
     assert!(!frozen(text).await, "only HTML and SVG run scripts");
+    assert!(!frozen(lookalike).await, "a tag only named like one");
 
     let id = Uuid::now_v7();
-    assert!(proposed(id, false, true).contains("`<script>`, which won't run"));
+    assert!(proposed(id, false, true).contains("seems to have a `<script>`, which won't run"));
     assert!(!proposed(id, false, false).contains("<script>"));
     let kind = Publish::new(s.publications.clone());
     let note = kind
         .proposed_note(&json!({"update": false, "scripts_off": true}))
         .unwrap();
-    assert!(note.contains("`<script>`, which won't run"), "{note}");
+    assert!(
+        note.contains("seems to have a `<script>`, which won't run"),
+        "{note}"
+    );
     let note = kind.proposed_note(&json!({"update": false})).unwrap();
     assert!(!note.contains("<script>"), "{note}");
 }

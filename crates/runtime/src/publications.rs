@@ -47,8 +47,8 @@ pub const PREFIX: &str = "/public";
 /// inline and inline styles only, for display.
 pub const CSP: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox";
 /// The policy on a publish host of its own (ADR 34, 2026-12-22): the page's own inline scripts run, still in an opaque
-/// origin and still with no requests.
-pub const SCRIPTED_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; img-src data:; style-src 'unsafe-inline'; sandbox allow-scripts";
+/// origin with no fetches. WebRTC, which today's browsers don't let CSP stop, is the gap previews have too.
+pub const SCRIPTED_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; img-src data:; style-src 'unsafe-inline'; webrtc 'block'; sandbox allow-scripts";
 /// How long a snapshot nothing names yet is kept: it's recorded just before the proposal that names it.
 const SNAPSHOT_GRACE: chrono::Duration = chrono::Duration::hours(1);
 /// Requests a client address may make of public links in a window, on each replica.
@@ -108,10 +108,14 @@ fn request_host(headers: &HeaderMap, uri: &Uri) -> Option<String> {
     host_name(&format!("http://{authority}"))
 }
 
-/// Whether HTML or SVG holds a `<script>` element, which the policy on the UI's host doesn't run.
+/// Whether HTML or SVG looks like it holds a `<script>` element, which the policy on the UI's host doesn't run: a tag
+/// named `script` anywhere, a comment's too, which is why the warning says it may.
 fn has_script(content_type: &str, bytes: &[u8]) -> bool {
     matches!(content_type, "text/html" | "image/svg+xml")
-        && bytes.windows(7).any(|w| w.eq_ignore_ascii_case(b"<script"))
+        && bytes.windows(8).any(|w| {
+            w[..7].eq_ignore_ascii_case(b"<script")
+                && (w[7].is_ascii_whitespace() || w[7] == b'>' || w[7] == b'/')
+        })
 }
 
 /// A publication's link, from its sealed token.
@@ -560,7 +564,7 @@ impl ProposalKind for Publish {
 }
 
 /// Said of a page with a `<script>` when published pages run none.
-const SCRIPTS_OFF: &str = "It has a `<script>`, which won't run at its public link: published pages run no scripts on \
+const SCRIPTS_OFF: &str = "It seems to have a `<script>`, which won't run at its public link: published pages run no scripts on \
                            sloppod's own host, only on a publish host of its own (`SLOPPOD_PUBLISH_URL`).";
 
 /// `propose_publish {shown}` and `show_user {path, publish: true}`: freezes the file and proposes publishing it.
