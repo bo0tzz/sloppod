@@ -101,7 +101,8 @@ function pick(script, step, tools, searched, result, messages, file) {
     const input = file ? JSON.parse(JSON.stringify(raw).replaceAll("{file}", file)) : raw;
     const known = tools.find((t) => t.name === wanted || t.name.endsWith(`__${wanted}`));
     if (known) return { tool: { name: known.name, input } };
-    const full = wanted.includes("__") ? wanted : `mcp__sloppod__${wanted}`;
+    // Claude Code's own tools (WebFetch, which it may defer) are PascalCase; sloppod's are named by their MCP name alone.
+    const full = wanted.includes("__") || /^[A-Z]/.test(wanted) ? wanted : `mcp__sloppod__${wanted}`;
     // A deferred tool is loaded first.
     if (tools.some((t) => t.name === "ToolSearch") && !searched) {
       return { tool: { name: "ToolSearch", input: { query: `select:${full}`, max_results: 5 } } };
