@@ -112,10 +112,25 @@
     <ul class="border-light-200 divide-light-200 divide-y rounded-xl border text-sm">
       {#each ended as publication (publication.id)}
         {@const at = publication.revoked_at ?? publication.expires_at}
-        <li class="text-muted px-3 py-2" data-testid="publication-ended">
-          <span class="font-medium">{publication.name}</span>
-          from <a class="underline" href="/sessions/{publication.session_id}">{sessionTitle(publication.session_id)}</a>,
-          <span title={at ? absoluteTime(at) : undefined} data-testid="publication-ended-at">{endedText(publication, clock.now)}</span>
+        <li class="text-muted flex items-center gap-3 px-3 py-2" data-testid="publication-ended">
+          <span class="min-w-0 grow">
+            <span class="font-medium">{publication.name}</span>
+            from <a class="underline" href="/sessions/{publication.session_id}">{sessionTitle(publication.session_id)}</a>,
+            <span title={at ? absoluteTime(at) : undefined} data-testid="publication-ended-at">{endedText(publication, clock.now)}</span>
+          </span>
+          <!-- Expired by this browser's clock, not yet revoked: the runtime's clock may not be there yet. -->
+          {#if !publication.revoked_at}
+            <Button
+              size="small"
+              shape="round"
+              color="danger"
+              variant="outline"
+              onclick={() => revoke(publication.id)}
+              data-testid="publication-revoke"
+            >
+              Revoke
+            </Button>
+          {/if}
         </li>
       {/each}
     </ul>

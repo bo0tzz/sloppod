@@ -10691,6 +10691,24 @@ test('publishing from a card picks how long the link lasts, and publishing again
   expect(republished.id).toBe(first!.id);
   expect(republished.expires_at).toBe(first!.expires_at);
 
+  // Changed elsewhere since the card loaded, keeping it asks again with the new expiry rather than keeping either.
+  const later = new Date(Date.now() + 30 * 86_400_000).toISOString();
+  await page.request.post(`/api/v1/sessions/${id}/shown/${(await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json())[0].id}/publish`, { data: { expires_at: later } });
+  let posts = 0;
+  page.on('request', (request) => {
+    if (request.url().endsWith('/publish') && request.method() === 'POST') posts++;
+  });
+  await card.getByTestId('shown-publish').click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish again' }).click();
+  await expect(card.getByTestId('shown-publish-error')).toContainText("Its link's expiry changed meanwhile");
+  expect(posts).toBe(0);
+  await expect(card.getByTestId('shown-publication-expiry')).toHaveText(/^Its link expires (in 30 days|in 4 weeks|next month)$/);
+  await card.getByTestId('shown-publish').click();
+  await expect(dialog.getByTestId('publish-expiry').locator('option[value="keep"]')).toHaveText(/^as it is: expires (in 30 days|in 4 weeks|next month)$/);
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish again' }).click();
+  await expect.poll(() => posts).toBe(1);
+  expect((await publication())?.expires_at).toBe(later);
+
   // Or changes it.
   await card.getByTestId('shown-publish').click();
   await dialog.getByTestId('publish-expiry').selectOption('1');

@@ -82,6 +82,13 @@
           publishError = 'Its link ended meanwhile: publish it again to pick how long a new one lasts.';
           return;
         }
+        // Its expiry changed since the card loaded (another tab, an approved proposal): the owner confirms the new one.
+        if (live.expires_at !== confirmed.keep.expires_at) {
+          copy?.give(null);
+          publishedHere = live;
+          publishError = `Its link's expiry changed meanwhile: it ${expiryText(live.expires_at, Date.now()) ?? "doesn't expire"} now. Publish again to keep that, or pick another.`;
+          return;
+        }
         expiresAt = live.expires_at;
       }
       publishedHere = await api.publishShown(file.session_id, file.id, expiresAt);
