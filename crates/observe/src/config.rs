@@ -194,7 +194,8 @@ pub struct Config {
 
     /// Where published files' public links point (ADR 34, 2026-12-21), `https`, when `/public/` is routed on another
     /// host than `SLOPPOD_PUBLIC_URL`'s, e.g. on an external gateway. Unset, links are on `SLOPPOD_PUBLIC_URL`, or
-    /// without either, on the UI's own origin, which the UI fills in.
+    /// without either, on the UI's own origin, which the UI fills in. On a host of its own, published pages run their
+    /// own inline scripts there (ADR 34, 2026-12-22).
     #[arg(long, env = "SLOPPOD_PUBLISH_URL", value_parser = public_url)]
     pub publish_url: Option<String>,
 

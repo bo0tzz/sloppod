@@ -1539,7 +1539,9 @@ async function agentScript(session, turn, prompt) {
       session_id: session.data.id,
       kind: 'sloppod.shown.publish',
       status: 'pending',
-      payload: { shown: file.id, snapshot: freezeShown(file), name: file.name, content_type: file.content_type, size: file.size, update: live !== undefined },
+      payload: { shown: file.id, snapshot: freezeShown(file), name: file.name, content_type: file.content_type, size: file.size, update: live !== undefined,
+        // As the runtime with no publish host of its own: the mock's HTML has a `<script>`, which won't run at the link.
+        scripts_off: file.content_type === 'text/html' },
       summary: `publishing ${file.name} at a public link`,
       created_at: now(),
     };

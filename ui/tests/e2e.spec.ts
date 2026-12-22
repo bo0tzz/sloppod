@@ -10408,6 +10408,8 @@ test('the agent proposes publishing a file: the review shows the frozen snapshot
   const frame = page.frameLocator('[data-testid="proposal-publish-snapshot"]');
   await expect(frame.locator('#served')).toHaveText('report.html');
   await expect(frame.locator('#parent')).toHaveText('unknown');
+  // Its `<script>` won't run at the link either, and the owner hears so before approving.
+  await expect(detail.getByTestId('proposal-publish-scripts-off')).toContainText("which won't run at its public link");
   await expect(detail.getByTestId('proposal-publish-previous')).toHaveCount(0);
   await detail.getByTestId('proposal-publish-expiry').selectOption('7');
   await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
@@ -10476,6 +10478,45 @@ test('a credential its provider refused needs the owner on the dashboard, and re
   } finally {
     await page.request.delete(`/api/v1/credentials/${added.id}`);
   }
+});
+
+/** The policies a published page is served with (ADR 34, 2026-12-22), read from the runtime's source so they can't
+ * drift from what this test checks. */
+async function publishedPolicies() {
+  const source = await readFile(new URL('../../crates/runtime/src/publications.rs', import.meta.url), 'utf8');
+  const policy = (name: string) => source.match(new RegExp(`pub const ${name}: &str =\\s*"([^"]+)";`))![1];
+  return { csp: policy('CSP'), scripted: policy('SCRIPTED_CSP') };
+}
+
+test("a published page's inline script runs on a publish host of its own, and can't reach the API", async ({ page, mockURL }) => {
+  const { csp, scripted } = await publishedPolicies();
+  const html = `<!doctype html><title>published</title><p id="out">no script</p><script>
+    const out = document.getElementById('out');
+    out.textContent = 'ran';
+    document.addEventListener('securitypolicyviolation', (e) => out.dataset.violated = e.effectiveDirective);
+    fetch(${JSON.stringify(`${mockURL}/api/v1/sessions`)}, { credentials: 'include' })
+      .then(() => out.dataset.fetched = 'reached', () => out.dataset.fetched = 'refused');
+  </script>`;
+  const requested: string[] = [];
+  page.on('request', (request) => requested.push(request.url()));
+  for (const [path, policy] of [['scripted', scripted], ['plain', csp]]) {
+    await page.route(`https://publish.example/public/token/${path}.html`, (route) =>
+      route.fulfill({ contentType: 'text/html', headers: { 'content-security-policy': policy }, body: html }),
+    );
+  }
+
+  await page.goto('https://publish.example/public/token/scripted.html');
+  const out = page.locator('#out');
+  await expect(out).toHaveText('ran');
+  await expect(out).toHaveAttribute('data-fetched', 'refused');
+  await expect(out).toHaveAttribute('data-violated', 'connect-src');
+  // Its origin is opaque: no cookies of its host, and nothing of its own to store.
+  expect(await page.evaluate(() => origin)).toBe('null');
+  expect(requested.filter((url) => url.includes('/api/'))).toEqual([]);
+
+  // Without the publish host of its own, the page shows with no script run.
+  await page.goto('https://publish.example/public/token/plain.html');
+  await expect(out).toHaveText('no script');
 });
 
 test('any credential takes a new secret in place, and a ChatGPT login for another account only once the owner confirms', async ({ page }) => {

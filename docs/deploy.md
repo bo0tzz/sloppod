@@ -1192,8 +1192,12 @@ For OAuth sign-ins (above), give `GET /oauth/client` the same treatment: add a r
 It serves only sloppod's public client metadata document and acts as no user.
 
 For published files ([ADR 34](adr/0034-reaching-what-a-session-serves.md), 2026-12-21), give `/public/` the same treatment: a rule matching `{type: PathPrefix, value: /public/}`, with no method (the runtime answers only `GET` and `HEAD` there).
-Anyone with a link reads the file it publishes, without signing in: a link is a capability, and the runtime ignores `Host` on this path and serves nothing else there.
+Anyone with a link reads the file it publishes, without signing in: a link is a capability, and the runtime serves nothing else there.
 To share links outside a UI that's only on an internal gateway, route `/public/` on another host, say on an external gateway, and set `publishUrl` to that host's `https` address, so the links the owner copies point there; unset, links are on `publicUrl`, or without it on the UI's own origin.
+Setting `publishUrl` to a host of its own also lets published pages run their own inline scripts (charts, small tools), still in an opaque origin that can't read cookies or fetch anything ([ADR 34](adr/0034-reaching-what-a-session-serves.md), 2026-12-22): the runtime turns them on for requests whose `Host` is `publishUrl`'s, when that host name isn't `publicUrl`'s or one of `auth.allowedOrigins`', and keeps them off everywhere else, the UI's host included.
+Such a script can still send what the page holds, or what its viewer types into it, by navigating away with it in the URL or over WebRTC, which browsers don't yet let the policy block.
+This applies to existing links: once the upgraded runtime serves them, every live HTML or SVG publication on a publish host of its own runs its scripts, including those approved while scripts were off; revoke any you don't want to run scripts before upgrading.
+Keep the original `Host` on that route (no hostname rewrite), and never set `publishUrl` to the UI's own host without `publicUrl`: the runtime can't tell that host is the UI's, and would run published pages' scripts beside it.
 Each client address may make 120 requests a minute there, of each replica: have the gateway append the client's address to `X-Forwarded-For`, which the runtime reads (the last entry), or every request counts as the gateway's.
 `publishQuota` caps what one owner's published files' snapshots hold together (default `500Mi`).
 
