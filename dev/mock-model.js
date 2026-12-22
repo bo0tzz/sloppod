@@ -9,7 +9,8 @@
 // `"hold": true`, the first answer to the script is held until `POST /e2e/release`; `GET /e2e/held` says how many
 // answers are held, and their ids (`ids`), which stay unique across releases. A tool is
 // named as Claude Code knows it or by its MCP name alone (`spawn_session` for `mcp__sloppod__spawn_session`).
-// Anything else, such as Claude Code's own side requests, gets a short answer; its auto-mode classifier is told
+// Anything else, such as Claude Code's own side requests, gets a short answer (WebFetch's over a page, when its prompt
+// says `e2e-webfetch`, the request's text back); its auto-mode classifier is told
 // that nothing is blocked. It also fakes the little of GitHub's REST API the runtime needs to wait on a webhook event and
 // propose a pull request (`/github`, below).
 
@@ -65,7 +66,12 @@ function answer(body) {
       break;
     }
   }
-  if (start < 0) return { text: "ok" };
+  if (start < 0) {
+    // WebFetch's own call over the page it fetched carries no script: the answer echoes what it was given, so the
+    // tool's result shows the page.
+    const last = messages.length ? texts(messages[messages.length - 1].content).join("\n") : "";
+    return { text: JSON.stringify(body).includes("e2e-webfetch") ? last.slice(0, 4000) : "ok" };
+  }
   const script = scriptOf(messages[start]);
   const steps = script.tools || [];
   const tools = body.tools || [];
@@ -95,7 +101,8 @@ function pick(script, step, tools, searched, result, messages, file) {
     const input = file ? JSON.parse(JSON.stringify(raw).replaceAll("{file}", file)) : raw;
     const known = tools.find((t) => t.name === wanted || t.name.endsWith(`__${wanted}`));
     if (known) return { tool: { name: known.name, input } };
-    const full = wanted.includes("__") ? wanted : `mcp__sloppod__${wanted}`;
+    // Claude Code's own tools (WebFetch, which it may defer) are PascalCase; sloppod's are named by their MCP name alone.
+    const full = wanted.includes("__") || /^[A-Z]/.test(wanted) ? wanted : `mcp__sloppod__${wanted}`;
     // A deferred tool is loaded first.
     if (tools.some((t) => t.name === "ToolSearch") && !searched) {
       return { tool: { name: "ToolSearch", input: { query: `select:${full}`, max_results: 5 } } };

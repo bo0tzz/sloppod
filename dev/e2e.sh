@@ -2,8 +2,8 @@
 # End-to-end tests on the kind cluster from up.sh + deploy.sh, against a scripted model (#477): no Claude account,
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on
 # it, and has the session go through what the mock scripts (after the chart's Helm test: egress through the canary):
-# answering, the guard hook refusing a command, egress with and without a grant, a request the
-# authorizer decides (ext_authz, through the session's Envoy listener) and its access log, a proposal
+# answering, the guard hook refusing a command, egress with and without a grant, WebFetch with and without web:read,
+# a request the authorizer decides (ext_authz, through the session's Envoy listener) and its access log, a proposal
 # decided, a sub-session's report, an uploaded file read at its link, parking and waking, a port it serves opened
 # through its preview host (ADR 34; in Chromium too, by dev/e2e-browser.mjs: no service worker registers there), a file
 # it shows served live and from its copy once parked, waits (#72) for a time, for news, for a signed webhook delivery
@@ -222,6 +222,33 @@ retrying=${curl_npm/curl /curl --retry 10 --retry-delay 3 --retry-all-errors }
 out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'egress {result}' "$(bash_tool "$retrying")")" --allow)
 echo "$out" | tail -3
 grep -q 'status=200' <<<"$out" || fail "egress was refused with the grant"
+
+step "WebFetch is refused without web:read and reads the page with it"
+# Claude Code's WebFetch, with its preflight to api.anthropic.com skipped (`skipWebFetchPreflight`), through the pod's
+# proxy. The URL's slashes are escaped in the script's JSON, so the message holds no link the user sent (#507). The
+# mock answers WebFetch's own call over the page with the page, so the result shows it was read.
+webfetch() {
+  local tools
+  tools=$(jq -nc '[["WebFetch", {url: "https://example.com/", prompt: "e2e-webfetch: what is this page?"}]]')
+  script 'webfetch {result}' "$tools" | sed 's#https://#https:\\/\\/#g'
+}
+ctl wait "$id" --timeout 120
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(webfetch)" --allow)
+echo "$out" | tail -3
+grep -q 'proxy refused the connection' <<<"$out" && ! grep -q 'Example Domain' <<<"$out" ||
+  fail "WebFetch wasn't refused by the proxy without web:read"
+ctl wait "$id" --timeout 120
+web=$(post "sessions/$id/grants" '{"capability": "web:read"}' | jq -r '.grants[] | select(.capability == "web:read") | .id')
+# The grant reaches the pod's proxy shortly after; WebFetch doesn't retry, so the turn does.
+for _ in 1 2 3 4 5; do
+  ctl wait "$id" --timeout 120
+  out=$(timeout 300 "$ctlbin" prompt "$id" "$(webfetch)" --allow)
+  grep -q "Example Domain" <<<"$out" && break
+  sleep 3
+done
+echo "$out" | tail -3
+grep -q "Example Domain" <<<"$out" || fail "WebFetch didn't read the page with web:read"
+curl -fsS -X DELETE "$api/sessions/$id/grants/$web" >/dev/null
 
 step "a policy's host is decided by the authorizer"
 # github.com, with the grant, goes through the listener (as npm, a direct host, did: below), so its refusal has to
