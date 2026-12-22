@@ -447,9 +447,9 @@ ns_uid=$(kubectl --context "$ctx" get ns "$ns" -o jsonpath='{.metadata.uid}')
 pg_run="~/kubectl -n $ns run pg --image=postgres:18 --env=POSTGRES_PASSWORD=e2e --port=5432 --expose --request-timeout=10s 2>&1; echo \" exit=\$?\""
 session_until "$pg_run" 'pod/pg created|exit=0' 10 || fail "the session couldn't run Postgres in its namespace"
 until_ok "kns wait pod/pg --for=condition=Ready --timeout=5s >/dev/null 2>&1" 300 || { kns describe pod pg | tail -20; fail "Postgres didn't start"; }
-# From the session's pod, by its Service's name: Postgres answers a startup message for a user that doesn't exist with
-# an error naming it, which is a round trip through Postgres, not just a connection.
-pg_reach="node -e \"const s = require('net').connect(5432, 'pg.$ns.svc', () => { const u = Buffer.from('user\\\\0e2e-nobody\\\\0\\\\0'); const h = Buffer.alloc(8); h.writeInt32BE(8 + u.length); h.writeInt32BE(196608, 4); s.write(Buffer.concat([h, u])); }); s.on('data', (d) => { console.log(d.toString().includes('e2e-nobody') ? 'postgres-' + 'answered' : 'other'); process.exit(); }); s.on('error', (e) => { console.log('no: ' + e.message); process.exit(); }); setTimeout(() => { console.log('no: timeout'); process.exit(); }, 8000);\""
+# From the session's pod, by its Service's name: Postgres answers a startup message with a message of its protocol, an
+# authentication request (R) or an error (E), which is a round trip through Postgres, not just a connection.
+pg_reach="node -e \"const s = require('net').connect(5432, 'pg.$ns.svc', () => { const u = Buffer.from('user\\\\0e2e-nobody\\\\0\\\\0'); const h = Buffer.alloc(8); h.writeInt32BE(8 + u.length); h.writeInt32BE(196608, 4); s.write(Buffer.concat([h, u])); }); s.on('data', (d) => { console.log(d[0] === 82 || d[0] === 69 ? 'postgres-' + 'answered' : 'other ' + d[0]); process.exit(); }); s.on('error', (e) => { console.log('no: ' + e.message); process.exit(); }); setTimeout(() => { console.log('no: timeout'); process.exit(); }, 8000);\""
 session_until "$pg_reach" 'postgres-answered' 10 || fail "the session couldn't reach Postgres in its namespace"
 
 step "the quota refuses a pod past it, and an approved request raises it in place"

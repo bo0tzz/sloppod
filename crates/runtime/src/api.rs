@@ -716,11 +716,27 @@ async fn add_grant(
         if !db::grant_host(&state.db, id, &grant, expires_at).await? {
             return Err(ApiError::conflict("the session already reaches that host"));
         }
-    } else if replaces {
-        if !sloppod_db::kube::replace_namespace_grant(&state.db, id, &grant, expires_at).await? {
-            return Err(ApiError::conflict(
-                "the session's namespace grant is gone since; grant it again",
-            ));
+    } else if grant.capability == sloppod_contracts::capability::NAMESPACE {
+        // Changed in place when it raises the one held, granted once otherwise: two at once can't make two.
+        let done = if replaces {
+            match sloppod_db::kube::live_namespace_grant(&state.db, id).await? {
+                Some((held, _)) => {
+                    sloppod_db::kube::replace_namespace_grant(
+                        &state.db, id, held, &grant, expires_at,
+                    )
+                    .await?
+                }
+                None => false,
+            }
+        } else {
+            sloppod_db::kube::grant_namespace_once(&state.db, id, &grant, expires_at).await?
+        };
+        if !done {
+            return Err(ApiError::conflict(if replaces {
+                "the session's namespace grant is gone since; grant it again"
+            } else {
+                "the session was granted a namespace meanwhile"
+            }));
         }
     } else {
         db::grant(&state.db, id, &grant, expires_at).await?;

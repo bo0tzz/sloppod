@@ -1531,6 +1531,11 @@ async fn wake_as(
                 }
                 place(state, &current, why).await?;
                 db::set_unarchived(&state.db, session.id).await?;
+                // Its egress was applied while it still counted as archived: again now, which makes its own namespace afresh
+                // (ADR 13, 2026-12-22).
+                if current.archived_at.is_some() || current.archive_started_at.is_some() {
+                    reapply_egress(state, session.id);
+                }
                 state
                     .events
                     .emit(session.id, crate::events::woken(why, news));

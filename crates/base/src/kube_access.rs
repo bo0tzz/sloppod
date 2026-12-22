@@ -704,7 +704,8 @@ impl KubeAccess {
         }
     }
 
-    /// The namespaces that may be granted now: those listed, and those the selector matches.
+    /// The namespaces that may be granted now: those listed, and those the selector matches. Where sessions have
+    /// namespaces of their own, none of those is ever one (ADR 13, 2026-12-22): the chart's admission refuses them.
     pub async fn grantable_namespaces(&self) -> anyhow::Result<Vec<String>> {
         let mut namespaces: BTreeSet<String> = self.settings.namespaces.iter().cloned().collect();
         if let (Some(selector), Some(client)) = (&self.settings.namespace_selector, &self.client) {
@@ -714,6 +715,9 @@ impl KubeAccess {
                 .list(&kube::api::ListParams::default().labels(selector))
                 .await?;
             namespaces.extend(listed.items.into_iter().filter_map(|ns| ns.metadata.name));
+        }
+        if self.settings.own.is_some() {
+            namespaces.retain(|ns| !ns.starts_with(crate::namespaces::PREFIX));
         }
         Ok(namespaces.into_iter().collect())
     }
@@ -1779,6 +1783,55 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(again["checked"], read["checked"]);
+    }
+
+    #[tokio::test]
+    async fn sessions_own_namespaces_are_never_granted_as_kube_once_they_are_offered() {
+        let listed = |own: Option<crate::namespaces::Settings>| {
+            let access = KubeAccess::new(
+                Settings {
+                    levels: vec![("read".into(), "sloppod-kube-read".into())],
+                    namespaces: vec!["app".into(), "sloppod-s-x".into()],
+                    own,
+                    ..Default::default()
+                },
+                None,
+            );
+            access.set_level(
+                "read",
+                Some(&json!({"rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get"]}]})),
+            );
+            access
+        };
+        // Without them, a listed namespace is one like any other.
+        let plain = listed(None);
+        assert_eq!(
+            plain.grantable_namespaces().await.unwrap(),
+            ["app", "sloppod-s-x"]
+        );
+        assert!(
+            plain
+                .check(&json!({"level": "read", "namespaces": ["sloppod-s-x"]}))
+                .await
+                .is_ok()
+        );
+        let offered = crate::namespaces::Settings {
+            cluster_role: "sloppod-namespace".into(),
+            default: crate::namespaces::Quota::from_spec("cpu=2,memory=4Gi,storage=10Gi,pods=10")
+                .unwrap(),
+            max: crate::namespaces::Quota::from_spec("cpu=8,memory=16Gi,storage=50Gi,pods=50")
+                .unwrap(),
+            default_request: json!({}),
+            default_limit: json!({}),
+        };
+        let fenced = listed(Some(offered));
+        assert_eq!(fenced.grantable_namespaces().await.unwrap(), ["app"]);
+        assert!(
+            fenced
+                .check(&json!({"level": "read", "namespaces": ["sloppod-s-x"]}))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

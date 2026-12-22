@@ -233,7 +233,7 @@ pub async fn reconcile(
             if is_own_namespace(&binding.namespace)
                 && !wanted.iter().any(|(w, _)| w.namespace == binding.namespace)
             {
-                delete_namespace(state, &binding.namespace).await?;
+                delete_namespace(state, &id_text, &binding.namespace).await?;
             }
         }
         if wanted.is_empty() {
@@ -314,13 +314,17 @@ async fn ensure_namespace(
         .ok_or_else(|| anyhow::anyhow!("the namespace grant's quota can't be read"))?;
     let name = namespaces::name(session);
     let apply = PatchParams::apply("sloppod").force();
-    Api::<Namespace>::all(state.kube.clone())
+    let made = Api::<Namespace>::all(state.kube.clone())
         .patch(
             &name,
             &apply,
             &Patch::Apply(&namespaces::namespace_object(session)),
         )
         .await?;
+    // One still going from an earlier grant or an archive is made again once it has gone: tried again till then.
+    if made.metadata.deletion_timestamp.is_some() {
+        anyhow::bail!("namespace {name} is still being deleted; it is made again once it has gone");
+    }
     Api::<ResourceQuota>::namespaced(state.kube.clone(), &name)
         .patch(
             "sloppod",
@@ -343,15 +347,41 @@ async fn ensure_namespace(
     Ok(name)
 }
 
-/// Deletes a session's own namespace, and with it everything in it; one already gone is as good.
-async fn delete_namespace(state: &AppState, name: &str) -> anyhow::Result<()> {
+/// Deletes a session's own namespace, and with it everything in it, and says it's gone only once it is: a namespace
+/// still terminating is an error, so its binding's record stays and the deletion is tried again. Only the namespace
+/// named for this session, labelled as its own, is deleted; anything else in a binding's place is left alone.
+async fn delete_namespace(state: &AppState, session: &str, name: &str) -> anyhow::Result<()> {
     use k8s_openapi::api::core::v1::Namespace;
-    tracing::info!(namespace = name, "deleting a session's own namespace");
-    gone(
-        Api::<Namespace>::all(state.kube.clone())
-            .delete(name, &DeleteParams::default())
-            .await,
-    )
+    use sloppod_base::namespaces;
+    if state.kube_access.settings.own.is_none() || name != namespaces::name(session) {
+        tracing::warn!(
+            session,
+            namespace = name,
+            "not deleting a namespace that isn't the session's own"
+        );
+        return Ok(());
+    }
+    let api = Api::<Namespace>::all(state.kube.clone());
+    let Some(found) = api.get_opt(name).await? else {
+        return Ok(());
+    };
+    let labels = found.metadata.labels.unwrap_or_default();
+    if labels.get(namespaces::SESSION_LABEL).map(String::as_str) != Some(session) {
+        tracing::warn!(
+            session,
+            namespace = name,
+            "not deleting a namespace that isn't labelled as the session's"
+        );
+        return Ok(());
+    }
+    if found.metadata.deletion_timestamp.is_none() {
+        tracing::info!(namespace = name, "deleting a session's own namespace");
+        gone(api.delete(name, &DeleteParams::default()).await)?;
+    }
+    match api.get_opt(name).await? {
+        None => Ok(()),
+        Some(_) => anyhow::bail!("namespace {name} is still being deleted"),
+    }
 }
 
 async fn ensure_service_account(state: &AppState, session: &str) -> anyhow::Result<()> {

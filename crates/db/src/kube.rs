@@ -198,25 +198,76 @@ pub async fn purging(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
     .await
 }
 
-/// Replaces the session's live `namespace` grant with `grant`, another quota for the same namespace, expiry and all
-/// (ADR 13, 2026-12-22): the same row, so its binding stays. False if it holds none, e.g. revoked meanwhile.
-pub async fn replace_namespace_grant(
+/// The session's live `namespace` grant, with its row's id: what a request to change its quota names.
+pub async fn live_namespace_grant(
+    db: &PgPool,
+    session: Uuid,
+) -> sqlx::Result<Option<(Uuid, serde_json::Value)>> {
+    sqlx::query_as(
+        "select id, params from session_grants where session_id = $1 and capability = 'namespace' \
+         and (expires_at is null or expires_at > now()) order by created_at limit 1",
+    )
+    .bind(session)
+    .fetch_optional(db)
+    .await
+}
+
+/// Grants the session its namespace unless it holds one already; says whether it was granted. One that ran out but
+/// wasn't swept yet makes way for it. Two grants at once can't both land: they hold the session's lock.
+pub async fn grant_namespace_once(
     db: &PgPool,
     session: Uuid,
     grant: &sloppod_contracts::Grant,
     expires_at: Option<DateTime<Utc>>,
 ) -> sqlx::Result<bool> {
-    Ok(sqlx::query(
-        "update session_grants set params = $2, expires_at = $3 \
-         where session_id = $1 and capability = 'namespace' and (expires_at is null or expires_at > now())",
+    let mut tx = db.begin().await?;
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('namespace ' || $1::text, 0))")
+        .bind(session)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "delete from session_grants where session_id = $1 and capability = 'namespace' and expires_at <= now()",
     )
     .bind(session)
+    .execute(&mut *tx)
+    .await?;
+    let held: bool = sqlx::query_scalar(
+        "select exists(select 1 from session_grants where session_id = $1 and capability = 'namespace')",
+    )
+    .bind(session)
+    .fetch_one(&mut *tx)
+    .await?;
+    if held {
+        return Ok(false);
+    }
+    let expires_at = expires_at.map(|at| at.to_rfc3339());
+    crate::db::insert_grant(&mut *tx, session, grant, expires_at.as_deref()).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Replaces the session's live `namespace` grant `held` with `grant`, another quota for the same namespace, expiry and
+/// all (ADR 13, 2026-12-22): the same row, so its binding stays. False if that grant is gone, e.g. revoked meanwhile,
+/// even if the session was granted a namespace again since.
+pub async fn replace_namespace_grant(
+    db: &PgPool,
+    session: Uuid,
+    held: Uuid,
+    grant: &sloppod_contracts::Grant,
+    expires_at: Option<DateTime<Utc>>,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "update session_grants set params = $3, expires_at = $4 \
+         where id = $2 and session_id = $1 and capability = 'namespace' and (expires_at is null or expires_at > now())",
+    )
+    .bind(session)
+    .bind(held)
     .bind(&grant.params)
     .bind(expires_at)
     .execute(db)
     .await?
     .rows_affected()
-        > 0)
+        == 1)
 }
 
 #[cfg(test)]
@@ -303,14 +354,21 @@ mod tests {
             "namespace",
             json!({"namespace": "sloppod-s-x", "quota": {"pods": "4"}, "own": true}),
         );
-        let grant = crate::db::grant(&db, id, &first, None).await.unwrap();
+        assert!(grant_namespace_once(&db, id, &first, None).await.unwrap());
+        // A second is refused: the session holds one.
+        assert!(!grant_namespace_once(&db, id, &first, None).await.unwrap());
+        let grant = live_namespace_grant(&db, id).await.unwrap().unwrap().0;
         assert_eq!(live_grants(&db, id).await.unwrap()[0].id, grant);
         assert_eq!(sessions(&db).await.unwrap(), vec![id]);
         let more = sloppod_contracts::Grant::new(
             "namespace",
             json!({"namespace": "sloppod-s-x", "quota": {"pods": "8"}, "own": true}),
         );
-        assert!(replace_namespace_grant(&db, id, &more, None).await.unwrap());
+        assert!(
+            replace_namespace_grant(&db, id, grant, &more, None)
+                .await
+                .unwrap()
+        );
         let live = live_grants(&db, id).await.unwrap();
         assert_eq!(live.len(), 1);
         assert_eq!(
@@ -320,7 +378,7 @@ mod tests {
         // Another session holds none to change.
         let other = session(&db).await;
         assert!(
-            !replace_namespace_grant(&db, other, &more, None)
+            !replace_namespace_grant(&db, other, grant, &more, None)
                 .await
                 .unwrap()
         );

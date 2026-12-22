@@ -3616,7 +3616,7 @@ pub async fn grant(
 /// the default first (ADR 29), and keeps that list until the owner changes it: making another account the default
 /// changes what new grants get, not what sessions use. One that names its accounts keeps them, e.g. a sub-session's
 /// copy of its parent's.
-async fn insert_grant(
+pub(crate) async fn insert_grant(
     db: impl sqlx::PgExecutor<'_>,
     session: Uuid,
     grant: &Grant,

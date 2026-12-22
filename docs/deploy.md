@@ -736,6 +736,8 @@ The namespace goes when the grant does (revoked or run out), when the session is
 
 Making namespaces is cluster-wide, so the chart gives the runtime create, get, patch and delete on `namespaces`, writes to `resourcequotas`, `limitranges`, `ciliumnetworkpolicies` and `rolebindings` in any namespace, and `bind` on the namespace level's ClusterRole.
 A ValidatingAdmissionPolicy (Kubernetes 1.30 or later) keeps those writes to namespaces named `sloppod-s-*` that carry the label `sloppod.dev/session`, and the namespace level's bindings to them.
+Another keeps the RoleBindings the runtime makes or deletes to its levels and sessions' ServiceAccounts, and keeps `kube` levels out of `sloppod-s-*` namespaces: with this on, a listed or selected namespace named like that is never granted as `kube`.
+A session archived and woken again gets its namespace back empty, once the old one has gone.
 Before turning it off, revoke the sessions' `namespace` grants and wait for their namespaces to go: off, the runtime no longer touches them, and what's left (labelled `sloppod.dev/session`) is yours to delete.
 
 ## Work graphs' Inbox

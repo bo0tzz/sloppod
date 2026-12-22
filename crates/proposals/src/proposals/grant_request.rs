@@ -372,6 +372,7 @@ impl ProposalKind for GrantRequest {
         } else {
             params
         };
+        let mut held_quota = Value::Null;
         // A branch is told apart by the grant of it the session holds now, read with its row, not by the session as
         // it was read: a raise to force-push names the very grant it was told apart by, so approving it can't raise
         // one granted since.
@@ -396,6 +397,25 @@ impl ProposalKind for GrantRequest {
             }
             let giving = self.giving(&now, wanted, &params).await?;
             let raises = live.filter(|_| giving.raises).map(|(row, _)| row);
+            (giving, raises)
+        } else if wanted == capability::NAMESPACE {
+            // Like a branch, a change of quota names the very grant it was told apart by.
+            let id: Uuid = session.session_id.parse().map_err(err)?;
+            let live = sloppod_db::kube::live_namespace_grant(&self.db, id)
+                .await
+                .map_err(err)?;
+            let mut now = session.clone();
+            now.grants.retain(|g| g.capability != capability::NAMESPACE);
+            if let Some((_, held)) = &live {
+                now.grants
+                    .push(Grant::new(capability::NAMESPACE, held.clone()));
+            }
+            let giving = self.giving(&now, wanted, &params).await?;
+            let raises = live.filter(|_| giving.raises);
+            if let Some((_, held)) = &raises {
+                held_quota = held["quota"].clone();
+            }
+            let raises = raises.map(|(row, _)| row);
             (giving, raises)
         } else {
             (self.giving(session, wanted, &params).await?, None)
@@ -432,11 +452,8 @@ impl ProposalKind for GrantRequest {
             "expires_at": expires_at.map(|at| at.to_rfc3339()),
             "raises": raises,
         });
-        if wanted == capability::NAMESPACE
-            && giving.raises
-            && let Some(held) = session.grants.iter().find(|g| g.capability == wanted)
-        {
-            payload[HELD_QUOTA] = held.params["quota"].clone();
+        if !held_quota.is_null() {
+            payload[HELD_QUOTA] = held_quota;
         }
         if wanted == capability::HOST {
             let host = giving.grant.param("host").unwrap_or_default();
@@ -570,6 +587,9 @@ impl ProposalKind for GrantRequest {
                 params.remove("namespaces");
             }
         }
+        if capability == capability::NAMESPACE {
+            asked_scope = json!({"quota": payload["params"]["quota"]});
+        }
         let mut giving = self.giving(session, capability, &asked_scope).await?;
         if capability == capability::KUBE {
             // What's granted is what was approved: when its level's rules or the namespaces it covers changed, the
@@ -657,15 +677,33 @@ impl ProposalKind for GrantRequest {
             {
                 return Err(Error::new("the session was granted that host meanwhile"));
             }
-        } else if capability == capability::NAMESPACE && giving.raises {
-            // Another quota for the namespace it holds: the same row, so its binding stays and only the quota moves.
-            if !sloppod_db::kube::replace_namespace_grant(&self.db, id, &giving.grant, expires_at)
+        } else if capability == capability::NAMESPACE {
+            // Checked again from the quota alone, since the rest is derived: a change of quota replaces the very grant
+            // it was asked against, and a first grant lands only while the session holds none.
+            let held: Option<Uuid> = payload[RAISES].as_str().and_then(|held| held.parse().ok());
+            let done = match (held, giving.raises) {
+                (Some(held), true) => sloppod_db::kube::replace_namespace_grant(
+                    &self.db,
+                    id,
+                    held,
+                    &giving.grant,
+                    expires_at,
+                )
                 .await
-                .map_err(err)?
-            {
-                return Err(Error::new(
-                    "the session's namespace grant is gone (revoked or run out) since this was asked for; it can ask again",
-                ));
+                .map_err(err)?,
+                (None, false) if payload[RAISES].is_null() => {
+                    sloppod_db::kube::grant_namespace_once(&self.db, id, &giving.grant, expires_at)
+                        .await
+                        .map_err(err)?
+                }
+                _ => false,
+            };
+            if !done {
+                return Err(Error::new(if payload[RAISES].is_null() {
+                    "the session was granted a namespace meanwhile; it can ask again for the quota it needs now"
+                } else {
+                    "the namespace grant whose quota it was to change was revoked, ran out or changed meanwhile; it can ask again"
+                }));
             }
         } else if giving.raises {
             db::replace_work_grant(&self.db, id, &giving.grant, expires_at)
