@@ -540,6 +540,13 @@ pub async fn place(state: &AppState, session: &db::SessionRow, why: &str) -> any
     }
     // What its endpoint grant needs, e.g. a key minted for it, before its agent asks (#461).
     state.providers.provision(&session.context()).await?;
+    // Its endpoint model's prices on its first use, in the background: placing the pod doesn't wait for them.
+    {
+        let (state, context, model) = (state.clone(), session.context(), session.model.clone());
+        tokio::spawn(async move {
+            crate::spend::price_missing(&state, &context, model.as_deref()).await;
+        });
+    }
     let id = session.id.to_string();
     let labels = BTreeMap::from([
         (SESSION_LABEL.to_owned(), id.clone()),
@@ -2172,8 +2179,9 @@ pub async fn remove_keys(state: &AppState, session: &db::SessionRow) -> anyhow::
     {
         tracing::warn!(session = %id, error = %e, "deleting the session's memini key");
     }
-    // What it spent since the last read, before its key goes (#461).
+    // What it spent since the last read, and its model's prices if they were never read, before its key goes (#461).
     crate::spend::read_last(state, &session.context()).await;
+    crate::spend::price_missing(state, &session.context(), session.model.as_deref()).await;
     state
         .providers
         .release(&id.to_string(), &session.grants())

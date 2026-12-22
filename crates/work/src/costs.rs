@@ -284,7 +284,7 @@ struct Spent {
     whole: bool,
     /// Every one of them was read whole so far: what keeps it from being `whole` is only a session woken since, not yet
     /// read again. A session never read, one on Codex, one whose spend the store lost, or one with tokens of an
-    /// endpoint model that has no price leaves it `false`.
+    /// endpoint model that has no price, or with cost readings on an endpoint and no tokens there, leaves it `false`.
     pending: bool,
 }
 
@@ -293,7 +293,8 @@ async fn spent(db: &PgPool, graph: Uuid) -> sqlx::Result<HashMap<Uuid, Spent>> {
     // Each linked session's share of an item: what it and the sub-sessions under it that aren't linked to items of
     // their own spent, split between the items it was ever linked to, and whether all of that was read whole.
     // A session's tokens on endpoint models are priced with what their endpoints publish (`endpoint_prices`); one
-    // with tokens of a model or type that has no price, or whose tokens were never read, is unpriced.
+    // with tokens of a model or type that has no price, whose tokens were never read, or whose cost counter named an
+    // endpoint it has no tokens of (its token telemetry was lost), is unpriced.
     // A model with no cache prices of its own is charged its input price for cached tokens, as `prices::Prices::of`.
     let shares: Vec<(Uuid, f64, bool, bool)> = sqlx::query_as(
         "with recursive linked as ( \
@@ -324,7 +325,10 @@ async fn spent(db: &PgPool, graph: Uuid) -> sqlx::Result<HashMap<Uuid, Spent>> {
              left join endpoint e on e.session_id = t.id \
              cross join lateral (select coalesce(sp.tokens_to, \
                case when cardinality(sp.endpoint_locations) = 0 then sp.read_to end) as tokens_to) p \
-             cross join lateral (select coalesce(e.priced, true) and p.tokens_to is not null as priced) q \
+             cross join lateral (select coalesce(bool_and(exists (select 1 from session_tokens k \
+               where k.session_id = t.id and k.tokens > 0 and split_part(k.model, ':', 2) = l)), true) as covered \
+               from unnest(sp.endpoint_locations) l) c \
+             cross join lateral (select coalesce(e.priced, true) and p.tokens_to is not null and c.covered as priced) q \
              group by t.root \
          ) \
          select l.item_id, r.dollars / s.n, r.whole, r.pending \
@@ -364,10 +368,10 @@ pub async fn settle(db: &PgPool) -> sqlx::Result<()> {
             .map(|(item, spent)| (item, spent.dollars))
             .unzip();
         sqlx::query(
-            "update work_item_costs c set settled_usd = s.usd \
+            "update work_item_costs c set settled_priced_usd = s.usd \
              from unnest($1::uuid[], $2::float8[]) as s (item_id, usd), work_items i \
              where c.item_id = s.item_id and i.id = s.item_id and i.state = 'done' \
-               and c.settled_usd is distinct from s.usd",
+               and c.settled_priced_usd is distinct from s.usd",
         )
         .bind(items)
         .bind(usd)
@@ -382,7 +386,7 @@ pub async fn settle(db: &PgPool) -> sqlx::Result<()> {
 /// last all settled ([`settle`]); one with a session never read, or never to be read whole, has none.
 pub async fn load(db: &PgPool, graph: Uuid) -> sqlx::Result<Costs> {
     let items: Vec<(Uuid, Option<Uuid>, String, Option<f64>)> = sqlx::query_as(
-        "select i.id, i.parent_id, i.state, c.settled_usd from work_items i \
+        "select i.id, i.parent_id, i.state, c.settled_priced_usd from work_items i \
          left join work_item_costs c on c.item_id = i.id where i.graph_id = $1",
     )
     .bind(graph)

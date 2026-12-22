@@ -211,7 +211,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum by (sloppod.work_items) ((sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.work_items!=\"\", sloppod.session.owner=~\"$owner\", sloppod.temporality=\"delta\"}[$__range]) or sum_over_time(claude_code.token.usage{sloppod.model=~\"endpoint:.*\", sloppod.work_items!=\"\", sloppod.session.owner=~\"$owner\", sloppod.temporality=\"delta\"}[$__range]) * on (sloppod.model, type) group_left () max by (sloppod.model, type) (last_over_time(sloppod.endpoint.price[1d]))))",
+          "expr": "sum by (sloppod.work_items) ((sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.work_items!=\"\", sloppod.session.owner=~\"$owner\", sloppod.temporality=\"delta\"}[$__range]) or sum_over_time(claude_code.token.usage{sloppod.model=~\"endpoint:.*\", sloppod.work_items!=\"\", sloppod.session.owner=~\"$owner\", sloppod.temporality=\"delta\"}[$__range]) * on (sloppod.model, type) group_left () max by (sloppod.model, type) (last_over_time(sloppod.endpoint.price[1d] @ now()))))",
           "refId": "A",
           "legendFormat": "__auto",
           "range": false,
@@ -412,7 +412,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum((sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.work_items=~\".*$item.*\", sloppod.temporality=\"delta\"}[$__range]) or sum_over_time(claude_code.token.usage{sloppod.model=~\"endpoint:.*\", sloppod.work_items=~\".*$item.*\", sloppod.temporality=\"delta\"}[$__range]) * on (sloppod.model, type) group_left () max by (sloppod.model, type) (last_over_time(sloppod.endpoint.price[1d]))))",
+          "expr": "sum((sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.work_items=~\".*$item.*\", sloppod.temporality=\"delta\"}[$__range]) or sum_over_time(claude_code.token.usage{sloppod.model=~\"endpoint:.*\", sloppod.work_items=~\".*$item.*\", sloppod.temporality=\"delta\"}[$__range]) * on (sloppod.model, type) group_left () max by (sloppod.model, type) (last_over_time(sloppod.endpoint.price[1d] @ now()))))",
           "refId": "A",
           "legendFormat": "__auto",
           "range": false,
@@ -574,7 +574,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum by (sloppod.session.id, sloppod.session.kind) ((sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.work_items=~\".*$item.*\", sloppod.temporality=\"delta\"}[$__interval]) or sum_over_time(claude_code.token.usage{sloppod.model=~\"endpoint:.*\", sloppod.work_items=~\".*$item.*\", sloppod.temporality=\"delta\"}[$__interval]) * on (sloppod.model, type) group_left () max by (sloppod.model, type) (last_over_time(sloppod.endpoint.price[1d]))))",
+          "expr": "sum by (sloppod.session.id, sloppod.session.kind) ((sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.work_items=~\".*$item.*\", sloppod.temporality=\"delta\"}[$__interval]) or sum_over_time(claude_code.token.usage{sloppod.model=~\"endpoint:.*\", sloppod.work_items=~\".*$item.*\", sloppod.temporality=\"delta\"}[$__interval]) * on (sloppod.model, type) group_left () max by (sloppod.model, type) (last_over_time(sloppod.endpoint.price[1d] @ now()))))",
           "refId": "A",
           "legendFormat": "{{sloppod.session.kind}} {{sloppod.session.id}}",
           "range": true,
@@ -741,7 +741,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum by (sloppod.model, sloppod.session.kind) ((sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.temporality=\"delta\"}[$__range]) or sum_over_time(claude_code.token.usage{sloppod.model=~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.temporality=\"delta\"}[$__range]) * on (sloppod.model, type) group_left () max by (sloppod.model, type) (last_over_time(sloppod.endpoint.price[1d]))))",
+          "expr": "sum by (sloppod.model, sloppod.session.kind) ((sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.temporality=\"delta\"}[$__range]) or sum_over_time(claude_code.token.usage{sloppod.model=~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.temporality=\"delta\"}[$__range]) * on (sloppod.model, type) group_left () max by (sloppod.model, type) (last_over_time(sloppod.endpoint.price[1d] @ now()))))",
           "refId": "A",
           "legendFormat": "__auto",
           "range": false,
@@ -765,7 +765,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum by (sloppod.model, sloppod.session.kind) ((sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.temporality=\"delta\"}[$__range]) or sum_over_time(claude_code.token.usage{sloppod.model=~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.temporality=\"delta\"}[$__range]) * on (sloppod.model, type) group_left () max by (sloppod.model, type) (last_over_time(sloppod.endpoint.price[1d])))) / sum by (sloppod.model, sloppod.session.kind) (increase(sloppod.events{event.name=\"sloppod.pull_request.merged\", sloppod.session.owner=~\"$owner\"}[$__range]))",
+          "expr": "sum by (sloppod.model, sloppod.session.kind) ((sum_over_time(claude_code.cost.usage{sloppod.model!~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.temporality=\"delta\"}[$__range]) or sum_over_time(claude_code.token.usage{sloppod.model=~\"endpoint:.*\", sloppod.session.owner=~\"$owner\", sloppod.temporality=\"delta\"}[$__range]) * on (sloppod.model, type) group_left () max by (sloppod.model, type) (last_over_time(sloppod.endpoint.price[1d] @ now())))) / sum by (sloppod.model, sloppod.session.kind) (increase(sloppod.events{event.name=\"sloppod.pull_request.merged\", sloppod.session.owner=~\"$owner\"}[$__range]))",
           "refId": "C",
           "legendFormat": "__auto",
           "range": false,
