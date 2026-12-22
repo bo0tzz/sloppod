@@ -74,6 +74,10 @@ rules:
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list, watch, delete, deletecollection]
+  # A session pod's memory grows and shrinks in place (ADR 39).
+  - apiGroups: [""]
+    resources: [pods/resize]
+    verbs: [patch]
   {{- if .Values.toolStore.enabled }}
   # The tool store's installer runs as a Job of its own, whose log holds its answer (ADR 12).
   - apiGroups: [batch]
