@@ -1522,13 +1522,18 @@ export const api = {
   getSpend: () => call<Spend>('GET', '/spend'),
   listPublications: () => call<Publication[]>('GET', '/publications'),
   revokePublication: (id: string) => call<void>('DELETE', `/publications/${encodeURIComponent(id)}`),
-  /** The owner publishes a shown file as it is now, or again at its link, with no proposal: `keep` publishes again only at
-   * that live publication, with the expiry it has then, and fails with a 409 once it ended. */
-  publishShown: (session: string, shown: string, how: { expiresAt?: string } | { keep: string } = {}) =>
+  /** The owner publishes a shown file as it is now, or again at its link, with no proposal. */
+  publishShown: (session: string, shown: string, expiresAt?: string) =>
     call<Publication>(
       'POST',
       `/sessions/${encodeURIComponent(session)}/shown/${encodeURIComponent(shown)}/publish`,
-      'keep' in how ? { keep: how.keep } : how.expiresAt ? { expires_at: how.expiresAt } : {},
+      expiresAt ? { expires_at: expiresAt } : {},
+    ),
+  /** Publishes it again only at that link while it's live, with the expiry it has then: a 409 once it ended. */
+  republishShown: (session: string, shown: string, publication: string) =>
+    call<Publication>(
+      'POST',
+      `/sessions/${encodeURIComponent(session)}/shown/${encodeURIComponent(shown)}/publish/${encodeURIComponent(publication)}`,
     ),
   listStandingApprovals: () => call<StandingApproval[]>('GET', '/standing-approvals'),
   createStandingApproval: (approval: NewStandingApproval) =>

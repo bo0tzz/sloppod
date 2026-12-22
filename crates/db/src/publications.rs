@@ -248,6 +248,20 @@ pub async fn publish(db: &PgPool, snapshot: &Snapshot, new: New<'_>) -> sqlx::Re
     if shown.is_none() {
         return Ok(Published::Gone);
     }
+    // Before the site check: a kept link that a site replaced has ended, whatever replaced it.
+    if let Some(keep) = new.keep {
+        let live: Option<(Uuid,)> = sqlx::query_as(
+            "select id from publications where id = $1 and shown_id = $2 and revoked_at is null \
+               and (expires_at is null or expires_at > clock_timestamp()) for update",
+        )
+        .bind(keep)
+        .bind(snapshot.shown_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if live.is_none() {
+            return Ok(Published::Ended);
+        }
+    }
     if new.not_over_site {
         let (site,): (bool,) = sqlx::query_as(
             "select exists (select 1 from publications where shown_id = $1 and revoked_at is null \

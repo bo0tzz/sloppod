@@ -870,50 +870,61 @@ pub async fn revoke_api(
 pub struct PublishBody {
     #[serde(default)]
     expires_at: Option<String>,
-    /// Publishes again only at this live publication, keeping its expiry as it is when the link is updated.
-    #[serde(default)]
-    keep: Option<Uuid>,
 }
 
 /// `POST /api/v1/sessions/{id}/shown/{shown}/publish`: the owner publishes a shown file as it is now, with no
-/// proposal; again, it updates what its link serves. Never a site's: its files are reviewed in a proposal first. With
-/// `keep`, 409 [`LINK_ENDED`] once that publication isn't the live one.
+/// proposal; again, it updates what its link serves. Never a site's: its files are reviewed in a proposal first.
 pub async fn publish_api(
     State(state): State<AppState>,
     User(user): User,
     Path((id, shown)): Path<(Uuid, Uuid)>,
     body: Option<Json<PublishBody>>,
 ) -> Result<Json<api::Publication>, ApiError> {
-    let row = db::owned_session(&state.db, id, &user)
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let expires_at = match body.expires_at {
+        Some(at) => expiry(&Value::String(at)).map_err(|e| ApiError::invalid(e.0))?,
+        None => None,
+    };
+    publish_shown(&state, &user, id, shown, Expiry::At(expires_at)).await
+}
+
+/// `POST /api/v1/sessions/{id}/shown/{shown}/publish/{publication}`: the same, again only at that link while it's the
+/// file's live one, with the expiry it has then; 409 [`LINK_ENDED`] once it isn't. A route of its own, so a release
+/// without it refuses it rather than publishing at a new link.
+pub async fn republish_api(
+    State(state): State<AppState>,
+    User(user): User,
+    Path((id, shown, publication)): Path<(Uuid, Uuid, Uuid)>,
+) -> Result<Json<api::Publication>, ApiError> {
+    publish_shown(&state, &user, id, shown, Expiry::Keep(publication)).await
+}
+
+async fn publish_shown(
+    state: &AppState,
+    user: &str,
+    id: Uuid,
+    shown: Uuid,
+    expiry_of: Expiry,
+) -> Result<Json<api::Publication>, ApiError> {
+    let row = db::owned_session(&state.db, id, user)
         .await?
         .filter(|s| s.deleted_at.is_none())
         .ok_or_else(|| ApiError::not_found("no such session"))?;
-    let body = body.map(|Json(b)| b).unwrap_or_default();
-    let expiry_of = match (body.expires_at, body.keep) {
-        (Some(_), Some(_)) => {
-            return Err(ApiError::invalid("give `expires_at` or `keep`, not both"));
-        }
-        (Some(at), None) => {
-            Expiry::At(expiry(&Value::String(at)).map_err(|e| ApiError::invalid(e.0))?)
-        }
-        (None, Some(id)) => Expiry::Keep(id),
-        (None, None) => Expiry::At(None),
-    };
     let live = records::live_of_shown(&state.db, shown)
         .await?
         .filter(|p| p.expires_at.is_none_or(|at| at > chrono::Utc::now()));
-    if live.as_ref().is_some_and(|p| p.site) {
-        return Err(ApiError::invalid(SITE_BY_PROPOSAL));
-    }
     // Checked again as it publishes; here so an ended link doesn't cost a snapshot.
     if let Expiry::Keep(id) = expiry_of
-        && live.is_none_or(|p| p.id != id)
+        && live.as_ref().is_none_or(|p| p.id != id)
     {
         return Err(ApiError::conflict(LINK_ENDED));
     }
-    let publications = Publications::of(&state);
+    if live.as_ref().is_some_and(|p| p.site) {
+        return Err(ApiError::invalid(SITE_BY_PROPOSAL));
+    }
+    let publications = Publications::of(state);
     let (snapshot, _) = publications
-        .freeze(&crate::shown::Shown::of(&state), &row, shown, false)
+        .freeze(&crate::shown::Shown::of(state), &row, shown, false)
         .await
         .map_err(ApiError::invalid)?;
     let (publication, _) = publications

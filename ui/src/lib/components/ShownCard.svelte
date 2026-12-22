@@ -100,7 +100,9 @@
         }
       }
       try {
-        publishedHere = await api.publishShown(session, shownId, confirmed.keep ? { keep: confirmed.keep.id } : { expiresAt: confirmed.expiresAt });
+        publishedHere = confirmed.keep
+          ? await api.republishShown(session, shownId, confirmed.keep.id)
+          : await api.publishShown(session, shownId, confirmed.expiresAt);
       } catch (error) {
         if (confirmed.keep && error instanceof ApiError && error.status === 409) {
           ended(confirmed.keep, await liveLink(session, shownId).catch(() => undefined));

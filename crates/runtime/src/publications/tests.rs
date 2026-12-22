@@ -1430,3 +1430,42 @@ fn the_rate_limiter_is_bounded() {
     assert!(rates.allow("c", later));
     assert_eq!(rates.clients.len(), 1);
 }
+
+/// A kept link that a site replaced has ended: publishing again at it says so, not that the site is reviewed.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_kept_link_a_site_replaced_has_ended(pool: PgPool) {
+    let s = setup(pool, 1 << 20).await;
+    let shown = site(&s).await;
+    let (single, _) = s
+        .publications
+        .freeze(&s.shown, &s.session, shown, false)
+        .await
+        .unwrap();
+    let (first, _) = s
+        .publications
+        .publish(&single, Expiry::At(None), true)
+        .await
+        .unwrap();
+    s.publications.revoke(Which::One(first.id)).await.unwrap();
+    let payload = s.payload_of(shown, true).await.unwrap();
+    s.approve(&payload).await;
+    let (single, _) = s
+        .publications
+        .freeze(&s.shown, &s.session, shown, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.publications
+            .publish(&single, Expiry::Keep(first.id), true)
+            .await
+            .unwrap_err(),
+        LINK_ENDED
+    );
+    assert!(
+        records::live_of_shown(&s.pool, shown)
+            .await
+            .unwrap()
+            .unwrap()
+            .site
+    );
+}

@@ -3199,13 +3199,14 @@ async function handleApi(req, res, url) {
       const mine = [...shownFiles.values(), ...shownPorts.values()].filter((f) => f.session_id === session.data.id);
       return json(res, 200, mine.sort((a, b) => a.created_at.localeCompare(b.created_at)).map(withPublication));
     }
-    if (parts.length === 5 && parts[2] === 'shown' && parts[4] === 'publish' && method === 'POST') {
+    if ((parts.length === 5 || parts.length === 6) && parts[2] === 'shown' && parts[4] === 'publish' && method === 'POST') {
       const file = shownFiles.get(parts[3]);
       if (!file || file.session_id !== session.data.id) return json(res, 400, { error: { code: 'invalid', message: 'no such shown file in this session' } });
       if (file.retracted_at) return json(res, 400, { error: { code: 'invalid', message: "it's retracted" } });
-      const body = await readBody(req);
-      if (body.keep && body.expires_at) return json(res, 400, { error: { code: 'invalid', message: 'give `expires_at` or `keep`, not both' } });
-      const published = publishSnapshot(file, freezeShown(file), body.expires_at, body.keep);
+      // With a publication, again only at that link while it's live.
+      const keep = parts[5];
+      const body = keep ? {} : await readBody(req);
+      const published = publishSnapshot(file, freezeShown(file), body.expires_at, keep);
       if (!published) {
         return json(res, 409, { error: { code: 'conflict', message: "its link ended meanwhile, so it isn't published: publish it again to pick how long a new one lasts" } });
       }
