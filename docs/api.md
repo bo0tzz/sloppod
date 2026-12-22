@@ -2054,11 +2054,16 @@ The token is 32 random bytes, URL-safe base64; the runtime finds a publication b
 It's matched exactly against the snapshot's paths, which have no dot segments.
 An unknown, revoked or expired link, a path the snapshot doesn't have (`..` among them), or a link whose file is retracted or whose session is archived or deleted, gets the same plain `404`.
 Raster images, SVG, HTML, CSS, PDF and JSON go with their own type, other text as `text/plain; charset=utf-8`, anything else as `application/octet-stream` with `attachment`.
-Every response carries `Content-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox`, `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`, `X-Content-Type-Options: nosniff` and `Cache-Control: private, max-age=300`.
+Every response carries `Content-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox` (no scripts), `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`, `X-Content-Type-Options: nosniff` and `Cache-Control: private, max-age=300`; the snapshot route the same, with `Cache-Control: no-store`.
+A request made on `SLOPPOD_PUBLISH_URL`'s host, when that isn't the UI's (`SLOPPOD_PUBLIC_URL`'s or one of `SLOPPOD_ALLOWED_ORIGINS`, compared by host name), gets `default-src 'none'; script-src 'unsafe-inline'; img-src data:; style-src 'unsafe-inline'; webrtc 'block'; sandbox allow-scripts` instead: the page's own inline scripts run, in an opaque origin (never `allow-same-origin`), with no fetches, XHR, WebSockets or beacons.
+Browsers don't enforce `webrtc 'block'` yet, so such a page can still send data over WebRTC, as a preview can (ADR 34).
 A site's files carry `default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; sandbox` instead, so a page loads its images, stylesheets, fonts and media from its own origin and still runs no script.
+On a publish host of its own, a site's files carry `default-src 'none'; script-src 'unsafe-inline'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; webrtc 'block'; sandbox allow-scripts`: inline scripts only, as for a single page.
 The snapshot route carries `CSP`, the single file's policy, whatever the snapshot is, with `Cache-Control: no-store`.
 With previews on, a site's files are reviewed on the session's files host instead (Shown files above), at `/published/<snapshot id>/<path>`, for the owner and the session the snapshot is of, with `default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors <the UI's origin>` and `Cache-Control: no-store`; anything else there is the files host's plain `404`.
 Each request is answered from the snapshot the link serves when it comes, so a page loaded just before an update can get the next version's assets until it's reloaded.
+The snapshot route never runs scripts.
+When scripts don't run at the links, a publish proposal for HTML or SVG (for a site, any of its pages) that seems to have a `<script>` element (a tag named `script`, found in the bytes, not by parsing) says so in its note, and `propose_publish` and `show_user {publish: true}` in their answer.
 Each client address (the last `X-Forwarded-For` entry, else the connection's) may make 120 requests a minute of each replica, and gets `429` past that.
 `last_served_at` is when the link was last served, to the minute.
 

@@ -158,6 +158,7 @@
           files?: number;
           update?: boolean;
           expires_at?: string | null;
+          scripts_off?: boolean;
         })
       : null,
   );
@@ -629,6 +630,12 @@
               {/if} approving publishes exactly these bytes, which anyone with the link can open without signing in, until you
               revoke it in Settings.
             </Text>
+            {#if publishing.scripts_off}
+              <Text size="small" data-testid="proposal-publish-scripts-off">
+                It seems to have a <code>&lt;script&gt;</code>, which won't run at its public link: published pages run scripts only
+                on a publish host of their own.
+              </Text>
+            {/if}
             <div class="grid gap-3 {detail?.previous_snapshot ? 'md:grid-cols-2' : ''}">
               {#if detail?.previous_snapshot}
                 <div class="flex flex-col gap-1">
