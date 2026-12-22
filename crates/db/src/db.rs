@@ -3200,8 +3200,6 @@ pub struct NewStandingApproval<'a> {
     pub edits: &'a Value,
     pub expires_at: Option<DateTime<Utc>>,
     pub excluded_paths: &'a [String],
-    /// Made by an autopilot run for one of its sessions, which a later run that wakes it changes.
-    pub by_autopilot: bool,
 }
 
 pub async fn insert_standing_approval(
@@ -3209,9 +3207,8 @@ pub async fn insert_standing_approval(
     new: NewStandingApproval<'_>,
 ) -> sqlx::Result<StandingApprovalRow> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "insert into standing_approvals \
-           (id, owner, kind, target, session_id, edits, expires_at, excluded_paths, by_autopilot) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9) returning {STANDING_APPROVAL_COLUMNS}"
+        "insert into standing_approvals (id, owner, kind, target, session_id, edits, expires_at, excluded_paths) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8) returning {STANDING_APPROVAL_COLUMNS}"
     )))
     .bind(Uuid::now_v7())
     .bind(new.owner)
@@ -3221,7 +3218,6 @@ pub async fn insert_standing_approval(
     .bind(new.edits)
     .bind(new.expires_at)
     .bind(new.excluded_paths)
-    .bind(new.by_autopilot)
     .fetch_one(db)
     .await
 }
@@ -3238,7 +3234,9 @@ pub async fn revoke_standing_approval(db: &PgPool, owner: &str, id: Uuid) -> sql
     Ok(result.rows_affected() > 0)
 }
 
-/// The oldest live standing approval of `owner` that covers a proposal of `kind` on `target` from `session_id`.
+/// The oldest live standing approval of `owner` that covers a proposal of `kind` on `target` from `session_id`. None
+/// covers the kinds an autopilot run approves while the session is held to a run that doesn't approve them (ADR 32's
+/// note of 2026-12-22).
 pub async fn matching_standing_approval(
     db: &PgPool,
     owner: &str,
@@ -3246,6 +3244,11 @@ pub async fn matching_standing_approval(
     target: Option<&str>,
     session_id: Uuid,
 ) -> sqlx::Result<Option<StandingApprovalRow>> {
+    if crate::autopilot::APPROVED_KINDS.contains(&kind)
+        && !crate::autopilot::approving(db, session_id).await?
+    {
+        return Ok(None);
+    }
     sqlx::query_as(AssertSqlSafe(format!(
         "select {STANDING_APPROVAL_COLUMNS} from standing_approvals \
          where owner = $1 and kind = $2 and revoked_at is null and (expires_at is null or expires_at > now()) \

@@ -1871,7 +1871,6 @@ async fn create_standing_approval(
             edits: &edits,
             expires_at,
             excluded_paths: &excluded_paths,
-            by_autopilot: false,
         },
     )
     .await?;

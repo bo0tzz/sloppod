@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::db::{self, HELD};
 
 /// The proposal kinds a run's standing approval covers.
-const APPROVED_KINDS: [&str; 2] = ["github.pr.create", "github.stack.create"];
+pub(crate) const APPROVED_KINDS: [&str; 2] = ["github.pr.create", "github.stack.create"];
 
 /// What a session started by a run needs to know of it.
 #[derive(Debug, Clone)]
@@ -137,7 +137,6 @@ async fn approve(db: &PgPool, owner: &str, session: Uuid, run: &RunStart) -> sql
                 edits: &json!({"auto_merge": true}),
                 expires_at: None,
                 excluded_paths: &run.excluded_paths,
-                by_autopilot: true,
             },
         )
         .await?;
@@ -145,32 +144,37 @@ async fn approve(db: &PgPool, owner: &str, session: Uuid, run: &RunStart) -> sql
     Ok(())
 }
 
-/// Makes the standing approval of a session a run wakes follow that run's `auto_approve`: an earlier run's is revoked
-/// when this one doesn't approve, and one is made when it does and the session has none (an earlier run didn't).
-pub async fn follow_run(
+/// Whether a session's standing approvals of the kinds a run approves apply: not while it's held to a run that doesn't
+/// approve them, whoever made them.
+pub async fn approving(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "select coalesce((select r.auto_approve from sessions s join autopilot_runs r on r.id = s.autopilot_run \
+           where s.id = $1), true)",
+    )
+    .bind(session)
+    .fetch_one(db)
+    .await
+}
+
+/// Gives a session a run that approves has just woken the approval [`adopt`] would have, when it never had one of those
+/// kinds: it was started by a run that didn't approve. One that was revoked stays revoked.
+pub async fn approve_woken(
     db: &PgPool,
     owner: &str,
     session: Uuid,
     run: &RunStart,
 ) -> sqlx::Result<()> {
     if !run.auto_approve {
-        sqlx::query(
-            "update standing_approvals set revoked_at = now() \
-             where session_id = $1 and by_autopilot and revoked_at is null",
-        )
-        .bind(session)
-        .execute(db)
-        .await?;
         return Ok(());
     }
-    let has: bool = sqlx::query_scalar(
-        "select exists (select 1 from standing_approvals \
-           where session_id = $1 and by_autopilot and revoked_at is null)",
+    let had: bool = sqlx::query_scalar(
+        "select exists (select 1 from standing_approvals where session_id = $1 and kind = any($2))",
     )
     .bind(session)
+    .bind(&APPROVED_KINDS[..])
     .fetch_one(db)
     .await?;
-    if !has {
+    if !had {
         approve(db, owner, session, run).await?;
     }
     Ok(())

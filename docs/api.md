@@ -1486,8 +1486,10 @@ Its review is `required`, its model grant names only the run's account (an endpo
 It gets a standing approval for its `github.pr.create` and `github.stack.create` proposals, with `auto_merge: true` and the settings' `excluded_paths`, so a reviewed change merges once its checks pass.
 With `auto_approve` off it gets none: its pull requests and stacks are reviewed and then wait for you like any other session's, and an item blocked by one doesn't come onto the frontier until you merge it; its first message says so.
 A run takes `auto_approve` from the settings when it starts, and keeps it while it goes.
-A held session a later run wakes follows that run's: its standing approval from an earlier run is revoked when the waking run's is off, and it gets one when the waking run's is on and it has none.
-The excluded paths are the settings' as each session starts or is woken.
+While a session is held to a run with it off, none of its standing approvals of pull requests and stacks applies, yours included: approve them by hand.
+A held session a later run wakes follows that run's: held to one with it off, its approvals from an earlier run don't apply; woken by one with it on, they apply again, and one that never had any (an earlier run with it off started it) gets one once it's woken.
+One you revoked isn't made again.
+A standing approval leaves out the settings' `excluded_paths` as they were when it was made: changing them doesn't change an approval a session already has.
 
 **Aimed runs.**
 A run started with `target` starts and wakes only for what that item needs (`autopilot/needs`): the item, and over and over what blocks it or an item it's part of, and its parts.

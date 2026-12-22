@@ -35,7 +35,7 @@ use sloppod_base::locks::{Held, LOCKS, Locks};
 pub use sloppod_db::autopilot::RunStart;
 #[cfg(test)]
 use sloppod_db::autopilot::{adopt, held, release_held};
-use sloppod_db::autopilot::{follow_run, hold};
+use sloppod_db::autopilot::{approve_woken, hold};
 
 /// The agent autopilot's sessions run.
 const AGENT: &str = "claude-code";
@@ -1473,18 +1473,6 @@ async fn fill_slots(
                 let Some(session) = db::get_session(&state.db, id).await? else {
                     continue;
                 };
-                // Before it wakes, so nothing it proposes is approved by an earlier run's setting.
-                follow_run(
-                    &state.db,
-                    &run.owner,
-                    id,
-                    &RunStart {
-                        id: run.id,
-                        excluded_paths: settings.excluded_paths.clone(),
-                        auto_approve: run.auto_approve,
-                    },
-                )
-                .await?;
                 // Waking it can fail for the moment: it's held as it was, and picked again at the next pass.
                 if let Err(e) =
                     lifecycle::wake(state, &session, "an autopilot run took it over").await
@@ -1495,6 +1483,18 @@ async fn fill_slots(
                     return Ok(());
                 }
                 pass.woken.push(id);
+                // Only once it's woken, so a failed wake leaves nothing behind; until then its proposals wait.
+                approve_woken(
+                    &state.db,
+                    &run.owner,
+                    id,
+                    &RunStart {
+                        id: run.id,
+                        excluded_paths: settings.excluded_paths.clone(),
+                        auto_approve: run.auto_approve,
+                    },
+                )
+                .await?;
             }
             Pick::Start(item) => {
                 // A failure is tried again at the next pass, unless the session was started, which the run records.

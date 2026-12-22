@@ -48,7 +48,6 @@ async fn the_oldest_live_standing_approval_matches(db: PgPool) {
             edits: &json!({}),
             expires_at: Some(Utc::now() - Duration::minutes(1)),
             excluded_paths: &[],
-            by_autopilot: false,
         },
     )
     .await

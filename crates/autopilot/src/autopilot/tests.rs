@@ -368,6 +368,17 @@ async fn a_run_that_does_not_approve_leaves_its_sessions_pull_requests_to_the_ow
     assert!(!approved(&db, id).await);
 }
 
+async fn run_rows(db: &PgPool, session: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "select count(*) from standing_approvals where session_id = $1 \
+         and kind in ('github.pr.create', 'github.stack.create')",
+    )
+    .bind(session)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
 async fn a_session_woken_by_a_later_run_follows_that_runs_approval(db: PgPool) {
     let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
@@ -375,47 +386,59 @@ async fn a_session_woken_by_a_later_run_follows_that_runs_approval(db: PgPool) {
     let id = session(&db, "parked").await;
     adopt(&db, "dev", id, &start(&earlier), None).await.unwrap();
     assert!(approved(&db, id).await);
-    // The owner's own approval of the session isn't the run's to take back.
-    let own = db::insert_standing_approval(
-        &db,
-        db::NewStandingApproval {
-            owner: "dev",
-            kind: "github.issue.create",
-            target: None,
-            session_id: Some(id),
-            edits: &json!({}),
-            expires_at: None,
-            excluded_paths: &[],
-            by_autopilot: false,
-        },
-    )
-    .await
-    .unwrap();
+    // Another kind the owner approved for the session isn't the run's to hold back.
+    let own =
+        sloppod_db::test_util::approval(&db, "dev", "github.issue.create", None, Some(id)).await;
 
+    // Held to a run that doesn't approve, its approvals don't apply, though they stay.
     let off = not_approving(&db, &new_run(&db, graph, true).await).await;
-    follow_run(&db, "dev", id, &start(&off)).await.unwrap();
+    hold(&db, off.id, id, None, true).await.unwrap();
+    approve_woken(&db, "dev", id, &start(&off)).await.unwrap();
     assert!(!approved(&db, id).await);
     assert_eq!(
         db::matching_standing_approval(&db, "dev", "github.issue.create", None, id)
             .await
             .unwrap()
             .map(|a| a.id),
-        Some(own.id)
+        Some(own)
     );
 
-    // A run that approves gives it one again, once.
-    let on = new_run(&db, graph, false).await;
-    follow_run(&db, "dev", id, &start(&on)).await.unwrap();
-    follow_run(&db, "dev", id, &start(&on)).await.unwrap();
+    // Woken by one that approves, the ones it had apply again: none are added.
+    let on = new_run(&db, graph, true).await;
+    hold(&db, on.id, id, None, true).await.unwrap();
+    approve_woken(&db, "dev", id, &start(&on)).await.unwrap();
     assert!(approved(&db, id).await);
-    let live: i64 = sqlx::query_scalar(
-        "select count(*) from standing_approvals where session_id = $1 and by_autopilot and revoked_at is null",
-    )
-    .bind(id)
-    .fetch_one(&db)
-    .await
-    .unwrap();
-    assert_eq!(live, 2);
+    assert_eq!(run_rows(&db, id).await, 2);
+
+    // One started by a run that didn't approve gets the approval from the first that does, once.
+    let started_off = session(&db, "parked").await;
+    adopt(&db, "dev", started_off, &start(&off), None)
+        .await
+        .unwrap();
+    assert_eq!(run_rows(&db, started_off).await, 0);
+    let going = new_run(&db, graph, false).await;
+    hold(&db, going.id, started_off, None, true).await.unwrap();
+    // Held to it before it's woken, it goes without until the wake succeeds.
+    assert!(!approved(&db, started_off).await);
+    approve_woken(&db, "dev", started_off, &start(&going))
+        .await
+        .unwrap();
+    approve_woken(&db, "dev", started_off, &start(&going))
+        .await
+        .unwrap();
+    assert!(approved(&db, started_off).await);
+    assert_eq!(run_rows(&db, started_off).await, 2);
+
+    // Approvals the owner revoked stay revoked when a run that approves wakes it.
+    for approval in db::standing_approvals(&db, "dev").await.unwrap() {
+        if approval.session_id == Some(id) && approval.kind != "github.issue.create" {
+            db::revoke_standing_approval(&db, "dev", approval.id)
+                .await
+                .unwrap();
+        }
+    }
+    approve_woken(&db, "dev", id, &start(&going)).await.unwrap();
+    assert!(!approved(&db, id).await);
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
