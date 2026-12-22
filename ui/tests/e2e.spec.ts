@@ -10552,11 +10552,16 @@ test('a link past its expiry has ended before the sweep revokes it: the card pub
   await card.getByTestId('shown-publish').click();
   await page.getByRole('dialog').getByRole('button', { name: 'Publish again' }).click();
   await expect(card.getByTestId('shown-publish-error')).toContainText('Its link ended meanwhile');
+  // The card drops the dead link, so trying again picks an expiry for a new one.
+  await expect(card.getByTestId('shown-copy-link')).toHaveCount(0);
+  await expect(card.getByTestId('shown-publish')).toHaveText('Publish');
   const after: { session_id: string; revoked_at?: string }[] = await (await page.request.get('/api/v1/publications')).json();
   expect(after.filter((p) => p.session_id === id && !p.revoked_at)).toHaveLength(0);
 
   await page.goto('/settings#sessions');
-  await expect(page.getByTestId('publication-ended').filter({ has: page.locator(`a[href="/sessions/${id}"]`) })).toContainText('expired 1 hour ago');
+  await expect(
+    page.getByTestId('publication-ended').filter({ has: page.locator(`a[href="/sessions/${id}"]`) }).filter({ hasText: 'expired' }),
+  ).toContainText('expired 1 hour ago');
 });
 
 test('a credential its provider refused needs the owner on the dashboard, and replacing its secret in Settings mends it', async ({ page }) => {

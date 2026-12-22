@@ -40,13 +40,15 @@
 
   /** What publishing from this card made, until the records are fetched again. */
   let publishedHere = $state<Publication | null>(null);
+  /** A link this card found ended when it read the records again, though what it was given still shows it. */
+  let endedHere = $state<string | null>(null);
   /** The file's link, the newer of what's fetched and what this card published; one past its expiry has ended, though
    * the sweep hasn't revoked it yet. */
   const publication = $derived.by(() => {
     const here = publishedHere?.shown_id === file?.id ? publishedHere : null;
     const fetched = file?.publication ?? null;
     const newest = here && (!fetched || here.updated_at >= fetched.updated_at) ? here : fetched;
-    return newest && isLive(newest, clock.now) ? newest : null;
+    return newest && newest.id !== endedHere && isLive(newest, clock.now) ? newest : null;
   });
   let publishing = $state(false);
   let publishError = $state<string | null>(null);
@@ -61,12 +63,14 @@
     try {
       let expiresAt = confirmed.expiresAt;
       // Kept, the link's expiry is read again and sent as it is: this card's record may be stale (revoked, or its expiry
-      // changed, in another tab). One that ended isn't made again, and one that ends meanwhile is refused by the runtime
-      // as an expiry in the past, rather than made again with no expiry the owner didn't pick.
+      // changed, in another tab). One that ended isn't made again. One that ends after the read either has the runtime
+      // refuse its expiry as past, or is made again with that same expiry, already past: never with none.
       if (confirmed.keep) {
         const now = (await api.listShown(file.session_id)).find((item) => item.id === file.id);
         const live = now && !isPort(now) ? now.publication : undefined;
         if (!live || live.id !== confirmed.keep.id || !isLive(live)) {
+          endedHere = confirmed.keep.id;
+          if (live && isLive(live)) publishedHere = live;
           publishError = 'Its link ended meanwhile: publish it again to pick how long a new one lasts.';
           return;
         }
