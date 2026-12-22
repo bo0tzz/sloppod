@@ -819,7 +819,7 @@ impl ProposalKind for Publish {
                 .map(|t| t.with_timezone(&Utc)),
             _ => None,
         };
-        let (publication, updated) = self
+        let (publication, _) = self
             .publications
             .publish(&snapshot, expires_at, false)
             .await
