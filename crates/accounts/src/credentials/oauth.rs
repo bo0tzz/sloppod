@@ -526,6 +526,10 @@ impl Credentials {
             Ok(at) => at,
             Err(why) => return Ok(Access::Transient(why)),
         };
+        let rotated = issued
+            .refresh_token
+            .as_deref()
+            .is_some_and(|t| !t.is_empty() && t != refresh);
         let refreshed = Tokens {
             expires_at,
             access_token: issued.access_token,
@@ -557,6 +561,7 @@ impl Credentials {
             mark_signed_out(&self.db, id, &why).await?;
             return Ok(Access::Lapsed(why));
         }
+        tracing::info!(%owner, credential = %id, %rotated, expires_at = ?refreshed.expires_at, "refreshed an OAuth sign-in");
         // Kept all the same, for the refresh token it may have rotated.
         if refreshed.expires_at.is_some_and(|at| at <= Utc::now()) {
             return Ok(Access::Transient(

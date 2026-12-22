@@ -1842,6 +1842,7 @@ async fn sessions_that_could_make_room_are_the_quiet_idle_ones(db: PgPool) {
     let recent = make(SessionKind::Work, Phase::Idle, 1).await;
     let working = make(SessionKind::Work, Phase::Working, 60).await;
     let parked = make(SessionKind::Work, Phase::Parked, 60).await;
+    let utility = make(SessionKind::Utility, Phase::Idle, 120).await;
 
     let found = db::room_candidates(&db, Utc::now() - Duration::minutes(5))
         .await
@@ -1857,7 +1858,7 @@ async fn sessions_that_could_make_room_are_the_quiet_idle_ones(db: PgPool) {
     assert_eq!(kept_of(quiet), Some(false));
     assert_eq!(kept_of(kept), Some(true));
     assert_eq!(kept_of(reviewing), Some(false));
-    for other in [recent, working, parked] {
+    for other in [recent, working, parked, utility] {
         assert_eq!(kept_of(other), None);
     }
 }

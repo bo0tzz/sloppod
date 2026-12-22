@@ -252,6 +252,68 @@ pub fn is_refusal(error: &str) -> bool {
     !error.contains("sloppod:") && SAID.iter().any(|said| error.contains(said))
 }
 
+/// A provider's refusal: its status, and what its reply's body says ([`said`]). The status alone can't tell a revoked
+/// login from a reused or expired refresh token; the body can.
+pub async fn refusal(mut response: reqwest::Response) -> String {
+    // Enough for any error a provider means to say; a bigger body is cut, not buffered whole.
+    const READ: usize = 16 * 1024;
+    let status = response.status();
+    let mut body = Vec::new();
+    while body.len() < READ {
+        match response.chunk().await {
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk[..chunk.len().min(READ - body.len())]),
+            _ => break,
+        }
+    }
+    let body = String::from_utf8_lossy(&body);
+    match said(&body) {
+        Some(said) => format!("{status}: {said}"),
+        None => status.to_string(),
+    }
+}
+
+/// What a refusal's body says, short and on one line for logs and the reason the owner is shown: the error's code and
+/// message where it's JSON (OpenAI's `{"error": {"code", "message"}}`, OAuth's `error` and `error_description`,
+/// `detail`), otherwise the start of the body.
+fn said(body: &str) -> Option<String> {
+    const MOST: usize = 300;
+    let text = |v: &Value| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let said = match serde_json::from_str::<Value>(body) {
+        Ok(json) => {
+            let error = &json["error"];
+            let parts: Vec<String> = [
+                text(&error["code"]).or_else(|| text(&error["type"])),
+                text(&error["message"]),
+                text(error),
+                text(&json["error_description"]),
+                text(&json["detail"]).or_else(|| text(&json["message"])),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if parts.is_empty() {
+                body.to_owned()
+            } else {
+                parts.join(": ")
+            }
+        }
+        Err(_) => body.to_owned(),
+    };
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    if said.is_empty() {
+        return None;
+    }
+    Some(match said.char_indices().nth(MOST) {
+        Some((at, _)) => format!("{}…", &said[..at]),
+        None => said,
+    })
+}
+
 /// A credential request that can't be stored, with a reason for the user.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -601,6 +663,7 @@ impl Credentials {
                 new.kind
             ))));
         };
+        tracing::info!(%owner, credential = %row.id, kind = %row.kind, name = %row.name, "a credential was added");
         Ok(Ok(row))
     }
 
@@ -717,6 +780,7 @@ impl Credentials {
         if rejected(&row).is_some() {
             self.announce(&replaced, None);
         }
+        tracing::info!(%owner, credential = %id, kind = %replaced.kind, was_refused = rejected(&row).is_some(), "a credential was given a new secret");
         Ok(Some(Ok(replaced)))
     }
 
@@ -900,6 +964,7 @@ impl Credentials {
             return Ok(false);
         }
         self.github.lock().await.remove(&id);
+        tracing::info!(%owner, credential = %id, %kind, "a credential was deleted");
         Ok(true)
     }
 
@@ -1235,20 +1300,29 @@ impl Credentials {
             return Ok(Some(tokens));
         }
         *sent = Some(row.secret.clone());
+        let spent = tokens.refresh_token.clone();
         self.refresh_chatgpt_tokens(&mut tokens).await?;
         let sealed = self
             .vault
             .encrypt(serde_json::to_string(&tokens)?.as_bytes())?;
         // The old refresh token is spent now, so a login that isn't stored is lost until the user signs in again.
-        if let Err(e) = sqlx::query("update credentials set secret = $2 where id = $1")
+        let stored = match sqlx::query("update credentials set secret = $2 where id = $1")
             .bind(row.id)
             .bind(&sealed)
             .execute(&self.db)
             .await
         {
-            tracing::error!(owner = %row.owner, credential = %row.id, error = %e, "storing a refreshed ChatGPT login; it will need signing in again");
-            return Err(e.into());
+            Ok(stored) => stored,
+            Err(e) => {
+                tracing::error!(owner = %row.owner, credential = %row.id, error = %e, "storing a refreshed ChatGPT login; it will need signing in again");
+                return Err(e.into());
+            }
+        };
+        // Deleted while the refresh was out.
+        if stored.rows_affected() == 0 {
+            return Ok(None);
         }
+        tracing::info!(owner = %row.owner, credential = %row.id, rotated = tokens.refresh_token != spent, "refreshed a ChatGPT login");
         Ok(Some(tokens))
     }
 
@@ -1269,11 +1343,15 @@ impl Credentials {
         // The token endpoint refuses a refresh token that was revoked, used or expired with a 4xx (`invalid_grant`); anything
         // else (a 429, a 5xx) is passing, and the login still good.
         if status.is_client_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let refusal = refusal(response).await;
             anyhow::bail!(
-                "the ChatGPT login was refused when refreshing it ({status}); sign in again with `codex login` and replace the credential"
+                "the ChatGPT login was refused when refreshing it ({refusal}); sign in again with `codex login` and replace the credential"
             );
         }
         if !status.is_success() {
+            // The body is only logged: the error is matched as a refusal ([`is_refusal`]), and this one is passing.
+            let said = refusal(response).await;
+            tracing::warn!(reply = %said, "refreshing a ChatGPT login failed");
             anyhow::bail!("refreshing the ChatGPT login failed ({status}); try again later");
         }
         let refreshed: Value = response
@@ -1668,6 +1746,30 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_refusal_says_what_the_provider_said() {
+        assert_eq!(
+            said(r#"{"error": {"message": "Your refresh token has already been used to generate a new access token.", "type": "invalid_request_error", "code": "refresh_token_reused"}}"#).as_deref(),
+            Some("refresh_token_reused: Your refresh token has already been used to generate a new access token.")
+        );
+        assert_eq!(
+            said(r#"{"error": "invalid_grant", "error_description": "The refresh token was revoked"}"#).as_deref(),
+            Some("invalid_grant: The refresh token was revoked")
+        );
+        assert_eq!(
+            said(r#"{"detail": "Could not parse your authentication token."}"#).as_deref(),
+            Some("Could not parse your authentication token.")
+        );
+        assert_eq!(
+            said("<html>\n  <body>Unauthorized</body>\n</html>").as_deref(),
+            Some("<html> <body>Unauthorized</body> </html>")
+        );
+        assert_eq!(said("  \n"), None);
+        let long = said(&"x".repeat(1000)).unwrap();
+        assert_eq!(long.chars().count(), 301);
+        assert!(long.ends_with('…'));
+    }
 
     async fn credentials(db: PgPool) -> Credentials {
         let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
@@ -2294,6 +2396,12 @@ mod tests {
         let router = axum::Router::new().route(
             "/oauth/token",
             post(|axum::Json(body): axum::Json<Value>| async move {
+                if body["refresh_token"] == "busy" {
+                    return Err((
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        r#"{"error": {"code": "token_revoked"}}"#,
+                    ));
+                }
                 if body["refresh_token"] != "good" {
                     return Err((axum::http::StatusCode::BAD_REQUEST, "invalid_grant"));
                 }
@@ -2311,6 +2419,32 @@ mod tests {
     fn auth_json(account: &str, refresh: &str) -> String {
         json!({"tokens": {"access_token": "a", "refresh_token": refresh, "account_id": account}})
             .to_string()
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_token_endpoint_that_is_down_refuses_nothing_whatever_its_body_says(db: PgPool) {
+        let credentials = credentials(db)
+            .await
+            .with_chatgpt_token_url(chatgpt_token_endpoint().await);
+        let login = add(
+            &credentials,
+            "dev",
+            NewCredential {
+                kind: CHATGPT.into(),
+                name: "review".into(),
+                config: Default::default(),
+                secret: auth_json("acct-1", "spent"),
+            },
+        )
+        .await;
+        // A 503 is passing even with `token_revoked` in its body: the login is kept unchecked.
+        let kept = credentials
+            .replace_secret("dev", login.id, &auth_json("acct-1", "busy"), false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(kept.is_ok(), "{kept:?}");
+        assert!(rejected(&credentials.get("dev", login.id).await.unwrap().unwrap()).is_none());
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
@@ -2340,6 +2474,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        assert!(
+            matches!(&dead, Err(NotReplaced::Invalid(Invalid(why))) if why.contains("invalid_grant")),
+            "{dead:?}"
+        );
         assert!(
             matches!(dead, Err(NotReplaced::Invalid(Invalid(why))) if why.contains("ChatGPT refused"))
         );
