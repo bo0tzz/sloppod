@@ -1046,6 +1046,12 @@ async fn run(
             {
                 tracing::warn!(%session, error = ?e, "posting a session's item on the board");
             }
+            if result.is_ok()
+                && arguments["action"] == "edit_item"
+                && let Some(item) = arguments["item"].as_str().and_then(|i| i.parse().ok())
+            {
+                proposals::withdraw_stale_marks(state, item).await;
+            }
             result
         }
         crate::waits::WAIT_FOR | crate::waits::STOP_WAITING | crate::waits::LIST_WAITS => {
@@ -1549,7 +1555,7 @@ async fn add_unattended(
             ));
             Ok(format!(
                 "Done: {} (item {}). Proposal {} marks it unattended, with its description as written, once the user \
-                 approves it; changing the description before then makes the mark fail.",
+                 approves it; changing the description before then withdraws it, and you're told.",
                 added.line, added.item.id, proposal.id
             ))
         }

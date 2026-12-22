@@ -4986,6 +4986,25 @@ pub async fn undecided_proposals(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> 
     .map(readable_rows)
 }
 
+/// The undecided proposals of `kind` whose payload contains `contains` (`@>`), e.g. the marks of a work item.
+pub async fn undecided_proposals_containing(
+    db: &PgPool,
+    kind: &str,
+    contains: &Value,
+) -> sqlx::Result<Vec<ProposalRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {PROPOSAL_COLUMNS} from proposals p where status in ('pending', 'in_review', 'changes_requested') \
+         and kind = $1 and payload @> $2 \
+         and exists (select 1 from sessions s where s.id = p.session_id and s.deleted_at is null) \
+         order by created_at"
+    )))
+    .bind(kind)
+    .bind(contains)
+    .fetch_all(db)
+    .await
+    .map(readable_rows)
+}
+
 /// The proposal a review session reviews.
 pub async fn reviewed_proposal(db: &PgPool, session: Uuid) -> sqlx::Result<Option<ProposalRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
