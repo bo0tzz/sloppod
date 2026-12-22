@@ -160,29 +160,28 @@ impl GitHubPolicy {
     /// every repository it listed when it was added is granted with that token, in full (not a sub-session's grant
     /// limited to reading and pushing), and it listed them all, read within [`credentials::REACH_TRUSTED_FOR`]: the
     /// hourly read keeps it so, and one whose reads keep failing stops counting as narrow, as it may have been widened
-    /// on GitHub since.
-    async fn reaches_only_grants(&self, session: &SessionContext, repo: &str) -> bool {
-        let Some(credential) = session.repo_credential(repo) else {
-            return false;
-        };
-        let Ok(Some(row)) = self
+    /// on GitHub since. If it does, the client acting with that token, built from the same row the reach was read from, so
+    /// a token given a new secret meanwhile isn't the one attached on the old one's reach.
+    async fn narrow_token(&self, session: &SessionContext, repo: &str) -> Option<Arc<GitHubApp>> {
+        let credential = session.repo_credential(repo)?;
+        let row = self
             .credentials
             .github_user(&session.owner, credential)
             .await
-        else {
-            return false;
-        };
-        let Some(reach) = row.config["repositories"].as_array() else {
-            return false;
-        };
-        row.config["more_repositories"].as_bool() == Some(false)
+            .ok()??;
+        let reach = row.config["repositories"].as_array()?;
+        let narrow = row.config["more_repositories"].as_bool() == Some(false)
             && credentials::reach_read_at(&row)
                 > chrono::Utc::now() - credentials::REACH_TRUSTED_FOR
             && reach.iter().all(|reached| {
                 reached.as_str().is_some_and(|r| {
                     session.repo_credential(r) == Some(credential) && !session.repo_limited(r)
                 })
-            })
+            });
+        if !narrow {
+            return None;
+        }
+        self.credentials.github_user_client(&row).await.ok()
     }
 
     async fn git(
@@ -477,10 +476,15 @@ impl GitHubPolicy {
             named_repo(path).into_iter().collect()
         };
         let mut as_user = user_token_repo(session, &granted, &named);
+        let narrow = match as_user {
+            Some(repo) if graphql && !named.iter().any(|r| session.repo_limited(r)) => {
+                self.narrow_token(session, repo).await
+            }
+            _ => None,
+        };
         if let Some(repo) = as_user
             && graphql
-            && (named.iter().any(|r| session.repo_limited(r))
-                || !self.reaches_only_grants(session, repo).await)
+            && narrow.is_none()
         {
             tracing::info!(
                 session = %session.session_id,
@@ -491,7 +495,11 @@ impl GitHubPolicy {
             as_user = None;
         }
         if let Some(repo) = as_user {
-            return match self.acting_as(session, repo).await {
+            let acting = match narrow {
+                Some(client) => Ok(Some(client)),
+                None => self.acting_as(session, repo).await,
+            };
+            return match acting {
                 Ok(Some(client)) => {
                     let token = client.read_token(repo, &[]).await.map_err(err)?;
                     for repo in &named {

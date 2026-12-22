@@ -4138,6 +4138,7 @@ name = "sloppod-accounts"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "axum",
  "base64 0.23.1",
  "chrono",
  "reqwest",
