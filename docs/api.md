@@ -81,6 +81,7 @@ GET    /api/v1/sessions/{id}/highlights -> Highlight[]  what the agent highlight
 GET    /api/v1/sessions/{id}/shown -> (ShownFile | ShownPort)[]  the files and ports the agent showed with `show_user` (ADR 34), oldest first, retracted ones included; see Shown files
 GET    /api/v1/sessions/{id}/shown/{shown}[?download] -> the file's bytes  a shown PNG, JPEG, GIF or WebP inline, or any shown file with `?download`; see Shown files
 POST   /api/v1/sessions/{id}/shown/{shown}/publish {expires_at?} -> Publication  the owner publishes a shown file at a public link; see Published files
+POST   /api/v1/sessions/{id}/shown/{shown}/publish/{publication} -> Publication  the owner publishes it again only at that live link, keeping its expiry; see Published files
 GET    /api/v1/publications -> Publication[]  the owner's published files; see Published files
 DELETE /api/v1/publications/{id} -> 204  revokes a public link; see Published files
 GET    /api/v1/publications/snapshots/{id} -> the snapshot's bytes  a publish proposal's snapshot, for its owner; see Published files
@@ -2133,6 +2134,7 @@ The hourly `shown_copies` job also revokes expired publications and deletes the 
 GET    /api/v1/publications -> Publication[]  the owner's publications, live ones first, newest first
 DELETE /api/v1/publications/{id} -> 204  revokes it for good and deletes its snapshot
 POST   /api/v1/sessions/{id}/shown/{shown}/publish {expires_at?} -> Publication  the owner publishes a shown file as it is now, with no proposal; 400 when it's published as a site
+POST   /api/v1/sessions/{id}/shown/{shown}/publish/{publication} -> Publication  the same, again only at that link, with the expiry it has then; 409 once it isn't the file's live link, 400 when it's a site
 GET    /api/v1/publications/snapshots/{id} -> the entry page's bytes  for its owner, to review a proposal
 GET    /api/v1/publications/snapshots/{id}/files/{*path} -> the file's bytes  for its owner, as an attachment
 GET    /public/{token}/{*path} -> the file's bytes  without a user; HEAD too
@@ -2147,6 +2149,9 @@ Publication: {id, session_id, shown_id, name: string, url: string, content_type:
 `ShownFile` has `publication`, its live `Publication`, when it has one.
 Publishing a file that has a live link, by proposal or directly, keeps the link and replaces the snapshot behind it (`updated_at`), deleting the old one.
 It keeps the link's expiry too, unless `expires_at` gives a new one; there's no taking an expiry away.
+Publishing at `/publish/{publication}` updates only that link, while it's still the file's live one, with the expiry it has as it's updated: its row is locked and checked in the transaction that updates it, so once it's revoked, expired or replaced, the answer is 409 and no link is made or extended.
+It's a route of its own so that a release without it refuses it rather than taking it for publishing anew.
+The UI's "Publish again" with the expiry kept sends it, so another tab's revocation or new expiry between the card's read and the write wins.
 A publication is a site (`site`, with `files`) only while it serves the site snapshot this release recorded when it published it (`site_snapshot`), so an older release that publishes the entry page again, or approves a site's proposal, leaves the link serving the entry page alone.
 After a revocation, or once the link has expired (even before the hourly job revokes it), publishing makes a new link.
 Retracting the file (`retract_shown`, whose answer then says its public link is revoked too), and deleting or archiving its session, revoke its publication.

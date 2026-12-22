@@ -1529,6 +1529,12 @@ export const api = {
       `/sessions/${encodeURIComponent(session)}/shown/${encodeURIComponent(shown)}/publish`,
       expiresAt ? { expires_at: expiresAt } : {},
     ),
+  /** Publishes it again only at that link while it's live, with the expiry it has then: a 409 once it ended. */
+  republishShown: (session: string, shown: string, publication: string) =>
+    call<Publication>(
+      'POST',
+      `/sessions/${encodeURIComponent(session)}/shown/${encodeURIComponent(shown)}/publish/${encodeURIComponent(publication)}`,
+    ),
   listStandingApprovals: () => call<StandingApproval[]>('GET', '/standing-approvals'),
   createStandingApproval: (approval: NewStandingApproval) =>
     call<StandingApproval>('POST', '/standing-approvals', approval),

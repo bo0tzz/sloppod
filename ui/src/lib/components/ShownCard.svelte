@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Icon, ModalBody, modalManager } from '@immich/ui';
   import { mdiDownload, mdiEarth, mdiFileOutline, mdiImageOutline, mdiLanConnect, mdiOpenInApp } from '@mdi/js';
-  import { api, type Publication, type Shown } from '#lib/api.ts';
+  import { api, ApiError, type Publication, type Shown } from '#lib/api.ts';
   import { absoluteTime, bytes, clockTime } from '#lib/format.ts';
   import { clock, expiryText, isLive, publishedHere as published } from '#lib/publishing.svelte.ts';
   import { INLINE_TYPES, isPort, publicLink, shownUrl, type PaneTarget } from '#lib/shown.ts';
@@ -58,8 +58,15 @@
   /** What publishing from this card just made, and whether its link went to the clipboard by itself. */
   let justPublished = $state<{ id: string; link: string; copied: CopyState } | null>(null);
 
+  /** The shown file's live link as the runtime has it now. */
+  async function liveLink(session: string, id: string): Promise<Publication | undefined> {
+    const now = (await api.listShown(session)).find((item) => item.id === id);
+    return now && !isPort(now) ? now.publication : undefined;
+  }
+
   async function publish() {
     if (!file) return;
+    const { session_id: session, id: shownId } = file;
     const confirmed = await modalManager.show(PublishModal, { publication });
     if (!confirmed) return;
     publishing = true;
@@ -67,19 +74,21 @@
     justPublished = null;
     // Started now, in what's left of the click on Publish, for browsers that count that strictly.
     const copy = publishCopy.enabled ? startCopy() : null;
+    // Says the kept link ended, and takes the file's live link, if another, as the runtime has it now.
+    const ended = (keep: Publication, live: Publication | undefined) => {
+      copy?.give(null);
+      endedHere = keep.id;
+      if (live && isLive(live) && live.id !== keep.id) publishedHere = live;
+      publishError = 'Its link ended meanwhile: publish it again to pick how long a new one lasts.';
+    };
     try {
-      let expiresAt = confirmed.expiresAt;
-      // Kept, the link's expiry is read again and sent as it is: this card's record may be stale (revoked, or its expiry
-      // changed, in another tab). One that ended isn't made again. One that ends after the read either has the runtime
-      // refuse its expiry as past, or is made again with that same expiry, already past: never with none.
+      // Kept, the card reads the link again first, since its record may be stale (revoked, or its expiry changed, in
+      // another tab), and the runtime updates only that link, with the expiry it has as it's updated: one that ends
+      // after the read gets a 409, and no link is made or extended.
       if (confirmed.keep) {
-        const now = (await api.listShown(file.session_id)).find((item) => item.id === file.id);
-        const live = now && !isPort(now) ? now.publication : undefined;
+        const live = await liveLink(session, shownId);
         if (!live || live.id !== confirmed.keep.id || !isLive(live)) {
-          copy?.give(null);
-          endedHere = confirmed.keep.id;
-          if (live && isLive(live)) publishedHere = live;
-          publishError = 'Its link ended meanwhile: publish it again to pick how long a new one lasts.';
+          ended(confirmed.keep, live);
           return;
         }
         // Its expiry changed since the card loaded (another tab, an approved proposal): the owner confirms the new one.
@@ -89,9 +98,18 @@
           publishError = `Its link's expiry changed meanwhile: it ${expiryText(live.expires_at, Date.now()) ?? "doesn't expire"} now. Publish again to keep that, or pick another.`;
           return;
         }
-        expiresAt = live.expires_at;
       }
-      publishedHere = await api.publishShown(file.session_id, file.id, expiresAt);
+      try {
+        publishedHere = confirmed.keep
+          ? await api.republishShown(session, shownId, confirmed.keep.id)
+          : await api.publishShown(session, shownId, confirmed.expiresAt);
+      } catch (error) {
+        if (confirmed.keep && error instanceof ApiError && error.status === 409) {
+          ended(confirmed.keep, await liveLink(session, shownId).catch(() => undefined));
+          return;
+        }
+        throw error;
+      }
       published.publish(publishedHere.id, publishedHere);
       if (!publishedHere.url) {
         copy?.give(null);
