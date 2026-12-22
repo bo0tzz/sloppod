@@ -94,4 +94,5 @@ sloppod-provisions = { workspace = true, features = ["test-util"] }
 sloppod-state = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["test-util"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
+tower = { version = "0.5", features = ["util"] }
 wat.workspace = true
