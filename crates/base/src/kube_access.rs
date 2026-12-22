@@ -822,6 +822,19 @@ impl KubeAccess {
         if !(role_held && cluster_held) {
             return Some(false);
         }
+        // Sessions' own namespaces are never a `kube` grant's once they're offered (ADR 13, 2026-12-22), even one granted before.
+        let reserved = self.settings.own.is_some()
+            && params["namespaces"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|ns| {
+                    ns.as_str()
+                        .is_some_and(|ns| ns.starts_with(crate::namespaces::PREFIX))
+                });
+        if reserved {
+            return Some(false);
+        }
         let selected = self.selected.read().expect("selected lock");
         let mut held = Some(true);
         for ns in params["namespaces"].as_array().into_iter().flatten() {
@@ -1809,12 +1822,13 @@ mod tests {
             plain.grantable_namespaces().await.unwrap(),
             ["app", "sloppod-s-x"]
         );
-        assert!(
-            plain
-                .check(&json!({"level": "read", "namespaces": ["sloppod-s-x"]}))
-                .await
-                .is_ok()
-        );
+        let held = plain
+            .check(&json!({"level": "read", "namespaces": ["sloppod-s-x"]}))
+            .await
+            .unwrap()
+            .grant
+            .params;
+        assert!(!plain.changed(&held));
         let offered = crate::namespaces::Settings {
             cluster_role: "sloppod-namespace".into(),
             default: crate::namespaces::Quota::from_spec("cpu=2,memory=4Gi,storage=10Gi,pods=10")
@@ -1825,6 +1839,8 @@ mod tests {
             default_limit: json!({}),
         };
         let fenced = listed(Some(offered));
+        // A grant made before they were offered goes once they are.
+        assert!(fenced.changed(&held));
         assert_eq!(fenced.grantable_namespaces().await.unwrap(), ["app"]);
         assert!(
             fenced

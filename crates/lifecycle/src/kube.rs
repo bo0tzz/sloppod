@@ -384,6 +384,31 @@ async fn delete_namespace(state: &AppState, session: &str, name: &str) -> anyhow
     }
 }
 
+/// Starts deleting a session's own namespace as part of archiving it (ADR 13, 2026-12-22), under the archive's locks:
+/// one still terminating when the session wakes isn't kept but made again once it has gone. Its binding's record stays
+/// until the reconcile sees it gone.
+pub async fn release_namespace(state: &AppState, session: Uuid) -> anyhow::Result<()> {
+    if state.kube_access.settings.own.is_none() {
+        return Ok(());
+    }
+    let id = session.to_string();
+    let name = sloppod_base::namespaces::name(&id);
+    match delete_namespace(state, &id, &name).await {
+        Ok(()) => Ok(()),
+        // Deleting, not yet gone: enough for the archive.
+        Err(_) if namespace_terminating(state, &name).await? => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+async fn namespace_terminating(state: &AppState, name: &str) -> anyhow::Result<bool> {
+    use k8s_openapi::api::core::v1::Namespace;
+    Ok(Api::<Namespace>::all(state.kube.clone())
+        .get_opt(name)
+        .await?
+        .is_some_and(|ns| ns.metadata.deletion_timestamp.is_some()))
+}
+
 async fn ensure_service_account(state: &AppState, session: &str) -> anyhow::Result<()> {
     let api: Api<ServiceAccount> = Api::namespaced(state.kube.clone(), &state.config.namespace);
     let account = ServiceAccount {

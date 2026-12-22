@@ -641,10 +641,27 @@ async fn add_grant(
     };
     let defined = adoption.as_ref().map(|a| a.definition.clone());
     let mut replaces = false;
+    // A namespace grant is checked against the one held as read here, and changed only while that's still so.
+    let mut context = session.context();
+    let held_namespace = if capability == sloppod_contracts::capability::NAMESPACE {
+        let live = sloppod_db::kube::live_namespace_grant(&state.db, id).await?;
+        context
+            .grants
+            .retain(|g| g.capability != sloppod_contracts::capability::NAMESPACE);
+        if let Some((_, held)) = &live {
+            context.grants.push(sloppod_contracts::Grant::new(
+                sloppod_contracts::capability::NAMESPACE,
+                held.clone(),
+            ));
+        }
+        live
+    } else {
+        None
+    };
     let grant = match crate::grants::to_give(
         &state.db,
         &user,
-        &session.context(),
+        &context,
         capability,
         &body.params,
         defined,
@@ -721,10 +738,15 @@ async fn add_grant(
     } else if grant.capability == sloppod_contracts::capability::NAMESPACE {
         // Changed in place when it raises the one held, granted once otherwise: two at once can't make two.
         let done = if replaces {
-            match sloppod_db::kube::live_namespace_grant(&state.db, id).await? {
-                Some((held, _)) => {
+            match &held_namespace {
+                Some((held, params)) => {
                     sloppod_db::kube::replace_namespace_grant(
-                        &state.db, id, held, &grant, expires_at,
+                        &state.db,
+                        id,
+                        *held,
+                        &params["quota"],
+                        &grant,
+                        expires_at,
                     )
                     .await?
                 }
@@ -735,7 +757,7 @@ async fn add_grant(
         };
         if !done {
             return Err(ApiError::conflict(if replaces {
-                "the session's namespace grant is gone since; grant it again"
+                "the session's namespace grant was revoked or changed since; look again"
             } else {
                 "the session was granted a namespace meanwhile"
             }));

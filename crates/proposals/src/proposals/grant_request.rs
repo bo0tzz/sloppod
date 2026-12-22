@@ -686,6 +686,7 @@ impl ProposalKind for GrantRequest {
                     &self.db,
                     id,
                     held,
+                    &payload[HELD_QUOTA],
                     &giving.grant,
                     expires_at,
                 )
@@ -702,7 +703,7 @@ impl ProposalKind for GrantRequest {
                 return Err(Error::new(if payload[RAISES].is_null() {
                     "the session was granted a namespace meanwhile; it can ask again for the quota it needs now"
                 } else {
-                    "the namespace grant whose quota it was to change was revoked, ran out or changed meanwhile; it can ask again"
+                    "the namespace grant whose quota it was to change was revoked, ran out or had its quota changed meanwhile; it can ask again"
                 }));
             }
         } else if giving.raises {

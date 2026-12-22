@@ -736,6 +736,7 @@ The session asks for another quota with `request_grant`, and approving it change
 The namespace enforces PodSecurity `restricted`, so its pods run as non-root with seccomp `RuntimeDefault`, all capabilities dropped and no privilege escalation (a plain `kubectl run`, or an image that must start as root, is refused), and has a CiliumNetworkPolicy that lets in only its own pods and the session's pod, and lets its pods reach only each other and cluster DNS for in-cluster names: nothing outside it, the API server included.
 The session's level there, the chart's `<release>-namespace` ClusterRole, is `write`'s rules without NetworkPolicy or Ingress writes; it has no rights to quotas, LimitRanges or Cilium's policies.
 An admission policy refuses any Service there that isn't a plain `ClusterIP` one without `externalIPs`, so nothing in it asks a load balancer or ingress controller for outside exposure.
+Another refuses a pod whose probe or lifecycle hook names a `host`, which the node's kubelet would send past the namespace's policy.
 The namespace goes when the grant does (revoked or run out), when the session is archived or, after a deletion, purged; parking keeps it, with whatever runs in it.
 
 Making namespaces is cluster-wide, so the chart gives the runtime create, get, patch and delete on `namespaces`, writes to `resourcequotas`, `limitranges`, `ciliumnetworkpolicies` and `rolebindings` in any namespace, and `bind` on the namespace level's ClusterRole.

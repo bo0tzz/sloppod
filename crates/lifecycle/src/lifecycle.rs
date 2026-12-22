@@ -2009,6 +2009,7 @@ async fn archive(
                 quiet_since,
                 |session| async move {
                     egress.remove(&*state.enforcer).await?;
+                    crate::kube::release_namespace(state, id).await?;
                     remove_keys(state, &session).await
                 },
             )
@@ -2017,7 +2018,7 @@ async fn archive(
         .await?;
     if archived == Some(true) {
         state.events.emit(id, crate::events::archived());
-        // Its own namespace goes with its volume (ADR 13, 2026-12-22): the reconcile under its egress lock sees it archived.
+        // Its own namespace went with its volume (ADR 13, 2026-12-22): the reconcile forgets its binding once it's gone.
         reapply_egress(state, id);
         state.hub.broadcast_session(id).await;
     }
@@ -2072,6 +2073,7 @@ where
 
 /// What archiving removes besides the Sandbox and its volume: the egress policy and the keys.
 async fn release_archived(state: &AppState, session: db::SessionRow) -> anyhow::Result<()> {
+    crate::kube::release_namespace(state, session.id).await?;
     state
         .hub
         .remove_egress(session.id, &*state.enforcer)

@@ -248,22 +248,26 @@ pub async fn grant_namespace_once(
 
 /// Replaces the session's live `namespace` grant `held` with `grant`, another quota for the same namespace, expiry and
 /// all (ADR 13, 2026-12-22): the same row, so its binding stays. False if that grant is gone, e.g. revoked meanwhile,
-/// even if the session was granted a namespace again since.
+/// even if the session was granted a namespace again since, or
+/// if its quota is no longer `quota`, the one the change was asked against: a change made meanwhile isn't undone.
 pub async fn replace_namespace_grant(
     db: &PgPool,
     session: Uuid,
     held: Uuid,
+    quota: &serde_json::Value,
     grant: &sloppod_contracts::Grant,
     expires_at: Option<DateTime<Utc>>,
 ) -> sqlx::Result<bool> {
     Ok(sqlx::query(
         "update session_grants set params = $3, expires_at = $4 \
-         where id = $2 and session_id = $1 and capability = 'namespace' and (expires_at is null or expires_at > now())",
+         where id = $2 and session_id = $1 and capability = 'namespace' and params->'quota' = $5 \
+         and (expires_at is null or expires_at > now())",
     )
     .bind(session)
     .bind(held)
     .bind(&grant.params)
     .bind(expires_at)
+    .bind(quota)
     .execute(db)
     .await?
     .rows_affected()
@@ -365,7 +369,7 @@ mod tests {
             json!({"namespace": "sloppod-s-x", "quota": {"pods": "8"}, "own": true}),
         );
         assert!(
-            replace_namespace_grant(&db, id, grant, &more, None)
+            replace_namespace_grant(&db, id, grant, &first.params["quota"], &more, None)
                 .await
                 .unwrap()
         );
@@ -375,10 +379,16 @@ mod tests {
             (live[0].id, &live[0].params["quota"]["pods"]),
             (grant, &json!("8"))
         );
+        // Asked against the quota it had before, a change is refused: it would undo the one made since.
+        assert!(
+            !replace_namespace_grant(&db, id, grant, &first.params["quota"], &first, None)
+                .await
+                .unwrap()
+        );
         // Another session holds none to change.
         let other = session(&db).await;
         assert!(
-            !replace_namespace_grant(&db, other, grant, &more, None)
+            !replace_namespace_grant(&db, other, grant, &first.params["quota"], &more, None)
                 .await
                 .unwrap()
         );
