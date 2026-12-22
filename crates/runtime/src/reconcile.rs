@@ -481,6 +481,7 @@ mod tests {
                         kube: false,
                         kube_epoch: String::new(),
                         web_read: false,
+                        workload_namespace: None,
                     })
                 })
                 .await

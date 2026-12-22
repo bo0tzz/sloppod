@@ -41,7 +41,7 @@ pub fn desired(
             );
             continue;
         }
-        if !access.as_approved(&grant.params) {
+        if !kube_access::holds(access, &grant.params) {
             continue;
         }
         let role = grant.params["cluster_role"]
@@ -80,6 +80,8 @@ pub struct Reconciled {
     /// Grants it held that no longer stand as approved (their level's rules or scope changed), revoked here, for its
     /// agent and UIs to be told once its egress lock is let go.
     pub revoked: Vec<sloppod_contracts::Grant>,
+    /// The session's own namespace, made and fenced, where it holds one (ADR 13, 2026-12-22): its pod may reach it.
+    pub workload_namespace: Option<String>,
 }
 
 impl Reconciled {
@@ -91,6 +93,7 @@ impl Reconciled {
             cut: false,
             epoch: String::new(),
             revoked: Vec::new(),
+            workload_namespace: None,
         }
     }
 }
@@ -150,21 +153,36 @@ pub async fn reconcile(
 ) -> anyhow::Result<Reconciled> {
     // Turned off, the chart takes back what the runtime would change RBAC with, so it leaves what's there to the
     // operator (docs/deploy.md): with no kube listener, nothing reaches the API through it.
-    if !state.kube_access.settings.enabled() {
+    if !state.kube_access.settings.active() {
         return Ok(Reconciled {
             live: false,
             cut: false,
             epoch: String::new(),
             revoked: Vec::new(),
+            workload_namespace: None,
         });
     }
     let id_text = id.to_string();
     let grants = match session {
-        Some(session) if session.deleted_at.is_none() => {
-            records::live_grants(&state.db, id).await?
+        Some(session) => {
+            let grants = records::live_grants(&state.db, id).await?;
+            // Its own namespace outlives a deletion until the purge, so a session restored meanwhile has it back, and
+            // goes with archiving, as its volume does (ADR 13, 2026-12-22). Other access goes as it's deleted.
+            let archived = session.archived_at.is_some() || session.archive_started_at.is_some();
+            let purging = session.deleted_at.is_some()
+                && grants.iter().any(|g| kube_access::own(&g.params))
+                && records::purging(&state.db, id).await?;
+            grants
+                .into_iter()
+                .filter(|g| match kube_access::own(&g.params) {
+                    true => !archived && !purging,
+                    false => session.deleted_at.is_none(),
+                })
+                .collect()
         }
-        _ => Vec::new(),
+        None => Vec::new(),
     };
+
     // A grant whose level's rules or scope are known to have changed is revoked rather than left suspended, so putting
     // them back doesn't bring it back without another approval (ADR 2).
     let mut revoked = Vec::new();
@@ -188,6 +206,7 @@ pub async fn reconcile(
             cut: false,
             epoch: String::new(),
             revoked,
+            workload_namespace: None,
         });
     }
     let stale: Vec<&KubeBinding> = recorded
@@ -207,6 +226,15 @@ pub async fn reconcile(
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         for binding in &stale {
             delete_binding(state, binding).await?;
+        }
+        // A namespace of the session's own goes once no binding wanted is in it, before its binding's record, which is
+        // what says it's there, so a deletion that fails is tried again.
+        for binding in &stale {
+            if is_own_namespace(&binding.namespace)
+                && !wanted.iter().any(|(w, _)| w.namespace == binding.namespace)
+            {
+                delete_namespace(state, &id_text, &binding.namespace).await?;
+            }
         }
         if wanted.is_empty() {
             // Before its last binding's record goes, so a failure here is tried again.
@@ -229,6 +257,15 @@ pub async fn reconcile(
             records::record_binding(&state.db, id, binding).await?;
         }
     }
+    // The session's own namespace, made and fenced before it's bound, with its quota as the grant has it now: a quota
+    // changed in place is applied here, and nothing else moves.
+    let mut workload_namespace = None;
+    for grant in grants
+        .iter()
+        .filter(|g| kube_access::own(&g.params) && wanted.iter().any(|(b, _)| b.grant_id == g.id))
+    {
+        workload_namespace = Some(ensure_namespace(state, &id_text, &grant.params).await?);
+    }
     if !wanted.is_empty() {
         ensure_service_account(state, &id_text).await?;
     }
@@ -241,6 +278,7 @@ pub async fn reconcile(
         cut,
         epoch: records::listener(&state.db, id).await?.to_string(),
         revoked,
+        workload_namespace,
     })
 }
 
@@ -248,6 +286,127 @@ pub async fn reconcile(
 pub async fn finish(state: &AppState, id: Uuid) -> anyhow::Result<()> {
     records::end_teardown(&state.db, id).await?;
     Ok(())
+}
+
+/// Whether a binding's namespace is one the runtime made for a session (ADR 13, 2026-12-22).
+fn is_own_namespace(namespace: &str) -> bool {
+    namespace.starts_with(sloppod_base::namespaces::PREFIX)
+}
+
+/// Makes the session's own namespace as its grant `params` call for, or brings it in line: the namespace with its
+/// PodSecurity labels, its quota, its LimitRange and its network policy, each applied whole. Says its name.
+async fn ensure_namespace(
+    state: &AppState,
+    session: &str,
+    params: &serde_json::Value,
+) -> anyhow::Result<String> {
+    use k8s_openapi::api::core::v1::{LimitRange, Namespace, ResourceQuota};
+    use kube::api::{Patch, PatchParams};
+    use sloppod_base::namespaces;
+
+    let settings = state
+        .kube_access
+        .settings
+        .own
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("namespaces of sessions' own aren't offered"))?;
+    let quota = namespaces::quota(params)
+        .ok_or_else(|| anyhow::anyhow!("the namespace grant's quota can't be read"))?;
+    let name = namespaces::name(session);
+    let apply = PatchParams::apply("sloppod").force();
+    let made = Api::<Namespace>::all(state.kube.clone())
+        .patch(
+            &name,
+            &apply,
+            &Patch::Apply(&namespaces::namespace_object(session)),
+        )
+        .await?;
+    // One still going from an earlier grant or an archive is made again once it has gone: tried again till then.
+    if made.metadata.deletion_timestamp.is_some() {
+        anyhow::bail!("namespace {name} is still being deleted; it is made again once it has gone");
+    }
+    Api::<ResourceQuota>::namespaced(state.kube.clone(), &name)
+        .patch(
+            "sloppod",
+            &apply,
+            &Patch::Apply(&namespaces::quota_object(session, &quota)),
+        )
+        .await?;
+    Api::<LimitRange>::namespaced(state.kube.clone(), &name)
+        .patch(
+            "sloppod",
+            &apply,
+            &Patch::Apply(&namespaces::limit_range_object(session, settings)),
+        )
+        .await?;
+    state
+        .enforcer
+        .fence_namespace(&name, &sloppod_base::pods::pod_labels(session))
+        .await
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    Ok(name)
+}
+
+/// Deletes a session's own namespace, and with it everything in it, and says it's gone only once it is: a namespace
+/// still terminating is an error, so its binding's record stays and the deletion is tried again. Only the namespace
+/// named for this session, labelled as its own, is deleted; anything else in a binding's place is left alone.
+async fn delete_namespace(state: &AppState, session: &str, name: &str) -> anyhow::Result<()> {
+    use k8s_openapi::api::core::v1::Namespace;
+    use sloppod_base::namespaces;
+    if state.kube_access.settings.own.is_none() || name != namespaces::name(session) {
+        tracing::warn!(
+            session,
+            namespace = name,
+            "not deleting a namespace that isn't the session's own"
+        );
+        return Ok(());
+    }
+    let api = Api::<Namespace>::all(state.kube.clone());
+    let Some(found) = api.get_opt(name).await? else {
+        return Ok(());
+    };
+    let labels = found.metadata.labels.unwrap_or_default();
+    if labels.get(namespaces::SESSION_LABEL).map(String::as_str) != Some(session) {
+        tracing::warn!(
+            session,
+            namespace = name,
+            "not deleting a namespace that isn't labelled as the session's"
+        );
+        return Ok(());
+    }
+    if found.metadata.deletion_timestamp.is_none() {
+        tracing::info!(namespace = name, "deleting a session's own namespace");
+        gone(api.delete(name, &DeleteParams::default()).await)?;
+    }
+    match api.get_opt(name).await? {
+        None => Ok(()),
+        Some(_) => anyhow::bail!("namespace {name} is still being deleted"),
+    }
+}
+
+/// Starts deleting a session's own namespace as part of archiving it (ADR 13, 2026-12-22), under the archive's locks:
+/// one still terminating when the session wakes isn't kept but made again once it has gone. Its binding's record stays
+/// until the reconcile sees it gone.
+pub async fn release_namespace(state: &AppState, session: Uuid) -> anyhow::Result<()> {
+    if state.kube_access.settings.own.is_none() {
+        return Ok(());
+    }
+    let id = session.to_string();
+    let name = sloppod_base::namespaces::name(&id);
+    match delete_namespace(state, &id, &name).await {
+        Ok(()) => Ok(()),
+        // Deleting, not yet gone: enough for the archive.
+        Err(_) if namespace_terminating(state, &name).await? => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+async fn namespace_terminating(state: &AppState, name: &str) -> anyhow::Result<bool> {
+    use k8s_openapi::api::core::v1::Namespace;
+    Ok(Api::<Namespace>::all(state.kube.clone())
+        .get_opt(name)
+        .await?
+        .is_some_and(|ns| ns.metadata.deletion_timestamp.is_some()))
 }
 
 async fn ensure_service_account(state: &AppState, session: &str) -> anyhow::Result<()> {
@@ -376,7 +535,7 @@ pub fn follow_levels(state: &AppState) {
 /// Where `~/.kube/config` points the session's kubectl on a deployment that offers `kube`: the API server by the name
 /// the kube listener's certificate covers, in the first namespace of its grants.
 pub async fn config_for(state: &AppState, id: Uuid) -> Option<sloppod_protocol::link::KubeConfig> {
-    if !state.kube_access.settings.enabled() {
+    if !state.kube_access.settings.active() {
         return None;
     }
     let grants = match records::live_grants(&state.db, id).await {
@@ -393,8 +552,11 @@ pub async fn config_for(state: &AppState, id: Uuid) -> Option<sloppod_protocol::
             "https://kubernetes.default.svc.{}",
             state.config.cluster_domain
         ),
+        // Its own namespace first, where it holds one (ADR 13, 2026-12-22).
         namespace: grants
-            .first()
+            .iter()
+            .find(|g| kube_access::own(&g.params))
+            .or(grants.first())
             .and_then(|first| kube_access::bound_in(&first.params))
             .and_then(|ns| ns.into_iter().next()),
         live: !grants.is_empty(),
