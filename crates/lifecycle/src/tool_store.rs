@@ -12,8 +12,8 @@ use sloppod_base::locks::Locks;
 use sloppod_contracts::PlacementBackend;
 use sloppod_github::GitHubApp;
 use sloppod_protocol::tool_store::{
-    self, ANSWER_PREFIX, BACKENDS, InstallJob, InstallRequest, RUST, Refusal, ToolOutcome,
-    ToolResult, Wanted,
+    self, ANSWER_PREFIX, BACKENDS, InstallJob, InstallRequest, LockEntry, RUST, Refusal,
+    ToolOutcome, ToolResult, Wanted,
 };
 use sqlx::PgPool;
 
@@ -458,15 +458,15 @@ pub const RENEW_AHEAD: Duration = Duration::from_secs(3 * 60 * 60);
 async fn record_requests(db: &PgPool, owner: &str, job: &InstallJob) -> sqlx::Result<()> {
     for wanted in &job.tools {
         sqlx::query(
-            "insert into tool_store_requests (backend, version, platform, wanted, owner, requested_at)
+            "insert into tool_store_requests (backend, version, platform, tool, owner, requested_at)
              values ($1, $2, $3, $4, $5, now())
              on conflict (backend, version, platform)
-             do update set wanted = excluded.wanted, owner = excluded.owner, requested_at = now()",
+             do update set tool = excluded.tool, owner = excluded.owner, requested_at = now()",
         )
         .bind(&wanted.entry.backend)
         .bind(&wanted.entry.version)
         .bind(&job.platform)
-        .bind(sqlx::types::Json(wanted))
+        .bind(&wanted.tool)
         .bind(owner)
         .execute(db)
         .await?;
@@ -474,7 +474,8 @@ async fn record_requests(db: &PgPool, owner: &str, job: &InstallJob) -> sqlx::Re
     Ok(())
 }
 
-/// A tool asked of the store lately.
+/// A tool asked of the store lately: its name, backend and version (the entry has nothing else; a renewal goes by the
+/// kept lock's own entry), and who asked last.
 #[derive(Debug, Clone)]
 pub struct Request {
     pub platform: String,
@@ -497,16 +498,27 @@ pub async fn recent_requests(db: &PgPool) -> sqlx::Result<Vec<Request>> {
     .bind(RENEW_WHILE.as_secs_f64())
     .execute(db)
     .await?;
-    let rows: Vec<(String, sqlx::types::Json<Wanted>, String)> = sqlx::query_as(
-        "select platform, wanted, owner from tool_store_requests order by requested_at desc",
+    let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        "select platform, tool, backend, version, owner from tool_store_requests order by requested_at desc",
     )
     .fetch_all(db)
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(platform, wanted, owner)| Request {
+        .map(|(platform, tool, backend, version, owner)| Request {
             platform,
-            wanted: wanted.0,
+            wanted: Wanted {
+                tool,
+                entry: LockEntry {
+                    backend,
+                    version,
+                    url: None,
+                    checksum: None,
+                    signer: None,
+                    repository_id: None,
+                    options: None,
+                },
+            },
             owner,
         })
         .collect())
