@@ -1037,6 +1037,32 @@ pub async fn running_in_tree(db: &PgPool, session: Uuid) -> sqlx::Result<i64> {
 
 pub async fn insert_session(db: &PgPool, new: NewSessionRow<'_>) -> sqlx::Result<SessionRow> {
     let mut tx = db.begin().await?;
+    let id = new.id;
+    insert_session_in(&mut tx, new).await?;
+    tx.commit().await?;
+    Ok(get_session(db, id).await?.expect("session just inserted"))
+}
+
+/// [`insert_session`] for a proposal's reviewer, made its reviewer in the same transaction: unlinked for a moment, a
+/// review session looks done to [`idle_review_sessions`], and a replica sweeping kept reviewers then would retire it
+/// before it was ever placed.
+pub async fn insert_review_session(
+    db: &PgPool,
+    new: NewSessionRow<'_>,
+    proposal: Uuid,
+) -> sqlx::Result<SessionRow> {
+    let mut tx = db.begin().await?;
+    let id = new.id;
+    insert_session_in(&mut tx, new).await?;
+    set_review_session(&mut *tx, proposal, id).await?;
+    tx.commit().await?;
+    Ok(get_session(db, id).await?.expect("session just inserted"))
+}
+
+async fn insert_session_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    new: NewSessionRow<'_>,
+) -> sqlx::Result<()> {
     sqlx::query(
         "insert into sessions (id, owner, title, custom_title, pending_prompt, model, repo, agent, kind, review) \
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
@@ -1051,15 +1077,12 @@ pub async fn insert_session(db: &PgPool, new: NewSessionRow<'_>) -> sqlx::Result
     .bind(new.agent)
     .bind(new.kind.as_str())
     .bind(new.review.as_str())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     for grant in new.grants {
-        insert_grant(&mut *tx, new.id, grant, grant.expires_at.as_deref()).await?;
+        insert_grant(&mut **tx, new.id, grant, grant.expires_at.as_deref()).await?;
     }
-    tx.commit().await?;
-    Ok(get_session(db, new.id)
-        .await?
-        .expect("session just inserted"))
+    Ok(())
 }
 
 pub async fn list_sessions(db: &PgPool, owner: &str) -> sqlx::Result<Vec<SessionRow>> {
@@ -4462,7 +4485,11 @@ pub async fn idle_review_sessions(db: &PgPool, since: DateTime<Utc>) -> sqlx::Re
     .await
 }
 
-pub async fn set_review_session(db: &PgPool, proposal: Uuid, session: Uuid) -> sqlx::Result<()> {
+pub async fn set_review_session(
+    db: impl sqlx::PgExecutor<'_>,
+    proposal: Uuid,
+    session: Uuid,
+) -> sqlx::Result<()> {
     sqlx::query("update proposals set review_session_id = $2 where id = $1")
         .bind(proposal)
         .bind(session)
