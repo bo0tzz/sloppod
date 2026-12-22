@@ -202,26 +202,34 @@ pub async fn poll(state: &AppState, lease: &sloppod_db::jobs::Lease) -> bool {
 }
 
 /// Reads the prices of a session's endpoint model (`model`, its id) with the session's key and keeps them; with
-/// `missing`, only if none are kept. Errors are logged: an endpoint without model info just leaves its models unpriced.
+/// `missing`, only if none are kept, checked before finding the key. Errors are logged: an endpoint without model info
+/// just leaves its models unpriced.
 async fn read_prices(state: &AppState, session: &SessionContext, model: &str, missing: bool) {
     let Some(endpoint) = crate::endpoint::EndpointModel::parse(model) else {
         return;
     };
+    if missing
+        && crate::prices::priced(&state.db, model)
+            .await
+            .unwrap_or(false)
+    {
+        return;
+    }
     let target = match state.providers.target(session).await {
         Ok(Some(target)) => target,
         _ => return,
     };
-    let (db, reach) = (&state.db, &state.inference_reach);
-    let read = if missing {
-        crate::prices::record_missing(db, reach, &target, model, &endpoint.model).await
-    } else {
-        crate::prices::record(db, reach, &target, model, &endpoint.model)
-            .await
-            .map(Some)
-    };
-    match read {
-        Ok(Some(true) | None) => {}
-        Ok(Some(false)) => {
+    match crate::prices::record(
+        &state.db,
+        &state.inference_reach,
+        &target,
+        model,
+        &endpoint.model,
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
             tracing::debug!(%model, "an endpoint model's info has no prices");
         }
         Err(e) => {

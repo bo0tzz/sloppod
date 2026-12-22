@@ -72,27 +72,17 @@ pub async fn record(
     Ok(true)
 }
 
-/// [`record`], unless the model has an input and an output price kept already. A session that starts and stops, or
-/// moves to another model, between two spend polls would otherwise leave its model unpriced, so its endpoint's first
-/// use and its key's release read the prices with this. Says whether it read them (`None`: they were kept).
-pub async fn record_missing(
-    db: &PgPool,
-    reach: &crate::proxy::Reach,
-    target: &ModelTarget,
-    id: &str,
-    model: &str,
-) -> anyhow::Result<Option<bool>> {
-    let kept: bool = sqlx::query_scalar(
+/// Whether a model has an input and an output price kept. A session that starts and stops, or moves to another model,
+/// between two spend polls would otherwise leave its model unpriced, so its endpoint's first use and its key's release
+/// read the prices of a model that isn't.
+pub async fn priced(db: &PgPool, id: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
         "select exists (select 1 from endpoint_prices where model = $1 \
            and input is not null and output is not null)",
     )
     .bind(id)
     .fetch_one(db)
-    .await?;
-    if kept {
-        return Ok(None);
-    }
-    Ok(Some(record(db, reach, target, id, model).await?))
+    .await
 }
 
 /// Keeps a model's prices as read at `at`.
@@ -186,65 +176,22 @@ mod tests {
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
-    async fn a_models_missing_prices_are_read_once(db: PgPool) {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let asked = Arc::new(AtomicUsize::new(0));
-        let counter = asked.clone();
-        let app = axum::Router::new().route(
-            "/v1/model/info",
-            axum::routing::get(move || {
-                counter.fetch_add(1, Ordering::SeqCst);
-                async {
-                    axum::Json(json!({"data": [{"model_name": "glm-5.2", "model_info": {
-                        "input_cost_per_token": 6e-7, "output_cost_per_token": 2.2e-6}}]}))
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let reach = crate::proxy::Reach::local(std::time::Duration::from_secs(5));
-        let target = ModelTarget {
-            base_url,
-            key: "sk-session".into(),
-            key_id: "litellm:k".into(),
-            shared: None,
-        };
+    async fn a_model_is_priced_once_it_has_an_input_and_an_output_price(db: PgPool) {
         let id = "endpoint:litellm/ai/main:glm-5.2";
-        assert_eq!(
-            record_missing(&db, &reach, &target, id, "glm-5.2")
-                .await
-                .unwrap(),
-            Some(true)
-        );
-        let priced = Prices {
+        assert!(!priced(&db, id).await.unwrap());
+        let input_only = Prices {
+            input: Some(6e-7),
+            ..Default::default()
+        };
+        store(&db, id, &input_only, Utc::now()).await.unwrap();
+        assert!(!priced(&db, id).await.unwrap());
+        let both = Prices {
             input: Some(6e-7),
             output: Some(2.2e-6),
             ..Default::default()
         };
-        assert_eq!(all(&db).await.unwrap(), vec![(id.to_owned(), priced)]);
-        // Kept now: not read again until a poll does.
-        assert_eq!(
-            record_missing(&db, &reach, &target, id, "glm-5.2")
-                .await
-                .unwrap(),
-            None
-        );
-        assert_eq!(asked.load(Ordering::SeqCst), 1);
-        // One its endpoint published without prices is read again.
-        let free = "endpoint:litellm/ai/main:free";
-        store(&db, free, &Prices::default(), Utc::now())
-            .await
-            .unwrap();
-        assert_eq!(
-            record_missing(&db, &reach, &target, free, "free")
-                .await
-                .unwrap(),
-            Some(false)
-        );
-        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        store(&db, id, &both, Utc::now()).await.unwrap();
+        assert!(priced(&db, id).await.unwrap());
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]

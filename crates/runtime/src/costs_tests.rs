@@ -713,4 +713,23 @@ async fn a_session_with_endpoint_cost_and_no_tokens_there_leaves_its_item_uncost
         actual.is_some_and(|a| (a - expected).abs() < 1e-9),
         "{actual:?}"
     );
+
+    // Woken since: it keeps the cost settled from its tokens, kept apart from what the release before settles.
+    sqlx::query("update work_item_costs set settled_usd = 99.0 where item_id = $1")
+        .bind(whole_item)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("update sessions set active_at = $2 where id = $1")
+        .bind(whole)
+        .bind(at(300))
+        .execute(&db)
+        .await
+        .unwrap();
+    let costs = crate::work::costs::load(&db, graph).await.unwrap();
+    let actual = costs.actual(whole_item);
+    assert!(
+        actual.is_some_and(|a| (a - expected).abs() < 1e-9),
+        "{actual:?}"
+    );
 }

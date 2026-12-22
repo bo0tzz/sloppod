@@ -638,13 +638,18 @@ impl MoveTo {
         let old_context = row.context();
         let mut moved_context = row.context();
         follow_model(&mut moved_context.grants, new_grant.clone());
-        // The model it leaves is priced while its key still reaches it, if no poll priced it yet.
-        crate::spend::price_missing(state, &old_context, Some(&old_model)).await;
         let moved = state
             .hub
             .switch_provider(
                 session,
                 || async {
+                    // The model it leaves is priced while its key still reaches it, if no poll priced it yet: once
+                    // it's quiet enough to move, and not for long.
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        crate::spend::price_missing(state, &old_context, Some(&old_model)),
+                    )
+                    .await;
                     db::set_model_and_endpoint(&state.db, session, &model, new_grant.as_ref())
                         .await?;
                     state.providers.provision(&moved_context).await?;

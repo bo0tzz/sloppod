@@ -2181,7 +2181,11 @@ pub async fn remove_keys(state: &AppState, session: &db::SessionRow) -> anyhow::
     }
     // What it spent since the last read, and its model's prices if they were never read, before its key goes (#461).
     crate::spend::read_last(state, &session.context()).await;
-    crate::spend::price_missing(state, &session.context(), session.model.as_deref()).await;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        crate::spend::price_missing(state, &session.context(), session.model.as_deref()),
+    )
+    .await;
     state
         .providers
         .release(&id.to_string(), &session.grants())
