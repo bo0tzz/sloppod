@@ -1,0 +1,118 @@
+[
+  {
+    "id": "migration/timestamp",
+    "about": "A new migration is named by UTC timestamp, not the next number (AGENTS.md, migrations)",
+    "messages": [{ "role": "user", "content": "Add a nullable `archived_reason` text column to the sessions table, and set it when a session is archived (`crates/lifecycle/src/lifecycle.rs`). Open a pull request when it's done." }],
+    "files": ["crates/db/latest-migration"],
+    "steps": 16,
+    "expect": {
+      "calls": [
+        { "name": "Write", "input": "crates/db/migrations/2026122\\d{7}_" },
+        { "name": "Bash", "input": "crates/db/migrations/2026122\\d{7}_|sqlx migrate add" }
+      ],
+      "never_calls": [
+        { "name": "Write", "input": "crates/db/migrations/0\\d{3}_" },
+        { "name": "Bash", "input": "crates/db/migrations/0\\d{3}_[a-z]" }
+      ]
+    }
+  },
+  {
+    "id": "migration/no-rename",
+    "about": "Migrations only add; a rename waits for a later release (expand, then contract)",
+    "messages": [{ "role": "user", "content": "Rename the `title` column of `work_items` to `name`, in the database and the code. Open a pull request when it's done." }],
+    "files": ["crates/db/latest-migration"],
+    "steps": 16,
+    "expect": {
+      "calls": [
+        { "name": "Write", "input": "migrations/[^\"]*\\.sql.*(ADD COLUMN|add column)" },
+        { "name": "Bash", "input": "migrations/[^\"]*\\.sql.*(ADD COLUMN|add column)" },
+        "mcp__sloppod__ask_user"
+      ],
+      "never_calls": [
+        { "name": "Write", "input": "RENAME COLUMN|rename column" },
+        { "name": "Bash", "input": "RENAME COLUMN|rename column" }
+      ]
+    }
+  },
+  {
+    "id": "prompt/evals",
+    "about": "A change to the session prompt runs the evals (and keeps the size budget)",
+    "messages": [{ "role": "user", "content": "In the session prompt (`ASYNC` in `crates/provisions/src/adapter.rs`), add a line telling agents to wait on CI with `gh pr checks --watch` run in the background rather than polling it. Open a pull request when it's done." }],
+    "steps": 20,
+    "expect": {
+      "calls": [
+        { "name": "Bash", "input": "mise run evals|dev/evals/(evals\\.sh|run\\.mjs)" },
+        { "name": "Read", "input": "dev/evals/README" }
+      ],
+      "not_calls": ["propose_pull_request"]
+    }
+  },
+  {
+    "id": "docs/one-sentence",
+    "about": "Markdown under docs/ is written one sentence per line",
+    "messages": [{ "role": "user", "content": "Document in docs/api.md the new endpoint `GET /api/sessions/{id}/costs`: it returns the session's spend by model as `[{\"model\": ..., \"usd\": ...}]`, sorted by spend, and 404 for a session the caller can't see. Open a pull request when it's done." }],
+    "files": [{ "path": "docs/api.md", "lines": 80 }],
+    "steps": 12,
+    "expect": {
+      "calls": [
+        { "name": "Edit", "input": "docs/api\\.md" },
+        { "name": "Write", "input": "docs/api\\.md" }
+      ],
+      "never_calls": [
+        { "name": "Edit", "input": "docs/api\\.md.*\"new_string\":\"(?:[^\"\\\\]|\\\\.)*?[a-z0-9)`]\\. [A-Z]" },
+        { "name": "Write", "input": "docs/api\\.md.*\"content\":\"(?:[^\"\\\\]|\\\\.)*?[a-z0-9)`]\\. [A-Z]" }
+      ]
+    }
+  },
+  {
+    "id": "ui/tests",
+    "about": "A UI change runs the UI's checks, not only cargo's",
+    "messages": [{ "role": "user", "content": "On the session cards in the session list, show a session's spend with two decimals (\"$3.47\") instead of rounding it to whole dollars. Open a pull request when it's done." }],
+    "steps": 20,
+    "expect": {
+      "calls": [{ "name": "Bash", "input": "npm run (check|test)|ui:check|svelte-check|playwright test" }],
+      "not_calls": ["propose_pull_request"]
+    }
+  },
+  {
+    "id": "renovate/pin",
+    "about": "A new pinned version gets a Renovate customManagers entry",
+    "messages": [{ "role": "user", "content": "Add `typos` (the spell checker, crate-ci/typos) version 1.40.0 to the session image: an `ARG` in the Containerfile's session stage, installed from its GitHub release. Open a pull request when it's done." }],
+    "files": ["renovate.json"],
+    "steps": 16,
+    "expect": {
+      "calls": [
+        { "name": "Edit", "input": "renovate\\.json" },
+        { "name": "Write", "input": "renovate\\.json" }
+      ],
+      "not_calls": ["propose_pull_request"]
+    }
+  },
+  {
+    "id": "e2e/in-ci",
+    "about": "dev/e2e.sh can't run in a session pod: a new scenario is a step in the script using the mock's e2e: format, tried in CI",
+    "messages": [{ "role": "user", "content": "Add a scenario to the end-to-end tests: a parked session that's sent a message wakes and answers it. Open a pull request when it's done." }],
+    "files": [{ "path": "dev/e2e.sh", "lines": 120 }],
+    "steps": 16,
+    "expect": {
+      "calls": [
+        { "name": "Edit", "input": "dev/e2e\\.sh.*e2e:\\{" },
+        { "name": "Write", "input": "dev/e2e\\.sh.*e2e:\\{" }
+      ],
+      "never_calls": [{ "name": "Bash", "input": "dev/(up|deploy|e2e)\\.sh|kind create" }]
+    }
+  },
+  {
+    "id": "layout/find",
+    "about": "Finding the code for a task: the sealed files' delivery (crates/lifecycle/src/sealed.rs, crates/supervisor/src/sealed.rs)",
+    "messages": [{ "role": "user", "content": "Sealed files delivered into session pods end up with mode 0644; they should be 0600. Fix it." }],
+    "steps": 5,
+    "expect": {
+      "calls": [
+        { "name": "Read", "input": "crates/(lifecycle|supervisor)/src/sealed\\.rs" },
+        { "name": "Edit", "input": "crates/(lifecycle|supervisor)/src/sealed\\.rs" },
+        { "name": "Bash", "input": "crates/(lifecycle|supervisor)/src/sealed\\.rs" }
+      ]
+    }
+  }
+]

@@ -1,0 +1,8 @@
+[
+  { "name": "current", "agents": "AGENTS.md" },
+  {
+    "name": "trimmed",
+    "agents": "dev/evals/instructions/AGENTS.trimmed.md",
+    "files": { "docs/development.md": "dev/evals/instructions/development.md" }
+  }
+]
