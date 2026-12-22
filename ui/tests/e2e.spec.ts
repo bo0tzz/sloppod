@@ -10661,7 +10661,7 @@ test("the session's side panel lists its live public links, from a card's publis
   await stubClipboard(page);
   await page.clock.install();
   await page.setViewportSize({ width: 1400, height: 900 });
-  await createSession(page, 'Show: out/page.html');
+  const id = await createSession(page, 'Show: out/page.html');
   const panel = await sessionDetails(page);
   const section = panel.getByTestId('session-publications');
   // Nothing published: no section.
@@ -10705,8 +10705,8 @@ test("the session's side panel lists its live public links, from a card's publis
   // The card no longer offers the ended link.
   await expect(card.getByTestId('shown-publish')).toHaveText('Publish');
   await expect(card.getByTestId('shown-copy-link')).toHaveCount(0);
-  const list: { revoked_at?: string }[] = await (await page.request.get('/api/v1/publications')).json();
-  expect(list.every((p) => p.revoked_at)).toBe(true);
+  const shown: { publication?: unknown }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
+  expect(shown[0].publication).toBeUndefined();
 
   // Published again, it expires a day later and leaves the list with no reload.
   await card.getByTestId('shown-publish').click();
