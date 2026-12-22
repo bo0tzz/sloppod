@@ -2662,11 +2662,15 @@ async fn an_idle_work_session_is_due_for_parking_once_quiet_with_no_question_ope
     db::set_pinned(&db, s, true).await.unwrap();
     assert_eq!(idle(db.clone(), later).await, [s]);
 
-    // A question open for the user keeps it up; its answer would otherwise have to wake it.
+    // A question open for the user doesn't keep it up: its answer wakes it.
     let question = Uuid::now_v7();
     db::save_question(&db, s, question, &json!([]))
         .await
         .unwrap();
+    assert_eq!(idle(db.clone(), later).await, [s]);
+    // A sub-session's does: its answer's wake can find its tree full.
+    let parent = session(&db, "dev").await;
+    db::set_parent(&db, s, parent).await.unwrap();
     assert!(idle(db.clone(), later).await.is_empty());
     db::forget_question(&db, question).await.unwrap();
     assert_eq!(idle(db.clone(), later).await, [s]);
@@ -3412,6 +3416,12 @@ async fn a_parked_session_held_back_from_archiving_says_why(db: PgPool) {
         .await
         .unwrap();
     assert!(held(db.clone()).await.is_empty(), "due to be archived");
+    let question = Uuid::now_v7();
+    db::save_question(&db, s, question, &json!([]))
+        .await
+        .unwrap();
+    assert_eq!(held(db.clone()).await, [(s, vec![HoldReason::Question])]);
+    db::forget_question(&db, question).await.unwrap();
     sqlx::query(
         "insert into session_waits (id, session_id, reason, until) values ($1, $2, 'ci', now() + interval '1 day')",
     )
@@ -4250,6 +4260,14 @@ async fn session_storage_names_what_holds_each_parked_session_from_archiving(db:
         "quiet"
     );
     assert_eq!(hold(db.clone(), None).await.hold, "quiet", "turned off");
+    // A question open holds it until it's answered, whose answer wakes it.
+    let question = Uuid::now_v7();
+    db::save_question(&db, s, question, &json!([]))
+        .await
+        .unwrap();
+    assert_eq!(hold(db.clone(), later).await.hold, "question");
+    db::forget_question(&db, question).await.unwrap();
+    assert_eq!(hold(db.clone(), later).await.hold, "due");
     sqlx::query(
         "insert into session_waits (id, session_id, reason, until) values ($1, $2, 'r', now() + interval '1 day')",
     )
