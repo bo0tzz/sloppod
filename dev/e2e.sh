@@ -3,6 +3,7 @@
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on
 # it, and has the session go through what the mock scripts (after the chart's Helm test: egress through the canary):
 # answering, the guard hook refusing a command, egress with and without a grant, WebFetch with and without web:read,
+# a namespace of its own (ADR 13: Postgres there, its quota and a raise of it, what it may not write, its pods' fence),
 # a request the authorizer decides (ext_authz, through the session's Envoy listener) and its access log, a proposal
 # decided, a sub-session's report, an uploaded file read at its link, parking and waking, a port it serves opened
 # through its preview host (ADR 34; in Chromium too, by dev/e2e-browser.mjs: no service worker registers there), a file
@@ -454,6 +455,89 @@ until_ok "left=\$(kn get rolebinding -l sloppod.dev/session=$id -o name) && [[ -
 until_ok "left=\$(k get serviceaccount sloppod-session-$id --ignore-not-found -o name) && [[ -z \$left ]]" 60 || fail "the session's ServiceAccount outlived its last grant"
 kn delete pod e2e-target --ignore-not-found --wait=false >/dev/null
 
+step "a namespace grant makes the session's own namespace, where it runs Postgres and reaches it"
+# dev/values.yaml offers namespaces of their own with a small quota (1 CPU, 1Gi of memory, 4 pods by default; at most 2 CPU, 2Gi,
+# 8 pods), so going over it is cheap. The session uses the kubectl copied in above, through its kube listener.
+ns="sloppod-s-$id"
+kns() { kubectl --context "$ctx" -n "$ns" "$@"; }
+ctl wait "$id" --timeout 120
+namespace_grant=$(post "sessions/$id/grants" '{"capability": "namespace", "params": {}}' |
+  jq -r '.grants[] | select(.capability == "namespace") | .id')
+[[ -n $namespace_grant ]] || fail "the namespace grant wasn't made"
+until_ok "kns get resourcequota sloppod -o jsonpath='{.spec.hard.pods}' | grep -qx 4" 60 || fail "the namespace or its quota wasn't made"
+[[ $(kubectl --context "$ctx" get ns "$ns" -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}') == restricted ]] ||
+  fail "the namespace doesn't enforce PodSecurity restricted"
+kns get limitrange sloppod -o name >/dev/null || fail "the namespace has no LimitRange"
+kns get ciliumnetworkpolicy sloppod -o name >/dev/null || fail "the namespace has no network policy"
+ns_uid=$(kubectl --context "$ctx" get ns "$ns" -o jsonpath='{.metadata.uid}')
+# PodSecurity `restricted`: a plain `kubectl run`, as root with no securityContext, is refused.
+session_until "~/kubectl -n $ns run root --image=postgres:18 --request-timeout=10s 2>&1; echo \" exit=\$?\"" 'exit=[0-9]' 1
+grep -q 'violate.*PodSecurity "restricted' <<<"$out" || fail "a pod short of PodSecurity restricted wasn't refused"
+# Postgres as its own user, hardened as `restricted` asks, with no resources set: the LimitRange gives it defaults, so
+# the quota takes it.
+hardened='"securityContext":{"runAsNonRoot":true,"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"seccompProfile":{"type":"RuntimeDefault"}}'
+pg_pod="{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"pg\",\"labels\":{\"app\":\"pg\"}},\"spec\":{\"securityContext\":{\"runAsUser\":999,\"runAsGroup\":999,\"fsGroup\":999},\"containers\":[{\"name\":\"pg\",\"image\":\"postgres:18\",\"env\":[{\"name\":\"POSTGRES_PASSWORD\",\"value\":\"e2e\"}],\"ports\":[{\"containerPort\":5432}],\"volumeMounts\":[{\"name\":\"data\",\"mountPath\":\"/var/lib/postgresql\"}],$hardened}],\"volumes\":[{\"name\":\"data\",\"emptyDir\":{}}]}}"
+pg_service='{"apiVersion":"v1","kind":"Service","metadata":{"name":"pg"},"spec":{"selector":{"app":"pg"},"ports":[{"port":5432}]}}'
+pg_run="printf '%s' '{\"apiVersion\":\"v1\",\"kind\":\"List\",\"items\":[$pg_pod,$pg_service]}' | ~/kubectl -n $ns create -f - --request-timeout=10s 2>&1; echo \" exit=\$?\""
+session_until "$pg_run" 'pod/pg created|exit=0' 10 || fail "the session couldn't run Postgres in its namespace"
+until_ok "kns wait pod/pg --for=condition=Ready --timeout=5s >/dev/null 2>&1" 300 || { kns describe pod pg | tail -20; fail "Postgres didn't start"; }
+# From the session's pod, by its Service's name: Postgres answers a startup message with a message of its protocol, an
+# authentication request (R) or an error (E), which is a round trip through Postgres, not just a connection.
+pg_reach="node -e \"const s = require('net').connect(5432, 'pg.$ns.svc', () => { const u = Buffer.from('user\\\\0e2e-nobody\\\\0\\\\0'); const h = Buffer.alloc(8); h.writeInt32BE(8 + u.length); h.writeInt32BE(196608, 4); s.write(Buffer.concat([h, u])); }); s.on('data', (d) => { console.log(d[0] === 82 || d[0] === 69 ? 'postgres-' + 'answered' : 'other ' + d[0]); process.exit(); }); s.on('error', (e) => { console.log('no: ' + e.message); process.exit(); }); setTimeout(() => { console.log('no: timeout'); process.exit(); }, 8000);\""
+session_until "$pg_reach" 'postgres-answered' 10 || fail "the session couldn't reach Postgres in its namespace"
+
+step "the quota refuses a pod past it, and an approved request raises it in place"
+# Postgres has the LimitRange's 512Mi limit; another pod limited to 1Gi goes past the 1Gi quota.
+big="printf '%s' '{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"big\"},\"spec\":{\"containers\":[{\"name\":\"c\",\"image\":\"ghcr.io/bo0tzz/sloppod-session:dev\",\"imagePullPolicy\":\"Never\",\"command\":[\"sleep\",\"3600\"],\"securityContext\":{\"runAsNonRoot\":true,\"runAsUser\":1000,\"allowPrivilegeEscalation\":false,\"capabilities\":{\"drop\":[\"ALL\"]},\"seccompProfile\":{\"type\":\"RuntimeDefault\"}},\"resources\":{\"limits\":{\"memory\":\"1Gi\"}}}]}}' | ~/kubectl -n $ns create -f - --request-timeout=10s 2>&1; echo \" exit=\$?\""
+session_until "$big" 'exit=[0-9]' 1
+grep -q 'exceeded quota' <<<"$out" || fail "a pod past the quota wasn't refused by it"
+tools=$(jq -nc '[["request_grant", {capability: "namespace", params: {quota: {memory: "2Gi"}}, reason: "e2e: room for a second pod"}]]')
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'requested: {result}' "$tools")" --allow)
+echo "$out" | tail -3
+request=$(get "proposals?session=$id&status=pending" | jq -r '[.[] | select(.kind == "sloppod.grant.request")][0].id // empty')
+[[ -n $request ]] || fail "no pending request for more quota"
+ctl approve "$request" >/dev/null
+until_ok "kns get resourcequota sloppod -o jsonpath='{.spec.hard.limits\.memory}' | grep -qx 2Gi" 60 || fail "the approved quota wasn't applied"
+[[ $(kubectl --context "$ctx" get ns "$ns" -o jsonpath='{.metadata.uid}') == "$ns_uid" ]] || fail "the namespace was made again"
+kns get pod pg -o name >/dev/null || fail "Postgres went with the quota's change"
+[[ $(get "sessions/$id" | jq '[.grants[] | select(.capability == "namespace")] | length') == 1 ]] || fail "the change added a grant"
+session_until "$big" 'pod/big created|exit=0' 3 || fail "the raised quota still refused the pod"
+kns delete pod big --wait >/dev/null
+
+step "the session can't write a NetworkPolicy, a quota, an outside-facing Service or a probe of another host in its namespace"
+for write in "create quota e2e --hard=pods=100" \
+  "create service loadbalancer e2e-lb --tcp=80" \
+  "create service nodeport e2e-np --tcp=80"; do
+  session_until "~/kubectl -n $ns $write --request-timeout=10s 2>&1; echo \" exit=\$?\"" 'exit=[0-9]' 1
+  ! grep -q 'exit=0' <<<"$out" || fail "the session could $write"
+done
+netpol="printf '%s' '{\"apiVersion\":\"networking.k8s.io/v1\",\"kind\":\"NetworkPolicy\",\"metadata\":{\"name\":\"open\"},\"spec\":{\"podSelector\":{},\"egress\":[{}]}}' | ~/kubectl -n $ns create -f - --request-timeout=10s 2>&1; echo \" exit=\$?\""
+session_until "$netpol" 'exit=[0-9]' 1
+! grep -q 'exit=0' <<<"$out" || fail "the session could write a NetworkPolicy"
+# A probe naming a host would have the node's kubelet send it there, past the namespace's policy. Recent Kubernetes'
+# PodSecurity refuses it before the chart's admission policy, which holds it on releases that don't.
+outward="printf '%s' '{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"outward\"},\"spec\":{\"securityContext\":{\"runAsNonRoot\":true,\"runAsUser\":1000,\"seccompProfile\":{\"type\":\"RuntimeDefault\"}},\"containers\":[{\"name\":\"c\",\"image\":\"ghcr.io/bo0tzz/sloppod-session:dev\",\"imagePullPolicy\":\"Never\",\"command\":[\"sleep\",\"3600\"],\"securityContext\":{\"allowPrivilegeEscalation\":false,\"capabilities\":{\"drop\":[\"ALL\"]}},\"livenessProbe\":{\"httpGet\":{\"host\":\"1.1.1.1\",\"port\":80}}}]}}' | ~/kubectl -n $ns create -f - --request-timeout=10s 2>&1; echo \" exit=\$?\""
+session_until "$outward" 'exit=[0-9]' 1
+! grep -q 'exit=0' <<<"$out" && grep -Eqi 'names no `host`|PodSecurity.*(probe|lifecycle)' <<<"$out" || fail "a pod whose probe names another host wasn't refused"
+session_until "~/kubectl -n $ns create service clusterip e2e-ok --tcp=80 --request-timeout=10s 2>&1; echo \" exit=\$?\"" 'exit=0' 1 ||
+  fail "the session couldn't make a plain ClusterIP Service"
+
+step "a pod in the namespace reaches only its namespace, not what's outside it"
+# The session's own image, with node; any answer, even a refusal, counts as reached, and only Postgres should answer.
+probe="const net = require('net'); const tries = [['postgres', 'pg', 5432], ['runtime', 'sloppod.sloppod.svc', 8080], ['apiserver', 'kubernetes.default.svc', 443], ['world', '1.1.1.1', 443]];
+Promise.all(tries.map(([name, host, port]) => new Promise((done) => { const s = net.connect(port, host, () => { s.destroy(); done(name + '=reached'); }); s.on('error', () => done(name + '=no')); setTimeout(() => { s.destroy(); done(name + '=no'); }, 4000); })))
+  .then((r) => require('dns').lookup('example.com', (e) => { console.log(r.join(' '), e ? 'dns=no' : 'dns=reached'); process.exit(); }));"
+kns delete pod e2e-probe --ignore-not-found --wait >/dev/null
+jq -n --arg probe "$probe" '{apiVersion: "v1", kind: "Pod", metadata: {name: "e2e-probe"}, spec: {restartPolicy: "Never",
+  securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: "RuntimeDefault"}},
+  containers: [{name: "probe", image: "ghcr.io/bo0tzz/sloppod-session:dev", imagePullPolicy: "Never", command: ["node", "-e", $probe],
+    securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}}]}}' | kns create -f - >/dev/null
+until_ok "kns get pod e2e-probe -o jsonpath='{.status.phase}' | grep -qx Succeeded" 120 || { kns logs e2e-probe; fail "the probe didn't finish"; }
+probed=$(kns logs e2e-probe)
+echo "$probed"
+[[ $probed == "postgres=reached runtime=no apiserver=no world=no dns=no" ]] || fail "a pod in the namespace reached past it"
+kns delete pod e2e-probe --wait=false >/dev/null
+
 step "a proposal is made and decided"
 ctl wait "$id" --timeout 120
 tools=$(jq -nc --arg item "$item" '[["propose_work_plan", {changes: [{item: $item, action: "drop"}], reason: "e2e"}]]')
@@ -499,6 +583,11 @@ until_ok "$final" 120 || fail "the parked session has no final checkout report"
 out=$(timeout 600 "$ctlbin" prompt "$id" "$(script 'awake after {prompts}')" --allow)
 echo "$out" | tail -3
 grep -Eq 'awake after ([2-9]|[1-9][0-9])' <<<"$out" || fail "the session didn't wake with its conversation"
+
+step "the session's namespace outlived parking, and goes when its grant does"
+kns get pod pg -o name >/dev/null || fail "parking took the namespace's Postgres"
+curl -fsS -X DELETE "$api/sessions/$id/grants/$namespace_grant" >/dev/null
+until_ok "! kubectl --context $ctx get ns $ns >/dev/null 2>&1" 300 || fail "the namespace outlived its grant"
 
 step "a port the session serves opens through its preview host, after a login"
 ctl wait "$id" --timeout 120

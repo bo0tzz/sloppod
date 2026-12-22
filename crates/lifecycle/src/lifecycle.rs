@@ -295,6 +295,7 @@ pub fn egress_spec(
         kube: false,
         kube_epoch: String::new(),
         web_read: crate::capabilities::holds(&session.context(), &crate::capabilities::Part::Web),
+        workload_namespace: None,
     }
 }
 
@@ -388,6 +389,7 @@ async fn apply_egress_as(state: &AppState, id: Uuid, strict: bool) -> anyhow::Re
                         egress_spec(&session, state.policies.hosts_for(&context), direct, linked);
                     spec.kube = kube.live;
                     spec.kube_epoch = kube.epoch;
+                    spec.workload_namespace = kube.workload_namespace;
                     state
                         .enforcer
                         .apply(&spec)
@@ -540,6 +542,13 @@ pub async fn place(state: &AppState, session: &db::SessionRow, why: &str) -> any
     }
     // What its endpoint grant needs, e.g. a key minted for it, before its agent asks (#461).
     state.providers.provision(&session.context()).await?;
+    // Its endpoint model's prices on its first use, in the background: placing the pod doesn't wait for them.
+    {
+        let (state, context, model) = (state.clone(), session.context(), session.model.clone());
+        tokio::spawn(async move {
+            crate::spend::price_missing(&state, &context, model.as_deref()).await;
+        });
+    }
     let id = session.id.to_string();
     let labels = BTreeMap::from([
         (SESSION_LABEL.to_owned(), id.clone()),
@@ -1533,6 +1542,11 @@ async fn wake_as(
                 }
                 place(state, &current, why).await?;
                 db::set_unarchived(&state.db, session.id).await?;
+                // Its egress was applied while it still counted as archived: again now, which makes its own namespace afresh
+                // (ADR 13, 2026-12-22).
+                if current.archived_at.is_some() || current.archive_started_at.is_some() {
+                    reapply_egress(state, session.id);
+                }
                 state
                     .events
                     .emit(session.id, crate::events::woken(why, news));
@@ -2008,6 +2022,7 @@ async fn archive(
                 quiet_since,
                 |session| async move {
                     egress.remove(&*state.enforcer).await?;
+                    crate::kube::release_namespace(state, id).await?;
                     remove_keys(state, &session).await
                 },
             )
@@ -2016,6 +2031,8 @@ async fn archive(
         .await?;
     if archived == Some(true) {
         state.events.emit(id, crate::events::archived());
+        // Its own namespace went with its volume (ADR 13, 2026-12-22): the reconcile forgets its binding once it's gone.
+        reapply_egress(state, id);
         state.hub.broadcast_session(id).await;
     }
     Ok(archived == Some(true))
@@ -2069,6 +2086,7 @@ where
 
 /// What archiving removes besides the Sandbox and its volume: the egress policy and the keys.
 async fn release_archived(state: &AppState, session: db::SessionRow) -> anyhow::Result<()> {
+    crate::kube::release_namespace(state, session.id).await?;
     state
         .hub
         .remove_egress(session.id, &*state.enforcer)
@@ -2174,8 +2192,13 @@ pub async fn remove_keys(state: &AppState, session: &db::SessionRow) -> anyhow::
     {
         tracing::warn!(session = %id, error = %e, "deleting the session's memini key");
     }
-    // What it spent since the last read, before its key goes (#461).
+    // What it spent since the last read, and its model's prices if they were never read, before its key goes (#461).
     crate::spend::read_last(state, &session.context()).await;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        crate::spend::price_missing(state, &session.context(), session.model.as_deref()),
+    )
+    .await;
     state
         .providers
         .release(&id.to_string(), &session.grants())

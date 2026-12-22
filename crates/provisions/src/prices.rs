@@ -72,6 +72,19 @@ pub async fn record(
     Ok(true)
 }
 
+/// Whether a model has an input and an output price kept. A session that starts and stops, or moves to another model,
+/// between two spend polls would otherwise leave its model unpriced, so its endpoint's first use and its key's release
+/// read the prices of a model that isn't.
+pub async fn priced(db: &PgPool, id: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "select exists (select 1 from endpoint_prices where model = $1 \
+           and input is not null and output is not null)",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await
+}
+
 /// Keeps a model's prices as read at `at`.
 pub async fn store(db: &PgPool, id: &str, prices: &Prices, at: DateTime<Utc>) -> sqlx::Result<()> {
     sqlx::query(
@@ -160,6 +173,25 @@ mod tests {
         for kind in KINDS {
             assert_eq!(prices.of(kind), None);
         }
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_model_is_priced_once_it_has_an_input_and_an_output_price(db: PgPool) {
+        let id = "endpoint:litellm/ai/main:glm-5.2";
+        assert!(!priced(&db, id).await.unwrap());
+        let input_only = Prices {
+            input: Some(6e-7),
+            ..Default::default()
+        };
+        store(&db, id, &input_only, Utc::now()).await.unwrap();
+        assert!(!priced(&db, id).await.unwrap());
+        let both = Prices {
+            input: Some(6e-7),
+            output: Some(2.2e-6),
+            ..Default::default()
+        };
+        store(&db, id, &both, Utc::now()).await.unwrap();
+        assert!(priced(&db, id).await.unwrap());
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
