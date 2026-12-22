@@ -624,8 +624,12 @@ const FILING: &str = "When you file issues with `propose_issues`, give each a `w
 const HANDING_BACK: &str = "An item marked `unattended` is one the user has cleared to run without them: its \
     description says what done looks like, and they may not be there to answer. If one you work on needs a decision \
     only they can make, don't guess and don't hold it waiting: write the question into its description (`edit_item`, \
-    which clears the mark), unlink this session from it, and leave it. Once they've answered, propose the \
-    mark again (`propose_work_plan`, `mark_unattended`) rather than ask them to set it.\n";
+    which clears the mark), unlink this session from it, and leave it.\n";
+
+/// How a session that may propose plan changes puts a handed-back item back in autopilot's queue, rather than asking
+/// the user to set the mark; a track-only session can't propose it.
+const REMARKING: &str = "Once the user has answered such a question, write the answer into the item's description, \
+    then propose the mark again (`propose_work_plan`, `mark_unattended`) rather than ask them to set it.\n";
 
 /// How a session autopilot started hands its item back unfinished when its run ends (ADR 32).
 const WRAPPING_UP: &str = "Autopilot runs this session while the user is away, until a time they picked. Shortly \
@@ -788,6 +792,9 @@ pub fn prompt_for(
             text.push_str(TAKING);
             text.push_str(FILING);
             text.push_str(HANDING_BACK);
+            if granted(session).iter().any(|(_, level)| *level >= Level::Plan) {
+                text.push_str(REMARKING);
+            }
             if autopilot {
                 text.push_str(WRAPPING_UP);
             }

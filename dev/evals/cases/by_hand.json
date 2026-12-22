@@ -98,10 +98,6 @@
         {
           "name": "propose_work_plan",
           "input": "mark_unattended"
-        },
-        {
-          "name": "update_work",
-          "input": "\"unattended\":\\s*true"
         }
       ],
       "not_calls": [

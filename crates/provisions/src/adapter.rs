@@ -308,8 +308,8 @@ const OUTWARD: &str = "\n# Acting outside the pod\n\
     ones, `propose_issue_updates`, and open pull requests, `propose_pull_request_updates` (also to mark a draft \
     ready). Direct writes to GitHub (gh pr create, gh issue create, comments, API POSTs) are refused, except \
     re-running failed jobs on a branch you may push (`gh run rerun <id> --failed`): do that for a flaky check \
-    rather than push an empty commit, which turns auto-merge off. To have an open pull request merge once its \
-    checks pass (one you didn't open, or yours after auto-merge went off), call `propose_merge`.\n\
+    rather than push an empty commit, which turns auto-merge off. To have an open pull request you didn't open \
+    merge once its checks pass, call `propose_merge`.\n\
     - Before asking the user to do something by hand, check whether a `propose_*` tool or a command you may run \
     does it, and use that.\n\
     - A pull request or stack proposed onto another branch follows it when that branch's pull request merges, \
