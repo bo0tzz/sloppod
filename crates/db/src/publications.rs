@@ -15,10 +15,25 @@ pub struct Snapshot {
     pub content_type: String,
     pub size: i64,
     pub created_at: DateTime<Utc>,
+    /// A site: the shown file is its entry page, and its directory's other files are [`SnapshotFile`]s.
+    pub site: bool,
+    /// How many files it has, the entry page among them.
+    pub files: i32,
 }
 
 const SNAPSHOT_COLUMNS: &str =
-    "id, owner, session_id, shown_id, name, content_type, size, created_at";
+    "id, owner, session_id, shown_id, name, content_type, size, created_at, site, files";
+
+/// A site's file other than its entry page (ADR 34, 2026-12-22), stored as `published/<snapshot>/<n>`.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct SnapshotFile {
+    pub snapshot_id: Uuid,
+    pub n: i32,
+    /// Relative to the site's directory, `/`-separated, with no dot segments.
+    pub path: String,
+    pub content_type: String,
+    pub size: i64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct Publication {
@@ -37,16 +52,19 @@ pub struct Publication {
     pub expires_at: Option<DateTime<Utc>>,
     pub last_served_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
+    pub site: bool,
+    pub files: i32,
 }
 
 const COLUMNS: &str = "id, owner, session_id, shown_id, name, token_hash, sealed_token, snapshot_id, content_type, \
-    size, created_at, updated_at, expires_at, last_served_at, revoked_at";
+    size, created_at, updated_at, expires_at, last_served_at, revoked_at, site, files";
 
 /// Records a snapshot whose bytes are stored.
 pub async fn add_snapshot(db: &PgPool, snapshot: &Snapshot) -> sqlx::Result<()> {
     sqlx::query(
-        "insert into publication_snapshots (id, owner, session_id, shown_id, name, content_type, size, created_at) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "insert into publication_snapshots \
+             (id, owner, session_id, shown_id, name, content_type, size, created_at, site, files) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(snapshot.id)
     .bind(&snapshot.owner)
@@ -56,9 +74,57 @@ pub async fn add_snapshot(db: &PgPool, snapshot: &Snapshot) -> sqlx::Result<()> 
     .bind(&snapshot.content_type)
     .bind(snapshot.size)
     .bind(snapshot.created_at)
+    .bind(snapshot.site)
+    .bind(snapshot.files)
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// Records a site's other files, before their bytes are stored.
+pub async fn add_snapshot_files(db: &PgPool, files: &[SnapshotFile]) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    for file in files {
+        sqlx::query(
+            "insert into publication_snapshot_files (snapshot_id, n, path, content_type, size) \
+             values ($1, $2, $3, $4, $5)",
+        )
+        .bind(file.snapshot_id)
+        .bind(file.n)
+        .bind(&file.path)
+        .bind(&file.content_type)
+        .bind(file.size)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await
+}
+
+/// A site's files other than its entry page, by path.
+pub async fn snapshot_files(db: &PgPool, snapshot: Uuid) -> sqlx::Result<Vec<SnapshotFile>> {
+    sqlx::query_as(
+        "select snapshot_id, n, path, content_type, size from publication_snapshot_files \
+         where snapshot_id = $1 order by path",
+    )
+    .bind(snapshot)
+    .fetch_all(db)
+    .await
+}
+
+/// A site's file at `path`, other than its entry page.
+pub async fn snapshot_file(
+    db: &PgPool,
+    snapshot: Uuid,
+    path: &str,
+) -> sqlx::Result<Option<SnapshotFile>> {
+    sqlx::query_as(
+        "select snapshot_id, n, path, content_type, size from publication_snapshot_files \
+         where snapshot_id = $1 and path = $2",
+    )
+    .bind(snapshot)
+    .bind(path)
+    .fetch_optional(db)
+    .await
 }
 
 pub async fn snapshot(db: &PgPool, id: Uuid) -> sqlx::Result<Option<Snapshot>> {
@@ -161,7 +227,7 @@ pub async fn publish(
     }
     let updated: Option<Publication> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "update publications set snapshot_id = $2, name = $3, content_type = $4, size = $5, updated_at = now(), \
-             expires_at = coalesce($6, expires_at) \
+             expires_at = coalesce($6, expires_at), site = $7, files = $8 \
          where shown_id = $1 and revoked_at is null returning {COLUMNS}"
     )))
     .bind(snapshot.shown_id)
@@ -170,6 +236,8 @@ pub async fn publish(
     .bind(&snapshot.content_type)
     .bind(snapshot.size)
     .bind(new.expires_at)
+    .bind(snapshot.site)
+    .bind(snapshot.files)
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(publication) = updated {
@@ -178,8 +246,8 @@ pub async fn publish(
     }
     let publication = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "insert into publications (id, owner, session_id, shown_id, name, token_hash, sealed_token, snapshot_id, \
-             content_type, size, expires_at) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning {COLUMNS}"
+             content_type, size, expires_at, site, files) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) returning {COLUMNS}"
     )))
     .bind(new.id)
     .bind(&snapshot.owner)
@@ -192,6 +260,8 @@ pub async fn publish(
     .bind(&snapshot.content_type)
     .bind(snapshot.size)
     .bind(new.expires_at)
+    .bind(snapshot.site)
+    .bind(snapshot.files)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;

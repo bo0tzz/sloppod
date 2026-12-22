@@ -10,7 +10,10 @@ use futures::{Sink, SinkExt, Stream, StreamExt};
 use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 use sloppod_contracts::{WORKSPACE, workspace_path};
-use sloppod_protocol::link::{FileHeader, FileRequest, FileStamp, LOCAL_PROXY, StreamTarget};
+use sloppod_protocol::link::{
+    FileHeader, FileRequest, FileStamp, LISTING_MAX, LOCAL_PROXY, ListedFile, Listing,
+    ListingRequest, StreamTarget,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::{Bytes, Error as WsError, Message};
@@ -27,6 +30,7 @@ pub enum Opened {
         file: std::fs::File,
         header: FileHeader,
     },
+    Listing(Listing),
 }
 
 /// Opens what the runtime asked for, or says why it can't be.
@@ -39,6 +43,13 @@ pub async fn open(workdir: &Path, target: &StreamTarget) -> Result<Opened, Strin
                 .await
                 .map_err(|e| e.to_string())?
                 .map(|(file, header)| Opened::File { file, header })
+        }
+        StreamTarget::Listing(request) => {
+            let (workdir, request) = (workdir.to_owned(), request.clone());
+            tokio::task::spawn_blocking(move || list_dir(&workdir, &request))
+                .await
+                .map_err(|e| e.to_string())?
+                .map(Opened::Listing)
         }
     }
 }
@@ -117,6 +128,91 @@ fn open_file(workdir: &Path, request: &FileRequest) -> Result<(std::fs::File, Fi
     Ok((file, header))
 }
 
+/// How deep a listing goes below the directory it lists.
+const LISTING_DEPTH: usize = 16;
+
+/// Lists a directory under `workdir`, opened as a file is, then walked without following a symlink: its regular files,
+/// recursively, leaving out anything whose name starts with `.`. At most [`LISTING_MAX`] files, sorted by path.
+fn list_dir(workdir: &Path, request: &ListingRequest) -> Result<Listing, String> {
+    let path = workspace_path(&request.path, WORKSPACE).map_err(|e| e.to_string())?;
+    let shown = &request.path;
+    let root = rustix::fs::open(
+        workdir,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("opening the workspace: {e}"))?;
+    let dir = rustix::fs::openat2(
+        &root,
+        path.as_str(),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
+    )
+    .map_err(|e| match e {
+        Errno::NOENT => format!("{shown} doesn't exist"),
+        Errno::NOTDIR => format!("{shown} isn't a directory"),
+        Errno::XDEV | Errno::LOOP => format!("{shown} leads outside the workspace"),
+        Errno::ACCESS | Errno::PERM => format!("{shown} can't be read"),
+        Errno::NOSYS => "the session's pod can't open files safely (no openat2)".to_owned(),
+        e => format!("opening {shown}: {e}"),
+    })?;
+    let mut listing = Listing {
+        files: Vec::new(),
+        truncated: false,
+    };
+    walk(&dir, "", 0, &mut listing).map_err(|e| format!("listing {shown}: {e}"))?;
+    listing.files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(listing)
+}
+
+fn walk(
+    dir: &rustix::fd::OwnedFd,
+    prefix: &str,
+    depth: usize,
+    listing: &mut Listing,
+) -> rustix::io::Result<()> {
+    use rustix::fs::{AtFlags, FileType};
+    let entries = rustix::fs::Dir::read_from(dir)?;
+    for entry in entries {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let stat = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let path = format!("{prefix}{name}");
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::RegularFile => {
+                if listing.files.len() >= LISTING_MAX {
+                    listing.truncated = true;
+                    return Ok(());
+                }
+                listing.files.push(ListedFile {
+                    path,
+                    size: stat.st_size as u64,
+                });
+            }
+            FileType::Directory if depth < LISTING_DEPTH => {
+                let sub = rustix::fs::openat(
+                    dir,
+                    name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?;
+                walk(&sub, &format!("{path}/"), depth + 1, listing)?;
+                if listing.truncated {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Carries an opened stream over the WebSocket the supervisor dialled back, until either end closes.
 pub async fn carry<S>(socket: S, opened: Opened) -> anyhow::Result<()>
 where
@@ -125,6 +221,14 @@ where
     match opened {
         Opened::Port(tcp) => carry_port(socket, tcp).await,
         Opened::File { file, header } => carry_file(socket, file, header).await,
+        Opened::Listing(listing) => {
+            let mut socket = socket;
+            socket
+                .send(Message::Text(serde_json::to_string(&listing)?.into()))
+                .await?;
+            socket.send(Message::Close(None)).await?;
+            Ok(())
+        }
     }
 }
 
@@ -437,5 +541,49 @@ mod tests {
         server.await.unwrap();
         assert_eq!(got[0], Message::Binary(Bytes::from_static(b"pong")));
         assert!(matches!(got.last(), Some(Message::Close(_))));
+    }
+
+    #[test]
+    fn a_listing_names_regular_files_and_follows_no_symlink() {
+        let dir = workspace();
+        let site = dir.path().join("repo/site");
+        std::fs::create_dir_all(site.join("img/deep")).unwrap();
+        std::fs::create_dir_all(site.join(".git")).unwrap();
+        std::fs::write(site.join("index.html"), b"<p>").unwrap();
+        std::fs::write(site.join("img/a.png"), b"png").unwrap();
+        std::fs::write(site.join("img/deep/b.css"), b"p{}").unwrap();
+        std::fs::write(site.join(".env"), b"SECRET").unwrap();
+        std::fs::write(site.join(".git/config"), b"[core]").unwrap();
+        let outside = Scratch::new();
+        std::fs::write(outside.path().join("secret"), b"token").unwrap();
+        symlink(outside.path().join("secret"), site.join("leak")).unwrap();
+        symlink(outside.path(), site.join("elsewhere")).unwrap();
+        symlink("index.html", site.join("again.html")).unwrap();
+        let request = |path: &str| ListingRequest {
+            path: path.to_owned(),
+        };
+
+        let listing = list_dir(dir.path(), &request("repo/site")).unwrap();
+        let paths: Vec<(&str, u64)> = listing
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.size))
+            .collect();
+        assert_eq!(
+            paths,
+            [("img/a.png", 3), ("img/deep/b.css", 3), ("index.html", 3)]
+        );
+        assert!(!listing.truncated);
+
+        symlink(outside.path(), dir.path().join("repo/out")).unwrap();
+        for (path, why) in [
+            ("../x", "dot segment"),
+            ("repo/out", "outside the workspace"),
+            ("repo/site/index.html", "isn't a directory"),
+            ("repo/gone", "doesn't exist"),
+        ] {
+            let e = list_dir(dir.path(), &request(path)).unwrap_err();
+            assert!(e.contains(why), "{path}: {e}");
+        }
     }
 }

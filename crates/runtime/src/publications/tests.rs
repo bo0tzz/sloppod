@@ -50,6 +50,33 @@ impl Pods for FakePods {
     async fn listens(&self, _: Uuid, _: u16) -> Result<(), String> {
         Ok(())
     }
+
+    async fn list(&self, _: Uuid, path: &str) -> Result<sloppod_protocol::link::Listing, Unread> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(Unread::Down("down".into()));
+        }
+        let prefix = format!("{path}/");
+        let mut files: Vec<_> = self
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(key, (bytes, _))| {
+                let rest = key.strip_prefix(&prefix)?;
+                (!rest.split('/').any(|s| s.starts_with('.'))).then(|| {
+                    sloppod_protocol::link::ListedFile {
+                        path: rest.to_owned(),
+                        size: bytes.len() as u64,
+                    }
+                })
+            })
+            .collect();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(sloppod_protocol::link::Listing {
+            files,
+            truncated: false,
+        })
+    }
 }
 
 struct Setup {
@@ -111,18 +138,24 @@ impl Setup {
 
     /// The payload `propose` files for a shown file.
     async fn payload(&self, shown: Uuid) -> Value {
+        self.payload_of(shown, false).await.unwrap()
+    }
+
+    /// The payload `propose` files for a shown file, or for its site.
+    async fn payload_of(&self, shown: Uuid, site: bool) -> Result<Value, String> {
         let snapshot = self
             .publications
-            .freeze(&self.shown, &self.session, shown)
-            .await
-            .unwrap();
+            .freeze(&self.shown, &self.session, shown, site)
+            .await?;
         let live = records::live_of_shown(&self.pool, shown).await.unwrap();
-        json!({
+        Ok(json!({
             "shown": shown,
             "snapshot": snapshot.id,
             "name": snapshot.name,
+            "site": snapshot.site,
+            "files": snapshot.files,
             "update": live.is_some(),
-        })
+        }))
     }
 
     async fn approve(&self, payload: &Value) -> Value {
@@ -435,12 +468,12 @@ async fn the_quota_caps_snapshots(pool: PgPool) {
     let shown = s.show("a.txt", b"12345678", 1).await;
     let first = s
         .publications
-        .freeze(&s.shown, &s.session, shown)
+        .freeze(&s.shown, &s.session, shown, false)
         .await
         .unwrap();
     let refused = s
         .publications
-        .freeze(&s.shown, &s.session, shown)
+        .freeze(&s.shown, &s.session, shown, false)
         .await
         .unwrap_err();
     assert!(refused.contains("quota"), "{refused}");
@@ -465,7 +498,7 @@ async fn the_quota_caps_snapshots(pool: PgPool) {
             .is_none()
     );
     s.publications
-        .freeze(&s.shown, &s.session, shown)
+        .freeze(&s.shown, &s.session, shown, false)
         .await
         .unwrap();
 }
@@ -595,7 +628,7 @@ async fn a_parked_sessions_file_is_frozen_from_its_copy(pool: PgPool) {
     s.pods.down.store(true, Ordering::SeqCst);
     let snapshot = s
         .publications
-        .freeze(&s.shown, &s.session, shown)
+        .freeze(&s.shown, &s.session, shown, false)
         .await
         .unwrap();
     assert_eq!(
@@ -628,4 +661,208 @@ fn the_rate_is_limited_per_client() {
     }
     assert!(!within_rate(&client));
     assert!(within_rate(&format!("other-{}", Uuid::new_v4())));
+}
+
+/// Shows `site/index.html` with a stylesheet, an image in a subdirectory, a dotfile and a file outside the directory.
+async fn site(s: &Setup) -> Uuid {
+    s.pods.write(
+        "site/style.css",
+        b"body { background: url(img/logo.png) }",
+        1,
+    );
+    s.pods
+        .write("site/img/logo.png", b"\x89PNG\r\n\x1a\nlogo", 1);
+    s.pods.write("site/.env", b"SECRET=1", 1);
+    s.pods.write("site/.git/config", b"[core]", 1);
+    s.pods.write("elsewhere.txt", b"not the site's", 1);
+    s.show(
+        "site/index.html",
+        b"<link rel=stylesheet href=style.css><img src=img/logo.png>",
+        1,
+    )
+    .await
+}
+
+/// A site's page loads its relative stylesheet and image from its own publication, under the site's policy; dotfiles
+/// and files outside its directory aren't in it.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_site_serves_its_files_at_their_paths(pool: PgPool) {
+    let s = setup(pool, 1 << 20).await;
+    let shown = site(&s).await;
+    let payload = s.payload_of(shown, true).await.unwrap();
+    assert_eq!(payload["files"], 3);
+    let detail = Publish::new(s.publications.clone())
+        .detail(&s.context(), &payload)
+        .await
+        .unwrap();
+    let listed: Vec<&str> = detail["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, ["index.html", "img/logo.png", "style.css"]);
+    s.approve(&payload).await;
+    let publication = records::live_of_shown(&s.pool, shown)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(publication.site);
+    assert_eq!(publication.files, 3);
+    let (token, name) = s.link_of(&publication);
+    assert_eq!(name, "index.html");
+
+    let (status, headers, body) = s.get(&token, "index.html").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.starts_with(b"<link rel=stylesheet"));
+    assert_eq!(headers[header::CONTENT_SECURITY_POLICY], SITE_CSP);
+    // The directory's own path is its index.
+    assert_eq!(s.get(&token, "").await.2, body);
+
+    let (status, headers, body) = s.get(&token, "style.css").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "text/css");
+    assert_eq!(headers[header::CONTENT_SECURITY_POLICY], SITE_CSP);
+    assert!(body.starts_with(b"body"));
+    let (status, headers, body) = s.get(&token, "img/logo.png").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+    assert_eq!(body, b"\x89PNG\r\n\x1a\nlogo");
+
+    // Unknown paths, dot segments, dotfiles and what's outside the directory get the same plain 404 as no link.
+    let missing = s.get(&new_token(), "index.html").await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    for path in [
+        "nope.css",
+        ".env",
+        ".git/config",
+        "../elsewhere.txt",
+        "img/../style.css",
+        "/style.css",
+        "img/",
+        "img",
+    ] {
+        let got = s.get(&token, path).await;
+        assert_eq!(got.0, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(got.2, missing.2, "{path}");
+    }
+
+    // A single file's publication serves nothing beside it.
+    let single = s.show("site/style.css", b"body {}", 2).await;
+    let payload = s.payload(single).await;
+    s.approve(&payload).await;
+    let single = records::live_of_shown(&s.pool, single)
+        .await
+        .unwrap()
+        .unwrap();
+    let (single_token, _) = s.link_of(&single);
+    assert_eq!(
+        s.get(&single_token, "style.css").await.1[header::CONTENT_SECURITY_POLICY],
+        CSP
+    );
+    assert_eq!(
+        s.get(&single_token, "img/logo.png").await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// Publishing a site again replaces the whole set behind its link, and keeps it a site; revoking removes all of it.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_site_is_replaced_whole_and_revoked_whole(pool: PgPool) {
+    let s = setup(pool, 1 << 20).await;
+    let shown = site(&s).await;
+    let payload = s.payload_of(shown, true).await.unwrap();
+    s.approve(&payload).await;
+    let first = records::live_of_shown(&s.pool, shown)
+        .await
+        .unwrap()
+        .unwrap();
+    let (token, _) = s.link_of(&first);
+    let first_files = records::snapshot_files(&s.pool, first.snapshot_id)
+        .await
+        .unwrap();
+    assert_eq!(first_files.len(), 2);
+
+    s.pods.files.lock().unwrap().remove("work/site/style.css");
+    s.pods.write("site/new.css", b"p {}", 2);
+    // Left out, `site` follows what's published.
+    let publications = Publications::new(
+        s.pool.clone(),
+        s.blobs.clone(),
+        s.credentials.clone(),
+        1 << 20,
+    );
+    let live = records::live_of_shown(&s.pool, shown).await.unwrap();
+    let site = live.is_some_and(|p| p.site);
+    assert!(site);
+    let snapshot = publications
+        .freeze(&s.shown, &s.session, shown, site)
+        .await
+        .unwrap();
+    publications.publish(&snapshot, None).await.unwrap();
+    let second = records::live_of_shown(&s.pool, shown)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.id, first.id);
+    assert_eq!(s.get(&token, "new.css").await.0, StatusCode::OK);
+    assert_eq!(s.get(&token, "style.css").await.0, StatusCode::NOT_FOUND);
+    // The old set is gone, every file of it.
+    for file in &first_files {
+        assert!(
+            s.blobs
+                .get(&BlobKey::published_file(first.snapshot_id, file.n))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(
+        records::snapshot_files(&s.pool, first.snapshot_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    s.publications.revoke(Which::One(second.id)).await.unwrap();
+    for path in ["index.html", "new.css", "img/logo.png"] {
+        assert_eq!(s.get(&token, path).await.0, StatusCode::NOT_FOUND, "{path}");
+    }
+    assert!(
+        s.blobs
+            .list(&BlobKey::published_all())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A site is within the same limits as a file: its page can't be at the workspace's root, the whole set counts
+/// towards the quota, and the sweep deletes a site's files with no record.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_site_is_limited_and_swept(pool: PgPool) {
+    let s = setup(pool, 100).await;
+    let root = s.show("index.html", b"<p>root</p>", 1).await;
+    let refused = s.payload_of(root, true).await.unwrap_err();
+    assert!(refused.contains("working directory"), "{refused}");
+
+    let shown = site(&s).await;
+    let refused = s.payload_of(shown, true).await.unwrap_err();
+    assert!(refused.contains("quota"), "{refused}");
+    // The page alone fits.
+    s.payload_of(shown, false).await.unwrap();
+
+    let orphan = Uuid::now_v7();
+    s.blobs
+        .put(&BlobKey::published_file(orphan, 1), b"left".to_vec())
+        .await
+        .unwrap();
+    s.publications.sweep().await.unwrap();
+    assert!(
+        s.blobs
+            .get(&BlobKey::published_file(orphan, 1))
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

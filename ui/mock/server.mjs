@@ -1500,6 +1500,33 @@ async function agentScript(session, turn, prompt) {
     return;
   }
 
+  // `Publish site: <path>` shows the page and proposes publishing its directory with it (`propose_publish {site: true}`).
+  if (/^publish site:/i.test(prompt)) {
+    const path = prompt.replace(/^publish site:\s*/i, '').trim();
+    await step(1);
+    const file = createShown(session, path);
+    const snapshot = randomUUID();
+    const files = {
+      [file.name]: { type: 'text/html', bytes: Buffer.from('<link rel="stylesheet" href="style.css"><p id="styled">site</p>') },
+      'style.css': { type: 'text/css', bytes: Buffer.from('#styled { color: rgb(1, 2, 3) }') },
+    };
+    snapshots.set(snapshot, { bytes: files[file.name].bytes, type: 'text/html', name: file.name, files });
+    const size = Object.values(files).reduce((sum, f) => sum + f.bytes.length, 0);
+    const proposal = {
+      id: randomUUID(),
+      session_id: session.data.id,
+      kind: 'sloppod.shown.publish',
+      status: 'pending',
+      payload: { shown: file.id, snapshot, name: file.name, content_type: 'text/html', size, site: true, files: 2, update: false },
+      summary: `publishing the site at ${file.name} (2 files) at a public link`,
+      created_at: now(),
+    };
+    proposals.set(proposal.id, proposal);
+    broadcastProposal(proposal);
+    await say("I've proposed publishing the site.");
+    return;
+  }
+
   // `Publish: <path>` shows the file and proposes publishing it (`show_user {path, publish: true}`).
   if (/^publish:/i.test(prompt)) {
     const path = prompt.replace(/^publish:\s*/i, '').trim();
@@ -2854,6 +2881,17 @@ async function handleApi(req, res, url) {
       const list = [...publications.values()].sort((a, b) => b.created_at.localeCompare(a.created_at));
       return json(res, 200, list.map((p) => publicPublication(p.revoked_at ? { ...p, url: '' } : p)));
     }
+    if (parts.length >= 4 && parts[1] === 'snapshots' && method === 'GET') {
+      // A site's file by its path, without `sandbox` so the review's same-origin frame loads its assets.
+      const file = snapshots.get(parts[2])?.files?.[parts.slice(3).map(decodeURIComponent).join('/')];
+      if (!file) return json(res, 404, { error: { code: 'not_found', message: 'no such file in the snapshot' } });
+      res.writeHead(200, {
+        'content-type': file.type,
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; form-action 'none'; base-uri 'none'",
+      });
+      return res.end(file.bytes);
+    }
     if (parts.length === 3 && parts[1] === 'snapshots' && method === 'GET') {
       const snapshot = snapshots.get(parts[2]);
       if (!snapshot) return json(res, 404, { error: { code: 'not_found', message: 'no such snapshot' } });
@@ -3419,7 +3457,7 @@ async function handleApi(req, res, url) {
       if (proposal.kind === 'sloppod.skill.save') return json(res, 200, { ...proposal, ...proposedSkillDetail(proposal.payload) });
       if (proposal.kind === 'sloppod.shown.publish') {
         const live = [...publications.values()].find((p) => p.shown_id === proposal.payload.shown && !p.revoked_at);
-        return json(res, 200, { ...proposal, previous_snapshot: live?.snapshot ?? null });
+        return json(res, 200, { ...proposal, previous_snapshot: live?.snapshot ?? null, files: Object.entries(snapshots.get(proposal.payload.snapshot)?.files ?? {}).map(([path, f]) => ({ path, content_type: f.type, size: f.bytes.length })) });
       }
       if (proposal.kind !== 'sloppod.repo.act_as_owner') return json(res, 200, proposal);
       // As the runtime's detail: the tokens the user can pick from.

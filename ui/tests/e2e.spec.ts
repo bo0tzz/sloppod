@@ -10443,3 +10443,22 @@ test('a credential its provider refused needs the owner on the dashboard, and re
     await page.request.delete(`/api/v1/credentials/${added.id}`);
   }
 });
+
+test('a site proposed for publishing is reviewed whole: its page framed with its assets, and every file listed', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await createSession(page, 'Publish site: site/index.html');
+  const card = page.getByTestId('proposal-card');
+  await expect(card.getByTestId('proposal-card-title')).toHaveText('Publish the site at index.html at a public link');
+  await card.getByRole('button', { name: 'Review' }).click();
+  const detail = page.getByTestId('proposal-detail');
+  const snapshot = detail.getByTestId('proposal-publish-snapshot');
+  await expect(snapshot).toHaveAttribute('src', /\/api\/v1\/publications\/snapshots\/[0-9a-f-]+\/index\.html$/);
+  await expect(snapshot).toHaveAttribute('sandbox', 'allow-same-origin');
+  // Its relative stylesheet loads from the snapshot.
+  const frame = page.frameLocator('[data-testid="proposal-publish-snapshot"]');
+  await expect(frame.locator('#styled')).toHaveCSS('color', 'rgb(1, 2, 3)');
+  const files = detail.getByTestId('proposal-publish-files').getByRole('listitem');
+  await expect(files).toHaveCount(2);
+  await expect(files.nth(0)).toContainText('index.html');
+  await expect(files.nth(1)).toContainText('style.css');
+});

@@ -410,6 +410,7 @@ async fn run(
             uploads: true,
             redirect: true,
             streams_to: true,
+            listings: true,
         },
     )
     .await?;

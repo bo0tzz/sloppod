@@ -713,6 +713,16 @@ pub mod api {
         pub last_served_at: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub revoked_at: Option<String>,
+        /// A site (ADR 34, 2026-12-22): the file is its entry page, published with the other files under its directory.
+        #[serde(default)]
+        pub site: bool,
+        /// How many files it serves, the entry page among them.
+        #[serde(default = "one")]
+        pub files: u32,
+    }
+
+    fn one() -> u32 {
+        1
     }
 
     /// A port the agent showed the user with `show_user {port}` (ADR 34): the UI opens it on the preview domain, with a
@@ -1213,6 +1223,35 @@ pub mod link {
         /// A file in the workspace: the stream carries a [`FileHeader`] as a text frame, then, unless it's
         /// unchanged, the file's bytes as binary frames, and closes.
         File(FileRequest),
+        /// A directory in the workspace, listed (ADR 34, 2026-12-22): the stream carries a [`Listing`] as a text frame,
+        /// and closes. Only to a supervisor that said `listings`.
+        Listing(ListingRequest),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ListingRequest {
+        /// Relative to the workspace root, as `sloppod_contracts::workspace_path` yields it.
+        pub path: String,
+    }
+
+    /// A directory's regular files, recursively, without following symlinks or entering anything whose name starts
+    /// with `.`.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Listing {
+        pub files: Vec<ListedFile>,
+        /// It had more files than the supervisor lists ([`LISTING_MAX`]).
+        #[serde(default)]
+        pub truncated: bool,
+    }
+
+    /// The most files a [`Listing`] names.
+    pub const LISTING_MAX: usize = 1000;
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ListedFile {
+        /// Relative to the listed directory, `/`-separated.
+        pub path: String,
+        pub size: u64,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1585,6 +1624,9 @@ pub mod link {
             /// the replica their link is on.
             #[serde(default)]
             streams_to: bool,
+            /// The supervisor lists directories when asked (`StreamTarget::Listing`); older ones don't.
+            #[serde(default)]
+            listings: bool,
         },
         Status {
             message: String,

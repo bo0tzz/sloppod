@@ -1,26 +1,40 @@
-import { sloppodTool, type ToolItem, type TranscriptItem } from './acp/transcript.svelte.ts';
-import type { Publication, Shown, ShownFile, ShownPort } from './api.ts';
-import { resultId } from './highlights.ts';
+import {
+  sloppodTool,
+  type ToolItem,
+  type TranscriptItem,
+} from "./acp/transcript.svelte.ts";
+import type { Publication, Shown, ShownFile, ShownPort } from "./api.ts";
+import { resultId } from "./highlights.ts";
 
 /** The raster images that show inline in the chat; any other kind is a card with a download (ADR 34). */
-export const INLINE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+export const INLINE_TYPES = [
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+];
 
-const SHOWN_ID = /\(shown ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)/;
+const SHOWN_ID =
+  /\(shown ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)/;
 
-const isCall = (item: TranscriptItem, name: string): item is ToolItem => item.type === 'tool' && sloppodTool(item) === name;
+const isCall = (item: TranscriptItem, name: string): item is ToolItem =>
+  item.type === "tool" && sloppodTool(item) === name;
 
-export const isPort = (shown: Shown): shown is ShownPort => 'port' in shown;
+export const isPort = (shown: Shown): shown is ShownPort => "port" in shown;
 
 /**
  * The shown file or port each completed `show_user` call in the transcript made, by the call's id: its result names
  * the record (`Shown (shown <id>). …`), which the runtime keeps (`GET /sessions/{id}/shown`). A call whose record isn't
  * loaded yet, or that failed, shows as a tool call.
  */
-export function matchShown(items: TranscriptItem[], shown: Shown[]): Map<string, Shown> {
+export function matchShown(
+  items: TranscriptItem[],
+  shown: Shown[],
+): Map<string, Shown> {
   const byId = new Map(shown.map((item) => [item.id, item]));
   const matched = new Map<string, Shown>();
   for (const item of items) {
-    if (!isCall(item, 'show_user') || item.status !== 'completed') continue;
+    if (!isCall(item, "show_user") || item.status !== "completed") continue;
     const id = resultId(item, SHOWN_ID);
     const record = id ? byId.get(id) : undefined;
     if (record) matched.set(item.toolCallId, record);
@@ -30,7 +44,11 @@ export function matchShown(items: TranscriptItem[], shown: Shown[]): Map<string,
 
 /** How many `show_user` and `retract_shown` calls have completed: when it grows, the records are fetched again. */
 export const shownCalls = (items: TranscriptItem[]) =>
-  items.filter((item) => (isCall(item, 'show_user') || isCall(item, 'retract_shown')) && item.status === 'completed').length;
+  items.filter(
+    (item) =>
+      (isCall(item, "show_user") || isCall(item, "retract_shown")) &&
+      item.status === "completed",
+  ).length;
 
 /** Where a shown file is served on the UI's origin: inline (raster images only), or as a download. */
 export function shownUrl(file: ShownFile, download = false): string {
@@ -39,29 +57,42 @@ export function shownUrl(file: ShownFile, download = false): string {
 }
 
 /** Where a shown file is on its session's files host: `/<shown id>/<file name>`. */
-export const filesPath = (file: ShownFile) => `/${file.id}/${encodeURIComponent(file.name)}`;
+export const filesPath = (file: ShownFile) =>
+  `/${file.id}/${encodeURIComponent(file.name)}`;
 
 /** The ports the session has shown and not taken back, each once, in the order first shown: the header's list. */
 export function shownPorts(shown: Shown[]): ShownPort[] {
   const ports = new Map<number, ShownPort>();
   for (const item of shown) {
-    if (isPort(item) && item.retracted_at === undefined) ports.set(item.port, item);
+    if (isPort(item) && item.retracted_at === undefined)
+      ports.set(item.port, item);
   }
   return [...ports.values()];
 }
 
 /** What the pane beside the chat shows: one of the session's ports, or a shown file on its files host. */
-export type PaneTarget = { kind: 'port'; port: ShownPort } | { kind: 'file'; file: ShownFile };
+export type PaneTarget =
+  { kind: "port"; port: ShownPort } | { kind: "file"; file: ShownFile };
 
 export const paneTitle = (target: PaneTarget) =>
-  target.kind === 'port' ? (target.port.title ?? `Port ${target.port.port}`) : (target.file.title ?? target.file.name);
+  target.kind === "port"
+    ? (target.port.title ?? `Port ${target.port.port}`)
+    : (target.file.title ?? target.file.name);
 
 /** What to mint a one-time login for, as the API takes it, for what the pane shows. */
 export const paneLogin = (target: PaneTarget) =>
-  target.kind === 'port' ? { port: target.port.port } : { files: true as const, path: filesPath(target.file) };
+  target.kind === "port"
+    ? { port: target.port.port }
+    : { files: true as const, path: filesPath(target.file) };
 
 /** A publication's link as it's shared: absolute, on this origin when the runtime gave only a path. */
-export const publicLink = (publication: Publication) => new URL(publication.url, window.location.origin).href;
+export const publicLink = (publication: Publication) =>
+  new URL(publication.url, window.location.origin).href;
 
 /** Where a publication's snapshot is served to its owner, to review before it's published. */
-export const snapshotUrl = (snapshot: string) => `/api/v1/publications/snapshots/${encodeURIComponent(snapshot)}`;
+export const snapshotUrl = (snapshot: string) =>
+  `/api/v1/publications/snapshots/${encodeURIComponent(snapshot)}`;
+
+/** A file of a site's snapshot by its path, so the entry page's relative links resolve within the snapshot. */
+export const snapshotFileUrl = (snapshot: string, path: string) =>
+  `${snapshotUrl(snapshot)}/${path.split("/").map(encodeURIComponent).join("/")}`;

@@ -740,7 +740,11 @@ async fn main() -> anyhow::Result<()> {
         ))
         .route(webhooks::PATH, post(webhooks::receive))
         .route(
-            &format!("{}/{{token}}/{{name}}", publications::PREFIX),
+            &format!("{}/{{token}}/", publications::PREFIX),
+            get(publications::serve),
+        )
+        .route(
+            &format!("{}/{{token}}/{{*path}}", publications::PREFIX),
             get(publications::serve),
         )
         .route(oauth::CLIENT_PATH, get(oauth::client_document))

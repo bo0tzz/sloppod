@@ -1,8 +1,15 @@
-import type { Attachment } from './images.ts';
-import { fetchRetrying, idempotent } from './retry.ts';
-import { newTraceparent } from './trace.ts';
+import type { Attachment } from "./images.ts";
+import { fetchRetrying, idempotent } from "./retry.ts";
+import { newTraceparent } from "./trace.ts";
 
-export type Phase = 'starting' | 'idle' | 'working' | 'waiting' | 'disconnected' | 'parked' | 'stopped';
+export type Phase =
+  | "starting"
+  | "idle"
+  | "working"
+  | "waiting"
+  | "disconnected"
+  | "parked"
+  | "stopped";
 
 export type Session = {
   id: string;
@@ -42,7 +49,14 @@ export type Session = {
   /** Whether the user pinned it (ADR 25): it's never archived by itself, and it's listed first. */
   pinned?: boolean;
   /** Its checkouts with work only in its workspace, as its supervisor last said (ADR 25); absent when it hasn't said. */
-  unpushed_work?: { path: string; head?: string; uncommitted: boolean; unpushed: number; branches?: string[]; stashes?: number }[];
+  unpushed_work?: {
+    path: string;
+    head?: string;
+    uncommitted: boolean;
+    unpushed: number;
+    branches?: string[];
+    stashes?: number;
+  }[];
   /** When it was archived (ADR 25): its pod, volume and keys are gone, and it's read-only until it's resumed (woken). */
   archived_at?: string;
   /** The owner asked for it to be archived, which happens once its pod is gone. */
@@ -77,7 +91,11 @@ export type Session = {
    * after a question; to within 30 s. */
   heard_at?: string;
   /** The work item the session is for (ADR 30), while it's open or active. */
-  work_item?: { id: string; title: string; parts?: { done: number; total: number } };
+  work_item?: {
+    id: string;
+    title: string;
+    parts?: { done: number; total: number };
+  };
   /** What its agent says it's working on (`set_status`, ADR 35), and when it said so; gone once it settles or finishes. */
   status?: { text: string; at: string };
   /** How far along its agent's latest plan is (ADR 35): entries done, of how many, and the one in progress. */
@@ -88,7 +106,7 @@ export type Session = {
   condition_wakes?: number;
 };
 
-export type Doing = { kind: 'tool' | 'message'; text: string; at: string };
+export type Doing = { kind: "tool" | "message"; text: string; at: string };
 
 export type SessionTag = { id: string; name: string };
 
@@ -103,7 +121,6 @@ export type Tag = {
   sessions: number;
   created_at: string;
 };
-
 
 /** Where one of the user's skills comes from in a GitHub repository: a directory (`""` its root) at a commit. */
 export type SkillSource = { repo: string; path: string; commit: string };
@@ -125,14 +142,19 @@ export type Skill = {
 };
 
 /** A skill's file as the API takes and gives it: text in `content`, anything else base64 in `content_b64`. */
-export type SkillFile = { path: string; content?: string; content_b64?: string; executable?: boolean };
+export type SkillFile = {
+  path: string;
+  content?: string;
+  content_b64?: string;
+  executable?: boolean;
+};
 
 export type SkillWithContents = Skill & { contents: SkillFile[] };
 
 /** How a file differs from the skill an update would replace. */
 export type SkillChange = {
   path: string;
-  status: 'added' | 'removed' | 'changed';
+  status: "added" | "removed" | "changed";
   /** A text file's change, as a unified diff. */
   patch?: string;
   /** A file that isn't text: its size before and after. */
@@ -183,7 +205,7 @@ export type WorkDone = {
   /** `owner/repo`, lower case. */
   repo: string;
   number: number;
-  kind: 'pull_request' | 'issue';
+  kind: "pull_request" | "issue";
   /** What the proposals call it, when one did. */
   title?: string;
   url: string;
@@ -192,7 +214,11 @@ export type WorkDone = {
   /** When the last of it was carried out. */
   at: string;
   /** Where a pull request stands now, if the runtime watches it. */
-  state?: { state: 'open' | 'merged' | 'closed'; checks?: 'success' | 'failure' | 'error'; failing?: string[] };
+  state?: {
+    state: "open" | "merged" | "closed";
+    checks?: "success" | "failure" | "error";
+    failing?: string[];
+  };
 };
 
 /** Something the agent asked the user to see with its `highlight` tool; open until they mark it seen. */
@@ -239,6 +265,10 @@ export type Publication = {
   expires_at?: string;
   last_served_at?: string;
   revoked_at?: string;
+  /** A site (ADR 34, 2026-12-22): the file is its entry page, published with the other files under its directory. */
+  site?: boolean;
+  /** How many files it serves, the entry page among them. */
+  files?: number;
 };
 
 /** A port the agent showed the user with `show_user {port}` (ADR 34): it opens on the preview domain. */
@@ -287,7 +317,15 @@ export type Wait = {
   /** A sloppod commit that also ends it, once the runtime's build has it in its history (a deploy brings it). */
   deployed?: string;
   /** A pull request whose checks end the wait once they've all finished (`done`), or at the first failure (`failed`). */
-  pull?: { repo: string; number: number; checks: 'done' | 'failed'; head?: string; set_on?: string; passed_at?: string; passed_checks?: string };
+  pull?: {
+    repo: string;
+    number: number;
+    checks: "done" | "failed";
+    head?: string;
+    set_on?: string;
+    passed_at?: string;
+    passed_checks?: string;
+  };
 };
 
 export type WaitCheck = {
@@ -310,7 +348,7 @@ export type SecretField = {
   /** It takes several lines: a certificate, a key, a kubeconfig. */
   multiline?: boolean;
   /** `base64` where the file holds the value base64-encoded; the user types it plain. */
-  encoding: 'plain' | 'base64';
+  encoding: "plain" | "base64";
 };
 
 /**
@@ -336,7 +374,7 @@ export type SecretRequest = {
     /** The sealer's settings, for its module (for sops, the matched creation rule). */
     settings: unknown;
   };
-  state: 'open' | 'sealed' | 'declined' | 'withdrawn';
+  state: "open" | "sealed" | "declined" | "withdrawn";
   reason?: string;
   created_at: string;
   closed_at?: string;
@@ -366,7 +404,13 @@ export type NewSession = {
 };
 
 /** A file uploaded for a message to link to, and where it will be in the session's pod. */
-export type Upload = { id: string; name: string; path: string; mimeType: string; size: number };
+export type Upload = {
+  id: string;
+  name: string;
+  path: string;
+  mimeType: string;
+  size: number;
+};
 
 /** One grant of a starting set: a built-in offered, `repo` with its repository, or one of the user's own capabilities by name. */
 export type StartingGrant = {
@@ -374,7 +418,13 @@ export type StartingGrant = {
   /** For `repo`, which repository, and `branches: 'named'` to have the session name its own branches there (ADR 2,
    * 2026-12-10); for `work`, which of the user's graphs, by id, and at which level (`track` if not given); for a
    * server a source offers, its reference, added as the user's under `capability` if it isn't yet. */
-  params?: { repo?: string; branches?: 'named'; graph?: string; level?: 'read' | 'track' | 'plan'; offered?: string };
+  params?: {
+    repo?: string;
+    branches?: "named";
+    graph?: string;
+    level?: "read" | "track" | "plan";
+    offered?: string;
+  };
   /** For `repo` only: one of the user's `github-user` tokens that reaches it, to act as them there; else the GitHub App. */
   credential?: string;
 };
@@ -384,7 +434,7 @@ export type StartingGrant = {
 export type StartingSet = {
   repo: string | null;
   /** Where `repo` was found: the message, or the work item the session is for. */
-  repo_from: 'message' | 'work_item' | null;
+  repo_from: "message" | "work_item" | null;
   capabilities: string[];
   /** The built-ins the user can choose from, those suggested among them. */
   offered: string[];
@@ -407,7 +457,11 @@ export type Grant = {
 
 /** A change to one of a session's grants: when it runs out (`null`: never), narrowing it, or the accounts a model grant
  * acts with, in order (ADR 29). */
-export type GrantChange = { expires_at?: string | null; narrow?: true; credentials?: string[] };
+export type GrantChange = {
+  expires_at?: string | null;
+  narrow?: true;
+  credentials?: string[];
+};
 
 /** One session's work on a repository's board (ADR 33, `docs/api.md` "Boards"). */
 export type BoardSession = {
@@ -418,24 +472,50 @@ export type BoardSession = {
   item: { id: string; title: string; graph_id: string } | null;
   /** Its session post; null for a session that only pushes there. */
   started_at: string | null;
-  branches: { branch: string; base: string; files: string[]; updated_at: string }[];
-  pull_requests: { number: number; url: string; branch: string; base: string; state: 'OPEN'; created_at: string; updated_at: string }[];
+  branches: {
+    branch: string;
+    base: string;
+    files: string[];
+    updated_at: string;
+  }[];
+  pull_requests: {
+    number: number;
+    url: string;
+    branch: string;
+    base: string;
+    state: "OPEN";
+    created_at: string;
+    updated_at: string;
+  }[];
   /** Plans it posted: what it means to do, and the paths it touches. */
   plans: BoardPlan[];
 };
 /** A plan a session posted to its repository's board (ADR 33, step 2). */
-export type BoardPlan = { id: string; text: string; paths: string[]; branch: string; created_at: string; updated_at: string };
+export type BoardPlan = {
+  id: string;
+  text: string;
+  paths: string[];
+  branch: string;
+  created_at: string;
+  updated_at: string;
+};
 /** What the user's sessions are doing on one repository; `repo` is owner/name, lowercase. */
 export type Board = { repo: string; sessions: BoardSession[] };
 
 /** One of the user's work graphs (ADR 30). */
 /** `inbox_id` and `inbox_waiting` (#611) come with the list of graphs, once the sweep has made an Inbox. */
-export type WorkGraph = { id: string; name: string; created_at: string; inbox_id?: string; inbox_waiting?: number };
+export type WorkGraph = {
+  id: string;
+  name: string;
+  created_at: string;
+  inbox_id?: string;
+  inbox_waiting?: number;
+};
 /** What a `work` grant lets a session do with its graph. */
-export type WorkLevel = 'read' | 'track' | 'plan';
+export type WorkLevel = "read" | "track" | "plan";
 
-export type WorkState = 'open' | 'active' | 'done' | 'dropped';
-export type WorkLinkKind = 'issue' | 'pull_request' | 'session' | 'proposal';
+export type WorkState = "open" | "active" | "done" | "dropped";
+export type WorkLinkKind = "issue" | "pull_request" | "session" | "proposal";
 /** What an item links to (`docs/api.md`, "Work"). */
 export type WorkLink = {
   id: string;
@@ -443,8 +523,8 @@ export type WorkLink = {
   kind: WorkLinkKind;
   /** `owner/repo#n` for issues and pull requests; an id otherwise. */
   target: string;
-  role: 'completes' | 'related';
-  status: 'open' | 'finished' | 'abandoned';
+  role: "completes" | "related";
+  status: "open" | "finished" | "abandoned";
   created_at: string;
 };
 /** A session's wrap-up of an item: what's done and what's left, and where it pushed its work. */
@@ -589,7 +669,8 @@ export type AutopilotRun = {
   stopped_at: string | null;
   /** `ended` at its time, `spent` once its last window had nothing to start, `stopped` by the user, its target `done` or
    * `dropped`, or `stuck` once it had been stuck on what only the user moves for 12 hours. */
-  stop_reason: 'ended' | 'spent' | 'stopped' | 'done' | 'dropped' | 'stuck' | null;
+  stop_reason:
+    "ended" | "spent" | "stopped" | "done" | "dropped" | "stuck" | null;
   /** Its sessions were let go to finish when it was stopped, rather than parked and held. */
   released: boolean;
   /** When you stopped it to wrap its sessions up: it starts nothing more, and ends at `ends_at`, 20 minutes on. */
@@ -626,7 +707,7 @@ export type AutopilotQuota = {
 export type AutopilotWaiting = {
   item_id: string;
   title: string;
-  on: 'owner' | 'session' | 'time';
+  on: "owner" | "session" | "time";
   session_id: string | null;
   until?: string;
 };
@@ -636,7 +717,7 @@ export type AutopilotPace = {
   /** Utilization of the five-hour window per hour, per session holding a slot. */
   rate: number | null;
   /** What the rate is by: `spend`, `blend`, `finished`, `last` or `slots` (docs/api.md, Pacing). */
-  rate_by?: 'spend' | 'blend' | 'finished' | 'last' | 'slots' | null;
+  rate_by?: "spend" | "blend" | "finished" | "last" | "slots" | null;
   /** Utilization per hour the account's other use takes, when the rate is by what the run's sessions spend. */
   others?: number | null;
   target: number | null;
@@ -707,18 +788,18 @@ export type AutopilotSuggestionCaps = {
   /** The ready items, each a session's need; null without a need to go by. */
   work: number | null;
   /** The one the estimate is. */
-  binding: 'windows' | 'week' | 'work';
+  binding: "windows" | "week" | "work";
 };
 
 export type ProposalStatus =
-  | 'in_review'
-  | 'changes_requested'
-  | 'pending'
-  | 'approved'
-  | 'rejected'
-  | 'executed'
-  | 'failed'
-  | 'withdrawn';
+  | "in_review"
+  | "changes_requested"
+  | "pending"
+  | "approved"
+  | "rejected"
+  | "executed"
+  | "failed"
+  | "withdrawn";
 
 export type PullRequestPayload = {
   repo: string;
@@ -747,15 +828,25 @@ export type MergePayload = {
   reviewed_sha?: string;
 };
 /** `branches: 'named'`: the session names its own branches there, each granted by a person (ADR 2, 2026-12-10). */
-export type RepoGrantPayload = { repo: string; reason: string; branch: string; branches?: 'session' | 'named' };
+export type RepoGrantPayload = {
+  repo: string;
+  reason: string;
+  branch: string;
+  branches?: "session" | "named";
+};
 /** `work`, where it goes in a work graph once filed, is the session's and kept as it is through edits. */
-export type IssueDraft = { title: string; body: string; labels: string[]; work?: Record<string, unknown> };
+export type IssueDraft = {
+  title: string;
+  body: string;
+  labels: string[];
+  work?: Record<string, unknown>;
+};
 export type IssuesPayload = { repo: string; issues: IssueDraft[] };
 /** An update to an issue, or to a pull request: a pull request's `close` is just `true`, and it can be marked `ready`. */
 export type IssueUpdate = {
   number: number;
   comment?: string;
-  close?: 'completed' | 'not_planned' | 'duplicate' | true;
+  close?: "completed" | "not_planned" | "duplicate" | true;
   reopen?: boolean;
   ready?: boolean;
   title?: string;
@@ -775,7 +866,7 @@ export type ProposalEdits = {
   /** `sloppod.grant.request`: when the grant runs out, or `null` for never; `sloppod.shown.publish`: when the link does. */
   expires_at?: string | null;
   /** `sloppod.grant.request` for a `host`: this session, or all the user's sessions. */
-  scope?: 'session' | 'owner';
+  scope?: "session" | "owner";
 };
 
 export type Proposal = {
@@ -819,10 +910,16 @@ export type Proposal = {
 };
 
 /** A proposal on the dashboard, with its latest review round's verdict (ADR 24), absent while the round runs. */
-export type DashboardProposal = Proposal & { review?: { round: number; verdict?: 'pass' | 'changes'; summary?: string } };
+export type DashboardProposal = Proposal & {
+  review?: { round: number; verdict?: "pass" | "changes"; summary?: string };
+};
 
 /** What a session's agent last said of its work: its finish summary, else its report to its parent, else its status. */
-export type SessionSummary = { text: string; source: 'finish' | 'report' | 'status'; at?: string };
+export type SessionSummary = {
+  text: string;
+  source: "finish" | "report" | "status";
+  at?: string;
+};
 
 /** The home page's dashboard (#137), past what sessions themselves say; see docs/api.md. */
 export type Dashboard = {
@@ -830,9 +927,27 @@ export type Dashboard = {
   since: string;
   last_visit: string | null;
   proposals: DashboardProposal[];
-  questions: { id: string; session_id: string; questions: string[]; asked_at: string }[];
-  failures: { session_id: string; title: string; description?: string; at: string; count: number }[];
-  merged: { session_id: string; repo: string; number: number; title?: string; url: string; at: string }[];
+  questions: {
+    id: string;
+    session_id: string;
+    questions: string[];
+    asked_at: string;
+  }[];
+  failures: {
+    session_id: string;
+    title: string;
+    description?: string;
+    at: string;
+    count: number;
+  }[];
+  merged: {
+    session_id: string;
+    repo: string;
+    number: number;
+    title?: string;
+    url: string;
+    at: string;
+  }[];
   unfinished: {
     id: string;
     graph_id: string;
@@ -844,10 +959,24 @@ export type Dashboard = {
     branch?: string;
     at: string | null;
   }[];
-  done_items: { id: string; graph_id: string; graph: string; title: string; at: string | null }[];
+  done_items: {
+    id: string;
+    graph_id: string;
+    graph: string;
+    title: string;
+    at: string | null;
+  }[];
   summaries: Record<string, SessionSummary>;
   /** The user's autopilot runs that stopped since, newest first, to open each one's view. */
-  runs: { id: string; graph_id: string; graph: string; started_at: string; stopped_at: string; stop_reason: string | null; digest: boolean }[];
+  runs: {
+    id: string;
+    graph_id: string;
+    graph: string;
+    started_at: string;
+    stopped_at: string;
+    stop_reason: string | null;
+    digest: boolean;
+  }[];
   /** The user's sign-ins to MCP servers that have lapsed (ADR 21), until they sign in again or delete them. */
   sign_ins?: LapsedSignIn[];
   /** The user's credentials whose provider refuses them. */
@@ -873,15 +1002,26 @@ export type DashboardRun = {
   /** The five-hour windows it went through; absent on an endpoint or from before they were kept. */
   windows?: { from: string; to: string }[];
   /** The account's weekly utilization as it started and stopped; `spent` is absent when the week reset during it. */
-  week?: { at_start: number; at_stop: number; spent?: number; reset_during: boolean };
-  digest: { on: boolean; session_id?: string; text?: string; at?: string; error?: string };
+  week?: {
+    at_start: number;
+    at_stop: number;
+    spent?: number;
+    reset_during: boolean;
+  };
+  digest: {
+    on: boolean;
+    session_id?: string;
+    text?: string;
+    at?: string;
+    error?: string;
+  };
 };
 
 /** A change a `sloppod.work.plan` proposal makes to a work graph (ADR 30). */
 export type WorkPlanChange = {
   item: string;
   title: string;
-  action: 'move' | 'drop' | 'reopen' | 'mark_unattended';
+  action: "move" | "drop" | "reopen" | "mark_unattended";
   /** For a move: the new parent, `null` for the top level, left out to stay. */
   parent_id?: string | null;
   /** For a move: the sibling it goes after, `null` for first, left out for last. */
@@ -902,7 +1042,7 @@ export type StandingApproval = {
   created_at: string;
 };
 
-export type NewStandingApproval = Omit<StandingApproval, 'id' | 'created_at'>;
+export type NewStandingApproval = Omit<StandingApproval, "id" | "created_at">;
 
 /** One of the hosts the user lets all their sessions reach directly (#95). */
 export type OwnerHost = {
@@ -919,7 +1059,7 @@ export type DirectHosts = { packages: string[]; own: OwnerHost[] };
 /** A reviewer's finding; an id carried over from an earlier round marks the same finding. */
 export type ReviewFinding = {
   id: string;
-  severity: 'p0' | 'p1' | 'p2';
+  severity: "p0" | "p1" | "p2";
   category: string;
   title: string;
   explanation: string;
@@ -936,7 +1076,7 @@ export type Review = {
   /** The author's replies to the previous round's findings. */
   replies?: string;
   /** Absent while the round runs. */
-  verdict?: 'pass' | 'changes';
+  verdict?: "pass" | "changes";
   summary?: string;
   findings: ReviewFinding[];
   /** Ids of the previous round's findings that no longer hold. */
@@ -945,11 +1085,10 @@ export type Review = {
   finished_at?: string;
 };
 
-
 /** A user's comment on lines of a proposal's diff (#52): `side` is `old` for removed lines; `head` names a stack's branch. */
 export type LineComment = {
   path: string;
-  side: 'old' | 'new';
+  side: "old" | "new";
   line: number;
   end_line?: number;
   body: string;
@@ -988,17 +1127,37 @@ export type ProposalDetail = Proposal & {
   interdiff_error?: string;
   /** `sloppod.shown.publish` of a file published already: the snapshot its link serves now. */
   previous_snapshot?: string | null;
+  /** `sloppod.shown.publish`: the entry page's name and whether it's a site, of what its link serves now. */
+  previous_name?: string | null;
+  previous_site?: boolean;
+  /** `sloppod.shown.publish`: every file the snapshot holds, its entry page first. */
+  files?: { path: string; content_type: string; size: number }[];
 };
 
 /** Pull requests that build on each other, bottom first; each merges into the one below it. */
 export type StackPayload = {
   repo: string;
   base: string;
-  pull_requests: { head: string; base: string; head_sha: string; title: string; body: string; draft: boolean }[];
+  pull_requests: {
+    head: string;
+    base: string;
+    head_sha: string;
+    title: string;
+    body: string;
+    draft: boolean;
+  }[];
   auto_merge?: boolean;
 };
 
-export type CredentialKind = 'claude' | 'github-app' | 'memini' | 'chatgpt' | 'github-user' | 'token' | 'endpoint' | 'oauth';
+export type CredentialKind =
+  | "claude"
+  | "github-app"
+  | "memini"
+  | "chatgpt"
+  | "github-user"
+  | "token"
+  | "endpoint"
+  | "oauth";
 
 export type Credential = {
   id: string;
@@ -1025,7 +1184,12 @@ export type GitHubUserConfig = {
 };
 
 /** A sign-in to a definition's server that has lapsed: only signing in again mends it. */
-export type LapsedSignIn = { credential: string; definition: string; name: string; signed_out: { at: string; reason: string } };
+export type LapsedSignIn = {
+  credential: string;
+  definition: string;
+  name: string;
+  signed_out: { at: string; reason: string };
+};
 
 /** How the user would sign in to a definition's server that takes only OAuth (ADR 21), discovered when it's asked. */
 export type OAuthDiscovery = {
@@ -1034,7 +1198,7 @@ export type OAuthDiscovery = {
   /** The authorization server it would sign in at. */
   issuer?: string;
   /** Which client it would use; `none`: give one (`client` when starting). */
-  registration: 'pre-registered' | 'cimd' | 'dcr' | 'none';
+  registration: "pre-registered" | "cimd" | "dcr" | "none";
   /** What it would ask for, which the user can change. */
   scopes: string[];
   /** To register a client by hand. */
@@ -1046,7 +1210,10 @@ export type OAuthDiscovery = {
 };
 
 /** `client.issuer` is the authorization server Settings showed, which the client was registered with. */
-export type StartOAuth = { scopes?: string[]; client?: { client_id: string; client_secret?: string; issuer: string } };
+export type StartOAuth = {
+  scopes?: string[];
+  client?: { client_id: string; client_secret?: string; issuer: string };
+};
 
 /** One of the user's own capabilities (ADR 2): an MCP server the runtime serves to the sessions granted it, by name. */
 export type Definition = {
@@ -1063,10 +1230,19 @@ export type Definition = {
   available?: boolean;
 };
 
-export type NewDefinition = { name: string; description: string; mcp_url: string; credential_id?: string };
+export type NewDefinition = {
+  name: string;
+  description: string;
+  mcp_url: string;
+  credential_id?: string;
+};
 
 /** Changes to a definition; what's absent stays, a `null` credential takes it off. Not `mcp_url` for a sourced one. */
-export type DefinitionUpdate = { description?: string; mcp_url?: string; credential_id?: string | null };
+export type DefinitionUpdate = {
+  description?: string;
+  mcp_url?: string;
+  credential_id?: string | null;
+};
 
 /** An MCP server a definition source offers every user (#405), e.g. one the ToolHive operator runs. */
 export type OfferedServer = {
@@ -1090,18 +1266,39 @@ export type OfferedServer = {
 /** What the deployment offers of `kube` (ADR 2): its levels, where they may be granted, and how long one that writes runs. */
 export type KubeOffer = {
   /** In the order offered; `unavailable` says why one can't be granted now, `writes` whether one that can writes. */
-  levels: { name: string; cluster_role: string; writes?: boolean; unavailable?: string }[];
+  levels: {
+    name: string;
+    cluster_role: string;
+    writes?: boolean;
+    unavailable?: string;
+  }[];
   /** Those listed and those the selector matches now. */
   namespaces: string[];
   cluster: boolean;
   max_write_hours: number;
 };
 /** A `kube` grant's params: a level, and the namespaces it's in or `cluster: true`. */
-export type KubeParams = { level: string; namespaces?: string[]; cluster?: boolean; checked?: string };
+export type KubeParams = {
+  level: string;
+  namespaces?: string[];
+  cluster?: boolean;
+  checked?: string;
+};
 /** A `kube` grant checked but not made. */
 /** `checked` is what it was checked as: given with the grant, the runtime refuses it (409) if that changed since. */
-export type KubeCheck = { description: string; writes: boolean; sensitive: boolean; warnings: string[]; checked: string };
-export type AddOfferedServer = { reference: string; name: string; description: string; credential_id?: string };
+export type KubeCheck = {
+  description: string;
+  writes: boolean;
+  sensitive: boolean;
+  warnings: string[];
+  checked: string;
+};
+export type AddOfferedServer = {
+  reference: string;
+  name: string;
+  description: string;
+  credential_id?: string;
+};
 
 export type NewCredential = {
   kind: CredentialKind;
@@ -1140,7 +1337,7 @@ export type SpentKey = {
   observed_at: string;
 };
 
-export type QuotaStatus = 'allowed' | 'warning' | 'rejected';
+export type QuotaStatus = "allowed" | "warning" | "rejected";
 
 export type QuotaWindow = {
   /** `five_hour` and `seven_day` for the session and weekly limits. */
@@ -1180,10 +1377,20 @@ export type Settings = {
 };
 
 /** Whether proposals are reviewed by another model before a human sees them. */
-export type ReviewPolicy = 'off' | 'required';
+export type ReviewPolicy = "off" | "required";
 
 /** The kinds of error the runtime answers with (`docs/api.md`), in `error.code`. */
-export type ErrorCode = 'invalid' | 'unauthenticated' | 'forbidden' | 'not_found' | 'conflict' | 'gone' | 'unsupported_type' | 'unavailable' | 'upstream' | 'internal';
+export type ErrorCode =
+  | "invalid"
+  | "unauthenticated"
+  | "forbidden"
+  | "not_found"
+  | "conflict"
+  | "gone"
+  | "unsupported_type"
+  | "unavailable"
+  | "upstream"
+  | "internal";
 
 export class ApiError extends Error {
   constructor(
@@ -1196,7 +1403,7 @@ export class ApiError extends Error {
   }
 }
 
-const RELOADED_AT = 'sloppod.reloaded-for-sign-in';
+const RELOADED_AT = "sloppod.reloaded-for-sign-in";
 
 /** On a 401, the token the gateway forwards has lapsed (ADR 23): reloading the page once sends the browser through
  * its login. A second 401 straight after is shown as an error rather than reloading again. */
@@ -1214,8 +1421,8 @@ async function failure(response: Response): Promise<ApiError> {
   let code: ErrorCode | undefined;
   try {
     const { error } = await response.json();
-    if (typeof error?.message === 'string') message = error.message;
-    if (typeof error?.code === 'string') code = error.code;
+    if (typeof error?.message === "string") message = error.message;
+    if (typeof error?.code === "string") code = error.code;
   } catch {
     // not JSON; keep the status line
   }
@@ -1228,13 +1435,20 @@ async function imageLink(url: string): Promise<Blob | null> {
   // It only reads the image, so it's safe to repeat.
   const response = await fetchRetrying(
     fetch,
-    '/api/v1/image-link',
-    { method: 'POST', headers: { 'content-type': 'application/json', traceparent: newTraceparent() }, body: JSON.stringify({ url }) },
+    "/api/v1/image-link",
+    {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        traceparent: newTraceparent(),
+      },
+      body: JSON.stringify({ url }),
+    },
     { repeatable: true },
   );
   if (!response.ok) {
     const error = await failure(response);
-    if (error.code === 'invalid') return null;
+    if (error.code === "invalid") return null;
     throw error;
   }
   return response.blob();
@@ -1250,15 +1464,23 @@ function uploadFile(
   onProgress?: (sent: number) => void,
   signal?: AbortSignal,
 ): Promise<Upload> {
-  const path = session ? `/sessions/${encodeURIComponent(session)}/uploads` : '/uploads';
+  const path = session
+    ? `/sessions/${encodeURIComponent(session)}/uploads`
+    : "/uploads";
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
-    request.open('POST', `/api/v1${path}?name=${encodeURIComponent(file.name)}`);
-    request.setRequestHeader('content-type', file.type || 'application/octet-stream');
+    request.open(
+      "POST",
+      `/api/v1${path}?name=${encodeURIComponent(file.name)}`,
+    );
+    request.setRequestHeader(
+      "content-type",
+      file.type || "application/octet-stream",
+    );
     request.upload.onprogress = (event) => onProgress?.(event.loaded);
     request.onerror = () => reject(new Error("the upload didn't get through"));
-    request.onabort = () => reject(new Error('the upload was cancelled'));
-    signal?.addEventListener('abort', () => request.abort(), { once: true });
+    request.onabort = () => reject(new Error("the upload was cancelled"));
+    signal?.addEventListener("abort", () => request.abort(), { once: true });
     request.onload = () => {
       if (request.status >= 200 && request.status < 300) {
         try {
@@ -1268,7 +1490,10 @@ function uploadFile(
         }
         return;
       }
-      const response = new Response(request.responseText, { status: request.status, statusText: request.statusText });
+      const response = new Response(request.responseText, {
+        status: request.status,
+        statusText: request.statusText,
+      });
       failure(response).then(reject, reject);
     };
     request.send(file);
@@ -1280,7 +1505,12 @@ function uploadFile(
  * `repeatable`) is tried again on a `502`, `503` or `504` or a dropped connection, as during a rolling deploy; any other
  * is sent once, since it may have been carried out before it failed.
  */
-async function call<T>(method: string, path: string, body?: unknown, options: { repeatable?: boolean } = {}): Promise<T> {
+async function call<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  options: { repeatable?: boolean } = {},
+): Promise<T> {
   const response = await fetchRetrying(
     fetch,
     `/api/v1${path}`,
@@ -1288,7 +1518,7 @@ async function call<T>(method: string, path: string, body?: unknown, options: { 
       method,
       headers: {
         traceparent: newTraceparent(),
-        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     },
@@ -1304,139 +1534,302 @@ async function call<T>(method: string, path: string, body?: unknown, options: { 
 export const api = {
   imageLink,
   uploadFile,
-  listSessions: () => call<Session[]>('GET', '/sessions'),
+  listSessions: () => call<Session[]>("GET", "/sessions"),
   /** The user is here now; says when their visit before this one ended. */
-  seen: () => call<{ last_visit: string | null }>('POST', '/me/seen', {}),
+  seen: () => call<{ last_visit: string | null }>("POST", "/me/seen", {}),
   getDashboard: (anchor: { since?: string; run?: string } = {}) =>
-    call<Dashboard>('GET', `/dashboard${anchor.run ? `?run=${encodeURIComponent(anchor.run)}` : anchor.since ? `?since=${encodeURIComponent(anchor.since)}` : ''}`),
-  getSession: (id: string) => call<Session>('GET', `/sessions/${encodeURIComponent(id)}`),
-  createSession: (body: NewSession) => call<Session>('POST', '/sessions', body),
+    call<Dashboard>(
+      "GET",
+      `/dashboard${anchor.run ? `?run=${encodeURIComponent(anchor.run)}` : anchor.since ? `?since=${encodeURIComponent(anchor.since)}` : ""}`,
+    ),
+  getSession: (id: string) =>
+    call<Session>("GET", `/sessions/${encodeURIComponent(id)}`),
+  createSession: (body: NewSession) => call<Session>("POST", "/sessions", body),
   /** With `workItem`, what's suggested follows that item too. */
   suggestSession: (prompt: string, workItem?: string) =>
-    call<StartingSet>('POST', '/sessions/suggest', { prompt, ...(workItem ? { work_item: workItem } : {}) }),
-  listCapabilities: () => call<Definition[]>('GET', '/capabilities'),
-  createCapability: (body: NewDefinition) => call<Definition>('POST', '/capabilities', body),
+    call<StartingSet>("POST", "/sessions/suggest", {
+      prompt,
+      ...(workItem ? { work_item: workItem } : {}),
+    }),
+  listCapabilities: () => call<Definition[]>("GET", "/capabilities"),
+  createCapability: (body: NewDefinition) =>
+    call<Definition>("POST", "/capabilities", body),
   updateCapability: (id: string, body: DefinitionUpdate) =>
-    call<Definition>('PATCH', `/capabilities/${encodeURIComponent(id)}`, body),
-  deleteCapability: (id: string) => call<void>('DELETE', `/capabilities/${encodeURIComponent(id)}`),
-  getOAuth: (id: string) => call<OAuthDiscovery>('GET', `/capabilities/${encodeURIComponent(id)}/oauth`),
+    call<Definition>("PATCH", `/capabilities/${encodeURIComponent(id)}`, body),
+  deleteCapability: (id: string) =>
+    call<void>("DELETE", `/capabilities/${encodeURIComponent(id)}`),
+  getOAuth: (id: string) =>
+    call<OAuthDiscovery>(
+      "GET",
+      `/capabilities/${encodeURIComponent(id)}/oauth`,
+    ),
   startOAuth: (id: string, body: StartOAuth) =>
-    call<{ authorize_url: string }>('POST', `/capabilities/${encodeURIComponent(id)}/oauth`, body),
-  listOfferedServers: () => call<OfferedServer[]>('GET', '/capabilities/offered'),
-  addOfferedServer: (body: AddOfferedServer) => call<Definition>('POST', '/capabilities/offered', body),
+    call<{ authorize_url: string }>(
+      "POST",
+      `/capabilities/${encodeURIComponent(id)}/oauth`,
+      body,
+    ),
+  listOfferedServers: () =>
+    call<OfferedServer[]>("GET", "/capabilities/offered"),
+  addOfferedServer: (body: AddOfferedServer) =>
+    call<Definition>("POST", "/capabilities/offered", body),
   /** `null` where the deployment doesn't offer Kubernetes access. */
-  getKubeOffer: () => call<KubeOffer | null>('GET', '/kube'),
+  getKubeOffer: () => call<KubeOffer | null>("GET", "/kube"),
   /** What a `kube` grant would reach and its warnings, before it's made; refused as granting it would be. */
-  checkKube: (params: KubeParams) => call<KubeCheck>('POST', '/kube/check', params, { repeatable: true }),
+  checkKube: (params: KubeParams) =>
+    call<KubeCheck>("POST", "/kube/check", params, { repeatable: true }),
   /** Renames it (the agent doesn't rename it after this), or pins or unpins it. */
   updateSession: (id: string, change: { title?: string; pinned?: boolean }) =>
-    call<Session>('PATCH', `/sessions/${encodeURIComponent(id)}`, change),
-  deleteSession: (id: string) => call<void>('DELETE', `/sessions/${encodeURIComponent(id)}`),
-  listDeletedSessions: () => call<Session[]>('GET', '/sessions/deleted'),
-  restoreSession: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/restore`, {}),
-  parkSession: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/park`, {}),
+    call<Session>("PATCH", `/sessions/${encodeURIComponent(id)}`, change),
+  deleteSession: (id: string) =>
+    call<void>("DELETE", `/sessions/${encodeURIComponent(id)}`),
+  listDeletedSessions: () => call<Session[]>("GET", "/sessions/deleted"),
+  restoreSession: (id: string) =>
+    call<Session>("POST", `/sessions/${encodeURIComponent(id)}/restore`, {}),
+  parkSession: (id: string) =>
+    call<Session>("POST", `/sessions/${encodeURIComponent(id)}/park`, {}),
   /** Restarts the agent in its running turn, which has gone quiet; it's told, and carries on. */
-  restartAgent: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/restart`, {}),
+  restartAgent: (id: string) =>
+    call<Session>("POST", `/sessions/${encodeURIComponent(id)}/restart`, {}),
   /** Every session volume the cluster holds that the user should see (#455): their sessions', and unknown ones. */
-  getStorage: () => call<Storage>('GET', '/storage'),
+  getStorage: () => call<Storage>("GET", "/storage"),
   /** The user's word that a session's history may be read by their other sessions on the same repositories (#506). */
-  verifyHistory: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/history/verify`, {}),
+  verifyHistory: (id: string) =>
+    call<Session>(
+      "POST",
+      `/sessions/${encodeURIComponent(id)}/history/verify`,
+      {},
+    ),
   setVolumeKept: (id: string, kept: boolean) =>
-    call<Session>('PUT', `/sessions/${encodeURIComponent(id)}/volume`, { kept }),
-  wakeSession: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/wake`, {}),
+    call<Session>("PUT", `/sessions/${encodeURIComponent(id)}/volume`, {
+      kept,
+    }),
+  wakeSession: (id: string) =>
+    call<Session>("POST", `/sessions/${encodeURIComponent(id)}/wake`, {}),
   /** Parks it if it isn't, and archives it once its pod is gone (ADR 25). */
-  archiveSession: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/archive`, {}),
+  archiveSession: (id: string) =>
+    call<Session>("POST", `/sessions/${encodeURIComponent(id)}/archive`, {}),
   /** Write access to `repo`; with `credential`, one of the user's GitHub tokens, the session acts on it as them (ADR 29). */
   addSessionRepo: (id: string, repo: string, credential?: string) =>
-    call<Session>('POST', `/sessions/${encodeURIComponent(id)}/repos`, { repo, credential }),
+    call<Session>("POST", `/sessions/${encodeURIComponent(id)}/repos`, {
+      repo,
+      credential,
+    }),
   /** `params` for `work`: the graph and the level (ADR 30); for a server a source offers, its reference. */
   grantSession: (
     id: string,
     capability: string,
     expires_at?: string,
-    params?: { graph: string; level: WorkLevel } | { offered: string } | { host: string } | KubeParams,
+    params?:
+      | { graph: string; level: WorkLevel }
+      | { offered: string }
+      | { host: string }
+      | KubeParams,
   ) =>
-    call<Session>('POST', `/sessions/${encodeURIComponent(id)}/grants`, { capability, expires_at, params }),
+    call<Session>("POST", `/sessions/${encodeURIComponent(id)}/grants`, {
+      capability,
+      expires_at,
+      params,
+    }),
   /** The repositories whose boards have posts, with how many sessions each. */
-  listBoards: () => call<{ repo: string; sessions: number }[]>('GET', '/boards'),
-  getBoard: (repo: string) => call<Board>('GET', `/boards/${repo.split('/').map(encodeURIComponent).join('/')}`),
-  listWorkGraphs: () => call<WorkGraph[]>('GET', '/work/graphs'),
-  createWorkGraph: (name: string) => call<WorkGraph>('POST', '/work/graphs', { name }),
-  getWorkGraph: (id: string) => call<WorkGraph & { items: WorkItem[] }>('GET', `/work/graphs/${encodeURIComponent(id)}`),
-  workFrontier: (id: string) => call<WorkItem[]>('GET', `/work/graphs/${encodeURIComponent(id)}/frontier`),
-  workCosts: (id: string) => call<WorkCosts>('GET', `/work/graphs/${encodeURIComponent(id)}/costs`),
-  getWorkItem: (id: string) => call<WorkItem>('GET', `/work/items/${encodeURIComponent(id)}`),
+  listBoards: () =>
+    call<{ repo: string; sessions: number }[]>("GET", "/boards"),
+  getBoard: (repo: string) =>
+    call<Board>(
+      "GET",
+      `/boards/${repo.split("/").map(encodeURIComponent).join("/")}`,
+    ),
+  listWorkGraphs: () => call<WorkGraph[]>("GET", "/work/graphs"),
+  createWorkGraph: (name: string) =>
+    call<WorkGraph>("POST", "/work/graphs", { name }),
+  getWorkGraph: (id: string) =>
+    call<WorkGraph & { items: WorkItem[] }>(
+      "GET",
+      `/work/graphs/${encodeURIComponent(id)}`,
+    ),
+  workFrontier: (id: string) =>
+    call<WorkItem[]>("GET", `/work/graphs/${encodeURIComponent(id)}/frontier`),
+  workCosts: (id: string) =>
+    call<WorkCosts>("GET", `/work/graphs/${encodeURIComponent(id)}/costs`),
+  getWorkItem: (id: string) =>
+    call<WorkItem>("GET", `/work/items/${encodeURIComponent(id)}`),
   /** `after`: the sibling it goes right after; `null` for first, left out for last. */
-  addWorkItem: (graph: string, item: { title: string; description?: string; parent_id?: string | null; after?: string | null }) =>
-    call<WorkItem>('POST', `/work/graphs/${encodeURIComponent(graph)}/items`, item),
+  addWorkItem: (
+    graph: string,
+    item: {
+      title: string;
+      description?: string;
+      parent_id?: string | null;
+      after?: string | null;
+    },
+  ) =>
+    call<WorkItem>(
+      "POST",
+      `/work/graphs/${encodeURIComponent(graph)}/items`,
+      item,
+    ),
   /** Changing the description clears `unattended` unless the same edit sets it. */
-  editWorkItem: (id: string, edit: { title?: string; description?: string; unattended?: boolean }) =>
-    call<WorkItem>('PATCH', `/work/items/${encodeURIComponent(id)}`, edit),
-  setWorkState: (id: string, state: WorkState) => call<WorkItem>('POST', `/work/items/${encodeURIComponent(id)}/state`, { state }),
+  editWorkItem: (
+    id: string,
+    edit: { title?: string; description?: string; unattended?: boolean },
+  ) => call<WorkItem>("PATCH", `/work/items/${encodeURIComponent(id)}`, edit),
+  setWorkState: (id: string, state: WorkState) =>
+    call<WorkItem>("POST", `/work/items/${encodeURIComponent(id)}/state`, {
+      state,
+    }),
   /** Reparents and reranks: `parent_id` `null` for the top level, left out to stay; `after` as for `addWorkItem`. */
-  moveWorkItem: (id: string, to: { parent_id?: string | null; after?: string | null }) =>
-    call<WorkItem>('POST', `/work/items/${encodeURIComponent(id)}/move`, to),
+  moveWorkItem: (
+    id: string,
+    to: { parent_id?: string | null; after?: string | null },
+  ) => call<WorkItem>("POST", `/work/items/${encodeURIComponent(id)}/move`, to),
   /** With a `delay` in seconds, `blocked` also waits that long after `blocker` is done; on an edge that's there, it sets the delay. */
-  addWorkBlock: (blocker: string, blocked: string, delay: number | null = null) =>
-    call<WorkItem>('POST', `/work/items/${encodeURIComponent(blocker)}/blocks`, { item: blocked, delay }),
+  addWorkBlock: (
+    blocker: string,
+    blocked: string,
+    delay: number | null = null,
+  ) =>
+    call<WorkItem>(
+      "POST",
+      `/work/items/${encodeURIComponent(blocker)}/blocks`,
+      { item: blocked, delay },
+    ),
   /** Blocks it until a time, or with `null` lets it go of the one it had. */
   blockWorkItemUntil: (id: string, until: string | null) =>
-    call<WorkItem>('POST', `/work/items/${encodeURIComponent(id)}/until`, { until }),
+    call<WorkItem>("POST", `/work/items/${encodeURIComponent(id)}/until`, {
+      until,
+    }),
   removeWorkBlock: (blocker: string, blocked: string) =>
-    call<WorkItem>('DELETE', `/work/items/${encodeURIComponent(blocker)}/blocks/${encodeURIComponent(blocked)}`),
-  addWorkLink: (item: string, link: { kind: WorkLinkKind; target: string; role: 'completes' | 'related' }) =>
-    call<WorkLink>('POST', `/work/items/${encodeURIComponent(item)}/links`, link),
-  setWorkLinkStatus: (id: string, status: WorkLink['status']) =>
-    call<WorkLink>('PATCH', `/work/links/${encodeURIComponent(id)}`, { status }),
-  removeWorkLink: (id: string) => call<void>('DELETE', `/work/links/${encodeURIComponent(id)}`),
-  workItemHistory: (id: string) => call<WorkEvent[]>('GET', `/work/items/${encodeURIComponent(id)}/history`),
-  undoWorkEvent: (id: string) => call<WorkEvent>('POST', `/work/events/${encodeURIComponent(id)}/undo`, {}),
-  getAutopilot: (graph: string) => call<Autopilot>('GET', `/work/graphs/${encodeURIComponent(graph)}/autopilot`),
-  saveAutopilotSettings: (graph: string, settings: Omit<AutopilotSettings, 'graph_id'>) =>
-    call<AutopilotSettings>('PUT', `/work/graphs/${encodeURIComponent(graph)}/autopilot/settings`, settings),
+    call<WorkItem>(
+      "DELETE",
+      `/work/items/${encodeURIComponent(blocker)}/blocks/${encodeURIComponent(blocked)}`,
+    ),
+  addWorkLink: (
+    item: string,
+    link: { kind: WorkLinkKind; target: string; role: "completes" | "related" },
+  ) =>
+    call<WorkLink>(
+      "POST",
+      `/work/items/${encodeURIComponent(item)}/links`,
+      link,
+    ),
+  setWorkLinkStatus: (id: string, status: WorkLink["status"]) =>
+    call<WorkLink>("PATCH", `/work/links/${encodeURIComponent(id)}`, {
+      status,
+    }),
+  removeWorkLink: (id: string) =>
+    call<void>("DELETE", `/work/links/${encodeURIComponent(id)}`),
+  workItemHistory: (id: string) =>
+    call<WorkEvent[]>("GET", `/work/items/${encodeURIComponent(id)}/history`),
+  undoWorkEvent: (id: string) =>
+    call<WorkEvent>("POST", `/work/events/${encodeURIComponent(id)}/undo`, {}),
+  getAutopilot: (graph: string) =>
+    call<Autopilot>(
+      "GET",
+      `/work/graphs/${encodeURIComponent(graph)}/autopilot`,
+    ),
+  saveAutopilotSettings: (
+    graph: string,
+    settings: Omit<AutopilotSettings, "graph_id">,
+  ) =>
+    call<AutopilotSettings>(
+      "PUT",
+      `/work/graphs/${encodeURIComponent(graph)}/autopilot/settings`,
+      settings,
+    ),
   /** Starts a run now, until `ends_at` (RFC 3339), or aimed at an item (`target`) until it's done. */
-  startAutopilotRun: (graph: string, until: { ends_at: string } | { target: string; groom?: boolean }) =>
-    call<AutopilotRun & { groom_error?: string }>('POST', `/work/graphs/${encodeURIComponent(graph)}/autopilot/runs`, until),
+  startAutopilotRun: (
+    graph: string,
+    until: { ends_at: string } | { target: string; groom?: boolean },
+  ) =>
+    call<AutopilotRun & { groom_error?: string }>(
+      "POST",
+      `/work/graphs/${encodeURIComponent(graph)}/autopilot/runs`,
+      until,
+    ),
   /** What a run aimed at the item would work through, not done or dropped; only those marked unattended are started. */
   autopilotNeeds: (graph: string, item: string) =>
-    call<{ items: WorkItem[] }>('GET', `/work/graphs/${encodeURIComponent(graph)}/autopilot/needs/${encodeURIComponent(item)}`),
+    call<{ items: WorkItem[] }>(
+      "GET",
+      `/work/graphs/${encodeURIComponent(graph)}/autopilot/needs/${encodeURIComponent(item)}`,
+    ),
   listAutopilotSuggestions: () =>
-    call<{ suggestions: AutopilotSuggestion[]; recheck_at: string | null }>('GET', '/autopilot/suggestions'),
+    call<{ suggestions: AutopilotSuggestion[]; recheck_at: string | null }>(
+      "GET",
+      "/autopilot/suggestions",
+    ),
   /**
    * `finish` lets its sessions carry on as ordinary ones; `wrap_up` tells them to wrap up and parks them 20 minutes on;
    * `park` parks them now, held as at the run's end.
    */
-  stopAutopilotRun: (run: string, sessions: 'finish' | 'wrap_up' | 'park') =>
-    call<AutopilotRun>('POST', `/work/autopilot/runs/${encodeURIComponent(run)}/stop`, { sessions }),
+  stopAutopilotRun: (run: string, sessions: "finish" | "wrap_up" | "park") =>
+    call<AutopilotRun>(
+      "POST",
+      `/work/autopilot/runs/${encodeURIComponent(run)}/stop`,
+      { sessions },
+    ),
   changeGrant: (id: string, grant: string, change: GrantChange) =>
-    call<Session>('PATCH', `/sessions/${encodeURIComponent(id)}/grants/${encodeURIComponent(grant)}`, change),
+    call<Session>(
+      "PATCH",
+      `/sessions/${encodeURIComponent(id)}/grants/${encodeURIComponent(grant)}`,
+      change,
+    ),
   revokeGrant: (id: string, grant: string) =>
-    call<Session>('DELETE', `/sessions/${encodeURIComponent(id)}/grants/${encodeURIComponent(grant)}`),
-  listSkills: () => call<Skill[]>('GET', '/skills'),
-  getSkill: (id: string) => call<SkillWithContents>('GET', `/skills/${encodeURIComponent(id)}`),
+    call<Session>(
+      "DELETE",
+      `/sessions/${encodeURIComponent(id)}/grants/${encodeURIComponent(grant)}`,
+    ),
+  listSkills: () => call<Skill[]>("GET", "/skills"),
+  getSkill: (id: string) =>
+    call<SkillWithContents>("GET", `/skills/${encodeURIComponent(id)}`),
   /** Written in Settings (`files`), or from a repository at a commit fetched before (`git`). */
-  createSkill: (body: { files: SkillFile[] } | { git: SkillSource }) => call<Skill>('POST', '/skills', body),
-  replaceSkill: (id: string, body: { files: SkillFile[] } | { git: SkillSource }) =>
-    call<Skill>('PUT', `/skills/${encodeURIComponent(id)}`, body),
-  deleteSkill: (id: string) => call<void>('DELETE', `/skills/${encodeURIComponent(id)}`),
+  createSkill: (body: { files: SkillFile[] } | { git: SkillSource }) =>
+    call<Skill>("POST", "/skills", body),
+  replaceSkill: (
+    id: string,
+    body: { files: SkillFile[] } | { git: SkillSource },
+  ) => call<Skill>("PUT", `/skills/${encodeURIComponent(id)}`, body),
+  deleteSkill: (id: string) =>
+    call<void>("DELETE", `/skills/${encodeURIComponent(id)}`),
   /** Fetches a skill from a repository's directory at `ref` (its default branch when empty), diffed against `skill`. */
-  fetchSkill: (body: { repo: string; path?: string; ref?: string; skill?: string }) =>
-    call<FetchedSkill>('POST', '/skills/fetch', body, { repeatable: true }),
-  listTags: () => call<Tag[]>('GET', '/tags'),
-  createTag: (body: { name: string; rules?: string[]; instructions?: string | null }) => call<Tag>('POST', '/tags', body),
-  editTag: (id: string, body: { name?: string; rules?: string[]; instructions?: string | null }) =>
-    call<Tag>('PATCH', `/tags/${encodeURIComponent(id)}`, body),
-  deleteTag: (id: string) => call<void>('DELETE', `/tags/${encodeURIComponent(id)}`),
+  fetchSkill: (body: {
+    repo: string;
+    path?: string;
+    ref?: string;
+    skill?: string;
+  }) => call<FetchedSkill>("POST", "/skills/fetch", body, { repeatable: true }),
+  listTags: () => call<Tag[]>("GET", "/tags"),
+  createTag: (body: {
+    name: string;
+    rules?: string[];
+    instructions?: string | null;
+  }) => call<Tag>("POST", "/tags", body),
+  editTag: (
+    id: string,
+    body: { name?: string; rules?: string[]; instructions?: string | null },
+  ) => call<Tag>("PATCH", `/tags/${encodeURIComponent(id)}`, body),
+  deleteTag: (id: string) =>
+    call<void>("DELETE", `/tags/${encodeURIComponent(id)}`),
   /** `into` gains this tag's sessions and rules, and this one goes. */
-  mergeTag: (id: string, into: string) => call<Tag>('POST', `/tags/${encodeURIComponent(id)}/merge`, { into }),
+  mergeTag: (id: string, into: string) =>
+    call<Tag>("POST", `/tags/${encodeURIComponent(id)}/merge`, { into }),
   /** Makes the tag if the user has none by that name. */
-  tagSession: (id: string, name: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/tags`, { name }),
+  tagSession: (id: string, name: string) =>
+    call<Session>("POST", `/sessions/${encodeURIComponent(id)}/tags`, { name }),
   untagSession: (id: string, tag: string) =>
-    call<Session>('DELETE', `/sessions/${encodeURIComponent(id)}/tags/${encodeURIComponent(tag)}`),
-  listRepos: () => call<string[]>('GET', '/repos'),
+    call<Session>(
+      "DELETE",
+      `/sessions/${encodeURIComponent(id)}/tags/${encodeURIComponent(tag)}`,
+    ),
+  listRepos: () => call<string[]>("GET", "/repos"),
   /** Who we are, and the runtime's version and the commit or tag it was built from, if it knows them. */
-  me: () => call<{ user: string; version: string | null; build: string | null; previews?: boolean }>('GET', '/me'),
-  getSettings: () => call<Settings>('GET', '/settings'),
+  me: () =>
+    call<{
+      user: string;
+      version: string | null;
+      build: string | null;
+      previews?: boolean;
+    }>("GET", "/me"),
+  getSettings: () => call<Settings>("GET", "/settings"),
   updateSettings: (body: {
     model?: string | null;
     sub_session_model?: string | null;
@@ -1445,88 +1838,177 @@ export const api = {
     autopilot_suggest_hours?: number;
     timezone?: string;
     instructions?: string | null;
-  }) =>
-    call<Settings>('PUT', '/settings', body),
+  }) => call<Settings>("PUT", "/settings", body),
   setSessionReview: (id: string, review: ReviewPolicy) =>
-    call<Session>('PUT', `/sessions/${encodeURIComponent(id)}/review`, { review }),
-  listCredentials: () => call<Credential[]>('GET', '/credentials'),
-  listQuotas: () => call<Quota[]>('GET', '/quotas'),
-  getSpend: () => call<Spend>('GET', '/spend'),
-  listPublications: () => call<Publication[]>('GET', '/publications'),
-  revokePublication: (id: string) => call<void>('DELETE', `/publications/${encodeURIComponent(id)}`),
+    call<Session>("PUT", `/sessions/${encodeURIComponent(id)}/review`, {
+      review,
+    }),
+  listCredentials: () => call<Credential[]>("GET", "/credentials"),
+  listQuotas: () => call<Quota[]>("GET", "/quotas"),
+  getSpend: () => call<Spend>("GET", "/spend"),
+  listPublications: () => call<Publication[]>("GET", "/publications"),
+  revokePublication: (id: string) =>
+    call<void>("DELETE", `/publications/${encodeURIComponent(id)}`),
   /** The owner publishes a shown file as it is now, or again at its link, with no proposal. */
   publishShown: (session: string, shown: string, expiresAt?: string) =>
     call<Publication>(
-      'POST',
+      "POST",
       `/sessions/${encodeURIComponent(session)}/shown/${encodeURIComponent(shown)}/publish`,
       expiresAt ? { expires_at: expiresAt } : {},
     ),
-  listStandingApprovals: () => call<StandingApproval[]>('GET', '/standing-approvals'),
+  listStandingApprovals: () =>
+    call<StandingApproval[]>("GET", "/standing-approvals"),
   createStandingApproval: (approval: NewStandingApproval) =>
-    call<StandingApproval>('POST', '/standing-approvals', approval),
-  revokeStandingApproval: (id: string) => call<void>('DELETE', `/standing-approvals/${encodeURIComponent(id)}`),
-  listHosts: () => call<DirectHosts>('GET', '/hosts'),
-  addHost: (host: string) => call<OwnerHost[]>('POST', '/hosts', { host }),
-  removeHost: (host: string) => call<void>('DELETE', `/hosts/${encodeURIComponent(host)}`),
-  createCredential: (body: NewCredential) => call<Credential>('POST', '/credentials', body),
-  makeDefaultCredential: (id: string) => call<Credential>('POST', `/credentials/${encodeURIComponent(id)}/default`, {}),
-  deleteCredential: (id: string) => call<void>('DELETE', `/credentials/${encodeURIComponent(id)}`),
+    call<StandingApproval>("POST", "/standing-approvals", approval),
+  revokeStandingApproval: (id: string) =>
+    call<void>("DELETE", `/standing-approvals/${encodeURIComponent(id)}`),
+  listHosts: () => call<DirectHosts>("GET", "/hosts"),
+  addHost: (host: string) => call<OwnerHost[]>("POST", "/hosts", { host }),
+  removeHost: (host: string) =>
+    call<void>("DELETE", `/hosts/${encodeURIComponent(host)}`),
+  createCredential: (body: NewCredential) =>
+    call<Credential>("POST", "/credentials", body),
+  makeDefaultCredential: (id: string) =>
+    call<Credential>(
+      "POST",
+      `/credentials/${encodeURIComponent(id)}/default`,
+      {},
+    ),
+  deleteCredential: (id: string) =>
+    call<void>("DELETE", `/credentials/${encodeURIComponent(id)}`),
   /** Reads again from GitHub what one of the user's GitHub tokens reaches, keeping the credential. */
   replaceCredentialSecret: (id: string, secret: string) =>
     // Not repeated: a ChatGPT login is checked by a refresh, which spends its refresh token.
-    call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/secret`, { secret }, { repeatable: false }),
-  refreshCredential: (id: string) => call<Credential>('POST', `/credentials/${encodeURIComponent(id)}/refresh`, {}),
+    call<Credential>(
+      "PUT",
+      `/credentials/${encodeURIComponent(id)}/secret`,
+      { secret },
+      { repeatable: false },
+    ),
+  refreshCredential: (id: string) =>
+    call<Credential>(
+      "POST",
+      `/credentials/${encodeURIComponent(id)}/refresh`,
+      {},
+    ),
   setWebhookSecret: (id: string, secret: string | null) =>
-    call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/webhook-secret`, { secret }),
+    call<Credential>(
+      "PUT",
+      `/credentials/${encodeURIComponent(id)}/webhook-secret`,
+      { secret },
+    ),
   setRead: (session: string, seq: number) =>
-    call<{ seq: number }>('PUT', `/sessions/${encodeURIComponent(session)}/read`, { seq }),
-  listWorkDone: (session: string) => call<WorkDone[]>('GET', `/sessions/${encodeURIComponent(session)}/work-done`),
-  listWaits: (session: string) => call<Wait[]>('GET', `/sessions/${encodeURIComponent(session)}/waits`),
+    call<{ seq: number }>(
+      "PUT",
+      `/sessions/${encodeURIComponent(session)}/read`,
+      { seq },
+    ),
+  listWorkDone: (session: string) =>
+    call<WorkDone[]>(
+      "GET",
+      `/sessions/${encodeURIComponent(session)}/work-done`,
+    ),
+  listWaits: (session: string) =>
+    call<Wait[]>("GET", `/sessions/${encodeURIComponent(session)}/waits`),
   endWait: (session: string, wait: string) =>
-    call<Wait>('DELETE', `/sessions/${encodeURIComponent(session)}/waits/${encodeURIComponent(wait)}`),
+    call<Wait>(
+      "DELETE",
+      `/sessions/${encodeURIComponent(session)}/waits/${encodeURIComponent(wait)}`,
+    ),
   listSecretRequests: (session: string) =>
-    call<SecretRequest[]>('GET', `/sessions/${encodeURIComponent(session)}/secret-requests`),
+    call<SecretRequest[]>(
+      "GET",
+      `/sessions/${encodeURIComponent(session)}/secret-requests`,
+    ),
   /** Sends the sealed file, and only that: never the values it was sealed from. */
   sealSecretRequest: (session: string, request: string, sealed: string) =>
-    call<SecretRequest>('POST', `/sessions/${encodeURIComponent(session)}/secret-requests/${encodeURIComponent(request)}/seal`, { sealed }),
+    call<SecretRequest>(
+      "POST",
+      `/sessions/${encodeURIComponent(session)}/secret-requests/${encodeURIComponent(request)}/seal`,
+      { sealed },
+    ),
   declineSecretRequest: (session: string, request: string, reason: string) =>
-    call<SecretRequest>('POST', `/sessions/${encodeURIComponent(session)}/secret-requests/${encodeURIComponent(request)}/decline`, { reason }),
-  listHighlights: (session: string) => call<Highlight[]>('GET', `/sessions/${encodeURIComponent(session)}/highlights`),
-  listShown: (session: string) => call<Shown[]>('GET', `/sessions/${encodeURIComponent(session)}/shown`),
+    call<SecretRequest>(
+      "POST",
+      `/sessions/${encodeURIComponent(session)}/secret-requests/${encodeURIComponent(request)}/decline`,
+      { reason },
+    ),
+  listHighlights: (session: string) =>
+    call<Highlight[]>(
+      "GET",
+      `/sessions/${encodeURIComponent(session)}/highlights`,
+    ),
+  listShown: (session: string) =>
+    call<Shown[]>("GET", `/sessions/${encodeURIComponent(session)}/shown`),
   /** A one-time login on a preview host (ADR 34), to open within 30 seconds: one of the session's ports, or its files host. */
-  mintPreview: (session: string, body: { port: number; path?: string } | { files: true; path?: string }) =>
-    call<{ url: string }>('POST', `/sessions/${encodeURIComponent(session)}/previews`, body),
+  mintPreview: (
+    session: string,
+    body: { port: number; path?: string } | { files: true; path?: string },
+  ) =>
+    call<{ url: string }>(
+      "POST",
+      `/sessions/${encodeURIComponent(session)}/previews`,
+      body,
+    ),
   markHighlightSeen: (session: string, highlight: string) =>
-    call<Highlight>('POST', `/sessions/${encodeURIComponent(session)}/highlights/${encodeURIComponent(highlight)}/seen`, {}),
+    call<Highlight>(
+      "POST",
+      `/sessions/${encodeURIComponent(session)}/highlights/${encodeURIComponent(highlight)}/seen`,
+      {},
+    ),
   snoozeHighlight: (session: string, highlight: string, until: string) =>
-    call<Highlight>('POST', `/sessions/${encodeURIComponent(session)}/highlights/${encodeURIComponent(highlight)}/snooze`, { until }),
+    call<Highlight>(
+      "POST",
+      `/sessions/${encodeURIComponent(session)}/highlights/${encodeURIComponent(highlight)}/snooze`,
+      { until },
+    ),
   listProposals: (query: { session?: string; status?: ProposalStatus }) => {
     const params = new URLSearchParams();
-    if (query.session) params.set('session', query.session);
-    if (query.status) params.set('status', query.status);
-    return call<Proposal[]>('GET', `/proposals?${params}`);
+    if (query.session) params.set("session", query.session);
+    if (query.status) params.set("status", query.status);
+    return call<Proposal[]>("GET", `/proposals?${params}`);
   },
-  getProposal: (id: string) => call<ProposalDetail>('GET', `/proposals/${encodeURIComponent(id)}`),
-  listReviews: (id: string) => call<Review[]>('GET', `/proposals/${encodeURIComponent(id)}/reviews`),
+  getProposal: (id: string) =>
+    call<ProposalDetail>("GET", `/proposals/${encodeURIComponent(id)}`),
+  listReviews: (id: string) =>
+    call<Review[]>("GET", `/proposals/${encodeURIComponent(id)}/reviews`),
   approveProposal: (id: string, edits: ProposalEdits = {}, seen?: string) =>
     call<Proposal>(
-      'POST',
-      `/proposals/${encodeURIComponent(id)}/approve${seen ? `?seen=${encodeURIComponent(seen)}` : ''}`,
+      "POST",
+      `/proposals/${encodeURIComponent(id)}/approve${seen ? `?seen=${encodeURIComponent(seen)}` : ""}`,
       edits,
     ),
   /** `comments` on lines of a change go with it, on the `seen` version whose diff they're on. */
-  rejectProposal: (id: string, reason?: string, comments: LineComment[] = [], seen?: string) =>
+  rejectProposal: (
+    id: string,
+    reason?: string,
+    comments: LineComment[] = [],
+    seen?: string,
+  ) =>
     call<Proposal>(
-      'POST',
-      `/proposals/${encodeURIComponent(id)}/reject${seen ? `?seen=${encodeURIComponent(seen)}` : ''}`,
-      { ...(reason ? { reason } : {}), ...(comments.length > 0 ? { comments } : {}) },
+      "POST",
+      `/proposals/${encodeURIComponent(id)}/reject${seen ? `?seen=${encodeURIComponent(seen)}` : ""}`,
+      {
+        ...(reason ? { reason } : {}),
+        ...(comments.length > 0 ? { comments } : {}),
+      },
     ),
-  listChangeRequests: (id: string) => call<ChangeRequest[]>('GET', `/proposals/${encodeURIComponent(id)}/change-requests`),
+  listChangeRequests: (id: string) =>
+    call<ChangeRequest[]>(
+      "GET",
+      `/proposals/${encodeURIComponent(id)}/change-requests`,
+    ),
 };
 
 /** Keeps whichever copy of a session is newer, so a slow REST response can't undo a live update. */
-export function newerSession(current: Session | null | undefined, incoming: Session): Session {
-  if (current && Date.parse(current.updated_at) > Date.parse(incoming.updated_at)) {
+export function newerSession(
+  current: Session | null | undefined,
+  incoming: Session,
+): Session {
+  if (
+    current &&
+    Date.parse(current.updated_at) > Date.parse(incoming.updated_at)
+  ) {
     return current;
   }
   return incoming;
@@ -1548,15 +2030,26 @@ const proposalStage: Record<ProposalStatus, number> = {
   withdrawn: 2,
 };
 
-const progressAt = (proposal: Proposal) => (proposal.progress?.at ? Date.parse(proposal.progress.at) : 0);
+const progressAt = (proposal: Proposal) =>
+  proposal.progress?.at ? Date.parse(proposal.progress.at) : 0;
 
 /** Keeps whichever copy of a proposal is further along, so a stale copy (e.g. a slow refetch) can't undo a decision. */
-export function newerProposal(current: Proposal | undefined, incoming: Proposal): Proposal {
-  if (current && proposalStage[current.status] > proposalStage[incoming.status]) {
+export function newerProposal(
+  current: Proposal | undefined,
+  incoming: Proposal,
+): Proposal {
+  if (
+    current &&
+    proposalStage[current.status] > proposalStage[incoming.status]
+  ) {
     return current;
   }
   // Both still being carried out: the one that said last what it waits on is the newer.
-  if (current?.status === 'approved' && incoming.status === 'approved' && progressAt(current) > progressAt(incoming)) {
+  if (
+    current?.status === "approved" &&
+    incoming.status === "approved" &&
+    progressAt(current) > progressAt(incoming)
+  ) {
     return current;
   }
   return incoming;
@@ -1565,11 +2058,17 @@ export function newerProposal(current: Proposal | undefined, incoming: Proposal)
 /** Pinned sessions first (ADR 25), then the most recently active. */
 export function sortSessions(sessions: Session[]): Session[] {
   return [...sessions].sort(
-    (a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || Date.parse(b.active_at) - Date.parse(a.active_at),
+    (a, b) =>
+      Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) ||
+      Date.parse(b.active_at) - Date.parse(a.active_at),
   );
 }
 
 /** A session's workspace volume in the cluster: its claim's name and size, and its session, absent when unknown. */
-export type StoredVolume = { name: string; capacity: number | null; session?: Session };
+export type StoredVolume = {
+  name: string;
+  capacity: number | null;
+  session?: Session;
+};
 
 export type Storage = { volumes: StoredVolume[] };

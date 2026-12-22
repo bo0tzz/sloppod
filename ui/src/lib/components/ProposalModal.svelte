@@ -39,7 +39,7 @@
   import { readStored, writeStored } from '#lib/storage.ts';
   import { workHref, workTitle } from '#lib/work-refs.svelte.ts';
   import { absoluteTime, bytes } from '#lib/format.ts';
-  import { INLINE_TYPES, snapshotUrl } from '#lib/shown.ts';
+  import { INLINE_TYPES, snapshotFileUrl, snapshotUrl } from '#lib/shown.ts';
   import {
     actingAs,
     planChanges,
@@ -148,7 +148,16 @@
   const newTag = $derived(shown.kind === 'sloppod.tag.create' ? (shown.payload as { name: string; reason?: string | null }) : null);
   const publishing = $derived(
     shown.kind === 'sloppod.shown.publish'
-      ? (shown.payload as { snapshot: string; name: string; content_type: string; size: number; update?: boolean; expires_at?: string | null })
+      ? (shown.payload as {
+          snapshot: string;
+          name: string;
+          content_type: string;
+          size: number;
+          site?: boolean;
+          files?: number;
+          update?: boolean;
+          expires_at?: string | null;
+        })
       : null,
   );
   /** For publishing: how long the link lasts, in days, or never. */
@@ -610,22 +619,48 @@
           <div class="flex flex-col gap-3" data-testid="proposal-publish">
             <Heading tag="h2" size="tiny" data-testid="proposal-title">{summary.title}</Heading>
             <Text color="muted" size="small">
-              {bytes(publishing.size)} · {publishing.content_type.split(';')[0]}. This is the file as it was when the agent proposed
-              it: approving publishes exactly these bytes, which anyone with the link can open without signing in, until you
+              {#if publishing.site}
+                A site of {publishing.files} files, {bytes(publishing.size)} in all, opening at {publishing.name}. This is every file as
+                it was when the agent proposed it:
+              {:else}
+                {bytes(publishing.size)} · {publishing.content_type.split(';')[0]}. This is the file as it was when the agent proposed
+                it:
+              {/if} approving publishes exactly these bytes, which anyone with the link can open without signing in, until you
               revoke it in Settings.
             </Text>
             <div class="grid gap-3 {detail?.previous_snapshot ? 'md:grid-cols-2' : ''}">
               {#if detail?.previous_snapshot}
                 <div class="flex flex-col gap-1">
                   <Text size="small" fontWeight="semi-bold">Published now</Text>
-                  {@render snapshotView(detail.previous_snapshot, publishing.content_type, 'proposal-publish-previous')}
+                  {#if detail.previous_site}
+                    {@render siteView(detail.previous_snapshot, detail.previous_name ?? publishing.name, 'proposal-publish-previous')}
+                  {:else}
+                    {@render snapshotView(detail.previous_snapshot, publishing.content_type, 'proposal-publish-previous')}
+                  {/if}
                 </div>
               {/if}
               <div class="flex flex-col gap-1">
                 {#if detail?.previous_snapshot}<Text size="small" fontWeight="semi-bold">Proposed</Text>{/if}
-                {@render snapshotView(publishing.snapshot, publishing.content_type, 'proposal-publish-snapshot')}
+                {#if publishing.site}
+                  {@render siteView(publishing.snapshot, publishing.name, 'proposal-publish-snapshot')}
+                {:else}
+                  {@render snapshotView(publishing.snapshot, publishing.content_type, 'proposal-publish-snapshot')}
+                {/if}
               </div>
             </div>
+            {#if publishing.site && detail?.files}
+              <div class="flex flex-col gap-1">
+                <Text size="small" fontWeight="semi-bold">Every file it publishes</Text>
+                <ul class="border-light-200 divide-light-200 max-h-64 divide-y overflow-y-auto rounded-xl border text-sm" data-testid="proposal-publish-files">
+                  {#each detail.files as file (file.path)}
+                    <li class="flex gap-3 px-3 py-1">
+                      <a class="text-primary min-w-0 grow truncate font-mono" href={snapshotFileUrl(publishing.snapshot, file.path)} target="_blank" rel="noreferrer noopener">{file.path}</a>
+                      <span class="text-muted">{bytes(file.size)}</span>
+                    </li>
+                  {/each}
+                </ul>
+              </div>
+            {/if}
             {#if pending && !publishing.update}
               <label class="flex items-center gap-2 text-sm">
                 The link lasts
@@ -769,6 +804,19 @@
     </div>
   </ModalFooter>
 </Dialog>
+
+{#snippet siteView(snapshot: string, entry: string, testid: string)}
+  <!-- A site's entry page, its assets loaded from the snapshot with the owner's login: same-origin, but with no scripts, forms,
+       popups or navigation of the UI (ADR 34, 2026-12-22). -->
+  <iframe
+    src={snapshotFileUrl(snapshot, entry)}
+    title="The snapshot"
+    sandbox="allow-same-origin"
+    referrerpolicy="no-referrer"
+    class="border-light-200 h-96 w-full rounded-lg border bg-white"
+    data-testid={testid}
+  ></iframe>
+{/snippet}
 
 {#snippet snapshotView(snapshot: string, type: string, testid: string)}
   {#if INLINE_TYPES.includes(type)}
