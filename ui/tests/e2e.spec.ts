@@ -6775,7 +6775,26 @@ async function mockQuotas(page: Page) {
         ['1_day', 0.4, 'allowed'],
         ['five_hour', 0.2, 'allowed'],
       ]),
-      quota('chatgpt', 'reviews', true, [['five_hour', 1, 'rejected']]),
+      {
+        ...quota('chatgpt', 'reviews', true, [['five_hour', 1, 'rejected']]),
+        banked_resets: {
+          count: 2,
+          resets: [
+            { id: 'b', kind: 'codex_rate_limits', label: null, count: 1, expires_at: null, clears: null, usable_now: null, use_requires_limit: null },
+            {
+              id: 'a',
+              kind: 'codex_rate_limits',
+              label: 'Full reset (Weekly + 5 hr)',
+              count: 1,
+              expires_at: '2030-01-17T12:00:00Z',
+              clears: ['five_hour'],
+              usable_now: null,
+              use_requires_limit: null,
+            },
+          ],
+          observed_at: new Date().toISOString(),
+        },
+      },
     ],
   });
 }
@@ -6824,6 +6843,9 @@ test('the sidebar shows every usage window of each account, by its name', async 
     await expect(reviews).toContainText('ChatGPT');
     await expect(reviews.getByTestId('quota-limited')).toContainText('Limit reached, resets in 2 hours');
     await expect(reviews.getByTestId('quota-window')).toHaveAttribute('data-level', 'danger');
+    // The resets it holds, with the first to expire.
+    await expect(reviews.getByTestId('banked-resets')).toHaveText(/^2 resets · first expires (Jan 17|17 Jan)$/);
+    await expect(work.getByTestId('banked-resets')).toHaveCount(0);
   } finally {
     await page.request.post('/_mock/quotas', { data: [] });
   }
