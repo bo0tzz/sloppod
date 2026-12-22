@@ -792,7 +792,7 @@ pub async fn publish_api(
     };
     if records::live_of_shown(&state.db, shown)
         .await?
-        .is_some_and(|p| p.site)
+        .is_some_and(|p| p.site && p.expires_at.is_none_or(|at| at > chrono::Utc::now()))
     {
         return Err(ApiError::invalid(
             "a site is published again through a proposal, where each of its files is reviewed",

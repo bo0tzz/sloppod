@@ -161,7 +161,7 @@
         </button>
       {/if}
       <!-- A site is published again only through a proposal, where every file it would serve is reviewed. -->
-      {#if !publication?.site}
+      {#if !publication?.site || (publication.expires_at && Date.parse(publication.expires_at) <= Date.now())}
         <button
           type="button"
           class="text-primary flex items-center gap-1 text-sm"
