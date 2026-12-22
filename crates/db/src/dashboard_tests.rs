@@ -229,6 +229,59 @@ async fn the_dashboard_shows_undecided_failed_and_recently_carried_out_proposals
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_failed_proposal_goes_once_its_session_settles_after_it_or_is_archived(db: PgPool) {
+    // The failure (a day ago) woke the session; one that settled since has dealt with it.
+    let failed = |s| {
+        let db = db.clone();
+        async move {
+            proposal(
+                &db,
+                s,
+                "github.issue.create",
+                "failed",
+                json!({}),
+                None,
+                Duration::days(1),
+            )
+            .await
+        }
+    };
+    let settled_after = session(&db, "dev").await;
+    let after = failed(settled_after).await;
+    let settled_before = session(&db, "dev").await;
+    let before = failed(settled_before).await;
+    let archived = session(&db, "dev").await;
+    let gone = failed(archived).await;
+    let awake = session(&db, "dev").await;
+    let open = failed(awake).await;
+    for (s, ago) in [(settled_after, 1), (settled_before, 2 * 24 * 60)] {
+        sqlx::query(
+            "update sessions set settled_at = now() - make_interval(mins => $2) where id = $1",
+        )
+        .bind(s)
+        .bind(ago)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    sqlx::query("update sessions set archived_at = now() where id = $1")
+        .bind(archived)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let shown: Vec<Uuid> = dashboard::proposals(&db, "dev", Utc::now(), None)
+        .await
+        .unwrap()
+        .iter()
+        .map(|p| p.id)
+        .collect();
+    assert!(!shown.contains(&after) && !shown.contains(&gone));
+    assert_eq!(shown.len(), 2);
+    assert!(shown.contains(&before) && shown.contains(&open));
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
 async fn failures_since_the_last_visit_come_once_per_session_with_the_latest(db: PgPool) {
     let s = session(&db, "dev").await;
     let quiet = session(&db, "dev").await;

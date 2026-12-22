@@ -60,8 +60,9 @@ const OWNED: &str =
 
 /// The owner's proposals the dashboard shows: those still to be decided (in review, sent back, or pending), those that
 /// failed in the last week that their session hasn't followed with another proposal and whose pull request (`repo` and
-/// `number` in the payload, as a merge's has) its watch hasn't seen merged or closed since, and those carried out since `since`.
-/// Oldest first. With `only`, only those of these sessions.
+/// `number` in the payload, as a merge's has) its watch hasn't seen merged or closed since, whose session hasn't settled
+/// since (the failure woke it, and waking clears `settled_at`, so settling again means it dealt with the failure) and
+/// isn't archived, and those carried out since `since`. Oldest first. With `only`, only those of these sessions.
 pub async fn proposals(
     db: &PgPool,
     owner: &str,
@@ -76,7 +77,9 @@ pub async fn proposals(
                                and later.created_at > p.created_at) \
                and not exists (select 1 from pull_watches w where w.repo = lower(p.payload->>'repo') \
                                and w.number::text = p.payload->>'number' and w.updated_at > p.decided_at \
-                               and upper(w.observed->>'state') in ('MERGED', 'CLOSED'))) \
+                               and upper(w.observed->>'state') in ('MERGED', 'CLOSED')) \
+               and not exists (select 1 from sessions s where s.id = p.session_id \
+                               and (s.archived_at is not null or s.settled_at > p.decided_at))) \
            or (status = 'executed' and decided_at > $2)) and ($3::uuid[] is null or session_id = any($3)) \
          order by created_at"
     )))
