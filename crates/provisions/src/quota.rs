@@ -286,6 +286,13 @@ async fn read_chatgpt_of(
         .send()
         .await?;
     let status = response.status();
+    // Read before the lease is checked below, so a slow body can't outlast it.
+    let (refusal, response) = match status {
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+            (Some(crate::credentials::refusal(response).await), None)
+        }
+        _ => (None, Some(response)),
+    };
     // What ChatGPT said is about the login as it was read, unless a refresh just now changed it (and so worked), and only
     // while this replica still holds the polling job (ADR 38).
     let sent = state
@@ -299,13 +306,9 @@ async fn read_chatgpt_of(
         Some(lease) => lease.check().await?,
         None => true,
     };
-    let refused = matches!(
-        status,
-        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-    );
     let sent = sent.filter(|_| holds);
-    if refused {
-        let refusal = crate::credentials::refusal(response).await;
+    let Some(response) = response else {
+        let refusal = refusal.unwrap_or_default();
         let why = format!("ChatGPT refused the login when reading its limits ({refusal})");
         if let Some(sent) = sent {
             state
@@ -314,7 +317,7 @@ async fn read_chatgpt_of(
                 .await;
         }
         anyhow::bail!(why);
-    }
+    };
     let usage: Value = response.error_for_status()?.json().await?;
     if let Some(sent) = sent {
         state.credentials.keep_standing(login.id, sent, None).await;
