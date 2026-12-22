@@ -3,8 +3,8 @@
 //! Each publication is the owner's decision on exactly the bytes that go out: the agent proposes one
 //! (`propose_publish`, or `show_user {publish: true}`), which freezes the file as a snapshot in the blob store
 //! (`published/<snapshot>`), and approving it publishes that snapshot, never a later read; serving makes an HTML
-//! page's relative preview URLs absolute under its link (`unfurl`). The owner can also publish a shown file from its card. Publishing the same file again moves its live link onto the new snapshot; revoking ends
-//! the link for good. The link is `/public/<token>/<name>`: the token is 32 random bytes, found by its SHA-256 and kept
+//! page's relative preview URLs absolute under its link (`unfurl`). The owner can also publish a shown file from its
+//! card. Publishing the same file again moves its live link onto the new snapshot; revoking ends the link for good. The link is `/public/<token>/<name>`: the token is 32 random bytes, found by its SHA-256 and kept
 //! sealed with the master key so the owner can copy the link again.
 
 use std::collections::HashMap;
