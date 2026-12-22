@@ -1142,6 +1142,9 @@ pub enum WakeFor {
     /// News it has to act on about its own work (`Queued::own_work`): woken as for [`WakeFor::News`], and also when
     /// it's held after its autopilot run (ADR 32's note of 2026-12-10).
     OwnWork,
+    /// Its wait for a usage limit ended: at the reset, at a timed probe of a limit with no known reset, or moved to now
+    /// (a steer, a quota report). Woken as for a message, told apart only in what the wake is logged as.
+    LimitReset,
 }
 
 /// Brings a parked session back; the runtime's is `lifecycle::wake`, or `lifecycle::wake_for_news` for news, which
@@ -1686,9 +1689,13 @@ impl Hub {
     /// Wakes the session if it's parked, after any park in progress, so a message queued for an absent agent
     /// can't be left waiting on a parked session.
     async fn wake_for_message(&self, id: Uuid) -> Result<(), RpcError> {
+        self.wake_queued_for(id, WakeFor::Message).await
+    }
+
+    async fn wake_queued_for(&self, id: Uuid, why: WakeFor) -> Result<(), RpcError> {
         let waker = self.waker.lock().unwrap().clone();
         match waker {
-            Some(waker) => waker(id, WakeFor::Message).await.map_err(|e| {
+            Some(waker) => waker(id, why).await.map_err(|e| {
                 tracing::error!(session = %id, error = ?e, "waking a session for a message");
                 RpcError::of(
                     ErrorKind::Internal,
@@ -6811,7 +6818,7 @@ impl Hub {
             self.broadcast_queue(id).await;
             tokio::spawn(self.clone().run_queued(id, agent, None, queued, held));
         }
-        if wake && let Err(e) = self.wake_for_message(id).await {
+        if wake && let Err(e) = self.wake_queued_for(id, WakeFor::LimitReset).await {
             tracing::warn!(session = %id, error = %e.message, "waking a session whose usage limit reset");
         }
     }

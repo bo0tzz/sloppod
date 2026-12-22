@@ -827,6 +827,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                 }
                 Err(e) => {
                     tracing::error!(session = %session_id, error = %e, "building launch spec");
+                    state
+                        .events
+                        .emit(session_id, crate::events::start_failed("launch"));
                     agent_failed(
                         &state,
                         session_id,
@@ -917,6 +920,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                         tracing::error!(session = %session.id, error = %e, "starting agent session");
                         // A link that went down took the startup's requests with it; that isn't the agent failing.
                         if !agent.is_closed() {
+                            state
+                                .events
+                                .emit(session.id, crate::events::start_failed("agent"));
                             agent_failed(
                                 &state,
                                 session.id,
@@ -1021,6 +1027,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                 retry_in_secs,
             } => {
                 tracing::error!(session = %session_id, %message, ?retry_in_secs, "supervisor error");
+                state
+                    .events
+                    .emit(session_id, crate::events::start_failed("supervisor"));
                 // The supervisor's status that follows says when it tries next; the notice is only news once.
                 let title = if retry_in_secs.is_some() {
                     "The session's pod couldn't start the agent yet; it keeps trying"
