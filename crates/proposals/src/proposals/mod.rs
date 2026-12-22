@@ -1453,9 +1453,15 @@ fn changed_grants(proposal: &Proposal) -> bool {
 }
 
 /// Whether a proposal's outcome wakes its session, if it's parked. Carried out, there's mostly nothing for it to do;
-/// failing, there may be (#539). A grant it asked for is what it was waiting on, so it's woken for that too.
+/// failing, there may be (#539). A grant it asked for is what it was waiting on, so it's woken for that too. So is
+/// one whose result says to wake it (`wakes`), like a grant it asked for that it holds by then.
 fn outcome_wakes(proposal: &Proposal) -> bool {
-    proposal.error.is_some() || changed_grants(proposal)
+    proposal.error.is_some()
+        || changed_grants(proposal)
+        || proposal
+            .result
+            .as_ref()
+            .is_some_and(|result| result["wakes"] == true)
 }
 
 /// What carrying out a proposal came to, recorded: the proposal as it ended, and its session.
@@ -2683,6 +2689,10 @@ mod tests {
             None
         )));
         assert!(outcome_wakes(&outcome(None, Some("it failed"))));
+        assert!(outcome_wakes(&outcome(
+            Some(json!({"message": "m", "grants_changed": false, "wakes": true})),
+            None
+        )));
         assert!(!outcome_wakes(&outcome(Some(json!({"url": "u"})), None)));
     }
 

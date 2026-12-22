@@ -608,6 +608,11 @@ impl ProposalKind for GrantRequest {
             .await?
         {
             Ok(giving) => giving,
+            // At `cluster` scope, what's held was checked against the namespaces as they are now, not those approved,
+            // which may have been more: that isn't what was asked for.
+            Err(why) if capability == capability::KUBE && payload["params"]["cluster"] == true => {
+                return Err(Error::new(why));
+            }
             Err(why) => return Ok(held_already(&why)),
         };
         if capability == capability::KUBE {
@@ -764,11 +769,12 @@ fn granted(grant: &Grant, expires_at: Option<DateTime<Utc>>) -> Value {
 }
 
 /// The result of a request approved for what the session was granted since it asked: carried out with nothing to do,
-/// since it has what it asked for, and nothing granted twice.
+/// since it has what it asked for, and nothing granted twice. It wakes the session, which may have parked waiting on it.
 fn held_already(why: &str) -> Value {
     json!({
         "message": format!("Nothing changed: {why}, granted since it was asked for."),
         "grants_changed": false,
+        "wakes": true,
     })
 }
 

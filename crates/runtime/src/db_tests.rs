@@ -1735,6 +1735,8 @@ async fn a_session_asks_for_a_capability_it_lacks_and_gets_it_once_approved(db: 
         .await
         .unwrap();
     assert_eq!(second["grants_changed"], false, "{second}");
+    // The session may have parked waiting on it: it's woken for the outcome.
+    assert_eq!(second["wakes"], true, "{second}");
     assert!(
         second["message"]
             .as_str()
