@@ -2044,6 +2044,7 @@ A standing approval never approves one, and it isn't reviewed.
 The proposal's detail has `previous_snapshot`, the snapshot the file's live link serves now, or `null`, with `previous_content_type`, `previous_name` and `previous_site`, and `files`, every file the proposed snapshot holds as `{path, content_type, size}`, its entry page first.
 `size` is the whole set's, and `files` how many it has.
 Approving it takes one edit, `expires_at` (RFC 3339, in the future), when the link ends; carrying it out publishes the snapshot it names, never a later read, and fails when the agent has retracted the file since, or its session was archived or deleted.
+Approving a site also takes `reviewed_files`, how many files its review listed (the UI sends it once it has the detail's `files`); carrying it out fails unless that is the snapshot's count, so a UI from before sites, which shows only the entry page, can't approve one.
 Its result says it's published, and doesn't carry the link.
 
 A snapshot counts towards its owner's quota (`SLOPPOD_PUBLISH_QUOTA`, 500 MiB by default) until it's deleted, and a proposal or publication that would go past it is refused.

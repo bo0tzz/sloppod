@@ -158,9 +158,16 @@ impl Setup {
         }))
     }
 
+    /// Approves it as the UI does: a site with the count of files its review listed.
     async fn approve(&self, payload: &Value) -> Value {
-        Publish::new(self.publications.clone())
-            .execute(&self.context(), Uuid::now_v7(), payload)
+        let kind = Publish::new(self.publications.clone());
+        let payload = match payload["site"].as_bool() {
+            Some(true) => kind
+                .edit(payload, &json!({"reviewed_files": payload["files"]}))
+                .unwrap(),
+            _ => payload.clone(),
+        };
+        kind.execute(&self.context(), Uuid::now_v7(), &payload)
             .await
             .unwrap()
     }
@@ -715,6 +722,16 @@ async fn a_site_serves_its_files_at_their_paths(pool: PgPool) {
         listed,
         ["index.html", "fonts/a.woff2", "img/logo.png", "style.css"]
     );
+    // An approval that doesn't say its review listed every file (a UI from before sites) doesn't publish it.
+    let kind = Publish::new(s.publications.clone());
+    for edits in [json!({}), json!({"reviewed_files": 1})] {
+        let payload = kind.edit(&payload, &edits).unwrap();
+        assert!(
+            kind.execute(&s.context(), Uuid::now_v7(), &payload)
+                .await
+                .is_err()
+        );
+    }
     s.approve(&payload).await;
     let publication = records::live_of_shown(&s.pool, shown)
         .await

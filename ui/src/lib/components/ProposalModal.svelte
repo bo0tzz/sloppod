@@ -290,6 +290,7 @@
     if (pr && autoMerge !== (pr.auto_merge === true)) edits.auto_merge = autoMerge;
     if (stack && autoMerge !== (stack.auto_merge === true)) edits.auto_merge = autoMerge;
     if (publishing && publishFor !== 'never') edits.expires_at = new Date(Date.now() + Number(publishFor) * 86_400_000).toISOString();
+    if (publishing?.site && detail.files) edits.reviewed_files = detail.files.length;
     try {
       applyResult(await api.approveProposal(detail.id, edits, detail.version));
       editing = false;

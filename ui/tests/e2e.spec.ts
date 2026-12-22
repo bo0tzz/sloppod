@@ -10501,6 +10501,10 @@ test('a site proposed for publishing is reviewed on the files host: its page wit
   // Each file opens in the frame.
   await files.nth(1).getByRole('button').click();
   await expect(frame.locator('body')).toContainText('#styled');
+  // Approving says how many files the review listed, which the runtime requires of a site.
+  await page.getByTestId('proposal-approve').click();
+  await expect(detail).toBeHidden();
+  await expect(card).toHaveAttribute('data-status', 'executed');
 });
 
 test('without previews a site under review frames only its page, fully sandboxed on the UI origin', async ({ page }) => {

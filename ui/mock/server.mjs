@@ -3869,12 +3869,20 @@ function approve(proposal, body, decidedBy) {
       ack = 'Thanks, the skill is yours now.';
     }
   } else if (proposal.kind === 'sloppod.shown.publish') {
-    const file = shownFiles.get(proposal.payload.shown);
-    const publication = publishSnapshot(file, proposal.payload.snapshot, body.expires_at);
-    proposal.status = 'executed';
-    proposal.result = { message: `${file.name} is published at a public link (publication ${publication.id}).`, publication: publication.id };
-    notice = `Your proposal was approved and done. ${proposal.result.message}`;
-    ack = 'Thanks, it is published.';
+    // As the runtime: a site only from a review that listed all its files.
+    if (proposal.payload.site && body.reviewed_files !== proposal.payload.files) {
+      proposal.status = 'failed';
+      proposal.error = 'a site is approved from a review that lists every one of its files';
+      notice = `Your proposal was approved, but carrying it out failed: ${proposal.error}`;
+      ack = 'I see.';
+    } else {
+      const file = shownFiles.get(proposal.payload.shown);
+      const publication = publishSnapshot(file, proposal.payload.snapshot, body.expires_at);
+      proposal.status = 'executed';
+      proposal.result = { message: `${file.name} is published at a public link (publication ${publication.id}).`, publication: publication.id };
+      notice = `Your proposal was approved and done. ${proposal.result.message}`;
+      ack = 'Thanks, it is published.';
+    }
   } else if (proposal.kind === 'sloppod.tag.create') {
     proposal.status = 'executed';
     const message = session ? createTagOnSession(session, proposal.payload.name) : '';

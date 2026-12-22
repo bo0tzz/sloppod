@@ -652,12 +652,28 @@ impl ProposalKind for Publish {
         let Some(edits) = edits.as_object().filter(|e| !e.is_empty()) else {
             return Ok(payload.clone());
         };
-        if edits.keys().any(|k| k != "expires_at") {
-            return Err(Error::new("only `expires_at` can be set on publishing"));
+        if edits
+            .keys()
+            .any(|k| k != "expires_at" && k != "reviewed_files")
+        {
+            return Err(Error::new(
+                "only `expires_at` and `reviewed_files` can be set on publishing",
+            ));
         }
-        expiry(&edits["expires_at"])?;
         let mut payload = payload.clone();
-        payload["expires_at"] = edits["expires_at"].clone();
+        if let Some(at) = edits.get("expires_at") {
+            expiry(at)?;
+            payload["expires_at"] = at.clone();
+        }
+        // How many files the review listed, which a site's approval has to carry.
+        if let Some(reviewed) = edits.get("reviewed_files") {
+            if !reviewed.is_u64() {
+                return Err(Error::new(
+                    "`reviewed_files` is how many files the review listed",
+                ));
+            }
+            payload["reviewed_files"] = reviewed.clone();
+        }
         Ok(payload)
     }
 
@@ -677,6 +693,13 @@ impl ProposalKind for Publish {
             .map_err(|e| Error::new(e.to_string()))?
             .filter(|s| s.owner == session.owner && s.session_id.to_string() == session.session_id)
             .ok_or_else(|| Error::new("its snapshot is gone"))?;
+        // A site goes out only from a review that listed all of its files: an approval from a UI that showed only its
+        // entry page (one from before sites, during a rolling deploy) doesn't say how many it listed.
+        if snapshot.site && payload["reviewed_files"].as_u64() != Some(snapshot.files as u64) {
+            return Err(Error::new(
+                "a site is approved from a review that lists every one of its files; reload the proposal and approve it again",
+            ));
+        }
         let expires_at = match &payload["expires_at"] {
             Value::String(at) => DateTime::parse_from_rfc3339(at)
                 .ok()

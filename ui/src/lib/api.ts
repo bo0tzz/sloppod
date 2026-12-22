@@ -778,6 +778,8 @@ export type ProposalEdits = {
   credential?: string;
   /** `sloppod.grant.request`: when the grant runs out, or `null` for never; `sloppod.shown.publish`: when the link does. */
   expires_at?: string | null;
+  /** `sloppod.shown.publish` of a site: how many files its review listed, which the runtime requires to approve one. */
+  reviewed_files?: number;
   /** `sloppod.grant.request` for a `host`: this session, or all the user's sessions. */
   scope?: 'session' | 'owner';
 };
