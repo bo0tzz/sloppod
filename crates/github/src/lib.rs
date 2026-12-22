@@ -2040,8 +2040,31 @@ impl GitHubApp {
             )
             .await?
         {
-            Held::Enabled | Held::Merged => Ok(()),
+            Held::Merged => Ok(()),
             Held::Unsettled(why) => bail!("{why}"),
+            Held::Enabled => {
+                // `includeStack` covers whatever is below the top when GitHub acts, and nothing pins that: a pull
+                // request added to the stack meanwhile would merge unreviewed, so its members are read again. One
+                // added after this read isn't caught here.
+                let doubt = match self.stack_members(repo, stack).await {
+                    Ok(members) if members == pulls => return Ok(()),
+                    Ok(_) => format!(
+                        "stack #{stack} came to hold other pull requests while it was being set to merge"
+                    ),
+                    Err(e) => {
+                        format!("stack #{stack}'s pull requests couldn't be read again ({e})")
+                    }
+                };
+                match self
+                    .disable_pull_auto_merge_in(repo, top_node_id, true)
+                    .await
+                {
+                    Ok(()) => bail!("{doubt}"),
+                    Err(e) => bail!(
+                        "{doubt}, and auto-merge couldn't be turned off again ({e}): turn it off by hand"
+                    ),
+                }
+            }
         }
     }
 
@@ -2651,6 +2674,8 @@ pub mod tests {
         stacks: Option<Vec<(u64, Vec<u64>)>>,
         /// Branch heads of `o/r`.
         heads: Mutex<HashMap<String, String>>,
+        /// A pull request that joins the bottom of every stack once any pull request has auto-merge on.
+        joins_once_merging: Option<u64>,
         /// Head lookups fail while any pull request has auto-merge on.
         heads_fail_once_merging: bool,
         /// Pull requests of `o/r` that are merged.
@@ -2884,11 +2909,17 @@ pub mod tests {
         Path((_, _, number)): Path<(String, String, u64)>,
     ) -> Result<Json<Value>, StatusCode> {
         let stacks = fake.stacks.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-        stacks
+        let mut members = stacks
             .iter()
             .find(|(n, _)| *n == number)
-            .map(|(n, members)| Json(stack_json(*n, members)))
-            .ok_or(StatusCode::NOT_FOUND)
+            .map(|(_, members)| members.clone())
+            .ok_or(StatusCode::NOT_FOUND)?;
+        if let Some(joining) = fake.joins_once_merging
+            && fake.pulls.lock().unwrap().iter().any(|p| p.2)
+        {
+            members.insert(0, joining);
+        }
+        Ok(Json(stack_json(number, &members)))
     }
 
     /// #1 has a body; #2 has none, which GitHub gives as null.
@@ -2992,7 +3023,12 @@ pub mod tests {
                     json!({"errors": [{"message": "Auto-merge is not supported for stacked pull requests."}]}),
                 );
             }
-            (None, _) => vec![number],
+            (None, false) => vec![number],
+            (None, true) => {
+                return Json(
+                    json!({"errors": [{"message": "Pull request is not part of a stack"}]}),
+                );
+            }
         };
         if on {
             let clean = fake.clean.lock().unwrap();
@@ -3350,6 +3386,46 @@ pub mod tests {
         assert!(fake.auto_merges.lock().unwrap().is_empty());
         assert!(fake.merged_now.lock().unwrap().is_empty());
         assert!(fake.merged.lock().unwrap().is_empty());
+        assert!(auto_merging(&fake).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_joining_the_stack_as_it_is_set_to_merge_turns_it_off() {
+        let (fake, app) = serve(Fake {
+            joins_once_merging: Some(9),
+            ..unmerged()
+        })
+        .await;
+        let told = app
+            .auto_merge_stack(
+                "o/r",
+                &merge(&[1, 2, 3]),
+                &LocalPushes::default(),
+                Utc::now(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(told.contains("other pull requests"), "{told}");
+        assert!(auto_merging(&fake).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_outside_a_stack_is_turned_off_on_its_own() {
+        let (fake, app) = serve(Fake {
+            pulls: Mutex::new(vec![(1, "s-1", true)]),
+            stacks: Some(vec![]),
+            ..Fake::default()
+        })
+        .await;
+        assert!(
+            app.disable_pull_auto_merge_in("o/r", "PR1", true)
+                .await
+                .is_err()
+        );
+        app.disable_pull_auto_merge_in("o/r", "PR1", false)
+            .await
+            .unwrap();
         assert!(auto_merging(&fake).is_empty());
     }
 

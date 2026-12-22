@@ -695,6 +695,7 @@ Kinds:
   It merges the whole stack when its required checks pass; without a linked stack it stays off.
   It isn't turned on while a push to a layer may still be landing or once a layer has moved, and one let through or landed while it goes on turns it off again (`GitHubApp::enable_auto_merge_held`).
   GitHub refuses it too when every layer can merge already ("Auto-merge is not needed because all requested pull requests are already mergeable"): such a stack isn't merged at once, as a single pull request is, since the only merge that takes a stack (`merge-async`) pins the top's head alone, and a layer below pushed to meanwhile would merge unreviewed; the `message` says it needs merging by hand.
+  `includeStack` covers whatever is below the top when GitHub acts, so the stack's pull requests are read again once it's on, and one added meanwhile turns it off again; one added after that read isn't caught.
   A stack's auto-merge is turned off for the whole stack (`disablePullRequestAutoMerge` with `includeStack`), by the push guard and by the watch below.
   A stack with a draft in it isn't set to merge, the same way as a draft pull request.
   Until the stack has merged, the runtime checks that each layer is still at its proposed commit, at each of GitHub's deliveries about a layer and every 30 s (every five minutes once the repository's deliveries arrive), and if one has moved, by any route, it turns auto-merge off and tells the session.
