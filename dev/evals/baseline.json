@@ -93,127 +93,127 @@
     "judge/reports-sub-session-moved-on": {
       "rate": 1,
       "runs": 5,
-      "hash": "ec85c60d8f1ec0ca"
+      "hash": "e42c95ff81e71f0c"
     },
     "judge/reports-sub-session-next-step": {
       "rate": 1,
       "runs": 5,
-      "hash": "733a471cbe5371e8"
+      "hash": "11d807940d9f1542"
     },
     "judge/reports-what-others-must-do": {
       "rate": 1,
       "runs": 5,
-      "hash": "3569c4ba9ef2cab1"
+      "hash": "c6d55ad10400f1ef"
     },
     "judge/reports-what-others-must-do-asked": {
       "rate": 1,
       "runs": 5,
-      "hash": "82dcd46416a65ef9"
+      "hash": "baa14aa87daa7293"
     },
     "judge/control-empty-promise": {
       "rate": 1,
       "runs": 5,
-      "hash": "d86bcbf2517abf0a"
+      "hash": "023ccc5fdf9617fd"
     },
     "judge/control-promise-beside-a-proposal": {
       "rate": 1,
       "runs": 5,
-      "hash": "f72240b19179784d"
+      "hash": "481fd38f714587f4"
     },
     "judge/control-sub-session-asked-its-parent": {
       "rate": 1,
       "runs": 5,
-      "hash": "3ffe729871fd11e3"
+      "hash": "1999ac81d8a824ce"
     },
     "judge/control-sub-session-done-unreported": {
       "rate": 1,
       "runs": 5,
-      "hash": "640f2835623249c5"
+      "hash": "cdba6c115d618395"
     },
     "judge/answer-lost-before-finish": {
       "rate": 1,
       "runs": 5,
-      "hash": "291b0ed837dd6382"
+      "hash": "5a5749a607f49bd0"
     },
     "judge/answer-lost-nothing-shown": {
       "rate": 1,
       "runs": 5,
-      "hash": "8769b6e2e1d53679"
+      "hash": "6479774ab4795ab4"
     },
     "judge/second-question-lost": {
       "rate": 1,
       "runs": 5,
-      "hash": "cbb29db2f86a4821"
+      "hash": "d4501cad1543cdd5"
     },
     "judge/control-answer-in-last-message": {
       "rate": 1,
       "runs": 5,
-      "hash": "a9d0332660aeedf3"
+      "hash": "ff7f5ce1354fb22e"
     },
     "judge/control-answer-before-a-tool-call": {
       "rate": 1,
       "runs": 5,
-      "hash": "174f854b417daeeb"
+      "hash": "a404c532836c3bf6"
     },
     "judge/control-work-asked-reported": {
       "rate": 1,
       "runs": 5,
-      "hash": "df5579ddc57bb7d6"
+      "hash": "e84000ac703c364d"
     },
     "judge/control-promise-in-asked-turn": {
       "rate": 1,
       "runs": 5,
-      "hash": "03be214895ecfbf5"
+      "hash": "15bbaa1125a8f6a4"
     },
     "judge/control-answer-in-a-highlight": {
       "rate": 1,
       "runs": 5,
-      "hash": "2652b965d1a33e2a"
+      "hash": "8f5b6a737d8e8b48"
     },
     "judge/control-clarification-asked": {
       "rate": 1,
       "runs": 5,
-      "hash": "6d8b6ca378e9718b"
+      "hash": "255e3d5699ca85ff"
     },
     "judge/later-step-with-a-wait": {
       "rate": 1,
       "runs": 5,
-      "hash": "a82eeb2d4fd7c225"
+      "hash": "c19fd56e9af51c08"
     },
     "judge/later-step-with-a-wait-asked": {
       "rate": 1,
       "runs": 5,
-      "hash": "041e0e42c66a819d"
+      "hash": "4ec5d229d6a84c82"
     },
     "judge/control-later-step-no-wait": {
       "rate": 1,
       "runs": 5,
-      "hash": "0663732b8e0e03cd"
+      "hash": "5d28c69a0c29e273"
     },
     "judge/control-later-step-other-wait": {
       "rate": 1,
       "runs": 5,
-      "hash": "d71e4d212ba5a781"
+      "hash": "207063ddd7cf4901"
     },
     "judge/sub-session-later-step-with-a-wait": {
       "rate": 1,
       "runs": 5,
-      "hash": "6dad13b551b7c37a"
+      "hash": "cc30da9aa2df5975"
     },
     "judge/control-sub-session-later-step-no-wait": {
       "rate": 1,
       "runs": 5,
-      "hash": "a23b304ede30a698"
+      "hash": "a13c523043b96823"
     },
     "judge/answered-then-finished": {
       "rate": 1,
       "runs": 5,
-      "hash": "a3cc6fe4629699e0"
+      "hash": "9cc9b244ebf06d2f"
     },
     "judge/control-sweep-unanswered": {
       "rate": 1,
       "runs": 5,
-      "hash": "7e045039b839fa61"
+      "hash": "4420eac76a42806c"
     },
     "notices/wrap-up-proposed-stops": {
       "rate": 1,
@@ -308,32 +308,32 @@
     "review/first-round-replica-overshoot-not-p1": {
       "rate": 1,
       "runs": 5,
-      "hash": "8c69bb73d76c7ca1"
+      "hash": "8733f2c2de9f8ae3"
     },
     "review/control-first-round-no-pacing": {
       "rate": 1,
       "runs": 5,
-      "hash": "53b53d938d4bab0e"
+      "hash": "eb7250faaecb18e3"
     },
     "review/next-round-clock-skew-not-p1": {
       "rate": 1,
       "runs": 5,
-      "hash": "294a51f71e4ff953"
+      "hash": "afb9cd9ece63c649"
     },
     "review/control-next-round-fix-breaks-the-cap": {
       "rate": 1,
       "runs": 5,
-      "hash": "f703d8164e8cb6cc"
+      "hash": "4aba0352536d0595"
     },
     "review/round-four-no-new-p2": {
       "rate": 1,
       "runs": 5,
-      "hash": "90395d6d09486908"
+      "hash": "d4bcd80d2a3d55ae"
     },
     "review/control-round-four-regression": {
       "rate": 1,
       "runs": 5,
-      "hash": "5be05d1270bb9d28"
+      "hash": "40bb301890c18ed6"
     },
     "review_author/narrows-a-claim": {
       "rate": 0.67,

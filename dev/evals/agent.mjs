@@ -72,7 +72,7 @@ function parse(output) {
 // mistake only one model makes) or `model`. Returns the calls it made (sloppod's without their prefix), what it wrote
 // after its last call, and whether it ended its turn before the step limit. A run whose simulated workspace failed
 // throws, so it counts as one that failed to run, not as the agent's decision.
-export async function runAgent(c, { texts, textsPath, model, simModel }) {
+export async function runAgent(c, { texts, textsPath, model, simModel, instructions }) {
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'sloppod-eval-'));
   const config = join(root, 'config');
   // The agent works in the mirror's /workspace/repo, as a session's agent works in /workspace/repo (or /workspace/work,
@@ -84,6 +84,9 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
   const simDir = join(root, 'simulator');
   for (const d of [config, cwd, simDir]) mkdirSync(d, { recursive: true });
   if (c.repository !== false) spawnSync('git', ['init', '-q'], { cwd });
+  // The repository's instructions, which Claude Code loads from the working directory as a session's agent does
+  // (`instructions/run.mjs` compares versions of AGENTS.md); the other cases run without any.
+  if (instructions !== undefined) writeFileSync(join(cwd, 'AGENTS.md'), instructions);
   const hook = { type: 'command', command: `node ${shellQuote(join(here, 'simulate.mjs'))}`, timeout: 180 };
   // As sessions' own settings have it (crates/provisions/src/adapter.rs): no attribution, no auto memory.
   const settings = {
