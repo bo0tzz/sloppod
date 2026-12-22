@@ -384,10 +384,10 @@ pub fn proposals_notice(because: &str, proposals: &[(String, Uuid)]) -> String {
         .collect();
     format!(
         "sloppod: this turn {did} while these proposals of yours wait for a decision:\n{}\n\
-         Check that each still says what you'd do now. If later work changed that (another approach, a proposal \
+         Check that each still stands. If later work made one wrong or unwanted (another approach, a proposal \
          that replaces it, the change landing another way, the plan dropped), withdraw it with `withdraw_proposal` \
-         and a reason, or update it. Commits pushed to a proposal's branch are followed by it and need neither. If \
-         each still stands, leave them as they are.",
+         and a reason, or update it. Commits pushed to a proposal's branch are followed by it, and its description \
+         needn't name each one: they need neither. If each still stands, leave them as they are.",
         listed.join("\n")
     )
 }

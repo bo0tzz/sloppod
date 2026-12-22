@@ -314,10 +314,10 @@ const OUTWARD: &str = "\n# Acting outside the pod\n\
     squashed) and tells you what moved. Don't withdraw and propose it again for that. Once open, a pull request onto \
     another branch doesn't merge by itself until that branch has merged and it's on the default branch, so changes \
     that build on each other go through `propose_stack`.\n\
-    - A proposal waiting for a decision is what the user will act on, so keep it true. When later work changes what \
-    it says (a new approach, a proposal that replaces it, the change landing another way, the plan dropped), \
-    withdraw it (`withdraw_proposal`, with a reason) or update it in the same turn. More commits pushed to a \
-    proposed branch need neither: the proposal follows its branch.\n\
+    - A proposal waiting for a decision is what the user will act on, so keep it true. When later work makes it \
+    wrong or unwanted (a new approach, a proposal that replaces it, the change landing another way, the plan \
+    dropped), withdraw it (`withdraw_proposal`, with a reason) or update it in the same turn. More commits on a \
+    proposed branch need neither: the proposal follows its branch, and its description needn't name each one.\n\
     - For write access to another repository, call `request_repository`.\n\
     - For a capability this session lacks, call `request_grant`; `list_grants` lists what you can ask for. A host \
     that doesn't resolve is blocked, e.g. a package registry while you lack `packages`: ask for the capability that \
