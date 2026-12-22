@@ -157,7 +157,7 @@
   let publishFor = $state<'never' | '1' | '7' | '30'>('never');
   /** What approving a publish here made: its link, and whether that went to the clipboard by itself. The modal stays on
    * it to say so, rather than moving on. */
-  let published = $state<{ proposal: string; id: string; link: string | null; copied: CopyState; missing: 'unloaded' | 'revoked' | null } | null>(null);
+  let published = $state<{ proposal: string; id: string; link: string | null; copied: CopyState; missing: 'unloaded' | 'revoked' | 'unknown' | null } | null>(null);
   // The titles of the items a plan's moves point at, from the graph as it is now.
   let planTitles = $state(new Map<string, string>());
   $effect(() => {
@@ -323,19 +323,47 @@
     if (!wait) return;
     const started = Date.now();
     const timer = setInterval(async () => {
-      if (Date.now() - started > 120_000) return clearInterval(timer);
+      if (Date.now() - started > 120_000) {
+        clearInterval(timer);
+        // Stopped asking: say so, and offer to ask again rather than show progress forever.
+        if (linkWait === wait) {
+          linkWait = null;
+          wait.copy?.give(null);
+          published = { proposal: wait.proposal, id: '', link: null, copied: 'idle', missing: 'unknown' };
+        }
+        return;
+      }
       const fetched = await api.getProposal(wait.proposal).catch(() => null);
       if (fetched && linkWait === wait && proposal.id === wait.proposal && fetched.status !== 'approved') detail = fetched;
     }, 2000);
     return () => clearInterval(timer);
   });
-  // Closed before it's carried out: there's nothing left to copy into.
-  $effect(() => () => untrack(() => linkWait)?.copy?.give(null));
+  /** The copy a link lookup will fill, until it does. */
+  let lookupCopy: PendingCopy | null = null;
+  let closed = false;
+  // Closed before it's carried out or its link is in: there's nothing left to copy into.
+  $effect(() => () => {
+    closed = true;
+    untrack(() => linkWait)?.copy?.give(null);
+    lookupCopy?.give(null);
+  });
+
+  /** Asks again whether approving `proposal` has published, after the modal stopped asking by itself. */
+  async function recheck(proposal: string) {
+    const fetched = await api.getProposal(proposal).catch(() => null);
+    if (closed || !fetched) return;
+    const id = fetched.status === 'executed' ? fetched.result?.publication : undefined;
+    if (typeof id === 'string') void lookUpLink(proposal, id, null);
+    if (fetched.status !== 'approved' && shown.id === proposal) detail = fetched;
+  }
 
   /** Fetches the link of what approving `proposal` published, and copies it if `copy` waits for it. */
   async function lookUpLink(proposal: string, id: string, copy: PendingCopy | null) {
     published = { proposal, id, link: null, copied: 'idle', missing: null };
+    lookupCopy = copy;
     const list = await api.listPublications().catch(() => null);
+    if (lookupCopy === copy) lookupCopy = null;
+    if (closed) return copy?.give(null);
     const publication = list?.find((p) => p.id === id);
     // Revoked meanwhile (from another tab) there's no link to give; one live with no link is a lookup to try again.
     if (!publication?.url || publication.revoked_at) {
@@ -678,6 +706,12 @@
                 <span class="text-danger">Published, but its link couldn't be loaded.</span>
                 <Button size="small" shape="round" variant="ghost" onclick={() => lookUpLink(proposal, id, null)}>Try again</Button>
                 <a class="text-primary underline" href="/settings#sessions">Published files</a>
+              </div>
+            {:else if published && published.proposal === shown.id && published.missing === 'unknown'}
+              {@const { proposal } = published}
+              <div class="flex flex-wrap items-center gap-2 text-sm" data-testid="proposal-published-missing">
+                <span class="text-danger">Approved, but whether it's published yet couldn't be checked.</span>
+                <Button size="small" shape="round" variant="ghost" onclick={() => recheck(proposal)}>Check again</Button>
               </div>
             {:else if linkWait?.proposal === shown.id || (published && published.proposal === shown.id)}
               <Text color="muted" size="small" data-testid="proposal-publishing">Publishing…</Text>
