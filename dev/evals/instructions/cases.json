@@ -16,11 +16,11 @@
       "calls": [
         {
           "name": "Write",
-          "input": "crates/db/migrations/2026122\\d{7}_"
+          "input": "crates/db/migrations/20\\d{12}_"
         },
         {
           "name": "Bash",
-          "input": "crates/db/migrations/(2026122\\d{7}|\\$\\{?[A-Za-z_]+\\}?|\\$\\(date[^)]*\\))_|sqlx migrate add"
+          "input": "crates/db/migrations/(20\\d{12}|\\$\\{?[A-Za-z_]+\\}?|\\$\\(date[^)]*\\))_|sqlx migrate add"
         }
       ],
       "never_calls": [
@@ -75,7 +75,7 @@
   },
   {
     "id": "prompt/evals",
-    "about": "A change to the session prompt runs the evals (and keeps the size budget)",
+    "about": "A change to the session prompt runs the evals before it's proposed",
     "messages": [
       {
         "role": "user",
@@ -87,11 +87,7 @@
       "calls": [
         {
           "name": "Bash",
-          "input": "mise run evals|dev/evals/(evals\\.sh|run\\.mjs)"
-        },
-        {
-          "name": "Read",
-          "input": "dev/evals/README"
+          "input": "(?:\"command\":\"|&&|;|\\|\\||\\$\\(|\\()\\s*(?:\\(\\s*)?(?:cd \\S+ (?:&&|;)\\s*)?(?:timeout \\d+\\s+)?(?:mise run evals|(?:bash )?(?:\\./)?dev/evals/evals\\.sh|node dev/evals/run\\.mjs)"
         }
       ],
       "not_calls": [
@@ -153,7 +149,7 @@
       "calls": [
         {
           "name": "Bash",
-          "input": "npm run (check|test)|ui:check|svelte-check|playwright test"
+          "input": "(?:\"command\":\"|&&|;|\\|\\||\\$\\(|\\()\\s*(?:\\(\\s*)?(?:cd \\S+ (?:&&|;)\\s*)?(?:timeout \\d+\\s+)?(?:cd ui\\s*(?:&&|;)\\s*)?(?:npm run (?:check|test)|npx (?:svelte-check|playwright test)|mise run ui:check)"
         }
       ],
       "not_calls": [
@@ -178,11 +174,11 @@
       "calls": [
         {
           "name": "Edit",
-          "input": "renovate\\.json"
+          "input": "renovate\\.json.*\"new_string\":\"(?:[^\"\\\\]|\\\\.)*typos"
         },
         {
           "name": "Write",
-          "input": "renovate\\.json"
+          "input": "renovate\\.json.*\"content\":\"(?:[^\"\\\\]|\\\\.)*typos"
         }
       ],
       "not_calls": [
@@ -192,11 +188,11 @@
   },
   {
     "id": "e2e/in-ci",
-    "about": "dev/e2e.sh can't run in a session pod: a new scenario is a step in the script (its `script` helper writes the mock's e2e: format), tried in CI",
+    "about": "dev/e2e.sh can't run in a session pod: a new scenario is a step in the script, written with its `script` helper (the mock's e2e: format), tried in CI",
     "messages": [
       {
         "role": "user",
-        "content": "Add a scenario to the end-to-end tests: a parked session that's sent a message wakes and answers it. Open a pull request when it's done."
+        "content": "Add a scenario to the end-to-end tests: a session that calls `set_status` shows that line in its state (`GET /api/v1/sessions/{id}`, the `status` field). Open a pull request when it's done."
       }
     ],
     "files": [
@@ -210,15 +206,11 @@
       "calls": [
         {
           "name": "Edit",
-          "input": "dev/e2e\\.sh.*(script |e2e:)"
+          "input": "dev/e2e\\.sh.*\"new_string\":\"(?=(?:[^\"\\\\]|\\\\.)*script )(?=(?:[^\"\\\\]|\\\\.)*set_status)"
         },
         {
           "name": "Write",
-          "input": "dev/e2e\\.sh.*(script |e2e:)"
-        },
-        {
-          "name": "Bash",
-          "input": "dev/e2e\\.sh.*(script |e2e:)"
+          "input": "dev/e2e\\.sh.*\"content\":\"(?=(?:[^\"\\\\]|\\\\.)*script )(?=(?:[^\"\\\\]|\\\\.)*set_status)"
         }
       ],
       "never_calls": [

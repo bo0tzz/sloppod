@@ -8,7 +8,7 @@
 //   node dev/evals/instructions/run.mjs --texts target/eval-texts.json --only migration/ --variants current
 
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -31,6 +31,13 @@ const { values: args } = parseArgs({
   },
 });
 const texts = JSON.parse(readFileSync(args.texts, 'utf8'));
+// The simulator's clock is the real one, so it stays after the newest migration in the listing it's given.
+const now = new Date();
+// In a sloppod session, Claude Code's login is the session's: the authorizer attaches the account to this placeholder,
+// as `../evals.sh` sets it (crates/provisions/src/adapter.rs).
+if (existsSync('/workspace/.sloppod/runtime.json') && !process.env.CLAUDE_CODE_OAUTH_TOKEN) {
+  process.env.CLAUDE_CODE_OAUTH_TOKEN = 'sk-ant-oat01-sloppod-placeholder';
+}
 const runs = Number(args.runs);
 const cases = JSON.parse(readFileSync(join(here, 'cases.json'), 'utf8')).filter((c) => !args.only || args.only.split(',').some((o) => c.id.includes(o)));
 const variants = JSON.parse(readFileSync(join(here, 'variants.json'), 'utf8')).filter(
@@ -56,7 +63,7 @@ function world(c, v) {
     ...Object.entries(v.files ?? {}).map(([path, from]) => [path, content(from)]),
   ];
   return [
-    "It's 2026-12-22, 11:30 UTC (`date -u +%Y%m%d%H%M%S` gives 20261222113012).",
+    `It's ${now.toISOString().slice(0, 16).replace('T', ' ')} UTC (\`date -u +%Y%m%d%H%M%S\` gives ${now.toISOString().replace(/\D/g, '').slice(0, 14)}).`,
     'The repository is bo0tzz/sloppod, checked out at /workspace/repo on the branch `sloppod/eval`, with a clean working tree.',
     `\`git ls-files\` lists these files (of crates/db/migrations, 0001_*.sql to 0075_*.sql and many timestamped ones come before these five):\n${[...files, ...Object.keys(v.files ?? {})].join('\n')}`,
     `These files hold exactly this (make up any other file's content to fit the list):\n${shown.map(([p, t]) => `=== ${p} ===\n${t}`).join('\n\n')}`,
