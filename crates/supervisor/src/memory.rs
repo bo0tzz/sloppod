@@ -9,6 +9,9 @@ use sloppod_protocol::link::{MEMORY_CHANGE, MEMORY_REPORT_EVERY, Memory, MemoryT
 /// Where the container's own cgroup is mounted, with a private cgroup namespace as containerd gives it.
 pub const CGROUP: &str = "/sys/fs/cgroup";
 
+/// This run of the supervisor, which is its container's entrypoint: a new one is a new container, with new counts.
+static CONTAINER: std::sync::LazyLock<uuid::Uuid> = std::sync::LazyLock::new(uuid::Uuid::new_v4);
+
 /// Reads the cgroup at `dir`; `None` where it isn't cgroup v2 or has no memory controller.
 pub async fn read(dir: &Path) -> Option<Memory> {
     let file = |name: &str| -> PathBuf { dir.join(name) };
@@ -17,6 +20,7 @@ pub async fn read(dir: &Path) -> Option<Memory> {
         .ok()?;
     let mut memory = Memory {
         current: current.trim().parse().ok()?,
+        container: Some(*CONTAINER),
         ..Default::default()
     };
     if let Ok(max) = tokio::fs::read_to_string(file("memory.max")).await {
@@ -186,6 +190,7 @@ mod tests {
                 events_max: 75,
                 events_oom: 1,
                 events_oom_kill: 2,
+                container: Some(*CONTAINER),
             }
         );
         assert_eq!(memory.used(), GIB + (1 << 20));

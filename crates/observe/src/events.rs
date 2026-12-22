@@ -325,7 +325,8 @@ pub fn unschedulable(short_of: &[String], reason: String) -> Event {
 }
 
 /// The kernel ran out of memory in a session's pod (ADR 39): `kind` is `memory.events`' `oom` (it hit its limit with
-/// nothing left to reclaim) or `oom_kill` (it killed a process for it), `count` how many since the last reading.
+/// nothing left to reclaim) or `oom_kill` (it killed a process for it), `count` how many since the last reading; or
+/// `container`, once, for the kubelet's report of the whole container OOM-killed, which its supervisor didn't outlive.
 pub fn out_of_memory(kind: &'static str, count: u64) -> Event {
     Event::new("sloppod.session.out_of_memory")
         .label("sloppod.memory.kind", kind)

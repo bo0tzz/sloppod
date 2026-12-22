@@ -1791,6 +1791,10 @@ pub mod link {
         pub events_max: u64,
         pub events_oom: u64,
         pub events_oom_kill: u64,
+        /// Which run of the supervisor, and so of its container, took it: new each time the container starts, so a
+        /// reading of `memory.events` is compared only with earlier ones of the same counters.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub container: Option<Uuid>,
     }
 
     impl Memory {

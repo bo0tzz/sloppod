@@ -759,6 +759,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     }
     state.hub.attach_agent(session_id, agent.clone()).await;
     let _over = sloppod_session::agent::LinkOver(agent.clone());
+    let _memory_linked = state.pod_memory.link(session_id);
     // Linked as the replica started to drain: whether the hand-off found it or not, it's to link to the next owner
     // instead, so a session it took as unlinked and released keeps no link here.
     if state.hub.draining() {
@@ -1274,6 +1275,16 @@ fn tell_of_container_end(state: &AppState, session: Uuid) {
             && state.hub.first_told_of_container_end(session, at)
         {
             tracing::info!(%session, "telling the agent its container ended");
+            // The supervisor ends with its container, before it can report the kill (ADR 39).
+            let oom_killed = pods
+                .session_pod(session)
+                .and_then(|pod| pod.container_ended)
+                .is_some_and(|ended| ended.reason.as_deref() == Some("OOMKilled"));
+            if oom_killed {
+                state
+                    .events
+                    .emit(session, crate::events::out_of_memory("container", 1));
+            }
             state.hub.notify(session, notice).await;
         }
     });
