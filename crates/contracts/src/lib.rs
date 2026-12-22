@@ -277,6 +277,10 @@ pub mod capability {
     /// `{level, cluster: true}`, optionally `rules`, with what the runtime recorded when it checked the grant
     /// (`cluster_role`, `rules_hash`, `writes`, `warnings`).
     pub const KUBE: &str = "kube";
+    /// A namespace of the session's own for its workloads (ADR 13, 2026-12-22): `{quota: {cpu, memory, storage,
+    /// pods}}`, with what the runtime recorded when it checked the grant (`namespace`, `level`, `cluster_role`,
+    /// `namespaces`, `own`), which its binding is made from as a `kube` grant's is.
+    pub const NAMESPACE: &str = "namespace";
 }
 
 /// Whether two names are the same GitHub repository: GitHub's names are case-insensitive. Every comparison of
@@ -852,6 +856,9 @@ pub struct EgressSpec {
     /// ports 443 and 80 goes through its listener.
     #[serde(default)]
     pub web_read: bool,
+    /// The session's own namespace, where it holds one (ADR 13, 2026-12-22): its pod reaches the pods there.
+    #[serde(default)]
+    pub workload_namespace: Option<String>,
 }
 
 /// Applies egress to the data plane, e.g. Cilium (ADR 11).
@@ -868,6 +875,18 @@ pub trait Enforcer: Send + Sync {
     /// 2026-12-10). The next [`apply`](Self::apply) writes it again if the session still holds Kubernetes access.
     async fn cut_kube(&self, _session_id: &str) -> Result<()> {
         Ok(())
+    }
+    /// Writes the network policy of a session's own namespace (ADR 13, 2026-12-22): ingress only from its own pods and
+    /// the session's pod (`pod_labels` in the runtime's namespace), egress only to its own pods and cluster DNS. It goes
+    /// with the namespace. An enforcer that can't fence one refuses, so no namespace is left open.
+    async fn fence_namespace(
+        &self,
+        _namespace: &str,
+        _pod_labels: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        Err(Error::new(
+            "this enforcer can't fence a session's own namespace",
+        ))
     }
     /// The sessions whose egress is in force as [`apply`](Self::apply) left it (not released, nothing of it
     /// missing), as the cluster says now: what reconciling compares with the sessions that should have it (#71).

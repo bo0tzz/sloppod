@@ -10265,6 +10265,40 @@ test('grants a running session one host, and revokes it', async ({ page }) => {
   await expect(host).toHaveCount(0);
 });
 
+test('grants a running session a namespace of its own with a quota, and changes the quota in place', async ({ page }) => {
+  await createSession(page, 'Fix the build in bo0tzz/sloppod');
+  const grants = await openGrants(page);
+  const add = grants.getByTestId('add-grant');
+  await add.getByRole('combobox', { name: 'Grant' }).click();
+  await page.getByRole('option', { name: 'namespace', exact: true }).click();
+  // The deployment's default quota, and the most it allows.
+  await expect(add.getByRole('textbox', { name: 'Memory' })).toHaveValue('4Gi');
+  await expect(add.getByTestId('namespace-quota')).toContainText('At most 8 CPU, 16Gi of memory');
+  await add.getByRole('textbox', { name: 'Memory' }).fill('8Gi');
+  let granting = page.waitForRequest((request) => request.url().endsWith('/grants') && request.method() === 'POST');
+  await add.getByRole('button', { name: 'Grant' }).click();
+  expect((await granting).postDataJSON()).toMatchObject({
+    capability: 'namespace',
+    params: { quota: { cpu: '2', memory: '8Gi', storage: '10Gi', pods: '10' } },
+  });
+  const held = grants.getByTestId('grant-namespace');
+  await expect(held).toContainText(/sloppod-s-/);
+  await expect(held).toContainText('8Gi of memory');
+
+  // Granted again, it starts from the quota it has and changes it rather than adding another.
+  await add.getByRole('combobox', { name: 'Grant' }).click();
+  await page.getByRole('option', { name: 'namespace', exact: true }).click();
+  await expect(add.getByRole('textbox', { name: 'Memory' })).toHaveValue('8Gi');
+  await expect(add.getByTestId('namespace-quota')).toContainText('changes its quota in place');
+  await add.getByRole('textbox', { name: 'Pods' }).fill('3');
+  granting = page.waitForRequest((request) => request.url().endsWith('/grants') && request.method() === 'POST');
+  await add.getByRole('button', { name: 'Grant' }).click();
+  await granting;
+  await expect(held).toHaveCount(1);
+  await expect(held).toContainText('and 3 pods');
+});
+
+
 test('grants a running session Kubernetes access, showing its warnings and bounding its expiry first', async ({ page }) => {
   await createSession(page, 'Fix the build in bo0tzz/sloppod');
   const grants = await openGrants(page);

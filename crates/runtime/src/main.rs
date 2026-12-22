@@ -174,6 +174,7 @@ async fn main() -> anyhow::Result<()> {
                 mcp: toolhive_namespaces.clone(),
                 litellm: litellm_namespaces.clone(),
             },
+            own: own_namespaces(&config)?,
         },
         Some(kube.clone()),
     );
@@ -232,7 +233,7 @@ async fn main() -> anyhow::Result<()> {
         ca.clone(),
     ));
     cilium.set_kube_max_stream(config.kube_max_stream_seconds);
-    if kube_access.settings.enabled() {
+    if kube_access.settings.active() {
         // Every replica writes kube listeners, each with an upstream checked against the cluster's CA.
         cilium.set_kube_ca(
             &tokio::fs::read_to_string(CLUSTER_CA)
@@ -498,7 +499,7 @@ async fn main() -> anyhow::Result<()> {
     reconcile(&state).await;
     // Each session's RBAC bindings follow its live grants, and every grant of a level whose rules changed is suspended
     // (ADR 2, 11).
-    if state.kube_access.settings.enabled() {
+    if state.kube_access.settings.active() {
         sloppod_lifecycle::kube::follow_levels(&state);
         let state = state.clone();
         tokio::spawn(async move { sloppod_lifecycle::kube::reconcile_all(&state).await });
@@ -923,7 +924,7 @@ async fn install_listener(state: &AppState, lease: &jobs::Lease) -> anyhow::Resu
         Ok(Err(e)) => tracing::warn!(error = %format!("{e:#}"), "writing the egress canary"),
         Err(_) => tracing::warn!("writing the egress canary timed out"),
     }
-    if state.kube_access.settings.enabled() {
+    if state.kube_access.settings.active() {
         install_kube(state)
             .await
             .context("writing the kube listeners' shared config")?;
@@ -1115,4 +1116,41 @@ async fn reconcile(state: &AppState) {
     proposals::resume_approved(state).await;
     reviews::resume_round_watches(state).await;
     proposals::resume_merge_watches(state).await;
+}
+
+/// The `namespace` capability's settings (ADR 13, 2026-12-22), where the chart names its ClusterRole.
+fn own_namespaces(
+    config: &crate::config::Config,
+) -> anyhow::Result<Option<sloppod_base::namespaces::Settings>> {
+    use sloppod_base::namespaces::{LEVEL, Quota, Settings, resources};
+    let Some(role) = config
+        .namespace_role
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    else {
+        return Ok(None);
+    };
+    if config.kube_levels().iter().any(|(name, _)| name == LEVEL) {
+        anyhow::bail!(
+            "`{LEVEL}` is the namespace capability's own level; give the kube level another name"
+        );
+    }
+    let bad = |what: &'static str| move |e: String| anyhow::anyhow!("{what}: {e}");
+    let default = Quota::from_spec(&config.namespace_quota_default)
+        .map_err(bad("SLOPPOD_NAMESPACE_QUOTA_DEFAULT"))?;
+    let max = Quota::from_spec(&config.namespace_quota_max)
+        .map_err(bad("SLOPPOD_NAMESPACE_QUOTA_MAX"))?;
+    if let Some((part, most)) = default.over(&max) {
+        anyhow::bail!("the namespace quota's default {part} is above its maximum, {most}");
+    }
+    Ok(Some(Settings {
+        cluster_role: role.to_owned(),
+        default,
+        max,
+        default_request: resources(&config.namespace_default_request)
+            .map_err(bad("SLOPPOD_NAMESPACE_DEFAULT_REQUEST"))?,
+        default_limit: resources(&config.namespace_default_limit)
+            .map_err(bad("SLOPPOD_NAMESPACE_DEFAULT_LIMIT"))?,
+    }))
 }

@@ -119,6 +119,22 @@ pub async fn to_give(
             Ok(checked) => checked.grant,
             Err(why) => return Ok(Err(Refusal::Invalid(why))),
         },
+        (None, capability::NAMESPACE) => {
+            let held = session
+                .grants
+                .iter()
+                .find(|g| g.capability == capability::NAMESPACE)
+                .map(|g| &g.params);
+            match sloppod_base::namespaces::check(
+                kube.settings.own.as_ref(),
+                &session.session_id,
+                params,
+                held,
+            ) {
+                Ok(grant) => grant,
+                Err(why) => return Ok(Err(Refusal::Invalid(why))),
+            }
+        }
         (None, capability::HOST) => {
             match direct_host(params["host"].as_str().unwrap_or_default(), reserved) {
                 Ok(host) => Grant::new(capability::HOST, json!({"host": host})),
@@ -180,6 +196,17 @@ pub async fn to_give(
             return Ok(Err(Refusal::Held(format!(
                 "the session already reaches {host} directly"
             ))));
+        }
+    } else if capability == capability::NAMESPACE {
+        // A session has one namespace of its own; asking again with another quota raises (or lowers) the grant it holds
+        // in place (ADR 13, 2026-12-22).
+        if let Some(held) = session.grants.iter().find(|g| g.capability == capability) {
+            if held.params["quota"] == grant.params["quota"] {
+                return Ok(Err(Refusal::Held(
+                    "the session already has its namespace, with that quota".into(),
+                )));
+            }
+            raises = true;
         }
     } else if capability == capability::KUBE {
         // A session holds as many as it needs, at different levels or in different places, but not the same one twice;
@@ -307,6 +334,7 @@ pub async fn requestable_lines(
             || name == capability::BRANCH
             || name == capability::HOST
             || name == capability::KUBE
+            || name == capability::NAMESPACE
             || session.has(name)
             || builtin
                 .needs
@@ -334,6 +362,9 @@ pub async fn requestable_lines(
         capability::HOST
     ));
     if let Some(line) = kube_line(kube).await {
+        lines.push(line);
+    }
+    if let Some(line) = namespace_line(kube, session) {
         lines.push(line);
     }
     let held = crate::work::agent::granted(session);
@@ -395,6 +426,32 @@ async fn kube_line(kube: &sloppod_base::kube_access::KubeAccess) -> Option<Strin
         capability::KUBE,
         levels.join(", "),
         settings.max_write_hours,
+    ))
+}
+
+/// The `namespace` line of what a session can ask for: its own namespace with a quota, or another quota for the one it
+/// has (ADR 13, 2026-12-22). None where the deployment doesn't offer it.
+fn namespace_line(
+    kube: &sloppod_base::kube_access::KubeAccess,
+    session: &sloppod_contracts::SessionContext,
+) -> Option<String> {
+    let own = kube.settings.own.as_ref()?;
+    let held = session
+        .grants
+        .iter()
+        .find(|g| g.capability == capability::NAMESPACE)
+        .and_then(|g| sloppod_base::namespaces::quota(&g.params))
+        .map_or(String::new(), |q| {
+            format!(
+                " You hold one with {}; ask again to change it in place.",
+                q.words()
+            )
+        });
+    Some(format!(
+        "- {}: a Kubernetes namespace of your own for workloads such as a throwaway Postgres, reached with kubectl, with params {{\"quota\": {{\"cpu\", \"memory\", \"storage\", \"pods\"}}}} (each optional; by default {}, at most {}). It lives as long as the grant.{held}",
+        capability::NAMESPACE,
+        own.default.words(),
+        own.max.words(),
     ))
 }
 

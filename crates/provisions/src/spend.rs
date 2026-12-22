@@ -192,7 +192,7 @@ pub async fn poll(state: &AppState, lease: &sloppod_db::jobs::Lease) -> bool {
         if let Some(model) = row.model.as_deref()
             && priced.insert(model.to_owned())
         {
-            read_prices(state, &context, model).await;
+            read_prices(state, &context, model, false).await;
         }
     }
     for owner in changed {
@@ -201,12 +201,20 @@ pub async fn poll(state: &AppState, lease: &sloppod_db::jobs::Lease) -> bool {
     through
 }
 
-/// Reads the prices of a session's endpoint model (`model`, its id) with the session's key and keeps them. Errors are
-/// logged: an endpoint without model info just leaves its models unpriced.
-async fn read_prices(state: &AppState, session: &SessionContext, model: &str) {
+/// Reads the prices of a session's endpoint model (`model`, its id) with the session's key and keeps them; with
+/// `missing`, only if none are kept, checked before finding the key. Errors are logged: an endpoint without model info
+/// just leaves its models unpriced.
+async fn read_prices(state: &AppState, session: &SessionContext, model: &str, missing: bool) {
     let Some(endpoint) = crate::endpoint::EndpointModel::parse(model) else {
         return;
     };
+    if missing
+        && crate::prices::priced(&state.db, model)
+            .await
+            .unwrap_or(false)
+    {
+        return;
+    }
     let target = match state.providers.target(session).await {
         Ok(Some(target)) => target,
         _ => return,
@@ -227,6 +235,15 @@ async fn read_prices(state: &AppState, session: &SessionContext, model: &str) {
         Err(e) => {
             tracing::debug!(%model, error = %format!("{e:#}"), "reading an endpoint model's prices");
         }
+    }
+}
+
+/// Reads the prices of the endpoint model a session is on (`model`, its id), with its key, unless they're kept
+/// already: when the session is placed on it, and before its key goes. The poll only prices the models of sessions
+/// holding a key when it runs, which one that starts and stops, or moves on, between two polls doesn't.
+pub async fn price_missing(state: &AppState, session: &SessionContext, model: Option<&str>) {
+    if let Some(model) = model {
+        read_prices(state, session, model, true).await;
     }
 }
 

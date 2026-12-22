@@ -101,6 +101,7 @@ fn pod_rule(pod: &Pod) -> Value {
 }
 
 pub struct Cilium {
+    client: kube::Client,
     namespace: String,
     policies: Api<DynamicObject>,
     envoy_configs: Api<DynamicObject>,
@@ -142,6 +143,7 @@ impl Cilium {
         ca: Arc<Ca>,
     ) -> Self {
         Self {
+            client: client.clone(),
             namespace: namespace.to_owned(),
             policies: api(
                 client,
@@ -617,6 +619,10 @@ fn egress_rules(egress: &EgressSpec, cluster_domain: &str) -> Vec<Value> {
     if egress.kube {
         rules.push(kube_rule(&egress.session_id, &egress.kube_epoch));
     }
+    if let Some(namespace) = &egress.workload_namespace {
+        // Its own namespace's pods, on any port (ADR 13, 2026-12-22); they answer only the session and each other.
+        rules.push(json!({"toEndpoints": [{"matchLabels": {"k8s:io.kubernetes.pod.namespace": namespace}}]}));
+    }
     if egress.web_read {
         rules.push(json!({
             "toEntities": ["world"],
@@ -804,6 +810,58 @@ fn session_policy(
     policy
 }
 
+/// The network policy of a session's own namespace (ADR 13, 2026-12-22): ingress only from its own pods and the
+/// session's pod, egress only to its own pods and cluster DNS for in-cluster names, which cluster DNS answers itself.
+/// So a pod there reaches less than the session does: no runtime, no API server, no listener, nothing outside.
+fn namespace_policy(
+    sloppod_namespace: &str,
+    namespace: &str,
+    pod_labels: &BTreeMap<String, String>,
+    cluster_domain: &str,
+) -> Value {
+    let mut session: serde_json::Map<String, Value> = pod_labels
+        .iter()
+        .map(|(k, v)| (k.clone(), json!(v)))
+        .collect();
+    session.insert(
+        "k8s:io.kubernetes.pod.namespace".into(),
+        json!(sloppod_namespace),
+    );
+    json!({
+        "apiVersion": "cilium.io/v2",
+        "kind": "CiliumNetworkPolicy",
+        "metadata": {"name": NAMESPACE_POLICY, "namespace": namespace},
+        "spec": {
+            "endpointSelector": {},
+            "enableDefaultDeny": {"egress": true, "ingress": true},
+            "ingress": [
+                {"fromEndpoints": [{}]},
+                {"fromEndpoints": [{"matchLabels": session}]},
+                {
+                    "fromEntities": ["all"],
+                    "icmps": [{"fields": [
+                        {"family": "IPv4", "type": "DestinationUnreachable"},
+                        {"family": "IPv6", "type": "DestinationUnreachable"},
+                    ]}],
+                },
+            ],
+            "egress": [
+                {"toEndpoints": [{}]},
+                {
+                    "toEndpoints": [{"matchLabels": {"k8s:io.kubernetes.pod.namespace": "kube-system", "k8s-app": "kube-dns"}}],
+                    "toPorts": [{
+                        "ports": [{"port": "53", "protocol": "ANY"}],
+                        "rules": {"dns": [{"matchPattern": format!("**.{cluster_domain}")}]},
+                    }],
+                },
+            ],
+        },
+    })
+}
+
+/// The name of a session namespace's policy.
+const NAMESPACE_POLICY: &str = "sloppod";
+
 #[async_trait]
 impl Enforcer for Cilium {
     fn manifest(&self) -> Manifest {
@@ -927,6 +985,29 @@ impl Enforcer for Cilium {
                 .delete(&listener_name(session_id), &DeleteParams::default())
                 .await,
         )
+    }
+
+    async fn fence_namespace(
+        &self,
+        namespace: &str,
+        pod_labels: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let policies = api(
+            &self.client,
+            namespace,
+            "CiliumNetworkPolicy",
+            "ciliumnetworkpolicies",
+        );
+        let policy = namespace_policy(&self.namespace, namespace, pod_labels, &self.cluster_domain);
+        policies
+            .patch(
+                NAMESPACE_POLICY,
+                &PatchParams::apply("sloppod").force(),
+                &Patch::Apply(&policy),
+            )
+            .await
+            .map_err(err)?;
+        Ok(())
     }
 
     async fn cut_kube(&self, session_id: &str) -> Result<()> {
@@ -1372,7 +1453,36 @@ mod tests {
             kube: false,
             kube_epoch: String::new(),
             web_read,
+            workload_namespace: None,
         }
+    }
+
+    #[test]
+    fn a_session_s_namespace_is_reached_only_by_it_and_reaches_only_itself() {
+        let mut egress = spec(false);
+        assert!(
+            !egress_rules(&egress, "cluster.local")
+                .iter()
+                .any(|r| r.to_string().contains("sloppod-s-"))
+        );
+        egress.workload_namespace = Some("sloppod-s-s".into());
+        assert!(egress_rules(&egress, "cluster.local").contains(&json!(
+            {"toEndpoints": [{"matchLabels": {"k8s:io.kubernetes.pod.namespace": "sloppod-s-s"}}]}
+        )));
+        let labels = BTreeMap::from([("sloppod.dev/session".to_owned(), "s".to_owned())]);
+        let policy = namespace_policy("sloppod", "sloppod-s-s", &labels, "cluster.local");
+        assert_eq!(policy["metadata"]["namespace"], "sloppod-s-s");
+        assert_eq!(
+            policy["spec"]["ingress"][1],
+            json!({"fromEndpoints": [{"matchLabels": {"sloppod.dev/session": "s", "k8s:io.kubernetes.pod.namespace": "sloppod"}}]})
+        );
+        let egress = policy["spec"]["egress"].as_array().unwrap();
+        assert_eq!(egress.len(), 2);
+        assert_eq!(egress[0], json!({"toEndpoints": [{}]}));
+        assert_eq!(
+            egress[1]["toPorts"][0]["rules"]["dns"],
+            json!([{"matchPattern": "**.cluster.local"}])
+        );
     }
 
     #[test]
