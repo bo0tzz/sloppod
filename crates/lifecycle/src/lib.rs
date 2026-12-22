@@ -11,6 +11,7 @@ pub mod kube;
 pub mod lifecycle;
 pub mod link;
 pub mod litellm;
+pub mod moves;
 pub mod resize;
 pub mod reviewer;
 pub mod room;

@@ -576,6 +576,9 @@ pub async fn agent_context(state: &AppState, session: &db::SessionRow) -> AgentC
         work,
         memory,
         telemetry,
+        // As `request_memory` is offered (ADR 39).
+        request_memory: session.kind == SessionKind::Work
+            && crate::resize::resized(&state.config, session.kind).is_some(),
     }
 }
 
@@ -1729,6 +1732,7 @@ mod restart_tests {
             }),
             work: None,
             telemetry: None,
+            request_memory: false,
         };
         let endpoint = |name: &str, url: &str| Endpoint {
             name: name.into(),

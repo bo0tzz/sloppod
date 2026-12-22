@@ -7039,6 +7039,17 @@ impl Hub {
         self.when_quiet(id, false, |_| replace()).await
     }
 
+    /// Replaces a quiet and settled session's pod, as [`Hub::restart_agent`] restarts its agent: only once none of the
+    /// agent's commands are known to run, from a report after the last turn ended, so moving its pod for memory (ADR 39)
+    /// never cuts off a build. Says whether it did.
+    pub async fn move_pod<F, Fut>(self: &Arc<Self>, id: Uuid, replace: F) -> anyhow::Result<bool>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<()>>,
+    {
+        self.when_quiet(id, true, |_| replace()).await
+    }
+
     /// Restarts a quiet session's agent in its pod (#323), as [`Hub::replace_pod`] replaces the pod: what comes in
     /// meanwhile waits for the agent's next start, which the supervisor's next link launches. Says whether it did.
     /// Stopping the agent would end its commands, so it waits until a report on them is known to be from after the

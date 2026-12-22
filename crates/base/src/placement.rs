@@ -74,6 +74,39 @@ fn volume_of(claim: &k8s_openapi::api::core::v1::PersistentVolumeClaim) -> Optio
     })
 }
 
+/// Whether a volume can only be mounted on one node: a local volume, or one whose node affinity names a node in
+/// every term (`kubernetes.io/hostname`, as local-path's does, or a driver's own `…/node` or `…/hostname` key). A
+/// zone in its affinity, as zonal block storage has, still lets it follow a pod to another node in the zone.
+fn tied_to_node(volume: &k8s_openapi::api::core::v1::PersistentVolume) -> bool {
+    let Some(spec) = volume.spec.as_ref() else {
+        return false;
+    };
+    if spec.local.is_some() || spec.host_path.is_some() {
+        return true;
+    }
+    let Some(terms) = spec
+        .node_affinity
+        .as_ref()
+        .and_then(|affinity| affinity.required.as_ref())
+        .map(|required| &required.node_selector_terms)
+    else {
+        return false;
+    };
+    let names_node = |key: &str| {
+        key == "kubernetes.io/hostname" || key.ends_with("/node") || key.ends_with("/hostname")
+    };
+    !terms.is_empty()
+        && terms.iter().all(|term| {
+            term.match_expressions
+                .iter()
+                .flatten()
+                .chain(term.match_fields.iter().flatten())
+                .any(|requirement| {
+                    names_node(&requirement.key) || requirement.key == "metadata.name"
+                })
+        })
+}
+
 /// Whether the claim says an expansion is on its way: the resizer still provisioning what it asked for, or a
 /// filesystem resize waiting for the pod to be restarted to finish it (#479).
 fn resizing(claim: &k8s_openapi::api::core::v1::PersistentVolumeClaim) -> bool {
@@ -96,6 +129,8 @@ pub struct AgentSandbox {
     api: Api<DynamicObject>,
     pods: Api<k8s_openapi::api::core::v1::Pod>,
     claims: Api<k8s_openapi::api::core::v1::PersistentVolumeClaim>,
+    /// The volumes claims are bound to, cluster-wide: whether one is tied to a node (ADR 39).
+    persistent_volumes: Api<k8s_openapi::api::core::v1::PersistentVolume>,
     service_account: String,
     pull_policy: String,
     /// The PriorityClass every session pod runs at: one for all of them, which room-making relies on (`room` in
@@ -120,6 +155,7 @@ impl AgentSandbox {
         Self {
             api: Api::namespaced_with(client.clone(), namespace, &resource),
             pods: Api::namespaced(client.clone(), namespace),
+            persistent_volumes: Api::all(client.clone()),
             claims: Api::namespaced(client, namespace),
             service_account,
             pull_policy,
@@ -535,6 +571,43 @@ impl PlacementBackend for AgentSandbox {
         }
     }
 
+    async fn delete_pod(
+        &self,
+        name: &str,
+        uid: &str,
+        resource_version: Option<&str>,
+    ) -> Result<bool> {
+        let params = DeleteParams {
+            preconditions: Some(kube::api::Preconditions {
+                uid: Some(uid.to_owned()),
+                resource_version: resource_version.map(str::to_owned),
+            }),
+            ..DeleteParams::default()
+        };
+        match self.pods.delete(name, &params).await {
+            Ok(_) => Ok(true),
+            // Gone, or no longer the pod it was: another pod under its name, or this one changed.
+            Err(kube::Error::Api(e)) if e.code == 404 || e.code == 409 => Ok(false),
+            Err(e) => Err(err(e)),
+        }
+    }
+
+    async fn volume_follows(&self, session_id: &str) -> Result<bool> {
+        let Some(claim) = self
+            .claims
+            .get_opt(&claim_name(session_id))
+            .await
+            .map_err(err)?
+        else {
+            return Ok(false);
+        };
+        let Some(bound) = claim.spec.and_then(|spec| spec.volume_name) else {
+            return Ok(false);
+        };
+        let volume = self.persistent_volumes.get_opt(&bound).await.map_err(err)?;
+        Ok(volume.is_some_and(|volume| !tied_to_node(&volume)))
+    }
+
     fn unschedulable(&self) -> Vec<Unschedulable> {
         self.index.unschedulable()
     }
@@ -559,6 +632,30 @@ impl PlacementBackend for AgentSandbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_volume_tied_to_a_node_cannot_follow_its_pod() {
+        let volume = |spec: serde_json::Value| -> k8s_openapi::api::core::v1::PersistentVolume {
+            serde_json::from_value(json!({"metadata": {"name": "pv"}, "spec": spec})).unwrap()
+        };
+        let affinity = |key: &str| {
+            json!({"nodeAffinity": {"required": {"nodeSelectorTerms": [
+                {"matchExpressions": [{"key": key, "operator": "In", "values": ["a"]}]}
+            ]}}})
+        };
+        // local-path's.
+        assert!(tied_to_node(&volume(affinity("kubernetes.io/hostname"))));
+        assert!(tied_to_node(&volume(affinity("topology.topolvm.io/node"))));
+        assert!(tied_to_node(&volume(json!({"local": {"path": "/mnt"}}))));
+        // Zonal block storage: any node in the zone.
+        assert!(!tied_to_node(&volume(affinity(
+            "topology.kubernetes.io/zone"
+        ))));
+        // Network storage with no affinity, such as Ceph RBD.
+        assert!(!tied_to_node(&volume(
+            json!({"csi": {"driver": "rbd.csi.ceph.com", "volumeHandle": "x"}})
+        )));
+    }
 
     #[test]
     fn a_sandbox_runs_unless_suspended_or_being_deleted() {

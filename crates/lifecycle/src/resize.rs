@@ -195,11 +195,23 @@ pub struct Tracker {
     held_until: Option<Instant>,
 }
 
+/// A growth the pod's node can't fit, to tell the agent of (ADR 39), in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CannotFit {
+    pub used: u64,
+    pub from: u64,
+    pub to: u64,
+    /// The node can never fit it, rather than not now.
+    pub never: bool,
+}
+
 /// What to do about a reading: events to record, what to tell the agent, and the size to ask for.
 #[derive(Debug, Default)]
 pub struct Step {
     pub events: Vec<Event>,
     pub notices: Vec<String>,
+    /// A growth the node can't fit, which the agent hasn't been told of.
+    pub cannot_fit: Option<CannotFit>,
     pub ask: Option<(Direction, u64)>,
     /// The size the pod has, which an ask is from.
     pub from: u64,
@@ -229,7 +241,9 @@ impl Tracker {
             ..Step::default()
         };
         // A growth outstanding that this link didn't ask for: another replica, or an earlier link, asked for it before
-        // the session's link came here (ADR 38). It's followed from how it stands now, taking what stands as told.
+        // the session's link came here (ADR 38), or the agent with `request_memory`. It's followed from how it stands
+        // now, recording no event for what already stands; the agent is told if it can't fit, since which link told it,
+        // if any, isn't known, and a notice again after a handover costs less than none.
         if self.asked.is_none()
             && let (Some(desired), Some(allocated)) = (pod.desired, pod.allocated)
             && desired > allocated
@@ -241,7 +255,7 @@ impl Tracker {
                 to: desired,
                 at: now,
                 stands,
-                told: matches!(stands, Some(Stands::Deferred | Stands::Infeasible)),
+                told: false,
             });
         }
         if let Some(asked) = &mut self.asked {
@@ -281,19 +295,20 @@ impl Tracker {
                             asked.to,
                         ));
                     }
-                    let never = stands == Some(Stands::Infeasible);
-                    if asked.direction == Direction::Grow
-                        && matches!(stands, Some(Stands::Deferred | Stands::Infeasible))
-                        && !asked.told
-                    {
-                        asked.told = true;
-                        step.notices.push(cannot_fit_notice(
-                            reading.used(),
-                            asked.from,
-                            asked.to,
-                            never,
-                        ));
-                    }
+                }
+                // Outside the change above, so a growth taken up while it already stands is told too: one the agent
+                // asked for with `request_memory` that the kubelet answered after the tool stopped waiting.
+                if asked.direction == Direction::Grow
+                    && matches!(asked.stands, Some(Stands::Deferred | Stands::Infeasible))
+                    && !asked.told
+                {
+                    asked.told = true;
+                    step.cannot_fit = Some(CannotFit {
+                        used: reading.used(),
+                        from: asked.from,
+                        to: asked.to,
+                        never: asked.stands == Some(Stands::Infeasible),
+                    });
                 }
             }
         }
@@ -314,7 +329,7 @@ impl Tracker {
         result: &sloppod_contracts::Result<ResizeAsked>,
         used: u64,
         now: Instant,
-    ) -> (Vec<Event>, Vec<String>) {
+    ) -> (Vec<Event>, Option<CannotFit>) {
         let name = direction.name();
         match result {
             Ok(ResizeAsked::Asked) => {
@@ -331,27 +346,26 @@ impl Tracker {
                 } else {
                     self.asked = None;
                 }
-                (
-                    vec![events::memory_resized(name, "asked", from, to)],
-                    Vec::new(),
-                )
+                (vec![events::memory_resized(name, "asked", from, to)], None)
             }
             Ok(ResizeAsked::TooBig(_)) => {
                 self.held_until = Some(now + HOLD_AFTER_REFUSAL);
-                let notices = (direction == Direction::Grow)
-                    .then(|| cannot_fit_notice(used, from, to, true))
-                    .into_iter()
-                    .collect();
+                let cannot_fit = (direction == Direction::Grow).then_some(CannotFit {
+                    used,
+                    from,
+                    to,
+                    never: true,
+                });
                 (
                     vec![events::memory_resized(name, "infeasible", from, to)],
-                    notices,
+                    cannot_fit,
                 )
             }
             Err(_) => {
                 self.held_until = Some(now + HOLD_AFTER_REFUSAL);
                 (
                     vec![events::memory_resized(name, "refused", from, to)],
-                    Vec::new(),
+                    None,
                 )
             }
         }
@@ -373,7 +387,7 @@ pub async fn on_reading(
     let idle = state.hub.busy(session_id).await == Some(false)
         && state.hub.background_tasks(session_id).await == 0;
     let since_turn = state.hub.since_last_turn(session_id).await;
-    let step = tracker.step(
+    let mut step = tracker.step(
         &sizes,
         &reading,
         &pod.memory,
@@ -387,9 +401,24 @@ pub async fn on_reading(
     for notice in step.notices {
         state.hub.notify_info(session_id, notice).await;
     }
+    tell_cannot_fit(&state, session_id, step.cannot_fit).await;
+    // A growth the agent is moving for isn't given up: the move takes it at the session's first quiet moment.
+    if matches!(step.ask, Some((Direction::Withdraw, _))) && move_wanted(&state, session_id).await {
+        step.ask = None;
+    }
     let Some((direction, to)) = step.ask else {
         return;
     };
+    // `request_memory` may have asked for more since the reading began: a growth to less would undo it.
+    if direction == Direction::Grow
+        && state
+            .pods
+            .session_pod(session_id)
+            .and_then(|pod| pod.memory.desired)
+            .is_some_and(|desired| desired >= to)
+    {
+        return;
+    }
     let result = state
         .placement
         .resize_memory(&session_id.to_string(), to)
@@ -405,7 +434,7 @@ pub async fn on_reading(
             tracing::warn!(session = %session_id, direction = direction.name(), to, error = %e, "resizing the session's pod");
         }
     }
-    let (events, notices) = tracker.asked(
+    let (events, cannot_fit) = tracker.asked(
         direction,
         step.from,
         to,
@@ -416,30 +445,78 @@ pub async fn on_reading(
     for event in events {
         state.events.emit(session_id, event);
     }
-    for notice in notices {
-        state.hub.notify_info(session_id, notice).await;
+    tell_cannot_fit(&state, session_id, cannot_fit).await;
+}
+
+/// Whether the session's agent asked for its pod to move for memory, and it hasn't yet.
+async fn move_wanted(state: &AppState, session_id: Uuid) -> bool {
+    match sloppod_db::memory_moves::get(&state.db, session_id).await {
+        Ok(wanted) => wanted.is_some(),
+        Err(e) => {
+            tracing::warn!(session = %session_id, error = %e, "reading whether a session's pod is to move");
+            // Kept rather than given up: the move, if there is one, gives it up itself if it can't be made.
+            true
+        }
     }
+}
+
+/// Tells the agent its node can't fit a growth, offering a move where its workspace can follow it to another node.
+/// Not when it has asked for a move already: what `request_memory` answered told it.
+async fn tell_cannot_fit(state: &AppState, session_id: Uuid, cannot_fit: Option<CannotFit>) {
+    let Some(cannot_fit) = cannot_fit else {
+        return;
+    };
+    if move_wanted(state, session_id).await {
+        return;
+    }
+    let movable = state
+        .placement
+        .volume_follows(&session_id.to_string())
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(session = %session_id, error = %e, "reading whether a session's volume can follow its pod");
+            false
+        });
+    state
+        .hub
+        .notify_info(session_id, cannot_fit_notice(&cannot_fit, movable))
+        .await;
 }
 
 fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
 }
 
-/// What the agent is told when its pod needs more memory than its node can give it (ADR 39).
-fn cannot_fit_notice(used: u64, from: u64, to: u64, never: bool) -> String {
-    let why = if never {
+/// What a move costs, as the agent is told when one is offered or taken up.
+pub const MOVE_COSTS: &str = "A move ends whatever you run in the background, and the new pod starts with no page \
+    cache, so the next build reads its files from disk again.";
+
+/// What the agent is told when its pod needs more memory than its node can give it (ADR 39), offering a move to a
+/// node with room when `movable`.
+fn cannot_fit_notice(cannot_fit: &CannotFit, movable: bool) -> String {
+    let why = if cannot_fit.never {
         "its node can never fit that"
     } else {
-        "its node has no room for that now; the cluster keeps trying"
+        "its node has no room for that now; the cluster keeps trying, and you're told if it goes through"
     };
-    format!(
+    let mut text = format!(
         "sloppod: this session's pod uses {} of its {} memory and was to grow to {}, but {why}. Until it grows, heavy \
          work may run out of memory and be killed: carry on with less where you can (e.g. `cargo build -j2`, which \
          saves about 0.7 GiB on a clean build).",
-        gib(used),
-        gib(from),
-        gib(to),
-    )
+        gib(cannot_fit.used),
+        gib(cannot_fit.from),
+        gib(cannot_fit.to),
+    );
+    if movable {
+        text.push_str(&format!(
+            " If you need it, call `{}` with `{}`: your pod then moves to a node with room at your first quiet moment, \
+             once nothing of yours runs in the background and your turn has ended, and you carry on this conversation \
+             there. {MOVE_COSTS} Without that, the growth is given up once the session goes idle.",
+            crate::moves::REQUEST_MEMORY,
+            sloppod_contracts::quantity(cannot_fit.to),
+        ));
+    }
+    text
 }
 
 /// What the agent is told when a growth it was told couldn't fit went through after all.
@@ -628,7 +705,7 @@ mod tests {
         let busy = reading(GI, 800 * MI, GI);
         let step = tracker.step(&s, &busy, &at(GI), false, None, now);
         assert_eq!(step.ask, Some((Direction::Grow, 2 * GI)));
-        let (events, notices) = tracker.asked(
+        let (events, cannot_fit) = tracker.asked(
             Direction::Grow,
             GI,
             2 * GI,
@@ -637,7 +714,7 @@ mod tests {
             now,
         );
         assert_eq!(events.len(), 1);
-        assert!(notices.is_empty());
+        assert!(cannot_fit.is_none());
         // The watch hasn't caught up: nothing is asked again.
         let step = tracker.step(
             &s,
@@ -663,8 +740,8 @@ mod tests {
             now + Duration::from_secs(2),
         );
         assert_eq!(step.events.len(), 1);
-        assert_eq!(step.notices.len(), 1);
-        assert!(step.notices[0].contains("no room for that now"));
+        assert!(step.notices.is_empty());
+        assert_eq!(step.cannot_fit.map(|c| c.never), Some(false));
         assert_eq!(step.ask, None);
         // Still deferred: nothing new.
         let step = tracker.step(
@@ -675,7 +752,7 @@ mod tests {
             None,
             now + Duration::from_secs(3),
         );
-        assert!(step.events.is_empty() && step.notices.is_empty());
+        assert!(step.events.is_empty() && step.notices.is_empty() && step.cannot_fit.is_none());
         // Done: recorded, and the agent hears it got it.
         let step = tracker.step(
             &s,
@@ -716,7 +793,7 @@ mod tests {
         let mut tracker = Tracker::default();
         let now = Instant::now();
         let busy = reading(GI, 800 * MI, GI);
-        let (events, notices) = tracker.asked(
+        let (events, cannot_fit) = tracker.asked(
             Direction::Grow,
             GI,
             2 * GI,
@@ -727,7 +804,7 @@ mod tests {
             now,
         );
         assert_eq!(events.len(), 1);
-        assert!(notices[0].contains("can never fit"));
+        assert_eq!(cannot_fit.map(|c| c.never), Some(true));
         assert_eq!(tracker.step(&s, &busy, &at(GI), false, None, now).ask, None);
         assert_eq!(
             tracker
@@ -854,11 +931,15 @@ mod tests {
                 .is_empty()
         );
         let step = tracker.step(&s, &busy, &deferred, false, None, now);
-        assert_eq!(step.notices.len(), 1);
-        // Deferred already: taken as told, so only its going through is.
+        assert!(step.cannot_fit.is_some());
+        // Deferred already, e.g. a growth `request_memory` asked for that the kubelet answered after the tool stopped
+        // waiting: told, though its outcome isn't recorded again, and then its going through.
         let mut tracker = Tracker::default();
         let step = tracker.step(&s, &busy, &deferred, false, None, now);
         assert!(step.notices.is_empty() && step.events.is_empty());
+        assert_eq!(step.cannot_fit.map(|c| c.never), Some(false));
+        let step = tracker.step(&s, &busy, &deferred, false, None, now);
+        assert!(step.cannot_fit.is_none());
         let step = tracker.step(&s, &busy, &at(2 * GI), false, None, now);
         assert_eq!(step.notices.len(), 1);
         assert!(step.notices[0].contains("grown"));
