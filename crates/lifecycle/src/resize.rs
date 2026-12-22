@@ -241,7 +241,9 @@ impl Tracker {
             ..Step::default()
         };
         // A growth outstanding that this link didn't ask for: another replica, or an earlier link, asked for it before
-        // the session's link came here (ADR 38). It's followed from how it stands now, taking what stands as told.
+        // the session's link came here (ADR 38), or the agent with `request_memory`. It's followed from how it stands
+        // now, recording no event for what already stands; the agent is told if it can't fit, since which link told it,
+        // if any, isn't known, and a notice again after a handover costs less than none.
         if self.asked.is_none()
             && let (Some(desired), Some(allocated)) = (pod.desired, pod.allocated)
             && desired > allocated
@@ -253,7 +255,7 @@ impl Tracker {
                 to: desired,
                 at: now,
                 stands,
-                told: matches!(stands, Some(Stands::Deferred | Stands::Infeasible)),
+                told: false,
             });
         }
         if let Some(asked) = &mut self.asked {
@@ -293,19 +295,20 @@ impl Tracker {
                             asked.to,
                         ));
                     }
-                    let never = stands == Some(Stands::Infeasible);
-                    if asked.direction == Direction::Grow
-                        && matches!(stands, Some(Stands::Deferred | Stands::Infeasible))
-                        && !asked.told
-                    {
-                        asked.told = true;
-                        step.cannot_fit = Some(CannotFit {
-                            used: reading.used(),
-                            from: asked.from,
-                            to: asked.to,
-                            never,
-                        });
-                    }
+                }
+                // Outside the change above, so a growth taken up while it already stands is told too: one the agent
+                // asked for with `request_memory` that the kubelet answered after the tool stopped waiting.
+                if asked.direction == Direction::Grow
+                    && matches!(asked.stands, Some(Stands::Deferred | Stands::Infeasible))
+                    && !asked.told
+                {
+                    asked.told = true;
+                    step.cannot_fit = Some(CannotFit {
+                        used: reading.used(),
+                        from: asked.from,
+                        to: asked.to,
+                        never: asked.stands == Some(Stands::Infeasible),
+                    });
                 }
             }
         }
@@ -406,6 +409,16 @@ pub async fn on_reading(
     let Some((direction, to)) = step.ask else {
         return;
     };
+    // `request_memory` may have asked for more since the reading began: a growth to less would undo it.
+    if direction == Direction::Grow
+        && state
+            .pods
+            .session_pod(session_id)
+            .and_then(|pod| pod.memory.desired)
+            .is_some_and(|desired| desired >= to)
+    {
+        return;
+    }
     let result = state
         .placement
         .resize_memory(&session_id.to_string(), to)
@@ -919,10 +932,14 @@ mod tests {
         );
         let step = tracker.step(&s, &busy, &deferred, false, None, now);
         assert!(step.cannot_fit.is_some());
-        // Deferred already: taken as told, so only its going through is.
+        // Deferred already, e.g. a growth `request_memory` asked for that the kubelet answered after the tool stopped
+        // waiting: told, though its outcome isn't recorded again, and then its going through.
         let mut tracker = Tracker::default();
         let step = tracker.step(&s, &busy, &deferred, false, None, now);
-        assert!(step.notices.is_empty() && step.events.is_empty() && step.cannot_fit.is_none());
+        assert!(step.notices.is_empty() && step.events.is_empty());
+        assert_eq!(step.cannot_fit.map(|c| c.never), Some(false));
+        let step = tracker.step(&s, &busy, &deferred, false, None, now);
+        assert!(step.cannot_fit.is_none());
         let step = tracker.step(&s, &busy, &at(2 * GI), false, None, now);
         assert_eq!(step.notices.len(), 1);
         assert!(step.notices[0].contains("grown"));

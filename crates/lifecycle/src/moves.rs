@@ -14,11 +14,14 @@ use sloppod_db::memory_moves;
 use crate::pods::{PodMemory, Resize};
 use crate::resize::{MOVE_COSTS, Sizes};
 use crate::{AppState, db};
+use uuid::Uuid;
 
 pub const REQUEST_MEMORY: &str = "request_memory";
 
 /// How long `request_memory` waits for the kubelet to answer a resize.
 const ANSWER_WITHIN: Duration = Duration::from_secs(10);
+/// How long after asking `request_memory` looks for a smaller size asked over its own.
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(3);
 /// How long a moved pod may wait for a node with room before the move is given up.
 const GIVE_UP_AFTER: chrono::Duration = chrono::Duration::minutes(5);
 
@@ -134,9 +137,27 @@ pub async fn request(
         }
     }
     // The kubelet answers in the pod's status, which the runtime's watch shows a moment later.
-    let deadline = tokio::time::Instant::now() + ANSWER_WITHIN;
+    let started = tokio::time::Instant::now();
+    let deadline = started + ANSWER_WITHIN;
+    let mut asked_again = false;
     while never.is_none() {
         let now = state.pods.session_pod(id).map(|pod| pod.memory);
+        // The resize loop may have asked for less from a reading taken before this asked: asked once more, after
+        // the watch has had time to show this ask.
+        if !asked_again
+            && tokio::time::Instant::now() >= started + ASK_AGAIN_AFTER
+            && now.as_ref().is_some_and(|pod| {
+                pod.desired.is_some_and(|desired| desired < size) && pod.allocated < Some(size)
+            })
+        {
+            asked_again = true;
+            if let Ok(ResizeAsked::TooBig(_)) =
+                state.placement.resize_memory(&id.to_string(), size).await
+            {
+                never = Some(true);
+                continue;
+            }
+        }
         match now.as_ref().and_then(|pod| answer(pod, size)) {
             Some(None) => {
                 return Ok(format!(
@@ -206,17 +227,24 @@ pub async fn request(
 /// What to do about a move, from the session and its pod as the cluster shows them.
 #[derive(Debug, PartialEq, Eq)]
 enum Next {
-    /// Nothing yet: the session isn't quiet, or the moved pod is on its way.
+    /// Nothing yet: the old pod is on its way out, or the moved pod on its way to a node.
     Wait,
     /// The pod has the memory, in place, or the session's pod ended otherwise: nothing to move.
     Moot,
-    /// Replace the pod at the move's size, once the session is quiet.
+    /// Replace the pod at the move's size, once the session is quiet: not begun yet, or begun and the old pod still
+    /// there well after, as when the replica that began it ended before deleting it.
     Move,
-    /// The moved pod is on a node: write the floor back for the pod after it.
+    /// The moved pod is on a node with the move's size: write the floor back for the pod after it.
     Placed,
+    /// The pod after the old one is on a node with less than the move's size: something placed it at another size.
+    Short,
     /// The moved pod found no room: put the earlier size back.
     GiveUp,
 }
+
+/// How long the old pod may still show after a move began before it's taken as not deleted: longer than the pod
+/// watch takes to show a delete.
+const DELETE_SHOWS_WITHIN: chrono::Duration = chrono::Duration::seconds(30);
 
 fn next(
     wanted: &memory_moves::Move,
@@ -224,26 +252,34 @@ fn next(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Next {
     let size = wanted.size as u64;
-    let Some(moved) = wanted.moved_at else {
-        return match pod {
-            Some(pod)
-                if pod
-                    .memory
-                    .allocated
-                    .is_some_and(|allocated| allocated >= size) =>
+    let begun = wanted.moved_at.zip(wanted.from_pod.as_deref());
+    let old = |pod: &crate::pods::SessionPod| {
+        begun.is_some_and(|(_, from)| pod.uid.as_deref() == Some(from))
+    };
+    match (pod, begun) {
+        (Some(pod), _) if begun.is_none() || old(pod) => {
+            if pod
+                .memory
+                .allocated
+                .is_some_and(|allocated| allocated >= size)
             {
                 Next::Moot
+            } else if begun.is_some_and(|(moved, _)| now - moved < DELETE_SHOWS_WITHIN) {
+                Next::Wait
+            } else {
+                Next::Move
             }
-            Some(_) => Next::Move,
-            // No pod to move: it ended, and the next one starts as any other does.
-            None => Next::Moot,
-        };
-    };
-    match pod {
-        // The pod being replaced, still on its way out.
-        Some(pod) if pod.made.is_some_and(|made| made < moved) => Next::Wait,
-        Some(pod) if pod.node.is_some() => Next::Placed,
-        _ if now - moved >= GIVE_UP_AFTER => Next::GiveUp,
+        }
+        // No pod to move: it ended, and the next one starts as any other does.
+        (None, None) => Next::Moot,
+        (Some(pod), _) if pod.node.is_some() => {
+            if pod.memory.desired.is_some_and(|desired| desired >= size) {
+                Next::Placed
+            } else {
+                Next::Short
+            }
+        }
+        (_, Some((moved, _))) if now - moved >= GIVE_UP_AFTER => Next::GiveUp,
         _ => Next::Wait,
     }
 }
@@ -267,15 +303,19 @@ pub async fn sweep(state: &AppState) {
     }
 }
 
-async fn carry_on(state: &AppState, wanted: &memory_moves::Move) -> anyhow::Result<()> {
-    let id = wanted.session_id;
-    let (size, from) = (wanted.size as u64, wanted.from_size as u64);
-    let session = db::get_session(&state.db, id).await?;
-    let Some(session) = session.filter(|s| {
+/// The session, while it can still have a pod: not parked, archived or deleted.
+async fn acting(state: &AppState, id: Uuid) -> anyhow::Result<Option<db::SessionRow>> {
+    Ok(db::get_session(&state.db, id).await?.filter(|s| {
         s.deleted_at.is_none()
             && s.archived_at.is_none()
             && s.phase() != sloppod_protocol::api::Phase::Parked
-    }) else {
+    }))
+}
+
+async fn carry_on(state: &AppState, wanted: &memory_moves::Move) -> anyhow::Result<()> {
+    let id = wanted.session_id;
+    let (size, from) = (wanted.size as u64, wanted.from_size as u64);
+    let Some(session) = acting(state, id).await? else {
         // Parked or gone: its next pod, if any, starts at the floor.
         memory_moves::forget(&state.db, id).await?;
         return Ok(());
@@ -295,47 +335,87 @@ async fn carry_on(state: &AppState, wanted: &memory_moves::Move) -> anyhow::Resu
             if crate::room::short_of_room(&state.placement.unschedulable()) {
                 return Ok(());
             }
-            let sid = id.to_string();
+            let Some((name, uid)) = pod.and_then(|pod| Some((pod.name, pod.uid?))) else {
+                return Ok(());
+            };
             let moved = state
                 .hub
                 .move_pod(id, || async {
-                    crate::lifecycle::place_at(state, &session, "memory", Some(size)).await?;
-                    state.placement.replace_pod(&sid).await?;
-                    Ok(())
+                    // Recorded first, so a replica that takes the session over knows the pod after this one is the
+                    // moved one, and keeps the move's size when it places the session.
+                    memory_moves::moving(&state.db, id, &uid).await?;
+                    let replaced = async {
+                        crate::lifecycle::place_at(state, &session, "memory", Some(size)).await?;
+                        if !state.placement.delete_pod(&name, &uid, None).await? {
+                            anyhow::bail!(
+                                "the session's pod was gone or replaced before it could be moved"
+                            );
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    if replaced.is_err() {
+                        memory_moves::unmoving(&state.db, id).await?;
+                    }
+                    replaced
                 })
                 .await?;
             if moved {
-                memory_moves::moved(&state.db, id).await?;
                 tracing::info!(session = %id, from, to = size, "moved a quiet session's pod for memory");
                 state
                     .events
                     .emit(id, crate::events::restarted("pod", "memory"));
             }
         }
-        Next::Placed => {
-            // Only the template: the running pod keeps its size, since the Sandbox's controller doesn't touch a
-            // running pod's resources.
-            crate::lifecycle::place(state, &session, "memory").await?;
+        Next::Placed | Next::Short => {
+            let has = pod.and_then(|pod| pod.memory.desired).unwrap_or_default();
+            // Forgotten first, so placing writes the floor again for the pod after this one. The running pod keeps
+            // its size: the Sandbox's controller doesn't touch a running pod's resources.
             memory_moves::forget(&state.db, id).await?;
-            state.events.emit(
-                id,
-                crate::events::memory_resized("move", "done", from, size),
-            );
-            state
-                .hub
-                .notify_info(
-                    id,
+            crate::lifecycle::place(state, &session, "memory").await?;
+            let (outcome, text) = if has >= size {
+                (
+                    "done",
                     format!(
                         "sloppod: this session's pod moved to a node with room and has {} of memory. Commands you \
                          ran before the move have ended.",
+                        gib(has)
+                    ),
+                )
+            } else {
+                (
+                    "short",
+                    format!(
+                        "sloppod: this session's pod was replaced, but with {} of memory rather than {}: ask with \
+                         `{REQUEST_MEMORY}` again if you need it. Commands you ran before the move have ended.",
+                        gib(has),
                         gib(size)
                     ),
                 )
-                .await;
+            };
+            state.events.emit(
+                id,
+                crate::events::memory_resized("move", outcome, from, size),
+            );
+            state.hub.notify_info(id, text).await;
         }
         Next::GiveUp => {
+            // Read again just before: a park since the sweep began must not be undone by placing the session.
+            if acting(state, id).await?.is_none() {
+                return Ok(());
+            }
             crate::lifecycle::place_at(state, &session, "memory", Some(from)).await?;
-            state.placement.replace_pod(&id.to_string()).await?;
+            // Only the pod that waited, and only while it's as the watch last showed it: one bound to a node since is
+            // left to run, and the next sweep finds it placed.
+            if let Some(waiting) = &pod
+                && let Some(uid) = &waiting.uid
+                && !state
+                    .placement
+                    .delete_pod(&waiting.name, uid, waiting.resource_version.as_deref())
+                    .await?
+            {
+                return Ok(());
+            }
             memory_moves::forget(&state.db, id).await?;
             tracing::info!(session = %id, from, to = size, "gave up moving a session's pod: no node had room");
             state.events.emit(
@@ -363,7 +443,6 @@ async fn carry_on(state: &AppState, wanted: &memory_moves::Move) -> anyhow::Resu
 mod tests {
     use super::*;
     use crate::pods::SessionPod;
-    use uuid::Uuid;
 
     const GI: u64 = 1 << 30;
 
@@ -433,50 +512,67 @@ mod tests {
             from_size: GI as i64,
             asked_at: now,
             moved_at: None,
+            from_pod: None,
         };
-        let pod = |allocated: u64, made, node: Option<&str>| SessionPod {
-            made: Some(made),
+        let pod = |uid: &str, memory: u64, node: Option<&str>| SessionPod {
+            uid: Some(uid.to_owned()),
             node: node.map(str::to_owned),
             memory: PodMemory {
-                desired: Some(allocated),
-                allocated: Some(allocated),
+                desired: Some(memory),
+                allocated: Some(memory),
                 resize: None,
             },
             ..SessionPod::default()
         };
-        let old = now - chrono::Duration::hours(1);
         assert_eq!(
-            next(&asked, Some(&pod(GI, old, Some("a"))), now),
+            next(&asked, Some(&pod("old", GI, Some("a"))), now),
             Next::Move
         );
         assert_eq!(
-            next(&asked, Some(&pod(4 * GI, old, Some("a"))), now),
+            next(&asked, Some(&pod("old", 4 * GI, Some("a"))), now),
             Next::Moot
         );
         assert_eq!(next(&asked, None, now), Next::Moot);
-        let moved = memory_moves::Move {
+        let begun = memory_moves::Move {
             moved_at: Some(now),
+            from_pod: Some("old".into()),
             ..asked
         };
-        // The old pod on its way out, then the new one waiting for a node, then on one.
+        // The old pod while the watch catches up with its delete; then the new one, made in the same second, waiting
+        // for a node, then on one.
         assert_eq!(
-            next(&moved, Some(&pod(GI, old, Some("a"))), now),
+            next(&begun, Some(&pod("old", GI, Some("a"))), now),
             Next::Wait
         );
-        let later = now + chrono::Duration::seconds(5);
+        assert_eq!(next(&begun, None, now), Next::Wait);
         assert_eq!(
-            next(&moved, Some(&pod(4 * GI, later, None)), later),
+            next(&begun, Some(&pod("new", 4 * GI, None)), now),
             Next::Wait
         );
-        assert_eq!(next(&moved, None, later), Next::Wait);
         assert_eq!(
-            next(&moved, Some(&pod(4 * GI, later, Some("b"))), later),
+            next(&begun, Some(&pod("new", 4 * GI, Some("b"))), now),
             Next::Placed
+        );
+        // Placed at the floor by something that didn't keep the move's size.
+        assert_eq!(
+            next(&begun, Some(&pod("new", GI, Some("b"))), now),
+            Next::Short
         );
         let late = now + GIVE_UP_AFTER;
         assert_eq!(
-            next(&moved, Some(&pod(4 * GI, later, None)), late),
+            next(&begun, Some(&pod("new", 4 * GI, None)), late),
             Next::GiveUp
+        );
+        assert_eq!(next(&begun, None, late), Next::GiveUp);
+        // The replica that began it ended before the old pod was deleted: it's moved again, at a quiet moment.
+        let after = now + DELETE_SHOWS_WITHIN;
+        assert_eq!(
+            next(&begun, Some(&pod("old", GI, Some("a"))), after),
+            Next::Move
+        );
+        assert_eq!(
+            next(&begun, Some(&pod("old", 4 * GI, Some("a"))), after),
+            Next::Moot
         );
     }
 }

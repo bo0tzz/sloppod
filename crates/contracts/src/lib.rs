@@ -789,6 +789,20 @@ pub trait PlacementBackend: Send + Sync {
             "resizing a session's pod isn't supported by this placement backend",
         ))
     }
+    /// Deletes one session pod by `name`, gracefully, only if it's still the pod with `uid` and, given
+    /// `resource_version`, unchanged since then (ADR 39): a move ends the pod it decided about and no other. Says
+    /// whether it did; false when that pod is gone or has changed (e.g. was bound to a node since). Not supported by
+    /// default.
+    async fn delete_pod(
+        &self,
+        _name: &str,
+        _uid: &str,
+        _resource_version: Option<&str>,
+    ) -> Result<bool> {
+        Err(Error::new(
+            "deleting one session pod isn't supported by this placement backend",
+        ))
+    }
     /// Whether the session's workspace volume can follow its pod to another node (ADR 39): bound to a volume that
     /// isn't tied to a node, as network block storage is and local-path isn't. A pod is only moved for memory where it
     /// can. False by default, for a backend that can't tell.

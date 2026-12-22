@@ -571,6 +571,27 @@ impl PlacementBackend for AgentSandbox {
         }
     }
 
+    async fn delete_pod(
+        &self,
+        name: &str,
+        uid: &str,
+        resource_version: Option<&str>,
+    ) -> Result<bool> {
+        let params = DeleteParams {
+            preconditions: Some(kube::api::Preconditions {
+                uid: Some(uid.to_owned()),
+                resource_version: resource_version.map(str::to_owned),
+            }),
+            ..DeleteParams::default()
+        };
+        match self.pods.delete(name, &params).await {
+            Ok(_) => Ok(true),
+            // Gone, or no longer the pod it was: another pod under its name, or this one changed.
+            Err(kube::Error::Api(e)) if e.code == 404 || e.code == 409 => Ok(false),
+            Err(e) => Err(err(e)),
+        }
+    }
+
     async fn volume_follows(&self, session_id: &str) -> Result<bool> {
         let Some(claim) = self
             .claims

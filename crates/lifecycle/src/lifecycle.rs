@@ -575,6 +575,11 @@ pub async fn place_at(
     }
     // A utility session (ADR 26) only runs one-shot judgements, so it gets a pod of its own size. Others start at the
     // floor and grow in place (ADR 39); cargo's jobs follow the most they can grow to, set once for the pod's life.
+    // A move under way keeps its size, whichever replica places the session meanwhile, until it's over (ADR 39).
+    let memory = match memory {
+        Some(memory) => Some(memory),
+        None => sloppod_db::memory_moves::under_way(&state.db, session.id).await?,
+    };
     let memory = memory
         .map(sloppod_contracts::quantity)
         .or_else(|| crate::resize::placed_with(&state.config, session.kind));

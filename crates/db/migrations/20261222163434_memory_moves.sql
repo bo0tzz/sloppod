@@ -7,6 +7,9 @@ create table memory_moves (
     -- What the pod had when the move was asked for, put back if the moved pod finds no room.
     from_size bigint not null,
     asked_at timestamptz not null default now(),
-    -- When the pod was replaced at `size`; none until the session was quiet for it.
-    moved_at timestamptz
+    -- When the move began, as the session was quiet for it: the Sandbox about to be given `size` and `from_pod`
+    -- deleted. None until then.
+    moved_at timestamptz,
+    -- The UID of the pod the move replaces, recorded before anything changes: the pod after it is any other.
+    from_pod text
 );
