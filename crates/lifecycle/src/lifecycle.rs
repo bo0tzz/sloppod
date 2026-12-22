@@ -788,7 +788,15 @@ pub async fn park(state: &AppState, session: &db::SessionRow, why: &str) -> Resu
         .await
 }
 
-/// Parks a session like [`park`], if it's idle with nothing going on ([`Hub::park_quiet`]); says whether it did.
+/// Why the idle sweep parks a session ([`park_idle`]): the only park past an `ask_user` question ([`Hub::park_idle`]).
+/// Carried in `why`, so a park forwarded to the session's owner (ADR 38) is the same park there.
+///
+/// [`Hub::park_idle`]: crate::session::Hub::park_idle
+const IDLE: &str = "idle";
+
+/// Parks a session like [`park`], if it's idle with nothing going on ([`Hub::park_quiet`]); says whether it did. The
+/// idle sweep's ([`IDLE`]) parks past an `ask_user` question, whose answer wakes the session, unless its autopilot run
+/// holds it, which news doesn't wake ([`past_hold`]).
 ///
 /// [`Hub::park_quiet`]: crate::session::Hub::park_quiet
 pub async fn park_quiet(
@@ -799,10 +807,16 @@ pub async fn park_quiet(
     if let Some(parked) = park_at_owner(state, session.id, why, true, false).await? {
         return Ok(parked);
     }
-    state
-        .hub
-        .park_quiet(session.id, || suspend(state, session.id, why))
-        .await
+    let suspend = || suspend(state, session.id, why);
+    let past_questions = why == IDLE
+        && !sloppod_db::autopilot::held(&state.db, session.id)
+            .await
+            .map_err(|e| ParkError::Failed(e.into()))?;
+    if past_questions {
+        state.hub.park_idle(session.id, suspend).await
+    } else {
+        state.hub.park_quiet(session.id, suspend).await
+    }
 }
 
 /// Parks a session its owner archives (ADR 25), and asks for its archive under its transition lock: as it parks it, or
@@ -1733,7 +1747,7 @@ pub async fn park_settled(state: &AppState) {
 }
 
 /// Parks the work sessions idle for longer than the cluster's `session.parkAfter` (ADR 25): no turn, nothing queued,
-/// no permission request of the agent's open (an `ask_user` question doesn't hold it, as its answer wakes it), and none of the agent's commands running. Pinned ones too: parking keeps
+/// no permission request of the agent's open (an `ask_user` question holds only a sub-session or one its autopilot run holds, whose answer may not wake either), and none of the agent's commands running. Pinned ones too: parking keeps
 /// everything, and a message wakes them. No turn is taken for it. Those with nothing at stake park sooner, after
 /// `session.parkClearAfter` ([`db::idle_and_clear_since`]): a backstop for an agent that didn't declare its session
 /// done. Only the sessions this replica owns (ADR 38).
@@ -1749,7 +1763,7 @@ pub async fn park_idle(state: &AppState) {
     }
     if let Some(after) = state.config.session_park_after.get() {
         match db::idle_since(&state.db, now - after).await {
-            Ok(sessions) => park_all_idle(state, sessions, "idle").await,
+            Ok(sessions) => park_all_idle(state, sessions, IDLE).await,
             Err(e) => tracing::warn!(error = %e, "listing idle sessions to park"),
         }
     }
@@ -1921,7 +1935,7 @@ async fn log_held_from_archive(state: &AppState, quiet_since: chrono::DateTime<c
                 let checkouts = checkouts.join(", ");
                 tracing::info!(%session, reason = kind, checkouts, "a parked session is held back from archiving");
             }
-            db::HoldReason::Waiting | db::HoldReason::HeldAfterRun => {
+            db::HoldReason::Waiting | db::HoldReason::HeldAfterRun | db::HoldReason::Question => {
                 tracing::info!(%session, reason = kind, "a parked session is held back from archiving");
             }
         }

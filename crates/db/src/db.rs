@@ -1987,10 +1987,11 @@ pub async fn held_from_archive(
 ) -> sqlx::Result<Vec<ArchiveHold>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select id, checkouts, checkouts_complete, checkouts_final, archive_checked_at is not null as checked, \
-           {WAITING} as waiting, {HELD} as held_by_run from sessions where phase = 'parked' \
+           {WAITING} as waiting, {QUESTION_OPEN} as question, {HELD} as held_by_run from sessions where phase = 'parked' \
            and archived_at is null and archive_started_at is null and archive_requested_at is null \
            and deleted_at is null and purged_at is null and not pinned and {QUIET_SINCE} <= $1 \
-           and not ({FINAL_REPORT} and not {HAS_UNPUSHED_WORK} and not {WAITING}) order by active_at"
+           and not ({FINAL_REPORT} and not {HAS_UNPUSHED_WORK} and not {WAITING} and not {QUESTION_OPEN}) \
+           order by active_at"
     )))
     .bind(quiet_since)
     .fetch_all(db)
@@ -2007,6 +2008,8 @@ pub struct ArchiveHold {
     /// Whether it was woken once to take a final checkout report ([`begin_archive_check`]).
     checked: bool,
     waiting: bool,
+    /// Whether it has an `ask_user` question open, which also keeps it from being checked.
+    question: bool,
     /// Whether it's held after its autopilot run (ADR 32), which keeps it from being checked.
     held_by_run: bool,
 }
@@ -2022,6 +2025,8 @@ pub enum HoldReason {
     Waiting,
     /// It has no final checkout report and is held after its autopilot run, which keeps it from being checked.
     HeldAfterRun,
+    /// It has an `ask_user` question open, whose answer wakes it.
+    Question,
 }
 
 /// Which part of a final checkout report a session lacks.
@@ -2053,6 +2058,7 @@ impl HoldReason {
             HoldReason::Unpushed(_) => "unpushed_work",
             HoldReason::Waiting => "open_wait",
             HoldReason::HeldAfterRun => "held_after_autopilot_run",
+            HoldReason::Question => "question",
         }
     }
 }
@@ -2092,6 +2098,9 @@ impl ArchiveHold {
         }
         if self.waiting {
             reasons.push(HoldReason::Waiting);
+        }
+        if self.question {
+            reasons.push(HoldReason::Question);
         }
         reasons
     }

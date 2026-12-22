@@ -1859,13 +1859,16 @@ async fn a_question_from_ask_user_doesnt_keep_the_pod() {
 }
 
 #[tokio::test]
-async fn a_question_from_ask_user_doesnt_keep_the_session_from_parking_and_its_answer_wakes_it() {
+async fn the_idle_park_goes_past_a_question_from_ask_user_and_its_answer_wakes_the_session() {
     let h = Harness::ready().await;
     let mut woken = wakes(&h.hub);
     let questions = json!([{"question": "Which backoff?", "options": [{"label": "Exponential"}, {"label": "Fixed"}]}]);
     h.hub.ask(h.id, questions).await.unwrap();
     h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
-    assert!(h.hub.park_quiet(h.id, || async { Ok(()) }).await.unwrap());
+    // Other quiet parks (settling, making room, waiting) still leave it up for the user.
+    let busy = || async { panic!("a quiet park other than the idle one went past a question") };
+    assert!(!h.hub.park_quiet(h.id, busy).await.unwrap());
+    assert!(h.hub.park_idle(h.id, || async { Ok(()) }).await.unwrap());
     assert_eq!(h.phase().await, "parked");
     assert_eq!(h.hub.open_questions(h.id).await, 1);
 
@@ -1884,7 +1887,7 @@ async fn a_question_from_ask_user_doesnt_keep_the_session_from_parking_and_its_a
 }
 
 #[tokio::test]
-async fn a_question_from_ask_user_keeps_a_sub_session_from_parking_quietly() {
+async fn a_question_from_ask_user_keeps_a_sub_session_from_the_idle_park() {
     // Its answer's wake can find the tree full, and nothing would wake it once a slot frees.
     let h = Harness::ready().await;
     let mut row = h.store.get_session(h.id).await.unwrap().unwrap();
@@ -1894,7 +1897,7 @@ async fn a_question_from_ask_user_keeps_a_sub_session_from_parking_quietly() {
     h.hub.ask(h.id, questions).await.unwrap();
     h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
     let busy = || async { panic!("a sub-session with a question open was parked") };
-    assert!(!h.hub.park_quiet(h.id, busy).await.unwrap());
+    assert!(!h.hub.park_idle(h.id, busy).await.unwrap());
 }
 
 #[tokio::test]

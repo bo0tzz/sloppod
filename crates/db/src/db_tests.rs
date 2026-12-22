@@ -3416,6 +3416,12 @@ async fn a_parked_session_held_back_from_archiving_says_why(db: PgPool) {
         .await
         .unwrap();
     assert!(held(db.clone()).await.is_empty(), "due to be archived");
+    let question = Uuid::now_v7();
+    db::save_question(&db, s, question, &json!([]))
+        .await
+        .unwrap();
+    assert_eq!(held(db.clone()).await, [(s, vec![HoldReason::Question])]);
+    db::forget_question(&db, question).await.unwrap();
     sqlx::query(
         "insert into session_waits (id, session_id, reason, until) values ($1, $2, 'ci', now() + interval '1 day')",
     )
