@@ -286,7 +286,7 @@ async fn publishing_again_keeps_the_link(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(detail["previous_snapshot"], json!(first.snapshot_id));
-    assert_eq!(detail["previous_content_type"], "text/plain");
+    assert_eq!(detail["previous_content_type"], "text/plain; charset=utf-8");
     // Until it's approved, the link serves what was approved before.
     assert_eq!(s.get(&token, &name).await.2, b"first");
 

@@ -17,7 +17,7 @@ use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{MethodRouter, any};
+use axum::routing::MethodRouter;
 use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -780,11 +780,10 @@ impl Rates {
                 .retain(|_, (start, _)| now.duration_since(*start) < RATE_WINDOW);
             self.pruned = now;
         }
-        let entry = match self.clients.get_mut(client) {
-            Some(entry) => entry,
-            None if self.clients.len() >= self.capacity => return false,
-            None => self.clients.entry(client.to_owned()).or_insert((now, 0)),
-        };
+        if self.clients.len() >= self.capacity && !self.clients.contains_key(client) {
+            return false;
+        }
+        let entry = self.clients.entry(client.to_owned()).or_insert((now, 0));
         if now.duration_since(entry.0) >= RATE_WINDOW {
             *entry = (now, 0);
         }
@@ -821,10 +820,14 @@ fn client(headers: &HeaderMap, peer: SocketAddr) -> String {
 /// UI, which the deployer may route there without a login.
 pub fn routes<S: Clone + Send + Sync + 'static>(serve: MethodRouter<S>) -> Router<S> {
     Router::new()
-        .route(&format!("{PREFIX}/{{token}}/{{name}}"), serve)
-        .route(PREFIX, any(not_found))
-        .route(&format!("{PREFIX}/"), any(not_found))
-        .route(&format!("{PREFIX}/{{*rest}}"), any(not_found))
+        .nest(
+            PREFIX,
+            Router::new()
+                .route("/{token}/{name}", serve)
+                .fallback(not_found),
+        )
+        // The nested router's fallback doesn't take the bare prefix with a trailing slash.
+        .route(&format!("{PREFIX}/"), axum::routing::any(not_found))
 }
 
 async fn not_found() -> Response {
