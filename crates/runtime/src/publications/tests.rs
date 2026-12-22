@@ -1656,3 +1656,50 @@ async fn a_kept_link_a_site_replaced_has_ended(pool: PgPool) {
             .site
     );
 }
+
+/// Publishing again after a link expired, before the sweep revoked it, ends that link in the same transaction that makes
+/// a new one: the agent hears it expired, then the new link, and the sweep tells nothing more.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn publishing_after_an_unswept_expiry_tells_the_old_link_ended(pool: PgPool) {
+    let s = setup(pool, 1 << 20).await;
+    let shown = s.show("notes.txt", b"first", 1).await;
+    let payload = s.payload(shown).await;
+    s.approve(&payload).await;
+    let first = records::live_of_shown(&s.pool, shown)
+        .await
+        .unwrap()
+        .unwrap();
+    s.told.take();
+    sqlx::query("update publications set expires_at = now() - interval '1 second' where id = $1")
+        .bind(first.id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+
+    s.pods.write("notes.txt", b"second", 2);
+    let second = s.publish_from_card(shown).await;
+    assert_ne!(second.id, first.id);
+    let (token, _) = s.link_of(&second);
+    assert_eq!(
+        s.told.take(),
+        [
+            (
+                s.session.id,
+                format!(
+                    "sloppod: notes.txt's public link (publication {}) expired; it serves nothing now, so don't \
+                     offer it again",
+                    first.id
+                )
+            ),
+            (
+                s.session.id,
+                format!(
+                    "sloppod: the user published notes.txt at {BASE}/public/{token}/notes.txt (publication {})",
+                    second.id
+                )
+            ),
+        ]
+    );
+    s.publications.sweep().await.unwrap();
+    assert!(s.told.take().is_empty());
+}

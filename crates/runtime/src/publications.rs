@@ -537,14 +537,23 @@ impl Publications {
                 return Err(LINK_ENDED.into());
             }
         };
-        if let Some(previous) = previous.filter(|p| p.snapshot_id != snapshot.id && updated) {
-            self.drop_snapshot(previous.snapshot_id).await;
+        // A link past its expiry that the sweep hadn't revoked yet ended in the same transaction, which made a new one:
+        // the agent hears of that here, since the sweep won't find it.
+        if let Some(ended) = previous
+            .as_ref()
+            .filter(|p| p.id != publication.id && p.expires_at.is_some_and(|at| at <= Utc::now()))
+        {
+            self.tell_revoked(ended, true).await;
         }
         let by = match direct {
             true => By::Owner,
             false => By::Proposal,
         };
+        // Told before the old snapshot's delete, so a revocation made meanwhile isn't told ahead of it.
         self.tell_published(&publication, updated, by).await;
+        if let Some(previous) = previous.filter(|p| p.snapshot_id != snapshot.id && updated) {
+            self.drop_snapshot(previous.snapshot_id).await;
+        }
         Ok((publication, updated))
     }
 
