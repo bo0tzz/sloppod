@@ -122,7 +122,8 @@ publicUrl: ""
 
 # Where published files' public links point (ADR 34, 2026-12-21), https, when /public/ is routed on another host than
 # publicUrl's, e.g. on an external gateway while the UI stays internal; see docs/deploy.md. Empty, links are on
-# publicUrl, or without it on the UI's own origin.
+# publicUrl, or without it on the UI's own origin. On a host of its own (not publicUrl's), published pages also run their
+# own inline scripts, in an opaque origin with no fetches (ADR 34, 2026-12-22); never set it to the UI's host.
 publishUrl: ""
 
 # The most one owner's published files' snapshots may hold together, a Kubernetes quantity.
