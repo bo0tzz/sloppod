@@ -2496,3 +2496,99 @@ async fn kube_access_at_cluster_scope_is_granted_as_approved_and_asked_again_onc
         .await
         .unwrap();
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_namespace_is_granted_as_approved_and_its_quota_changed_in_place(db: PgPool) {
+    use sloppod_base::kube_access::{KubeAccess, Settings};
+    use sloppod_base::namespaces;
+    use sloppod_contracts::ProposalKind;
+
+    let offered = namespaces::Settings {
+        cluster_role: "sloppod-namespace".into(),
+        default: namespaces::Quota::from_spec("cpu=1,memory=1Gi,storage=4Gi,pods=4").unwrap(),
+        max: namespaces::Quota::from_spec("cpu=2,memory=2Gi,storage=8Gi,pods=8").unwrap(),
+        default_request: json!({}),
+        default_limit: json!({}),
+    };
+    let access = KubeAccess::new(
+        Settings {
+            own: Some(offered),
+            ..Default::default()
+        },
+        None,
+    );
+    access.set_level(
+        namespaces::LEVEL,
+        Some(&json!({"rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["create"]}]})),
+    );
+    let kind =
+        crate::proposals::GrantRequest::new(db.clone(), grant_credentials(&db).await, Vec::new())
+            .with_kube(access.clone());
+    let id = session(&db, "dev").await;
+    let context = || async { db::get_session(&db, id).await.unwrap().unwrap().context() };
+    let ask = |quota: Value| {
+        let kind = &kind;
+        async move {
+            kind.prepare(
+                &context().await,
+                json!({"capability": "namespace", "reason": "r", "params": {"quota": quota}}),
+            )
+            .await
+        }
+    };
+    let live = || async { sloppod_db::kube::live_grants(&db, id).await.unwrap() };
+
+    // A first grant, carried out from the payload as approved: the derived fields are checked again, not refused.
+    let first = ask(json!({})).await.unwrap();
+    assert!(first["raises"].is_null());
+    assert_eq!(
+        first["params"]["namespace"],
+        namespaces::name(&id.to_string())
+    );
+    let done = kind
+        .execute(&context().await, Uuid::now_v7(), &first)
+        .await
+        .unwrap();
+    assert_eq!(done["grants_changed"], true, "{done}");
+    let held = live().await;
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].params["quota"]["memory"], "1Gi");
+    // Carried out a second time, a first grant finds one held and makes no other.
+    assert!(
+        kind.execute(&context().await, Uuid::now_v7(), &first)
+            .await
+            .is_err()
+    );
+
+    // More memory changes the same row in place, named by its id.
+    let more = ask(json!({"memory": "2Gi"})).await.unwrap();
+    assert_eq!(more["raises"], held[0].id.to_string());
+    assert_eq!(more["held_quota"]["memory"], "1Gi");
+    kind.execute(&context().await, Uuid::now_v7(), &more)
+        .await
+        .unwrap();
+    let now = live().await;
+    assert_eq!(now.len(), 1);
+    assert_eq!(
+        (now[0].id, &now[0].params["quota"]["memory"]),
+        (held[0].id, &json!("2Gi"))
+    );
+
+    // A change asked against a grant revoked and given again since doesn't move the new one.
+    let less = ask(json!({"memory": "1Gi"})).await.unwrap();
+    sqlx::query("delete from session_grants where id = $1")
+        .bind(held[0].id)
+        .execute(&db)
+        .await
+        .unwrap();
+    kind.execute(&context().await, Uuid::now_v7(), &first)
+        .await
+        .unwrap();
+    let regranted = live().await;
+    assert!(
+        kind.execute(&context().await, Uuid::now_v7(), &less)
+            .await
+            .is_err()
+    );
+    assert_eq!(live().await[0].id, regranted[0].id);
+}
