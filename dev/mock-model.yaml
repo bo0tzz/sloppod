@@ -1,5 +1,7 @@
-# The scripted model for dev/e2e.sh: dev/mock-model.js (in the ConfigMap e2e.sh makes from it), run with the session
-# image's Node, which the cluster has already.
+# The scripted model for dev/e2e.sh: dev/mock-model.js (in the ConfigMap e2e.sh makes from it, with the fake
+# repository's dev/e2e-repo beside it), run with the session image's Node, which the cluster has already. The mock
+# serves the repository too, on the same port: a session reaches a pod of the deployment by its identity, which
+# e2e.sh's `SLOPPOD_EGRESS_PODS` names, not by a host that resolves to it.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

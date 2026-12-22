@@ -211,11 +211,24 @@ async fn main() -> anyhow::Result<()> {
         .spec
         .and_then(|s| s.cluster_ip)
         .context("runtime Service without a cluster IP")?;
+    let cluster_ip: std::net::IpAddr = cluster_ip.parse()?;
+    // Pods sessions reach besides the runtime's, which an end-to-end test's fake host is.
+    let egress_pods: Vec<sloppod_enforcer::Pod> = config
+        .egress_pods
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .context("SLOPPOD_EGRESS_PODS isn't a JSON list of pods")?
+        .unwrap_or_default();
+    if let Some(refused) = egress_pods.iter().find_map(sloppod_enforcer::Pod::refusal) {
+        anyhow::bail!("SLOPPOD_EGRESS_PODS names {refused}");
+    }
     let cilium = Arc::new(Cilium::new(
         &kube,
         &config.namespace,
         config.runtime_labels(),
         config.sessions_listen.port(),
+        egress_pods,
         &config.cluster_domain,
         ca.clone(),
     ));
@@ -228,7 +241,6 @@ async fn main() -> anyhow::Result<()> {
                 .with_context(|| format!("reading the cluster's CA from {CLUSTER_CA}"))?,
         );
     }
-    let cluster_ip: std::net::IpAddr = cluster_ip.parse()?;
     let authz = sloppod_enforcer::Authz {
         service: config.authz_service.clone(),
         port: config.authz_listen.port(),

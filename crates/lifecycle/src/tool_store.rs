@@ -894,6 +894,44 @@ rust = "1.90.0"
         );
     }
 
+    /// dev/e2e-repo, the repository dev/e2e.sh starts a session on: the run's whole point is that the installer is
+    /// asked for both of its tools, so a fixture it won't plan is a fixture the e2e fails on.
+    #[test]
+    fn plans_the_fake_repositorys_locked_tools() {
+        let config: toml::Table = include_str!("../../../dev/e2e-repo/mise.toml")
+            .parse()
+            .unwrap();
+        let plan = plan(&InstallRequest {
+            mise_toml: toml::to_string(&config).unwrap(),
+            mise_lock: include_str!("../../../dev/e2e-repo/mise.lock").to_owned(),
+            platform: "linux-x64".into(),
+            rust_toolchain: None,
+        })
+        .unwrap();
+        assert!(plan.refused.is_empty(), "{:?}", plan.refused);
+        for (tool, backend) in [
+            ("sops", "aqua:getsops/sops"),
+            ("age", "aqua:FiloSottile/age"),
+        ] {
+            let planned = plan
+                .job
+                .tools
+                .iter()
+                .find(|w| w.tool == tool)
+                .unwrap_or_else(|| panic!("{tool} is planned: {:?}", plan.job.tools));
+            let version = config["tools"][tool].as_str().expect("a version");
+            assert_eq!(
+                (
+                    planned.entry.backend.as_str(),
+                    planned.entry.version.as_str(),
+                    planned.entry.url.is_some() && planned.entry.checksum.is_some()
+                ),
+                (backend, version, true),
+                "{planned:?}"
+            );
+        }
+    }
+
     #[test]
     fn two_rust_versions_in_one_request_are_refused() {
         let lock =
