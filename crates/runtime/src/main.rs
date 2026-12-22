@@ -618,6 +618,14 @@ async fn main() -> anyhow::Result<()> {
         Duration::from_secs(3600),
         |state, lease| async move { storage::sweep_leftovers(&state, &lease).await },
     );
+    if state.config.tool_store_dir.is_some() {
+        jobs::every(
+            &state,
+            jobs::Job::ToolLocks,
+            sloppod_lifecycle::tool_store::RENEW_EVERY,
+            |state, lease| async move { sloppod_lifecycle::tool_store::renew(&state, &lease).await },
+        );
+    }
     jobs::every(
         &state,
         jobs::Job::GithubTokens,
