@@ -1887,15 +1887,16 @@ type Condition = fn() -> String;
 /// by, each with the condition that holds it, `$1` as in [`archive_due`]. A session is free of a hold only where its
 /// condition is false, so a null holds it. Pinned; no final checkout report (one whose supervisor never reported may
 /// have work no report has shown, until a check takes one ([`due_for_archive_check`]), whose wake doesn't count as it
-/// being active); work not pushed; an open wait (#72); not quiet since `$1`, its quiet counting from when its last
-/// wait ended.
-const ARCHIVE_HOLDS: [(&str, Condition); 7] = [
+/// being active); work not pushed; an open wait (#72); an `ask_user` question open, whose answer wakes it; not quiet
+/// since `$1`, its quiet counting from when its last wait ended.
+const ARCHIVE_HOLDS: [(&str, Condition); 8] = [
     ("pinned", || "pinned".to_owned()),
     ("never_reported", || "checkouts is null".to_owned()),
     ("incomplete", || "not checkouts_complete".to_owned()),
     ("not_final", || "not checkouts_final".to_owned()),
     ("unpushed", || HAS_UNPUSHED_WORK.to_owned()),
     ("waiting", || WAITING.to_owned()),
+    ("question", || QUESTION_OPEN.to_owned()),
     ("quiet", || format!("not ({QUIET_SINCE} <= $1)")),
 ];
 
@@ -1943,6 +1944,10 @@ pub struct SessionStorage {
 /// Whether the session has a wait open (#72).
 pub(crate) const WAITING: &str = "exists (select 1 from session_waits w where w.session_id = sessions.id and w.ended_at is null)";
 
+/// Whether one of the session's `ask_user` questions waits for the user's answer.
+const QUESTION_OPEN: &str =
+    "exists (select 1 from session_questions q where q.session_id = sessions.id)";
+
 /// When a parked session went quiet, for archiving: its last activity, or its last wait ending (#72), whichever is later.
 const QUIET_SINCE: &str = "greatest(coalesce(archive_quiet_at, active_at), \
      (select max(w.ended_at) from session_waits w where w.session_id = sessions.id))";
@@ -1962,7 +1967,7 @@ pub async fn due_for_archive_check(
         "select {SESSION_COLUMNS} from sessions where phase = 'parked' and archived_at is null \
            and archive_started_at is null and archive_requested_at is null and deleted_at is null \
            and purged_at is null and not pinned and {QUIET_SINCE} <= $1 and archive_checked_at is null \
-           and not ({FINAL_REPORT}) and not {WAITING} and not {} order by active_at",
+           and not ({FINAL_REPORT}) and not {WAITING} and not {QUESTION_OPEN} and not {} order by active_at",
         HELD
     )))
     .bind(quiet_since)

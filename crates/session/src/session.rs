@@ -6876,7 +6876,7 @@ impl Hub {
     }
 
     /// Parks a session like [`Hub::park`], but only if it's idle with nothing going on: no turn, nothing queued, no
-    /// open request, its supervisor says none of the agent's commands are running, and no task in the agent's own
+    /// permission request of the agent's open (an `ask_user` question doesn't count: its answer wakes it), its supervisor says none of the agent's commands are running, and no task in the agent's own
     /// process (a Workflow, a background Agent) started within [`HOLDS_PARK_FOR`](crate::background::HOLDS_PARK_FOR) is running as far as its updates
     /// tell. Checked under its transition
     /// lock; says whether it parked it.

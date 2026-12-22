@@ -1722,7 +1722,7 @@ pub async fn park_settled(state: &AppState) {
 }
 
 /// Parks the work sessions idle for longer than the cluster's `session.parkAfter` (ADR 25): no turn, nothing queued,
-/// no open question or permission request, and none of the agent's commands running. Pinned ones too: parking keeps
+/// no permission request of the agent's open (an `ask_user` question doesn't hold it, as its answer wakes it), and none of the agent's commands running. Pinned ones too: parking keeps
 /// everything, and a message wakes them. No turn is taken for it. Those with nothing at stake park sooner, after
 /// `session.parkClearAfter` ([`db::idle_and_clear_since`]): a backstop for an agent that didn't declare its session
 /// done. Only the sessions this replica owns (ADR 38).

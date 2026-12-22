@@ -1430,6 +1430,14 @@ async fn a_long_parked_session_without_a_final_report_is_checked_once(db: PgPool
         .unwrap();
     assert_eq!(to_check(db.clone(), since()).await, [s]);
     assert!(due(db.clone(), since()).await.is_empty());
+    // Nor is one with a question open: its answer wakes it.
+    let question = Uuid::now_v7();
+    db::save_question(&db, s, question, &serde_json::json!([]))
+        .await
+        .unwrap();
+    assert!(to_check(db.clone(), since()).await.is_empty());
+    db::forget_question(&db, question).await.unwrap();
+    assert_eq!(to_check(db.clone(), since()).await, [s]);
 
     // Woken for the check, its quiet counts from before the wake, and it isn't checked again.
     db::begin_archive_check(&db, s).await.unwrap();

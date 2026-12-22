@@ -4249,6 +4249,14 @@ async fn session_storage_names_what_holds_each_parked_session_from_archiving(db:
         "quiet"
     );
     assert_eq!(hold(db.clone(), None).await.hold, "quiet", "turned off");
+    // A question open holds it until it's answered, whose answer wakes it.
+    let question = Uuid::now_v7();
+    db::save_question(&db, s, question, &json!([]))
+        .await
+        .unwrap();
+    assert_eq!(hold(db.clone(), later).await.hold, "question");
+    db::forget_question(&db, question).await.unwrap();
+    assert_eq!(hold(db.clone(), later).await.hold, "due");
     sqlx::query(
         "insert into session_waits (id, session_id, reason, until) values ($1, $2, 'r', now() + interval '1 day')",
     )

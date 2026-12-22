@@ -1861,17 +1861,7 @@ async fn a_question_from_ask_user_doesnt_keep_the_pod() {
 #[tokio::test]
 async fn a_question_from_ask_user_doesnt_keep_the_session_from_parking_and_its_answer_wakes_it() {
     let h = Harness::ready().await;
-    let woken = Arc::new(std::sync::Mutex::new(0));
-    {
-        let woken = woken.clone();
-        h.hub.set_waker(Arc::new(move |_, _| {
-            let woken = woken.clone();
-            Box::pin(async move {
-                *woken.lock().unwrap() += 1;
-                Ok(())
-            })
-        }));
-    }
+    let mut woken = wakes(&h.hub);
     let questions = json!([{"question": "Which backoff?", "options": [{"label": "Exponential"}, {"label": "Fixed"}]}]);
     h.hub.ask(h.id, questions).await.unwrap();
     h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
@@ -1885,9 +1875,11 @@ async fn a_question_from_ask_user_doesnt_keep_the_session_from_parking_and_its_a
     h.hub
         .answer_permission(h.id, pid, Ok(answer), "a test")
         .await;
-    while *woken.lock().unwrap() == 0 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let woke = tokio::time::timeout(Duration::from_secs(5), woken.recv()).await;
+    assert_eq!(
+        woke.expect("the answer wakes it"),
+        Some((h.id, WakeFor::News))
+    );
     assert_eq!(h.hub.open_questions(h.id).await, 0);
 }
 

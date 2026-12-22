@@ -870,7 +870,7 @@ Each counts the sessions whose volume is still there (not archived, removed or p
 - `sloppod.sessions.disk_reported`: how many of them have a disk report, which the bytes above leave out otherwise.
 
 The hold is `none` for a session that isn't parked, `deleted` for a deleted one its purge hasn't removed yet, and `archiving` for a parked one whose archiving began or was asked for.
-For any other parked one it's the first of what holds it from being archived by time: `pinned`; no final checkout report, as `never_reported`, `incomplete` (one that couldn't read every checkout) or `not_final` (not taken as its pod stopped); `unpushed` work; `waiting` on an open wait; `quiet`, not quiet for `session.archiveAfter` yet (or archiving by time is off); or `due`, which the next sweep archives.
+For any other parked one it's the first of what holds it from being archived by time: `pinned`; no final checkout report, as `never_reported`, `incomplete` (one that couldn't read every checkout) or `not_final` (not taken as its pod stopped); `unpushed` work; `waiting` on an open wait; `question`, an `ask_user` question open, whose answer wakes it; `quiet`, not quiet for `session.archiveAfter` yet (or archiving by time is off); or `due`, which the next sweep archives.
 The conditions are the ones archiving decides by, so `due` is what it would take now.
 A group with no sessions has no series.
 
