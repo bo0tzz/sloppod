@@ -968,6 +968,8 @@ Each state is raised once: a session keeping changes local on purpose is asked a
 
 **Proposals that may be stale**: a proposal waiting for a decision is what the user acts on, so the session prompt tells agents to withdraw or update one as soon as later work makes it wrong or unwanted; more commits on its branch need neither, since it follows its branch.
 As a backstop, when a work session's turn ends with nothing running and the turn-end judgement sent no notice, and the session has proposals made before the turn that wait for a decision (`pending` or `changes_requested`), the agent is reminded to check that each still stands, if the turn did work: it pushed to a branch of its own (its session branch, one named after it, or one the board has posted for it) or made another proposal.
+A push counts by its branch, not by who made it: a sub-session's push to a branch named after its parent's counts for the parent too, which then gets one reminder it didn't need.
+The turn counts from when the hub saw the turn before it end, so a replica that hasn't yet seen two of the session's turns end sends none.
 The reminder lists the proposals with their ids, and says that commits pushed to a proposal's branch are followed by it and need neither a withdrawal nor an update.
 Each proposal is named in one reminder at most, kept in the memory of the replica that owns the session, so it may be named again after a restart or a handover; a turn that did neither, such as one that only answered a question, isn't reminded, nor one while work goes on elsewhere for the session (as for the turn-end judgement), nor a session that called `finish_session`.
 It's counted as the `sloppod.turn_end.proposals_reminded` event.
@@ -2142,6 +2144,7 @@ Publication: {id, session_id, shown_id, name: string, url: string, content_type:
 
 `ShownFile` has `publication`, its live `Publication`, when it has one.
 Publishing a file that has a live link, by proposal or directly, keeps the link and replaces the snapshot behind it (`updated_at`), deleting the old one.
+It keeps the link's expiry too, unless `expires_at` gives a new one; there's no taking an expiry away.
 A publication is a site (`site`, with `files`) only while it serves the site snapshot this release recorded when it published it (`site_snapshot`), so an older release that publishes the entry page again, or approves a site's proposal, leaves the link serving the entry page alone.
 After a revocation, or once the link has expired (even before the hourly job revokes it), publishing makes a new link.
 Retracting the file (`retract_shown`, whose answer then says its public link is revoked too), and deleting or archiving its session, revoke its publication.

@@ -308,7 +308,10 @@ const OUTWARD: &str = "\n# Acting outside the pod\n\
     ones, `propose_issue_updates`, and open pull requests, `propose_pull_request_updates` (also to mark a draft \
     ready). Direct writes to GitHub (gh pr create, gh issue create, comments, API POSTs) are refused, except \
     re-running failed jobs on a branch you may push (`gh run rerun <id> --failed`): do that for a flaky check \
-    rather than push an empty commit, which turns auto-merge off.\n\
+    rather than push an empty commit, which turns auto-merge off. To have an open pull request you didn't open \
+    merge once its checks pass, call `propose_merge`.\n\
+    - Before asking the user to do something by hand, check whether a `propose_*` tool or a command you may run \
+    does it, and use that.\n\
     - A pull request or stack proposed onto another branch follows it when that branch's pull request merges, \
     while it waits: sloppod moves it onto the branch that one merged into (merging that into your branch if it was \
     squashed) and tells you what moved. Don't withdraw and propose it again for that. Once open, a pull request onto \
@@ -457,8 +460,8 @@ fn short_sessions(context: &AgentContext, memory: bool) -> String {
 const HIGHLIGHT: &str = "\n# Highlighting for the user\n\
     A highlight is for what would otherwise get lost: something the user will want to find again that scrolling the \
     chat wouldn't easily turn up. Each one costs them too: the session waits on them until they mark it seen. So:\n\
-    - something they have to do that isn't a decision and that nothing else shows them: merge by hand, re-run a job, \
-    add a credential;\n\
+    - something they have to do by hand that isn't a decision and that nothing else shows them: add a credential \
+    or a key to a Secret, change a setting outside sloppod (what a tool of yours does isn't theirs to do);\n\
     - a finding with serious consequences they didn't ask about: a security hole, a leaked secret, data at risk. \
     Highlight it when you find it, even mid-task, not only in your reply, which scrolls away;\n\
     - the answer to something they asked, when other work has buried it or will. In a session about one thing, your \

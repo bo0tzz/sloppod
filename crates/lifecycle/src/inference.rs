@@ -302,12 +302,13 @@ async fn remind_of_proposals(state: &AppState, session: &db::SessionRow, checked
         state.inference.reminded.lock().unwrap().remove(&session.id);
         return;
     }
-    let Ok(events) = state.hub.events_before(session.id, i64::MAX, 500).await else {
+    // Not the turn's first message in the log: a notice steered into it looks like one that starts a turn.
+    let (ended, Some(began)) = state.hub.last_turn_after(session.id).await else {
         return;
     };
-    let Some(began) = turn_began(&events) else {
+    if ended != checked {
         return;
-    };
+    }
     let due: Vec<&db::ProposalRow> = {
         let mut reminded = state.inference.reminded.lock().unwrap();
         let reminded = reminded.entry(session.id).or_default();
@@ -361,29 +362,13 @@ async fn remind_of_proposals(state: &AppState, session: &db::SessionRow, checked
     }
 }
 
-/// When the session's last turn began, from its log, oldest first: the first of the run of messages that started it,
-/// the user's or the runtime's notices. A message steered into a running turn doesn't start one.
-fn turn_began(
-    events: &[(i64, chrono::DateTime<chrono::Utc>, Value)],
-) -> Option<chrono::DateTime<chrono::Utc>> {
-    let user = |u: &Value| u["sessionUpdate"] == "user_message_chunk";
-    let last = events
-        .iter()
-        .rposition(|(_, _, u)| user(u) && u["_meta"]["sloppod"]["steering"] != true)?;
-    let first = events[..last]
-        .iter()
-        .rposition(|(_, _, u)| !user(u))
-        .map_or(0, |i| i + 1);
-    Some(events[first].1)
-}
-
 /// What a session is told to check its undecided proposals: why (`because`, as [`remind_of_proposals`] names it), and
 /// each proposal, what it is and its id.
 pub fn proposals_notice(because: &str, proposals: &[(String, Uuid)]) -> String {
     let did = if because == "proposed" {
         "made another proposal"
     } else {
-        "pushed commits"
+        "saw commits pushed to your branches"
     };
     let listed: Vec<String> = proposals
         .iter()
@@ -1040,50 +1025,10 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_begins_with_the_messages_that_started_it_notices_included() {
-        let at = |s: i64| chrono::DateTime::from_timestamp(s, 0).unwrap();
-        let user = json!({"sessionUpdate": "user_message_chunk"});
-        let notice =
-            json!({"sessionUpdate": "user_message_chunk", "_meta": {"sloppod": {"notice": true}}});
-        let steered = json!({"sessionUpdate": "user_message_chunk", "_meta": {"sloppod": {"steering": true}}});
-        let agent = json!({"sessionUpdate": "agent_message_chunk"});
-        let events = |updates: Vec<Value>| -> Vec<(i64, chrono::DateTime<chrono::Utc>, Value)> {
-            updates
-                .into_iter()
-                .enumerate()
-                .map(|(i, u)| (i as i64, at(i as i64), u))
-                .collect()
-        };
-        assert_eq!(turn_began(&events(vec![agent.clone()])), None);
-        assert_eq!(
-            turn_began(&events(vec![
-                user.clone(),
-                agent.clone(),
-                notice.clone(),
-                agent.clone()
-            ])),
-            Some(at(2)),
-            "a notice starts a turn"
-        );
-        assert_eq!(
-            turn_began(&events(vec![
-                agent.clone(),
-                user.clone(),
-                user.clone(),
-                agent.clone(),
-                steered,
-                agent
-            ])),
-            Some(at(1)),
-            "a steered message doesn't, and the run of messages that did begins it"
-        );
-    }
-
-    #[test]
     fn the_proposals_notice_names_each_and_leaves_pushes_to_a_proposed_branch_alone() {
         let id = Uuid::nil();
         let text = proposals_notice("pushed", &[("pull request \"Fix it\" on o/r".into(), id)]);
-        assert!(text.starts_with("sloppod: this turn pushed commits"));
+        assert!(text.starts_with("sloppod: this turn saw commits pushed to your branches"));
         assert!(text.contains(&format!("- pull request \"Fix it\" on o/r (`{id}`)")));
         assert!(text.contains("`withdraw_proposal`"));
         assert!(text.contains("followed by it"));
