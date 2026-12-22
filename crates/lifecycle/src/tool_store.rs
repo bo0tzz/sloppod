@@ -512,36 +512,48 @@ pub async fn recent_requests(db: &PgPool) -> sqlx::Result<Vec<Request>> {
         .collect())
 }
 
+/// The most tools one renewal run takes: its job goes to the installer's pod in an environment variable, which has a
+/// size limit, and a session that needs the installer meanwhile waits for the run.
+const RENEW_AT_ONCE: usize = 20;
+
 /// The installer runs that renew the kept locks of `requests` (the latest first) due at `now`: those the store would
-/// serve as they are but for their age, within [`RENEW_AHEAD`] of aging or past it. One run per platform, but one per
-/// rust version past the first, since a run takes one; each with the owner who asked for its tools last.
+/// serve as they are but for their age, within [`RENEW_AHEAD`] of aging or past it. Each tool is renewed from the
+/// kept lock's own entry, not the one the session asked with, so a session whose lock disagrees doesn't keep it from
+/// the others. Runs are per platform, of at most [`RENEW_AT_ONCE`] tools and one rust version, since a run takes one;
+/// each with the owner who asked for its tools last.
 pub fn due_renewals(store: &Path, requests: &[Request], now: SystemTime) -> Vec<Renewal> {
     let mut renewals: Vec<Renewal> = Vec::new();
     for request in requests {
-        let Some((locked_at, _)) =
-            tool_store::kept_lock_of_any_age(store, &request.wanted.entry, &request.platform)
-        else {
+        let platform = &request.platform;
+        let Some(kept) = tool_store::kept_entry(store, &request.wanted.entry, platform) else {
             continue;
         };
-        let rust = request.wanted.entry.backend == RUST;
+        let Some((locked_at, _)) = tool_store::kept_lock_of_any_age(store, &kept, platform) else {
+            continue;
+        };
+        let rust = kept.backend == RUST;
         // A toolchain without its record isn't served whatever its lock, so renewing it would spare nobody a wait.
-        if rust && tool_store::rust_extras(store, &request.wanted.entry.version).is_none() {
+        if rust && tool_store::rust_extras(store, &kept.version).is_none() {
             continue;
         }
         if locked_at + tool_store::LOCK_TTL > now + RENEW_AHEAD {
             continue;
         }
         let fits = |r: &Renewal| {
-            r.job.platform == request.platform
+            &r.job.platform == platform
+                && r.job.tools.len() < RENEW_AT_ONCE
                 && !(rust && r.job.tools.iter().any(|w| w.entry.backend == RUST))
         };
-        let wanted = request.wanted.clone();
+        let wanted = Wanted {
+            tool: request.wanted.tool.clone(),
+            entry: kept,
+        };
         match renewals.iter_mut().find(|r| fits(r)) {
             Some(renewal) => renewal.job.tools.push(wanted),
             None => renewals.push(Renewal {
                 owner: request.owner.clone(),
                 job: InstallJob {
-                    platform: request.platform.clone(),
+                    platform: platform.clone(),
                     tools: vec![wanted],
                     rust_components: Vec::new(),
                     rust_targets: Vec::new(),
@@ -1436,7 +1448,7 @@ rust = "1.90.0"
     }
 
     #[test]
-    fn only_kept_locks_the_store_would_serve_are_renewed_and_one_rust_per_run() {
+    fn kept_locks_the_store_would_serve_are_renewed_from_their_own_entries() {
         let store = temp_store();
         let old = tool_store::LOCK_TTL - Duration::from_secs(60);
         keep(&store, "aqua:jqlang/jq", &jq_entry(), old);
@@ -1449,11 +1461,24 @@ rust = "1.90.0"
         let mut unrecorded_rust = rust_entry();
         unrecorded_rust.version = "1.88.0".into();
         keep(&store, "rust", &unrecorded_rust, old);
-        let mut disagreeing = jq_entry();
-        disagreeing.version = "1.8.0".into();
-        keep(&store, "aqua:jqlang/jq", &disagreeing, old);
-        let mut asked_otherwise = disagreeing.clone();
+        // A session asked with a lock that disagrees with the kept one: the kept one is renewed all the same, for the
+        // sessions whose lock agrees.
+        let mut kept = jq_entry();
+        kept.version = "1.8.0".into();
+        keep(&store, "aqua:jqlang/jq", &kept, old);
+        let mut asked_otherwise = kept.clone();
         asked_otherwise.checksum = Some("sha256:other".into());
+        // Upstream replaced it under the same version: the store doesn't serve it, so it isn't renewed.
+        let mut replaced = jq_entry();
+        replaced.version = "1.5.0".into();
+        keep(&store, "aqua:jqlang/jq", &replaced, old);
+        let mut newer = replaced.clone();
+        newer.checksum = Some("sha256:newer".into());
+        std::fs::write(
+            tool_store::record_path(&store, &replaced),
+            tool_store::install_record(&newer).to_string(),
+        )
+        .unwrap();
         let mut never_kept = jq_entry();
         never_kept.version = "1.6.0".into();
 
@@ -1465,6 +1490,7 @@ rust = "1.90.0"
                 asked("rust", other_rust),
                 asked("rust", unrecorded_rust),
                 asked("jq", asked_otherwise),
+                asked("jq", replaced),
                 asked("jq", never_kept),
             ],
             SystemTime::now(),
@@ -1482,9 +1508,36 @@ rust = "1.90.0"
         assert_eq!(
             runs,
             [
-                vec!["jq@1.7.1".to_owned(), "rust@1.90.0".to_owned()],
+                vec![
+                    "jq@1.7.1".to_owned(),
+                    "rust@1.90.0".to_owned(),
+                    "jq@1.8.0".to_owned()
+                ],
                 vec!["rust@1.89.0".to_owned()],
             ]
         );
+        let renewed = due[0].job.tools.iter().find(|w| w.entry.version == "1.8.0");
+        assert_eq!(
+            renewed.unwrap().entry,
+            kept,
+            "from the kept lock's own entry"
+        );
+    }
+
+    #[test]
+    fn a_renewal_run_takes_a_bounded_number_of_tools() {
+        let store = temp_store();
+        let old = tool_store::LOCK_TTL - Duration::from_secs(60);
+        let requests: Vec<_> = (0..RENEW_AT_ONCE + 5)
+            .map(|i| {
+                let mut entry = jq_entry();
+                entry.version = format!("1.{i}.0");
+                keep(&store, "aqua:jqlang/jq", &entry, old);
+                asked("jq", entry)
+            })
+            .collect();
+        let due = due_renewals(&store, &requests, SystemTime::now());
+        let sizes: Vec<_> = due.iter().map(|r| r.job.tools.len()).collect();
+        assert_eq!(sizes, [RENEW_AT_ONCE, 5]);
     }
 }

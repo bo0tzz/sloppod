@@ -427,6 +427,14 @@ pub fn kept_lock(
     Some(lock)
 }
 
+/// The entry of the installer's own lock of `wanted`'s backend and version kept in the store, whatever it says.
+pub fn kept_entry(store: &Path, wanted: &LockEntry, platform: &str) -> Option<LockEntry> {
+    let found: Value =
+        serde_json::from_slice(&std::fs::read(kept_lock_path(store, wanted, platform)).ok()?)
+            .ok()?;
+    single_entry(found["lock"].as_str()?, platform)
+}
+
 /// The installer's own lock of `wanted` kept in the store, and when it locked it, where [`kept_lock`] would pass it
 /// at some age: what the runtime renews before it ages, so no session waits on the installer to lock it again.
 pub fn kept_lock_of_any_age(
