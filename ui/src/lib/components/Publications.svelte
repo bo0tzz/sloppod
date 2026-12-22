@@ -76,7 +76,7 @@
         <li class="flex items-center gap-3 px-3 py-2" data-testid="publication">
           <span class="min-w-0 grow">
             <span class="font-medium">{publication.name}</span>
-            <span class="text-muted">({bytes(publication.size)})</span>
+            <span class="text-muted">({#if publication.site}a site of {publication.files} files, {/if}{bytes(publication.size)})</span>
             from <a class="underline" href="/sessions/{publication.session_id}">{sessionTitle(publication.session_id)}</a>
             <span class="text-muted">
               {#if publication.last_served_at}, last opened {new Date(publication.last_served_at).toLocaleString()}{:else}, not opened yet{/if}

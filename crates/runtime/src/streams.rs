@@ -11,7 +11,9 @@ use futures::stream::BoxStream;
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::Value;
 use sloppod_contracts::{BadPath, WORKSPACE, workspace_path};
-use sloppod_protocol::link::{FileHeader, FileRequest, FileStamp, StreamTarget};
+use sloppod_protocol::link::{
+    FileHeader, FileRequest, FileStamp, Listing, ListingRequest, StreamTarget,
+};
 use sloppod_session::agent::StreamRefused;
 use sloppod_session::handle::{Call, SessionHandle};
 use sloppod_state::streams::DialbackError;
@@ -81,6 +83,28 @@ pub async fn read_file(
     )
     .await?;
     file(socket, state.connections.pod_streams.open()).await
+}
+
+/// Lists `path` (relative to the workspace root), a directory, from the session's pod (ADR 34, 2026-12-22).
+pub async fn list_dir(state: &AppState, session: Uuid, path: &str) -> Result<Listing, StreamError> {
+    let path = workspace_path(path, WORKSPACE)?;
+    let mut socket = open(
+        state,
+        session,
+        StreamTarget::Listing(ListingRequest { path }),
+    )
+    .await?;
+    loop {
+        match socket.next().await {
+            Some(Ok(Message::Text(text))) => {
+                return serde_json::from_str(&text)
+                    .map_err(|e| StreamError::Broken(format!("its listing: {e}")));
+            }
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            Some(Ok(_)) | None => return Err(StreamError::Broken("no listing".into())),
+            Some(Err(e)) => return Err(StreamError::Broken(e.to_string())),
+        }
+    }
 }
 
 /// Asks session `session`'s pod for a stream, and awaits it here, where its request is. When another replica owns the

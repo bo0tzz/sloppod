@@ -1529,6 +1529,33 @@ async function agentScript(session, turn, prompt) {
     return;
   }
 
+  // `Publish site: <path>` shows the page and proposes publishing its directory with it (`propose_publish {site: true}`).
+  if (/^publish site:/i.test(prompt)) {
+    const path = prompt.replace(/^publish site:\s*/i, '').trim();
+    await step(1);
+    const file = createShown(session, path);
+    const snapshot = randomUUID();
+    const files = {
+      [file.name]: { type: 'text/html', bytes: Buffer.from('<link rel="stylesheet" href="style.css"><p id="styled">site</p>') },
+      'style.css': { type: 'text/css', bytes: Buffer.from('#styled { color: rgb(1, 2, 3) }') },
+    };
+    snapshots.set(snapshot, { bytes: files[file.name].bytes, type: 'text/html', name: file.name, files });
+    const size = Object.values(files).reduce((sum, f) => sum + f.bytes.length, 0);
+    const proposal = {
+      id: randomUUID(),
+      session_id: session.data.id,
+      kind: 'sloppod.shown.publish',
+      status: 'pending',
+      payload: { shown: file.id, snapshot, name: file.name, content_type: 'text/html', size, site: true, files: 2, update: false },
+      summary: `publishing the site at ${file.name} (2 files) at a public link`,
+      created_at: now(),
+    };
+    proposals.set(proposal.id, proposal);
+    broadcastProposal(proposal);
+    await say("I've proposed publishing the site.");
+    return;
+  }
+
   // `Publish: <path>` shows the file and proposes publishing it (`show_user {path, publish: true}`).
   if (/^publish:/i.test(prompt)) {
     const path = prompt.replace(/^publish:\s*/i, '').trim();
@@ -2895,6 +2922,17 @@ async function handleApi(req, res, url) {
       });
       return res.end(snapshot.bytes);
     }
+    if (parts.length >= 5 && parts[1] === 'snapshots' && parts[3] === 'files' && method === 'GET') {
+      const path = parts.slice(4).map(decodeURIComponent).join('/');
+      const file = snapshots.get(parts[2])?.files?.[path];
+      if (!file) return json(res, 404, { error: { code: 'not_found', message: 'no such file' } });
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-disposition': `attachment; filename="${path.split('/').pop()}"`,
+        'x-content-type-options': 'nosniff',
+      });
+      return res.end(file.bytes);
+    }
     if (parts.length === 2 && method === 'DELETE') {
       const publication = publications.get(parts[1]);
       if (!publication) return json(res, 404, { error: { code: 'not_found', message: 'no such publication' } });
@@ -3465,7 +3503,7 @@ async function handleApi(req, res, url) {
       if (proposal.kind === 'sloppod.skill.save') return json(res, 200, { ...proposal, ...proposedSkillDetail(proposal.payload) });
       if (proposal.kind === 'sloppod.shown.publish') {
         const live = [...publications.values()].find((p) => p.shown_id === proposal.payload.shown && !p.revoked_at);
-        return json(res, 200, { ...proposal, previous_snapshot: live?.snapshot ?? null, previous_content_type: (live && snapshots.get(live.snapshot)?.type) ?? null });
+        return json(res, 200, { ...proposal, previous_snapshot: live?.snapshot ?? null, previous_content_type: (live && snapshots.get(live.snapshot)?.type) ?? null, files: Object.entries(snapshots.get(proposal.payload.snapshot)?.files ?? {}).map(([path, f]) => ({ path, content_type: f.type, size: f.bytes.length })) });
       }
       if (proposal.kind !== 'sloppod.repo.act_as_owner') return json(res, 200, proposal);
       // As the runtime's detail: the tokens the user can pick from.
@@ -3835,12 +3873,20 @@ function approve(proposal, body, decidedBy) {
       ack = 'Thanks, the skill is yours now.';
     }
   } else if (proposal.kind === 'sloppod.shown.publish') {
-    const file = shownFiles.get(proposal.payload.shown);
-    const publication = publishSnapshot(file, proposal.payload.snapshot, body.expires_at);
-    proposal.status = 'executed';
-    proposal.result = { message: `${file.name} is published at a public link (publication ${publication.id}).`, publication: publication.id };
-    notice = `Your proposal was approved and done. ${proposal.result.message}`;
-    ack = 'Thanks, it is published.';
+    // As the runtime: a site only from a review that listed all its files.
+    if (proposal.payload.site && body.reviewed_files !== proposal.payload.files) {
+      proposal.status = 'failed';
+      proposal.error = 'a site is approved from a review that lists every one of its files';
+      notice = `Your proposal was approved, but carrying it out failed: ${proposal.error}`;
+      ack = 'I see.';
+    } else {
+      const file = shownFiles.get(proposal.payload.shown);
+      const publication = publishSnapshot(file, proposal.payload.snapshot, body.expires_at);
+      proposal.status = 'executed';
+      proposal.result = { message: `${file.name} is published at a public link (publication ${publication.id}).`, publication: publication.id };
+      notice = `Your proposal was approved and done. ${proposal.result.message}`;
+      ack = 'Thanks, it is published.';
+    }
   } else if (proposal.kind === 'sloppod.tag.create') {
     proposal.status = 'executed';
     const message = session ? createTagOnSession(session, proposal.payload.name) : '';
@@ -5151,7 +5197,7 @@ server.on('upgrade', (req, socket, head) => {
 
 if (!args['no-seed']) await seed();
 /** The stand-in preview origin (`mock/previews.mjs`): another origin, as the preview domain's hosts are. */
-const previewOrigin = await startPreviewHost({ files: shownFiles, bytes: shownBytes, deleted: shownDeleted });
+const previewOrigin = await startPreviewHost({ files: shownFiles, bytes: shownBytes, deleted: shownDeleted, snapshots });
 server.listen(Number(args.port), () => {
   // The port it got, which `--port 0` leaves to the system: the end-to-end tests read it from this line.
   console.log(`mock sloppod runtime on http://localhost:${server.address().port}${args.static ? ` serving ${args.static}` : ''}`);

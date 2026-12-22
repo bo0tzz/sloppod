@@ -42,6 +42,7 @@
   import { workHref, workTitle } from '#lib/work-refs.svelte.ts';
   import { absoluteTime, bytes } from '#lib/format.ts';
   import { INLINE_TYPES, publicLink, snapshotUrl } from '#lib/shown.ts';
+  import SiteReview from './SiteReview.svelte';
   import {
     actingAs,
     planChanges,
@@ -150,7 +151,17 @@
   const newTag = $derived(shown.kind === 'sloppod.tag.create' ? (shown.payload as { name: string; reason?: string | null }) : null);
   const publishing = $derived(
     shown.kind === 'sloppod.shown.publish'
-      ? (shown.payload as { snapshot: string; name: string; content_type: string; size: number; update?: boolean; expires_at?: string | null; scripts_off?: boolean })
+      ? (shown.payload as {
+          snapshot: string;
+          name: string;
+          content_type: string;
+          size: number;
+          site?: boolean;
+          files?: number;
+          update?: boolean;
+          expires_at?: string | null;
+          scripts_off?: boolean;
+        })
       : null,
   );
   /** For publishing: how long the link lasts, in days, or never. */
@@ -284,6 +295,7 @@
     if (pr && autoMerge !== (pr.auto_merge === true)) edits.auto_merge = autoMerge;
     if (stack && autoMerge !== (stack.auto_merge === true)) edits.auto_merge = autoMerge;
     if (publishing && publishFor !== 'never') edits.expires_at = new Date(Date.now() + Number(publishFor) * 86_400_000).toISOString();
+    if (publishing?.site && detail.files) edits.reviewed_files = detail.files.length;
     // The link exists only once it's carried out, but the clipboard write starts now, in the click, for browsers that
     // count that strictly.
     let waiting: LinkWait | null = null;
@@ -717,8 +729,13 @@
               <Text color="muted" size="small" data-testid="proposal-publishing">Publishing…</Text>
             {/if}
             <Text color="muted" size="small">
-              {bytes(publishing.size)} · {publishing.content_type.split(';')[0]}. This is the file as it was when the agent proposed
-              it: approving publishes exactly these bytes, which anyone with the link can open without signing in, until you
+              {#if publishing.site}
+                A site of {publishing.files} files, {bytes(publishing.size)} in all, opening at {publishing.name}. This is every file as
+                it was when the agent proposed it:
+              {:else}
+                {bytes(publishing.size)} · {publishing.content_type.split(';')[0]}. This is the file as it was when the agent proposed
+                it:
+              {/if} approving publishes exactly these bytes, which anyone with the link can open without signing in, until you
               revoke it in Settings.
             </Text>
             {#if publishing.scripts_off}
@@ -731,12 +748,31 @@
               {#if detail?.previous_snapshot}
                 <div class="flex flex-col gap-1">
                   <Text size="small" fontWeight="semi-bold">Published now</Text>
-                  {@render snapshotView(detail.previous_snapshot, detail.previous_content_type ?? publishing.content_type, 'proposal-publish-previous')}
+                  {#if detail.previous_site}
+                    <SiteReview
+                      sessionId={shown.session_id}
+                      snapshot={detail.previous_snapshot}
+                      entry={detail.previous_name ?? publishing.name}
+                      testid="proposal-publish-previous"
+                    />
+                  {:else}
+                    {@render snapshotView(detail.previous_snapshot, detail.previous_content_type ?? publishing.content_type, 'proposal-publish-previous')}
+                  {/if}
                 </div>
               {/if}
               <div class="flex flex-col gap-1">
                 {#if detail?.previous_snapshot}<Text size="small" fontWeight="semi-bold">Proposed</Text>{/if}
-                {@render snapshotView(publishing.snapshot, publishing.content_type, 'proposal-publish-snapshot')}
+                {#if publishing.site}
+                  <SiteReview
+                    sessionId={shown.session_id}
+                    snapshot={publishing.snapshot}
+                    entry={publishing.name}
+                    files={detail?.files}
+                    testid="proposal-publish-snapshot"
+                  />
+                {:else}
+                  {@render snapshotView(publishing.snapshot, publishing.content_type, 'proposal-publish-snapshot')}
+                {/if}
               </div>
             </div>
             {#if pending && !publishing.update}
