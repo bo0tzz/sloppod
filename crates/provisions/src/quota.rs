@@ -473,12 +473,15 @@ pub async fn use_reset(
     let reading = Utc::now();
     read_chatgpt_login(state, login).await;
     let (outcome, windows_reset) = used?;
-    let quota = for_credential(&state.db, login.id, Utc::now())
-        .await
-        .map_err(anyhow::Error::from)?
-        .filter(|quota| {
-            DateTime::parse_from_rfc3339(&quota.observed_at).is_ok_and(|at| at >= reading)
-        });
+    // The outcome is known whatever the lookup does: a failed one only leaves the quota out.
+    let quota = match for_credential(&state.db, login.id, Utc::now()).await {
+        Ok(quota) => quota,
+        Err(e) => {
+            tracing::warn!(credential = %login.id, error = %e, "reading a quota after using a reset");
+            None
+        }
+    }
+    .filter(|quota| DateTime::parse_from_rfc3339(&quota.observed_at).is_ok_and(|at| at >= reading));
     Ok(UsedReset {
         outcome,
         windows_reset,

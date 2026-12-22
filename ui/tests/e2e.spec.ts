@@ -10621,6 +10621,11 @@ test("a ChatGPT login's reset is used only once its owner confirms, and a retry 
     await expect(use).toBeDisabled();
     await expect(row.getByTestId('use-reset-not-allowed')).toContainText('less than 80% left');
 
+    // The login holds resets ChatGPT didn't list: none is offered, since which one it would spend isn't known.
+    await page.request.post('/_mock/quotas', { data: [{ ...quota(1), banked_resets: { count: 2, resets: [], observed_at: new Date().toISOString() } }] });
+    await expect(row.getByTestId('use-reset-unlisted')).toContainText("hasn't listed");
+    await expect(use).toBeDisabled();
+
     // At its limit it's offered; cancelling the confirmation uses nothing.
     await page.request.post('/_mock/quotas', { data: [quota(1)] });
     await expect(row.getByTestId('use-reset-not-allowed')).toHaveCount(0);
@@ -10634,7 +10639,11 @@ test("a ChatGPT login's reset is used only once its owner confirms, and a retry 
 
     // The first try gets no answer; trying again sends the same request, which ChatGPT says got through already. The
     // reset shown is the one sent, though the quota changed while the dialog was open.
-    await answers([{ status: 502, message: "ChatGPT didn't answer" }, { outcome: 'already_redeemed' }]);
+    await answers([
+      { status: 502, message: "ChatGPT didn't answer" },
+      { status: 409, message: 'ChatGPT refused the login: 401 Unauthorized' },
+      { outcome: 'already_redeemed' },
+    ]);
     await use.click();
     await expect(dialog).toContainText('Full reset (Weekly + 5 hr)');
     await page.request.post('/_mock/quotas', { data: [quota(1, [later])] });
@@ -10645,11 +10654,15 @@ test("a ChatGPT login's reset is used only once its owner confirms, and a retry 
     await page.request.post('/_mock/quotas', { data: [quota(1, [])] });
     await expect(row.getByTestId('banked-resets')).toHaveCount(0);
     await row.getByTestId('use-reset-again').click();
+    // A refusal on trying again doesn't settle what the first try did: the same request stays to try again.
+    await expect(result).toContainText("whether the earlier try used a reset still isn't known");
+    await row.getByTestId('use-reset-again').click();
     await expect(result).toContainText('an earlier try had got through');
     const tries = await uses();
-    expect(tries).toHaveLength(2);
+    expect(tries).toHaveLength(3);
     expect(tries[0].credit_id).toBe('first');
     expect(tries[1]).toEqual(tries[0]);
+    expect(tries[2]).toEqual(tries[0]);
 
     // ChatGPT saying its limits don't allow one is shown as that, and so is its refusing the request.
     await page.request.post('/_mock/quotas', { data: [quota(1)] });

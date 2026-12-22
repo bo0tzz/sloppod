@@ -675,7 +675,7 @@ It tries again, with the same id, up to three times while ChatGPT doesn't answer
 `no_credit` means the login holds no such reset any more.
 Whatever ChatGPT answers, the runtime reads the login's usage again at once: a limit the reset ended ends then, so the login is attached again and the sessions waiting on it carry on, as for any report that a limit ended.
 Each use is recorded (`sloppod.quota.reset_used`, docs/deploy.md).
-The web UI offers "Use a reset" by the resets in Settings, says what it refills and when it expires, and asks to confirm; while the limits as last read don't allow one, it says so instead.
+The web UI offers "Use a reset" by the resets in Settings, says which it uses, what it refills and when it expires, and asks to confirm; it offers only a reset ChatGPT listed, and while none is listed, or the limits as last read don't allow one, it says so instead.
 
 **Spend** ([#461](https://github.com/bo0tzz/sloppod/issues/461)): what sessions on endpoint models have spent, as the endpoints say.
 An endpoint like LiteLLM prices every call and keeps each key's spend and budget, which the key itself reads (`GET /key/info`), so the runtime reads it every five minutes, for each key a session not stopped or purged uses, the way it reads a ChatGPT login's limits, and once more before a key goes (the session stops or is purged, or moves off the endpoint), and keeps each key's latest.
