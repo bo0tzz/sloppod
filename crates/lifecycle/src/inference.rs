@@ -284,7 +284,12 @@ async fn remind_of_proposals(state: &AppState, session: &db::SessionRow, checked
     };
     let undecided: Vec<&db::ProposalRow> = proposals
         .iter()
-        .filter(|p| matches!(p.status, ProposalStatus::Pending | ProposalStatus::ChangesRequested))
+        .filter(|p| {
+            matches!(
+                p.status,
+                ProposalStatus::Pending | ProposalStatus::ChangesRequested
+            )
+        })
         .collect();
     if undecided.is_empty() {
         state.inference.reminded.lock().unwrap().remove(&session.id);
@@ -322,16 +327,20 @@ async fn remind_of_proposals(state: &AppState, session: &db::SessionRow, checked
     let listed: Vec<(String, Uuid)> = due
         .iter()
         .map(|p| {
-            let about = state.proposals.get(&p.kind).map_or_else(
-                || p.kind.clone(),
-                |kind| kind.summary(&p.payload),
-            );
+            let about = state
+                .proposals
+                .get(&p.kind)
+                .map_or_else(|| p.kind.clone(), |kind| kind.summary(&p.payload));
             (about, p.id)
         })
         .collect();
     let sent = state
         .hub
-        .notify_when_idle(session.id, Some(checked), proposals_notice(because, &listed))
+        .notify_when_idle(
+            session.id,
+            Some(checked),
+            proposals_notice(because, &listed),
+        )
         .await;
     if sent {
         let mut reminded = state.inference.reminded.lock().unwrap();
@@ -347,7 +356,9 @@ async fn remind_of_proposals(state: &AppState, session: &db::SessionRow, checked
 
 /// When the session's last turn began, from its log, oldest first: the first of the run of messages that started it,
 /// the user's or the runtime's notices. A message steered into a running turn doesn't start one.
-fn turn_began(events: &[(i64, chrono::DateTime<chrono::Utc>, Value)]) -> Option<chrono::DateTime<chrono::Utc>> {
+fn turn_began(
+    events: &[(i64, chrono::DateTime<chrono::Utc>, Value)],
+) -> Option<chrono::DateTime<chrono::Utc>> {
     let user = |u: &Value| u["sessionUpdate"] == "user_message_chunk";
     let last = events
         .iter()
@@ -826,7 +837,10 @@ pub fn judge_texts() -> Vec<String> {
         ));
         texts.push(sub_session_turn_end_prompt("task", "message", &in_flight));
     }
-    texts.push(proposals_notice("pushed", &[("proposal".into(), Uuid::nil())]));
+    texts.push(proposals_notice(
+        "pushed",
+        &[("proposal".into(), Uuid::nil())],
+    ));
     texts
 }
 
@@ -1022,7 +1036,8 @@ mod tests {
     fn a_turn_begins_with_the_messages_that_started_it_notices_included() {
         let at = |s: i64| chrono::DateTime::from_timestamp(s, 0).unwrap();
         let user = json!({"sessionUpdate": "user_message_chunk"});
-        let notice = json!({"sessionUpdate": "user_message_chunk", "_meta": {"sloppod": {"notice": true}}});
+        let notice =
+            json!({"sessionUpdate": "user_message_chunk", "_meta": {"sloppod": {"notice": true}}});
         let steered = json!({"sessionUpdate": "user_message_chunk", "_meta": {"sloppod": {"steering": true}}});
         let agent = json!({"sessionUpdate": "agent_message_chunk"});
         let events = |updates: Vec<Value>| -> Vec<(i64, chrono::DateTime<chrono::Utc>, Value)> {
@@ -1034,12 +1049,24 @@ mod tests {
         };
         assert_eq!(turn_began(&events(vec![agent.clone()])), None);
         assert_eq!(
-            turn_began(&events(vec![user.clone(), agent.clone(), notice.clone(), agent.clone()])),
+            turn_began(&events(vec![
+                user.clone(),
+                agent.clone(),
+                notice.clone(),
+                agent.clone()
+            ])),
             Some(at(2)),
             "a notice starts a turn"
         );
         assert_eq!(
-            turn_began(&events(vec![agent.clone(), user.clone(), user.clone(), agent.clone(), steered, agent])),
+            turn_began(&events(vec![
+                agent.clone(),
+                user.clone(),
+                user.clone(),
+                agent.clone(),
+                steered,
+                agent
+            ])),
             Some(at(1)),
             "a steered message doesn't, and the run of messages that did begins it"
         );

@@ -4582,18 +4582,29 @@ async fn a_session_pushed_to_its_own_branches_or_those_posted_for_it(db: PgPool)
     let since = now(&db).await.unwrap();
     let pushed = || session_pushed_since(&db, s, "sloppod/aaaaaaaa", since);
     assert!(!pushed().await.unwrap());
-    admit_push(&db, "O/r", "sloppod/aaaaaaaab", "0").await.unwrap();
+    admit_push(&db, "O/r", "sloppod/aaaaaaaab", "0")
+        .await
+        .unwrap();
     admit_push(&db, "o/r", "main", "0").await.unwrap();
-    assert!(!pushed().await.unwrap(), "another branch with its name as a prefix, or one not its own");
-    admit_push(&db, "o/r", "sloppod/aaaaaaaa-two", "0").await.unwrap();
+    assert!(
+        !pushed().await.unwrap(),
+        "another branch with its name as a prefix, or one not its own"
+    );
+    admit_push(&db, "o/r", "sloppod/aaaaaaaa-two", "0")
+        .await
+        .unwrap();
     assert!(pushed().await.unwrap());
 
     let since = now(&db).await.unwrap();
     let pushed = || session_pushed_since(&db, s, "sloppod/aaaaaaaa", since);
     assert!(!pushed().await.unwrap(), "only pushes since");
-    db::post_branch(&db, "alice", "O/R", other, "fix", "main", &["a".into()]).await.unwrap();
+    db::post_branch(&db, "alice", "O/R", other, "fix", "main", &["a".into()])
+        .await
+        .unwrap();
     admit_push(&db, "o/r", "fix", "0").await.unwrap();
     assert!(!pushed().await.unwrap(), "another session's posted branch");
-    db::post_branch(&db, "alice", "O/R", s, "fix", "main", &["a".into()]).await.unwrap();
+    db::post_branch(&db, "alice", "O/R", s, "fix", "main", &["a".into()])
+        .await
+        .unwrap();
     assert!(pushed().await.unwrap(), "a branch posted for it");
 }
