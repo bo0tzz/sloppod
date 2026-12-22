@@ -252,6 +252,59 @@ pub fn is_refusal(error: &str) -> bool {
     !error.contains("sloppod:") && SAID.iter().any(|said| error.contains(said))
 }
 
+/// A provider's refusal: its status, and what its reply's body says ([`said`]). The status alone can't tell a revoked
+/// login from a reused or expired refresh token; the body can.
+pub async fn refusal(response: reqwest::Response) -> String {
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    match said(&body) {
+        Some(said) => format!("{status}: {said}"),
+        None => status.to_string(),
+    }
+}
+
+/// What a refusal's body says, short and on one line for logs and the reason the owner is shown: the error's code and
+/// message where it's JSON (OpenAI's `{"error": {"code", "message"}}`, OAuth's `error` and `error_description`,
+/// `detail`), otherwise the start of the body.
+fn said(body: &str) -> Option<String> {
+    const MOST: usize = 300;
+    let text = |v: &Value| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let said = match serde_json::from_str::<Value>(body) {
+        Ok(json) => {
+            let error = &json["error"];
+            let parts: Vec<String> = [
+                text(&error["code"]).or_else(|| text(&error["type"])),
+                text(&error["message"]),
+                text(error),
+                text(&json["error_description"]),
+                text(&json["detail"]).or_else(|| text(&json["message"])),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if parts.is_empty() {
+                body.to_owned()
+            } else {
+                parts.join(": ")
+            }
+        }
+        Err(_) => body.to_owned(),
+    };
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    if said.is_empty() {
+        return None;
+    }
+    Some(match said.char_indices().nth(MOST) {
+        Some((at, _)) => format!("{}…", &said[..at]),
+        None => said,
+    })
+}
+
 /// A credential request that can't be stored, with a reason for the user.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -1160,12 +1213,14 @@ impl Credentials {
         // The token endpoint refuses a refresh token that was revoked, used or expired with a 4xx (`invalid_grant`); anything
         // else (a 429, a 5xx) is passing, and the login still good.
         if status.is_client_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let refusal = refusal(response).await;
             anyhow::bail!(
-                "the ChatGPT login was refused when refreshing it ({status}); sign in again with `codex login` and replace the credential"
+                "the ChatGPT login was refused when refreshing it ({refusal}); sign in again with `codex login` and replace the credential"
             );
         }
         if !status.is_success() {
-            anyhow::bail!("refreshing the ChatGPT login failed ({status}); try again later");
+            let refusal = refusal(response).await;
+            anyhow::bail!("refreshing the ChatGPT login failed ({refusal}); try again later");
         }
         let refreshed: Value = response.json().await?;
         let field = |name: &str| refreshed[name].as_str().map(str::to_owned);
@@ -1191,6 +1246,7 @@ impl Credentials {
             tracing::error!(owner = %row.owner, credential = %row.id, error = %e, "storing a refreshed ChatGPT login; it will need signing in again");
             return Err(e.into());
         }
+        tracing::info!(owner = %row.owner, credential = %row.id, rotated = field("refresh_token").is_some(), "refreshed a ChatGPT login");
         Ok(Some(tokens))
     }
 
@@ -1551,6 +1607,30 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_refusal_says_what_the_provider_said() {
+        assert_eq!(
+            said(r#"{"error": {"message": "Your refresh token has already been used to generate a new access token.", "type": "invalid_request_error", "code": "refresh_token_reused"}}"#).as_deref(),
+            Some("refresh_token_reused: Your refresh token has already been used to generate a new access token.")
+        );
+        assert_eq!(
+            said(r#"{"error": "invalid_grant", "error_description": "The refresh token was revoked"}"#).as_deref(),
+            Some("invalid_grant: The refresh token was revoked")
+        );
+        assert_eq!(
+            said(r#"{"detail": "Could not parse your authentication token."}"#).as_deref(),
+            Some("Could not parse your authentication token.")
+        );
+        assert_eq!(
+            said("<html>\n  <body>Unauthorized</body>\n</html>").as_deref(),
+            Some("<html> <body>Unauthorized</body> </html>")
+        );
+        assert_eq!(said("  \n"), None);
+        let long = said(&"x".repeat(1000)).unwrap();
+        assert_eq!(long.chars().count(), 301);
+        assert!(long.ends_with('…'));
+    }
 
     async fn credentials(db: PgPool) -> Credentials {
         let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);

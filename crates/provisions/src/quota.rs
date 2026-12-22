@@ -302,10 +302,11 @@ async fn read_chatgpt_of(
     let refused = matches!(
         status,
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-    )
-    .then(|| format!("ChatGPT refused the login when reading its limits ({status})"));
+    );
     let sent = sent.filter(|_| holds);
-    if let Some(why) = refused {
+    if refused {
+        let refusal = crate::credentials::refusal(response).await;
+        let why = format!("ChatGPT refused the login when reading its limits ({refusal})");
         if let Some(sent) = sent {
             state
                 .credentials
