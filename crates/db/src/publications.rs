@@ -198,6 +198,9 @@ pub struct New<'a> {
     pub expires_at: Option<DateTime<Utc>>,
     /// The owner's own publishing of a single file: refused while the link is a live site, whose updates are reviewed.
     pub not_over_site: bool,
+    /// Publishes again only at this publication while it's still the live one, keeping the expiry it has then
+    /// (`expires_at` is ignored); never makes a new link.
+    pub keep: Option<Uuid>,
 }
 
 /// What publishing came to.
@@ -208,10 +211,12 @@ pub enum Published {
     Gone,
     /// The link is a live site, and `not_over_site` was set.
     Site,
+    /// The publication `keep` named isn't live any more: revoked, expired, or replaced by another link.
+    Ended,
 }
 
 /// Publishes `snapshot` at the live link its shown file has, or at a new one; the publication, and whether it was
-/// already live. `None` once the shown file is retracted or its session archived or deleted: the row and the session's
+/// already live. With `keep`, only at that publication while it's live, under the same locks. `Gone` once the shown file is retracted or its session archived or deleted: the row and the session's
 /// lock are held until the publication is in, so a retraction, archive or deletion meanwhile waits and revokes it.
 pub async fn publish(db: &PgPool, snapshot: &Snapshot, new: New<'_>) -> sqlx::Result<Published> {
     let mut tx = db.begin().await?;
@@ -243,6 +248,20 @@ pub async fn publish(db: &PgPool, snapshot: &Snapshot, new: New<'_>) -> sqlx::Re
     if shown.is_none() {
         return Ok(Published::Gone);
     }
+    // Before the site check: a kept link that a site replaced has ended, whatever replaced it.
+    if let Some(keep) = new.keep {
+        let live: Option<(Uuid,)> = sqlx::query_as(
+            "select id from publications where id = $1 and shown_id = $2 and revoked_at is null \
+               and (expires_at is null or expires_at > clock_timestamp()) for update",
+        )
+        .bind(keep)
+        .bind(snapshot.shown_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if live.is_none() {
+            return Ok(Published::Ended);
+        }
+    }
     if new.not_over_site {
         let (site,): (bool,) = sqlx::query_as(
             "select exists (select 1 from publications where shown_id = $1 and revoked_at is null \
@@ -258,20 +277,24 @@ pub async fn publish(db: &PgPool, snapshot: &Snapshot, new: New<'_>) -> sqlx::Re
     let updated: Option<Publication> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "update publications set snapshot_id = $2, name = $3, content_type = $4, size = $5, updated_at = now(), \
              expires_at = coalesce($6, expires_at), site_snapshot = $7 \
-         where shown_id = $1 and revoked_at is null returning {COLUMNS}"
+         where shown_id = $1 and revoked_at is null and ($8::uuid is null or id = $8) returning {COLUMNS}"
     )))
     .bind(snapshot.shown_id)
     .bind(snapshot.id)
     .bind(&snapshot.name)
     .bind(&snapshot.content_type)
     .bind(snapshot.size)
-    .bind(new.expires_at)
+    .bind(new.expires_at.filter(|_| new.keep.is_none()))
     .bind(snapshot.site.then_some(snapshot.id))
+    .bind(new.keep)
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(publication) = updated {
         tx.commit().await?;
         return Ok(Published::Done(Box::new(publication), true));
+    }
+    if new.keep.is_some() {
+        return Ok(Published::Ended);
     }
     let publication = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "insert into publications (id, owner, session_id, shown_id, name, token_hash, sealed_token, snapshot_id, \

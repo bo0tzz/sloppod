@@ -69,6 +69,10 @@ pub fn routes() -> Router<AppState> {
             "/sessions/{id}/shown/{shown}/publish",
             post(crate::publications::publish_api),
         )
+        .route(
+            "/sessions/{id}/shown/{shown}/publish/{publication}",
+            post(crate::publications::republish_api),
+        )
         .route("/publications", get(crate::publications::list_api))
         .route(
             "/publications/{id}",
