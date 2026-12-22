@@ -10684,7 +10684,10 @@ test('publishing from a card picks how long the link lasts, and publishing again
   await expect(dialog.getByTestId('publish-expiry').locator('option[value="never"]')).toHaveCount(0);
   const kept = page.waitForResponse((response) => response.url().endsWith('/publish') && response.request().method() === 'POST');
   await page.getByRole('dialog').getByRole('button', { name: 'Publish again' }).click();
-  const republished: { id: string; expires_at?: string; updated_at: string } = await (await kept).json();
+  const keptResponse = await kept;
+  // It sends the expiry it read again, not none.
+  expect(keptResponse.request().postDataJSON().expires_at).toBe(first!.expires_at);
+  const republished: { id: string; expires_at?: string; updated_at: string } = await keptResponse.json();
   expect(republished.id).toBe(first!.id);
   expect(republished.expires_at).toBe(first!.expires_at);
 
