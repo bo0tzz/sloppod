@@ -313,16 +313,25 @@ mod tests {
         assert!(replace_namespace_grant(&db, id, &more, None).await.unwrap());
         let live = live_grants(&db, id).await.unwrap();
         assert_eq!(live.len(), 1);
-        assert_eq!((live[0].id, &live[0].params["quota"]["pods"]), (grant, &json!("8")));
+        assert_eq!(
+            (live[0].id, &live[0].params["quota"]["pods"]),
+            (grant, &json!("8"))
+        );
         // Another session holds none to change.
         let other = session(&db).await;
-        assert!(!replace_namespace_grant(&db, other, &more, None).await.unwrap());
+        assert!(
+            !replace_namespace_grant(&db, other, &more, None)
+                .await
+                .unwrap()
+        );
         assert!(!purging(&db, id).await.unwrap());
-        sqlx::query("update sessions set deleted_at = now(), purge_started_at = now() where id = $1")
-            .bind(id)
-            .execute(&db)
-            .await
-            .unwrap();
+        sqlx::query(
+            "update sessions set deleted_at = now(), purge_started_at = now() where id = $1",
+        )
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
         assert!(purging(&db, id).await.unwrap());
         assert!(purging(&db, Uuid::now_v7()).await.unwrap());
     }

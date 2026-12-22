@@ -2075,8 +2075,10 @@ mod tests {
     fn a_namespace_grant_follows_its_level_s_rules_as_they_are_and_only_its_scope_revokes_it() {
         let offered = crate::namespaces::Settings {
             cluster_role: "sloppod-namespace".into(),
-            default: crate::namespaces::Quota::from_spec("cpu=2,memory=4Gi,storage=10Gi,pods=10").unwrap(),
-            max: crate::namespaces::Quota::from_spec("cpu=8,memory=16Gi,storage=50Gi,pods=50").unwrap(),
+            default: crate::namespaces::Quota::from_spec("cpu=2,memory=4Gi,storage=10Gi,pods=10")
+                .unwrap(),
+            max: crate::namespaces::Quota::from_spec("cpu=8,memory=16Gi,storage=50Gi,pods=50")
+                .unwrap(),
             default_request: json!({}),
             default_limit: json!({}),
         };
