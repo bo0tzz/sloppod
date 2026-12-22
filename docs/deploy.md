@@ -819,6 +819,8 @@ When the node has no room for a growth (`PodResizePending`, `Deferred` or `Infea
 One that hasn't gone through by the time the session has been idle for a minute is withdrawn, back to the size the pod has, so it doesn't hold room on the node.
 The runtime needs `patch` on `pods/resize`, which the chart grants.
 Only a supervisor that says it reports its memory is given the thresholds, and only its pod is resized: one from before ADR 39 keeps the size it was placed with, the floor.
+Resizing needs Kubernetes with in-place pod resize (generally available from 1.35), nodes on cgroup v2 (the supervisor reads its container's `memory.current`, `memory.stat` and `memory.events`; without them it reports nothing), and a session image as new as the runtime.
+Where any of these is missing, pods placed at the floor never grow: set `session.memoryFloor` to `session.memory` before upgrading, which places every pod at that fixed size, as before.
 
 A sub-session's workspace can start as a **copy** of its parent's volume ([#478](https://github.com/bo0tzz/sloppod/issues/478)).
 `spawn_session`'s `workspace: "copy"` has the child's claim cloned from the parent's (`dataSource: {kind: PersistentVolumeClaim, name: workdir-sloppod-<parent>}`, which the storage class has to support: `CloneVolume` on a CSI driver), at least as big as the one it copies; `"fresh"` gives it a volume of its own.

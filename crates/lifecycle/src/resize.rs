@@ -136,9 +136,14 @@ pub fn decide(
         return Some((Direction::Grow, to));
     }
     if idle_for.is_some_and(|idle| idle >= SHRINK_AFTER) {
+        // The sizes from the floor up to the limit, or the cap for a pod placed above it.
+        let ceiling = limit.min(sizes.cap);
         let mut to = sizes.floor;
-        while to < limit && used >= SHRINK_TO * to as f64 {
-            to = (to + sizes.step).min(sizes.cap);
+        while used >= SHRINK_TO * to as f64 {
+            if to >= ceiling {
+                return None;
+            }
+            to = (to + sizes.step).min(ceiling);
         }
         if to < limit && reading.current + SHRINK_MARGIN <= to {
             return Some((Direction::Shrink, to));
@@ -201,17 +206,21 @@ pub struct Step {
 }
 
 impl Tracker {
-    /// Follows the resize asked for, and decides what to ask next.
+    /// Follows the resize asked for, and decides what to ask next. `idle` is whether the session is idle now, and
+    /// `since_turn` how long ago its last turn ended, which catches a turn between two readings.
     pub fn step(
         &mut self,
         sizes: &Sizes,
         reading: &Memory,
         pod: &PodMemory,
         idle: bool,
+        since_turn: Option<Duration>,
         now: Instant,
     ) -> Step {
         self.idle_since = if idle {
-            Some(self.idle_since.unwrap_or(now))
+            let turn_ended = since_turn.and_then(|since| now.checked_sub(since));
+            let since = self.idle_since.unwrap_or(now);
+            Some(turn_ended.map_or(since, |ended| since.max(ended)))
         } else {
             None
         };
@@ -219,6 +228,22 @@ impl Tracker {
             from: pod.allocated.or(reading.limit).unwrap_or_default(),
             ..Step::default()
         };
+        // A growth outstanding that this link didn't ask for: another replica, or an earlier link, asked for it before
+        // the session's link came here (ADR 38). It's followed from how it stands now, taking what stands as told.
+        if self.asked.is_none()
+            && let (Some(desired), Some(allocated)) = (pod.desired, pod.allocated)
+            && desired > allocated
+        {
+            let stands = pod.resize.as_ref().map(Stands::of);
+            self.asked = Some(Asked {
+                direction: Direction::Grow,
+                from: allocated,
+                to: desired,
+                at: now,
+                stands,
+                told: matches!(stands, Some(Stands::Deferred | Stands::Infeasible)),
+            });
+        }
         if let Some(asked) = &mut self.asked {
             if pod.allocated == Some(asked.to) && pod.resize.is_none() {
                 step.events.push(events::memory_resized(
@@ -347,7 +372,15 @@ pub async fn on_reading(
     };
     let idle = state.hub.busy(session_id).await == Some(false)
         && state.hub.background_tasks(session_id).await == 0;
-    let step = tracker.step(&sizes, &reading, &pod.memory, idle, Instant::now());
+    let since_turn = state.hub.since_last_turn(session_id).await;
+    let step = tracker.step(
+        &sizes,
+        &reading,
+        &pod.memory,
+        idle,
+        since_turn,
+        Instant::now(),
+    );
     for event in step.events {
         state.events.emit(session_id, event);
     }
@@ -593,7 +626,7 @@ mod tests {
         let mut tracker = Tracker::default();
         let now = Instant::now();
         let busy = reading(GI, 800 * MI, GI);
-        let step = tracker.step(&s, &busy, &at(GI), false, now);
+        let step = tracker.step(&s, &busy, &at(GI), false, None, now);
         assert_eq!(step.ask, Some((Direction::Grow, 2 * GI)));
         let (events, notices) = tracker.asked(
             Direction::Grow,
@@ -606,7 +639,14 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert!(notices.is_empty());
         // The watch hasn't caught up: nothing is asked again.
-        let step = tracker.step(&s, &busy, &at(GI), false, now + Duration::from_secs(1));
+        let step = tracker.step(
+            &s,
+            &busy,
+            &at(GI),
+            false,
+            None,
+            now + Duration::from_secs(1),
+        );
         assert_eq!(step.ask, None);
         assert!(step.events.is_empty());
         let deferred = PodMemory {
@@ -614,16 +654,37 @@ mod tests {
             allocated: Some(GI),
             resize: Some(Resize::Deferred("Node didn't have enough capacity".into())),
         };
-        let step = tracker.step(&s, &busy, &deferred, false, now + Duration::from_secs(2));
+        let step = tracker.step(
+            &s,
+            &busy,
+            &deferred,
+            false,
+            None,
+            now + Duration::from_secs(2),
+        );
         assert_eq!(step.events.len(), 1);
         assert_eq!(step.notices.len(), 1);
         assert!(step.notices[0].contains("no room for that now"));
         assert_eq!(step.ask, None);
         // Still deferred: nothing new.
-        let step = tracker.step(&s, &busy, &deferred, false, now + Duration::from_secs(3));
+        let step = tracker.step(
+            &s,
+            &busy,
+            &deferred,
+            false,
+            None,
+            now + Duration::from_secs(3),
+        );
         assert!(step.events.is_empty() && step.notices.is_empty());
         // Done: recorded, and the agent hears it got it.
-        let step = tracker.step(&s, &busy, &at(2 * GI), false, now + Duration::from_secs(4));
+        let step = tracker.step(
+            &s,
+            &busy,
+            &at(2 * GI),
+            false,
+            None,
+            now + Duration::from_secs(4),
+        );
         assert_eq!(step.events.len(), 1);
         assert_eq!(step.notices.len(), 1);
         assert!(step.notices[0].contains("2.0 GiB"));
@@ -644,7 +705,7 @@ mod tests {
             busy.used(),
             now,
         );
-        let step = tracker.step(&s, &busy, &at(2 * GI), false, now);
+        let step = tracker.step(&s, &busy, &at(2 * GI), false, None, now);
         assert_eq!(step.events.len(), 1);
         assert!(step.notices.is_empty());
     }
@@ -667,10 +728,10 @@ mod tests {
         );
         assert_eq!(events.len(), 1);
         assert!(notices[0].contains("can never fit"));
-        assert_eq!(tracker.step(&s, &busy, &at(GI), false, now).ask, None);
+        assert_eq!(tracker.step(&s, &busy, &at(GI), false, None, now).ask, None);
         assert_eq!(
             tracker
-                .step(&s, &busy, &at(GI), false, now + HOLD_AFTER_REFUSAL)
+                .step(&s, &busy, &at(GI), false, None, now + HOLD_AFTER_REFUSAL)
                 .ask,
             Some((Direction::Grow, 2 * GI))
         );
@@ -682,22 +743,25 @@ mod tests {
         let mut tracker = Tracker::default();
         let now = Instant::now();
         let small = reading(4 * GI, 300 * MI, 400 * MI);
-        assert_eq!(tracker.step(&s, &small, &at(4 * GI), true, now).ask, None);
+        assert_eq!(
+            tracker.step(&s, &small, &at(4 * GI), true, None, now).ask,
+            None
+        );
         assert_eq!(
             tracker
-                .step(&s, &small, &at(4 * GI), false, now + SHRINK_AFTER)
+                .step(&s, &small, &at(4 * GI), false, None, now + SHRINK_AFTER)
                 .ask,
             None
         );
         assert_eq!(
             tracker
-                .step(&s, &small, &at(4 * GI), true, now + SHRINK_AFTER)
+                .step(&s, &small, &at(4 * GI), true, None, now + SHRINK_AFTER)
                 .ask,
             None
         );
         assert_eq!(
             tracker
-                .step(&s, &small, &at(4 * GI), true, now + SHRINK_AFTER * 2)
+                .step(&s, &small, &at(4 * GI), true, None, now + SHRINK_AFTER * 2)
                 .ask,
             Some((Direction::Shrink, GI))
         );
@@ -709,7 +773,94 @@ mod tests {
         let mut tracker = Tracker::default();
         let now = Instant::now();
         tracker.asked(Direction::Grow, GI, 2 * GI, &Ok(ResizeAsked::Asked), 0, now);
-        tracker.step(&s, &reading(GI, 0, 0), &at(GI), false, now + CATCH_UP);
+        tracker.step(&s, &reading(GI, 0, 0), &at(GI), false, None, now + CATCH_UP);
         assert!(tracker.asked.is_none());
+    }
+
+    #[test]
+    fn a_pod_above_the_cap_shrinks_no_further_than_use_allows() {
+        let s = sizes();
+        // 2.5 GiB in use: no size up to the cap has it under half, so nothing.
+        assert_eq!(
+            decide(
+                &s,
+                &reading(8 * GI, 2560 * MI, 2560 * MI),
+                &at(8 * GI),
+                IDLE_LONG
+            ),
+            None
+        );
+        // 1.5 GiB: the cap has it under half.
+        assert_eq!(
+            decide(
+                &s,
+                &reading(8 * GI, 1536 * MI, 1536 * MI),
+                &at(8 * GI),
+                IDLE_LONG
+            ),
+            Some((Direction::Shrink, 4 * GI))
+        );
+    }
+
+    #[test]
+    fn a_turn_between_readings_counts_as_activity() {
+        let s = sizes();
+        let mut tracker = Tracker::default();
+        let now = Instant::now();
+        let small = reading(4 * GI, 300 * MI, 400 * MI);
+        tracker.step(&s, &small, &at(4 * GI), true, None, now);
+        // Idle at both readings, but a turn ended a minute ago: idle only since then.
+        let later = now + SHRINK_AFTER;
+        let step = tracker.step(
+            &s,
+            &small,
+            &at(4 * GI),
+            true,
+            Some(Duration::from_secs(60)),
+            later,
+        );
+        assert_eq!(step.ask, None);
+        let step = tracker.step(
+            &s,
+            &small,
+            &at(4 * GI),
+            true,
+            Some(SHRINK_AFTER),
+            later + SHRINK_AFTER - Duration::from_secs(60),
+        );
+        assert_eq!(step.ask, Some((Direction::Shrink, GI)));
+    }
+
+    #[test]
+    fn a_growth_asked_before_the_link_came_here_is_followed() {
+        let s = sizes();
+        let now = Instant::now();
+        let busy = reading(GI, 800 * MI, GI);
+        let asked = PodMemory {
+            desired: Some(2 * GI),
+            allocated: Some(GI),
+            resize: None,
+        };
+        let deferred = PodMemory {
+            resize: Some(Resize::Deferred("no room".into())),
+            ..asked.clone()
+        };
+        // Pending without a word yet: its being deferred is told here.
+        let mut tracker = Tracker::default();
+        assert!(
+            tracker
+                .step(&s, &busy, &asked, false, None, now)
+                .notices
+                .is_empty()
+        );
+        let step = tracker.step(&s, &busy, &deferred, false, None, now);
+        assert_eq!(step.notices.len(), 1);
+        // Deferred already: taken as told, so only its going through is.
+        let mut tracker = Tracker::default();
+        let step = tracker.step(&s, &busy, &deferred, false, None, now);
+        assert!(step.notices.is_empty() && step.events.is_empty());
+        let step = tracker.step(&s, &busy, &at(2 * GI), false, None, now);
+        assert_eq!(step.notices.len(), 1);
+        assert!(step.notices[0].contains("grown"));
     }
 }
