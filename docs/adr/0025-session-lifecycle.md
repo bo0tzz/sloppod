@@ -22,7 +22,7 @@ A session is in one of five states. The first four hold a progressively smaller 
 | **purged** | — | — | — | gone | — |
 
 - **Automatic transitions:**
-  - An active session that's been **idle** (no turn, no open question or permission request, nothing queued) for **4 hours** is parked. Idle time counts from the session's last activity (`active_at`).
+  - An active session that's been **idle** (no turn, no open permission request, nothing queued) for **4 hours** is parked. Idle time counts from the session's last activity (`active_at`).
   - A work session with nothing at stake (its work all pushed, no pull request open, nothing in review or waiting on the user) parks sooner, after **30 minutes** idle (2026-12-08 note).
   - A session that's been **parked for 14 days** is archived.
   - A deleted session is purged after 7 days, as now.
@@ -116,3 +116,5 @@ Open questions:
 2026-12-14: a task running in the background inside the agent's own process holds off a quiet park. A Workflow, or an Agent call with `run_in_background`, runs in Claude Code's process, so the supervisor's count of commands doesn't show it, and parking stopped the pod mid-task: its result never arrived. The hub follows such tasks from the agent's updates (`Background`, for the turn-end judgement), and the quiet park's check (idle parking, parking a clear or settled session, making room, a reviewer's park) and the ones for replacing a quiet pod, restarting its agent or moving it to another provider now count one as busy. That following is a heuristic: a task's end can go unheard, and it's forgotten after two hours. So a task holds a park off only for its first hour; after that the session parks as before, even if the task still runs. Parking by hand isn't held off, nor is a reviewer parked as stuck on a command (ADR 24), which parks whatever runs.
 
 2026-12-22: making room leaves out utility sessions ([ADR 26](0026-runtime-inference.md)): their `active_at` doesn't move with judgements, so one in use looked the longest quiet, and the next judgement woke it again to wait for room itself.
+
+2026-12-22: an open `ask_user` question no longer keeps an idle session from parking (bo0tzz, 2026-12-22). Its answer reaches a parked session as news, which wakes it, so holding the pod for it bought nothing: a session waiting days on its user kept its pod, and every deploy rolled that pod onto the new image, each start telling the agent of the same tools problem again. The agent's own permission requests, which hold its turn, still keep it up. A question still keeps a session from settling or from parking sooner with nothing at stake, as it waits on the user.

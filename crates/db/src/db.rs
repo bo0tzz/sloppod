@@ -1453,14 +1453,13 @@ pub async fn settled_after_news(
     .map(readable_rows)
 }
 
-/// The work sessions, sub-sessions included, idle since `quiet_since` with no question open for the user: what idle
-/// parking (ADR 25) looks at. Whether a turn, the queue, a permission request or a command keeps one up is the hub's
-/// to say as it parks it.
+/// The work sessions, sub-sessions included, idle since `quiet_since`: what idle parking (ADR 25) looks at. An `ask_user`
+/// question open doesn't keep one up, as its answer wakes it. Whether a turn, the queue, the agent's permission request
+/// or a command keeps one up is the hub's to say as it parks it.
 pub async fn idle_since(db: &PgPool, quiet_since: DateTime<Utc>) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select {SESSION_COLUMNS} from sessions where kind = 'work' and phase = 'idle' and deleted_at is null \
-           and active_at <= $1 \
-           and not exists (select 1 from session_questions q where q.session_id = sessions.id)"
+           and active_at <= $1"
     )))
     .bind(quiet_since)
     .fetch_all(db)

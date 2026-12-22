@@ -6932,7 +6932,7 @@ impl Hub {
                 };
             }
             let busy = asks_for_agent(&state.queue)
-                || !state.permissions.is_empty()
+                || agent_blocked(&state)
                 || live.running_commands().is_none_or(|running| running > 0)
                 || state.background.holds_park(Instant::now());
             if quiet && busy {

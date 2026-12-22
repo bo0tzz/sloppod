@@ -1859,6 +1859,39 @@ async fn a_question_from_ask_user_doesnt_keep_the_pod() {
 }
 
 #[tokio::test]
+async fn a_question_from_ask_user_doesnt_keep_the_session_from_parking_and_its_answer_wakes_it() {
+    let h = Harness::ready().await;
+    let woken = Arc::new(std::sync::Mutex::new(0));
+    {
+        let woken = woken.clone();
+        h.hub.set_waker(Arc::new(move |_, _| {
+            let woken = woken.clone();
+            Box::pin(async move {
+                *woken.lock().unwrap() += 1;
+                Ok(())
+            })
+        }));
+    }
+    let questions = json!([{"question": "Which backoff?", "options": [{"label": "Exponential"}, {"label": "Fixed"}]}]);
+    h.hub.ask(h.id, questions).await.unwrap();
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    assert!(h.hub.park_quiet(h.id, || async { Ok(()) }).await.unwrap());
+    assert_eq!(h.phase().await, "parked");
+    assert_eq!(h.hub.open_questions(h.id).await, 1);
+
+    let replay = h.hub.replay(h.id).await.unwrap();
+    let (pid, _, _) = replay.permissions.first().cloned().expect("the question");
+    let answer = json!({"action": "accept", "content": {"question_0": "Exponential"}});
+    h.hub
+        .answer_permission(h.id, pid, Ok(answer), "a test")
+        .await;
+    while *woken.lock().unwrap() == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(h.hub.open_questions(h.id).await, 0);
+}
+
+#[tokio::test]
 async fn a_command_run_in_the_pod_gets_its_own_result() {
     let mut h = Harness::ready().await;
     let run = |input: &str| {

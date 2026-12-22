@@ -2662,14 +2662,13 @@ async fn an_idle_work_session_is_due_for_parking_once_quiet_with_no_question_ope
     db::set_pinned(&db, s, true).await.unwrap();
     assert_eq!(idle(db.clone(), later).await, [s]);
 
-    // A question open for the user keeps it up; its answer would otherwise have to wake it.
+    // A question open for the user doesn't keep it up: its answer wakes it.
     let question = Uuid::now_v7();
     db::save_question(&db, s, question, &json!([]))
         .await
         .unwrap();
-    assert!(idle(db.clone(), later).await.is_empty());
-    db::forget_question(&db, question).await.unwrap();
     assert_eq!(idle(db.clone(), later).await, [s]);
+    db::forget_question(&db, question).await.unwrap();
 
     // Only work sessions that aren't deleted.
     let reviewer = session_of_kind(&db, "dev", SessionKind::Review).await;
