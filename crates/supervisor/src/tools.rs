@@ -367,18 +367,22 @@ pub fn report(
             missing.push(line);
         }
     }
+    let mut parts = Vec::new();
+    if !missing.is_empty() {
+        parts.push(format!(
+            "some of the repository's tools weren't installed, so the session starts without them: {}",
+            missing.join("; ")
+        ));
+    }
+    // mise's error names the tools that failed; the others may have installed, or be lazy and wait for first use.
     if let Some(e) = local_failure {
-        missing.push(format!(
-            "{}: installing them into the session's volume failed: {e}",
+        parts.push(format!(
+            "installing the tools the tool store doesn't take ({}) into the session's volume failed, so some of them \
+             may be missing: {e}",
             local_installs(tools).join(", ")
         ));
     }
-    (!missing.is_empty()).then(|| {
-        format!(
-            "some of the repository's tools weren't installed, so the session starts without them: {}",
-            missing.join("; ")
-        )
-    })
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 /// Where the session keeps the last answer it was given whole, for [`kept`].
@@ -899,8 +903,15 @@ mod tests {
             report(&refused, None, Some("mise install failed: no lock entry")).unwrap(),
             "some of the repository's tools weren't installed, so the session starts without them: \
              github:cli/cli@2.62.0: its lock disagrees with upstream (checksum: the session's lock has sha256:a, \
-             upstream sha256:b); npm:prettier, github:kubevirt/kubevirt@1.10.0: installing them into the session's \
-             volume failed: mise install failed: no lock entry"
+             upstream sha256:b); installing the tools the tool store doesn't take (npm:prettier, \
+             github:kubevirt/kubevirt@1.10.0) into the session's volume failed, so some of them may be missing: \
+             mise install failed: no lock entry"
+        );
+        assert_eq!(
+            report(&refused[4..], None, Some("jq: no lock entry")).unwrap(),
+            "installing the tools the tool store doesn't take (github:kubevirt/kubevirt@1.10.0) into the session's \
+             volume failed, so some of them may be missing: jq: no lock entry",
+            "a failed install alone isn't reported as tools missing"
         );
         assert_eq!(report(&refused[3..], None, None), None);
         assert_eq!(

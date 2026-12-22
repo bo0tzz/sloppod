@@ -1614,7 +1614,7 @@ async fn tools_from_store(
         );
     }
     let mut local_failure = None;
-    if let Some(enabled) = tools::local_enabled_tools(&outcomes) {
+    if tools::local_enabled_tools(&outcomes).is_some() {
         let _ = send(
             sink,
             &FromSupervisor::Status {
@@ -1624,16 +1624,10 @@ async fn tools_from_store(
             },
         )
         .await;
-        if let Err(e) = tools::own_rustup(store, home, &outcomes) {
-            tracing::warn!(
-                error = format!("{e:#}"),
-                "giving the session a rustup of its own"
-            );
-        }
-        let install_env = local_install_env(env, &enabled);
-        if let Err(e) = run_cmd(&install_env, &repo.path, "mise", &["install"]).await {
-            local_failure = Some(format!("{e:#}"));
-        }
+        local_failure = install_not_taken(store, home, env, &repo.path, &outcomes)
+            .await
+            .err()
+            .map(|e| format!("{e:#}"));
     }
     if let Err(e) = run_cmd(env, &repo.path, "mise", &["reshim"]).await {
         tracing::warn!(
@@ -1642,6 +1636,27 @@ async fn tools_from_store(
         );
     }
     tools::report(&outcomes, error.as_deref(), local_failure.as_deref())
+}
+
+/// Installs the tools the store doesn't take ([`tools::local_installs`]) into the session's volume, from the
+/// repository's config at `dir`, with a rustup of the session's own when rust is among them.
+async fn install_not_taken(
+    store: &Path,
+    home: &Path,
+    env: &[(String, String)],
+    dir: &str,
+    outcomes: &[sloppod_protocol::tool_store::ToolOutcome],
+) -> anyhow::Result<()> {
+    let Some(enabled) = tools::local_enabled_tools(outcomes) else {
+        return Ok(());
+    };
+    if let Err(e) = tools::own_rustup(store, home, outcomes) {
+        tracing::warn!(
+            error = format!("{e:#}"),
+            "giving the session a rustup of its own"
+        );
+    }
+    run_cmd(&local_install_env(env, &enabled), dir, "mise", &["install"]).await
 }
 
 /// `env` for installing the repository's tools the store doesn't take into the session's volume: a locked install, as
@@ -3329,6 +3344,10 @@ mod local_tools_tests {
         .chain([
             ("MISE_SHARED_INSTALL_DIRS".to_owned(), String::new()),
             ("MISE_OFFLINE".to_owned(), "1".to_owned()),
+            // CI forces colour, which splits `tool@version` with escapes.
+            ("NO_COLOR".to_owned(), "1".to_owned()),
+            ("CLICOLOR_FORCE".to_owned(), "0".to_owned()),
+            ("MISE_COLOR".to_owned(), "0".to_owned()),
         ])
         .collect();
         let refused = |tool: &str, version: &str, reason| {
@@ -3371,6 +3390,63 @@ mod local_tools_tests {
         let (ok, out) = dry_run("[tools]\nyq = \"4.44.2\"\n");
         assert!(!ok, "{out}");
         assert!(out.contains("not in the lockfile"), "{out}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Rust the store doesn't take installs with a rustup the session owns: rustup writes beside itself as it installs
+    /// (the real one's `updtest` file as it updates its proxies), which the read-only store refuses.
+    #[tokio::test]
+    async fn rust_the_store_doesnt_take_installs_through_the_sessions_own_rustup() {
+        use sloppod_protocol::tool_store::{RUSTUP_BIN, RUSTUP_DIR};
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("local-rust-{}", uuid::Uuid::new_v4()));
+        let (store, home, repo, bin) = (
+            root.join("store"),
+            root.join("home"),
+            root.join("repo"),
+            root.join("bin"),
+        );
+        std::fs::create_dir_all(
+            store
+                .join(RUSTUP_DIR)
+                .join("toolchains/1.90.0-x86_64-unknown-linux-gnu"),
+        )
+        .unwrap();
+        for dir in [&repo, &bin] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let script = |path: &Path, body: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        script(
+            &store.join(RUSTUP_BIN),
+            "touch \"$(dirname \"$(readlink -f \"$0\")\")/updtest\"",
+        );
+        // mise's rust backend runs the rustup in the session's `CARGO_HOME`.
+        script(
+            &bin.join("mise"),
+            "exec \"$CARGO_HOME/bin/rustup\" toolchain install",
+        );
+        let store_bin = store.join(RUSTUP_BIN).parent().unwrap().to_owned();
+        std::fs::set_permissions(&store_bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+        tools::link_rust(&store, &home).unwrap();
+        let mut env = tools::env(&home);
+        env.push(("PATH".into(), format!("{}:/usr/bin:/bin", bin.display())));
+
+        let not_taken = [ToolOutcome::refused(
+            "rust",
+            Some("1.90.0"),
+            Refusal::Unsupported,
+            "it has tool options",
+        )];
+        let installed =
+            install_not_taken(&store, &home, &env, &repo.display().to_string(), &not_taken).await;
+        std::fs::set_permissions(&store_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        installed.unwrap();
+        assert!(tools::cargo_home(&home).join("bin/updtest").exists());
+        assert!(!store_bin.join("updtest").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
