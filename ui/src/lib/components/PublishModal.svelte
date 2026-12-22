@@ -8,10 +8,11 @@
 
   /**
    * Confirms publishing a shown file from its card, with how long the link lasts, as approving a publish proposal does.
-   * Publishing again keeps the link's expiry unless another is picked, by sending it as it is: the runtime can't take one
-   * away. Closes with the expiry to send (none for never), or nothing when cancelled.
+   * Publishing again keeps the link's expiry unless another is picked: the runtime leaves it as it is when none is sent,
+   * and can't take one away. Closes with the expiry to send (none for never), or the publication to keep as it is, or
+   * nothing when cancelled.
    */
-  let { publication, onClose }: { publication: Publication | null; onClose: (result?: { expiresAt?: string }) => void } = $props();
+  let { publication, onClose }: { publication: Publication | null; onClose: (result?: { expiresAt?: string; keep?: Publication }) => void } = $props();
 
   const again = $derived(publication !== null);
   const current = $derived(expiryText(publication?.expires_at, clock.now));
@@ -20,7 +21,8 @@
   const choices = $derived(PUBLISH_FOR.filter((c) => !again || c.value !== 'never'));
 
   function confirm() {
-    onClose({ expiresAt: choice === 'keep' ? publication?.expires_at : publishExpiry(choice) });
+    if (choice === 'keep') onClose({ keep: publication! });
+    else onClose({ expiresAt: publishExpiry(choice) });
   }
 </script>
 

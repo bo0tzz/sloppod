@@ -56,15 +56,25 @@
     if (!file) return;
     const confirmed = await modalManager.show(PublishModal, { publication });
     if (!confirmed) return;
-    // Kept, the expiry is sent as it is, so a link that ended meanwhile is refused rather than made again for good.
-    if (confirmed.expiresAt && Date.parse(confirmed.expiresAt) <= Date.now()) {
-      publishError = 'Its link expired meanwhile: publish it again to pick how long a new one lasts.';
+    const ended = 'Its link ended meanwhile: publish it again to pick how long a new one lasts.';
+    // Kept, no expiry is sent, so the runtime keeps whatever the link has now. Had the link ended, that would make a new
+    // one that never expires, which the owner didn't pick: it's revoked at once, before its link is shown anywhere.
+    const kept = confirmed.keep;
+    if (kept && !isLive(kept)) {
+      publishError = ended;
       return;
     }
     publishing = true;
     publishError = null;
     try {
-      publishedHere = await api.publishShown(file.session_id, file.id, confirmed.expiresAt);
+      const published = await api.publishShown(file.session_id, file.id, confirmed.expiresAt);
+      if (kept && published.id !== kept.id) {
+        await api.revokePublication(published.id);
+        publishedHere = null;
+        publishError = ended;
+      } else {
+        publishedHere = published;
+      }
     } catch (error) {
       publishError = error instanceof Error ? error.message : String(error);
     } finally {
