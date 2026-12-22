@@ -111,7 +111,7 @@ impl Setup {
 
     /// The payload `propose` files for a shown file.
     async fn payload(&self, shown: Uuid) -> Value {
-        let snapshot = self
+        let (snapshot, _) = self
             .publications
             .freeze(&self.shown, &self.session, shown)
             .await
@@ -143,7 +143,10 @@ impl Setup {
     }
 
     async fn get(&self, token: &str, name: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
-        let response = self.publications.serve(token, name).await;
+        let response = self
+            .publications
+            .serve(token, name, Some("sloppod.example"))
+            .await;
         let status = response.status();
         let headers = response.headers().clone();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -433,7 +436,7 @@ async fn publishing_again_after_expiry_makes_a_new_link(pool: PgPool) {
 async fn the_quota_caps_snapshots(pool: PgPool) {
     let s = setup(pool, 10).await;
     let shown = s.show("a.txt", b"12345678", 1).await;
-    let first = s
+    let (first, _) = s
         .publications
         .freeze(&s.shown, &s.session, shown)
         .await
@@ -593,7 +596,7 @@ async fn a_parked_sessions_file_is_frozen_from_its_copy(pool: PgPool) {
     let s = setup(pool, 1 << 30).await;
     let shown = s.show("a.txt", b"kept", 1).await;
     s.pods.down.store(true, Ordering::SeqCst);
-    let snapshot = s
+    let (snapshot, _) = s
         .publications
         .freeze(&s.shown, &s.session, shown)
         .await
@@ -628,4 +631,154 @@ fn the_rate_is_limited_per_client() {
     }
     assert!(!within_rate(&client));
     assert!(within_rate(&format!("other-{}", Uuid::new_v4())));
+}
+
+/// A page's policy at its link, requested on `host`.
+async fn policy(
+    publications: &Publications,
+    token: &str,
+    name: &str,
+    host: Option<&str>,
+) -> String {
+    let response = publications.serve(token, name, host).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    response.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// On a publish host of its own, a page's inline scripts run, still in an opaque origin and with no requests. Requested
+/// on any other host (the UI's may route `/public/` too), or with no such host, they don't.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn scripts_run_only_on_a_publish_host_of_its_own(pool: PgPool) {
+    let s = setup(pool, 1 << 20).await;
+    let shown = s
+        .show("tool.html", b"<script>document.title = 'ran'</script>", 1)
+        .await;
+    let payload = s.payload(shown).await;
+    s.approve(&payload).await;
+    let publication = records::live_of_shown(&s.pool, shown)
+        .await
+        .unwrap()
+        .unwrap();
+    let (token, name) = s.link_of(&publication);
+
+    let scripted = s
+        .publications
+        .clone()
+        .with_scripts_on(Some("publish.example".into()));
+    assert_eq!(
+        policy(&scripted, &token, &name, Some("publish.example")).await,
+        SCRIPTED_CSP
+    );
+    assert_eq!(
+        policy(&scripted, &token, &name, Some("sloppod.example")).await,
+        CSP
+    );
+    assert_eq!(policy(&scripted, &token, &name, None).await, CSP);
+    assert_eq!(
+        policy(&s.publications, &token, &name, Some("publish.example")).await,
+        CSP
+    );
+
+    for directive in [
+        "sandbox allow-scripts",
+        "script-src 'unsafe-inline'",
+        "default-src 'none'",
+        "webrtc 'block'",
+    ] {
+        assert!(SCRIPTED_CSP.contains(directive), "{directive}");
+    }
+    assert!(!SCRIPTED_CSP.contains("allow-same-origin"));
+    assert!(!CSP.contains("script-src") && !CSP.contains("allow-scripts"));
+}
+
+/// Scripts run on `SLOPPOD_PUBLISH_URL`'s host only when it isn't the UI's: `SLOPPOD_PUBLIC_URL`'s or an allowed
+/// origin's, on any port, since cookies don't keep ports apart.
+#[test]
+fn the_publish_host_runs_scripts_only_apart_from_the_ui() {
+    let none: [&str; 0] = [];
+    assert_eq!(
+        publish_host("https://Publish.Example", ["https://sloppod.example"]).as_deref(),
+        Some("publish.example")
+    );
+    assert_eq!(
+        publish_host("https://publish.example", none).as_deref(),
+        Some("publish.example")
+    );
+    assert_eq!(
+        publish_host("https://sloppod.example", ["https://sloppod.example"]),
+        None
+    );
+    assert_eq!(
+        publish_host("https://sloppod.example:8443", ["https://sloppod.example"]),
+        None
+    );
+    assert_eq!(
+        publish_host(
+            "https://ui.example",
+            ["https://sloppod.example", "https://ui.example"]
+        ),
+        None
+    );
+
+    let host = |h: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_str(h).unwrap());
+        request_host(&headers, &Uri::from_static("/public/t/n"))
+    };
+    assert_eq!(
+        host("Publish.Example:443").as_deref(),
+        Some("publish.example")
+    );
+    assert_eq!(host("publish.example").as_deref(), Some("publish.example"));
+    assert_eq!(
+        request_host(
+            &HeaderMap::new(),
+            &Uri::from_static("https://publish.example/public/t/n")
+        )
+        .as_deref(),
+        Some("publish.example")
+    );
+}
+
+/// A page with a `<script>` proposed where published pages run none: the agent's answer and the owner's note say so.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_script_that_wont_run_is_told(pool: PgPool) {
+    let s = setup(pool, 1 << 20).await;
+    let page = s
+        .show("chart.html", b"<h1>chart</h1><SCRIPT src=x></SCRIPT>", 1)
+        .await;
+    let plain = s.show("plain.html", b"<h1>no scripts</h1>", 1).await;
+    let text = s.show("notes.txt", b"<script> in prose", 1).await;
+    let lookalike = s
+        .show("words.html", b"<p>a <scripture> reading, <scripts></p>", 1)
+        .await;
+    let s = &s;
+    let frozen = |id| async move {
+        s.publications
+            .freeze(&s.shown, &s.session, id)
+            .await
+            .unwrap()
+            .1
+    };
+    assert!(frozen(page).await);
+    assert!(!frozen(plain).await);
+    assert!(!frozen(text).await, "only HTML and SVG run scripts");
+    assert!(!frozen(lookalike).await, "a tag only named like one");
+
+    let id = Uuid::now_v7();
+    assert!(proposed(id, false, true).contains("seems to have a `<script>`, which won't run"));
+    assert!(!proposed(id, false, false).contains("<script>"));
+    let kind = Publish::new(s.publications.clone());
+    let note = kind
+        .proposed_note(&json!({"update": false, "scripts_off": true}))
+        .unwrap();
+    assert!(
+        note.contains("seems to have a `<script>`, which won't run"),
+        "{note}"
+    );
+    let note = kind.proposed_note(&json!({"update": false})).unwrap();
+    assert!(!note.contains("<script>"), "{note}");
 }
