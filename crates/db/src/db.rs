@@ -4383,14 +4383,16 @@ pub async fn running_round_edited(db: &PgPool, proposal: Uuid) -> sqlx::Result<b
 }
 
 /// Sessions that could be parked to make room for a pod the cluster can't place (`room::check`): up and idle, quiet
-/// since before `quiet_since`, not deleted; each with whether it's a review session with nothing to review.
+/// since before `quiet_since`, not deleted, and not a utility session (ADR 26): judgements don't move its `active_at`,
+/// so it would always look the longest quiet, and the next judgement would wake it to wait for room itself. Each with
+/// whether it's a review session with nothing to review.
 pub async fn room_candidates(
     db: &PgPool,
     quiet_since: DateTime<Utc>,
 ) -> sqlx::Result<Vec<(SessionRow, bool)>> {
     let rows: Vec<SessionRow> = sqlx::query_as(AssertSqlSafe(format!(
         "select {SESSION_COLUMNS} from sessions where deleted_at is null and phase = 'idle' and active_at < $1 \
-         order by active_at"
+         and kind <> 'utility' order by active_at"
     )))
     .bind(quiet_since)
     .fetch_all(db)

@@ -555,6 +555,12 @@ pub async fn place(state: &AppState, session: &db::SessionRow, why: &str) -> any
     if !apply_egress(state, session.id).await? {
         anyhow::bail!("session {id} stopped acting while it was being placed");
     }
+    // A utility session (ADR 26) only runs one-shot judgements, so it gets a pod of its own size.
+    let memory = if session.kind == sloppod_protocol::api::SessionKind::Utility {
+        state.config.utility_memory.clone()
+    } else {
+        state.config.session_memory.clone()
+    };
     // Its policy is back, so it isn't released any more (#455).
     db::set_released(&state.db, session.id, false).await?;
     // Running again, it can change its workspace, so the report taken as its pod last stopped no longer stands for it
@@ -581,16 +587,14 @@ pub async fn place(state: &AppState, session: &db::SessionRow, why: &str) -> any
             ]
             .into_iter()
             .chain(
-                state
-                    .config
-                    .session_memory
+                memory
                     .as_deref()
                     .and_then(crate::placement::build_jobs)
                     .map(|jobs| ("CARGO_BUILD_JOBS".into(), jobs.to_string())),
             )
             .collect(),
             cpu: state.config.session_cpu.clone(),
-            memory: state.config.session_memory.clone(),
+            memory,
             storage_size: storage_size(state, session, copy).await,
             storage_class: state.config.session_storage_class.clone(),
             clone_from: copy.map(|parent| parent.to_string()),
