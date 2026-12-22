@@ -10393,7 +10393,31 @@ test('says when what Kubernetes access is offered could not be read, and reads i
   await expect(page.getByRole('option', { name: 'kube', exact: true })).toBeVisible();
 });
 
+/** Stands in for the clipboard: records what's written to `window.copied`, and refuses while `window.refuseClipboard`. */
+async function stubClipboard(page: Page, refuse = false) {
+  await page.addInitScript((refuse) => {
+    const w = window as unknown as { copied: string[]; refuseClipboard: boolean };
+    w.copied = [];
+    w.refuseClipboard = refuse;
+    const refused = () => new DOMException('Denied', 'NotAllowedError');
+    const clipboard = {
+      write: async (items: ClipboardItem[]) => {
+        if (w.refuseClipboard) throw refused();
+        w.copied.push(await (await items[0].getType('text/plain')).text());
+      },
+      writeText: async (text: string) => {
+        if (w.refuseClipboard) throw refused();
+        w.copied.push(text);
+      },
+    };
+    Object.defineProperty(navigator, 'clipboard', { value: clipboard, configurable: true });
+  }, refuse);
+}
+const copiedTexts = (page: Page) => page.evaluate(() => (window as unknown as { copied: string[] }).copied);
+const PUBLIC_LINK = /^http:\/\/[^/]+\/public\/[0-9a-f]+\/notes\.txt$/;
+
 test('the agent proposes publishing a file: the review shows the frozen snapshot, and approving gives a public link', async ({ page }) => {
+  await stubClipboard(page);
   await page.setViewportSize({ width: 1400, height: 900 });
   const id = await createSession(page, 'Publish: out/report.html');
   const card = page.getByTestId('proposal-card');
@@ -10413,6 +10437,12 @@ test('the agent proposes publishing a file: the review shows the frozen snapshot
   await expect(detail.getByTestId('proposal-publish-previous')).toHaveCount(0);
   await detail.getByTestId('proposal-publish-expiry').selectOption('7');
   await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  // It stays on what it published, whose link went to the clipboard with the click on Publish.
+  await expect(detail.getByTestId('published-link-status')).toHaveText('Published: link copied to your clipboard');
+  const link = await detail.getByTestId('published-link-url').textContent();
+  expect(link).toMatch(/^http:\/\/[^/]+\/public\/[0-9a-f]+\/report\.html$/);
+  expect(await copiedTexts(page)).toEqual([link]);
+  await page.keyboard.press('Escape');
   await expect(detail).toBeHidden();
   await expect(page.getByTestId('system-notice')).toContainText('is published at a public link');
 
@@ -10429,17 +10459,23 @@ test('the agent proposes publishing a file: the review shows the frozen snapshot
   await expect(shownCard.getByTestId('shown-publish')).toHaveText('Publish again');
 });
 
-test('the owner publishes a shown file from its card, and revokes it in Settings', async ({ page, context }) => {
-  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+test('the owner publishes a shown file from its card, which copies its link, and revokes it in Settings', async ({ page }) => {
+  await stubClipboard(page);
   const id = await createSession(page, 'Show: out/notes.txt');
   const card = page.getByTestId('shown-card');
   await expect(card.getByTestId('shown-copy-link')).toHaveCount(0);
   await card.getByTestId('shown-publish').click();
   await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
-  await expect(card.getByTestId('shown-copy-link')).toBeVisible();
+  await expect(card.getByTestId('published-link-status')).toHaveText('Published: link copied to your clipboard');
+  await expect(card.getByTestId('published-link-url')).toHaveText(PUBLIC_LINK);
+  expect(await copiedTexts(page)).toHaveLength(1);
+  expect((await copiedTexts(page))[0]).toMatch(PUBLIC_LINK);
+  // Once fetched again, the card offers its link to copy.
+  await page.reload();
   await card.getByTestId('shown-copy-link').click();
   await expect(card.getByTestId('shown-copy-link')).toHaveText('Copied');
-  expect(await page.evaluate(() => navigator.clipboard.readText())).toMatch(/^http:\/\/[^/]+\/public\/[0-9a-f]+\/notes\.txt$/);
+  expect(await copiedTexts(page)).toHaveLength(1);
+  expect((await copiedTexts(page))[0]).toMatch(PUBLIC_LINK);
 
   await page.goto('/settings#sessions');
   const row = page.getByTestId('publication').filter({ hasText: 'notes.txt' });
@@ -10449,6 +10485,46 @@ test('the owner publishes a shown file from its card, and revokes it in Settings
   await expect(row).toHaveCount(0);
   const shown: { publication?: unknown }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
   expect(shown[0].publication).toBeUndefined();
+});
+
+test("publishing when the browser refuses the clipboard says so, and offers the link to copy by hand", async ({ page }) => {
+  await stubClipboard(page, true);
+  await createSession(page, 'Show: out/notes.txt');
+  const card = page.getByTestId('shown-card');
+  await card.getByTestId('shown-publish').click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  const status = card.getByTestId('published-link-status');
+  await expect(status).toHaveText("Published. Couldn't copy automatically:");
+  await expect(card.getByTestId('published-link-url')).toHaveText(PUBLIC_LINK);
+  expect(await copiedTexts(page)).toEqual([]);
+  // Refused again, it still says so.
+  await card.getByTestId('published-link-copy').click();
+  await expect(status).toHaveText("Published. Couldn't copy automatically:");
+  // A click of its own, once the browser lets it.
+  await page.evaluate(() => ((window as unknown as { refuseClipboard: boolean }).refuseClipboard = false));
+  await card.getByTestId('published-link-copy').click();
+  await expect(status).toHaveText('Published: link copied to your clipboard');
+  expect(await copiedTexts(page)).toEqual([await card.getByTestId('published-link-url').textContent()]);
+});
+
+test('with "Copy the link when I publish" off, publishing copies nothing and offers the link to copy', async ({ page }) => {
+  await stubClipboard(page);
+  await page.goto('/settings#sessions');
+  const setting = page.getByTestId('publish-copy-setting');
+  await expect(setting).toBeChecked();
+  await setting.uncheck();
+  await page.reload();
+  await expect(page.getByTestId('publish-copy-setting')).not.toBeChecked();
+
+  await createSession(page, 'Show: out/notes.txt');
+  const card = page.getByTestId('shown-card');
+  await card.getByTestId('shown-publish').click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(card.getByTestId('published-link-status')).toHaveText('Published:');
+  expect(await copiedTexts(page)).toEqual([]);
+  await card.getByTestId('published-link-copy').click();
+  await expect(card.getByTestId('published-link-status')).toHaveText('Published: link copied to your clipboard');
+  expect(await copiedTexts(page)).toHaveLength(1);
 });
 
 test('a credential its provider refused needs the owner on the dashboard, and replacing its secret in Settings mends it', async ({ page }) => {

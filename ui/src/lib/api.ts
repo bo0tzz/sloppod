@@ -794,6 +794,8 @@ export type Proposal = {
     failed?: { title: string; error: string }[];
     /** `sloppod.repo.act_as_owner`: whose token it ended up acting with. */
     login?: string;
+    /** `sloppod.shown.publish`: the publication it made; its link isn't here, since results are kept in the clear. */
+    publication?: string;
   };
   error?: string;
   reason?: string;

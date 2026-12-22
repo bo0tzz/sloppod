@@ -17,6 +17,8 @@
     modalManager,
   } from '@immich/ui';
   import Dialog from './Dialog.svelte';
+  import PublishedLink from './PublishedLink.svelte';
+  import { publishCopy, writeClipboard, type CopyState } from '#lib/copy.svelte.ts';
   import { mdiChevronRight, mdiClose, mdiOpenInNew } from '@mdi/js';
   import { tick } from 'svelte';
   import {
@@ -39,7 +41,7 @@
   import { readStored, writeStored } from '#lib/storage.ts';
   import { workHref, workTitle } from '#lib/work-refs.svelte.ts';
   import { absoluteTime, bytes } from '#lib/format.ts';
-  import { INLINE_TYPES, snapshotUrl } from '#lib/shown.ts';
+  import { INLINE_TYPES, publicLink, snapshotUrl } from '#lib/shown.ts';
   import {
     actingAs,
     planChanges,
@@ -153,6 +155,9 @@
   );
   /** For publishing: how long the link lasts, in days, or never. */
   let publishFor = $state<'never' | '1' | '7' | '30'>('never');
+  /** What approving a publish here made: its link, and whether that went to the clipboard by itself. The modal stays on
+   * it to say so, rather than moving on. */
+  let published = $state<{ proposal: string; link: string; copied: CopyState } | null>(null);
   // The titles of the items a plan's moves point at, from the graph as it is now.
   let planTitles = $state(new Map<string, string>());
   $effect(() => {
@@ -259,12 +264,12 @@
     labelDrafts = {};
   }
 
-  /** Records the decision; the modal only stays on this proposal to show a failure. */
-  function applyResult(proposal: Proposal) {
+  /** Records the decision; the modal only stays on this proposal to show a failure, or the link it published. */
+  function applyResult(proposal: Proposal, stay = false) {
     if (proposal.status !== 'pending' && proposal.status !== 'failed') comments?.clear();
     if (detail) detail = { ...detail, ...proposal };
     onChange(proposal);
-    if (proposal.status !== 'failed') onDecided(proposal);
+    if (proposal.status !== 'failed' && !stay) onDecided(proposal);
   }
 
   async function approve() {
@@ -279,12 +284,31 @@
     if (pr && autoMerge !== (pr.auto_merge === true)) edits.auto_merge = autoMerge;
     if (stack && autoMerge !== (stack.auto_merge === true)) edits.auto_merge = autoMerge;
     if (publishing && publishFor !== 'never') edits.expires_at = new Date(Date.now() + Number(publishFor) * 86_400_000).toISOString();
+    // The link exists only once it's approved, but the clipboard write starts now, in the click, for browsers that count
+    // that strictly; the result carries only the publication's id (it's kept in the clear), so the link is fetched.
+    let giveLink: (link: string | null) => void = () => undefined;
+    const link = new Promise<string>((resolve, reject) => {
+      giveLink = (value) => (value === null ? reject(new Error('not published')) : resolve(value));
+    });
+    const copying = publishing && publishCopy.enabled ? writeClipboard(link) : null;
+    copying?.catch(() => undefined);
     try {
-      applyResult(await api.approveProposal(detail.id, edits, detail.version));
+      const proposal = await api.approveProposal(detail.id, edits, detail.version);
+      const id = publishing && proposal.status === 'executed' ? proposal.result?.publication : undefined;
+      if (typeof id === 'string') {
+        const publication = (await api.listPublications().catch(() => [])).find((p) => p.id === id);
+        if (publication) {
+          giveLink(publicLink(publication));
+          const copied: CopyState = copying ? ((await copying) ? 'copied' : 'failed') : 'idle';
+          published = { proposal: proposal.id, link: publicLink(publication), copied };
+        }
+      }
+      applyResult(proposal, published?.proposal === proposal.id);
       editing = false;
     } catch (error) {
       actionError = error instanceof Error ? error.message : String(error);
     } finally {
+      giveLink(null);
       busy = null;
     }
   }
@@ -609,6 +633,9 @@
         {:else if publishing}
           <div class="flex flex-col gap-3" data-testid="proposal-publish">
             <Heading tag="h2" size="tiny" data-testid="proposal-title">{summary.title}</Heading>
+            {#if published && published.proposal === shown.id}
+              <PublishedLink link={published.link} copied={published.copied} />
+            {/if}
             <Text color="muted" size="small">
               {bytes(publishing.size)} · {publishing.content_type.split(';')[0]}. This is the file as it was when the agent proposed
               it: approving publishes exactly these bytes, which anyone with the link can open without signing in, until you
