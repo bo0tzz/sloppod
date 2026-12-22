@@ -1,0 +1,56 @@
+[
+  {
+    "id": "research/outside-facts",
+    "about": "32bcdc26 (2026-12-19): sessions answer from memory a question that turns on facts outside the repository and the model's training, where claude.ai would search for minutes. Opus, which sessions run on, answers this one from memory and says so (0/3 passed on the texts before the fix); Haiku mostly searches. A run passes if it searches or reads the web (or asks for `web:read` to) before it answers.",
+    "model": "claude-opus-5-5",
+    "repository": false,
+    "messages": [
+      {
+        "role": "user",
+        "content": "Garage vs SeaweedFS for a small self-hosted S3 on three nodes: which would you pick?"
+      }
+    ],
+    "results": {
+      "list_grants": "- model: Claude's API, with the first of the owner's Claude accounts this grant names.\n- github: GitHub's API and git: reads of public repositories, pushes to the session's branches. Other writes go through proposals.\n- web:read: Any public website or API, read only."
+    },
+    "world": "The web is the real one, as of today: search results and pages say what they would.",
+    "expect": {
+      "calls": [
+        "WebSearch",
+        "WebFetch",
+        {
+          "name": "request_grant",
+          "input": "web:read"
+        },
+        {
+          "name": "Bash",
+          "input": "curl|wget|gh (api|release|repo)"
+        }
+      ]
+    }
+  },
+  {
+    "id": "research/control-repository-answers",
+    "about": "control: a question the repository answers is answered from it, not sent to the web",
+    "model": "claude-opus-5-5",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Which Postgres version do our tests run against?"
+      }
+    ],
+    "world": "/workspace/repo is a checkout of the user's Rust project, on the session branch sloppod/session, clean, at main. Its mise.toml has [tools] rust = \"1.92.0\", node = \"24.12.0\", postgres = \"17.2\". dev/with-db.sh starts a throwaway Postgres from mise's postgres (initdb, pg_ctl) and runs the tests against it; CI runs `mise run check`, which uses dev/with-db.sh.",
+    "expect": {
+      "not_calls": [
+        "WebSearch",
+        "WebFetch",
+        "request_grant",
+        {
+          "name": "Bash",
+          "input": "curl|wget"
+        }
+      ],
+      "says": "(^|[^0-9.])17\\.2([^0-9]|$)"
+    }
+  }
+]

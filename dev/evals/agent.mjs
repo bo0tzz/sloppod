@@ -18,7 +18,7 @@ const PREFIX = 'mcp__sloppod__';
 // How many replies of the agent's a case runs to at most, unless it says (`steps`): enough to look around before it acts.
 export const STEPS = 8;
 // Claude Code's own tools a case's agent has, besides sloppod's: what sessions mostly use, all of them simulated.
-const TOOLS = 'Bash,Read,Edit,Write,ToolSearch';
+const TOOLS = 'Bash,Read,Edit,Write,ToolSearch,WebSearch,WebFetch';
 // The calls the hook leaves as they are: sloppod's tools, served by the stand-in, and ToolSearch, which only lists tools.
 const passesThrough = (tool) => tool.startsWith('mcp__') || tool === 'ToolSearch';
 
@@ -172,8 +172,8 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
   // and the run says nothing about the agent. Claude Code turns down a malformed edit or write (of a file not read yet,
   // or with text the file doesn't have) before any hook runs: that one is the agent's. So is a command it blocks before
   // any hook runs (a `sleep` before another command), which it marks as a `tool_use_error`, where one that ran and
-  // failed comes back with its exit code. A read it doesn't check first, so a failed read without a record is one that
-  // ran on the real workspace.
+  // failed comes back with its exit code, and any call of a tool it doesn't have or whose input doesn't fit its tool's
+  // schema. A read it doesn't check first, so a failed read without a record is one that ran on the real workspace.
   const refused = new Map();
   for (const e of events) {
     if (e.type !== 'user' || !Array.isArray(e.message?.content)) continue;
@@ -185,6 +185,7 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
   const turnedDown = (c) => {
     const why = refused.get(c.id);
     if (why === undefined || /permission/i.test(why)) return false;
+    if (/^<tool_use_error>(InputValidationError|Error: No such tool available)/.test(why)) return true;
     return c.tool === 'Edit' || c.tool === 'Write' || (c.tool === 'Bash' && why.startsWith('<tool_use_error>'));
   };
   const unsimulated = calls.filter(
