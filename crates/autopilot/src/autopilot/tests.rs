@@ -96,6 +96,7 @@ fn start(run: &Run) -> RunStart {
     RunStart {
         id: run.id,
         excluded_paths: default_excluded_paths(),
+        auto_approve: run.auto_approve,
     }
 }
 
@@ -325,12 +326,155 @@ async fn a_run_approves_its_sessions_pull_requests_and_stacks_short_of_the_paths
     );
 }
 
+async fn not_approving(db: &PgPool, run: &Run) -> Run {
+    sqlx::query("update autopilot_runs set auto_approve = false where id = $1")
+        .bind(run.id)
+        .execute(db)
+        .await
+        .unwrap();
+    reread(db, run).await
+}
+
+async fn approved(db: &PgPool, session: Uuid) -> bool {
+    let mut covered = Vec::new();
+    for kind in ["github.pr.create", "github.stack.create"] {
+        covered.push(
+            db::matching_standing_approval(db, "dev", kind, Some("a/b"), session)
+                .await
+                .unwrap()
+                .is_some(),
+        );
+    }
+    assert!(covered[0] == covered[1], "{covered:?}");
+    covered[0]
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_run_that_does_not_approve_leaves_its_sessions_pull_requests_to_the_owner(db: PgPool) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let run = not_approving(&db, &new_run(&db, graph, false).await).await;
+    assert!(!run.auto_approve);
+    let id = session(&db, "starting").await;
+    adopt(&db, "dev", id, &start(&run), None).await.unwrap();
+    // Held to the run all the same, with nothing to approve what it proposes: a reviewed pull request stays pending.
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<Uuid>>("select autopilot_run from sessions where id = $1")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        Some(run.id)
+    );
+    assert!(!approved(&db, id).await);
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_session_woken_by_a_later_run_follows_that_runs_approval(db: PgPool) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let earlier = new_run(&db, graph, true).await;
+    let id = session(&db, "parked").await;
+    adopt(&db, "dev", id, &start(&earlier), None).await.unwrap();
+    assert!(approved(&db, id).await);
+    // The owner's own approval of the session isn't the run's to take back.
+    let own = db::insert_standing_approval(
+        &db,
+        db::NewStandingApproval {
+            owner: "dev",
+            kind: "github.issue.create",
+            target: None,
+            session_id: Some(id),
+            edits: &json!({}),
+            expires_at: None,
+            excluded_paths: &[],
+            by_autopilot: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let off = not_approving(&db, &new_run(&db, graph, true).await).await;
+    follow_run(&db, "dev", id, &start(&off)).await.unwrap();
+    assert!(!approved(&db, id).await);
+    assert_eq!(
+        db::matching_standing_approval(&db, "dev", "github.issue.create", None, id)
+            .await
+            .unwrap()
+            .map(|a| a.id),
+        Some(own.id)
+    );
+
+    // A run that approves gives it one again, once.
+    let on = new_run(&db, graph, false).await;
+    follow_run(&db, "dev", id, &start(&on)).await.unwrap();
+    follow_run(&db, "dev", id, &start(&on)).await.unwrap();
+    assert!(approved(&db, id).await);
+    let live: i64 = sqlx::query_scalar(
+        "select count(*) from standing_approvals where session_id = $1 and by_autopilot and revoked_at is null",
+    )
+    .bind(id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(live, 2);
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn an_aimed_run_that_does_not_approve_is_not_stuck_while_its_pull_request_waits_for_the_owner(
+    db: PgPool,
+) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let blocker = item(&db, graph, "blocker", true).await;
+    let target = item(&db, graph, "target", true).await;
+    work::add_block(&db, DEV, blocker, target, None)
+        .await
+        .unwrap();
+    let run = not_approving(&db, &aimed_run(&db, graph, target).await).await;
+    // Its session on `blocker` proposed a pull request, which passed review and waits for the owner; the session
+    // finished and was parked, leaving the item.
+    let id = session(&db, "parked").await;
+    adopt(&db, "dev", id, &start(&run), Some(blocker))
+        .await
+        .unwrap();
+    let proposal = Uuid::now_v7();
+    sqlx::query(
+        "insert into proposals (id, session_id, kind, status, payload) \
+         values ($1, $2, 'github.pr.create', 'pending', '{\"repo\": \"a/b\"}')",
+    )
+    .bind(proposal)
+    .bind(id)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(!approved(&db, id).await);
+    let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
+    let at = |hours: i64| now + Duration::hours(hours);
+    // `blocker` was started by the run, so the target waits on the owner: still, the pending proposal moves it.
+    assert!(matches!(pick(&db, &run).await.unwrap(), Pick::Nothing));
+    assert!(moving(&db, &run).await.unwrap());
+    assert!(!nothing_ready(&db, &run, at(0)).await.unwrap().1);
+    assert!(!nothing_ready(&db, &run, at(13)).await.unwrap().1);
+    assert!(reread(&db, &run).await.stuck_since.is_none());
+
+    // Once the owner approves it and it opens, the open pull request moves it as well.
+    sqlx::query(
+        "update proposals set status = 'executed', result = '{\"number\": 7}' where id = $1",
+    )
+    .bind(proposal)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(moving(&db, &run).await.unwrap());
+    assert!(!nothing_ready(&db, &run, at(26)).await.unwrap().1);
+    assert!(reread(&db, &run).await.stuck_since.is_none());
+}
+
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
 async fn settings_default_until_set_and_only_for_the_owners_graphs(db: PgPool) {
     let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
     let defaults = settings(&db, "dev", graph).await.unwrap().unwrap();
     assert_eq!(defaults.slots, 2);
     assert_eq!(defaults.excluded_paths, ["docs/adr/"]);
+    assert!(defaults.auto_approve);
     assert!(defaults.account.is_none());
     assert!(settings(&db, "eve", graph).await.unwrap().is_none());
     // One run per graph at a time.
@@ -490,11 +634,18 @@ fn the_first_message_says_nobody_is_there() {
         waits_until: None,
         waits_only_until: None,
     };
-    let text = first_message(&item, "sloppod", &default_excluded_paths());
+    let text = first_message(&item, "sloppod", true, &default_excluded_paths());
     assert!(text.starts_with("Work on \"Fix the thing\".\n\nDone means: the thing works."));
     assert!(text.contains("- issue bo0tzz/sloppod#1 (completes)"));
     assert!(text.contains("nobody is there to answer"));
     assert!(text.contains("unless it touches `docs/adr/`"));
+    assert!(text.contains("merges by itself"));
+
+    // A run that doesn't approve says its work waits for the user, whatever the paths.
+    let text = first_message(&item, "sloppod", false, &default_excluded_paths());
+    assert!(text.contains("reviewed and then waits for the user to approve it."));
+    assert!(!text.contains("merges by itself"));
+    assert!(!text.contains("docs/adr/"));
 }
 
 async fn account(db: &PgPool, kind: &str, name: &str) -> Uuid {
@@ -767,7 +918,7 @@ fn a_wrapped_up_item_tells_the_next_session_where_to_carry_on() {
         waits_until: None,
         waits_only_until: None,
     };
-    let text = first_message(&item, "sloppod", &[]);
+    let text = first_message(&item, "sloppod", true, &[]);
     assert!(text.contains(&format!("An earlier session ({earlier})")));
     assert!(text.contains("`git fetch origin sloppod/0123abcd`"));
     assert!(text.contains("tests pass; docs left"));

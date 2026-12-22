@@ -3274,6 +3274,7 @@ mod tests {
             let start = RunStart {
                 id: run,
                 excluded_paths: vec![],
+                auto_approve: true,
             };
             adopt(&db, "dev", id, &start, None).await.unwrap();
             sqlx::query("update autopilot_runs set stopped_at = now() where id = $1")

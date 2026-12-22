@@ -1341,7 +1341,7 @@ Its sessions wrap up before its end.
 ```
 GET  /api/v1/work/graphs/{id}/autopilot            -> {settings: AutopilotSettings, windows: AutopilotWindows | null, run: AutopilotRun | null, runs: AutopilotRun[]}
                                                       the run going, and the last 20 that stopped, newest first
-PUT  /api/v1/work/graphs/{id}/autopilot/settings   -> AutopilotSettings   body: {account, slots, model?, grants?, excluded_paths?, digest?}; 400 if they don't fit
+PUT  /api/v1/work/graphs/{id}/autopilot/settings   -> AutopilotSettings   body: {account, slots, model?, grants?, excluded_paths?, auto_approve?, digest?}; 400 if they don't fit
 GET  /api/v1/work/graphs/{id}/autopilot/needs/{item} -> {items: WorkItem[]}  what a run aimed at the item would work through: the item and
                                                       what it needs, not done or dropped, each after what it waits on, otherwise in frontier order (only those marked
                                                       `unattended` are started); empty for a done or dropped item; 404 if the graph isn't yours
@@ -1365,6 +1365,7 @@ type AutopilotSettings = {
   model: string | null;       // the agent's default when null; on an endpoint, one of its models (`endpoint:<id>:<model>`)
   grants: StartingGrant[];    // what each session starts with beyond its item's, as `grants` on creating a session
   excluded_paths: string[];   // what its standing approvals leave out; ["docs/adr/"] until set
+  auto_approve: boolean;      // whether its runs' sessions get a standing approval of their pull requests and stacks (Starting sessions); true until set
   digest: boolean;            // whether its runs end with a session that writes their digest (The digest); true until set
 };
 
@@ -1414,6 +1415,7 @@ type AutopilotRun = {
   stop_reason: "ended" | "spent" | "stopped" | "done" | "dropped" | "stuck" | null;   // at its time, early as its last window has nothing to start (Pacing), by you, its target done or dropped, or stuck for 12 hours (Nothing ready)
   released: boolean;          // stopped with "finish": its sessions were let go rather than held
   stop_requested_at: string | null;  // stopped with "wrap_up": it's draining, and ends at `ends_at`, 20 minutes on
+  auto_approve: boolean;      // the settings' `auto_approve` when it started: changing the settings doesn't change a run going
   pace?: AutopilotPace | null; // the run going on a Claude account: how it paced itself at its last pass
   waiting_on: {               // what it waited on when its last pass with a free slot found nothing it may start (Nothing ready): [] for a run until a time;
     item_id: string;          // null once it starts or wakes something, or its slots are full. Kept once it stops
@@ -1482,6 +1484,10 @@ A held session that wrapped its item up isn't woken: it has handed the item back
 It starts it as clicking a ready item does: claimed through `work_item` before its pod is placed, with the repository of the issues and pull requests the item (or the nearest ancestor that links any, or the graph) links, the built-ins on by default, the settings' `grants`, and `work` at `track` on the graph.
 Its review is `required`, its model grant names only the run's account (an endpoint's session has only the endpoint's grant), and its first message is the item's title, description and links, and says nobody is there to answer; for a wrapped-up item it also gives the earlier session's id, its note, and the branch to carry on from on its own (fetched from `origin`).
 It gets a standing approval for its `github.pr.create` and `github.stack.create` proposals, with `auto_merge: true` and the settings' `excluded_paths`, so a reviewed change merges once its checks pass.
+With `auto_approve` off it gets none: its pull requests and stacks are reviewed and then wait for you like any other session's, and an item blocked by one doesn't come onto the frontier until you merge it; its first message says so.
+A run takes `auto_approve` from the settings when it starts, and keeps it while it goes.
+A held session a later run wakes follows that run's: its standing approval from an earlier run is revoked when the waking run's is off, and it gets one when the waking run's is on and it has none.
+The excluded paths are the settings' as each session starts or is woken.
 
 **Aimed runs.**
 A run started with `target` starts and wakes only for what that item needs (`autopilot/needs`): the item, and over and over what blocks it or an item it's part of, and its parts.

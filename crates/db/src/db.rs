@@ -3200,6 +3200,8 @@ pub struct NewStandingApproval<'a> {
     pub edits: &'a Value,
     pub expires_at: Option<DateTime<Utc>>,
     pub excluded_paths: &'a [String],
+    /// Made by an autopilot run for one of its sessions, which a later run that wakes it changes.
+    pub by_autopilot: bool,
 }
 
 pub async fn insert_standing_approval(
@@ -3207,8 +3209,9 @@ pub async fn insert_standing_approval(
     new: NewStandingApproval<'_>,
 ) -> sqlx::Result<StandingApprovalRow> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "insert into standing_approvals (id, owner, kind, target, session_id, edits, expires_at, excluded_paths) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8) returning {STANDING_APPROVAL_COLUMNS}"
+        "insert into standing_approvals \
+           (id, owner, kind, target, session_id, edits, expires_at, excluded_paths, by_autopilot) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9) returning {STANDING_APPROVAL_COLUMNS}"
     )))
     .bind(Uuid::now_v7())
     .bind(new.owner)
@@ -3218,6 +3221,7 @@ pub async fn insert_standing_approval(
     .bind(new.edits)
     .bind(new.expires_at)
     .bind(new.excluded_paths)
+    .bind(new.by_autopilot)
     .fetch_one(db)
     .await
 }

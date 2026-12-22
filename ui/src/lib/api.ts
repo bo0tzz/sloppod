@@ -557,6 +557,9 @@ export type AutopilotSettings = {
   grants: StartingGrant[];
   /** Paths a pull request may not touch and still be approved without the user; a directory ends in `/`. */
   excluded_paths: string[];
+  /** Whether a run's sessions get a standing approval of their pull requests and stacks, with auto-merge; off, they wait
+   * for the user, and so does anything waiting on them. */
+  auto_approve: boolean;
   /** Whether a run ends with a session that writes its digest (#137). */
   digest: boolean;
 };
@@ -598,6 +601,9 @@ export type AutopilotRun = {
   released: boolean;
   /** When you stopped it to wrap its sessions up: it starts nothing more, and ends at `ends_at`, 20 minutes on. */
   stop_requested_at: string | null;
+  /** Whether its sessions' pull requests and stacks are approved once their review passes: the settings' value when it
+   * started. */
+  auto_approve: boolean;
   sessions: AutopilotRunSession[];
   /**
    * What it waited on when its last pass with a free slot found nothing it may start (empty for a run until a time);

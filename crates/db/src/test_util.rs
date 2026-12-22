@@ -51,6 +51,7 @@ pub async fn approval(
             edits: &json!({}),
             expires_at: None,
             excluded_paths: &[],
+            by_autopilot: false,
         },
     )
     .await
