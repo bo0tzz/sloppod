@@ -617,6 +617,7 @@ It keeps its own lock of each tool in the store for a day.
 Within that day, it doesn't lock a tool upstream again when the store has it installed from what that lock names and the session's lock agrees with it; otherwise it locks the tool upstream then and there.
 The runtime mounts the store read-only and makes the same check itself, so it answers for such tools without starting a Job, and starts one only for the rest.
 Once a kept lock is a day old, the next request for that tool locks it upstream again, so an asset upstream replaced under the same version is found then, if that lock succeeds.
+So that no session waits on that, one replica renews the kept locks of the tools asked for in the last week a few hours before they age: every hour it looks for them and runs the installer Job on those due, one Job at a time.
 A tool upstream won't lock is refused on its own, without the rest of the session's tools.
 It takes aqua, `github:`, `gitlab:`, `forgejo:`, packslip (for projects on GitHub) and core tools (node, rust and the like) without tool options.
 Sessions mount the store read-only.

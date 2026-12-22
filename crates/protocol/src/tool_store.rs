@@ -129,6 +129,10 @@ pub struct InstallJob {
     pub rust_components: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rust_targets: Vec<String>,
+    /// Lock every tool upstream again, even one whose kept lock still holds: the runtime renewing kept locks before
+    /// they age.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub renew: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,7 +336,8 @@ pub fn plain_version(version: &str) -> bool {
 }
 
 /// How long the installer's own lock of a tool already in the store is trusted. Once it is older, the next request for
-/// the tool locks it upstream again, which is when an asset upstream replaced under the same version is found.
+/// the tool locks it upstream again, which is when an asset upstream replaced under the same version is found; the
+/// runtime renews the kept locks of tools asked for lately before they get that old, so no session waits on it.
 pub const LOCK_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A backend as a file name, e.g. `github_3acli_2fcli`: anything but letters, digits, `.` and `-` as `_` and its
@@ -415,13 +420,24 @@ pub fn kept_lock(
     platform: &str,
     now: SystemTime,
 ) -> Option<String> {
+    let (locked_at, lock) = kept_lock_of_any_age(store, wanted, platform)?;
+    if now.duration_since(locked_at).ok()? >= LOCK_TTL {
+        return None;
+    }
+    Some(lock)
+}
+
+/// The installer's own lock of `wanted` kept in the store, and when it locked it, where [`kept_lock`] would pass it
+/// at some age: what the runtime renews before it ages, so no session waits on the installer to lock it again.
+pub fn kept_lock_of_any_age(
+    store: &Path,
+    wanted: &LockEntry,
+    platform: &str,
+) -> Option<(SystemTime, String)> {
     let found: Value =
         serde_json::from_slice(&std::fs::read(kept_lock_path(store, wanted, platform)).ok()?)
             .ok()?;
     let locked_at = UNIX_EPOCH.checked_add(Duration::from_secs(found["locked_at"].as_u64()?))?;
-    if now.duration_since(locked_at).ok()? >= LOCK_TTL {
-        return None;
-    }
     let lock = found["lock"].as_str()?;
     let entry = single_entry(lock, platform)?;
     if entry.backend != wanted.backend || entry.version != wanted.version {
@@ -438,7 +454,7 @@ pub fn kept_lock(
     if record != install_record(&entry) || !disagreements(&entry, wanted).is_empty() {
         return None;
     }
-    Some(lock.to_owned())
+    Some((locked_at, lock.to_owned()))
 }
 
 /// The components and targets the installer has recorded adding to the store's rust `version`; `None` where it has

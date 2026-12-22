@@ -64,6 +64,7 @@ pub fn plan(request: &InstallRequest) -> Result<Plan, String> {
             tools: Vec::new(),
             rust_components: Vec::new(),
             rust_targets: Vec::new(),
+            renew: false,
         },
         refused: Vec::new(),
     };
@@ -334,46 +335,59 @@ const STORE_BUDGET: Duration = Duration::from_secs(5);
 /// Reads of the store at once: a stalled volume holds no more of the blocking pool than this.
 static STORE_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
-/// [`tool_store::served_from_store`], off the async workers, since the store is a network volume that can stall;
-/// nothing when it takes longer than [`STORE_BUDGET`] or can't be read.
-async fn served(store: &Path, job: &InstallJob) -> Vec<usize> {
-    let (store, job_copy) = (store.to_owned(), job.clone());
+/// `read` of the store, off the async workers, since the store is a network volume that can stall; nothing when it
+/// takes longer than [`STORE_BUDGET`] or can't be read.
+async fn read_store<T: Send + 'static>(read: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let read = async {
         // The permit goes with the read, so one still stalled after the budget keeps holding it.
         let permit = STORE_READS.acquire().await.ok()?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            tool_store::served_from_store(&store, &job_copy, SystemTime::now())
+            read()
         })
         .await
         .ok()
     };
     match tokio::time::timeout(STORE_BUDGET, read).await {
-        Ok(Some(served)) => served,
-        Ok(None) => Vec::new(),
+        Ok(read) => read,
         Err(_) => {
-            tracing::warn!("reading the tool store took too long; the installer gets every tool");
-            Vec::new()
+            tracing::warn!("reading the tool store took too long");
+            None
         }
     }
+}
+
+/// [`tool_store::served_from_store`], or nothing where the store can't be read in time: the installer gets every tool.
+async fn served(store: &Path, job: &InstallJob) -> Vec<usize> {
+    let (store, job) = (store.to_owned(), job.clone());
+    read_store(move || tool_store::served_from_store(&store, &job, SystemTime::now()))
+        .await
+        .unwrap_or_default()
 }
 
 /// Answers a session's request: what came of each tool it names. A tool the store at `store` (the runtime's read-only
 /// mount of it, where it has one) serves as it is, from the installer's own kept lock, is answered without the
 /// installer; the installer runs only for the rest. `github` is the session owner's GitHub App, if they have one, whose
-/// public-read token the installer's GitHub calls carry.
+/// public-read token the installer's GitHub calls carry. The tools the store takes are recorded as asked for by
+/// `owner`, so their kept locks are renewed before they age ([`renew`]).
 pub async fn install(
     locks: &Locks,
     db: &PgPool,
     placement: &dyn PlacementBackend,
     github: Option<&GitHubApp>,
     store: Option<&Path>,
+    owner: &str,
     request: &InstallRequest,
 ) -> Result<Vec<ToolOutcome>, String> {
     let Plan {
         mut job,
         refused: mut outcomes,
     } = plan(request)?;
+    if store.is_some()
+        && let Err(e) = record_requests(db, owner, &job).await
+    {
+        tracing::warn!(error = %e, "recording the tools asked of the store; their kept locks aren't renewed");
+    }
     if let Some(store) = store {
         let served = served(store, &job).await;
         let (in_store, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut job.tools)
@@ -399,7 +413,19 @@ pub async fn install(
     if job.tools.is_empty() {
         return Ok(outcomes);
     }
-    let job = serde_json::to_string(&job).map_err(|e| e.to_string())?;
+    outcomes.extend(run_installer(locks, db, placement, github, &job).await?);
+    Ok(outcomes)
+}
+
+/// Runs the installer on `job`, once every install before it is done, across the replicas, and gives its answer.
+async fn run_installer(
+    locks: &Locks,
+    db: &PgPool,
+    placement: &dyn PlacementBackend,
+    github: Option<&GitHubApp>,
+    job: &InstallJob,
+) -> Result<Vec<ToolOutcome>, String> {
+    let job = serde_json::to_string(job).map_err(|e| e.to_string())?;
     let log = {
         let _store = locks
             .lock(db, LOCK_KEY)
@@ -416,10 +442,170 @@ pub async fn install(
         .rev()
         .find_map(|line| line.strip_prefix(ANSWER_PREFIX))
         .ok_or("the tool installer gave no answer")?;
-    let installed: Vec<ToolOutcome> = serde_json::from_str(answer)
-        .map_err(|e| format!("the tool installer's answer doesn't read: {e}"))?;
-    outcomes.extend(installed);
-    Ok(outcomes)
+    serde_json::from_str(answer)
+        .map_err(|e| format!("the tool installer's answer doesn't read: {e}"))
+}
+
+/// How long after a tool was last asked for its kept lock is still renewed.
+pub const RENEW_WHILE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// How often one replica looks for kept locks to renew.
+pub const RENEW_EVERY: Duration = Duration::from_secs(60 * 60);
+/// How long before a kept lock ages ([`tool_store::LOCK_TTL`]) it's renewed: more than [`RENEW_EVERY`], so a look
+/// finds it before it ages.
+pub const RENEW_AHEAD: Duration = Duration::from_secs(3 * 60 * 60);
+
+/// Records the tools of `job` as asked for by `owner` now.
+async fn record_requests(db: &PgPool, owner: &str, job: &InstallJob) -> sqlx::Result<()> {
+    for wanted in &job.tools {
+        sqlx::query(
+            "insert into tool_store_requests (backend, version, platform, wanted, owner, requested_at)
+             values ($1, $2, $3, $4, $5, now())
+             on conflict (backend, version, platform)
+             do update set wanted = excluded.wanted, owner = excluded.owner, requested_at = now()",
+        )
+        .bind(&wanted.entry.backend)
+        .bind(&wanted.entry.version)
+        .bind(&job.platform)
+        .bind(sqlx::types::Json(wanted))
+        .bind(owner)
+        .execute(db)
+        .await?;
+    }
+    Ok(())
+}
+
+/// A tool asked of the store lately.
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub platform: String,
+    pub wanted: Wanted,
+    pub owner: String,
+}
+
+/// An installer run that renews kept locks, and whose GitHub App's token its calls carry.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Renewal {
+    pub owner: String,
+    pub job: InstallJob,
+}
+
+/// The tools asked of the store in the last [`RENEW_WHILE`], the latest first; older ones are forgotten.
+pub async fn recent_requests(db: &PgPool) -> sqlx::Result<Vec<Request>> {
+    sqlx::query(
+        "delete from tool_store_requests where requested_at < now() - make_interval(secs => $1)",
+    )
+    .bind(RENEW_WHILE.as_secs_f64())
+    .execute(db)
+    .await?;
+    let rows: Vec<(String, sqlx::types::Json<Wanted>, String)> = sqlx::query_as(
+        "select platform, wanted, owner from tool_store_requests order by requested_at desc",
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(platform, wanted, owner)| Request {
+            platform,
+            wanted: wanted.0,
+            owner,
+        })
+        .collect())
+}
+
+/// The installer runs that renew the kept locks of `requests` (the latest first) due at `now`: those the store would
+/// serve as they are but for their age, within [`RENEW_AHEAD`] of aging or past it. One run per platform, but one per
+/// rust version past the first, since a run takes one; each with the owner who asked for its tools last.
+pub fn due_renewals(store: &Path, requests: &[Request], now: SystemTime) -> Vec<Renewal> {
+    let mut renewals: Vec<Renewal> = Vec::new();
+    for request in requests {
+        let Some((locked_at, _)) =
+            tool_store::kept_lock_of_any_age(store, &request.wanted.entry, &request.platform)
+        else {
+            continue;
+        };
+        let rust = request.wanted.entry.backend == RUST;
+        // A toolchain without its record isn't served whatever its lock, so renewing it would spare nobody a wait.
+        if rust && tool_store::rust_extras(store, &request.wanted.entry.version).is_none() {
+            continue;
+        }
+        if locked_at + tool_store::LOCK_TTL > now + RENEW_AHEAD {
+            continue;
+        }
+        let fits = |r: &Renewal| {
+            r.job.platform == request.platform
+                && !(rust && r.job.tools.iter().any(|w| w.entry.backend == RUST))
+        };
+        let wanted = request.wanted.clone();
+        match renewals.iter_mut().find(|r| fits(r)) {
+            Some(renewal) => renewal.job.tools.push(wanted),
+            None => renewals.push(Renewal {
+                owner: request.owner.clone(),
+                job: InstallJob {
+                    platform: request.platform.clone(),
+                    tools: vec![wanted],
+                    rust_components: Vec::new(),
+                    rust_targets: Vec::new(),
+                    renew: true,
+                },
+            }),
+        }
+    }
+    renewals
+}
+
+/// Renews the kept locks of the tools asked of the store lately before they age (ADR 12), so the first session to ask
+/// for one after a day doesn't wait on the installer to lock it upstream again: one installer run at a time, on the
+/// replica holding the job's lease, while it still holds it. Says whether it got through; a renewal the installer
+/// refuses is logged, and its lock, still old, is tried again at the next look.
+pub async fn renew(state: &crate::AppState, lease: &sloppod_db::jobs::Lease) -> bool {
+    let Some(store) = state.config.tool_store_dir.clone() else {
+        return true;
+    };
+    let requests = match recent_requests(&state.db).await {
+        Ok(requests) => requests,
+        Err(e) => {
+            tracing::warn!(error = %e, "reading the tools asked of the store");
+            return false;
+        }
+    };
+    let Some(renewals) =
+        read_store(move || due_renewals(&store, &requests, SystemTime::now())).await
+    else {
+        return false;
+    };
+    for renewal in renewals {
+        if !lease.current().await {
+            return true;
+        }
+        let github = state.credentials.github(&renewal.owner).await.ok();
+        let tools = renewal.job.tools.len();
+        match run_installer(
+            &sloppod_base::locks::LOCKS,
+            &state.db,
+            state.placement.as_ref(),
+            github.as_deref(),
+            &renewal.job,
+        )
+        .await
+        {
+            Ok(outcomes) => {
+                let refused: Vec<_> = outcomes
+                    .iter()
+                    .filter_map(|o| match &o.result {
+                        ToolResult::Refused { detail, .. } => Some(format!("{}: {detail}", o.tool)),
+                        _ => None,
+                    })
+                    .collect();
+                if refused.is_empty() {
+                    tracing::info!(tools, "renewed the tool store's kept locks");
+                } else {
+                    tracing::warn!(tools, refused = ?refused, "renewing the tool store's kept locks refused some");
+                }
+            }
+            Err(e) => tracing::warn!(tools, error = %e, "renewing the tool store's kept locks"),
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -778,7 +964,7 @@ rust = "1.90.0"
         let all = futures::future::join_all(
             replicas
                 .iter()
-                .map(|locks| install(locks, &db, &installer, None, None, &req)),
+                .map(|locks| install(locks, &db, &installer, None, None, "dev", &req)),
         )
         .await;
         for outcomes in all {
@@ -810,6 +996,7 @@ rust = "1.90.0"
             &installer,
             None,
             None,
+            "dev",
             &request("[tools]\n\"npm:x\" = \"1\"\n"),
         )
         .await
@@ -827,17 +1014,33 @@ rust = "1.90.0"
         };
         let (fake, app) = sloppod_github::tests::fake_github().await;
         let req = request("[tools]\njq = \"1.7\"\n");
-        install(&Locks::default(), &db, &installer, Some(&app), None, &req)
-            .await
-            .unwrap();
-        install(&Locks::default(), &db, &installer, None, None, &req)
+        install(
+            &Locks::default(),
+            &db,
+            &installer,
+            Some(&app),
+            None,
+            "dev",
+            &req,
+        )
+        .await
+        .unwrap();
+        install(&Locks::default(), &db, &installer, None, None, "dev", &req)
             .await
             .unwrap();
         let user =
             GitHubApp::for_user_with_api("http://127.0.0.1:1", "t".into(), "octo".into()).unwrap();
-        install(&Locks::default(), &db, &installer, Some(&user), None, &req)
-            .await
-            .unwrap();
+        install(
+            &Locks::default(),
+            &db,
+            &installer,
+            Some(&user),
+            None,
+            "dev",
+            &req,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             *installer.tokens.lock().unwrap(),
             [Some("token-1".to_owned()), None, None],
@@ -943,15 +1146,23 @@ rust = "1.90.0"
             Duration::from_secs(60),
         );
         let req = request("[tools]\njq = \"1.7\"\n\"npm:prettier\" = \"3\"\n");
-        let outcomes = install(&Locks::default(), &db, &installer, None, Some(&store), &req)
-            .await
-            .unwrap();
+        let outcomes = install(
+            &Locks::default(),
+            &db,
+            &installer,
+            None,
+            Some(&store),
+            "dev",
+            &req,
+        )
+        .await
+        .unwrap();
         assert_eq!(results(&outcomes)[0], ("jq", ToolResult::InStore));
         assert_eq!(outcomes.len(), 2, "{outcomes:?}");
         assert!(installer.tokens.lock().unwrap().is_empty(), "no installer");
 
         // Without the store mounted, the installer runs as before.
-        install(&Locks::default(), &db, &installer, None, None, &req)
+        install(&Locks::default(), &db, &installer, None, None, "dev", &req)
             .await
             .unwrap();
         assert_eq!(installer.tokens.lock().unwrap().len(), 1);
@@ -965,9 +1176,17 @@ rust = "1.90.0"
             let store = store.clone();
             let (installer, db, req) = (&installer, &db, &req);
             async move {
-                install(&Locks::default(), db, installer, None, Some(&store), req)
-                    .await
-                    .unwrap()
+                install(
+                    &Locks::default(),
+                    db,
+                    installer,
+                    None,
+                    Some(&store),
+                    "dev",
+                    req,
+                )
+                .await
+                .unwrap()
             }
         };
 
@@ -1056,9 +1275,17 @@ rust = "1.90.0"
         keep(&store, "rust", &rust_entry(), Duration::from_secs(60));
         let req = request("[tools]\nrust = \"1.90.0\"\n");
         // No components or targets asked for, but nothing recorded of the toolchain: the installer runs.
-        let outcomes = install(&Locks::default(), &db, &installer, None, Some(&store), &req)
-            .await
-            .unwrap();
+        let outcomes = install(
+            &Locks::default(),
+            &db,
+            &installer,
+            None,
+            Some(&store),
+            "dev",
+            &req,
+        )
+        .await
+        .unwrap();
         assert_eq!(results(&outcomes), [("rust", ToolResult::Installed)]);
         assert_eq!(installer.tokens.lock().unwrap().len(), 1);
 
@@ -1069,10 +1296,195 @@ rust = "1.90.0"
             serde_json::json!({"components": [], "targets": []}).to_string(),
         )
         .unwrap();
-        let outcomes = install(&Locks::default(), &db, &installer, None, Some(&store), &req)
-            .await
-            .unwrap();
+        let outcomes = install(
+            &Locks::default(),
+            &db,
+            &installer,
+            None,
+            Some(&store),
+            "dev",
+            &req,
+        )
+        .await
+        .unwrap();
         assert_eq!(results(&outcomes), [("rust", ToolResult::InStore)]);
         assert_eq!(installer.tokens.lock().unwrap().len(), 1);
+    }
+
+    fn rust_recorded(store: &std::path::Path, version: &str) {
+        let extras = tool_store::rust_extras_path(store, version);
+        std::fs::create_dir_all(extras.parent().unwrap()).unwrap();
+        std::fs::write(
+            &extras,
+            serde_json::json!({"components": [], "targets": []}).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn tools_asked_of_the_store_are_renewed_before_their_kept_locks_age(db: PgPool) {
+        let (store, installer) = (temp_store(), installer());
+        keep(
+            &store,
+            "aqua:jqlang/jq",
+            &jq_entry(),
+            Duration::from_secs(60),
+        );
+        keep(&store, "rust", &rust_entry(), Duration::from_secs(60));
+        rust_recorded(&store, "1.90.0");
+        let req = request("[tools]\njq = \"1.7\"\nrust = \"1.90.0\"\n\"npm:prettier\" = \"3\"\n");
+        install(
+            &Locks::default(),
+            &db,
+            &installer,
+            None,
+            Some(&store),
+            "octo",
+            &req,
+        )
+        .await
+        .unwrap();
+        assert!(installer.tokens.lock().unwrap().is_empty(), "served as is");
+
+        let requests = recent_requests(&db).await.unwrap();
+        let mut asked: Vec<_> = requests
+            .iter()
+            .map(|r| (r.wanted.tool.as_str(), r.owner.as_str()))
+            .collect();
+        asked.sort();
+        assert_eq!(
+            asked,
+            [("jq", "octo"), ("rust", "octo")],
+            "only what the store takes"
+        );
+
+        let now = SystemTime::now();
+        assert_eq!(
+            due_renewals(&store, &requests, now),
+            [],
+            "the locks are fresh"
+        );
+        let soon = now + tool_store::LOCK_TTL - RENEW_AHEAD + Duration::from_secs(120);
+        let due = due_renewals(&store, &requests, soon);
+        assert_eq!(due.len(), 1, "{due:?}");
+        assert_eq!(due[0].owner, "octo");
+        assert!(due[0].job.renew);
+        let mut tools: Vec<_> = due[0].job.tools.iter().map(|w| w.tool.as_str()).collect();
+        tools.sort();
+        assert_eq!(tools, ["jq", "rust"]);
+        // Past its age too: the next look renews what an earlier one missed.
+        let later = now + tool_store::LOCK_TTL * 2;
+        assert_eq!(due_renewals(&store, &requests, later).len(), 1);
+
+        // The renewal is an installer run like a session's, one at a time across replicas.
+        let outcomes = run_installer(&Locks::default(), &db, &installer, None, &due[0].job)
+            .await
+            .unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(installer.tokens.lock().unwrap().len(), 1);
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn tools_not_asked_for_lately_are_forgotten_and_not_renewed(db: PgPool) {
+        let (store, installer) = (temp_store(), installer());
+        keep(
+            &store,
+            "aqua:jqlang/jq",
+            &jq_entry(),
+            Duration::from_secs(60),
+        );
+        let req = request("[tools]\njq = \"1.7\"\n");
+        // Without the store mounted, nothing is kept to renew, so nothing is recorded.
+        install(&Locks::default(), &db, &installer, None, None, "dev", &req)
+            .await
+            .unwrap();
+        assert!(recent_requests(&db).await.unwrap().is_empty());
+
+        install(
+            &Locks::default(),
+            &db,
+            &installer,
+            None,
+            Some(&store),
+            "dev",
+            &req,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recent_requests(&db).await.unwrap().len(), 1);
+        sqlx::query("update tool_store_requests set requested_at = now() - interval '8 days'")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(recent_requests(&db).await.unwrap().is_empty());
+        let left: i64 = sqlx::query_scalar("select count(*) from tool_store_requests")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "forgotten");
+    }
+
+    fn asked(tool: &str, entry: LockEntry) -> Request {
+        Request {
+            platform: "linux-x64".into(),
+            wanted: Wanted {
+                tool: tool.into(),
+                entry,
+            },
+            owner: "dev".into(),
+        }
+    }
+
+    #[test]
+    fn only_kept_locks_the_store_would_serve_are_renewed_and_one_rust_per_run() {
+        let store = temp_store();
+        let old = tool_store::LOCK_TTL - Duration::from_secs(60);
+        keep(&store, "aqua:jqlang/jq", &jq_entry(), old);
+        let mut other_rust = rust_entry();
+        other_rust.version = "1.89.0".into();
+        for rust in [rust_entry(), other_rust.clone()] {
+            keep(&store, "rust", &rust, old);
+            rust_recorded(&store, &rust.version);
+        }
+        let mut unrecorded_rust = rust_entry();
+        unrecorded_rust.version = "1.88.0".into();
+        keep(&store, "rust", &unrecorded_rust, old);
+        let mut disagreeing = jq_entry();
+        disagreeing.version = "1.8.0".into();
+        keep(&store, "aqua:jqlang/jq", &disagreeing, old);
+        let mut asked_otherwise = disagreeing.clone();
+        asked_otherwise.checksum = Some("sha256:other".into());
+        let mut never_kept = jq_entry();
+        never_kept.version = "1.6.0".into();
+
+        let due = due_renewals(
+            &store,
+            &[
+                asked("jq", jq_entry()),
+                asked("rust", rust_entry()),
+                asked("rust", other_rust),
+                asked("rust", unrecorded_rust),
+                asked("jq", asked_otherwise),
+                asked("jq", never_kept),
+            ],
+            SystemTime::now(),
+        );
+        let runs: Vec<Vec<String>> = due
+            .iter()
+            .map(|r| {
+                r.job
+                    .tools
+                    .iter()
+                    .map(|w| format!("{}@{}", w.tool, w.entry.version))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                vec!["jq@1.7.1".to_owned(), "rust@1.90.0".to_owned()],
+                vec!["rust@1.89.0".to_owned()],
+            ]
+        );
     }
 }
