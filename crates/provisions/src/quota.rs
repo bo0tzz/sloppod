@@ -19,6 +19,12 @@ pub use sloppod_state::quota::{Change, Quotas};
 /// Where the Codex CLI reads a ChatGPT login's limits.
 const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 
+/// Where the Codex CLI lists the resets of its limits a ChatGPT login holds.
+const CHATGPT_RESETS_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
+
+/// How long a login's listed resets are kept rather than listed again, while it holds as many as when they were.
+const RESETS_LISTED_FOR: chrono::Duration = chrono::Duration::hours(1);
+
 /// Sends an owner's UI connection each change of `owner`'s quotas, as a `_sloppod/quota` notification:
 /// `{credentialId, quota}`, `quota` null once the credential is gone. Ends when the connection does; a connection that
 /// falls behind is told to reconnect (`lagged`), so it fetches them all again rather than miss one.
@@ -324,11 +330,73 @@ async fn read_chatgpt_of(
     }
     match from_codex(&usage, at) {
         // A replica that lost the job while the request was out keeps nothing: the lease is checked where it's kept.
-        Ok(Some(observation)) => record(state, lease, login.id, &login.owner, observation).await,
+        Ok(Some(mut observation)) => {
+            list_resets(state, login, &tokens, &mut observation).await;
+            record(state, lease, login.id, &login.owner, observation).await
+        }
         Ok(None) => {}
         Err(e) => anyhow::bail!("ChatGPT's report wasn't as expected, so it's ignored: {e}"),
     }
     Ok(())
+}
+
+/// Lists the resets a login holds, which its usage report counts, into `observation`: only when it holds some, and
+/// not while a list of as many read lately is kept. One that can't be read leaves them counted but not listed.
+async fn list_resets(
+    state: &AppState,
+    login: &CredentialRow,
+    tokens: &ChatGptTokens,
+    observation: &mut Observation,
+) {
+    let Some(banked) = observation
+        .banked
+        .as_mut()
+        .filter(|banked| banked.count > 0)
+    else {
+        return;
+    };
+    match kept_banked(&state.db, login.id).await {
+        Ok(Some((kept, at)))
+            if kept.count == banked.count
+                && kept.resets.len() == kept.count as usize
+                && observation.observed_at - at < RESETS_LISTED_FOR =>
+        {
+            // Saying nothing of them keeps them, as read when they were listed, so they're listed again an hour on.
+            observation.banked = None;
+            return;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(credential = %login.id, error = %e, "reading a login's kept resets")
+        }
+    }
+    let windows: Vec<String> = observation.windows.keys().cloned().collect();
+    let listed = async {
+        let list: Value = state
+            .quotas
+            .http
+            .get(CHATGPT_RESETS_URL)
+            .bearer_auth(&tokens.access_token)
+            .header("chatgpt-account-id", &tokens.account_id)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let resets = from_codex_resets(&list, &windows).map_err(anyhow::Error::msg)?;
+        // A reset granted or used between the two reads would be listed against the wrong count.
+        let listed_count = list["available_count"].as_u64();
+        if listed_count != Some(u64::from(banked.count)) || resets.len() > banked.count as usize {
+            anyhow::bail!("the list holds a different count than the usage report");
+        }
+        Ok(resets)
+    };
+    match listed.await {
+        Ok(resets) => banked.resets = resets,
+        Err(e) => {
+            tracing::warn!(owner = %login.owner, credential = %login.id, error = %e, "listing a ChatGPT login's resets")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -358,6 +426,7 @@ mod tests {
                 runs_out_at: None,
             }],
             observed_at: "2026-11-03T10:00:00Z".into(),
+            banked_resets: None,
         }
     }
 
