@@ -178,7 +178,12 @@ impl Setup {
     async fn get(&self, token: &str, name: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
         let response = self
             .publications
-            .serve(token, name, Some("sloppod.example"))
+            .serve(
+                token,
+                name,
+                Some("sloppod.example"),
+                Some("http://sloppod.example"),
+            )
             .await;
         let status = response.status();
         let headers = response.headers().clone();
@@ -719,18 +724,28 @@ async fn a_site_serves_its_files_at_their_paths(pool: PgPool) {
     assert_eq!(publication.files, 4);
     let (token, name) = s.link_of(&publication);
     assert_eq!(name, "index.html");
+    // Its assets are its own link's, never anything else on the host.
+    let site_csp = site_policy(
+        Some(&format!("http://sloppod.example/public/{token}/")),
+        false,
+    );
+    assert!(
+        site_csp.contains("img-src http://sloppod.example/public/"),
+        "{site_csp}"
+    );
+    assert!(!site_csp.contains("'self'"), "{site_csp}");
 
     let (status, headers, body) = s.get(&token, "index.html").await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.starts_with(b"<link rel=stylesheet"));
-    assert_eq!(headers[header::CONTENT_SECURITY_POLICY], SITE_CSP);
+    assert_eq!(headers[header::CONTENT_SECURITY_POLICY], site_csp);
     // The directory's own path is its index.
     assert_eq!(s.get(&token, "").await.2, body);
 
     let (status, headers, body) = s.get(&token, "style.css").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_TYPE], "text/css");
-    assert_eq!(headers[header::CONTENT_SECURITY_POLICY], SITE_CSP);
+    assert_eq!(headers[header::CONTENT_SECURITY_POLICY], site_csp);
     assert!(body.starts_with(b"body"));
     let (status, headers, body) = s.get(&token, "img/logo.png").await;
     assert_eq!(status, StatusCode::OK);
@@ -933,7 +948,10 @@ async fn policy(
     name: &str,
     host: Option<&str>,
 ) -> String {
-    let response = publications.serve(token, name, host).await;
+    let origin = host.map(|h| format!("http://{h}"));
+    let response = publications
+        .serve(token, name, host, origin.as_deref())
+        .await;
     assert_eq!(response.status(), StatusCode::OK);
     response.headers()[header::CONTENT_SECURITY_POLICY]
         .to_str()

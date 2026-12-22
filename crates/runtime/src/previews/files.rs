@@ -31,6 +31,7 @@ pub async fn serve(previews: &Previews, login: &Login, request: Request) -> Resp
             &login.owner,
             login.session_id,
             &login.ui_origin,
+            crate::publications::request_origin(request.headers(), request.uri()).as_deref(),
             rest,
         )
         .await;

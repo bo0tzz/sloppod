@@ -1211,7 +1211,19 @@ async fn the_files_host_serves_a_snapshot_for_review(pool: PgPool) {
         .to_str()
         .unwrap()
         .to_owned();
-    assert_eq!(policy, crate::publications::review_policy(UI));
+    // Its assets come from the reviewed snapshot's own prefix on the files host (with the test server's port).
+    let assets = policy
+        .split("img-src ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .unwrap();
+    assert!(assets.starts_with(&format!("http://{host}")), "{assets}");
+    assert!(
+        assets.ends_with(&format!("/published/{}/", ours.id)),
+        "{assets}"
+    );
+    assert_eq!(policy, crate::publications::review_policy(UI, Some(assets)));
+    assert!(!policy.contains("'self'"), "{policy}");
     assert!(!policy.contains("script"), "{policy}");
     assert_eq!(page.text().await.unwrap(), "<p>");
     let style = s

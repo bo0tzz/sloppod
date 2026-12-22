@@ -50,13 +50,42 @@ pub const CSP: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inli
 /// The policy on a publish host of its own (ADR 34, 2026-12-22): the page's own inline scripts run, still in an opaque
 /// origin with no fetches. WebRTC, which today's browsers don't let CSP stop, is the gap previews have too.
 pub const SCRIPTED_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; img-src data:; style-src 'unsafe-inline'; webrtc 'block'; sandbox allow-scripts";
-/// A site's files' policy (ADR 34, 2026-12-22): as [`CSP`], and images, styles, fonts and media from their own origin.
-pub const SITE_CSP: &str = "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; \
-    media-src 'self'; sandbox";
-/// A site's files' policy on a publish host of its own: as [`SCRIPTED_CSP`], and images, styles, fonts and media from
-/// their own origin. Scripts are still only inline ones.
-pub const SCRIPTED_SITE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; img-src 'self' data:; \
-    style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; webrtc 'block'; sandbox allow-scripts";
+/// A site's files' policy (ADR 34, 2026-12-22): as [`CSP`], or [`SCRIPTED_CSP`] with `scripts`, and images, styles,
+/// fonts and media from `assets`, a CSP source for the publication's own URL prefix, and nowhere else on its host.
+/// Without one it's the single file's policy.
+pub fn site_policy(assets: Option<&str>, scripts: bool) -> String {
+    match (assets, scripts) {
+        (None, false) => CSP.to_owned(),
+        (None, true) => SCRIPTED_CSP.to_owned(),
+        (Some(a), false) => format!(
+            "default-src 'none'; img-src {a} data:; style-src {a} 'unsafe-inline'; font-src {a}; media-src {a}; sandbox"
+        ),
+        (Some(a), true) => format!(
+            "default-src 'none'; script-src 'unsafe-inline'; img-src {a} data:; style-src {a} 'unsafe-inline'; \
+             font-src {a}; media-src {a}; webrtc 'block'; sandbox allow-scripts"
+        ),
+    }
+}
+
+/// The origin a request was made on, as a CSP source to put a path under: its `Host`, with its port, and `http`, which
+/// matches `https` too. `None` when the host isn't a plain host name or address.
+pub fn request_origin(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    let authority = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .or_else(|| uri.authority().map(|a| a.as_str()))?;
+    let url = url::Url::parse(&format!("http://{authority}")).ok()?;
+    if url.path() != "/"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Some(format!("http://{host}{port}"))
+}
 /// The most files a site has besides its entry page: a cold load of the whole site stays within one window's [`RATE`].
 pub const SITE_FILES: usize = 99;
 const _: () = assert!(SITE_FILES as u32 + 1 < RATE);
@@ -872,17 +901,19 @@ pub async fn snapshot_download_api(
 /// Where a session's snapshots are reviewed on its files host (ADR 34, 2026-12-22): `/published/<snapshot>/<path>`.
 pub const REVIEW_PREFIX: &str = "/published/";
 
-/// The policy a site's file is reviewed with on the files host: its own images, styles, fonts and media, and nothing
-/// that runs or sends. It's framed same-origin with the files host, which holds no credential of the UI's.
-pub fn review_policy(ui_origin: &str) -> String {
+/// The policy a site's file is reviewed with on the files host: images, styles, fonts and media from `assets`, a CSP
+/// source for the reviewed snapshot's own URL prefix, so nothing else the files host serves shows in its review, and
+/// nothing that runs or sends. It's framed same-origin with the files host, which holds no credential of the UI's.
+pub fn review_policy(ui_origin: &str, assets: Option<&str>) -> String {
+    let assets = assets.unwrap_or("'none'");
     format!(
-        "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; \
-         media-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors {ui_origin}"
+        "default-src 'none'; img-src {assets} data:; style-src {assets} 'unsafe-inline'; font-src {assets}; \
+         media-src {assets}; form-action 'none'; base-uri 'none'; frame-ancestors {ui_origin}"
     )
 }
 
 /// `GET /published/<snapshot>/<path>` on a session's files host: a file of one of that session's snapshots, for the
-/// owner whose login it is, under [`review_policy`]. `None` for a path it doesn't name, or a snapshot that isn't the
+/// owner whose login it is, under [`review_policy`], made on `origin` ([`request_origin`]). `None` for a path it doesn't name, or a snapshot that isn't the
 /// login's session's and owner's.
 pub async fn review_file(
     db: &PgPool,
@@ -890,6 +921,7 @@ pub async fn review_file(
     owner: &str,
     session: Uuid,
     ui_origin: &str,
+    origin: Option<&str>,
     rest: &str,
 ) -> anyhow::Result<Option<Response>> {
     let Some((id, path)) = rest.split_once('/') else {
@@ -914,7 +946,12 @@ pub async fn review_file(
         &name,
         &content_type,
         bytes.into(),
-        &review_policy(ui_origin),
+        &review_policy(
+            ui_origin,
+            origin
+                .map(|o| format!("{o}{REVIEW_PREFIX}{id}/"))
+                .as_deref(),
+        ),
     );
     response
         .headers_mut()
@@ -1149,14 +1186,25 @@ pub async fn serve(
     };
     let host = request_host(&headers, &uri);
     Publications::of(&state)
-        .serve(token, path.map_or("", String::as_str), host.as_deref())
+        .serve(
+            token,
+            path.map_or("", String::as_str),
+            host.as_deref(),
+            request_origin(&headers, &uri).as_deref(),
+        )
         .await
 }
 
 impl Publications {
-    /// A public link's response to a request made on `host`: with the page's scripts on a publish host of its own,
-    /// without them anywhere else, such as the UI's host, which may route the same path.
-    pub async fn serve(&self, token: &str, path: &str, host: Option<&str>) -> Response {
+    /// A public link's response to a request made on `host`, at `origin` ([`request_origin`]): with the page's scripts on
+    /// a publish host of its own, without them anywhere else, such as the UI's host, which may route the same path.
+    pub async fn serve(
+        &self,
+        token: &str,
+        path: &str,
+        host: Option<&str>,
+        origin: Option<&str>,
+    ) -> Response {
         let publication = match records::by_token(&self.db, &token_hash(token)).await {
             Ok(Some(p)) => p,
             Ok(None) => return not_found_response(),
@@ -1191,13 +1239,17 @@ impl Publications {
         }
         let scripts =
             matches!((&self.scripts_host, host), (Some(scripts), Some(host)) if scripts == host);
-        let policy = match (publication.site, scripts) {
-            (false, false) => CSP,
-            (false, true) => SCRIPTED_CSP,
-            (true, false) => SITE_CSP,
-            (true, true) => SCRIPTED_SITE_CSP,
-        };
-        let mut response = respond(&name, &content_type, bytes.into(), policy);
+        // A site's assets are its link's own, never anything else on the host, which may be the UI's.
+        let assets = origin
+            .filter(|_| publication.site)
+            .filter(|_| {
+                token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+            .map(|origin| format!("{origin}{PREFIX}/{token}/"));
+        let policy = site_policy(assets.as_deref(), scripts);
+        let mut response = respond(&name, &content_type, bytes.into(), &policy);
         response.headers_mut().insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("private, max-age=300"),

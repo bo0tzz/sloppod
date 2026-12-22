@@ -28,6 +28,7 @@
   let onHost = $state(false);
   let src = $state<string | null>(null);
   let fallback = $state(false);
+  let openError = $state<string | null>(null);
 
   $effect(() => {
     const path = reviewPath(snapshot, entry);
@@ -54,8 +55,13 @@
 
   /** Opens one of its files in the frame, with a fresh login, as the pane does. */
   const open = async (path: string) => {
-    const { url } = await api.mintPreview(sessionId, { files: true, path: reviewPath(snapshot, path) });
-    src = url;
+    openError = null;
+    try {
+      const { url } = await api.mintPreview(sessionId, { files: true, path: reviewPath(snapshot, path) });
+      src = url;
+    } catch (error) {
+      openError = `${path} can't open here (${error instanceof Error ? error.message : String(error)}); download it instead.`;
+    }
   };
 </script>
 
@@ -84,6 +90,9 @@
         data-testid={testid}
       ></iframe>
     {/if}
+  {/if}
+  {#if openError}
+    <Text color="danger" size="small" data-testid="proposal-publish-open-error">{openError}</Text>
   {/if}
   {#if files}
     <div class="flex flex-col gap-1">

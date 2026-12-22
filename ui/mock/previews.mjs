@@ -76,11 +76,13 @@ export function startPreviewHost(shown) {
         res.writeHead(404, headers);
         return res.end('No such file');
       }
+      // As the runtime: assets only from the reviewed snapshot's own prefix.
+      const assets = `http://${req.headers.host}/s/${parts[2]}/files/published/${parts[5]}/`;
       res.writeHead(200, {
         'content-type': file.type,
         'cache-control': 'no-store',
         'x-content-type-options': 'nosniff',
-        'content-security-policy': `default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors ${uiOrigin}`,
+        'content-security-policy': `default-src 'none'; img-src ${assets} data:; style-src ${assets} 'unsafe-inline'; font-src ${assets}; media-src ${assets}; form-action 'none'; base-uri 'none'; frame-ancestors ${uiOrigin}`,
       });
       return res.end(file.bytes);
     }
