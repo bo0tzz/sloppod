@@ -323,11 +323,11 @@
   async function lookUpLink(proposal: string, id: string, copy: PendingCopy | null) {
     published = { proposal, id, link: null, copied: 'idle', missing: null };
     const list = await api.listPublications().catch(() => null);
-    // A revoked one (from another tab, meanwhile) has no link to give.
-    const publication = list?.find((p) => p.id === id && !p.revoked_at && p.url);
-    if (!publication) {
+    const publication = list?.find((p) => p.id === id);
+    // Revoked meanwhile (from another tab) there's no link to give; one live with no link is a lookup to try again.
+    if (!publication?.url || publication.revoked_at) {
       copy?.give(null);
-      published = { proposal, id, link: null, copied: 'idle', missing: list === null ? 'unloaded' : 'revoked' };
+      published = { proposal, id, link: null, copied: 'idle', missing: publication?.revoked_at ? 'revoked' : 'unloaded' };
       return;
     }
     const link = publicLink(publication);
