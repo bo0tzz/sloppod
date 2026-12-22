@@ -379,6 +379,21 @@ pub fn quota_limited(
         )
 }
 
+/// The owner used one of the resets of an account's limits it holds: `outcome` is what the provider said
+/// (`reset`, `already_redeemed`, `nothing_to_reset`, `no_credit`), or `failed` when it said nothing that's known.
+pub fn quota_reset_used(
+    owner: &str,
+    id: Uuid,
+    kind: &str,
+    account: &str,
+    outcome: &'static str,
+    windows_reset: i64,
+) -> Event {
+    about_account("sloppod.quota.reset_used", owner, id, kind, account)
+        .label("sloppod.quota.outcome", outcome)
+        .label("sloppod.quota.windows_reset", windows_reset.to_string())
+}
+
 /// An account's provider came to refuse it (`sloppod.credential.rejected`, with what it said), so it needs signing in
 /// again, or took it again (`sloppod.credential.accepted`). Each is told once, as the change is kept.
 pub fn credential_standing(

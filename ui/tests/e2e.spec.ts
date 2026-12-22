@@ -10579,3 +10579,91 @@ test('any credential takes a new secret in place, and a ChatGPT login for anothe
     await page.request.delete(`/api/v1/credentials/${key.id}`);
   }
 });
+
+test("a ChatGPT login's reset is used only once its owner confirms, and a retry sends the same request", async ({ page }) => {
+  const auth = JSON.stringify({ tokens: { access_token: 'a', refresh_token: 'r', account_id: 'acct-1' } });
+  const login: { id: string } = await (
+    await page.request.post('/api/v1/credentials', { data: { kind: 'chatgpt', name: 'reviews', config: {}, secret: auth } })
+  ).json();
+  const inTwoHours = new Date(Date.now() + 2 * 3600_000).toISOString();
+  const quota = (utilization: number) => ({
+    credential_id: login.id,
+    kind: 'chatgpt',
+    name: 'reviews',
+    limited: utilization >= 1,
+    resets_at: utilization >= 1 ? inTwoHours : null,
+    windows: [{ window: 'five_hour', utilization, resets_at: inTwoHours, status: utilization >= 1 ? 'rejected' : 'allowed' }],
+    observed_at: new Date().toISOString(),
+    banked_resets: {
+      count: 2,
+      resets: [
+        { id: 'later', kind: 'codex_rate_limits', label: null, count: 1, expires_at: null, clears: ['five_hour'], usable_now: null, use_requires_limit: null },
+        {
+          id: 'first',
+          kind: 'codex_rate_limits',
+          label: 'Full reset (Weekly + 5 hr)',
+          count: 1,
+          expires_at: '2030-01-17T12:00:00Z',
+          clears: ['five_hour'],
+          usable_now: null,
+          use_requires_limit: null,
+        },
+      ],
+      observed_at: new Date().toISOString(),
+    },
+  });
+  const uses = async () => (await (await page.request.get('/_mock/reset-uses')).json()) as { redeem_request_id: string; credit_id?: string }[];
+  try {
+    // Barely used: ChatGPT wouldn't allow one, and the UI says why rather than offering it.
+    await page.request.post('/_mock/quotas', { data: [quota(0.1)] });
+    await page.request.post('/_mock/reset-answers', { data: [] });
+    await page.goto('/settings');
+    const row = page.locator(`#credential-${login.id}`);
+    await expect(row.getByTestId('use-reset-button')).toBeDisabled();
+    await expect(row.getByTestId('use-reset-not-allowed')).toContainText('less than 80% left');
+
+    // At its limit it's offered; cancelling the confirmation uses nothing.
+    await page.request.post('/_mock/quotas', { data: [quota(1)] });
+    await expect(row.getByTestId('use-reset-not-allowed')).toHaveCount(0);
+    await row.getByTestId('use-reset-button').click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toContainText('Full reset (Weekly + 5 hr)');
+    await expect(dialog).toContainText('2030');
+    await expect(dialog).toContainText('five hour');
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    expect(await uses()).toEqual([]);
+
+    // The first try gets no answer; trying again sends the same request, which ChatGPT says got through already.
+    await page.request.post('/_mock/reset-answers', {
+      data: [{ status: 502, message: "ChatGPT didn't answer" }, { outcome: 'already_redeemed' }],
+    });
+    await row.getByTestId('use-reset-button').click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Use it' }).click();
+    await expect(row.getByTestId('use-reset-result')).toContainText("Couldn't tell whether a reset was used");
+    await row.getByTestId('use-reset-again').click();
+    await expect(row.getByTestId('use-reset-result')).toContainText('an earlier try had got through');
+    const tries = await uses();
+    expect(tries).toHaveLength(2);
+    expect(tries[0].credit_id).toBe('first');
+    expect(tries[1]).toEqual(tries[0]);
+
+    // ChatGPT saying its limits don't allow one is shown as that.
+    await page.request.post('/_mock/reset-answers', { data: [{ outcome: 'nothing_to_reset' }] });
+    await row.getByTestId('use-reset-button').click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Use it' }).click();
+    await expect(row.getByTestId('use-reset-result')).toContainText('No reset was used');
+
+    // A reset used: the quota read again comes with the answer, a reset fewer and its window refilled.
+    await page.request.post('/_mock/reset-answers', { data: [{ outcome: 'reset', windows_reset: 1 }] });
+    await row.getByTestId('use-reset-button').click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Use it' }).click();
+    await expect(row.getByTestId('use-reset-result')).toContainText('1 window refilled');
+    await expect(row.getByTestId('banked-resets')).toHaveText(/^1 reset/);
+    const fresh = await uses();
+    expect(fresh[0].redeem_request_id).not.toBe(tries[0].redeem_request_id);
+  } finally {
+    await page.request.post('/_mock/quotas', { data: [] });
+    await page.request.post('/_mock/reset-answers', { data: [] });
+    await page.request.delete(`/api/v1/credentials/${login.id}`);
+  }
+});
