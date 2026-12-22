@@ -1,7 +1,7 @@
-//! Room in the cluster for session pods (#454). Every session asks for the same resources at the same priority, so
-//! Kubernetes never preempts one for another: a pod it can't place waits until something makes room. This says why
-//! a session's pod waits, keeps image rolls from taking room while one does, and parks quiet sessions to make room
-//! when lack of it is why.
+//! Room in the cluster for session pods (#454). Every session pod has the same priority, so Kubernetes never preempts
+//! one for another: a pod it can't place, or a growth its node can't fit now (ADR 39), waits until something makes room.
+//! This says why a session's pod waits, keeps image rolls from taking room while one does, and parks quiet sessions to
+//! make room when lack of it is why, counting the memory each frees.
 //!
 //! The same priority holds because the runtime gives every session pod one PriorityClass (the chart's
 //! `session.priorityClassName`) or none. Per-session priorities would let Kubernetes preempt one session for another,
@@ -16,6 +16,7 @@ use chrono::{DateTime, Utc};
 use sloppod_contracts::Unschedulable;
 use uuid::Uuid;
 
+use crate::pods::{Footprint, Resize};
 use crate::{AppState, db, lifecycle};
 
 /// How long a pod has to have been unschedulable before its session says why; a pod waits briefly while it's placed.
@@ -52,36 +53,130 @@ pub struct Candidate {
     pub active_at: DateTime<Utc>,
     /// Nothing open for the user (a question, a permission request) and no turn, queue or command of its agent.
     pub quiet: bool,
+    /// The node its pod is on, and the memory parking it frees there.
+    pub node: Option<String>,
+    pub memory: u64,
 }
 
-/// Which sessions to park to make room, in order: one for each pod that has waited [`MAKE_ROOM_AFTER`] for lack of
-/// room, kept reviewers first, then the longest quiet. A pod waiting for another reason (a taint, a volume, a quota)
-/// doesn't make anything park, and neither does a session whose own pod waits. `releasing` counts parked sessions whose
-/// pods are still going: the room they free is on its way, so they count against what's needed.
-pub fn to_park(
-    pending: &[Unschedulable],
-    candidates: &[Candidate],
-    releasing: usize,
-    now: DateTime<Utc>,
-) -> Vec<Uuid> {
-    let waiting: Vec<&Unschedulable> = pending
+/// Room a session's pod needs, in bytes of memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Need {
+    pub session: Uuid,
+    /// The node it's needed on: a growth there that's Deferred. None for a pod the scheduler can't place, which any
+    /// node with room will do for.
+    pub node: Option<String>,
+    pub memory: u64,
+}
+
+/// Memory a parked session's pod, still on its way out, is about to free.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Releasing {
+    pub node: Option<String>,
+    pub memory: u64,
+}
+
+/// What room the session pods need, from the cluster as the pod watch shows it: a pod that has waited
+/// [`MAKE_ROOM_AFTER`] for lack of room needs what it asks for anywhere, and a growth the node has Deferred needs what
+/// it adds on that node. An Infeasible growth needs nothing: no node it's on can ever fit it. A pod waiting for another
+/// reason (a taint, a volume, a quota) needs nothing either.
+pub fn needs(pending: &[Unschedulable], pods: &[Footprint]) -> Vec<Need> {
+    let mut needs: Vec<Need> = pending
         .iter()
         .filter(|p| !p.short_of.is_empty() && p.pending_for >= MAKE_ROOM_AFTER)
+        .filter_map(|p| {
+            let session: Uuid = p.session_id.parse().ok()?;
+            // A pod whose size the watch doesn't show counts as needing something, so at least one session parks.
+            let memory = pods
+                .iter()
+                .find(|f| f.session == session && f.live && f.node.is_none())
+                .map_or(0, Footprint::holds)
+                .max(1);
+            Some(Need {
+                session,
+                node: None,
+                memory,
+            })
+        })
         .collect();
-    if waiting.is_empty() {
-        return Vec::new();
-    }
-    let mut parkable: Vec<&Candidate> = candidates
-        .iter()
-        .filter(|c| c.quiet && now - c.active_at >= QUIET_FOR)
-        .filter(|c| !pending.iter().any(|p| p.session_id == c.id.to_string()))
-        .collect();
+    needs.extend(pods.iter().filter(|f| f.live).filter_map(|f| {
+        let (desired, allocated) = (f.memory.desired?, f.memory.allocated?);
+        (matches!(f.memory.resize, Some(Resize::Deferred(_))) && desired > allocated).then(|| {
+            Need {
+                session: f.session,
+                node: Some(f.node.clone()?),
+                memory: desired - allocated,
+            }
+        })
+    }));
+    needs
+}
+
+/// Which sessions to park to make room, in order: enough to free the memory `needs` adds up to, kept reviewers first,
+/// then the longest quiet. A growth Deferred on a node counts only the sessions on that node; a pod that can't be
+/// placed counts any left. Neither counts a session that needs room itself. `releasing` is what parked sessions' pods,
+/// still going, are about to free: it's on its way, so it counts against what's needed.
+///
+/// Memory freed on several nodes is counted together for a pod that can go anywhere, though it needs it on one: the
+/// scheduler doesn't say how much each node is short of. A pod that still waits once they're gone makes more park.
+pub fn to_park(
+    needs: &[Need],
+    candidates: &[Candidate],
+    releasing: &[Releasing],
+    now: DateTime<Utc>,
+) -> Vec<Uuid> {
+    let mut parkable: Vec<&Candidate> = parkable(needs, candidates, now).collect();
     parkable.sort_by_key(|c| (!c.kept_reviewer, c.active_at));
-    parkable
-        .into_iter()
-        .take(waiting.len().saturating_sub(releasing))
-        .map(|c| c.id)
-        .collect()
+    let mut parked = Vec::new();
+    let mut take = |on: Option<&str>, short: u64, parkable: &mut Vec<&Candidate>| {
+        let mut freed = 0;
+        parkable.retain(|c| {
+            if freed >= short || on.is_some_and(|node| c.node.as_deref() != Some(node)) {
+                return true;
+            }
+            freed += c.memory;
+            parked.push(c.id);
+            false
+        });
+    };
+    let mut nodes: Vec<&str> = needs.iter().filter_map(|n| n.node.as_deref()).collect();
+    nodes.sort_unstable();
+    nodes.dedup();
+    // What's on its way out on a node with a Deferred growth counts for that first.
+    let mut spare: u64 = releasing.iter().map(|r| r.memory).sum();
+    for node in nodes {
+        let need: u64 = needs
+            .iter()
+            .filter(|n| n.node.as_deref() == Some(node))
+            .map(|n| n.memory)
+            .sum();
+        let freeing: u64 = releasing
+            .iter()
+            .filter(|r| r.node.as_deref() == Some(node))
+            .map(|r| r.memory)
+            .sum();
+        spare -= freeing.min(need);
+        take(Some(node), need.saturating_sub(freeing), &mut parkable);
+    }
+    let anywhere: u64 = needs
+        .iter()
+        .filter(|n| n.node.is_none())
+        .map(|n| n.memory)
+        .sum();
+    take(None, anywhere.saturating_sub(spare), &mut parkable);
+    parked
+}
+
+/// The candidates parking could make room with: quiet for [`QUIET_FOR`], with a pod holding memory, and not needing
+/// room themselves.
+fn parkable<'a>(
+    needs: &'a [Need],
+    candidates: &'a [Candidate],
+    now: DateTime<Utc>,
+) -> impl Iterator<Item = &'a Candidate> {
+    candidates
+        .iter()
+        .filter(move |c| c.quiet && now - c.active_at >= QUIET_FOR && c.memory > 0)
+        .filter(move |c| !needs.iter().any(|n| n.session == c.id))
 }
 
 /// Why each session pod the cluster can't place waits, for the UIs of its session here. Every replica says so from its
@@ -122,7 +217,7 @@ fn quiet(live: &db::LiveFields) -> bool {
 }
 
 /// Looks at the session pods the cluster can't place: records an event for each that starts waiting, and parks quiet
-/// sessions when lack of room is why. Each park is a quiet one at the session's owner, so one that got busy meanwhile
+/// sessions when lack of room is why, or when a pod's node has Deferred its growth (ADR 39). Each park is a quiet one at the session's owner, so one that got busy meanwhile
 /// is left; the next check looks again. It runs on the replica that holds its job (ADR 38), so the sessions to park
 /// are counted once, from the live fields their owners stored. Says whether it got through, so a check that failed is
 /// tried again soon.
@@ -135,42 +230,20 @@ pub async fn check(state: &AppState, lease: &sloppod_db::jobs::Lease, told: &Tol
                 .emit(id, crate::events::unschedulable(&pod.short_of, reason(pod)));
         }
     }
-    if !pending
-        .iter()
-        .any(|p| !p.short_of.is_empty() && p.pending_for >= MAKE_ROOM_AFTER)
-    {
+    let pods = state.pods.footprints();
+    let needs = needs(&pending, &pods);
+    if needs.is_empty() {
         return true;
     }
     let now = Utc::now();
-    let rows = match db::room_candidates(&state.db, now - QUIET_FOR).await {
-        Ok(rows) => rows,
+    let (candidates, releasing) = match counted(state, &pods, now).await {
+        Ok(counted) => counted,
         Err(e) => {
             tracing::warn!(error = %e, "listing sessions to make room with");
             return false;
         }
     };
-    let mut candidates = Vec::new();
-    for (row, kept_reviewer) in rows {
-        let quiet = quiet(&row.live());
-        candidates.push(Candidate {
-            id: row.id,
-            kept_reviewer,
-            active_at: row.active_at,
-            quiet,
-        });
-    }
-    // Parks under way: their pods may take a while (up to their termination grace) to go and free the room.
-    let releasing = match db::parked_sessions(&state.db).await {
-        Ok(parked) => parked
-            .iter()
-            .filter(|row| state.placement.has_pod(&row.id.to_string()))
-            .count(),
-        Err(e) => {
-            tracing::warn!(error = %e, "listing parked sessions");
-            return false;
-        }
-    };
-    for id in to_park(&pending, &candidates, releasing, now) {
+    for id in to_park(&needs, &candidates, &releasing, now) {
         // Each park is made under the job's fence, so no other replica takes the job over until it's done and counts
         // the sessions after it; a replica that no longer holds the job parks nothing more of what it counted.
         let mut fenced = match state.db.begin().await {
@@ -193,7 +266,7 @@ pub async fn check(state: &AppState, lease: &sloppod_db::jobs::Lease, told: &Tol
         };
         match lifecycle::park_quiet(state, &row, "make_room").await {
             Ok(true) => {
-                tracing::info!(session = %id, "parked a quiet session to make room for one that can't be placed")
+                tracing::info!(session = %id, "parked a quiet session to make room for another")
             }
             Ok(false) => {}
             Err(e) => tracing::warn!(session = %id, error = %e, "parking a session to make room"),
@@ -205,9 +278,74 @@ pub async fn check(state: &AppState, lease: &sloppod_db::jobs::Lease, told: &Tol
     true
 }
 
+/// The sessions parking could make room with, each with its pod's node and memory, and what parks still under way are
+/// about to free: their pods may take a while (up to their termination grace) to go.
+async fn counted(
+    state: &AppState,
+    pods: &[Footprint],
+    now: DateTime<Utc>,
+) -> anyhow::Result<(Vec<Candidate>, Vec<Releasing>)> {
+    let live = |id: Uuid| pods.iter().find(|f| f.session == id && f.live);
+    let candidates = db::room_candidates(&state.db, now - QUIET_FOR)
+        .await?
+        .into_iter()
+        .map(|(row, kept_reviewer)| {
+            let pod = live(row.id);
+            Candidate {
+                id: row.id,
+                kept_reviewer,
+                active_at: row.active_at,
+                quiet: quiet(&row.live()),
+                node: pod.and_then(|f| f.node.clone()),
+                memory: pod.map_or(0, Footprint::holds),
+            }
+        })
+        .collect();
+    let parked: HashSet<Uuid> = db::parked_sessions(&state.db)
+        .await?
+        .iter()
+        .map(|row| row.id)
+        .collect();
+    let releasing = pods
+        .iter()
+        .filter(|f| parked.contains(&f.session))
+        .map(|f| Releasing {
+            node: f.node.clone(),
+            memory: f.holds(),
+        })
+        .collect();
+    Ok((candidates, releasing))
+}
+
+/// Whether making room for the session's pod has anything left to do: a park still under way, or a quiet session
+/// parking could free memory with. A move whose pod waits for room is given up only once there's nothing (ADR 39).
+pub async fn left_to_park(state: &AppState, session: Uuid) -> anyhow::Result<bool> {
+    // Parking does nothing for a pod waiting for anything but room, nor for one not made yet.
+    let short_of_room = state
+        .placement
+        .unschedulable()
+        .iter()
+        .any(|p| p.session_id == session.to_string() && !p.short_of.is_empty());
+    if !short_of_room {
+        return Ok(false);
+    }
+    let pods = state.pods.footprints();
+    let now = Utc::now();
+    let (candidates, releasing) = counted(state, &pods, now).await?;
+    let waiting = [Need {
+        session,
+        node: None,
+        memory: 1,
+    }];
+    Ok(!releasing.is_empty() || parkable(&waiting, &candidates, now).next().is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pods::PodMemory;
+
+    const GI: u64 = 1 << 30;
 
     fn pending(session: Uuid, message: &str, short_of: &[&str], secs: u64) -> Unschedulable {
         Unschedulable {
@@ -216,6 +354,15 @@ mod tests {
             short_of: short_of.iter().map(|s| s.to_string()).collect(),
             pending_for: Duration::from_secs(secs),
         }
+    }
+
+    fn short_of_memory(session: Uuid, secs: u64) -> Unschedulable {
+        pending(
+            session,
+            "0/4 nodes are available: 4 Insufficient memory.",
+            &["memory"],
+            secs,
+        )
     }
 
     fn candidate(
@@ -229,6 +376,43 @@ mod tests {
             kept_reviewer,
             active_at: now - chrono::Duration::minutes(minutes_quiet),
             quiet,
+            node: Some("a".into()),
+            memory: GI,
+        }
+    }
+
+    fn on(node: &str, memory: u64, c: Candidate) -> Candidate {
+        Candidate {
+            node: Some(node.into()),
+            memory,
+            ..c
+        }
+    }
+
+    fn anywhere(memory: u64) -> Need {
+        Need {
+            session: Uuid::new_v4(),
+            node: None,
+            memory,
+        }
+    }
+
+    fn footprint(
+        session: Uuid,
+        node: Option<&str>,
+        desired: u64,
+        allocated: Option<u64>,
+        resize: Option<Resize>,
+    ) -> Footprint {
+        Footprint {
+            session,
+            node: node.map(str::to_owned),
+            memory: PodMemory {
+                desired: Some(desired),
+                allocated,
+                resize,
+            },
+            live: true,
         }
     }
 
@@ -236,95 +420,175 @@ mod tests {
     fn a_pod_short_of_memory_makes_the_longest_quiet_session_park() {
         let now = Utc::now();
         let waiting = Uuid::new_v4();
-        let memory = pending(
-            waiting,
-            "0/4 nodes are available: 4 Insufficient memory.",
-            &["memory"],
-            120,
-        );
+        let need = needs(&[short_of_memory(waiting, 120)], &[]);
         let (recent, longest, busy) = (
             candidate(10, false, true, now),
             candidate(60, false, true, now),
             candidate(300, false, false, now),
         );
         let candidates = [recent.clone(), longest.clone(), busy];
-        assert_eq!(
-            to_park(std::slice::from_ref(&memory), &candidates, 0, now),
-            [longest.id]
-        );
+        assert_eq!(to_park(&need, &candidates, &[], now), [longest.id]);
 
         // A kept reviewer goes first, however recently it was busy.
         let reviewer = candidate(6, true, true, now);
         let candidates = [recent.clone(), longest.clone(), reviewer.clone()];
-        assert_eq!(
-            to_park(std::slice::from_ref(&memory), &candidates, 0, now),
-            [reviewer.id]
-        );
+        assert_eq!(to_park(&need, &candidates, &[], now), [reviewer.id]);
 
         // Not before it has waited a while, nor a session just active, nor the waiting session itself.
-        let brief = pending(
-            waiting,
-            "0/4 nodes are available: 4 Insufficient memory.",
-            &["memory"],
-            30,
-        );
-        assert!(to_park(&[brief], std::slice::from_ref(&longest), 0, now).is_empty());
-        assert!(
-            to_park(
-                std::slice::from_ref(&memory),
-                &[candidate(2, false, true, now)],
-                0,
-                now
-            )
-            .is_empty()
-        );
+        assert!(needs(&[short_of_memory(waiting, 30)], &[]).is_empty());
+        assert!(to_park(&need, &[candidate(2, false, true, now)], &[], now).is_empty());
         let mut itself = longest.clone();
         itself.id = waiting;
-        assert!(to_park(&[memory], &[itself], 0, now).is_empty());
+        assert!(to_park(&need, &[itself], &[], now).is_empty());
+    }
+
+    #[test]
+    fn as_many_park_as_free_the_memory_a_waiting_pod_asks_for() {
+        let now = Utc::now();
+        let waiting = Uuid::new_v4();
+        let need = needs(
+            &[short_of_memory(waiting, 120)],
+            &[footprint(waiting, None, 3 * GI, None, None)],
+        );
+        assert_eq!(
+            need,
+            [Need {
+                session: waiting,
+                node: None,
+                memory: 3 * GI
+            }]
+        );
+        let (first, second, third, fourth) = (
+            on("a", GI, candidate(60, false, true, now)),
+            on("b", GI, candidate(50, false, true, now)),
+            on("a", 2 * GI, candidate(40, false, true, now)),
+            on("b", 4 * GI, candidate(30, false, true, now)),
+        );
+        let candidates = [fourth.clone(), third.clone(), second.clone(), first.clone()];
+        assert_eq!(
+            to_park(&need, &candidates, &[], now),
+            [first.id, second.id, third.id]
+        );
+        // A session whose pod holds no memory the watch shows frees none.
+        let unknown = on("a", 0, candidate(90, false, true, now));
+        assert_eq!(
+            to_park(&need, &[unknown, fourth.clone()], &[], now),
+            [fourth.id]
+        );
+        // Two waiting pods need what they ask for together.
+        let both = [anywhere(GI), anywhere(GI)];
+        assert_eq!(to_park(&both, &candidates, &[], now), [first.id, second.id]);
     }
 
     #[test]
     fn a_park_still_releasing_its_room_counts_towards_what_a_waiting_pod_needs() {
         let now = Utc::now();
-        let memory = pending(
-            Uuid::new_v4(),
-            "0/4 nodes are available: 4 Insufficient memory.",
-            &["memory"],
-            120,
-        );
+        let need = [anywhere(2 * GI)];
         let (first, second) = (
             candidate(60, false, true, now),
             candidate(30, false, true, now),
         );
-        // The first check parks one.
-        let parked = to_park(
-            std::slice::from_ref(&memory),
-            &[first.clone(), second.clone()],
-            0,
-            now,
-        );
-        assert_eq!(parked, [first.id]);
-        // Its pod is still terminating at the next checks, and the same pod still waits: nothing more parks.
-        for _ in 0..3 {
-            assert!(
-                to_park(
-                    std::slice::from_ref(&memory),
-                    std::slice::from_ref(&second),
-                    1,
-                    now
-                )
-                .is_empty()
-            );
-        }
-        // Its pod gone, a pod still waiting is short of more room than that.
+        // The first check parks both.
         assert_eq!(
-            to_park(
-                std::slice::from_ref(&memory),
-                std::slice::from_ref(&second),
-                0,
-                now
+            to_park(&need, &[first.clone(), second.clone()], &[], now),
+            [first.id, second.id]
+        );
+        let third = candidate(20, false, true, now);
+        // Their pods are still terminating at the next checks, and the same pod still waits: nothing more parks.
+        let releasing = [
+            Releasing {
+                node: Some("a".into()),
+                memory: GI,
+            },
+            Releasing {
+                node: Some("b".into()),
+                memory: GI,
+            },
+        ];
+        assert!(to_park(&need, std::slice::from_ref(&third), &releasing, now).is_empty());
+        // One gone, the other still going: one more.
+        assert_eq!(
+            to_park(&need, std::slice::from_ref(&third), &releasing[..1], now),
+            [third.id]
+        );
+    }
+
+    #[test]
+    fn a_deferred_growth_parks_quiet_sessions_on_its_node_only() {
+        let now = Utc::now();
+        let growing = Uuid::new_v4();
+        let pods = [
+            footprint(
+                growing,
+                Some("a"),
+                4 * GI,
+                Some(2 * GI),
+                Some(Resize::Deferred("Node didn't have enough capacity".into())),
             ),
-            [second.id]
+            // A growth the kubelet is applying, and one no node fits, need nothing.
+            footprint(
+                Uuid::new_v4(),
+                Some("b"),
+                2 * GI,
+                Some(GI),
+                Some(Resize::InProgress),
+            ),
+            footprint(
+                Uuid::new_v4(),
+                Some("b"),
+                9 * GI,
+                Some(GI),
+                Some(Resize::Infeasible("never".into())),
+            ),
+        ];
+        let need = needs(&[], &pods);
+        assert_eq!(
+            need,
+            [Need {
+                session: growing,
+                node: Some("a".into()),
+                memory: 2 * GI
+            }]
+        );
+        let (elsewhere, here, also_here, later) = (
+            on("b", 4 * GI, candidate(90, false, true, now)),
+            on("a", GI, candidate(60, false, true, now)),
+            on("a", GI, candidate(40, false, true, now)),
+            on("a", GI, candidate(20, false, true, now)),
+        );
+        let candidates = [
+            elsewhere.clone(),
+            here.clone(),
+            also_here.clone(),
+            later.clone(),
+        ];
+        assert_eq!(
+            to_park(&need, &candidates, &[], now),
+            [here.id, also_here.id]
+        );
+        // Nothing on its node to park: none elsewhere park for it.
+        assert!(to_park(&need, std::slice::from_ref(&elsewhere), &[], now).is_empty());
+        // A park releasing on its node counts for it; one on another node doesn't.
+        let releasing = |node: &str| {
+            [Releasing {
+                node: Some(node.into()),
+                memory: GI,
+            }]
+        };
+        assert_eq!(to_park(&need, &candidates, &releasing("a"), now), [here.id]);
+        assert_eq!(
+            to_park(&need, &candidates, &releasing("b"), now),
+            [here.id, also_here.id]
+        );
+        // With a pod waiting to be placed as well, that one takes what's left anywhere, after the node's own.
+        let both = [need[0].clone(), anywhere(GI)];
+        assert_eq!(
+            to_park(&both, &candidates, &releasing("b"), now),
+            [here.id, also_here.id]
+        );
+        assert_eq!(
+            to_park(&both, &candidates, &[], now),
+            [here.id, also_here.id, elsewhere.id]
         );
     }
 
@@ -337,15 +601,9 @@ mod tests {
             &[],
             600,
         );
-        assert!(
-            to_park(
-                std::slice::from_ref(&volume),
-                &[candidate(60, true, true, now)],
-                0,
-                now
-            )
-            .is_empty()
-        );
+        let need = needs(std::slice::from_ref(&volume), &[]);
+        assert!(need.is_empty());
+        assert!(to_park(&need, &[candidate(60, true, true, now)], &[], now).is_empty());
         assert!(!short_of_room(std::slice::from_ref(&volume)));
         assert_eq!(reason(&volume), volume.message);
     }

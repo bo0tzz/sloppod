@@ -161,6 +161,43 @@ fn memory_of(pod: &Pod) -> PodMemory {
     }
 }
 
+/// Where a session pod is and the memory it holds there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Footprint {
+    pub session: Uuid,
+    /// The node it's bound to, once it is.
+    pub node: Option<String>,
+    pub memory: PodMemory,
+    /// Neither being deleted nor ended.
+    pub live: bool,
+}
+
+impl Footprint {
+    /// The memory the scheduler counts it as holding: the larger of what its spec asks for and what the kubelet has
+    /// applied, so a pending growth holds its room.
+    pub fn holds(&self) -> u64 {
+        self.memory
+            .desired
+            .max(self.memory.allocated)
+            .unwrap_or_default()
+    }
+}
+
+fn footprint(pod: &Pod) -> Option<Footprint> {
+    if matches!(
+        pod.status.as_ref().and_then(|s| s.phase.as_deref()),
+        Some("Succeeded" | "Failed")
+    ) {
+        return None;
+    }
+    Some(Footprint {
+        session: session_of(pod)?,
+        node: pod.spec.as_ref().and_then(|s| s.node_name.clone()),
+        memory: memory_of(pod),
+        live: is_live(pod),
+    })
+}
+
 /// A Kubernetes time, which is to the second.
 fn time(
     t: &k8s_openapi::apimachinery::pkg::apis::meta::v1::Time,
@@ -354,6 +391,15 @@ impl PodIndex {
             .state()
             .iter()
             .filter_map(|pod| unschedulable(pod, now))
+            .collect()
+    }
+
+    /// Every session pod's node and memory, live or on its way out: what making room counts (`room::check`).
+    pub fn footprints(&self) -> Vec<Footprint> {
+        self.store
+            .state()
+            .iter()
+            .filter_map(|pod| footprint(pod))
             .collect()
     }
 
