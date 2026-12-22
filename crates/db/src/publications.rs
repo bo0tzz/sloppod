@@ -203,7 +203,7 @@ pub struct New<'a> {
 /// What publishing came to.
 pub enum Published {
     /// The publication, and whether it was already live.
-    Done(Publication, bool),
+    Done(Box<Publication>, bool),
     /// The shown file is retracted, or its session archived or deleted.
     Gone,
     /// The link is a live site, and `not_over_site` was set.
@@ -271,7 +271,7 @@ pub async fn publish(db: &PgPool, snapshot: &Snapshot, new: New<'_>) -> sqlx::Re
     .await?;
     if let Some(publication) = updated {
         tx.commit().await?;
-        return Ok(Published::Done(publication, true));
+        return Ok(Published::Done(Box::new(publication), true));
     }
     let publication = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "insert into publications (id, owner, session_id, shown_id, name, token_hash, sealed_token, snapshot_id, \
@@ -293,7 +293,7 @@ pub async fn publish(db: &PgPool, snapshot: &Snapshot, new: New<'_>) -> sqlx::Re
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Published::Done(publication, false))
+    Ok(Published::Done(Box::new(publication), false))
 }
 
 /// The live publication of a shown file, if it has one.

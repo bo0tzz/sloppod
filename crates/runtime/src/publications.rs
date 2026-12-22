@@ -402,7 +402,7 @@ impl Publications {
         .await
         .map_err(internal)?;
         let (publication, updated) = match published {
-            records::Published::Done(publication, updated) => (publication, updated),
+            records::Published::Done(publication, updated) => (*publication, updated),
             records::Published::Gone => {
                 return Err(
                     "the file was retracted, or its session archived or deleted, since, so it isn't published".into(),
