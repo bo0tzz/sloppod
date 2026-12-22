@@ -169,7 +169,7 @@
         <Icon icon={mdiDownload} size="1.1em" aria-hidden />
         Download
       </a>
-      {#if publication && justPublished?.id !== publication.id}
+      {#if publication?.url && justPublished?.id !== publication.id}
         <button type="button" class="text-primary flex items-center gap-1 text-sm" onclick={copyLink} data-testid="shown-copy-link">
           <Icon icon={mdiEarth} size="1.1em" aria-hidden />
           {linkCopier.state === 'copied' ? 'Copied' : linkCopier.state === 'failed' ? "Couldn't copy: the browser refused" : 'Copy public link'}
