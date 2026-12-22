@@ -967,11 +967,13 @@ When a turn ends with work there (changes not committed, commits on no remote, a
 Each state is raised once: a session keeping changes local on purpose is asked again only when a checkout moves to another commit, its counts change, or the branches it names change.
 
 **Proposals that may be stale**: a proposal waiting for a decision is what the user acts on, so the session prompt tells agents to withdraw or update one as soon as later work makes it wrong or unwanted; more commits on its branch need neither, since it follows its branch.
-As a backstop, when a work session's turn ends with nothing running and the turn-end judgement sent no notice, and the session has proposals made before the turn that wait for a decision (`pending` or `changes_requested`), the agent is reminded to check that each still stands, if the turn did work: it pushed to a branch of its own (its session branch, one named after it, or one the board has posted for it) or made another proposal.
-A push counts by its branch, not by who made it: a sub-session's push to a branch named after its parent's counts for the parent too, which then gets one reminder it didn't need.
-The turn counts from when the hub saw the turn before it end, so a replica that hasn't yet seen two of the session's turns end sends none.
+As a backstop, when a work session's turn ends with nothing running and the turn-end judgement sent no notice, and the session has proposals made before the turns since the last such check that wait for a decision (`pending` or `changes_requested`), the agent is reminded to check that each still stands, if those turns did work: they pushed to a branch of the session's (its session branch, one named after it, or one the board has posted for it) or made another proposal.
+A turn whose check was skipped (while work went on elsewhere for the session, such as a replacement in review) is counted at the next check.
+The turns count from when the hub saw the turn before the first of them end, so a replica that hasn't yet seen two of the session's turns end sends none.
+A push counts by its branch, not by who made it, and from when the runtime let it through, not from when it landed: a sub-session's push to a branch named after its parent's counts for the parent too, as does a push GitHub then refused, and each may cost one reminder that wasn't needed.
 The reminder lists the proposals with their ids, and says that commits pushed to a proposal's branch are followed by it and need neither a withdrawal nor an update.
-Each proposal is named in one reminder at most, kept in the memory of the replica that owns the session, so it may be named again after a restart or a handover; a turn that did neither, such as one that only answered a question, isn't reminded, nor one while work goes on elsewhere for the session (as for the turn-end judgement), nor a session that called `finish_session`.
+Each proposal is named once for a push and once for another proposal at most, so a reminder after a routine push leaves one for a replacement; that's kept in the memory of the replica that owns the session, so it may be named again after a restart or a handover.
+A turn that did neither, such as one that only answered a question, isn't reminded, nor a session that called `finish_session`.
 It's counted as the `sloppod.turn_end.proposals_reminded` event.
 
 **News wakes a parked session** ([#539](https://github.com/bo0tzz/sloppod/issues/539)), so parking a session as soon as its pull request is up closes it out: it comes back only when there's something to do.
