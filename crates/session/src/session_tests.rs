@@ -3930,6 +3930,26 @@ async fn a_gap_counts_from_the_agents_last_output_not_the_turns_start() {
 }
 
 #[tokio::test]
+async fn the_last_turn_counts_from_the_end_of_the_one_before_whatever_was_steered_into_it() {
+    let mut h = Harness::ready().await;
+    assert_eq!(h.hub.last_turn_after(h.id).await, (0, None));
+    prompt_and_answer(&mut h, "First").await;
+    assert_eq!(h.hub.last_turn_after(h.id).await, (1, None));
+
+    // A notice steered in mid-turn doesn't move where the turn began.
+    h.hub.set_now(later(10));
+    let turn = h.prompt("Second");
+    let request = h.next().await;
+    h.hub.set_now(later(20));
+    h.hub.notify(h.id, "sloppod: merged.".into()).await;
+    assert_eq!(h.next().await["method"], "_session/steering");
+    h.hub.set_now(later(30));
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+    assert_eq!(h.hub.last_turn_after(h.id).await, (2, Some(later(0))));
+}
+
+#[tokio::test]
 async fn a_notice_always_carries_the_time() {
     let mut h = Harness::ready().await;
     h.hub.notify(h.id, "sloppod: approved.".into()).await;
