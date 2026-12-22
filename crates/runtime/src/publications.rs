@@ -13,11 +13,12 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use axum::Json;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use axum::routing::{MethodRouter, any};
+use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
@@ -221,16 +222,6 @@ impl Publications {
         id: Uuid,
     ) -> Result<(Snapshot, bool), String> {
         let (record, content_type, bytes) = shown.frozen(session.id, id).await?;
-        let held = records::snapshots_size(&self.db, &session.owner)
-            .await
-            .map_err(internal)?;
-        if held as u64 + bytes.len() as u64 > self.quota {
-            return Err(format!(
-                "publishing it would take its owner's published files past their quota of {} MiB; they can revoke \
-                 publications they no longer need in Settings",
-                self.quota / (1024 * 1024)
-            ));
-        }
         let snapshot = Snapshot {
             id: Uuid::now_v7(),
             owner: session.owner.clone(),
@@ -247,10 +238,18 @@ impl Publications {
             content_type,
         };
         let scripted = has_script(&snapshot.content_type, &bytes);
-        // Recorded before it's stored, so the sweep never takes a stored snapshot for one nothing recorded.
-        records::add_snapshot(&self.db, &snapshot)
+        // Recorded before it's stored, so the sweep never takes a stored snapshot for one nothing recorded; the record
+        // holds its room in the quota, and is let go if storing fails.
+        if !records::add_snapshot(&self.db, &snapshot, self.quota)
             .await
-            .map_err(internal)?;
+            .map_err(internal)?
+        {
+            return Err(format!(
+                "publishing it would take its owner's published files past their quota of {} MiB; they can revoke \
+                 publications they no longer need in Settings",
+                self.quota / (1024 * 1024)
+            ));
+        }
         if let Err(e) = self
             .blobs
             .put(&BlobKey::published(snapshot.id), bytes.to_vec())
@@ -504,7 +503,8 @@ impl ProposalKind for Publish {
             .map_err(|e| Error::new(e.to_string()))?;
         Ok(json!({
             "snapshot": payload["snapshot"],
-            "previous_snapshot": previous.map(|p| p.snapshot_id),
+            "previous_snapshot": previous.as_ref().map(|p| p.snapshot_id),
+            "previous_content_type": previous.map(|p| p.content_type),
         }))
     }
 
@@ -752,22 +752,56 @@ fn respond(name: &str, content_type: &str, body: Body, policy: &'static str) -> 
 
 // The public route.
 
-/// Requests each client address made in the current window.
-static RATES: LazyLock<Mutex<HashMap<String, (Instant, u32)>>> = LazyLock::new(Default::default);
+/// The most client addresses a replica tracks at once (a few MB). While it tracks that many, a new address is refused
+/// until the next prune makes room: only a flood from that many addresses in a window gets there.
+const RATE_CLIENTS: usize = 100_000;
+
+/// Requests each client address made in its current window.
+struct Rates {
+    clients: HashMap<String, (Instant, u32)>,
+    pruned: Instant,
+    capacity: usize,
+}
+
+impl Rates {
+    fn new(capacity: usize, now: Instant) -> Self {
+        Self {
+            clients: HashMap::new(),
+            pruned: now,
+            capacity,
+        }
+    }
+
+    /// Whether `client` may make another request at `now`. Addresses whose window has passed are forgotten once a
+    /// window, so no request scans the map more often than that.
+    fn allow(&mut self, client: &str, now: Instant) -> bool {
+        if now.duration_since(self.pruned) >= RATE_WINDOW {
+            self.clients
+                .retain(|_, (start, _)| now.duration_since(*start) < RATE_WINDOW);
+            self.pruned = now;
+        }
+        let entry = match self.clients.get_mut(client) {
+            Some(entry) => entry,
+            None if self.clients.len() >= self.capacity => return false,
+            None => self.clients.entry(client.to_owned()).or_insert((now, 0)),
+        };
+        if now.duration_since(entry.0) >= RATE_WINDOW {
+            *entry = (now, 0);
+        }
+        entry.1 += 1;
+        entry.1 <= RATE
+    }
+}
+
+static RATES: LazyLock<Mutex<Rates>> =
+    LazyLock::new(|| Mutex::new(Rates::new(RATE_CLIENTS, Instant::now())));
 
 /// Whether `client` may make another request now.
 fn within_rate(client: &str) -> bool {
-    let now = Instant::now();
-    let mut rates = RATES.lock().unwrap_or_else(|e| e.into_inner());
-    if rates.len() > 10_000 {
-        rates.retain(|_, (start, _)| now.duration_since(*start) < RATE_WINDOW);
-    }
-    let entry = rates.entry(client.to_owned()).or_insert((now, 0));
-    if now.duration_since(entry.0) >= RATE_WINDOW {
-        *entry = (now, 0);
-    }
-    entry.1 += 1;
-    entry.1 <= RATE
+    RATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .allow(client, Instant::now())
 }
 
 /// The client's address: the last one the gateway added to `X-Forwarded-For`, else the connection's.
@@ -783,7 +817,21 @@ fn client(headers: &HeaderMap, peer: SocketAddr) -> String {
         .unwrap_or_else(|| peer.ip().to_string())
 }
 
-fn not_found() -> Response {
+/// The public routes, `serve` at `/public/{token}/{name}`: anything else under `/public` gets the same `404`, never the
+/// UI, which the deployer may route there without a login.
+pub fn routes<S: Clone + Send + Sync + 'static>(serve: MethodRouter<S>) -> Router<S> {
+    Router::new()
+        .route(&format!("{PREFIX}/{{token}}/{{name}}"), serve)
+        .route(PREFIX, any(not_found))
+        .route(&format!("{PREFIX}/"), any(not_found))
+        .route(&format!("{PREFIX}/{{*rest}}"), any(not_found))
+}
+
+async fn not_found() -> Response {
+    not_found_response()
+}
+
+fn not_found_response() -> Response {
     let mut response = (StatusCode::NOT_FOUND, "not found").into_response();
     response
         .headers_mut()
@@ -815,7 +863,7 @@ impl Publications {
     pub async fn serve(&self, token: &str, name: &str, host: Option<&str>) -> Response {
         let publication = match records::by_token(&self.db, &token_hash(token)).await {
             Ok(Some(p)) if p.name == name => p,
-            Ok(_) => return not_found(),
+            Ok(_) => return not_found_response(),
             Err(e) => {
                 tracing::warn!(error = %e, "finding a publication");
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -827,7 +875,7 @@ impl Publications {
             .await
         {
             Ok(Some(bytes)) => bytes,
-            Ok(None) => return not_found(),
+            Ok(None) => return not_found_response(),
             Err(e) => {
                 tracing::warn!(publication = %publication.id, error = %e, "reading a publication's snapshot");
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();

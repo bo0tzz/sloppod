@@ -624,7 +624,7 @@
               {#if detail?.previous_snapshot}
                 <div class="flex flex-col gap-1">
                   <Text size="small" fontWeight="semi-bold">Published now</Text>
-                  {@render snapshotView(detail.previous_snapshot, publishing.content_type, 'proposal-publish-previous')}
+                  {@render snapshotView(detail.previous_snapshot, detail.previous_content_type ?? publishing.content_type, 'proposal-publish-previous')}
                 </div>
               {/if}
               <div class="flex flex-col gap-1">
