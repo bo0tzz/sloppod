@@ -79,9 +79,18 @@ impl Pod {
         if self.port == 0 {
             return Some("a pod on port 0, which is any port".to_owned());
         }
+        // The rule sets it from `namespace`, which would leave such a pod with no labels of its own.
+        if self.labels.contains_key(NAMESPACE_LABEL) {
+            return Some(format!(
+                "a pod labelled {NAMESPACE_LABEL}, which is its namespace"
+            ));
+        }
         None
     }
 }
+
+/// Cilium's label for a pod's namespace.
+const NAMESPACE_LABEL: &str = "k8s:io.kubernetes.pod.namespace";
 
 /// The rule that lets a session reach `pod`, on its port.
 fn pod_rule(pod: &Pod) -> Value {
@@ -90,10 +99,7 @@ fn pod_rule(pod: &Pod) -> Value {
         .iter()
         .map(|(name, value)| (name.clone(), json!(value)))
         .collect();
-    labels.insert(
-        "k8s:io.kubernetes.pod.namespace".to_owned(),
-        json!(pod.namespace),
-    );
+    labels.insert(NAMESPACE_LABEL.to_owned(), json!(pod.namespace));
     json!({
         "toEndpoints": [{"matchLabels": labels}],
         "toPorts": [{"ports": [{"port": pod.port.to_string(), "protocol": "TCP"}]}],
@@ -1433,6 +1439,12 @@ mod tests {
         // An empty map would select every pod of the namespace, and port 0 is every port.
         assert!(named("{}", 8000).refusal().is_some());
         assert!(named(r#"{"app": "mock"}"#, 0).refusal().is_some());
+        // The namespace's own label names no pod in it.
+        assert!(
+            named(r#"{"k8s:io.kubernetes.pod.namespace": "slop"}"#, 8000)
+                .refusal()
+                .is_some()
+        );
         // A label map that isn't there, or a field that isn't one, doesn't read at all.
         assert!(serde_json::from_str::<Pod>(r#"{"namespace": "slop", "port": 8000}"#).is_err());
         assert!(

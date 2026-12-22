@@ -112,12 +112,22 @@ cleanup_mock_github() {
   [[ $mock_github == 1 ]] || return 0
   k set env deploy/mock-model MOCK_GITHUB_TOKEN- MOCK_GITHUB_APP_PUBKEY- >/dev/null 2>&1 || true
   k delete secret e2e-mock-github --ignore-not-found >/dev/null 2>&1 || true
+  # The pods that had the token in their environment are gone once the rollout without it has finished.
+  k rollout status deploy/mock-model --timeout 3m >/dev/null 2>&1 || true
+}
+# The session on the fake repository is deleted on a failure too: its pod mounts the run's store, which the next run
+# empties.
+id2=
+cleanup_repo_session() {
+  [[ -n $id2 ]] || return 0
+  curl -fsS -X DELETE "$api/sessions/$id2" >/dev/null 2>&1
 }
 selector=app.kubernetes.io/name=sloppod,app.kubernetes.io/component=runtime
 previews_forwarder=
 # On a failure, every replica's log is printed before restore_env rolls the runtime and they go.
 on_exit() {
   local status=$?
+  cleanup_repo_session || echo "the session $id2 on the fake repository could not be deleted: it stays" >&2
   cleanup_app || echo "the e2e-app credential $app_created could not be deleted: it stays" >&2
   cleanup_token || echo "the e2e-token credential $token_created could not be deleted: it stays" >&2
   cleanup_mock_github
@@ -151,11 +161,11 @@ k apply -f "$here/mock-model.yaml" >/dev/null
 app_key=
 if [[ -n ${GITHUB_TOKEN:-} ]]; then
   app_key=$(openssl genrsa -traditional 2048 2>/dev/null)
+  mock_github=1
   k create secret generic e2e-mock-github --from-literal=MOCK_GITHUB_TOKEN="$GITHUB_TOKEN" \
     --from-literal=MOCK_GITHUB_APP_PUBKEY="$(printf '%s' "$app_key" | openssl rsa -pubout 2>/dev/null)" \
     --dry-run=client -o yaml | k apply -f - >/dev/null
   k set env deploy/mock-model --from=secret/e2e-mock-github >/dev/null
-  mock_github=1
 else
   k set env deploy/mock-model MOCK_GITHUB_TOKEN- MOCK_GITHUB_APP_PUBKEY- >/dev/null 2>&1 || true
   k delete secret e2e-mock-github --ignore-not-found >/dev/null 2>&1 || true
@@ -1222,7 +1232,7 @@ after=$(ctl log "$id" | grep -c 'the runtime restarted' || true)
 
 step "clean up"
 curl -fsS -X DELETE "$api/sessions/$id" >/dev/null
-curl -fsS -X DELETE "$api/sessions/$id2" >/dev/null
+curl -fsS -X DELETE "$api/sessions/$id2" >/dev/null && id2=
 curl -fsS -X DELETE "$api/work/graphs/$graph" >/dev/null
 # The credentials go before the run says it passed: an App left behind would make the next run take it for the user's
 # own and skip the webhook and pull request steps, so a run that can't delete it fails; a token left behind keeps
