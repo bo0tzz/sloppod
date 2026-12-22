@@ -10555,13 +10555,17 @@ test('the owner publishes a shown file from its card, which copies its link, and
   await expect(card.getByTestId('shown-copy-link')).toHaveText('Copied');
   expect(await copiedTexts(page)).toHaveLength(1);
   expect((await copiedTexts(page))[0]).toMatch(PUBLIC_LINK);
-  // Revoked elsewhere while the card still holds it, publishing again makes a new link, which the card then offers.
+  // Revoked elsewhere while the card still holds it, publishing again finds it ended; publishing anew makes a new link,
+  // which the card then offers.
   const old = (await copiedTexts(page))[0];
   const live: { id: string; shown_id: string; revoked_at?: string }[] = await (await page.request.get('/api/v1/publications')).json();
   const [file]: { id: string }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
   await page.request.delete(`/api/v1/publications/${live.find((p) => p.shown_id === file.id && !p.revoked_at)!.id}`);
   await card.getByTestId('shown-publish').click();
   await page.getByRole('dialog').getByRole('button', { name: 'Publish again' }).click();
+  await expect(card.getByTestId('shown-publish-error')).toContainText('Its link ended meanwhile');
+  await card.getByTestId('shown-publish').click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
   await expect(card.getByTestId('published-link-url')).toHaveText(PUBLIC_LINK);
   await expect(card.getByTestId('published-link-url')).not.toHaveText(old);
   await expect(card.getByTestId('shown-copy-link')).toHaveCount(0);
@@ -10634,6 +10638,7 @@ test('publishing from a card picks how long the link lasts, and publishing again
 
 test('a link past its expiry has ended before the sweep revokes it: the card publishes anew, and Settings lists it as expired', async ({ page }) => {
   const id = await createSession(page, 'Show: out/notes.txt');
+  await expect(page.getByTestId('shown-card')).toBeVisible();
   const shown: { id: string }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
   // The mock takes an expiry in the past, which the runtime refuses: a link that ran out and isn't swept yet.
   const expired: { id: string } = await (
@@ -10646,7 +10651,7 @@ test('a link past its expiry has ended before the sweep revokes it: the card pub
   await card.getByTestId('shown-publish').click();
   await expect(page.getByTestId('publish-dialog').getByTestId('publish-expiry')).toHaveValue('never');
   await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
-  await expect(card.getByTestId('shown-copy-link')).toBeVisible();
+  await expect(card.getByTestId('published-link-url')).toBeVisible();
   const list: { id: string; session_id: string; revoked_at?: string }[] = await (await page.request.get('/api/v1/publications')).json();
   const fresh = list.find((p) => p.session_id === id && !p.revoked_at);
   expect(fresh?.id).not.toBe(expired.id);
@@ -10658,6 +10663,7 @@ test('a link past its expiry has ended before the sweep revokes it: the card pub
   await expect(card.getByTestId('shown-publish-error')).toContainText('Its link ended meanwhile');
   // The card drops the dead link, so trying again picks an expiry for a new one.
   await expect(card.getByTestId('shown-copy-link')).toHaveCount(0);
+  await expect(card.getByTestId('published-link-url')).toHaveCount(0);
   await expect(card.getByTestId('shown-publish')).toHaveText('Publish');
   const after: { session_id: string; revoked_at?: string }[] = await (await page.request.get('/api/v1/publications')).json();
   expect(after.filter((p) => p.session_id === id && !p.revoked_at)).toHaveLength(0);

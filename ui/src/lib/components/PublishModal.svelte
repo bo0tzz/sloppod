@@ -31,7 +31,7 @@
       <Text size="small">
         {again
           ? 'Its public link will serve the file as it is now.'
-          : 'Anyone with the link can open the file as it is now, without signing in, until you revoke it in Settings.'}
+          : 'Anyone with the link can open the file as it is now, without signing in, until it runs out or you revoke it in Settings.'}
       </Text>
       <label class="flex items-center gap-2 text-sm">
         The link lasts
