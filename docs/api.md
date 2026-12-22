@@ -586,7 +586,7 @@ type Credential = {
 
 What's left of the usage limits of the user's inference credentials, as last reported (#140).
 Claude Code reports a Claude subscription's limits in its sessions' `usage_update`s (`_meta["_claude/rateLimit"]`), under the Claude account last attached to the session's requests; they're known once a session has used it.
-Every ChatGPT login's are read from ChatGPT every five minutes, as the Codex CLI reads them, since codex-acp doesn't report them.
+Every ChatGPT login's are read from ChatGPT every five minutes, as the Codex CLI reads them; sloppod doesn't take them from the quota reports codex-acp sends since 2.14.
 Each report updates the windows it covers and keeps the others as they were; one that arrives after a newer one changes nothing the newer one said.
 A ChatGPT report that isn't as expected is logged and ignored.
 A quota reads as it stands now: a window whose reset has passed shows as unused, and a refusal ends at its `resets_at`; one reported without a reset reads as resetting 30 minutes after it was reported, when the account is tried again.
