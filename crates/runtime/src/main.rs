@@ -747,14 +747,7 @@ async fn main() -> anyhow::Result<()> {
             traces::requests::layer,
         ))
         .route(webhooks::PATH, post(webhooks::receive))
-        .route(
-            &format!("{}/{{token}}/", publications::PREFIX),
-            get(publications::serve),
-        )
-        .route(
-            &format!("{}/{{token}}/{{*path}}", publications::PREFIX),
-            get(publications::serve),
-        )
+        .merge(publications::routes(get(publications::serve)))
         .route(oauth::CLIENT_PATH, get(oauth::client_document))
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(ready))

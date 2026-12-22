@@ -648,7 +648,7 @@
                       testid="proposal-publish-previous"
                     />
                   {:else}
-                    {@render snapshotView(detail.previous_snapshot, publishing.content_type, 'proposal-publish-previous')}
+                    {@render snapshotView(detail.previous_snapshot, detail.previous_content_type ?? publishing.content_type, 'proposal-publish-previous')}
                   {/if}
                 </div>
               {/if}

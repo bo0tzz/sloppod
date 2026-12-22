@@ -992,6 +992,8 @@ export type ProposalDetail = Proposal & {
   interdiff_error?: string;
   /** `sloppod.shown.publish` of a file published already: the snapshot its link serves now. */
   previous_snapshot?: string | null;
+  /** The type of that snapshot, which may differ from the proposed one's. */
+  previous_content_type?: string | null;
   /** `sloppod.shown.publish`: the entry page's name and whether it's a site, of what its link serves now. */
   previous_name?: string | null;
   previous_site?: boolean;

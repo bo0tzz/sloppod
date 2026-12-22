@@ -1160,7 +1160,11 @@ async fn the_files_host_serves_a_snapshot_for_review(pool: PgPool) {
         files: 2,
     };
     let ours = snapshot(s.session);
-    records::add_snapshot(&s.pool, &ours).await.unwrap();
+    assert!(
+        records::add_snapshot(&s.pool, &ours, u64::MAX)
+            .await
+            .unwrap()
+    );
     records::add_snapshot_files(
         &s.pool,
         &[records::SnapshotFile {
@@ -1183,7 +1187,11 @@ async fn the_files_host_serves_a_snapshot_for_review(pool: PgPool) {
         .unwrap();
     let other_session = sloppod_db::test_util::session(&s.pool, "dev").await;
     let theirs = snapshot(other_session);
-    records::add_snapshot(&s.pool, &theirs).await.unwrap();
+    assert!(
+        records::add_snapshot(&s.pool, &theirs, u64::MAX)
+            .await
+            .unwrap()
+    );
     s.blobs
         .put(&BlobKey::published(theirs.id), b"<p>".to_vec())
         .await

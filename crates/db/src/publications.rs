@@ -61,8 +61,24 @@ const COLUMNS: &str = "id, owner, session_id, shown_id, name, token_hash, sealed
     coalesce((select s.site from publication_snapshots s where s.id = snapshot_id), false) as site, \
     coalesce((select s.files from publication_snapshots s where s.id = snapshot_id), 1) as files";
 
-/// Records a snapshot whose bytes are stored.
-pub async fn add_snapshot(db: &PgPool, snapshot: &Snapshot) -> sqlx::Result<()> {
+/// Records a snapshot whose bytes are about to be stored, if the owner's snapshots stay within `quota` bytes with it;
+/// whether it did. One owner's snapshots are recorded one at a time, so two at once can't both take the last room.
+pub async fn add_snapshot(db: &PgPool, snapshot: &Snapshot, quota: u64) -> sqlx::Result<bool> {
+    let mut tx = db.begin().await?;
+    sqlx::query(
+        "select pg_advisory_xact_lock(hashtextextended('sloppod.publication_quota:' || $1, 0))",
+    )
+    .bind(&snapshot.owner)
+    .execute(&mut *tx)
+    .await?;
+    let (held,): (Option<i64>,) =
+        sqlx::query_as("select sum(size)::bigint from publication_snapshots where owner = $1")
+            .bind(&snapshot.owner)
+            .fetch_one(&mut *tx)
+            .await?;
+    if held.unwrap_or(0).max(0) as u64 + snapshot.size.max(0) as u64 > quota {
+        return Ok(false);
+    }
     sqlx::query(
         "insert into publication_snapshots \
              (id, owner, session_id, shown_id, name, content_type, size, created_at, site, files) \
@@ -78,9 +94,10 @@ pub async fn add_snapshot(db: &PgPool, snapshot: &Snapshot) -> sqlx::Result<()> 
     .bind(snapshot.created_at)
     .bind(snapshot.site)
     .bind(snapshot.files)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
-    Ok(())
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Records a site's other files, before their bytes are stored.
@@ -136,16 +153,6 @@ pub async fn snapshot(db: &PgPool, id: Uuid) -> sqlx::Result<Option<Snapshot>> {
     .bind(id)
     .fetch_optional(db)
     .await
-}
-
-/// The bytes the owner's snapshots hold, for their quota.
-pub async fn snapshots_size(db: &PgPool, owner: &str) -> sqlx::Result<i64> {
-    let (size,): (Option<i64>,) =
-        sqlx::query_as("select sum(size)::bigint from publication_snapshots where owner = $1")
-            .bind(owner)
-            .fetch_one(db)
-            .await?;
-    Ok(size.unwrap_or(0))
 }
 
 pub async fn delete_snapshot(db: &PgPool, id: Uuid) -> sqlx::Result<()> {

@@ -319,6 +319,7 @@ async fn publishing_again_keeps_the_link(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(detail["previous_snapshot"], json!(first.snapshot_id));
+    assert_eq!(detail["previous_content_type"], "text/plain; charset=utf-8");
     // Until it's approved, the link serves what was approved before.
     assert_eq!(s.get(&token, &name).await.2, b"first");
 
@@ -805,7 +806,11 @@ async fn a_site_serves_its_files_at_their_paths(pool: PgPool) {
             .unwrap()
             .unwrap()
     };
-    records::add_snapshot(&s.pool, &older).await.unwrap();
+    assert!(
+        records::add_snapshot(&s.pool, &older, u64::MAX)
+            .await
+            .unwrap()
+    );
     sqlx::query("update publications set snapshot_id = $1 where id = $2")
         .bind(older.id)
         .bind(publication.id)
@@ -1071,4 +1076,140 @@ async fn a_script_that_wont_run_is_told(pool: PgPool) {
     );
     let note = kind.proposed_note(&json!({"update": false})).unwrap();
     assert!(!note.contains("<script>"), "{note}");
+}
+
+/// Freezing files at once can't take the owner past their quota between them: only one of two that fit alone is kept.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn freezing_at_once_stays_within_the_quota(pool: PgPool) {
+    let s = setup(pool, 10).await;
+    let a = s.show("a.txt", b"12345678", 1).await;
+    let b = s.show("b.txt", b"87654321", 1).await;
+    let freezes = futures::future::join_all((0..8).map(|i| {
+        let shown = if i % 2 == 0 { a } else { b };
+        s.publications.freeze(&s.shown, &s.session, shown, false)
+    }))
+    .await;
+    assert_eq!(
+        freezes.iter().filter(|f| f.is_ok()).count(),
+        1,
+        "{freezes:?}"
+    );
+    assert!(
+        freezes
+            .iter()
+            .filter_map(|f| f.as_ref().err())
+            .all(|e| e.contains("quota"))
+    );
+    let (held,): (Option<i64>,) =
+        sqlx::query_as("select sum(size)::bigint from publication_snapshots")
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+    assert_eq!(held, Some(8));
+}
+
+/// A snapshot whose bytes couldn't be stored gives its room in the quota back.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_snapshot_that_isnt_stored_frees_its_room(pool: PgPool) {
+    let s = setup(pool, 10).await;
+    let shown = s.show("a.txt", b"12345678", 1).await;
+    let failing = Publications::new(
+        s.pool.clone(),
+        Arc::new(FailingPuts),
+        s.credentials.clone(),
+        10,
+    );
+    let refused = failing
+        .freeze(&s.shown, &s.session, shown, false)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("couldn't store"), "{refused}");
+    s.publications
+        .freeze(&s.shown, &s.session, shown, false)
+        .await
+        .unwrap();
+}
+
+/// A blob store whose writes fail.
+struct FailingPuts;
+
+#[async_trait]
+impl BlobStore for FailingPuts {
+    fn manifest(&self) -> Manifest {
+        Manifest::builtin("failing")
+    }
+    async fn put(&self, _: &BlobKey, _: Vec<u8>) -> sloppod_contracts::Result<()> {
+        Err(Error::new("down"))
+    }
+    async fn get(&self, _: &BlobKey) -> sloppod_contracts::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    async fn delete(&self, _: &BlobKey) -> sloppod_contracts::Result<()> {
+        Ok(())
+    }
+    async fn list(
+        &self,
+        _: &BlobKey,
+    ) -> sloppod_contracts::Result<Vec<sloppod_contracts::blob::BlobEntry>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Only `/public/{token}/` and `/public/{token}/{*path}` reach the handler (which 404s a path the snapshot lacks); any
+/// other path under `/public` gets the plain `404`, never the UI the app falls back to.
+#[tokio::test]
+async fn malformed_public_paths_are_not_found() {
+    use tower::ServiceExt;
+    let app = routes(axum::routing::get(|| async { "served" })).fallback(|| async { "the ui" });
+    let get = |path: &'static str| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(axum::http::Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let cache = response.headers().get(header::CACHE_CONTROL).cloned();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, cache, body)
+        }
+    };
+    for path in [
+        "/public/token/name.html",
+        "/public/token/",
+        "/public/token/dir/",
+        "/public/token/img/logo.png",
+    ] {
+        let (status, _, body) = get(path).await;
+        assert_eq!(
+            (status, &body[..]),
+            (StatusCode::OK, &b"served"[..]),
+            "{path}"
+        );
+    }
+    for path in ["/public", "/public/", "/public/token"] {
+        let (status, cache, body) = get(path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(cache, Some(HeaderValue::from_static("no-store")), "{path}");
+        assert_eq!(&body[..], b"not found", "{path}");
+    }
+    assert_eq!(get("/publicity").await.2, &b"the ui"[..]);
+}
+
+/// The limiter forgets addresses whose window has passed once a window, and tracks no more than its capacity.
+#[test]
+fn the_rate_limiter_is_bounded() {
+    let start = Instant::now();
+    let mut rates = Rates::new(2, start);
+    assert!(rates.allow("a", start));
+    assert!(rates.allow("b", start));
+    // Full: a new address is refused, the ones it tracks aren't.
+    assert!(!rates.allow("c", start));
+    assert!(rates.allow("a", start));
+    // A window on, the prune makes room.
+    let later = start + RATE_WINDOW;
+    assert!(rates.allow("c", later));
+    assert_eq!(rates.clients.len(), 1);
 }
