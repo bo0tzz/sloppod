@@ -332,6 +332,7 @@ async fn main() -> anyhow::Result<()> {
         replica,
         fanout: sloppod_state::fanout::Fanout::new(outbox.clone()),
         connections: Default::default(),
+        pod_memory: Default::default(),
         blobs,
         dialbacks: Default::default(),
         kube_access,
@@ -353,6 +354,7 @@ async fn main() -> anyhow::Result<()> {
     state
         .traces
         .read_sessions_from(state.db.clone(), state.texts.clone());
+    state.traces.count_in(state.events.clone());
     state.hub.set_traces(state.traces.clone());
     state.traces.restore(&state.db).await;
     state.tool_streams.set_tools_changed(Arc::new(|state, id| {
@@ -821,6 +823,7 @@ async fn main() -> anyhow::Result<()> {
                 state.db.clone(),
                 Arc::new(previews::LivePods(state.clone())),
                 shown::Shown::of(&state),
+                state.blobs.clone(),
             )
             .router();
             let listener = tokio::net::TcpListener::bind(config.previews_listen).await?;

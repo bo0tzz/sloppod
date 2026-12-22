@@ -3333,7 +3333,7 @@ test('the new-session page suggests a starting set, and sends the one the user e
   const card = page.getByTestId('starting-card');
   // The empty draft is suggested at once; it says what can be chosen.
   await expect(card).toBeVisible();
-  for (const capability of ['github', 'packages']) {
+  for (const capability of ['github', 'packages', 'web:read']) {
     await expect(card.getByTestId(`capability-${capability}`).getByRole('checkbox')).toBeChecked();
   }
   // Docs come with every session, so there's nothing to choose.
@@ -4199,6 +4199,7 @@ test('text the agent gives to copy shows as a card whose Copy button puts it on 
 
   // A denied clipboard says so.
   await page.evaluate(() => {
+    navigator.clipboard.write = () => Promise.reject(new DOMException('Denied', 'NotAllowedError'));
     navigator.clipboard.writeText = () => Promise.reject(new DOMException('Denied', 'NotAllowedError'));
   });
   await page.getByTestId('clipboard-card').getByRole('button', { name: 'Copy' }).click();
@@ -5772,7 +5773,7 @@ test("a session's context menu in the sidebar renames, pins, parks and wakes it"
   await menu(first);
   await expect(page.getByRole('menuitem', { name: 'Unpin' })).toBeVisible();
   await page.getByRole('menuitem', { name: 'Wake' }).click();
-  await expect(page.getByTestId('parked-sessions')).toHaveCount(0);
+  await expect(page.getByTestId('parked-sessions').locator(`[href="/sessions/${first}"]`)).toHaveCount(0);
   await expect(page.getByTestId('session-list').locator(`[href="/sessions/${first}"]`)).toBeVisible();
   // Once it has started: a row that moves to another group takes its open menu with it.
   await expect(row(first).getByTestId('phase')).toHaveAttribute('data-phase', 'idle');
@@ -6187,12 +6188,7 @@ test('grants, narrows, times and revokes the grants of a running session', async
   // One that doesn't run out says so, rather than saying nothing.
   await expect(grants.getByTestId('grant-packages')).toContainText("Doesn't run out");
   await expect(codex).not.toContainText("Doesn't run out");
-  // web:read given without an expiry runs out a day after it was last used (ADR 11), and says so.
-  await add.getByRole('combobox', { name: 'Grant' }).click();
-  await page.getByRole('option', { name: 'web:read' }).click();
-  await add.getByRole('combobox', { name: 'Runs out' }).click();
-  await page.getByRole('option', { name: 'Never' }).click();
-  await add.getByRole('button', { name: 'Grant' }).click();
+  // web:read, on from the start without an expiry, runs out a day after it was last used (ADR 11), and says so.
   const web = grants.getByTestId('grant-web:read');
   await expect(web).toContainText('read only');
   await expect(web).toContainText('unless used');
@@ -6775,7 +6771,26 @@ async function mockQuotas(page: Page) {
         ['1_day', 0.4, 'allowed'],
         ['five_hour', 0.2, 'allowed'],
       ]),
-      quota('chatgpt', 'reviews', true, [['five_hour', 1, 'rejected']]),
+      {
+        ...quota('chatgpt', 'reviews', true, [['five_hour', 1, 'rejected']]),
+        banked_resets: {
+          count: 2,
+          resets: [
+            { id: 'b', kind: 'codex_rate_limits', label: null, count: 1, expires_at: null, clears: null, usable_now: null, use_requires_limit: null },
+            {
+              id: 'a',
+              kind: 'codex_rate_limits',
+              label: 'Full reset (Weekly + 5 hr)',
+              count: 1,
+              expires_at: '2030-01-17T12:00:00Z',
+              clears: ['five_hour'],
+              usable_now: null,
+              use_requires_limit: null,
+            },
+          ],
+          observed_at: new Date().toISOString(),
+        },
+      },
     ],
   });
 }
@@ -6824,6 +6839,9 @@ test('the sidebar shows every usage window of each account, by its name', async 
     await expect(reviews).toContainText('ChatGPT');
     await expect(reviews.getByTestId('quota-limited')).toContainText('Limit reached, resets in 2 hours');
     await expect(reviews.getByTestId('quota-window')).toHaveAttribute('data-level', 'danger');
+    // The resets it holds, with the first to expire.
+    await expect(reviews.getByTestId('banked-resets')).toHaveText(/^2 resets · first expires (Jan 17|17 Jan)$/);
+    await expect(work.getByTestId('banked-resets')).toHaveCount(0);
   } finally {
     await page.request.post('/_mock/quotas', { data: [] });
   }
@@ -9567,6 +9585,87 @@ test('the usage meter suggests an autopilot run before the weekly reset, started
   await expect(suggested).toHaveCount(0);
 });
 
+test("a held reset's expiry is an end to run until, in the picker and as a suggestion", async ({ page }) => {
+  const name = await workGraph(page, ['Overnight']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const account = (await (await page.request.get('/api/v1/credentials')).json()).find((c: { kind: string }) => c.kind === 'claude');
+  await page.request.put(`/api/v1/work/graphs/${graph}/autopilot/settings`, { data: { account: account.id, slots: 2 } });
+  const at = (hours: number) => new Date(Date.now() + hours * 3600_000).toISOString();
+  const expires = at(13);
+  const reset = (id: string) => ({
+    id,
+    kind: 'codex_rate_limits',
+    label: null,
+    count: 1,
+    expires_at: expires,
+    clears: ['five_hour', 'seven_day'],
+    usable_now: null,
+    use_requires_limit: null,
+  });
+  await page.request.post('/_mock/quotas', {
+    data: [
+      {
+        credential_id: account.id,
+        kind: 'claude',
+        name: account.name,
+        limited: false,
+        resets_at: null,
+        windows: [
+          { window: 'five_hour', utilization: 0.2, resets_at: at(2), status: 'allowed' },
+          { window: 'seven_day', utilization: 1, resets_at: at(60), status: 'allowed' },
+        ],
+        observed_at: new Date().toISOString(),
+        banked_resets: { count: 2, resets: [reset('a'), reset('b')], observed_at: new Date().toISOString() },
+      },
+    ],
+  });
+  try {
+    // The end picker offers it among the windows' boundaries, and a run started on it ends then.
+    await page.goto(`/work/${graph}?view=autopilot`);
+    const start = page.getByTestId('autopilot').getByTestId('autopilot-start');
+    await start.getByRole('combobox', { name: 'Until' }).click();
+    await page.getByRole('option', { name: /^Until 2 of your resets expire on / }).click();
+    await start.getByRole('button', { name: 'Start a run' }).click();
+    await expect(page.getByTestId('autopilot').getByTestId('autopilot-run')).toBeVisible();
+    const run = (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).run;
+    expect(Date.parse(run.ends_at)).toBe(Date.parse(expires));
+    await page.request.post(`/api/v1/work/autopilot/runs/${run.id}/stop`, { data: { sessions: 'finish' } });
+
+    // Suggested, it says what it ends by.
+    const suggestion = {
+      account: account.id,
+      graph_id: graph,
+      graph_name: name,
+      weekly_reset: at(60),
+      left: 0,
+      until: 'reset_expiry',
+      ends_at: expires,
+      resets_expiring: 2,
+      windows: 3,
+      slots: 2,
+      ready: 1,
+      estimate: null,
+      caps: null,
+      rate_per_session: null,
+      other_use_per_hour: null,
+      need: null,
+    };
+    await page.request.post('/_mock/suggestions', { data: { suggestions: [suggestion] } });
+    await page.goto('/settings');
+    const suggested = page.getByTestId('quota').getByTestId('autopilot-suggestion');
+    await expect(suggested.getByTestId('autopilot-suggestion-title')).toHaveText('Autopilot run until your reset expires');
+    await expect(suggested.getByText('Run until', { exact: true })).toHaveAttribute('title', /2 resets the account holds expire: lost unless you use it by then/);
+    // Put off, it stays off until that expiry, not the weekly reset.
+    await suggested.getByRole('button', { name: 'Not now' }).click();
+    await expect(suggested).toHaveCount(0);
+    const dismissed = await page.evaluate(() => localStorage.getItem('sloppod.autopilot-suggestions-dismissed'));
+    expect(JSON.parse(dismissed ?? '[]')).toContain(`${account.id}@${expires}`);
+  } finally {
+    await page.request.post('/_mock/quotas', { data: [] });
+    await page.request.post('/_mock/suggestions', { data: { suggestions: [] } });
+  }
+});
+
 test('when autopilot is suggested is a setting', async ({ page }) => {
   await page.goto('/settings');
   const setting = page.getByTestId('autopilot-suggestion-setting');
@@ -10393,7 +10492,45 @@ test('says when what Kubernetes access is offered could not be read, and reads i
   await expect(page.getByRole('option', { name: 'kube', exact: true })).toBeVisible();
 });
 
+/** Stands in for the clipboard: records what's written to `window.copied`, counts the writes started in `window.started`, and refuses while `window.refuseClipboard`. */
+async function stubClipboard(page: Page, refuse = false) {
+  await page.addInitScript((refuse) => {
+    const w = window as unknown as { copied: string[]; started: number; refuseClipboard: boolean };
+    w.copied = [];
+    w.started = 0;
+    w.refuseClipboard = refuse;
+    const refused = () => new DOMException('Denied', 'NotAllowedError');
+    const clipboard = {
+      write: async (items: ClipboardItem[]) => {
+        w.started += 1;
+        if (w.refuseClipboard) throw refused();
+        w.copied.push(await (await items[0].getType('text/plain')).text());
+      },
+      writeText: async (text: string) => {
+        w.started += 1;
+        if (w.refuseClipboard) throw refused();
+        w.copied.push(text);
+      },
+    };
+    Object.defineProperty(navigator, 'clipboard', { value: clipboard, configurable: true });
+  }, refuse);
+}
+const copiedTexts = (page: Page) => page.evaluate(() => (window as unknown as { copied: string[] }).copied);
+const startedWrites = (page: Page) => page.evaluate(() => (window as unknown as { started: number }).started);
+/** Holds requests to `url` until the returned function is called. */
+async function holdRequests(page: Page, url: string | RegExp) {
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  await page.route(url, async (route) => {
+    await gate;
+    await route.continue();
+  });
+  return release;
+}
+const PUBLIC_LINK = /^http:\/\/[^/]+\/public\/[0-9a-f]+\/notes\.txt$/;
+
 test('the agent proposes publishing a file: the review shows the frozen snapshot, and approving gives a public link', async ({ page }) => {
+  await stubClipboard(page);
   await page.setViewportSize({ width: 1400, height: 900 });
   const id = await createSession(page, 'Publish: out/report.html');
   const card = page.getByTestId('proposal-card');
@@ -10412,7 +10549,18 @@ test('the agent proposes publishing a file: the review shows the frozen snapshot
   await expect(detail.getByTestId('proposal-publish-scripts-off')).toContainText("which won't run at its public link");
   await expect(detail.getByTestId('proposal-publish-previous')).toHaveCount(0);
   await detail.getByTestId('proposal-publish-expiry').selectOption('7');
+  const releaseApproval = await holdRequests(page, /\/proposals\/[^/]+\/approve$/);
   await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  // The write starts in the click, before the runtime has answered, let alone made the link.
+  await expect.poll(() => startedWrites(page)).toBe(1);
+  await expect(detail.getByTestId('proposal-publishing')).toBeVisible();
+  releaseApproval();
+  // It stays on what it published, whose link went to the clipboard with the click on Publish.
+  await expect(detail.getByTestId('published-link-status')).toHaveText('Published: link copied to your clipboard');
+  const link = await detail.getByTestId('published-link-url').textContent();
+  expect(link).toMatch(/^http:\/\/[^/]+\/public\/[0-9a-f]+\/report\.html$/);
+  expect(await copiedTexts(page)).toEqual([link]);
+  await page.keyboard.press('Escape');
   await expect(detail).toBeHidden();
   await expect(page.getByTestId('system-notice')).toContainText('is published at a public link');
 
@@ -10429,17 +10577,75 @@ test('the agent proposes publishing a file: the review shows the frozen snapshot
   await expect(shownCard.getByTestId('shown-publish')).toHaveText('Publish again');
 });
 
-test('the owner publishes a shown file from its card, and revokes it in Settings', async ({ page, context }) => {
-  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+test('approving a publish from the dashboard stays on it through a refresh that leaves it out, and copies its link', async ({ page }) => {
+  await stubClipboard(page);
+  await createSession(page, 'Publish: out/report.html');
+  await expect(page.getByTestId('proposal-card')).toBeVisible();
+  // The runtime's dashboard leaves out a proposal approved but not yet carried out; after approving, this one leaves it
+  // out altogether, so only the modal's own asking brings its outcome.
+  let approved = false;
+  let refreshes = 0;
+  await page.route(/\/api\/v1\/dashboard(\?.*)?$/, async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    if (approved) {
+      refreshes += 1;
+      body.proposals = body.proposals.filter((p: { kind: string }) => p.kind !== 'sloppod.shown.publish');
+    }
+    await route.fulfill({ response, json: body });
+  });
+  await page.goto('/');
+  const row = page.getByTestId('dashboard-proposal').filter({ hasText: 'report.html' });
+  await row.getByRole('button', { name: 'Review' }).click();
+  const detail = page.getByTestId('proposal-detail');
+  await expect(detail.getByTestId('proposal-publish-snapshot')).toBeVisible();
+  approved = true;
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect.poll(() => refreshes).toBeGreaterThan(0);
+  await expect(detail.getByTestId('published-link-status')).toHaveText('Published: link copied to your clipboard');
+  expect(await copiedTexts(page)).toEqual([await detail.getByTestId('published-link-url').textContent()]);
+});
+
+test('the owner publishes a shown file from its card, which copies its link, and revokes it in Settings', async ({ page }) => {
+  await stubClipboard(page);
   const id = await createSession(page, 'Show: out/notes.txt');
   const card = page.getByTestId('shown-card');
+  const releasePublish = await holdRequests(page, /\/shown\/[^/]+\/publish$/);
   await expect(card.getByTestId('shown-copy-link')).toHaveCount(0);
   await card.getByTestId('shown-publish').click();
   await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
-  await expect(card.getByTestId('shown-copy-link')).toBeVisible();
+  // The write starts with the click, before the runtime has made the link.
+  await expect.poll(() => startedWrites(page)).toBe(1);
+  expect(await copiedTexts(page)).toEqual([]);
+  releasePublish();
+  await expect(card.getByTestId('published-link-status')).toHaveText('Published: link copied to your clipboard');
+  await expect(card.getByTestId('published-link-url')).toHaveText(PUBLIC_LINK);
+  expect(await copiedTexts(page)).toHaveLength(1);
+  expect((await copiedTexts(page))[0]).toMatch(PUBLIC_LINK);
+  // It can be copied again from the card, should something else take the clipboard.
+  await card.getByTestId('published-link-copy').click();
+  await expect.poll(() => copiedTexts(page)).toHaveLength(2);
+  // Once fetched again, the card offers its link to copy.
+  await page.reload();
   await card.getByTestId('shown-copy-link').click();
   await expect(card.getByTestId('shown-copy-link')).toHaveText('Copied');
-  expect(await page.evaluate(() => navigator.clipboard.readText())).toMatch(/^http:\/\/[^/]+\/public\/[0-9a-f]+\/notes\.txt$/);
+  expect(await copiedTexts(page)).toHaveLength(1);
+  expect((await copiedTexts(page))[0]).toMatch(PUBLIC_LINK);
+  // Revoked elsewhere while the card still holds it, publishing again finds it ended; publishing anew makes a new link,
+  // which the card then offers.
+  const old = (await copiedTexts(page))[0];
+  const live: { id: string; shown_id: string; revoked_at?: string }[] = await (await page.request.get('/api/v1/publications')).json();
+  const [file]: { id: string }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
+  await page.request.delete(`/api/v1/publications/${live.find((p) => p.shown_id === file.id && !p.revoked_at)!.id}`);
+  await card.getByTestId('shown-publish').click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish again' }).click();
+  await expect(card.getByTestId('shown-publish-error')).toContainText('Its link ended meanwhile');
+  await card.getByTestId('shown-publish').click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(card.getByTestId('published-link-url')).toHaveText(PUBLIC_LINK);
+  await expect(card.getByTestId('published-link-url')).not.toHaveText(old);
+  await expect(card.getByTestId('shown-copy-link')).toHaveCount(0);
+  expect((await copiedTexts(page))[1]).toBe(await card.getByTestId('published-link-url').textContent());
 
   await page.goto('/settings#sessions');
   const row = page.getByTestId('publication').filter({ hasText: 'notes.txt' });
@@ -10449,6 +10655,160 @@ test('the owner publishes a shown file from its card, and revokes it in Settings
   await expect(row).toHaveCount(0);
   const shown: { publication?: unknown }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
   expect(shown[0].publication).toBeUndefined();
+});
+
+test('publishing from a card picks how long the link lasts, and publishing again keeps it unless changed', async ({ page }) => {
+  const id = await createSession(page, 'Show: out/notes.txt');
+  const card = page.getByTestId('shown-card');
+  const publication = async () => {
+    const shown: { publication?: { id: string; expires_at?: string } }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
+    return shown[0].publication;
+  };
+  await card.getByTestId('shown-publish').click();
+  const dialog = page.getByTestId('publish-dialog');
+  // The same default and choices as a publish proposal's.
+  await expect(dialog.getByTestId('publish-expiry')).toHaveValue('never');
+  await dialog.getByTestId('publish-expiry').selectOption('7');
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  // Just under seven days from now by the time it's shown.
+  await expect(card.getByTestId('shown-publication-expiry')).toHaveText(/^Its link expires (in 7 days|next week)$/);
+  const first = await publication();
+  const week = Date.parse(first!.expires_at!) - Date.now();
+  expect(week).toBeGreaterThan(6.9 * 86_400_000);
+  expect(week).toBeLessThanOrEqual(7 * 86_400_000);
+
+  // Again, it keeps the expiry by default.
+  await card.getByTestId('shown-publish').click();
+  await expect(dialog.getByTestId('publish-expiry')).toHaveValue('keep');
+  await expect(dialog.getByTestId('publish-expiry').locator('option[value="keep"]')).toHaveText(/^as it is: expires (in 7 days|next week)$/);
+  await expect(dialog.getByTestId('publish-expiry').locator('option[value="never"]')).toHaveCount(0);
+  const kept = page.waitForResponse((response) => response.url().endsWith('/publish') && response.request().method() === 'POST');
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish again' }).click();
+  const keptResponse = await kept;
+  // It sends the expiry it read again, not none.
+  expect(keptResponse.request().postDataJSON().expires_at).toBe(first!.expires_at);
+  const republished: { id: string; expires_at?: string; updated_at: string } = await keptResponse.json();
+  expect(republished.id).toBe(first!.id);
+  expect(republished.expires_at).toBe(first!.expires_at);
+
+  // Changed elsewhere since the card loaded, keeping it asks again with the new expiry rather than keeping either.
+  const later = new Date(Date.now() + 30 * 86_400_000).toISOString();
+  await page.request.post(`/api/v1/sessions/${id}/shown/${(await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json())[0].id}/publish`, { data: { expires_at: later } });
+  let posts = 0;
+  page.on('request', (request) => {
+    if (request.url().endsWith('/publish') && request.method() === 'POST') posts++;
+  });
+  await card.getByTestId('shown-publish').click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish again' }).click();
+  await expect(card.getByTestId('shown-publish-error')).toContainText("Its link's expiry changed meanwhile");
+  expect(posts).toBe(0);
+  await expect(card.getByTestId('shown-publication-expiry')).toHaveText(/^Its link expires (in 30 days|in 4 weeks|next month)$/);
+  await card.getByTestId('shown-publish').click();
+  await expect(dialog.getByTestId('publish-expiry').locator('option[value="keep"]')).toHaveText(/^as it is: expires (in 30 days|in 4 weeks|next month)$/);
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish again' }).click();
+  await expect.poll(() => posts).toBe(1);
+  expect((await publication())?.expires_at).toBe(later);
+
+  // Or changes it.
+  await card.getByTestId('shown-publish').click();
+  await dialog.getByTestId('publish-expiry').selectOption('1');
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish again' }).click();
+  await expect(card.getByTestId('shown-publication-expiry')).toHaveText(/^Its link expires (in 24 hours|tomorrow)$/);
+
+  // Loaded from the records, the card takes its own publish's newer expiry over theirs.
+  await page.reload();
+  await expect(card.getByTestId('shown-publication-expiry')).toHaveText(/^Its link expires (in 24 hours|tomorrow)$/);
+  await card.getByTestId('shown-publish').click();
+  await dialog.getByTestId('publish-expiry').selectOption('30');
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish again' }).click();
+  await expect(card.getByTestId('shown-publication-expiry')).toHaveText(/^Its link expires (in 30 days|in 4 weeks|next month)$/);
+
+  await page.goto('/settings#sessions');
+  const ofSession = { has: page.locator(`a[href="/sessions/${id}"]`) };
+  const row = page.getByTestId('publication').filter(ofSession);
+  await expect(row.getByTestId('publication-expiry')).toHaveText(/^, expires (in 30 days|in 4 weeks|next month)$/);
+  await row.getByTestId('publication-revoke').click();
+  await expect(row).toHaveCount(0);
+  // An ended link stays listed, with when it ended.
+  await expect(page.getByTestId('publication-ended').filter(ofSession)).toContainText('revoked just now');
+});
+
+test('a link past its expiry has ended before the sweep revokes it: the card publishes anew, and Settings lists it as expired', async ({ page }) => {
+  const id = await createSession(page, 'Show: out/notes.txt');
+  await expect(page.getByTestId('shown-card')).toBeVisible();
+  const shown: { id: string }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
+  // The mock takes an expiry in the past, which the runtime refuses: a link that ran out and isn't swept yet.
+  const expired: { id: string } = await (
+    await page.request.post(`/api/v1/sessions/${id}/shown/${shown[0].id}/publish`, { data: { expires_at: new Date(Date.now() - 3_600_000).toISOString() } })
+  ).json();
+  await page.reload();
+  const card = page.getByTestId('shown-card');
+  await expect(card.getByTestId('shown-publish')).toHaveText('Publish');
+  await expect(card.getByTestId('shown-copy-link')).toHaveCount(0);
+  await card.getByTestId('shown-publish').click();
+  await expect(page.getByTestId('publish-dialog').getByTestId('publish-expiry')).toHaveValue('never');
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(card.getByTestId('published-link-url')).toBeVisible();
+  const list: { id: string; session_id: string; revoked_at?: string }[] = await (await page.request.get('/api/v1/publications')).json();
+  const fresh = list.find((p) => p.session_id === id && !p.revoked_at);
+  expect(fresh?.id).not.toBe(expired.id);
+
+  // Revoked elsewhere, the card still shows it; keeping its expiry finds it ended and makes no new link.
+  await page.request.delete(`/api/v1/publications/${fresh!.id}`);
+  await card.getByTestId('shown-publish').click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish again' }).click();
+  await expect(card.getByTestId('shown-publish-error')).toContainText('Its link ended meanwhile');
+  // The card drops the dead link, so trying again picks an expiry for a new one.
+  await expect(card.getByTestId('shown-copy-link')).toHaveCount(0);
+  await expect(card.getByTestId('published-link-url')).toHaveCount(0);
+  await expect(card.getByTestId('shown-publish')).toHaveText('Publish');
+  const after: { session_id: string; revoked_at?: string }[] = await (await page.request.get('/api/v1/publications')).json();
+  expect(after.filter((p) => p.session_id === id && !p.revoked_at)).toHaveLength(0);
+
+  await page.goto('/settings#sessions');
+  await expect(
+    page.getByTestId('publication-ended').filter({ has: page.locator(`a[href="/sessions/${id}"]`) }).filter({ hasText: 'expired' }),
+  ).toContainText('expired 1 hour ago');
+});
+
+test("publishing when the browser refuses the clipboard says so, and offers the link to copy by hand", async ({ page }) => {
+  await stubClipboard(page, true);
+  await createSession(page, 'Show: out/notes.txt');
+  const card = page.getByTestId('shown-card');
+  await card.getByTestId('shown-publish').click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  const status = card.getByTestId('published-link-status');
+  await expect(status).toHaveText("Published. Couldn't copy automatically:");
+  await expect(card.getByTestId('published-link-url')).toHaveText(PUBLIC_LINK);
+  expect(await copiedTexts(page)).toEqual([]);
+  // Refused again, it still says so.
+  await card.getByTestId('published-link-copy').click();
+  await expect(status).toHaveText("Published. Couldn't copy automatically:");
+  // A click of its own, once the browser lets it.
+  await page.evaluate(() => ((window as unknown as { refuseClipboard: boolean }).refuseClipboard = false));
+  await card.getByTestId('published-link-copy').click();
+  await expect(status).toHaveText('Published: link copied to your clipboard');
+  expect(await copiedTexts(page)).toEqual([await card.getByTestId('published-link-url').textContent()]);
+});
+
+test('with "Copy the link when I publish" off, publishing copies nothing and offers the link to copy', async ({ page }) => {
+  await stubClipboard(page);
+  await page.goto('/settings#sessions');
+  const setting = page.getByTestId('publish-copy-setting');
+  await expect(setting).toBeChecked();
+  await setting.uncheck();
+  await page.reload();
+  await expect(page.getByTestId('publish-copy-setting')).not.toBeChecked();
+
+  await createSession(page, 'Show: out/notes.txt');
+  const card = page.getByTestId('shown-card');
+  await card.getByTestId('shown-publish').click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(card.getByTestId('published-link-status')).toHaveText('Published:');
+  expect(await copiedTexts(page)).toEqual([]);
+  await card.getByTestId('published-link-copy').click();
+  await expect(card.getByTestId('published-link-status')).toHaveText('Published: link copied to your clipboard');
+  expect(await copiedTexts(page)).toHaveLength(1);
 });
 
 test('a credential its provider refused needs the owner on the dashboard, and replacing its secret in Settings mends it', async ({ page }) => {
@@ -10479,6 +10839,50 @@ test('a credential its provider refused needs the owner on the dashboard, and re
     await page.request.delete(`/api/v1/credentials/${added.id}`);
   }
 });
+
+test('a site proposed for publishing is reviewed on the files host: its page with its assets, and every file listed', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await createSession(page, 'Publish site: site/index.html');
+  const card = page.getByTestId('proposal-card');
+  await expect(card.getByTestId('proposal-card-title')).toHaveText('Publish the site at index.html at a public link');
+  await card.getByRole('button', { name: 'Review' }).click();
+  const detail = page.getByTestId('proposal-detail');
+  const snapshot = detail.getByTestId('proposal-publish-snapshot');
+  // Off the UI's origin, on the preview origin's files host, with nothing that runs.
+  await expect(snapshot).toHaveAttribute('src', /^http:\/\/127\.0\.0\.1:\d+\/_sloppod\/auth\?token=/);
+  await expect(snapshot).toHaveAttribute('sandbox', 'allow-same-origin');
+  // Its relative stylesheet loads from the snapshot.
+  const frame = page.frameLocator('[data-testid="proposal-publish-snapshot"]');
+  await expect(frame.locator('#styled')).toHaveCSS('color', 'rgb(1, 2, 3)');
+  const files = detail.getByTestId('proposal-publish-files').getByRole('listitem');
+  await expect(files).toHaveCount(2);
+  await expect(files.nth(0)).toContainText('index.html');
+  await expect(files.nth(1)).toContainText('style.css');
+  // Each file opens in the frame.
+  await files.nth(1).getByRole('button').click();
+  await expect(frame.locator('body')).toContainText('#styled');
+  // Approving says how many files the review listed, which the runtime requires of a site, and stays on its link.
+  await page.getByTestId('proposal-approve').click();
+  await expect(detail.getByTestId('published-link-url')).toHaveText(/^http:\/\/[^/]+\/public\/[0-9a-f]+\/index\.html$/);
+});
+
+test('without previews a site under review frames only its page, fully sandboxed on the UI origin', async ({ page }) => {
+  await previewsOff(page, async () => {
+    await createSession(page, 'Publish site: site/index.html');
+    await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
+    const snapshot = page.getByTestId('proposal-detail').getByTestId('proposal-publish-snapshot');
+    await expect(snapshot).toHaveAttribute('src', /^\/api\/v1\/publications\/snapshots\/[0-9a-f-]+$/);
+    await expect(snapshot).toHaveAttribute('sandbox', '');
+    await expect(page.getByTestId('proposal-publish-files').getByRole('button')).toHaveCount(0);
+    // Each file can still be inspected, as the frozen bytes it would publish.
+    const download = page.waitForEvent('download');
+    await page.getByTestId('proposal-publish-files').getByRole('listitem').nth(1).getByTestId('proposal-publish-file-download').click();
+    const file = await download;
+    expect(file.suggestedFilename()).toBe('style.css');
+    expect(await readFile((await file.path())!, 'utf8')).toBe('#styled { color: rgb(1, 2, 3) }');
+  });
+});
+
 
 /** The policies a published page is served with (ADR 34, 2026-12-22), read from the runtime's source so they can't
  * drift from what this test checks. */
@@ -10555,5 +10959,117 @@ test('any credential takes a new secret in place, and a ChatGPT login for anothe
   } finally {
     await page.request.delete(`/api/v1/credentials/${login.id}`);
     await page.request.delete(`/api/v1/credentials/${key.id}`);
+  }
+});
+
+test("a ChatGPT login's reset is used only once its owner confirms, and a retry sends the same request", async ({ page }) => {
+  const auth = JSON.stringify({ tokens: { access_token: 'a', refresh_token: 'r', account_id: 'acct-1' } });
+  const login: { id: string } = await (
+    await page.request.post('/api/v1/credentials', { data: { kind: 'chatgpt', name: 'reviews', config: {}, secret: auth } })
+  ).json();
+  const inTwoHours = new Date(Date.now() + 2 * 3600_000).toISOString();
+  const later = { id: 'later', kind: 'codex_rate_limits', label: null, count: 1, expires_at: null, clears: ['five_hour'], usable_now: null, use_requires_limit: null };
+  const first = {
+    id: 'first',
+    kind: 'codex_rate_limits',
+    label: 'Full reset (Weekly + 5 hr)',
+    count: 1,
+    expires_at: '2030-01-17T12:00:00Z',
+    clears: ['five_hour'],
+    usable_now: null,
+    use_requires_limit: null,
+  };
+  const quota = (utilization: number, resets: object[] = [later, first]) => ({
+    credential_id: login.id,
+    kind: 'chatgpt',
+    name: 'reviews',
+    limited: utilization >= 1,
+    resets_at: utilization >= 1 ? inTwoHours : null,
+    windows: [{ window: 'five_hour', utilization, resets_at: inTwoHours, status: utilization >= 1 ? 'rejected' : 'allowed' }],
+    observed_at: new Date().toISOString(),
+    banked_resets: resets.length > 0 ? { count: resets.length, resets, observed_at: new Date().toISOString() } : null,
+  });
+  const uses = async () => (await (await page.request.get('/_mock/reset-uses')).json()) as { redeem_request_id: string; credit_id?: string }[];
+  const answers = (data: object[]) => page.request.post('/_mock/reset-answers', { data });
+  try {
+    // Barely used: ChatGPT wouldn't allow one, and the UI says why rather than offering it.
+    await page.request.post('/_mock/quotas', { data: [quota(0.1)] });
+    await answers([]);
+    await page.goto('/settings');
+    const row = page.locator(`#credential-${login.id}`);
+    const use = row.getByTestId('use-reset-button');
+    const result = row.getByTestId('use-reset-result');
+    const confirm = () => page.getByRole('dialog').getByRole('button', { name: 'Use it' }).click();
+    await expect(use).toBeDisabled();
+    await expect(row.getByTestId('use-reset-not-allowed')).toContainText('less than 80% left');
+
+    // The login holds resets ChatGPT didn't list: none is offered, since which one it would spend isn't known.
+    await page.request.post('/_mock/quotas', { data: [{ ...quota(1), banked_resets: { count: 2, resets: [], observed_at: new Date().toISOString() } }] });
+    await expect(row.getByTestId('use-reset-unlisted')).toContainText("hasn't listed");
+    await expect(use).toBeDisabled();
+
+    // At its limit it's offered; cancelling the confirmation uses nothing.
+    await page.request.post('/_mock/quotas', { data: [quota(1)] });
+    await expect(row.getByTestId('use-reset-not-allowed')).toHaveCount(0);
+    await use.click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toContainText('Full reset (Weekly + 5 hr)');
+    await expect(dialog).toContainText('2030');
+    await expect(dialog).toContainText('five hour');
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    expect(await uses()).toEqual([]);
+
+    // The first try gets no answer; trying again sends the same request, which ChatGPT says got through already. The
+    // reset shown is the one sent, though the quota changed while the dialog was open.
+    await answers([
+      { status: 502, message: "ChatGPT didn't answer" },
+      { status: 409, message: 'ChatGPT refused the login: 401 Unauthorized' },
+      { outcome: 'already_redeemed' },
+    ]);
+    await use.click();
+    await expect(dialog).toContainText('Full reset (Weekly + 5 hr)');
+    await page.request.post('/_mock/quotas', { data: [quota(1, [later])] });
+    await expect(row.getByTestId('banked-resets')).toHaveText(/^1 reset$/);
+    await confirm();
+    await expect(result).toContainText("Couldn't tell whether a reset was used");
+    // The quota says the login holds none any more: trying again stays offered.
+    await page.request.post('/_mock/quotas', { data: [quota(1, [])] });
+    await expect(row.getByTestId('banked-resets')).toHaveCount(0);
+    await row.getByTestId('use-reset-again').click();
+    // A refusal on trying again doesn't settle what the first try did: the same request stays to try again.
+    await expect(result).toContainText("whether the earlier try used a reset still isn't known");
+    await row.getByTestId('use-reset-again').click();
+    await expect(result).toContainText('an earlier try had got through');
+    const tries = await uses();
+    expect(tries).toHaveLength(3);
+    expect(tries[0].credit_id).toBe('first');
+    expect(tries[1]).toEqual(tries[0]);
+    expect(tries[2]).toEqual(tries[0]);
+
+    // ChatGPT saying its limits don't allow one is shown as that, and so is its refusing the request.
+    await page.request.post('/_mock/quotas', { data: [quota(1)] });
+    await answers([{ outcome: 'nothing_to_reset' }, { status: 409, message: 'ChatGPT answered 400 Bad Request' }]);
+    await use.click();
+    await confirm();
+    await expect(result).toContainText('No reset was used: ChatGPT allows');
+    await use.click();
+    await confirm();
+    await expect(result).toContainText('No reset was used: ChatGPT answered 400');
+    await expect(row.getByTestId('use-reset-again')).toHaveCount(0);
+
+    // The last reset used: the quota read again comes with the answer, holding none, and what it came to stays shown.
+    await page.request.post('/_mock/quotas', { data: [quota(1, [first])] });
+    await answers([{ outcome: 'reset', windows_reset: 1 }]);
+    await use.click();
+    await confirm();
+    await expect(result).toContainText('1 window refilled');
+    await expect(row.getByTestId('banked-resets')).toHaveCount(0);
+    await expect(use).toHaveCount(0);
+    const fresh = await uses();
+    expect(fresh[0].redeem_request_id).not.toBe(tries[0].redeem_request_id);
+  } finally {
+    await page.request.post('/_mock/quotas', { data: [] });
+    await answers([]);
+    await page.request.delete(`/api/v1/credentials/${login.id}`);
   }
 });

@@ -71,16 +71,13 @@ impl Traces {
     /// That `session` was asked at `at` to start or wake (`why`, as the active stretch has it): what follows is timed
     /// until its first turn. A start still under way is written as it stands.
     pub fn start_requested(&self, session: Uuid, why: &str, at: DateTime<Utc>) {
-        let Some(inner) = &self.0 else {
-            return;
-        };
         let pending = Pending {
             why: why.to_owned(),
             began: at,
             reached: HashMap::new(),
             prepared: Vec::new(),
         };
-        let earlier = inner.starts.lock().unwrap().insert(session, pending);
+        let earlier = self.1.starts.lock().unwrap().insert(session, pending);
         if let Some(earlier) = earlier {
             self.write_start(session, earlier, "placed_again", None, Utc::now());
         }
@@ -89,10 +86,8 @@ impl Traces {
     /// That `session`'s pod is being placed: a stage of the start asked for, or a start of its own when none was
     /// (after a restart of the runtime, say).
     pub fn placing(&self, session: Uuid, why: &str) {
-        let Some(inner) = &self.0 else {
-            return;
-        };
-        let asked = inner
+        let asked = self
+            .1
             .starts
             .lock()
             .unwrap()
@@ -114,8 +109,7 @@ impl Traces {
     /// reached, e.g. not again when the supervisor's link drops and comes back, and not from before the start began
     /// (the cluster's times are to the second): that was an earlier pod.
     pub fn reached_at(&self, session: Uuid, stage: Stage, at: DateTime<Utc>) {
-        if let Some(inner) = &self.0
-            && let Some(pending) = inner.starts.lock().unwrap().get_mut(&session)
+        if let Some(pending) = self.1.starts.lock().unwrap().get_mut(&session)
             && at > pending.began - chrono::Duration::seconds(1)
         {
             pending.reached.entry(stage).or_insert(at);
@@ -125,8 +119,7 @@ impl Traces {
     /// The parts of preparing `session`'s pod its supervisor reports with the agent started.
     pub fn prepared(&self, session: Uuid, stages: &[sloppod_protocol::link::Stage]) {
         let at = |ms: u64| DateTime::from_timestamp_millis(ms as i64);
-        if let Some(inner) = &self.0
-            && let Some(pending) = inner.starts.lock().unwrap().get_mut(&session)
+        if let Some(pending) = self.1.starts.lock().unwrap().get_mut(&session)
             && pending.prepared.is_empty()
         {
             pending.prepared = stages
@@ -143,16 +136,14 @@ impl Traces {
     }
 
     /// Ends `session`'s start, if one is under way, as `failed`: starting or waking it failed with `error`, which the
-    /// span carries as its status.
+    /// span carries as its status. The failure is counted whether or not a start was under way.
     pub fn start_failed(&self, session: Uuid, error: impl std::fmt::Display) {
+        self.emit(session, crate::events::start_failed("runtime"));
         self.end_start(session, "failed", Some(format!("{error:#}")));
     }
 
     fn end_start(&self, session: Uuid, how: &'static str, error: Option<String>) {
-        let Some(inner) = &self.0 else {
-            return;
-        };
-        let pending = inner.starts.lock().unwrap().remove(&session);
+        let pending = self.1.starts.lock().unwrap().remove(&session);
         if let Some(pending) = pending {
             let end = if how == "ready" {
                 pending.reached.get(&Stage::AgentReady).copied()
@@ -167,23 +158,18 @@ impl Traces {
     /// dropped since), there was no start to make: the placement found the agent as it was, e.g. after a restart of
     /// the runtime, so the start is forgotten.
     pub fn found_running(&self, session: Uuid) {
-        if let Some(inner) = &self.0 {
-            let mut starts = inner.starts.lock().unwrap();
-            if starts
-                .get(&session)
-                .is_some_and(|pending| !pending.reached.contains_key(&Stage::LaunchSent))
-            {
-                starts.remove(&session);
-            }
+        let mut starts = self.1.starts.lock().unwrap();
+        if starts
+            .get(&session)
+            .is_some_and(|pending| !pending.reached.contains_key(&Stage::LaunchSent))
+        {
+            starts.remove(&session);
         }
     }
 
     /// A turn of `session` is being sent: the end of its start, if it was waiting for one.
     pub(super) fn turn_began(&self, session: Uuid) {
-        let Some(inner) = &self.0 else {
-            return;
-        };
-        let pending = inner.starts.lock().unwrap().remove(&session);
+        let pending = self.1.starts.lock().unwrap().remove(&session);
         if let Some(mut pending) = pending {
             let now = Utc::now();
             pending.reached.insert(Stage::TurnStarted, now);
@@ -199,39 +185,54 @@ impl Traces {
         error: Option<String>,
         end: DateTime<Utc>,
     ) {
+        let end = end.max(pending.began);
+        let mut reached: Vec<_> = pending.reached.into_iter().collect();
+        reached.sort();
+        let mut stages = Vec::new();
+        let mut from = pending.began;
+        for (stage, at) in reached {
+            // The cluster's times are to the second, so may come before the runtime's.
+            let at = at.clamp(from, end);
+            stages.push((stage.name().to_owned(), "runtime", from, at));
+            from = at;
+        }
+        for (name, start, stop) in pending.prepared {
+            stages.push((name, "supervisor", start, stop.max(start)));
+        }
+        let kind = if pending.why == "started" {
+            "new"
+        } else {
+            "wake"
+        };
+        let seconds = |from: DateTime<Utc>, to: DateTime<Utc>| {
+            (to - from).num_milliseconds().max(0) as f64 / 1000.0
+        };
+        self.emit(
+            session,
+            crate::events::session_start(
+                kind,
+                &pending.why,
+                how,
+                end - pending.began,
+                stages
+                    .iter()
+                    .map(|(name, by, from, to)| (name.clone(), *by, seconds(*from, *to)))
+                    .collect(),
+            ),
+        );
+        if !self.on() {
+            return;
+        }
         let context = fresh_context();
         let Some(parent) = traceparent_of(&context) else {
             return;
         };
-        let end = end.max(pending.began);
-        let mut stages: Vec<_> = pending.reached.into_iter().collect();
-        stages.sort();
-        let mut from = pending.began;
-        for (stage, at) in stages {
-            // The cluster's times are to the second, so may come before the runtime's.
-            let at = at.clamp(from, end);
-            self.write(stage_span(&parent, stage.name(), "runtime", from, at));
-            from = at;
-        }
-        for (name, start, stop) in pending.prepared {
-            self.write(stage_span(
-                &parent,
-                name,
-                "supervisor",
-                start,
-                stop.max(start),
-            ));
+        for (name, by, from, to) in stages {
+            self.write(stage_span(&parent, name, by, from, to));
         }
         let mut span = Written::new("sloppod.session.start", pending.began, end)
             .attribute("sloppod.wake.why", pending.why.clone())
-            .attribute(
-                "sloppod.start.kind",
-                if pending.why == "started" {
-                    "new"
-                } else {
-                    "wake"
-                },
-            )
+            .attribute("sloppod.start.kind", kind)
             .attribute("sloppod.start.end", how);
         span.error = error;
         span.context = Some(context);

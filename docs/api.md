@@ -40,7 +40,7 @@ An answer that doesn't come from the runtime (a proxy in front of it, say) may n
 
 During a rolling deploy (ADR 38) a call can fail for a moment: the replica it reached forwards a call on a session to the replica that owns it, and while the session moves that answers `503` (`unavailable`), "can't be reached; try again" or "the link ... dropped; the call may not have been made".
 A replica that's stopping answers `503` with `retry-after`, and the gateway in front may answer `502`, `503` or `504`, or drop the connection.
-A client tries a call again on `503`, `504`, a `502` that isn't the runtime's own `upstream`, or a network error before the answer's headers, but only a call that's safe to repeat: `GET`, `HEAD`, `PUT` (except `PUT /credentials/{id}/secret`, which checks a ChatGPT login by spending its refresh token), and a `POST` that only reads (`/kube/check`, `/skills/fetch`, `/image-link`).
+A client tries a call again on `503`, `504`, a `502` that isn't the runtime's own `upstream`, or a network error before the answer's headers, but only a call that's safe to repeat: `GET`, `HEAD`, `PUT` (except `PUT /credentials/{id}/secret`, which checks a ChatGPT login by spending its refresh token), a `POST` that only reads (`/kube/check`, `/skills/fetch`, `/image-link`), and `POST /credentials/{id}/resets/use`, whose `redeem_request_id` makes it use at most one reset however often it is sent.
 Any other `POST`, every `PATCH` and every `DELETE` is sent once, since it may have been carried out before it failed (a `DELETE` repeated after it went through answers `404`); its error goes to the user.
 The web UI waits 250 ms, then 1 s, then 2 s (three more tries), or what `retry-after` says when that's at most 10 s; an error after the last try, or a longer `retry-after`, is shown.
 The web UI repeats nothing over `/acp` by itself: a `session/load` that fails is tried again with the connection's own backoff, as on a reconnect, and a call cut off by the socket closing fails, since the runtime may have received it.
@@ -84,6 +84,7 @@ POST   /api/v1/sessions/{id}/shown/{shown}/publish {expires_at?} -> Publication 
 GET    /api/v1/publications -> Publication[]  the owner's published files; see Published files
 DELETE /api/v1/publications/{id} -> 204  revokes a public link; see Published files
 GET    /api/v1/publications/snapshots/{id} -> the snapshot's bytes  a publish proposal's snapshot, for its owner; see Published files
+GET    /api/v1/publications/snapshots/{id}/files/{*path} -> the file's bytes  one of a publish proposal's snapshot's files, for its owner, as an attachment; see Published files
 POST   /api/v1/sessions/{id}/highlights/{highlight}/seen -> Highlight  the user marks it seen; that's all it does: no turn starts and the agent isn't told. Marking one seen again changes nothing
 POST   /api/v1/sessions/{id}/highlights/{highlight}/snooze -> Highlight  body: {until: string}; the user puts it off until then (#467), an RFC 3339 time: it stops counting in `waiting.highlights` until then, and the runtime brings it back at that time itself (below). 400 for a time that isn't one, 404 when it isn't the session's open highlight, or the agent has taken it back
 GET    /api/v1/sessions/{id}/waits -> Wait[]  the session's open waits (#72), the soonest timer first (see "Waits" below)
@@ -179,7 +180,7 @@ type NewSession = {
   repo?: string | null;  // "owner/name"; derived from the prompt when absent; null for none (e.g. a suggested one the user cleared)
   title?: string;        // kept as given; without one, the agent names the session (`name_session`, below)
   agent?: string;        // the agent to run: "claude-code" (the default) or "codex"
-  capabilities?: string[]; // what it starts with, from "github", "packages", "history", "subsessions", "web:read" and, with a ChatGPT login, "codex"; all but "subsessions", "web:read" and "codex" when absent (ADR 2, 2026-12-14). Model access (the agent's own: "codex" for Codex) and "docs" always come, memory with the user's memini, and "github" with a repository. 400 for anything else
+  capabilities?: string[]; // what it starts with, from "github", "packages", "history", "subsessions", "web:read" and, with a ChatGPT login, "codex"; all but "subsessions" and "codex" when absent (ADR 2, 2026-12-14 and 2026-12-22). Model access (the agent's own: "codex" for Codex) and "docs" always come, memory with the user's memini, and "github" with a repository. 400 for anything else
   model?: string;        // instead of the user's default model
   grants?: StartingGrant[]; // the starting set as grants, instead of repo and capabilities (400 if both): see below
   work_item?: string;    // one of the user's work items (ADR 30) the session is for; needs grants (400 without). 400 if it isn't theirs, 409 unless it's open. A `work` grant of its graph is added at "track" if grants has none, and the session is linked to it ("completes") as it's created, which makes it active, so it's claimed before the agent is up
@@ -197,7 +198,7 @@ type StartingGrant = {
 type StartingSet = {
   repo: string | null;   // one the message names that the user's GitHub App reaches, as GitHub spells it, or failing that the work item's (below), or none
   repo_from: "message" | "work_item" | null; // which of them named it
-  capabilities: string[]; // all those on by default (not "subsessions", "web:read" or "codex")
+  capabilities: string[]; // all those on by default (not "subsessions" or "codex")
   offered: string[];     // the built-ins the user can choose from
   repos_error?: string;  // why there's no repository: listing the GitHub App's repositories failed (it's left out otherwise); the UI says so, and a first send stops once
 };
@@ -316,7 +317,8 @@ The owner changes a session's grants while it runs ([ADR 2](adr/0002-capabilitie
 A grant that has run out or been revoked stops counting at once, wherever the session's grants are read (the authorizer reads them on every request); egress that depends on grants (direct access to package hosts with `packages`, and to a `host` grant's host) is applied again, and the agent is told what changed.
 A minute's sweep removes grants that have run out and tells their agents.
 `web:read` ([ADR 11](adr/0011-enforcement-at-the-pod-boundary.md), 2026-12-14) lets a session read any public host: `GET` and `HEAD` without a body, no upgrade, to a public address, with the agent's own headers (`Authorization` included) and no credential of sloppod's, over HTTPS through the pod's proxy and over plain HTTP.
-It's offered in the starting set but off unless chosen, granted from the grants list, or asked for with `request_grant`.
+It's on in the starting set unless left out (ADR 2, 2026-12-22), so an autopilot run's sessions have it too, and can be granted from the grants list or asked for with `request_grant`.
+With it, plain HTTP to a direct host (`packages`) goes through its rule too, so only `GET` and `HEAD` reach one on port 80.
 Given without an expiry, it runs out a day after it was last used: it starts with `expires_at` a day on and `idle_for` 86400, and a request it lets through moves `expires_at` a day on again, at most every five minutes.
 An expiry set or cleared by hand (`PATCH`) is fixed, and doesn't move.
 
@@ -549,6 +551,7 @@ GET    /api/v1/credentials                -> Credential[]
 POST   /api/v1/credentials                -> Credential   body: NewCredential
 POST   /api/v1/credentials/{id}/default   -> Credential   makes it the default for its kind
 POST   /api/v1/credentials/{id}/refresh   -> Credential   reads a github-user token's reach again from GitHub (above)
+POST   /api/v1/credentials/{id}/resets/use -> UsedReset   body: UseReset; uses one of the resets of its limits a ChatGPT login holds (Quotas, "Using a reset"); 400 for a credential that isn't a ChatGPT login, 404 for one that isn't the user's, 409 `conflict` when ChatGPT refused the login or the request and none was used, 502 `upstream` when whether one was used isn't known
 PUT    /api/v1/credentials/{id}/secret    -> Credential   body: {secret: string, other_account?: boolean}; gives a credential a new secret in place, clearing a refusal (above); 400 for one that doesn't check out, another GitHub user's token or an oauth sign-in; 409 for a ChatGPT login of another account without other_account; 404 for one that isn't the user's
 PUT    /api/v1/credentials/{id}/webhook-secret -> Credential   body: {secret: string | null}; sets a GitHub App's webhook secret, or clears it with null; 400 for an empty one, 404 for one that isn't one of the user's GitHub Apps
 DELETE /api/v1/credentials/{id}           -> 204
@@ -613,6 +616,7 @@ type Quota = {
   resets_at: string | null;
   windows: QuotaWindow[];
   observed_at: string;     // when the last report came
+  banked_resets: BankedResets | null;  // the resets of its limits it holds (below); null when it holds none
 };
 
 type QuotaWindow = {
@@ -625,6 +629,55 @@ type QuotaWindow = {
   runs_out_at: string | null;  // when that pace runs it out, if before its reset
 };
 ```
+
+```ts
+type BankedResets = {
+  count: number;           // how many it holds
+  resets: BankedReset[];   // those the provider listed: may be fewer than count, or none
+  observed_at: string;     // when they were last read: listed, or only counted where they weren't listed
+};
+
+type BankedReset = {
+  id: string;
+  kind: string;            // the provider's kind of reset, e.g. "codex_rate_limits"
+  label: string | null;    // what the provider calls it, e.g. "Full reset (Weekly + 5 hr)"
+  count: number;           // how many uses it holds
+  expires_at: string | null;
+  clears: string[] | null; // the windows it refills, where known
+  usable_now: boolean | null;          // where the provider says
+  use_requires_limit: boolean | null;  // whether it can be used only once a limit is reached, where the provider says
+};
+```
+
+**Banked resets**: an account may hold resets of its limits, to use when it chooses: a ChatGPT login's reset credits.
+ChatGPT's usage report counts them (`rate_limit_reset_credits.available_count`), and only when it counts some does the runtime list them (`/wham/rate-limit-reset-credits`, as the Codex CLI does), keeping that list for an hour from when it was read while the count stays the same.
+A list whose own count differs from the usage report's (a reset granted or used between the two reads) is left out until the next read.
+A `codex_rate_limits` reset refills every window of the login.
+Neither is documented, so a report without the count, or with one this doesn't recognise, counts none, and a list that can't be read or isn't as expected leaves `resets` empty; neither changes the limits themselves.
+A reset whose `expires_at` has passed is dropped, and the count with it.
+The web UI shows "N resets · first expires <date>" with the account's limits, in the sidebar, on the home page and in Settings.
+
+```ts
+type UseReset = {
+  redeem_request_id: string;  // made once when the owner confirms, and sent again on every retry
+  credit_id?: string;         // the reset to use; ChatGPT chooses when absent; a retry sends the same as the first try
+};
+
+type UsedReset = {
+  outcome: 'reset' | 'already_redeemed' | 'nothing_to_reset' | 'no_credit';
+  windows_reset: number;      // how many windows it refilled, as ChatGPT says
+  quota: Quota | null;        // the login's quota, read again just after; null if that read stored nothing
+};
+```
+
+**Using a reset**: the login's owner uses one of its resets themselves, from the web UI (`POST /credentials/{id}/resets/use`); nothing lets an agent or autopilot use one, since a used reset can't be got back.
+The runtime sends ChatGPT's `/wham/rate-limit-reset-credits/consume` (as the Codex CLI does) the request's `redeem_request_id` and `credit_id`, as given: it never chooses one itself, so a retry sends what the first try did. The web UI names the first to expire.
+It tries again, with the same id, up to three times while ChatGPT doesn't answer, and answers `502` if none of them gets an answer, or a refusal comes after a try went unanswered (`409` when ChatGPT refused before any did, which used none); a client trying again after a `502` sends the same request, so however many tries get through, ChatGPT uses one reset, and answers the later ones `already_redeemed`, which is as good as `reset`.
+`nothing_to_reset` means ChatGPT's limits on using one don't allow it now, and none was used: a reset can be used only while one of the login's windows has less than 80% left, or any of it used in the reset's last 48 hours.
+`no_credit` means the login holds no such reset any more.
+Whatever ChatGPT answers, the runtime reads the login's usage again at once: a limit the reset ended ends then, so the login is attached again and the sessions waiting on it carry on, as for any report that a limit ended.
+Each use is recorded (`sloppod.quota.reset_used`, docs/deploy.md).
+The web UI offers "Use a reset" by the resets in Settings, says which it uses, what it refills and when it expires, and asks to confirm; it offers only a reset ChatGPT listed, and while none is listed, or the limits as last read don't allow one, it says so instead.
 
 **Spend** ([#461](https://github.com/bo0tzz/sloppod/issues/461)): what sessions on endpoint models have spent, as the endpoints say.
 An endpoint like LiteLLM prices every call and keeps each key's spend and budget, which the key itself reads (`GET /key/info`), so the runtime reads it every five minutes, for each key a session not stopped or purged uses, the way it reads a ChatGPT login's limits, and once more before a key goes (the session stops or is purged, or moves off the endpoint), and keeps each key's latest.
@@ -754,8 +807,11 @@ Kinds:
   A sub-session asks like any other session.
   The detail adds nothing.
   Edits: `{expires_at}`, a later time or `null` for none.
-  Approving grants it as asked, checked again (held meanwhile, it fails), as the user's grant from the grants list does: egress is applied again, an MCP server it brings reaches the agent through the in-place restart, and the agent is told the outcome with what it now has, woken for it if it parked meanwhile.
-  The grant it makes names the proposal (`params.proposal`), so carrying it out again after a restart finds it made rather than failing as held.
+  Approving grants it as asked, checked again, as the user's grant from the grants list does: egress is applied again, an MCP server it brings reaches the agent through the in-place restart, and the agent is told the outcome with what it now has, woken for it if it parked meanwhile.
+  Held by then (granted since it was asked for, e.g. by the user from the grants list, or a `work` grant at that level or higher), approving carries it out with nothing to do: it ends `executed`, its result's `message` says the session held it already and nothing changed, `grants_changed` is `false` (egress isn't applied again) and `wakes` is `true` (the agent is woken for the outcome if it parked, as for a grant), and nothing is granted twice.
+  A `kube` request at `cluster` scope still fails then, since what's held was checked against the namespaces as they are now, not those approved.
+  A raise (a `work` grant to a higher level, `force` on a held branch, another quota for a namespace) is not held, and goes ahead as below.
+  The grant it makes names the proposal (`params.proposal`), so carrying it out again after a restart finds it made and gives the result it would have, rather than saying it was held.
   A `work` grant held at a lower level is raised in place, taking the request's expiry.
   Its target is the capability's name, and a standing approval for this kind has to name one (`400` without), so none covers every capability.
   A `branch` request (ADR 2's 2026-12-09 note) names `{repo, branch}` or `{repo, pull}`, an open pull request whose head is on the repository itself, and `force` (default `false`); the repository has to be one the session can push to, the branch not one of its own, and its name letters, digits, `.`, `_` and `-` in parts separated by `/`, not under `refs/` (a full ref given for `branch` names its branch: `refs/heads/x` asks for `x`).
@@ -765,10 +821,10 @@ Kinds:
   A session holds one grant per branch.
   Where the session names its own branches (ADR 2's 2026-12-10 note), a branch under `sloppod/` is refused, as is one another session holds (unless it was deleted and purged: an archived one can be woken, so it still holds it), other than its parent or child (when asked for, and again when carried out, under a lock on the branch); a session on its session branch there is refused one such a session holds, too.
   There the runtime looks the branch up on GitHub: `params.exists` says whether it was there, and the description says "a new branch" or "a branch that exists already".
-  A raise keeps the `exists` of the grant it raises; one approved as new is looked up again when it's carried out, and fails if it was created meanwhile.
+  A raise keeps the `exists` of the grant it raises; one approved as new is looked up again when it's carried out, and fails if it was created meanwhile, unless the session holds it by then (above), which grants nothing.
   A branch granted as new is what `head` defaults to (below), but like any granted branch it's set to merge with `propose_merge`, not `auto_merge`, since the user can push to it on GitHub.
   A `host` request (#95) names `{host}`, checked as Hosts below says, and its payload adds `scope`: `session` as asked, or `owner`, which only the user's approval sets (edit `{scope}`).
-  With `session`, approving grants the session `host` like any other grant (one per host, so a host it holds already fails).
+  With `session`, approving grants the session `host` like any other grant (one per host, so for a host it holds already it changes nothing, as above).
   With `owner`, it adds the host to the user's hosts for all their sessions instead (no grant, no expiry: the edit clears `expires_at`), and the result has `owner_hosts_changed: true`, after which every acting session of the user's has its egress applied again.
   Refused when proposed, besides held: a host the user's sessions all reach already.
   A standing approval naming `host` approves requests as asked, for the session only.
@@ -892,7 +948,7 @@ It can come twice only if a restart falls between sending it and noting what it 
 What the agent gets of a notice leads with a line giving the time in the owner's timezone, e.g. `[sloppod: it's 2026-10-27 16:40 CET]`; the recorded notice doesn't have it.
 Sessions whose turn a runtime restart cut off get a notice of the same kind once their agent is back, naming the build now running (`SLOPPOD_BUILD`, the build of the image it runs).
 
-**Idle sessions park** ([ADR 25](adr/0025-session-lifecycle.md), [#72](https://github.com/bo0tzz/sloppod/issues/72)): a work session, sub-sessions included, that has been idle for the cluster's `session.parkAfter` (4 hours by default; `off` turns it off) since its last activity (`active_at`), with nothing queued, no question or permission request open, none of its agent's commands running and no task of the agent's in the background (a Workflow, a background Agent) running until its end is heard or it is an hour old, is parked, pinned or not, with `why: "idle"`.
+**Idle sessions park** ([ADR 25](adr/0025-session-lifecycle.md), [#72](https://github.com/bo0tzz/sloppod/issues/72)): a work session, sub-sessions included, that has been idle for the cluster's `session.parkAfter` (4 hours by default; `off` turns it off) since its last activity (`active_at`), with nothing queued, no permission request of its agent's open (nor an `ask_user` question in a sub-session, whose answer could find its tree full, or in a session its autopilot run holds, which news doesn't wake), none of its agent's commands running and no task of the agent's in the background (a Workflow, a background Agent) running until its end is heard or it is an hour old, is parked, pinned or not, with `why: "idle"`.
 A root work session with nothing at stake parks the same way sooner, after `session.parkClearAfter` (30 minutes by default; `off` leaves it to `session.parkAfter`), with `why: "idle_clear"`: its last checkout report read every checkout and shows no work unpushed, no pull request it opened is still open, no proposal of its is in review, sent back, pending or approved, and no question, highlight or secret request is open.
 It isn't settled, so it lists as parked, not done, and its work links are abandoned as with idle parking.
 No turn is taken for it; a message or news wakes it as any parked session.
@@ -900,8 +956,8 @@ The check runs every 2 minutes.
 Since running commands hold the session up, a work session idle for 20 minutes with nothing queued, no open request and commands still running is asked about them once, in a turn of its own that lists their command lines: to leave them if they mean to run that long, or stop them.
 It isn't asked again while the same commands run, only for one it wasn't asked about or after none have run.
 
-**Archiving** ([ADR 25](adr/0025-session-lifecycle.md)): a session parked and quiet (`active_at`) for the cluster's `session.archiveAfter` (14 days by default; `off` turns it off) is archived, unless it's pinned, deleted, or its last checkout report shows work not pushed, couldn't read every checkout, wasn't taken as its pod stopped, or there is none (its supervisor never said, so it may have work no report showed); the owner can archive any of these by hand.
-One quiet for that long but without a report taken as its pod stopped that read every checkout (one parked before archiving was built, say) is checked once: woken without a turn, one at a time, and parked again as soon as it's idle, which takes that report; the wake doesn't count as activity unless a turn runs or something else wakes it, so the next sweep archives it if the report shows its work all pushed.
+**Archiving** ([ADR 25](adr/0025-session-lifecycle.md)): a session parked and quiet (`active_at`) for the cluster's `session.archiveAfter` (14 days by default; `off` turns it off) is archived, unless it's pinned, deleted, has an `ask_user` question open (its answer wakes it, so its workspace stays for it), or its last checkout report shows work not pushed, couldn't read every checkout, wasn't taken as its pod stopped, or there is none (its supervisor never said, so it may have work no report showed); the owner can archive any of these by hand.
+One quiet for that long with no question open but without a report taken as its pod stopped that read every checkout (one parked before archiving was built, say) is checked once: woken without a turn, one at a time, and parked again as soon as it's idle, which takes that report; the wake doesn't count as activity unless a turn runs or something else wakes it, so the next sweep archives it if the report shows its work all pushed.
 Its pod has to be gone first, and it's decided again on the session as it is then, so a pin or a report of unpushed work since holds it back; archiving is noted as begun before anything is removed, and one that fails partway is finished by the next sweep, or before the session is placed again; then its Sandbox and volume, egress policy and keys are removed (`archived_at` set, its disk use and checkouts forgotten), and its row, transcript, grants and proposals stay.
 The check runs every minute.
 The web UI lists archived sessions under **Archived**, folded, and shows an archived session read-only, with a Resume button in place of the composer; a parked one with work not pushed says "unpushed work" in the list.
@@ -1315,6 +1371,11 @@ type AutopilotSettings = {
 type AutopilotWindows = {     // for the settings' account when it's a Claude account; null on an endpoint
   boundaries: string[];       // the ends a run can pick: when each five-hour window from now resets, more than 21 minutes away, at most 12
   weekly_reset: string | null; // when its weekly window resets; the windows after it spend the next week's
+  reset_expiries: {           // when the resets of its limits the account holds (`Quota.banked_resets`, those listed with an expiry) expire, offered as ends too: more than 21 minutes and at most a week away, the soonest first
+    at: string;
+    count: number;            // how many expire then
+    caps: AutopilotSuggestion["caps"];  // as a boundary's; null without a projection or past the weekly reset
+  }[];
   metrics_query: boolean;     // whether the deployment has the query API a run on it needs
   projection: {               // how much of the week a run ending at each boundary could use, estimated as a suggestion's is (Suggesting a run) for this graph; null without the query API or when the account's past week doesn't say
     left: number;             // how much of the week is left, 0 to 1
@@ -1394,11 +1455,13 @@ type AutopilotSuggestion = {
   account: string;            // the Claude account
   graph_id: string;           // the graph a run would go on, and its name
   graph_name: string;
-  weekly_reset: string;       // when the account's week resets
+  weekly_reset: string | null; // when the account's week resets; null only on a run until a reset expires, when it isn't known
   left: number;               // how much of the week is left, 0 to 1
-  ends_at: string;            // where the run would end: the last window boundary before the reset
-  windows: number;            // how many five-hour windows it runs into
-  estimate: number | null;    // how much of the week they could use, from the account's past week: the least of `caps`; null when that doesn't say
+  until: "weekly_reset" | "reset_expiry";  // what the run ends by: the weekly reset, or a reset the account holds expiring
+  ends_at: string;            // where the run would end: the last window boundary before the weekly reset, or when the held reset expires (which may fall inside a window)
+  resets_expiring: number;    // how many of the account's resets expire at `ends_at`; 0 until the weekly reset
+  windows: number;            // how many five-hour windows it runs into, the one an expiry falls in included
+  estimate: number | null;    // how much of the week they could use, from the account's past week: the least of `caps`; null when that doesn't say, or when the run ends past the weekly reset or that isn't known
   caps: {                     // what the estimate is the least of, in week; null with it
     windows: number;          //   what the run's windows could use
     week: number;             //   what's left of the week less the account's other use until `ends_at`
@@ -1447,6 +1510,8 @@ Both are kept on the run, so a restart of the runtime keeps the clock.
 **Pacing.**
 On a Claude account, a run fills the account's five-hour windows rather than its slots ([ADR 32](adr/0032-graph-autopilot.md)), reading how fast its sessions spend back from the quota gauges (`docs/deploy.md`) through the metrics query API.
 The ends offered are the windows' boundaries: the running window's reset and every five hours after it, or every five hours from now when none is running, leaving out any 21 minutes away or less, which a run couldn't wrap up by; an end between two stops at the one before it (or the one up to 5 minutes after it, as one offered a moment ago is), and one before the first stays as it is.
+The resets the account holds (`Quota.banked_resets`, those listed with an expiry) are offered as ends too, at their expiry (`windows.reset_expiries`; the web UI says "until your reset expires on …"): a reset that runs out unused is lost, as what's left of a window is at its boundary.
+An end at an expiry, or up to 5 minutes before it, ends there rather than at the boundary before it.
 At each pass it measures the rate per session by what the run's own sessions spend, once it can: every 15 minutes it fits the account's last 3 days, in intervals of at least 30 minutes (leaving out those the window resets in), as the `five_hour` utilization's rise ≈ a share of the window per dollar × the dollars the account's sessions spent (Claude Code's `claude_code.cost.usage`: each rise, and on a drop, a process that started over, all of the new reading) + a baseline per hour, the account's use outside sloppod (a negative baseline fits as none), from the first spend stamped with an account on, since the window rose with uncounted spend before the runtime stamped it.
 The fit needs at least 4 hours of intervals, $1 spent, spend that varies apart from time (not the same every interval) and a positive share per dollar.
 Then the rate is what the run's sessions spent over the last 30 minutes over the hours its sessions held slots then (the `sloppod.autopilot.slots_taken` gauge), in window by the fit, and the account's other use is the baseline plus what its other sessions spent per hour over the last 5 hours (over 30 minutes, a burst of theirs would read as their pace for the rest of the window); it needs 10 minutes of slots taken and some spend.
@@ -1454,6 +1519,8 @@ A session spends fastest while it reads itself in, so until those slot-hours cov
 With the fit but too little slot time or spend to measure, as when no slot was held of late, the rate is the finished sessions' per hour of slot time (`finished`), or else the run's last rate when that was by spend (`last`; one by the account's whole rise counts its other use already), and the account's other use counts as above, so a run that had a rate keeps its target across the gap rather than starting sessions as if it had none.
 Until the fit is there, or with it while there's none of those rates, the rate is the rise of the `five_hour` utilization over the last 20 minutes (every step up, so a reset in between doesn't count against it) over the hours sessions held the run's slots then (`sloppod.autopilot.slots_taken`; not their time in a turn, which misses the spend of a session woken by its background commands or running sub-agents), which counts all of the account's use as its sessions'; it needs at least 10 minutes of readings, 10 minutes of slots held and a rise.
 The target is what's left of the window, less what the account's other use takes in the hours left in it, over those hours, over the rate, rounded and capped by `slots`.
+What's left of the window counts each held reset that refills the `five_hour` window (`clears`) and expires before the window ends as a whole window more, since it's lost unless used by then; one that expires later counts in the window it expires in.
+Autopilot never uses a reset: that stays yours to do, and a run at the usage limit waits as before, saying how many resets the account holds.
 Before each start or wake the run waits while: every slot is taken; the account is at its usage limit; it added a session less than 10 minutes ago and one still holds a slot; it has no rate and 2 sessions hold slots; its sessions holding slots reach the target; or, in its last window (the one its end falls in), what's left for it (as for the target) is less than its sessions holding slots and one more, times what a session needs: by spend, what its sessions whose work has landed spent each on average, in window by the fit (those of the last 3 days; the owner's earlier runs' when it has none yet), or otherwise the rate times how long those sessions held a slot on average (the controller counts each session's slot time a minute at a time; sessions from before it did aren't averaged).
 Once that last rule holds with no session holding a slot, the run ends there, with `stop_reason` `spent`: nothing would start before its end, and waiting on without a fit, its rate would go unmeasured with no slot held and it would start one anyway.
 Without the query API, or while it fails, it starts and wakes nothing.
@@ -1485,6 +1552,7 @@ It starts on the run's account and model, with the repositories the run's sessio
 Its id is on the run (`digest_session`) before its pod is placed.
 Once the run is past its `ends_at`, the digest session is held to the run as the run's own sessions are (The end): a turn still running is stopped, it's parked, and only you wake it (which lets it go, for good); the next run doesn't take it over.
 A digest session that stopped at the account's usage limit isn't held, though, if the retry it was given when it last hit the limit (just after the reset) is at the run's end or later: it keeps its wait, and the retry carries it on to write the digest then.
+A run that ends with the account still holding resets of its limits tells its digest session how many and when they expire, and the digest says so, since one that runs out unused is lost.
 Its first message lists the run's sessions with their items, summaries, pull requests (with their state) and failures.
 It asks the digest to open with a short overview of what the run landed: the features and fixes merged or ready to merge, and the items done, grouped by what they do for the user rather than by session or pull request, in a few lines with links rather than the list again.
 After that it asks for what the list on the run's view (Dashboard) can't say: pull requests that conflict or overlap, patterns across sessions, an order for the morning, and the graph changes it proposes (`propose_work_plan`, not edited directly), linking what it mentions, and to be done by the run's end, or, carried on past it by a usage limit's reset, to write the digest and finish then.
@@ -1495,6 +1563,7 @@ One held up by GitHub failing to list the GitHub App's repositories isn't record
 **Suggesting a run.**
 Quota left in an account's week when it resets is lost, so the runtime suggests a run before it, which the web UI shows by the account's usage meter with a one-click start (`POST .../autopilot/runs` with the suggestion's `ends_at`) and a "Not now" that puts it off, in the browser, until that reset; it reads them when its connection comes up, a minute after a quota changes, and at `recheck_at`: the next time they change with no quota changing, when an account's weekly reset comes within the hours or a suggested run would be under 30 minutes.
 A Claude account gets one while its `seven_day` window resets within the settings' `autopilot_suggest_hours` (24 until set; 0 for never) with any of it left, no run goes on it, and the deployment has the metrics query API; it's for the first of your graphs by name whose settings hand the account over, with no run going and a ready item marked `unattended`, and ends at the last window boundary at or before the reset, at least 30 minutes away (none when there's no such boundary).
+It also gets one that ends when a reset it holds expires, while that's within the same hours and at least 30 minutes away, whatever is left of its week (a reset may refill it); of the two, the one that ends sooner is suggested, with `until` saying which and `resets_expiring` how many resets expire then, and "Not now" puts it off until that expiry.
 Its `estimate` is read from the account's gauges and Claude Code's cost counter over the past week (read again at most every 15 minutes), earlier runs and all other use of it alike.
 Where the account's spend can be fitted, as pacing fits it but over the week and for each window (the `five_hour` and the `seven_day` utilization's rise ≈ a share per dollar × the dollars the account's sessions spent + a baseline per hour), a session's rate in each window is what the sessions of the account's runs spent per hour of slots taken (`sloppod.autopilot.slots_taken`, each reading holding until the next but for one step of the query at most, since the gauge is only exported while a run goes) times that window's share per dollar, and the account's other use is the baseline plus what its other sessions spent per hour, in that window by the fit; all of it over the readings from the first spend stamped with an account on.
 Without a fit, a session's rate is each window's rise (every step up) over the hours sessions held the account's runs' slots, which counts all of the account's use as theirs, and there's no other use apart.
@@ -1714,7 +1783,8 @@ type Dashboard = {
   // The owner's work sessions' proposals (not deleted sessions'), oldest first: every one still to be decided
   // (`in_review`, `changes_requested`, `pending`), each `failed` in the last 7 days that its session hasn't followed
   // with another proposal and whose pull request (a merge's `repo` and `number`) hasn't since been seen merged or
-  // closed, and each `executed` since `since` (by `decided_at`). `review` is its latest review round
+  // closed, whose session hasn't settled since (the failure woke it, so settling again means it dealt with it) and
+  // isn't archived, and each `executed` since `since` (by `decided_at`). `review` is its latest review round
   // (ADR 24), when it has one: `verdict` is absent while the round runs.
   proposals: (Proposal & { review?: { round: number; verdict?: "pass" | "changes"; summary?: string } })[];
   // `ask_user` questions not yet answered, oldest first: the question texts.
@@ -2005,7 +2075,8 @@ Both routes are the owner's only (`404` for anyone else, and for a session that'
 
 With previews on, the session's files host, `https://<first 12 hex digits of the session id>-files.<domain>/<shown id>/<file name>`, serves each shown file for the pane, behind the same login as a port (`POST /sessions/{id}/previews` with `{files: true, path: "/<shown id>/<file name>"}`; a port's login doesn't open it).
 It serves exactly the shown files: the name must be the file's own (percent-encoded), so a page's relative link to a file beside it is `404`.
-Raster images, SVG, HTML, PDF and JSON go with their own type, other text as `text/plain; charset=utf-8`, anything else as `application/octet-stream` with `attachment`; all with the preview `Content-Security-Policy`, `nosniff`, `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
+It also serves the owner the files of the session's publications' snapshots under review, at `/published/<snapshot id>/<path>` (Published files below).
+Raster images, SVG, HTML, CSS, PDF and JSON go with their own type, other text as `text/plain; charset=utf-8`, anything else as `application/octet-stream` with `attachment`; all with the preview `Content-Security-Policy`, `nosniff`, `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
 Reads are the same live-but-cached reads as above, so a parked session's files still open there from their copies (with `sloppod-copy-read-at`); a retracted file is `410`.
 Only `GET` and `HEAD`.
 
@@ -2030,12 +2101,19 @@ A shown file can be published at a public link, for people with no sloppod login
 Each publication is the owner's decision on exactly the bytes that go out.
 
 The agent proposes one with `propose_publish {shown}`, the shown id of a file it showed, or shows and proposes at once with `show_user {path, publish: true}` (a port can't be published).
+`propose_publish {shown, site: true}` publishes a small site (ADR 34, its 2026-12-22 note): the shown file, its entry page, together with every regular file under its directory, recursively, without following symlinks and leaving out anything whose name starts with `.`.
+The supervisor lists the directory (a pod from before 2026-12-22 can't, and says so), and the runtime reads each file live, as `show_user` does.
+A site has at most 100 files, in directories at most 16 deep, and 25 MB in all; its directory can't be the workspace's root or the session's working directory, nor be named through a symlink, and the entry page has to be one of its regular files.
+Without `site`, a file published as a site is published as one again, and any other as a single file.
+The entry page is stored as `published/<snapshot id>` and each other file as `published/<snapshot id>/<n>`; publishing again replaces the whole set.
 The runtime reads the file once, as `show_user` does (live while the pod is up, its copy while it's down; never one over 25 MB), and freezes it as a snapshot in the blob store (`published/<snapshot id>`).
-It then files a `sloppod.shown.publish` proposal for it, with the payload `{shown, snapshot, name, content_type, size, update}`; `update` says the file has a live link already.
+It then files a `sloppod.shown.publish` proposal for it, with the payload `{shown, snapshot, name, content_type, size, site, files, update}`; `update` says the file has a live link already.
 The kind's own tool (`propose_publish.prepared`) refuses every call, so only the runtime makes a payload that names a snapshot.
 A standing approval never approves one, and it isn't reviewed.
-The proposal's detail has `previous_snapshot`, the snapshot the file's live link serves now, or `null`, and `previous_content_type`, that snapshot's type.
+The proposal's detail has `previous_snapshot`, the snapshot the file's live link serves now, or `null`, with `previous_content_type`, `previous_name` and `previous_site`, and `files`, every file the proposed snapshot holds as `{path, content_type, size}`, its entry page first.
+`size` is the whole set's, and `files` how many it has.
 Approving it takes one edit, `expires_at` (RFC 3339, in the future), when the link ends; carrying it out publishes the snapshot it names, never a later read, and fails when the agent has retracted the file since, or its session was archived or deleted.
+Approving a site also takes `reviewed_files`, how many files its review listed (the UI sends it once it has the detail's `files`); approving is refused (`400`, the proposal stays pending) unless that is the payload's `files`, and carrying it out checks it against the snapshot again, so a UI from before sites, which shows only the entry page, can't approve one.
 Its result says it's published, and doesn't carry the link.
 
 A snapshot counts towards its owner's quota (`SLOPPOD_PUBLISH_QUOTA`, 500 MiB by default) until it's deleted, and a proposal or publication that would go past it is refused.
@@ -2044,18 +2122,22 @@ The hourly `shown_copies` job also revokes expired publications and deletes the 
 ```
 GET    /api/v1/publications -> Publication[]  the owner's publications, live ones first, newest first
 DELETE /api/v1/publications/{id} -> 204  revokes it for good and deletes its snapshot
-POST   /api/v1/sessions/{id}/shown/{shown}/publish {expires_at?} -> Publication  the owner publishes a shown file as it is now, with no proposal
-GET    /api/v1/publications/snapshots/{id} -> the snapshot's bytes  for its owner, to review a proposal
-GET    /public/{token}/{name} -> the snapshot's bytes  without a user; HEAD too
+POST   /api/v1/sessions/{id}/shown/{shown}/publish {expires_at?} -> Publication  the owner publishes a shown file as it is now, with no proposal; 400 when it's published as a site
+GET    /api/v1/publications/snapshots/{id} -> the entry page's bytes  for its owner, to review a proposal
+GET    /api/v1/publications/snapshots/{id}/files/{*path} -> the file's bytes  for its owner, as an attachment
+GET    /public/{token}/{*path} -> the file's bytes  without a user; HEAD too
+GET    /public/{token}/ -> the index.html  a site's, without a user; HEAD too
 ```
 
 ```
 Publication: {id, session_id, shown_id, name: string, url: string, content_type: string, size: number, created_at: string, updated_at: string,
- expires_at?: string, last_served_at?: string, revoked_at?: string}
+ expires_at?: string, last_served_at?: string, revoked_at?: string, site: boolean, files: number}
 ```
 
 `ShownFile` has `publication`, its live `Publication`, when it has one.
 Publishing a file that has a live link, by proposal or directly, keeps the link and replaces the snapshot behind it (`updated_at`), deleting the old one.
+It keeps the link's expiry too, unless `expires_at` gives a new one; there's no taking an expiry away.
+A publication is a site (`site`, with `files`) only while it serves the site snapshot this release recorded when it published it (`site_snapshot`), so an older release that publishes the entry page again, or approves a site's proposal, leaves the link serving the entry page alone.
 After a revocation, or once the link has expired (even before the hourly job revokes it), publishing makes a new link.
 Retracting the file (`retract_shown`, whose answer then says its public link is revoked too), and deleting or archiving its session, revoke its publication.
 
@@ -2063,21 +2145,38 @@ Retracting the file (`retract_shown`, whose answer then says its public link is 
 It's empty once revoked.
 The token is 32 random bytes, URL-safe base64; the runtime finds a publication by the token's SHA-256 and keeps the token sealed with the master key, to give the owner the link again.
 `name` is the file's own name, percent-encoded.
+`site` says it's a site, and `files` how many files it serves, the entry page among them.
 
-`/public/{token}/{name}` is on the main `http` listener and needs no login (`docs/deploy.md` routes it past the authenticating proxy).
-An unknown, revoked, expired or misnamed link, or one whose file is retracted or whose session is archived or deleted, gets the same plain `404`.
-Raster images, SVG, HTML, PDF and JSON go with their own type, other text as `text/plain; charset=utf-8`, anything else as `application/octet-stream` with `attachment`.
+`/public/{token}/{*path}` is on the main `http` listener and needs no login (`docs/deploy.md` routes it past the authenticating proxy).
+`path` is the entry page's name, or for a site any file's path relative to its directory, so the page's relative links and assets resolve within the publication; for a site, a path that is empty or ends in `/` is the `index.html` there.
+It's matched exactly against the snapshot's paths, which have no dot segments.
+An unknown, revoked or expired link, a path the snapshot doesn't have (`..` among them), or a link whose file is retracted or whose session is archived or deleted, gets the same plain `404`.
+Raster images, SVG, HTML, CSS, PDF and JSON go with their own type, other text as `text/plain; charset=utf-8`, anything else as `application/octet-stream` with `attachment`.
 Every response carries `Content-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox` (no scripts), `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`, `X-Content-Type-Options: nosniff` and `Cache-Control: private, max-age=300`; the snapshot route the same, with `Cache-Control: no-store`.
 A request made on `SLOPPOD_PUBLISH_URL`'s host, when that isn't the UI's (`SLOPPOD_PUBLIC_URL`'s or one of `SLOPPOD_ALLOWED_ORIGINS`, compared by host name), gets `default-src 'none'; script-src 'unsafe-inline'; img-src data:; style-src 'unsafe-inline'; webrtc 'block'; sandbox allow-scripts` instead: the page's own inline scripts run, in an opaque origin (never `allow-same-origin`), with no fetches, XHR, WebSockets or beacons.
 Browsers don't enforce `webrtc 'block'` yet, so such a page can still send data over WebRTC, as a preview can (ADR 34).
+A site's files carry `default-src 'none'; img-src <link> data:; style-src <link> 'unsafe-inline'; font-src <link>; media-src <link>; sandbox` instead, where `<link>` is `http://<the request's Host>/public/<token>/`, so a page loads its images, stylesheets, fonts and media from its own link, nothing else on the host, and still runs no script.
+On a publish host of its own, a site's files carry `default-src 'none'; script-src 'unsafe-inline'; img-src <link> data:; style-src <link> 'unsafe-inline'; font-src <link>; media-src <link>; webrtc 'block'; sandbox allow-scripts`: inline scripts only, as for a single page.
+A request whose `Host` isn't a plain host name or address gets the single file's policy instead.
+A site's fonts go as `font/woff2`, `font/woff`, `font/ttf` or `font/otf`, with `Access-Control-Allow-Origin: *`: the sandboxed page's origin is opaque, and fonts load in CORS mode.
+The snapshot route carries `CSP`, the single file's policy, whatever the snapshot is, with `Cache-Control: no-store`.
+`/files/{*path}` under it serves any of the snapshot's files (the entry page by its name) as `application/octet-stream` with `attachment`, under the same policy.
+With previews on, a site's files are reviewed on the session's files host instead (Shown files above), at `/published/<snapshot id>/<path>`, for the owner and the session the snapshot is of, with `default-src 'none'; img-src <snapshot> data:; style-src <snapshot> 'unsafe-inline'; font-src <snapshot>; media-src <snapshot>; form-action 'none'; base-uri 'none'; frame-ancestors <the UI's origin>`, where `<snapshot>` is `http://<the files host>/published/<snapshot id>/`, and `Cache-Control: no-store`; anything else there is the files host's plain `404`.
+Each request is answered from the snapshot the link serves when it comes, so a page loaded just before an update can get the next version's assets until it's reloaded.
 The snapshot route never runs scripts.
-When scripts don't run at the links, a publish proposal for HTML or SVG that seems to have a `<script>` element (a tag named `script`, found in the bytes, not by parsing) says so in its note, and `propose_publish` and `show_user {publish: true}` in their answer.
+When scripts don't run at the links, a publish proposal for HTML or SVG (for a site, any of its pages) that seems to have a `<script>` element (a tag named `script`, found in the bytes, not by parsing) says so in its note, and `propose_publish` and `show_user {publish: true}` in their answer.
 Each client address (the last `X-Forwarded-For` entry, else the connection's) may make 120 requests a minute of each replica, and gets `429` past that.
 `last_served_at` is when the link was last served, to the minute.
 
-In the UI, a shown file's card has Publish, which asks first and publishes the file as it is now, and, once it's published, Copy public link and Publish again.
+In the UI, a shown file's card has Publish, which asks first and publishes the file as it is now, and, once it's published, Copy public link and Publish again (not for a site, which is published again only through a proposal).
 A publish proposal's review shows the snapshot (a raster image inline, other types the pane shows in a frame with an empty `sandbox`, the rest as a download), beside what the link serves now when it updates one, and a first publication offers how long the link lasts.
-Settings lists the live publications, with when each was last opened, to copy or revoke.
+For a site it mints a files host login (`{files: true, path: "/published/<snapshot>/<entry>"}`) and frames the entry page there with `sandbox="allow-same-origin"`, so its assets load, and lists every file with its size, each that the frame can show (a type the pane shows) opening in that frame with a login of its own.
+Without a preview domain it frames only the entry page, from the snapshot route with an empty `sandbox`, and lists the files.
+Either way each listed file has a Download link, to `/files/{*path}`.
+Settings lists the live publications, with when each was last opened and how many files a site has, to copy or revoke.
+Publishing, from the card or by approving a proposal, puts the public link on the clipboard and says so next to the link, or, if the browser refuses, says that and offers a Copy button; the review stays on the link it published rather than moving on.
+The UI fetches that link with `GET /publications`, since the proposal's result names only the publication.
+Settings → Published files has "Copy the link when I publish", on by default and kept per browser.
 
 ### Waits
 

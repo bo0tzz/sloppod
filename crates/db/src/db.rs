@@ -1037,6 +1037,32 @@ pub async fn running_in_tree(db: &PgPool, session: Uuid) -> sqlx::Result<i64> {
 
 pub async fn insert_session(db: &PgPool, new: NewSessionRow<'_>) -> sqlx::Result<SessionRow> {
     let mut tx = db.begin().await?;
+    let id = new.id;
+    insert_session_in(&mut tx, new).await?;
+    tx.commit().await?;
+    Ok(get_session(db, id).await?.expect("session just inserted"))
+}
+
+/// [`insert_session`] for a proposal's reviewer, made its reviewer in the same transaction: unlinked for a moment, a
+/// review session looks done to [`idle_review_sessions`], and a replica sweeping kept reviewers then would retire it
+/// before it was ever placed.
+pub async fn insert_review_session(
+    db: &PgPool,
+    new: NewSessionRow<'_>,
+    proposal: Uuid,
+) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    let id = new.id;
+    insert_session_in(&mut tx, new).await?;
+    set_review_session(&mut *tx, proposal, id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn insert_session_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    new: NewSessionRow<'_>,
+) -> sqlx::Result<()> {
     sqlx::query(
         "insert into sessions (id, owner, title, custom_title, pending_prompt, model, repo, agent, kind, review) \
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
@@ -1051,15 +1077,12 @@ pub async fn insert_session(db: &PgPool, new: NewSessionRow<'_>) -> sqlx::Result
     .bind(new.agent)
     .bind(new.kind.as_str())
     .bind(new.review.as_str())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     for grant in new.grants {
-        insert_grant(&mut *tx, new.id, grant, grant.expires_at.as_deref()).await?;
+        insert_grant(&mut **tx, new.id, grant, grant.expires_at.as_deref()).await?;
     }
-    tx.commit().await?;
-    Ok(get_session(db, new.id)
-        .await?
-        .expect("session just inserted"))
+    Ok(())
 }
 
 pub async fn list_sessions(db: &PgPool, owner: &str) -> sqlx::Result<Vec<SessionRow>> {
@@ -1453,14 +1476,15 @@ pub async fn settled_after_news(
     .map(readable_rows)
 }
 
-/// The work sessions, sub-sessions included, idle since `quiet_since` with no question open for the user: what idle
-/// parking (ADR 25) looks at. Whether a turn, the queue, a permission request or a command keeps one up is the hub's
-/// to say as it parks it.
+/// The work sessions, sub-sessions included, idle since `quiet_since`: what idle parking (ADR 25) looks at. An `ask_user`
+/// question open keeps only a sub-session up: its answer wakes a session, but can find a sub-session's tree full.
+/// Whether a turn, the queue, the agent's permission request or a command keeps one up is the hub's to say as it
+/// parks it.
 pub async fn idle_since(db: &PgPool, quiet_since: DateTime<Utc>) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select {SESSION_COLUMNS} from sessions where kind = 'work' and phase = 'idle' and deleted_at is null \
            and active_at <= $1 \
-           and not exists (select 1 from session_questions q where q.session_id = sessions.id)"
+           and (parent_id is null or not exists (select 1 from session_questions q where q.session_id = sessions.id))"
     )))
     .bind(quiet_since)
     .fetch_all(db)
@@ -1735,6 +1759,7 @@ async fn set_phase_on<'c>(
     sqlx::query_as(AssertSqlSafe(format!(
         "update sessions set phase = $2, updated_at = now(), stopped_at = case when $3 then coalesce(stopped_at, now()) else stopped_at end, \
          settled_at = case when $2 = 'parked' then settled_at end, \
+         last_settled_at = case when $2 = 'parked' and settled_at is not null then settled_at else last_settled_at end, \
          archive_quiet_at = case when $2 in ('working', 'waiting') then null else archive_quiet_at end \
          where id = $1 and (phase <> 'stopped' or $3) returning {SESSION_COLUMNS}"
     )))
@@ -1888,15 +1913,16 @@ type Condition = fn() -> String;
 /// by, each with the condition that holds it, `$1` as in [`archive_due`]. A session is free of a hold only where its
 /// condition is false, so a null holds it. Pinned; no final checkout report (one whose supervisor never reported may
 /// have work no report has shown, until a check takes one ([`due_for_archive_check`]), whose wake doesn't count as it
-/// being active); work not pushed; an open wait (#72); not quiet since `$1`, its quiet counting from when its last
-/// wait ended.
-const ARCHIVE_HOLDS: [(&str, Condition); 7] = [
+/// being active); work not pushed; an open wait (#72); an `ask_user` question open, whose answer wakes it; not quiet
+/// since `$1`, its quiet counting from when its last wait ended.
+const ARCHIVE_HOLDS: [(&str, Condition); 8] = [
     ("pinned", || "pinned".to_owned()),
     ("never_reported", || "checkouts is null".to_owned()),
     ("incomplete", || "not checkouts_complete".to_owned()),
     ("not_final", || "not checkouts_final".to_owned()),
     ("unpushed", || HAS_UNPUSHED_WORK.to_owned()),
     ("waiting", || WAITING.to_owned()),
+    ("question", || QUESTION_OPEN.to_owned()),
     ("quiet", || format!("not ({QUIET_SINCE} <= $1)")),
 ];
 
@@ -1944,6 +1970,10 @@ pub struct SessionStorage {
 /// Whether the session has a wait open (#72).
 pub(crate) const WAITING: &str = "exists (select 1 from session_waits w where w.session_id = sessions.id and w.ended_at is null)";
 
+/// Whether one of the session's `ask_user` questions waits for the user's answer.
+const QUESTION_OPEN: &str =
+    "exists (select 1 from session_questions q where q.session_id = sessions.id)";
+
 /// When a parked session went quiet, for archiving: its last activity, or its last wait ending (#72), whichever is later.
 const QUIET_SINCE: &str = "greatest(coalesce(archive_quiet_at, active_at), \
      (select max(w.ended_at) from session_waits w where w.session_id = sessions.id))";
@@ -1963,7 +1993,7 @@ pub async fn due_for_archive_check(
         "select {SESSION_COLUMNS} from sessions where phase = 'parked' and archived_at is null \
            and archive_started_at is null and archive_requested_at is null and deleted_at is null \
            and purged_at is null and not pinned and {QUIET_SINCE} <= $1 and archive_checked_at is null \
-           and not ({FINAL_REPORT}) and not {WAITING} and not {} order by active_at",
+           and not ({FINAL_REPORT}) and not {WAITING} and not {QUESTION_OPEN} and not {} order by active_at",
         HELD
     )))
     .bind(quiet_since)
@@ -1980,10 +2010,11 @@ pub async fn held_from_archive(
 ) -> sqlx::Result<Vec<ArchiveHold>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select id, checkouts, checkouts_complete, checkouts_final, archive_checked_at is not null as checked, \
-           {WAITING} as waiting, {HELD} as held_by_run from sessions where phase = 'parked' \
+           {WAITING} as waiting, {QUESTION_OPEN} as question, {HELD} as held_by_run from sessions where phase = 'parked' \
            and archived_at is null and archive_started_at is null and archive_requested_at is null \
            and deleted_at is null and purged_at is null and not pinned and {QUIET_SINCE} <= $1 \
-           and not ({FINAL_REPORT} and not {HAS_UNPUSHED_WORK} and not {WAITING}) order by active_at"
+           and not ({FINAL_REPORT} and not {HAS_UNPUSHED_WORK} and not {WAITING} and not {QUESTION_OPEN}) \
+           order by active_at"
     )))
     .bind(quiet_since)
     .fetch_all(db)
@@ -2000,6 +2031,8 @@ pub struct ArchiveHold {
     /// Whether it was woken once to take a final checkout report ([`begin_archive_check`]).
     checked: bool,
     waiting: bool,
+    /// Whether it has an `ask_user` question open, which also keeps it from being checked.
+    question: bool,
     /// Whether it's held after its autopilot run (ADR 32), which keeps it from being checked.
     held_by_run: bool,
 }
@@ -2015,6 +2048,8 @@ pub enum HoldReason {
     Waiting,
     /// It has no final checkout report and is held after its autopilot run, which keeps it from being checked.
     HeldAfterRun,
+    /// It has an `ask_user` question open, whose answer wakes it.
+    Question,
 }
 
 /// Which part of a final checkout report a session lacks.
@@ -2046,6 +2081,7 @@ impl HoldReason {
             HoldReason::Unpushed(_) => "unpushed_work",
             HoldReason::Waiting => "open_wait",
             HoldReason::HeldAfterRun => "held_after_autopilot_run",
+            HoldReason::Question => "question",
         }
     }
 }
@@ -2085,6 +2121,9 @@ impl ArchiveHold {
         }
         if self.waiting {
             reasons.push(HoldReason::Waiting);
+        }
+        if self.question {
+            reasons.push(HoldReason::Question);
         }
         reasons
     }
@@ -4461,7 +4500,11 @@ pub async fn idle_review_sessions(db: &PgPool, since: DateTime<Utc>) -> sqlx::Re
     .await
 }
 
-pub async fn set_review_session(db: &PgPool, proposal: Uuid, session: Uuid) -> sqlx::Result<()> {
+pub async fn set_review_session(
+    db: impl sqlx::PgExecutor<'_>,
+    proposal: Uuid,
+    session: Uuid,
+) -> sqlx::Result<()> {
     sqlx::query("update proposals set review_session_id = $2 where id = $1")
         .bind(proposal)
         .bind(session)

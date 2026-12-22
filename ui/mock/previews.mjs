@@ -36,7 +36,8 @@ function paneType(type) {
 /**
  * Starts the stand-in; resolves to its origin once it listens. `shown` is the mock's shown files and their bytes, by id,
  * and those deleted from the workspace, which it serves from their copies as the runtime does, marking them `gone`.
- * @param {{ files: Map<string, any>, bytes: Map<string, Buffer>, deleted: Set<string> }} shown
+ * and publications' snapshots, by id.
+ * @param {{ files: Map<string, any>, bytes: Map<string, Buffer>, deleted: Set<string>, snapshots: Map<string, any> }} shown
  */
 export function startPreviewHost(shown) {
   const server = http.createServer((req, res) => {
@@ -65,6 +66,25 @@ export function startPreviewHost(shown) {
     if (target !== 'files') {
       res.writeHead(200, { ...headers, 'content-type': 'text/html; charset=utf-8' });
       return res.end(portPage(session, target));
+    }
+    // A publication's snapshot under review (ADR 34, 2026-12-22): a site's files at their paths, with nothing that runs.
+    if (parts[4] === 'published') {
+      const snapshot = shown.snapshots.get(parts[5]);
+      const path = parts.slice(6).map(decodeURIComponent).join('/');
+      const file = snapshot?.files?.[path] ?? (snapshot && path === snapshot.name ? { type: snapshot.type, bytes: snapshot.bytes } : undefined);
+      if (!file) {
+        res.writeHead(404, headers);
+        return res.end('No such file');
+      }
+      // As the runtime: assets only from the reviewed snapshot's own prefix.
+      const assets = `http://${req.headers.host}/s/${parts[2]}/files/published/${parts[5]}/`;
+      res.writeHead(200, {
+        'content-type': file.type,
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': `default-src 'none'; img-src ${assets} data:; style-src ${assets} 'unsafe-inline'; font-src ${assets}; media-src ${assets}; form-action 'none'; base-uri 'none'; frame-ancestors ${uiOrigin}`,
+      });
+      return res.end(file.bytes);
     }
     const [, , , , id, name] = parts;
     const file = shown.files.get(id);

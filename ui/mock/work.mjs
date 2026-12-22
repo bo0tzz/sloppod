@@ -484,7 +484,16 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
     const boundaries = Array.from({ length: 12 }, (_, k) => new Date(first + k * 5 * 3600_000).toISOString());
     const weekly = reset('seven_day');
     const left = 1 - (windows.find((w) => w.window === 'seven_day')?.utilization ?? 0);
-    return { boundaries, weekly_reset: weekly, metrics_query: true, projection: projectionOf(boundaries, weekly, left) };
+    // The held resets' expiries, each time once, more than 21 minutes away and within a week; no estimate.
+    const expiries = new Map();
+    for (const reset of quotas.find((q) => q.credential_id === account)?.banked_resets?.resets ?? []) {
+      const at = reset.expires_at && Date.parse(reset.expires_at);
+      if (!at || at <= Date.now() + 21 * 60_000 || at > Date.now() + 7 * 24 * 3600_000) continue;
+      const key = new Date(at).toISOString();
+      expiries.set(key, (expiries.get(key) ?? 0) + reset.count);
+    }
+    const reset_expiries = [...expiries].sort(([a], [b]) => Date.parse(a) - Date.parse(b)).map(([at, count]) => ({ at, count, caps: null }));
+    return { boundaries, weekly_reset: weekly, reset_expiries, metrics_query: true, projection: projectionOf(boundaries, weekly, left) };
   }
 
   /**

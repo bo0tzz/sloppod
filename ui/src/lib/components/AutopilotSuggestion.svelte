@@ -7,12 +7,13 @@
   import { readStored, writeStored } from '#lib/storage.ts';
   import AutopilotEstimateWhy from './AutopilotEstimateWhy.svelte';
 
-  /** A run suggested before an account's weekly reset (ADR 32), by its quota meter, with a one-click start. */
+  /** A run suggested before an account's weekly reset or a reset it holds expiring (ADR 32), by its quota meter, with a one-click start. */
   let { suggestion }: { suggestion: AutopilotSuggestion } = $props();
 
-  // Put off until that week's reset: the accounts and resets dismissed, as `<account>@<reset>`.
+  // Put off until that week's reset, or that held reset's expiry: the accounts and times dismissed, as `<account>@<time>`.
   const DISMISSED = 'sloppod.autopilot-suggestions-dismissed';
-  const key = $derived(`${suggestion.account}@${suggestion.weekly_reset}`);
+  const expiry = $derived(suggestion.until === 'reset_expiry');
+  const key = $derived(`${suggestion.account}@${expiry ? suggestion.ends_at : suggestion.weekly_reset}`);
   let dismissed = $state<string[]>(stored());
 
   function stored(): string[] {
@@ -28,8 +29,15 @@
   const orNone = (value: number | null, show: (value: number) => string) => (value === null ? '—' : show(value));
 
   const figures = $derived([
-    { label: 'Resets', testid: 'autopilot-suggestion-resets', value: clockTime(suggestion.weekly_reset), help: undefined },
-    { label: 'Run until', testid: 'autopilot-suggestion-ends', value: clockTime(suggestion.ends_at), help: 'The last five-hour boundary before the reset' },
+    { label: 'Resets', testid: 'autopilot-suggestion-resets', value: suggestion.weekly_reset ? clockTime(suggestion.weekly_reset) : '—', help: undefined },
+    {
+      label: 'Run until',
+      testid: 'autopilot-suggestion-ends',
+      value: clockTime(suggestion.ends_at),
+      help: expiry
+        ? `When ${suggestion.resets_expiring === 1 ? 'a reset the account holds expires' : `${suggestion.resets_expiring} resets the account holds expire`}: lost unless you use it by then. Autopilot never uses one.`
+        : 'The last five-hour boundary before the reset',
+    },
     { label: 'Windows', testid: 'autopilot-suggestion-windows', value: String(suggestion.windows), help: 'Five-hour windows the run goes into' },
     {
       label: 'Estimate',
@@ -61,7 +69,7 @@
 
 {#if !dismissed.includes(key)}
   <div class="bg-light-100 flex flex-col gap-1.5 rounded-lg p-2" data-testid="autopilot-suggestion">
-    <div class="font-medium">Autopilot run</div>
+    <div class="font-medium" data-testid="autopilot-suggestion-title">{expiry ? 'Autopilot run until your reset expires' : 'Autopilot run'}</div>
     <dl class="grid grid-cols-[auto_1fr] items-baseline gap-x-3 gap-y-0.5">
       <dt class="text-muted">Graph</dt>
       <dd class="min-w-0 text-end" data-testid="autopilot-suggestion-graph">

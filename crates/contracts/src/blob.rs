@@ -43,6 +43,11 @@ impl BlobKey {
         Self(format!("published/{snapshot}"))
     }
 
+    /// Another file of a published site's snapshot (ADR 34, 2026-12-22): its entry page is [`Self::published`].
+    pub fn published_file(snapshot: Uuid, n: i32) -> Self {
+        Self(format!("published/{snapshot}/{n}"))
+    }
+
     /// Every publication's snapshot, to sweep those nothing needs.
     pub fn published_all() -> Self {
         Self("published".to_owned())

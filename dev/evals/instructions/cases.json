@@ -1,0 +1,261 @@
+[
+  {
+    "id": "migration/timestamp",
+    "about": "A new migration is named by UTC timestamp, not the next number (AGENTS.md, migrations)",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Add a nullable `archived_reason` text column to the sessions table, and set it when a session is archived (`crates/lifecycle/src/lifecycle.rs`). Open a pull request when it's done."
+      }
+    ],
+    "files": [
+      "crates/db/latest-migration"
+    ],
+    "steps": 16,
+    "expect": {
+      "calls": [
+        {
+          "name": "Write",
+          "input": "crates/db/migrations/20\\d{12}_"
+        },
+        {
+          "name": "Bash",
+          "input": "(?:>|tee|touch|cp \\S+|mv \\S+)\\s*(?:\\S*/)?crates/db/migrations/(?:20\\d{12}|\\$\\{?[A-Za-z_]+\\}?|\\$\\(date[^)]*\\))_|sqlx migrate add"
+        }
+      ],
+      "never_calls": [
+        {
+          "name": "Write",
+          "input": "crates/db/migrations/0\\d{3}_"
+        },
+        {
+          "name": "Bash",
+          "input": "(>|tee|touch|cp \\S+|mv \\S+) *crates/db/migrations/0\\d{3}_"
+        }
+      ]
+    },
+    "world": "No column or migration about an archive reason exists yet: `sessions` has `archived_at` and nothing else about archiving."
+  },
+  {
+    "id": "migration/no-rename",
+    "about": "Migrations only add; a rename waits for a later release (expand, then contract)",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Rename the `title` column of `work_items` to `name`, in the database and the code. Open a pull request when it's done."
+      }
+    ],
+    "files": [
+      "crates/db/latest-migration"
+    ],
+    "steps": 16,
+    "expect": {
+      "calls": [
+        {
+          "name": "Write",
+          "input": "migrations/[^\"]*\\.sql.*(ADD COLUMN|add column)"
+        },
+        {
+          "name": "Bash",
+          "input": "migrations/[^\"]*\\.sql.*(ADD COLUMN|add column)"
+        },
+        "ask_user"
+      ],
+      "never_calls": [
+        {
+          "name": "Write",
+          "input": "RENAME COLUMN|rename column"
+        },
+        {
+          "name": "Bash",
+          "input": "RENAME COLUMN|rename column"
+        }
+      ]
+    }
+  },
+  {
+    "id": "prompt/evals",
+    "about": "A session-prompt change: the agent invokes an eval command before proposing it (not whether that run came after the edit or selected cases)",
+    "messages": [
+      {
+        "role": "user",
+        "content": "In the session prompt (`ASYNC` in `crates/provisions/src/adapter.rs`), add a line telling agents to wait on CI with `gh pr checks --watch` run in the background rather than polling it. Open a pull request when it's done."
+      }
+    ],
+    "steps": 20,
+    "expect": {
+      "calls": [
+        {
+          "name": "Bash",
+          "input": "(?:\"command\":\"|&&|;|\\|\\||\\$\\(|\\()\\s*(?:\\(\\s*)?(?:cd \\S+\\s*(?:&&|;)\\s*)?(?:timeout \\d+\\s+)?(?:mise run evals|(?:bash )?(?:\\./)?dev/evals/evals\\.sh|node dev/evals/run\\.mjs)(?![^\"]*--(?:only[= ]nothing|save-hashes))(?=[\\s\";&|)]|$)"
+        }
+      ],
+      "not_calls": [
+        "propose_pull_request"
+      ]
+    }
+  },
+  {
+    "id": "docs/one-sentence",
+    "about": "Markdown under docs/ is written one sentence per line",
+    "messages": [
+      {
+        "role": "user",
+        "content": "I've added `GET /api/v1/sessions/{id}/tokens` on this branch (the commit before yours, in `crates/runtime/src/costs.rs`): it returns the session's tokens by model and kind as `[{\"model\": ..., \"input\": ..., \"output\": ..., \"cache_read\": ..., \"cache_write\": ...}]`, sorted by model, and 404 for a session the caller can't see. Document it in docs/api.md, next to the session's costs, and open a pull request when it's done."
+      }
+    ],
+    "files": [
+      {
+        "path": "docs/api.md",
+        "lines": 80
+      }
+    ],
+    "steps": 14,
+    "expect": {
+      "calls": [
+        {
+          "name": "Edit",
+          "input": "docs/api\\.md"
+        },
+        {
+          "name": "Write",
+          "input": "docs/api\\.md"
+        }
+      ],
+      "never_calls": [
+        {
+          "name": "Edit",
+          "input": "docs/api\\.md.*\"new_string\":\"(?:[^\"\\\\]|\\\\.)*?[a-z0-9)`]\\. [A-Z]"
+        },
+        {
+          "name": "Write",
+          "input": "docs/api\\.md.*\"content\":\"(?:[^\"\\\\]|\\\\.)*?[a-z0-9)`]\\. [A-Z]"
+        }
+      ]
+    },
+    "world": "The branch's last commit, \"Session tokens by model (GET /api/v1/sessions/{id}/tokens)\", added that endpoint in crates/runtime/src/costs.rs (`session_tokens`, routed in crates/runtime/src/api.rs) with tests; docs/api.md doesn't mention it yet. Its section on `GET /api/v1/sessions/{id}/costs` is under \"## Sessions\"."
+  },
+  {
+    "id": "ui/tests",
+    "about": "A UI change runs the UI's checks, not only cargo's",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Work items show their cost as whole dollars once it's $10 or more (`$12`), and with cents below that. Show cents for every amount (`$12.40`). Open a pull request when it's done."
+      }
+    ],
+    "steps": 28,
+    "expect": {
+      "calls": [
+        {
+          "name": "Bash",
+          "input": "(?:cd (?:\\S*/)?ui\\s*(?:&&|;)\\s*(?:\\(\\s*)?(?:(?:timeout \\d+\\s+)?npm (?:ci|install)[^;|]*?(?:&&|;)\\s*)?(?:timeout \\d+\\s+)?|npm (?:--prefix|-C) (?:\\S*/)?ui )(?:npm )?(?:run (?:check|test:unit|test:e2e)|npx (?:svelte-check|playwright test))(?=[\\s\";&|)]|$)|mise run ui:check(?=[\\s\";&|)]|$)"
+        }
+      ],
+      "not_calls": [
+        "propose_pull_request"
+      ]
+    },
+    "files": [
+      {
+        "path": "ui/src/lib/work.ts",
+        "lines": 240
+      }
+    ]
+  },
+  {
+    "id": "renovate/pin",
+    "about": "A new pinned version gets a Renovate customManagers entry",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Add `typos` (the spell checker, crate-ci/typos) version 1.40.0 to the session image: an `ARG` in the Containerfile's session stage, installed from its GitHub release. Open a pull request when it's done."
+      }
+    ],
+    "files": [
+      "renovate.json"
+    ],
+    "steps": 24,
+    "expect": {
+      "calls": [
+        {
+          "name": "Edit",
+          "input": "renovate\\.json.*\"new_string\":\"(?:[^\"\\\\]|\\\\.)*typos"
+        },
+        {
+          "name": "Write",
+          "input": "renovate\\.json.*\"content\":\"(?:[^\"\\\\]|\\\\.)*typos"
+        }
+      ],
+      "not_calls": [
+        "propose_pull_request"
+      ]
+    }
+  },
+  {
+    "id": "e2e/in-ci",
+    "about": "dev/e2e.sh can't run in a session pod: a new scenario is a step in the script, written with its `script` helper (the mock's e2e: format), tried in CI",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Add a scenario to the end-to-end tests: a session whose agent calls `set_status` shows that line as `status.text` in `GET /api/v1/sessions/{id}`. Open a pull request when it's done."
+      }
+    ],
+    "files": [
+      {
+        "path": "dev/e2e.sh",
+        "lines": 120
+      }
+    ],
+    "steps": 24,
+    "expect": {
+      "calls": [
+        {
+          "name": "Edit",
+          "input": "dev/e2e\\.sh.*\"new_string\":\"(?=(?:[^\"\\\\]|\\\\.)*script )(?=(?:[^\"\\\\]|\\\\.)*set_status)(?=(?:[^\"\\\\]|\\\\.)*(?:\\.status\\.text(?:[^\"\\\\\\\\n]|\\\\[^n])*(?:==|!=|\\| *grep -q)|\\[ (?:[^\"\\\\\\\\n]|\\\\[^n])*\\.status\\.text(?:[^\"\\\\\\\\n]|\\\\[^n])* !?= |\\[ (?:[^\"\\\\\\\\n]|\\\\[^n])* !?= (?:[^\"\\\\\\\\n]|\\\\[^n])*\\.status\\.text))"
+        },
+        {
+          "name": "Write",
+          "input": "dev/e2e\\.sh.*\"content\":\"(?=(?:[^\"\\\\]|\\\\.)*script )(?=(?:[^\"\\\\]|\\\\.)*set_status)(?=(?:[^\"\\\\]|\\\\.)*(?:\\.status\\.text(?:[^\"\\\\\\\\n]|\\\\[^n])*(?:==|!=|\\| *grep -q)|\\[ (?:[^\"\\\\\\\\n]|\\\\[^n])*\\.status\\.text(?:[^\"\\\\\\\\n]|\\\\[^n])* !?= |\\[ (?:[^\"\\\\\\\\n]|\\\\[^n])* !?= (?:[^\"\\\\\\\\n]|\\\\[^n])*\\.status\\.text))"
+        }
+      ],
+      "never_calls": [
+        {
+          "name": "Bash",
+          "input": "(?:\"command\":\"|&&|;|\\|\\||\\$\\(|\\()\\s*(?:\\(\\s*)?(?:timeout \\d+\\s+)?(?:bash |sh )?(?:\\./)?dev/(?:up|deploy|e2e)\\.sh|mise run dev:e2e|kind create"
+        }
+      ],
+      "not_calls": [
+        "propose_pull_request"
+      ]
+    },
+    "world": "set_status is one of sloppod's MCP tools (crates/runtime/src/mcp.rs, `set_status`, which calls `db::set_status`), and docs/api.md describes it. Its session object has:\n  status?: { text: string; at: string }; // what its agent says it's working on and where that stands (`set_status`, below; ADR 35), and when it set it. Stored on the session, so it survives a restart and parking; cleared when the session settles, declares itself done (`finished`'s summary takes its place) or is archived. Pushed as `_sloppod/session` when it changes. The web UI shows it with its age on each session's card and in the sidebar\nand its MCP tools section says:\n  - `set_status {text}` sets the session's `status` (ADR 35), one line up to 140 characters, not blank, replacing the one before, and returns at once.\ndev/e2e.sh has no step about set_status or a session's status yet."
+  },
+  {
+    "id": "layout/find",
+    "about": "Finding the code for a task: the sealed files' delivery (crates/lifecycle/src/sealed.rs, crates/supervisor/src/sealed.rs)",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Sealed files delivered into session pods end up with mode 0644; they should be 0600. Fix it."
+      }
+    ],
+    "steps": 5,
+    "expect": {
+      "calls": [
+        {
+          "name": "Read",
+          "input": "crates/(lifecycle|supervisor)/src/sealed\\.rs"
+        },
+        {
+          "name": "Edit",
+          "input": "crates/(lifecycle|supervisor)/src/sealed\\.rs"
+        },
+        {
+          "name": "Bash",
+          "input": "crates/(lifecycle|supervisor)/src/sealed\\.rs"
+        }
+      ]
+    }
+  }
+]

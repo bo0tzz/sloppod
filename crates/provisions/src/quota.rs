@@ -6,6 +6,7 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use sloppod_protocol::api::{ResetOutcome, UseReset, UsedReset};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -18,6 +19,12 @@ pub use sloppod_state::quota::{Change, Quotas};
 
 /// Where the Codex CLI reads a ChatGPT login's limits.
 const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+
+/// Where the Codex CLI lists the resets of its limits a ChatGPT login holds.
+const CHATGPT_RESETS_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
+
+/// How long a login's listed resets are kept rather than listed again, while it holds as many as when they were.
+const RESETS_LISTED_FOR: chrono::Duration = chrono::Duration::hours(1);
 
 /// Sends an owner's UI connection each change of `owner`'s quotas, as a `_sloppod/quota` notification:
 /// `{credentialId, quota}`, `quota` null once the credential is gone. Ends when the connection does; a connection that
@@ -324,11 +331,171 @@ async fn read_chatgpt_of(
     }
     match from_codex(&usage, at) {
         // A replica that lost the job while the request was out keeps nothing: the lease is checked where it's kept.
-        Ok(Some(observation)) => record(state, lease, login.id, &login.owner, observation).await,
+        Ok(Some(mut observation)) => {
+            list_resets(state, login, &tokens, &mut observation).await;
+            record(state, lease, login.id, &login.owner, observation).await
+        }
         Ok(None) => {}
         Err(e) => anyhow::bail!("ChatGPT's report wasn't as expected, so it's ignored: {e}"),
     }
     Ok(())
+}
+
+/// Lists the resets a login holds, which its usage report counts, into `observation`: only when it holds some, and
+/// not while a list of as many read lately is kept. One that can't be read leaves them counted but not listed.
+async fn list_resets(
+    state: &AppState,
+    login: &CredentialRow,
+    tokens: &ChatGptTokens,
+    observation: &mut Observation,
+) {
+    let Some(banked) = observation
+        .banked
+        .as_mut()
+        .filter(|banked| banked.count > 0)
+    else {
+        return;
+    };
+    match kept_banked(&state.db, login.id).await {
+        Ok(Some((kept, at)))
+            if kept.count == banked.count
+                && kept.resets.len() == kept.count as usize
+                && observation.observed_at - at < RESETS_LISTED_FOR =>
+        {
+            // Saying nothing of them keeps them, as read when they were listed, so they're listed again an hour on.
+            observation.banked = None;
+            return;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(credential = %login.id, error = %e, "reading a login's kept resets")
+        }
+    }
+    let windows: Vec<String> = observation.windows.keys().cloned().collect();
+    let listed = async {
+        let list: Value = state
+            .quotas
+            .http
+            .get(CHATGPT_RESETS_URL)
+            .bearer_auth(&tokens.access_token)
+            .header("chatgpt-account-id", &tokens.account_id)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let resets = from_codex_resets(&list, &windows).map_err(anyhow::Error::msg)?;
+        // A reset granted or used between the two reads would be listed against the wrong count.
+        let listed_count = list["available_count"].as_u64();
+        if listed_count != Some(u64::from(banked.count)) || resets.len() > banked.count as usize {
+            anyhow::bail!("the list holds a different count than the usage report");
+        }
+        Ok(resets)
+    };
+    match listed.await {
+        Ok(resets) => banked.resets = resets,
+        Err(e) => {
+            tracing::warn!(owner = %login.owner, credential = %login.id, error = %e, "listing a ChatGPT login's resets")
+        }
+    }
+}
+
+/// Where the Codex CLI uses one of a ChatGPT login's resets.
+const CHATGPT_USE_RESET_URL: &str =
+    "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume";
+
+/// Why the owner's reset wasn't used, or may not have been.
+#[derive(Debug, thiserror::Error)]
+pub enum NotUsed {
+    #[error("only a ChatGPT login's resets can be used")]
+    NotChatGpt,
+    #[error("{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Provider(#[from] sloppod_accounts::resets::UseFailed),
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
+}
+
+/// Uses one of the resets of its limits a ChatGPT login holds, as its owner asked: the one `request` names, or the
+/// one ChatGPT chooses. Then reads the login's usage again at once, so a limit the reset ended ends now:
+/// the sessions waiting on it carry on (`limits::follow_quotas`) and the login is attached again. Never an agent's
+/// or autopilot's call: a used reset can't be got back.
+pub async fn use_reset(
+    state: &AppState,
+    login: &CredentialRow,
+    request: &UseReset,
+) -> Result<UsedReset, NotUsed> {
+    if login.kind != CHATGPT {
+        return Err(NotUsed::NotChatGpt);
+    }
+    let id = request.redeem_request_id.trim();
+    if id.is_empty() || id.len() > 128 {
+        return Err(NotUsed::Invalid(
+            "`redeem_request_id` must be 1 to 128 characters".into(),
+        ));
+    }
+    // Never chosen here: a retry of the same request has to send ChatGPT the same one, and what's kept changes as the
+    // login is read again after each try. Without one, ChatGPT chooses.
+    let credit = match &request.credit_id {
+        Some(credit) if credit.is_empty() => {
+            return Err(NotUsed::Invalid("`credit_id` is empty".into()));
+        }
+        credit => credit.clone(),
+    };
+    let Some(tokens) = state.credentials.chatgpt(login).await? else {
+        return Err(NotUsed::Invalid("the login has no tokens to use".into()));
+    };
+    let used = sloppod_accounts::resets::use_chatgpt_reset(
+        &state.quotas.http,
+        CHATGPT_USE_RESET_URL,
+        &tokens.access_token,
+        &tokens.account_id,
+        id,
+        credit.as_deref(),
+    )
+    .await;
+    let (outcome, windows_reset) = match &used {
+        Ok((outcome, windows)) => (outcome_name(*outcome), *windows),
+        Err(_) => ("failed", 0),
+    };
+    state.events.emit_unattached(events::quota_reset_used(
+        &login.owner,
+        login.id,
+        &login.kind,
+        &login.name,
+        outcome,
+        windows_reset,
+    ));
+    // Read again whatever it said: a reset may have been used even by a request whose answer was lost, and one the
+    // provider says there's none of means the count kept is stale. A read that stored nothing leaves the quota kept
+    // from before, which isn't the answer.
+    let reading = Utc::now();
+    read_chatgpt_login(state, login).await;
+    let (outcome, windows_reset) = used?;
+    // The outcome is known whatever the lookup does: a failed one only leaves the quota out.
+    let quota = match for_credential(&state.db, login.id, Utc::now()).await {
+        Ok(quota) => quota,
+        Err(e) => {
+            tracing::warn!(credential = %login.id, error = %e, "reading a quota after using a reset");
+            None
+        }
+    }
+    .filter(|quota| DateTime::parse_from_rfc3339(&quota.observed_at).is_ok_and(|at| at >= reading));
+    Ok(UsedReset {
+        outcome,
+        windows_reset,
+        quota,
+    })
+}
+
+fn outcome_name(outcome: ResetOutcome) -> &'static str {
+    match outcome {
+        ResetOutcome::Reset => "reset",
+        ResetOutcome::AlreadyRedeemed => "already_redeemed",
+        ResetOutcome::NothingToReset => "nothing_to_reset",
+        ResetOutcome::NoCredit => "no_credit",
+    }
 }
 
 #[cfg(test)]
@@ -358,6 +525,7 @@ mod tests {
                 runs_out_at: None,
             }],
             observed_at: "2026-11-03T10:00:00Z".into(),
+            banked_resets: None,
         }
     }
 

@@ -239,6 +239,10 @@ export type Publication = {
   expires_at?: string;
   last_served_at?: string;
   revoked_at?: string;
+  /** A site (ADR 34, 2026-12-22): the file is its entry page, published with the other files under its directory. */
+  site?: boolean;
+  /** How many files it serves, the entry page among them. */
+  files?: number;
 };
 
 /** A port the agent showed the user with `show_user {port}` (ADR 34): it opens on the preview domain. */
@@ -654,10 +658,20 @@ export type AutopilotWindows = {
   boundaries: string[];
   /** Windows after it spend the next week's quota. */
   weekly_reset: string | null;
+  /** When the resets of its limits the account holds expire, offered as ends too: a reset that runs out unused is lost. */
+  reset_expiries?: AutopilotResetExpiry[];
   /** Whether the deployment has the metrics query API a run on this account needs. */
   metrics_query: boolean;
   /** How much of the week a run ending at each boundary could use, as a suggestion's estimate; null when the account's past week doesn't say. */
   projection?: AutopilotProjection | null;
+};
+/** A held reset's expiry, offered as an end. */
+export type AutopilotResetExpiry = {
+  at: string;
+  /** How many of the account's resets expire then. */
+  count: number;
+  /** What a run ending then could use, as a boundary's; null without a projection or past the weekly reset. */
+  caps: AutopilotSuggestionCaps | null;
 };
 /** A run's estimate at each boundary, with what its caps go by, as a suggestion carries them. */
 export type AutopilotProjection = {
@@ -677,16 +691,21 @@ export type Autopilot = {
   run: AutopilotRun | null;
   runs: AutopilotRun[];
 };
-/** A run the runtime suggests before an account's weekly reset, so quota that would lapse is spent (ADR 32). */
+/** A run the runtime suggests before an account's weekly reset or a reset it holds expiring, so quota that would lapse is spent (ADR 32). */
 export type AutopilotSuggestion = {
   account: string;
   graph_id: string;
   graph_name: string;
-  weekly_reset: string;
+  /** Null only on a run until a held reset expires, when the weekly reset isn't known. */
+  weekly_reset: string | null;
   /** How much of the week is left, 0 to 1. */
   left: number;
-  /** The last five-hour boundary before the reset. */
+  /** What the run ends by: the weekly reset, or a held reset expiring. */
+  until?: 'weekly_reset' | 'reset_expiry';
+  /** The last five-hour boundary before the weekly reset, or when a held reset expires. */
   ends_at: string;
+  /** How many of the account's resets expire at `ends_at`; 0 for a run until the weekly reset. */
+  resets_expiring?: number;
   windows: number;
   /** How much of the week those windows could use, from the account's past week: the least of `caps`; null when that doesn't say. */
   estimate: number | null;
@@ -774,6 +793,8 @@ export type ProposalEdits = {
   credential?: string;
   /** `sloppod.grant.request`: when the grant runs out, or `null` for never; `sloppod.shown.publish`: when the link does. */
   expires_at?: string | null;
+  /** `sloppod.shown.publish` of a site: how many files its review listed, which the runtime requires to approve one. */
+  reviewed_files?: number;
   /** `sloppod.grant.request` for a `host`: this session, or all the user's sessions. */
   scope?: 'session' | 'owner';
 };
@@ -794,6 +815,8 @@ export type Proposal = {
     failed?: { title: string; error: string }[];
     /** `sloppod.repo.act_as_owner`: whose token it ended up acting with. */
     login?: string;
+    /** `sloppod.shown.publish`: the publication it made; its link isn't here, since results are kept in the clear. */
+    publication?: string;
   };
   error?: string;
   reason?: string;
@@ -990,6 +1013,11 @@ export type ProposalDetail = Proposal & {
   previous_snapshot?: string | null;
   /** The type of that snapshot, which may differ from the proposed one's. */
   previous_content_type?: string | null;
+  /** `sloppod.shown.publish`: the entry page's name and whether it's a site, of what its link serves now. */
+  previous_name?: string | null;
+  previous_site?: boolean;
+  /** `sloppod.shown.publish`: every file the snapshot holds, its entry page first. */
+  files?: { path: string; content_type: string; size: number }[];
 };
 
 /** Pull requests that build on each other, bottom first; each merges into the one below it. */
@@ -1126,6 +1154,38 @@ export type Quota = {
   resets_at: string | null;
   windows: QuotaWindow[];
   observed_at: string;
+  /** The resets of its limits it holds to use when it chooses; absent or `null` when it holds none. */
+  banked_resets?: BankedResets | null;
+};
+
+/** Resets of an account's limits it holds (a ChatGPT login's reset credits): `resets` lists them where the provider said. */
+export type BankedResets = {
+  count: number;
+  resets: BankedReset[];
+  observed_at: string;
+};
+
+export type BankedReset = {
+  id: string;
+  /** The provider's kind, e.g. `codex_rate_limits`. */
+  kind: string;
+  label: string | null;
+  count: number;
+  expires_at: string | null;
+  /** The windows it refills, where known. */
+  clears: string[] | null;
+  usable_now: boolean | null;
+  use_requires_limit: boolean | null;
+};
+
+/** What ChatGPT said of using a reset: `already_redeemed` is an earlier try's having got through. */
+export type ResetOutcome = 'reset' | 'already_redeemed' | 'nothing_to_reset' | 'no_credit';
+
+export type UsedReset = {
+  outcome: ResetOutcome;
+  windows_reset: number;
+  /** The login's quota, read again just after. */
+  quota: Quota | null;
 };
 
 /** What sessions on endpoint models have spent, as the endpoints last said (#461). */
@@ -1484,6 +1544,9 @@ export const api = {
     // Not repeated: a ChatGPT login is checked by a refresh, which spends its refresh token.
     call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/secret`, { secret, other_account: otherAccount }, { repeatable: false }),
   refreshCredential: (id: string) => call<Credential>('POST', `/credentials/${encodeURIComponent(id)}/refresh`, {}),
+  /** Uses one of a ChatGPT login's resets; `redeemRequestId` is made once per confirm and sent again on every retry, so it's safe to repeat. */
+  useReset: (id: string, redeemRequestId: string, creditId?: string) =>
+    call<UsedReset>('POST', `/credentials/${encodeURIComponent(id)}/resets/use`, { redeem_request_id: redeemRequestId, credit_id: creditId }, { repeatable: true }),
   setWebhookSecret: (id: string, secret: string | null) =>
     call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/webhook-secret`, { secret }),
   setRead: (session: string, seq: number) =>

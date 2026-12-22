@@ -266,6 +266,33 @@ until_ok "ctl log $id | grep -q p1ng" 600 || fail "the first message wasn't answ
 ctl log "$id" | tail -3
 ctl wait "$id" --timeout 120
 
+step "the session's pod starts at the floor and grows in place (ADR 39)"
+# The chart's defaults: placed at 1Gi, request == limit. A command fills anonymous memory a little at a time, never past
+# 80% of the limit it started under, until the limit grows; the runtime grows it at 70%, a step, to 2Gi.
+pod=$(k get pod -l "sloppod.dev/session=$id" -o jsonpath='{.items[0].metadata.name}')
+sized=$(k get pod "$pod" -o jsonpath='{.spec.containers[0].resources.requests.memory} {.spec.containers[0].resources.limits.memory}')
+[[ $sized == "1Gi 1Gi" ]] || fail "the session's pod wasn't placed at the floor: $sized"
+hog_js=$(base64 -w0 <<'JS'
+const fs = require("fs");
+const read = (f) => fs.readFileSync("/sys/fs/cgroup/" + f, "utf8");
+const max = () => Number(read("memory.max"));
+const anon = () => Number(/^anon (\d+)$/m.exec(read("memory.stat"))[1]);
+const start = max(), kept = [];
+const tick = setInterval(() => {
+  if (max() > start) { clearInterval(tick); setTimeout(() => process.exit(0), 5000); return; }
+  if (anon() < 0.8 * start) kept.push(Buffer.alloc(32 << 20, 1));
+}, 500);
+setTimeout(() => process.exit(0), 180000);
+JS
+)
+hog="echo $hog_js | base64 -d >~/hog.js && setsid nohup node ~/hog.js >/dev/null 2>&1 & echo started"
+timeout 300 "$ctlbin" prompt "$id" "$(script 'hog {result}' "$(bash_tool "$hog")")" --allow | tail -1
+until_ok "[[ \$(k get pod $pod -o jsonpath='{.status.containerStatuses[0].resources.limits.memory}') == 2Gi ]]" 180 ||
+  fail "the session's pod didn't grow to 2Gi: $(k get pod "$pod" -o jsonpath='{.status.containerStatuses[0].resources} {.status.conditions}')"
+[[ $(k get pod "$pod" -o jsonpath='{.spec.containers[0].resources.requests.memory}') == 2Gi ]] ||
+  fail "the session's pod grew its limit without its request"
+ctl wait "$id" --timeout 120
+
 step "the session mounts the tool store read-only"
 # dev/values.yaml turns the store on, on a hostPath volume deploy.sh makes (dev/tool-store.yaml). The e2e sessions have no
 # repository, so nothing asks the installer here: this checks the mount, and that mise is pointed at the session's view

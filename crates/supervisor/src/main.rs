@@ -9,6 +9,7 @@ mod guard;
 mod input;
 mod kube;
 mod linked;
+mod memory;
 mod proxy;
 mod retries;
 mod sealed;
@@ -84,7 +85,65 @@ enum Ending {
     Redirect(String),
 }
 
-type Sink = SplitSink<Socket, Message>;
+/// The link's sending half, shared with what reports on it from a task of its own: the pod's memory, which is read
+/// while the pod is prepared too.
+#[derive(Clone)]
+struct Sink(std::sync::Arc<tokio::sync::Mutex<SplitSink<Socket, Message>>>);
+
+impl Sink {
+    fn new(sink: SplitSink<Socket, Message>) -> Self {
+        Self(std::sync::Arc::new(tokio::sync::Mutex::new(sink)))
+    }
+
+    async fn send(&self, message: Message) -> Result<(), tokio_tungstenite::tungstenite::Error> {
+        self.0.lock().await.send(message).await
+    }
+
+    async fn close(&self) -> Result<(), tokio_tungstenite::tungstenite::Error> {
+        self.0.lock().await.close().await
+    }
+}
+
+/// Reports the pod's memory (ADR 39) from the cgroup at `cgroup` on the link, from when the runtime's launch or attach
+/// is accepted, so a pod being prepared (cloning, installing tools, waiting to try again) is reported too. Ends when a
+/// send fails, or once dropped.
+struct MemoryReports(tokio::task::JoinHandle<()>);
+
+impl MemoryReports {
+    fn start(
+        mut sink: Sink,
+        cgroup: PathBuf,
+        thresholds: Option<sloppod_protocol::link::MemoryThresholds>,
+    ) -> Self {
+        Self(tokio::spawn(async move {
+            let mut every = memory::interval();
+            let mut reports = memory::Reporter::default();
+            reports.linked(thresholds);
+            loop {
+                every.tick().await;
+                if let Some(reading) = memory::read(&cgroup).await
+                    && reports.report(&reading, std::time::Instant::now())
+                    && send(&mut sink, &FromSupervisor::Memory(reading))
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+            }
+        }))
+    }
+
+    /// Once a send failed: the link is gone.
+    async fn failed(&mut self) {
+        let _ = (&mut self.0).await;
+    }
+}
+
+impl Drop for MemoryReports {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// How long the link may be silent before it counts as dead; the runtime pings every 20 s.
 const LINK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -384,7 +443,8 @@ async fn run(
     terminate: &mut tokio::signal::unix::Signal,
 ) -> anyhow::Result<Ending> {
     let socket = connect(args, to, PATH).await?;
-    let (mut sink, mut stream) = socket.split();
+    let (sink, mut stream) = socket.split();
+    let mut sink = Sink::new(sink);
     heartbeat();
 
     // An agent that exited while the link was down isn't read from then, so check before saying it's running.
@@ -410,12 +470,15 @@ async fn run(
             uploads: true,
             redirect: true,
             streams_to: true,
+            listings: true,
+            memory: true,
         },
     )
     .await?;
 
     // The runtime asked for a fresh launch before sending this one.
     let mut relaunch = false;
+    let mut memory_reports;
     loop {
         let message = tokio::time::timeout(LINK_TIMEOUT, stream.next())
             .await
@@ -438,7 +501,10 @@ async fn run(
             ToSupervisor::Attach {
                 runtime_build,
                 address,
+                memory_thresholds,
             } => {
+                memory_reports =
+                    MemoryReports::start(sink.clone(), memory::CGROUP.into(), memory_thresholds);
                 if agent.is_none() {
                     bail!("the runtime attached, but no agent is running");
                 }
@@ -451,6 +517,11 @@ async fn run(
             ToSupervisor::Launch(launch) => {
                 // Before preparing, whose transcript fetches go to the replica too.
                 args.runtime.link(launch.address.as_deref());
+                memory_reports = MemoryReports::start(
+                    sink.clone(),
+                    memory::CGROUP.into(),
+                    launch.memory_thresholds,
+                );
                 redirects.linked();
                 if let Some(mut old) = agent.take() {
                     tracing::info!("replacing the running agent");
@@ -717,6 +788,7 @@ async fn run(
                     commands_told = Some(lines);
                 }
             }
+            _ = memory_reports.failed() => break Event::LinkEnded,
             _ = disk.tick() => {
                 report_checkouts(false);
                 if let Some((used, size)) = disk_use(&args.workdir).await
@@ -1614,9 +1686,8 @@ async fn tools_from_store(
             "linking the tool store's rust toolchains"
         );
     }
-    let local = tools::local_installs(&outcomes);
-    let mut local_failures = HashMap::new();
-    if !local.is_empty() {
+    let mut local_failure = None;
+    if tools::local_enabled_tools(&outcomes).is_some() {
         let _ = send(
             sink,
             &FromSupervisor::Status {
@@ -1626,13 +1697,10 @@ async fn tools_from_store(
             },
         )
         .await;
-        // `mise install tool@version` still applies the tool's options from the repository's `mise.toml`.
-        let install_env = locked_install_env(env);
-        for spec in local {
-            if let Err(e) = run_cmd(&install_env, &repo.path, "mise", &["install", &spec]).await {
-                local_failures.insert(spec, format!("{e:#}"));
-            }
-        }
+        local_failure = install_not_taken(store, home, env, &repo.path, &outcomes)
+            .await
+            .err()
+            .map(|e| format!("{e:#}"));
     }
     if let Err(e) = run_cmd(env, &repo.path, "mise", &["reshim"]).await {
         tracing::warn!(
@@ -1640,15 +1708,47 @@ async fn tools_from_store(
             "making shims for the tool store's tools"
         );
     }
-    tools::report(&outcomes, error.as_deref(), &local_failures)
+    tools::report(&outcomes, error.as_deref(), local_failure.as_deref())
+}
+
+/// Installs the tools the store doesn't take ([`tools::local_installs`]) into the session's volume, from the
+/// repository's config at `dir`, with a rustup of the session's own when rust is among them.
+async fn install_not_taken(
+    store: &Path,
+    home: &Path,
+    env: &[(String, String)],
+    dir: &str,
+    outcomes: &[sloppod_protocol::tool_store::ToolOutcome],
+) -> anyhow::Result<()> {
+    let Some(enabled) = tools::local_enabled_tools(outcomes) else {
+        return Ok(());
+    };
+    if let Err(e) = tools::own_rustup(store, home, outcomes) {
+        tracing::warn!(
+            error = format!("{e:#}"),
+            "giving the session a rustup of its own"
+        );
+    }
+    run_cmd(&local_install_env(env, &enabled), dir, "mise", &["install"]).await
+}
+
+/// `env` for installing the repository's tools the store doesn't take into the session's volume: a locked install, as
+/// without a store, of only the tools in `enabled` ([`tools::local_enabled_tools`]).
+fn local_install_env(env: &[(String, String)], enabled: &str) -> Vec<(String, String)> {
+    let mut env = locked_install_env(env);
+    env.push(("MISE_ENABLE_TOOLS".into(), enabled.to_owned()));
+    env
 }
 
 /// `env` for installing the repository's tools: only locked versions, verified against the lockfile's checksums and
-/// provenance (ADR 12). Only for that install: the agent may still add tools and lock them.
+/// provenance (ADR 12). Only for that install: the agent may still add tools and lock them. Quiet, so a failure's
+/// error, which the session keeps and tells the agent of when it differs from the last start's, has no progress lines
+/// with timings that differ on every start.
 fn locked_install_env(env: &[(String, String)]) -> Vec<(String, String)> {
     let mut env = env.to_vec();
     env.push(("MISE_LOCKED".into(), "1".into()));
     env.push(("MISE_LOCKED_VERIFY_PROVENANCE".into(), "1".into()));
+    env.push(("MISE_QUIET".into(), "1".into()));
     env
 }
 
@@ -2226,6 +2326,13 @@ fn parse_df(output: &str) -> Option<(u64, u64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_sessions_own_installs_are_quiet() {
+        // mise's progress lines carry timings, which made every pod start tell the agent of the same failure anew.
+        let env = super::locked_install_env(&[]);
+        assert!(env.contains(&("MISE_QUIET".into(), "1".into())));
+    }
+
     #[test]
     fn a_sync_goes_in_bounded_pieces_and_an_empty_file_still_syncs() {
         let big = vec![b'x'; SYNC_CHUNK * 2 + 1];
@@ -2987,7 +3094,7 @@ mod retry_tests {
                 .await
                 .unwrap();
         let (sink, stream) = socket.split();
-        (sink, stream, accept.await.unwrap())
+        (Sink::new(sink), stream, accept.await.unwrap())
     }
 
     async fn status(runtime: &mut WebSocketStream<TcpStream>) -> String {
@@ -3023,6 +3130,50 @@ mod retry_tests {
         tell(&mut runtime, &ToSupervisor::RetryLaunch).await;
         let asked = tokio::time::timeout(Duration::from_secs(5), waiting).await;
         assert!(asked.unwrap().unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn memory_is_reported_while_preparing_waits_to_try_again() {
+        let (mut sink, mut stream, mut runtime) = link().await;
+        let cgroup = std::env::temp_dir().join(format!("cgroup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cgroup).unwrap();
+        for (name, content) in [
+            ("memory.current", "1024\n"),
+            ("memory.max", "max\n"),
+            ("memory.stat", "anon 512\n"),
+            ("memory.events", "oom 0\n"),
+        ] {
+            std::fs::write(cgroup.join(name), content).unwrap();
+        }
+        let reports = MemoryReports::start(sink.clone(), cgroup.clone(), None);
+        // Preparing holds the link's sink, waiting to try again, while the reports go out beside it.
+        let due = tokio::time::Instant::now() + Duration::from_secs(300);
+        let _waiting =
+            tokio::spawn(async move { wait_to_retry(due, &mut sink, &mut stream).await });
+        let (mut status, mut memory) = (false, None);
+        while !status || memory.is_none() {
+            let next = tokio::time::timeout(Duration::from_secs(5), runtime.next()).await;
+            let Ok(Some(Ok(Message::Text(text)))) = next else {
+                panic!("the runtime was told nothing");
+            };
+            match serde_json::from_str(&text).unwrap() {
+                FromSupervisor::Status { .. } => status = true,
+                FromSupervisor::Memory(reading) => memory = Some(reading),
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
+        assert_eq!(memory.unwrap().current, 1024);
+        // Dropped with the link, it stops.
+        let task = reports.0.abort_handle();
+        drop(reports);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::remove_dir_all(&cgroup).unwrap();
     }
 
     #[tokio::test]
@@ -3160,6 +3311,7 @@ mod redirect_tests {
         let (owner, _) = replica(ToSupervisor::Attach {
             runtime_build: None,
             address: Some("http://10.0.0.5:8081".into()),
+            memory_thresholds: None,
         })
         .await;
         let (service, hello) = replica(ToSupervisor::Redirect {
@@ -3252,6 +3404,7 @@ mod redirect_tests {
             let attach = ToSupervisor::Attach {
                 runtime_build: None,
                 address: None,
+                memory_thresholds: None,
             };
             let big = "x".repeat(64 * 1024);
             let prompts = (0..32).map(|id| ToSupervisor::Acp {
@@ -3279,5 +3432,164 @@ mod redirect_tests {
             .expect("the link was closed")
             .unwrap();
         std::fs::remove_file(&args.token_file).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod local_tools_tests {
+    use super::*;
+    use sloppod_protocol::tool_store::{Refusal, ToolOutcome};
+
+    /// The install of the tools the store doesn't take, as the session's mise does it (dry run, so offline): from the
+    /// repository's config, locked, with lazy tools left for their first use and tools refused for cause left out.
+    #[test]
+    fn tools_the_store_doesnt_take_install_from_the_config_as_locked() {
+        let root = std::env::temp_dir().join(format!("local-tools-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let lock_entry = |tool: &str, version: &str, backend: &str, asset: &str| {
+            format!(
+                "[[tools.{tool:?}]]\nversion = \"{version}\"\nbackend = \"{backend}\"\n\
+                 [tools.{tool:?}.\"platforms.linux-x64\"]\nchecksum = \"sha256:{}\"\n\
+                 url = \"https://github.com/{asset}\"\n",
+                "0".repeat(64)
+            )
+        };
+        let lock = [
+            lock_entry("jq", "1.7.1", "aqua:jqlang/jq", "jqlang/jq/jq-linux-amd64"),
+            lock_entry(
+                "yq",
+                "4.44.1",
+                "aqua:mikefarah/yq",
+                "mikefarah/yq/yq_linux_amd64",
+            ),
+            lock_entry(
+                "age",
+                "1.2.1",
+                "aqua:FiloSottile/age",
+                "FiloSottile/age/age.tar.gz",
+            ),
+        ]
+        .join("\n");
+        std::fs::write(repo.join("mise.lock"), &lock).unwrap();
+        let env: Vec<(String, String)> = [
+            ("MISE_DATA_DIR", root.join("data")),
+            ("MISE_CACHE_DIR", root.join("cache")),
+            ("MISE_STATE_DIR", root.join("state")),
+            ("MISE_CONFIG_DIR", root.join("config")),
+            ("MISE_GLOBAL_CONFIG_FILE", root.join("config/config.toml")),
+            ("MISE_TRUSTED_CONFIG_PATHS", repo.clone()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.display().to_string()))
+        .chain([
+            ("MISE_SHARED_INSTALL_DIRS".to_owned(), String::new()),
+            ("MISE_OFFLINE".to_owned(), "1".to_owned()),
+            // CI forces colour, which splits `tool@version` with escapes.
+            ("NO_COLOR".to_owned(), "1".to_owned()),
+            ("CLICOLOR_FORCE".to_owned(), "0".to_owned()),
+            ("MISE_COLOR".to_owned(), "0".to_owned()),
+        ])
+        .collect();
+        let refused = |tool: &str, version: &str, reason| {
+            ToolOutcome::refused(tool, Some(version), reason, "why")
+        };
+        let outcomes = [
+            // Lazy: mise installs it the first time one of its commands runs.
+            refused("jq", "1.7.1", Refusal::Unsupported),
+            refused("yq", "4.44.1", Refusal::Unsupported),
+            refused("age", "1.2.1", Refusal::NotLocked),
+        ];
+        let dry_run = |config: &str| {
+            std::fs::write(repo.join("mise.toml"), config).unwrap();
+            let enabled = tools::local_enabled_tools(&outcomes).unwrap();
+            let output = std::process::Command::new("mise")
+                .args(["install", "--dry-run"])
+                .envs(local_install_env(&env, &enabled))
+                // A dry run says what it would install only in the progress output that quiet hides.
+                .env("MISE_QUIET", "0")
+                .current_dir(&repo)
+                .stdin(Stdio::null())
+                .output()
+                .expect("running mise");
+            (
+                output.status.success(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        };
+
+        let (ok, out) = dry_run(
+            "[tools]\njq = { version = \"1.7.1\", lazy = true }\nyq = \"4.44.1\"\nage = \"1.2.1\"\n",
+        );
+        assert!(ok, "{out}");
+        assert!(out.contains("yq@4.44.1"), "{out}");
+        assert!(
+            !out.contains("jq@"),
+            "a lazy tool waits for its first use: {out}"
+        );
+        assert!(!out.contains("age@"), "refused for cause: {out}");
+
+        // The repository asks for another version without locking it again: the lock's entry isn't what it asks for.
+        let (ok, out) = dry_run("[tools]\nyq = \"4.44.2\"\n");
+        assert!(!ok, "{out}");
+        assert!(out.contains("not in the lockfile"), "{out}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Rust the store doesn't take installs with a rustup the session owns: rustup writes beside itself as it installs
+    /// (the real one's `updtest` file as it updates its proxies), which the read-only store refuses.
+    #[tokio::test]
+    async fn rust_the_store_doesnt_take_installs_through_the_sessions_own_rustup() {
+        use sloppod_protocol::tool_store::{RUSTUP_BIN, RUSTUP_DIR};
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("local-rust-{}", uuid::Uuid::new_v4()));
+        let (store, home, repo, bin) = (
+            root.join("store"),
+            root.join("home"),
+            root.join("repo"),
+            root.join("bin"),
+        );
+        std::fs::create_dir_all(
+            store
+                .join(RUSTUP_DIR)
+                .join("toolchains/1.90.0-x86_64-unknown-linux-gnu"),
+        )
+        .unwrap();
+        for dir in [&repo, &bin] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let script = |path: &Path, body: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        script(
+            &store.join(RUSTUP_BIN),
+            "touch \"$(dirname \"$(readlink -f \"$0\")\")/updtest\"",
+        );
+        // mise's rust backend runs the rustup in the session's `CARGO_HOME`.
+        script(
+            &bin.join("mise"),
+            "exec \"$CARGO_HOME/bin/rustup\" toolchain install",
+        );
+        let store_bin = store.join(RUSTUP_BIN).parent().unwrap().to_owned();
+        std::fs::set_permissions(&store_bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+        tools::link_rust(&store, &home).unwrap();
+        let mut env = tools::env(&home);
+        env.push(("PATH".into(), format!("{}:/usr/bin:/bin", bin.display())));
+
+        let not_taken = [ToolOutcome::refused(
+            "rust",
+            Some("1.90.0"),
+            Refusal::Unsupported,
+            "it has tool options",
+        )];
+        let installed =
+            install_not_taken(&store, &home, &env, &repo.display().to_string(), &not_taken).await;
+        std::fs::set_permissions(&store_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        installed.unwrap();
+        assert!(tools::cargo_home(&home).join("bin/updtest").exists());
+        assert!(!store_bin.join("updtest").exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
