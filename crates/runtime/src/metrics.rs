@@ -711,10 +711,18 @@ pub(crate) mod tests {
                 include_str!("../../../charts/sloppod/dashboards/work.json"),
             ),
         ] {
-            let uses = dashboard.matches("sloppod.endpoint.price").count();
-            let fixed = dashboard
-                .matches("last_over_time(sloppod.endpoint.price[1d] @ now())")
-                .count();
+            let queries: Vec<&str> = dashboard
+                .lines()
+                .filter(|line| line.trim_start().starts_with("\"expr\""))
+                .collect();
+            let count = |what: &str| {
+                queries
+                    .iter()
+                    .map(|q| q.matches(what).count())
+                    .sum::<usize>()
+            };
+            let uses = count("sloppod.endpoint.price");
+            let fixed = count("last_over_time(sloppod.endpoint.price[1d] @ now())");
             assert!(uses > 0, "{name}");
             assert_eq!(uses, fixed, "{name}");
         }

@@ -165,7 +165,7 @@
     {
       "type": "stat",
       "title": "Estimated cost",
-      "description": "Claude Code's own estimate of what its requests to Claude would cost at API prices, whether or not they ran on a subscription, and what requests to endpoint models cost. Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
+      "description": "Claude Code's own estimate of what its requests to Claude would cost at API prices, whether or not they ran on a subscription, and what requests to endpoint models cost. Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes now (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -326,7 +326,7 @@
     {
       "type": "stat",
       "title": "Cost per merged pull request",
-      "description": "All spend in the range, over the pull requests merged in it. Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
+      "description": "All spend in the range, over the pull requests merged in it. Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes now (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -381,7 +381,7 @@
     {
       "type": "timeseries",
       "title": "Cost by owner",
-      "description": "Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
+      "description": "Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes now (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -444,7 +444,7 @@
     {
       "type": "timeseries",
       "title": "Cost by model",
-      "description": "The model Claude Code names on each request, which includes the small model it uses for chores. Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
+      "description": "The model Claude Code names on each request, which includes the small model it uses for chores. Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes now (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -507,7 +507,7 @@
     {
       "type": "timeseries",
       "title": "Cost by session kind",
-      "description": "Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
+      "description": "Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes now (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -632,7 +632,7 @@
     {
       "type": "table",
       "title": "Sessions that spent most",
-      "description": "Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
+      "description": "Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes now (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"

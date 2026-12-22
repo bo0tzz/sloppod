@@ -200,7 +200,7 @@
     {
       "type": "table",
       "title": "Spend by work item",
-      "description": "Every session and sub-session's spend, by the work items it was linked to when its agent started (separated by |). An item linked later in a session misses that session's spend before then. Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
+      "description": "Every session and sub-session's spend, by the work items it was linked to when its agent started (separated by |). An item linked later in a session misses that session's spend before then. Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes now (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -401,7 +401,7 @@
     {
       "type": "stat",
       "title": "Cost of $item",
-      "description": "Every session and sub-session that was linked to the item when its agent started. Set the item above. Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
+      "description": "Every session and sub-session that was linked to the item when its agent started. Set the item above. Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes now (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -562,7 +562,7 @@
     {
       "type": "timeseries",
       "title": "$item by session",
-      "description": "Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
+      "description": "Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes now (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -730,7 +730,7 @@
     {
       "type": "table",
       "title": "By model and session kind",
-      "description": "Each session's spend and outcomes by the model it was started on: a merge counts for the session that proposed the pull request, a sub-session's report for the sub-session. Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
+      "description": "Each session's spend and outcomes by the model it was started on: a merge counts for the session that proposed the pull request, a sub-session's report for the sub-session. Endpoint models are priced from their tokens, at the per-token prices their endpoint publishes now (the runtime's sloppod.endpoint.price, from LiteLLM's model info), since Claude Code prices every model it doesn't know at Opus's rates; an endpoint model with no price is left out, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price.",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
