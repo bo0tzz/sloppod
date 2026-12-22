@@ -220,12 +220,13 @@ pub async fn check_turn_end(state: &AppState, id: Uuid) {
     {
         return;
     }
-    if !judge_turn(state, &session, checked).await {
+    if judge_turn(state, &session, checked).await {
         remind_of_proposals(state, &session, checked).await;
     }
 }
 
-/// The judgement of a turn that ended with nothing running, and its notice if it fails; whether a notice went out.
+/// The judgement of a turn that ended with nothing running, and its notice if it fails. Whether the turn may still get a
+/// proposals reminder: not while work goes on elsewhere for the session (`InFlight::busy`), nor after a notice.
 async fn judge_turn(state: &AppState, session: &db::SessionRow, checked: u64) -> bool {
     let id = session.id;
     let in_flight = InFlight::of(state, session).await;
@@ -233,7 +234,7 @@ async fn judge_turn(state: &AppState, session: &db::SessionRow, checked: u64) ->
         return false;
     }
     let Some(turn) = last_turn(state, id).await else {
-        return false;
+        return true;
     };
     let task = unreported_task(state, session).await;
     let prompt = match (&task, &turn.asked, turn.shown.last()) {
@@ -242,23 +243,23 @@ async fn judge_turn(state: &AppState, session: &db::SessionRow, checked: u64) ->
             asked_turn_end_prompt(asked, &turn.shown, &turn.highlights, &in_flight)
         }
         (None, None, Some(message)) => turn_end_prompt(message, &in_flight),
-        (_, _, None) => return false,
+        (_, _, None) => return true,
     };
     let judged = |ok, nudged| events::judged(ok, nudged, task.is_some());
     let Ok(verdict) = judge(state, &session.owner, "turn-end", MODEL, &prompt).await else {
         state.events.emit(id, judged(None, false));
-        return false;
+        return true;
     };
     if verdict["ok"] != false {
         state.events.emit(id, judged(Some(true), false));
-        return false;
+        return true;
     }
     let Some(reason) = notice(&verdict) else {
         // Not the reason itself: it quotes the session, which the runtime's logs don't keep.
         let chars = verdict["reason"].as_str().map(|r| r.chars().count());
         tracing::warn!(session = %id, ?chars, "turn-end judgement failed: its reason isn't a sentence to the agent");
         state.events.emit(id, judged(None, false));
-        return false;
+        return true;
     };
     // Marked first, so the notice's own turn can't end unmarked; unmarked if the session moved on and it isn't sent.
     state.inference.nudged.lock().unwrap().insert(id);
@@ -270,7 +271,7 @@ async fn judge_turn(state: &AppState, session: &db::SessionRow, checked: u64) ->
         state.inference.nudged.lock().unwrap().remove(&id);
     }
     state.events.emit(id, judged(Some(false), sent));
-    sent
+    !sent
 }
 
 /// Reminds the agent to check that its proposals still waiting for a decision (pending, or with changes requested)
@@ -278,6 +279,12 @@ async fn judge_turn(state: &AppState, session: &db::SessionRow, checked: u64) ->
 /// own, or made another proposal. Only proposals made before the turn began count, and each is reminded of once, so a
 /// session that keeps working isn't told again for the same ones. No model call: what the turn did is in the database.
 async fn remind_of_proposals(state: &AppState, session: &db::SessionRow, checked: u64) {
+    // A session that called `finish_session` has checked its proposals; a reminder would start a turn and take the
+    // finish back. Read again, as the judgement before this may have taken a while.
+    match db::get_session(&state.db, session.id).await {
+        Ok(Some(now)) if now.finished_at.is_none() => {}
+        _ => return,
+    }
     let Ok(proposals) = db::list_proposals(&state.db, &session.owner, Some(session.id), None).await
     else {
         return;
