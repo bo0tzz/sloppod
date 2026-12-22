@@ -76,11 +76,89 @@ pub struct Windows {
     pub boundaries: Vec<DateTime<Utc>>,
     /// When the account's weekly window resets, if it's known: the windows after it spend the next week's.
     pub weekly_reset: Option<DateTime<Utc>>,
+    /// When the resets of its limits the account holds expire, as ends too: a reset that runs out unused is lost, as
+    /// what's left of a window is at its boundary.
+    pub reset_expiries: Vec<ResetExpiry>,
     /// Whether the deployment has a query API to pace by; a run can't start without one.
     pub metrics_query: bool,
     /// How much of the week a run ending at each boundary could use, as a suggested run's is estimated; `None` when
     /// the account's past week doesn't say, or without a query API.
     pub projection: Option<Projection>,
+}
+
+/// A held reset's expiry offered as an end ([`Windows::reset_expiries`]).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ResetExpiry {
+    pub at: DateTime<Utc>,
+    /// How many of the account's resets expire then.
+    pub count: u32,
+    /// What a run ending then could use, as a boundary's [`Projection::caps`]; `None` without a projection or past
+    /// the weekly reset.
+    pub caps: Option<super::suggest::Caps>,
+}
+
+/// A reset of its limits an account holds that expires, as autopilot plans around it. Autopilot never uses one:
+/// that stays the owner's to do.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Held {
+    pub expires_at: DateTime<Utc>,
+    pub count: u32,
+    /// Whether it refills the five-hour window, which makes it room for pacing.
+    pub clears_five_hour: bool,
+}
+
+/// The resets the account's quota lists as held that expire after `now`, the soonest first. Those it counts but
+/// doesn't list, or that never expire, have no end to plan around.
+pub fn held(quota: Option<&sloppod_protocol::api::Quota>, now: DateTime<Utc>) -> Vec<Held> {
+    let mut held: Vec<Held> = quota
+        .and_then(|q| q.banked_resets.as_ref())
+        .map(|banked| {
+            banked
+                .resets
+                .iter()
+                .filter_map(|reset| {
+                    let expires_at = DateTime::parse_from_rfc3339(reset.expires_at.as_deref()?)
+                        .ok()?
+                        .to_utc();
+                    (expires_at > now && reset.count > 0).then(|| Held {
+                        expires_at,
+                        count: reset.count,
+                        clears_five_hour: reset
+                            .clears
+                            .as_ref()
+                            .is_some_and(|clears| clears.iter().any(|w| w == "five_hour")),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    held.sort_by_key(|h| h.expires_at);
+    held
+}
+
+/// The expiries of `held` offered as ends, each time once with how many expire then: those more than
+/// [`super::SOONEST`] away and within a run's longest.
+pub(super) fn expiries_offered(now: DateTime<Utc>, held: &[Held]) -> Vec<(DateTime<Utc>, u32)> {
+    let mut offered: Vec<(DateTime<Utc>, u32)> = Vec::new();
+    for h in held {
+        if h.expires_at <= now + super::SOONEST || h.expires_at > now + super::LONGEST {
+            continue;
+        }
+        match offered.last_mut() {
+            Some((at, count)) if *at == h.expires_at => *count += h.count,
+            _ => offered.push((h.expires_at, h.count)),
+        }
+    }
+    offered
+}
+
+/// Windows' worth of room that held resets refilling the five-hour window give until `until`: those expiring from
+/// `now` until then, which are lost unless used by then. Those expiring later are room in the window they expire in.
+pub fn reset_room(held: &[Held], now: DateTime<Utc>, until: DateTime<Utc>) -> f64 {
+    held.iter()
+        .filter(|h| h.clears_five_hour && h.expires_at > now && h.expires_at <= until)
+        .map(|h| f64::from(h.count))
+        .sum()
 }
 
 /// A run's estimate at each of the [`Windows`]' boundaries, and what its caps go by, as a suggestion carries them.
@@ -136,6 +214,23 @@ pub fn snap(
     }
     let windows = (latest - first).num_seconds() / WINDOW.num_seconds();
     first + Duration::seconds(windows * WINDOW.num_seconds())
+}
+
+/// Where a run picked to end at `ends_at` ends: as [`snap`] has it, or at a held reset's expiry after that and at or
+/// before `ends_at` (or within [`SNAP_SLACK`] after it), since the room a reset gives lasts until then.
+pub fn snap_held(
+    now: DateTime<Utc>,
+    resets_at: Option<DateTime<Utc>>,
+    held: &[Held],
+    ends_at: DateTime<Utc>,
+) -> DateTime<Utc> {
+    let snapped = snap(now, resets_at, ends_at);
+    let latest = ends_at.checked_add_signed(SNAP_SLACK).unwrap_or(ends_at);
+    held.iter()
+        .map(|h| h.expires_at)
+        .filter(|at| *at > snapped && *at <= latest)
+        .max()
+        .unwrap_or(snapped)
 }
 
 /// Whether runs on an account are paced: it has windows, unlike an endpoint.
@@ -194,6 +289,7 @@ pub async fn windows(
     let (five_hour_used, resets_at) = window(quota.as_ref(), "five_hour");
     let (week_used, weekly_reset) = window(quota.as_ref(), "seven_day");
     let boundaries = offered(now, resets_at);
+    let expiries = expiries_offered(now, &held(quota.as_ref(), now));
     let rates = match query_url(state) {
         Some(base) => {
             let query = Query { http: &HTTP, base };
@@ -201,25 +297,35 @@ pub async fn windows(
         }
         None => None,
     };
+    let left = (1.0 - week_used).clamp(0.0, 1.0);
+    let ready = match rates {
+        Some(_) => super::suggest::ready_items(&state.db, settings.graph_id).await?,
+        None => 0,
+    };
+    let caps_at = |at: DateTime<Utc>| {
+        let rates = rates.as_ref()?;
+        weekly_reset.is_none_or(|reset| at <= reset).then(|| {
+            super::suggest::project(
+                now,
+                (five_hour_used, resets_at),
+                left,
+                at,
+                (i64::from(settings.slots), ready),
+                rates,
+            )
+        })
+    };
+    let reset_expiries = expiries
+        .into_iter()
+        .map(|(at, count)| ResetExpiry {
+            at,
+            count,
+            caps: caps_at(at),
+        })
+        .collect();
     let projection = match rates {
         Some(rates) => {
-            let left = (1.0 - week_used).clamp(0.0, 1.0);
-            let ready = super::suggest::ready_items(&state.db, settings.graph_id).await?;
-            let caps = boundaries
-                .iter()
-                .map(|&at| {
-                    weekly_reset.is_none_or(|reset| at <= reset).then(|| {
-                        super::suggest::project(
-                            now,
-                            (five_hour_used, resets_at),
-                            left,
-                            at,
-                            (i64::from(settings.slots), ready),
-                            &rates,
-                        )
-                    })
-                })
-                .collect();
+            let caps = boundaries.iter().map(|&at| caps_at(at)).collect();
             Some(Projection {
                 left,
                 caps,
@@ -235,6 +341,7 @@ pub async fn windows(
     Ok(Some(Windows {
         boundaries,
         weekly_reset,
+        reset_expiries,
         metrics_query: query_url(state).is_some(),
         projection,
     }))
@@ -249,14 +356,17 @@ fn offered(now: DateTime<Utc>, resets_at: Option<DateTime<Utc>>) -> Vec<DateTime
         .collect()
 }
 
-/// When an account's running five-hour window resets, which its windows' boundaries go by.
+/// When an account's running five-hour window resets, which its windows' boundaries go by, and the resets it holds.
 pub async fn five_hour_reset(
     db: &PgPool,
     account: Uuid,
     now: DateTime<Utc>,
-) -> sqlx::Result<Option<DateTime<Utc>>> {
+) -> sqlx::Result<(Option<DateTime<Utc>>, Vec<Held>)> {
     let quota = crate::quota::for_credential(db, account, now).await?;
-    Ok(window(quota.as_ref(), "five_hour").1)
+    Ok((
+        window(quota.as_ref(), "five_hour").1,
+        held(quota.as_ref(), now),
+    ))
 }
 
 /// The last of the [`boundaries`] at or before `cap`, with none of [`snap`]'s slack past it: where a run aimed at an
@@ -474,6 +584,9 @@ pub struct Measure {
     /// How much of the window a session takes to see it through, from the run's finished sessions (earlier runs' when
     /// it has none yet).
     pub need: Option<f64>,
+    /// The resets of its limits the account holds ([`held`]): those that refill the window and expire before it
+    /// ends are room in it ([`reset_room`]).
+    pub held: Vec<Held>,
     pub basis: Basis,
 }
 
@@ -487,12 +600,18 @@ impl Measure {
         }
     }
 
-    /// What's left of the window.
+    /// What's left of the window, with the held resets that are lost unless used in it.
     fn left(&self) -> f64 {
-        match self.resets_at {
+        let window = match self.resets_at {
             Some(at) if at > self.now => (1.0 - self.used).max(0.0),
             _ => 1.0,
-        }
+        };
+        window + self.reset_room()
+    }
+
+    /// Windows' worth of room the held resets expiring in the window running now give ([`reset_room`]).
+    fn reset_room(&self) -> f64 {
+        reset_room(&self.held, self.now, self.window_end())
     }
 }
 
@@ -555,7 +674,18 @@ pub fn decide(
     let waiting = if taken >= slots {
         Some(("slots_full", "every slot is taken".to_owned()))
     } else if measure.limited {
-        Some(("limited", "the account is at its usage limit".to_owned()))
+        let held: u32 = measure.held.iter().map(|h| h.count).sum();
+        Some((
+            "limited",
+            match held {
+                0 => "the account is at its usage limit".to_owned(),
+                1 => "the account is at its usage limit; it holds a reset, which only you can use"
+                    .to_owned(),
+                n => format!(
+                    "the account is at its usage limit; it holds {n} resets, which only you can use"
+                ),
+            },
+        ))
     } else if taken > 0
         && let Some(at) = last_added
         && now < at + ADD_EVERY
@@ -876,6 +1006,7 @@ fn event(run: &Run, pass: &Pass) -> crate::events::Event {
             .detail("sloppod.pace.used", m.used)
             .maybe("sloppod.pace.resets_at", m.resets_at.map(rfc3339))
             .detail("sloppod.pace.limited", m.limited)
+            .detail("sloppod.pace.reset_room", m.reset_room())
             .maybe("sloppod.pace.need_from", m.basis.need_from)
             .maybe("sloppod.pace.held_hours", m.basis.held_hours)
             .maybe("sloppod.pace.spent", m.basis.spent)
@@ -1271,6 +1402,7 @@ pub async fn measure(
     let now = Utc::now();
     let quota = crate::quota::for_credential(&state.db, run.account, now).await?;
     let (used, resets_at) = window(quota.as_ref(), "five_hour");
+    let held = held(quota.as_ref(), now);
     let query = Query { http: &HTTP, base };
     let mut basis = Basis::default();
     let by_spend = match by_spend(&state.db, &query, run, now, &mut basis).await {
@@ -1334,6 +1466,7 @@ pub async fn measure(
         rate,
         others,
         need,
+        held,
         basis,
     })))
 }
@@ -1811,6 +1944,7 @@ pub mod test_util {
             others: None,
             // Half an hour at the rate.
             need: rate.map(|rate| rate / 2.0),
+            held: Vec::new(),
             basis: Basis::default(),
         }
     }
@@ -1885,6 +2019,123 @@ mod tests {
         assert!(super::snap(at(0), None, year_9999) <= year_9999);
     }
 
+    fn held_reset(expires_at: i64, count: u32, clears_five_hour: bool) -> Held {
+        Held {
+            expires_at: at(expires_at),
+            count,
+            clears_five_hour,
+        }
+    }
+
+    #[test]
+    fn a_held_reset_expiring_in_the_window_is_room_in_it() {
+        let m = measure(Some(0.1));
+        // 60% left over two hours at 10% an hour a session.
+        assert_eq!(decide(&m, 20, 0, None, at(LATER)).target, Some(3));
+        // A reset refilling the window that expires in it is a window more, lost unless it's used by then.
+        let with = |held| Measure { held, ..m.clone() };
+        assert_eq!(
+            decide(&with(vec![held_reset(60, 1, true)]), 20, 0, None, at(LATER)).target,
+            Some(8)
+        );
+        // One expiring after the window is room in the window it expires in, not this one; one that doesn't refill
+        // the window isn't room in it.
+        for held in [held_reset(300, 1, true), held_reset(60, 1, false)] {
+            assert_eq!(
+                decide(&with(vec![held]), 20, 0, None, at(LATER)).target,
+                Some(3)
+            );
+        }
+        // In the last window, a run whose window is all but used isn't spent while a reset expiring in it is held.
+        let nearly_used = Measure {
+            used: 0.97,
+            ..m.clone()
+        };
+        assert!(decide(&nearly_used, 20, 0, None, at(120)).spent);
+        let with_reset = Measure {
+            held: vec![held_reset(60, 1, true)],
+            ..nearly_used
+        };
+        assert!(!decide(&with_reset, 20, 0, None, at(120)).spent);
+    }
+
+    #[test]
+    fn a_limited_run_says_it_holds_resets_only_the_owner_uses() {
+        let limited = Measure {
+            limited: true,
+            held: vec![held_reset(60, 1, true), held_reset(900, 2, false)],
+            ..measure(Some(0.01))
+        };
+        assert_eq!(
+            decide(&limited, 8, 0, None, at(LATER)).waiting.as_deref(),
+            Some("the account is at its usage limit; it holds 3 resets, which only you can use")
+        );
+    }
+
+    #[test]
+    fn a_held_resets_expiry_is_an_end() {
+        let held = [
+            held_reset(400, 1, true),
+            held_reset(400, 1, true),
+            held_reset(10, 1, true),
+            held_reset(8 * 24 * 60, 1, true),
+        ];
+        let mut sorted = held.to_vec();
+        sorted.sort_by_key(|h| h.expires_at);
+        // Each time once with how many expire then, leaving out one too soon to wrap up by and one past a week.
+        assert_eq!(expiries_offered(at(0), &sorted), vec![(at(400), 2)]);
+        // An end picked at an expiry keeps it, rather than stopping at the boundary before it; within the slack too.
+        let snap = |ends_at| snap_held(at(0), Some(at(40)), &held, ends_at);
+        assert_eq!(snap(at(400)), at(400));
+        assert_eq!(snap(at(397)), at(400));
+        // Past it, the boundary before is still the end, or the expiry where that comes later.
+        assert_eq!(snap(at(500)), at(400));
+        assert_eq!(snap(at(700)), at(640));
+        assert_eq!(snap(at(330)), at(40));
+    }
+
+    #[test]
+    fn held_resets_are_read_from_the_quota() {
+        use sloppod_protocol::api::{BankedReset, BankedResets, Quota};
+        let reset = |id: &str, expires_at: Option<i64>, clears: Option<Vec<String>>| BankedReset {
+            id: id.into(),
+            kind: "codex_rate_limits".into(),
+            label: None,
+            count: 1,
+            expires_at: expires_at.map(|m| at(m).to_rfc3339()),
+            clears,
+            usable_now: None,
+            use_requires_limit: None,
+        };
+        let quota = Quota {
+            credential_id: Uuid::nil(),
+            kind: "codex".into(),
+            name: "codex".into(),
+            limited: false,
+            resets_at: None,
+            windows: Vec::new(),
+            observed_at: at(0).to_rfc3339(),
+            banked_resets: Some(BankedResets {
+                count: 4,
+                resets: vec![
+                    reset(
+                        "later",
+                        Some(900),
+                        Some(vec!["five_hour".into(), "seven_day".into()]),
+                    ),
+                    reset("sooner", Some(60), None),
+                    reset("never", None, None),
+                    reset("gone", Some(-5), None),
+                ],
+                observed_at: at(0).to_rfc3339(),
+            }),
+        };
+        assert_eq!(
+            held(Some(&quota), at(0)),
+            vec![held_reset(60, 1, false), held_reset(900, 1, true)]
+        );
+        assert!(held(None, at(0)).is_empty());
+    }
     fn minutes(values: &[(i64, f64)]) -> Vec<Reading> {
         values
             .iter()
@@ -2238,6 +2489,7 @@ mod tests {
             rate: Some(0.086),
             others: Some(others),
             need: None,
+            held: Vec::new(),
             basis: Basis::default(),
         };
         let pace = decide(&measure(projected), 2, 0, None, now + WINDOW * 2);
@@ -2269,6 +2521,7 @@ mod tests {
             rate: Some(rate),
             others: Some(0.144),
             need: Some(0.016),
+            held: Vec::new(),
             basis: Basis::default(),
         };
         let at = now - Duration::minutes(15);
@@ -2308,6 +2561,7 @@ mod tests {
             rate,
             others: Some(0.364),
             need: None,
+            held: Vec::new(),
             basis: Basis::default(),
         };
         let pace = decide(&measure(Some(0.066)), 2, 0, None, now + WINDOW * 2);

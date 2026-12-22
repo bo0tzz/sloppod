@@ -1860,3 +1860,96 @@ async fn a_runs_pace_is_read_back_by_any_replica_while_it_goes(db: PgPool) {
         "a stopped run isn't reported"
     );
 }
+
+/// Says the account holds one reset of its limits, refilling both windows, that expires at `expires_at`.
+async fn hold_reset(db: &PgPool, account: Uuid, expires_at: chrono::DateTime<Utc>) {
+    use crate::quota::{Banked, BankedReset, Observation};
+    let report = Observation {
+        banked: Some(Banked {
+            count: 1,
+            resets: vec![BankedReset {
+                id: "r".into(),
+                kind: "codex_rate_limits".into(),
+                label: None,
+                count: 1,
+                expires_at: Some(expires_at),
+                clears: Some(vec!["five_hour".into(), "seven_day".into()]),
+                usable_now: None,
+                use_requires_limit: None,
+            }],
+        }),
+        observed_at: Utc::now(),
+        limited: false,
+        resets_at: None,
+        windows: Default::default(),
+    };
+    crate::quota::store(db, account, &report).await.unwrap();
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_run_is_suggested_until_a_held_reset_expires(db: PgPool) {
+    let now = Utc::now();
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    item(&db, graph, "to run", true).await;
+    // The week is used up and resets in three days, too far off to suggest a run until then.
+    let account = account_with_quota(
+        &db,
+        0.3,
+        now + Duration::hours(2),
+        1.0,
+        now + Duration::hours(72),
+    )
+    .await;
+    hand_over_to(&db, graph, account, 2).await;
+    let suggested = suggest::suggested(&db, "dev", now, None).await.unwrap();
+    assert!(suggested.suggestions.is_empty());
+
+    // A reset it holds expires in a day and a half: looked at again once that's within the prefs' day.
+    let expires_at = now + Duration::hours(36);
+    hold_reset(&db, account, expires_at).await;
+    let suggested = suggest::suggested(&db, "dev", now, None).await.unwrap();
+    assert!(suggested.suggestions.is_empty());
+    let recheck = suggested.recheck_at.unwrap();
+    assert!(
+        (recheck - (expires_at - Duration::hours(24)))
+            .num_seconds()
+            .abs()
+            <= 1
+    );
+
+    // Within it: a run until the reset expires, not at a boundary, into the window it falls in.
+    let later = now + Duration::hours(13);
+    let suggested = suggest::suggested(&db, "dev", later, None)
+        .await
+        .unwrap()
+        .suggestions;
+    assert_eq!(suggested.len(), 1, "{suggested:?}");
+    let s = &suggested[0];
+    assert_eq!(s.until, suggest::SuggestedEnd::ResetExpiry);
+    assert_eq!(s.ends_at.timestamp(), expires_at.timestamp());
+    assert_eq!(s.resets_expiring, 1);
+    // From 13 hours on, with no window running (the one reported reset at 2 hours), boundaries at 18, 23, 28 and 33
+    // hours, and the window from 33 to the expiry at 36.
+    assert_eq!(s.windows, 5);
+
+    // The weekly reset nearer than the expiry, with some of the week left: the run until the weekly reset comes first.
+    let soon = account_with_quota(
+        &db,
+        0.3,
+        now + Duration::hours(2),
+        0.5,
+        now + Duration::hours(12),
+    )
+    .await;
+    hold_reset(&db, soon, now + Duration::hours(20)).await;
+    let other = work::create_graph(&db, "dev", "h").await.unwrap().id;
+    item(&db, other, "to run", true).await;
+    hand_over_to(&db, other, soon, 2).await;
+    let suggested = suggest::suggested(&db, "dev", now, None)
+        .await
+        .unwrap()
+        .suggestions;
+    let s = suggested.iter().find(|s| s.account == soon).unwrap();
+    assert_eq!(s.until, suggest::SuggestedEnd::WeeklyReset);
+    assert_eq!(s.resets_expiring, 0);
+}
