@@ -730,7 +730,7 @@ fn proposed(proposal: Uuid, update: bool, scripts_off: bool) -> String {
 pub fn tool() -> Value {
     json!({
         "name": TOOL,
-        "description": "Propose publishing a file you showed with `show_user` at a public link anyone can open without a sloppod login, for the user to share; `show_user {path, publish: true}` shows and proposes at once. The file is frozen now, and approving publishes exactly those bytes; a notice then gives you the link. Proposing a published file again updates what its link serves. Only when the user wants it shared: anyone with the link reads it.",
+        "description": "Propose publishing a file you showed with `show_user` at a public link anyone can open without a sloppod login; `show_user {path, publish: true}` shows and proposes at once. The file is frozen now, and approving publishes exactly those bytes; a notice then gives you the link. Proposing a published file again updates what its link serves. Only when the user wants it shared: anyone with the link reads it.",
         "inputSchema": {
             "type": "object",
             "properties": {
