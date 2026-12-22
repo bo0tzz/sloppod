@@ -86,6 +86,8 @@ pub fn request_origin(headers: &HeaderMap, uri: &Uri) -> Option<String> {
     let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
     Some(format!("http://{host}{port}"))
 }
+/// Why a site's approval is refused without the count of files its review listed.
+const SITE_REVIEW: &str = "a site is approved from a review that lists every one of its files; reload the proposal and approve it again";
 /// Why the owner's own Publish refuses a live site.
 const SITE_BY_PROPOSAL: &str =
     "a site is published again through a proposal, where each of its files is reviewed";
@@ -649,6 +651,13 @@ impl ProposalKind for Publish {
     }
 
     fn edit(&self, payload: &Value, edits: &Value) -> sloppod_contracts::Result<Value> {
+        // Refused before it's recorded as approved, so the owner can approve again from a review that lists them all;
+        // `execute` checks it against the snapshot too.
+        if payload["site"].as_bool() == Some(true)
+            && edits["reviewed_files"].as_u64() != payload["files"].as_u64()
+        {
+            return Err(Error::new(SITE_REVIEW));
+        }
         let Some(edits) = edits.as_object().filter(|e| !e.is_empty()) else {
             return Ok(payload.clone());
         };
@@ -696,9 +705,7 @@ impl ProposalKind for Publish {
         // A site goes out only from a review that listed all of its files: an approval from a UI that showed only its
         // entry page (one from before sites, during a rolling deploy) doesn't say how many it listed.
         if snapshot.site && payload["reviewed_files"].as_u64() != Some(snapshot.files as u64) {
-            return Err(Error::new(
-                "a site is approved from a review that lists every one of its files; reload the proposal and approve it again",
-            ));
+            return Err(Error::new(SITE_REVIEW));
         }
         let expires_at = match &payload["expires_at"] {
             Value::String(at) => DateTime::parse_from_rfc3339(at)

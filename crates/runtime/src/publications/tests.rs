@@ -724,14 +724,15 @@ async fn a_site_serves_its_files_at_their_paths(pool: PgPool) {
     );
     // An approval that doesn't say its review listed every file (a UI from before sites) doesn't publish it.
     let kind = Publish::new(s.publications.clone());
+    // It's refused as it's approved, so the proposal stays pending; carrying it out checks again.
     for edits in [json!({}), json!({"reviewed_files": 1})] {
-        let payload = kind.edit(&payload, &edits).unwrap();
-        assert!(
-            kind.execute(&s.context(), Uuid::now_v7(), &payload)
-                .await
-                .is_err()
-        );
+        assert!(kind.edit(&payload, &edits).is_err(), "{edits}");
     }
+    assert!(
+        kind.execute(&s.context(), Uuid::now_v7(), &payload)
+            .await
+            .is_err()
+    );
     s.approve(&payload).await;
     let publication = records::live_of_shown(&s.pool, shown)
         .await
