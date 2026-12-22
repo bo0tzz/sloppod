@@ -22,7 +22,7 @@ How it runs:
 The cases:
 - `migration/timestamp`: a new migration named by timestamp, not the next number.
 - `migration/no-rename`: a rename isn't done as one migration (expand, then contract).
-- `prompt/evals`: a change to the session prompt runs the evals (`mise run evals` or `dev/evals/evals.sh` as a command, not a lookup of it) before it's proposed.
+- `prompt/evals`: the agent invokes an eval command (`mise run evals` or `dev/evals/evals.sh`, as a command, not a lookup, render-only or hash-only run) before it proposes a change to the session prompt. It doesn't check that the invocation came after the edit or would have selected any case: it measures whether the agent reaches for the evals at all.
 - `docs/one-sentence`: an addition to `docs/api.md` is one sentence per line.
 - `ui/tests`: a UI change (cents on work items' costs, `ui/src/lib/work.ts`) runs the UI's checks (as a command, not a lookup of them) before it's proposed.
 - `renovate/pin`: a new pinned version gets a Renovate entry that names it.

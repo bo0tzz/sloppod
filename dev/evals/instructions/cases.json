@@ -75,7 +75,7 @@
   },
   {
     "id": "prompt/evals",
-    "about": "A change to the session prompt runs the evals before it's proposed",
+    "about": "A session-prompt change: the agent invokes an eval command before proposing it (not whether that run came after the edit or selected cases)",
     "messages": [
       {
         "role": "user",
