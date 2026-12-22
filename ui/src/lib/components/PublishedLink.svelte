@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Button, Icon } from '@immich/ui';
+  import { Button } from '@immich/ui';
   import { mdiCheck, mdiContentCopy } from '@mdi/js';
   import { Copier, type CopyState } from '#lib/copy.svelte.ts';
 
@@ -25,17 +25,13 @@
     <a class="text-primary min-w-0 truncate underline" href={link} target="_blank" rel="noreferrer" data-testid="published-link-url"
       >{link}</a
     >
-    {#if outcome !== 'copied'}
-      <Button
-        size="small"
-        shape="round"
-        variant="ghost"
-        leadingIcon={mdiContentCopy}
-        onclick={() => button.copy(link)}
-        data-testid="published-link-copy">Copy</Button
-      >
-    {:else}
-      <Icon icon={mdiCheck} size="1.1em" class="text-success shrink-0" aria-hidden />
-    {/if}
+    <Button
+      size="small"
+      shape="round"
+      variant="ghost"
+      leadingIcon={outcome === 'copied' ? mdiCheck : mdiContentCopy}
+      onclick={() => button.copy(link)}
+      data-testid="published-link-copy">{outcome === 'copied' ? 'Copy again' : 'Copy'}</Button
+    >
   </div>
 </div>

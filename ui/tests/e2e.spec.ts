@@ -10394,19 +10394,22 @@ test('says when what Kubernetes access is offered could not be read, and reads i
   await expect(page.getByRole('option', { name: 'kube', exact: true })).toBeVisible();
 });
 
-/** Stands in for the clipboard: records what's written to `window.copied`, and refuses while `window.refuseClipboard`. */
+/** Stands in for the clipboard: records what's written to `window.copied`, counts the writes started in `window.started`, and refuses while `window.refuseClipboard`. */
 async function stubClipboard(page: Page, refuse = false) {
   await page.addInitScript((refuse) => {
-    const w = window as unknown as { copied: string[]; refuseClipboard: boolean };
+    const w = window as unknown as { copied: string[]; started: number; refuseClipboard: boolean };
     w.copied = [];
+    w.started = 0;
     w.refuseClipboard = refuse;
     const refused = () => new DOMException('Denied', 'NotAllowedError');
     const clipboard = {
       write: async (items: ClipboardItem[]) => {
+        w.started += 1;
         if (w.refuseClipboard) throw refused();
         w.copied.push(await (await items[0].getType('text/plain')).text());
       },
       writeText: async (text: string) => {
+        w.started += 1;
         if (w.refuseClipboard) throw refused();
         w.copied.push(text);
       },
@@ -10415,6 +10418,17 @@ async function stubClipboard(page: Page, refuse = false) {
   }, refuse);
 }
 const copiedTexts = (page: Page) => page.evaluate(() => (window as unknown as { copied: string[] }).copied);
+const startedWrites = (page: Page) => page.evaluate(() => (window as unknown as { started: number }).started);
+/** Holds requests to `url` until the returned function is called. */
+async function holdRequests(page: Page, url: string | RegExp) {
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  await page.route(url, async (route) => {
+    await gate;
+    await route.continue();
+  });
+  return release;
+}
 const PUBLIC_LINK = /^http:\/\/[^/]+\/public\/[0-9a-f]+\/notes\.txt$/;
 
 test('the agent proposes publishing a file: the review shows the frozen snapshot, and approving gives a public link', async ({ page }) => {
@@ -10437,7 +10451,12 @@ test('the agent proposes publishing a file: the review shows the frozen snapshot
   await expect(detail.getByTestId('proposal-publish-scripts-off')).toContainText("which won't run at its public link");
   await expect(detail.getByTestId('proposal-publish-previous')).toHaveCount(0);
   await detail.getByTestId('proposal-publish-expiry').selectOption('7');
+  const releaseApproval = await holdRequests(page, /\/proposals\/[^/]+\/approve$/);
   await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  // The write starts in the click, before the runtime has answered, let alone made the link.
+  await expect.poll(() => startedWrites(page)).toBe(1);
+  await expect(detail.getByTestId('proposal-publishing')).toBeVisible();
+  releaseApproval();
   // It stays on what it published, whose link went to the clipboard with the click on Publish.
   await expect(detail.getByTestId('published-link-status')).toHaveText('Published: link copied to your clipboard');
   const link = await detail.getByTestId('published-link-url').textContent();
@@ -10464,13 +10483,21 @@ test('the owner publishes a shown file from its card, which copies its link, and
   await stubClipboard(page);
   const id = await createSession(page, 'Show: out/notes.txt');
   const card = page.getByTestId('shown-card');
+  const releasePublish = await holdRequests(page, /\/shown\/[^/]+\/publish$/);
   await expect(card.getByTestId('shown-copy-link')).toHaveCount(0);
   await card.getByTestId('shown-publish').click();
   await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  // The write starts with the click, before the runtime has made the link.
+  await expect.poll(() => startedWrites(page)).toBe(1);
+  expect(await copiedTexts(page)).toEqual([]);
+  releasePublish();
   await expect(card.getByTestId('published-link-status')).toHaveText('Published: link copied to your clipboard');
   await expect(card.getByTestId('published-link-url')).toHaveText(PUBLIC_LINK);
   expect(await copiedTexts(page)).toHaveLength(1);
   expect((await copiedTexts(page))[0]).toMatch(PUBLIC_LINK);
+  // It can be copied again from the card, should something else take the clipboard.
+  await card.getByTestId('published-link-copy').click();
+  await expect.poll(() => copiedTexts(page)).toHaveLength(2);
   // Once fetched again, the card offers its link to copy.
   await page.reload();
   await card.getByTestId('shown-copy-link').click();

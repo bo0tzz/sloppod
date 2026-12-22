@@ -18,7 +18,7 @@
   } from '@immich/ui';
   import Dialog from './Dialog.svelte';
   import PublishedLink from './PublishedLink.svelte';
-  import { publishCopy, writeClipboard, type CopyState } from '#lib/copy.svelte.ts';
+  import { publishCopy, startCopy, type CopyState, type PendingCopy } from '#lib/copy.svelte.ts';
   import { mdiChevronRight, mdiClose, mdiOpenInNew } from '@mdi/js';
   import { tick, untrack } from 'svelte';
   import {
@@ -157,7 +157,7 @@
   let publishFor = $state<'never' | '1' | '7' | '30'>('never');
   /** What approving a publish here made: its link, and whether that went to the clipboard by itself. The modal stays on
    * it to say so, rather than moving on. */
-  let published = $state<{ proposal: string; link: string; copied: CopyState } | null>(null);
+  let published = $state<{ proposal: string; id: string; link: string | null; copied: CopyState; missing: 'unloaded' | 'revoked' | null } | null>(null);
   // The titles of the items a plan's moves point at, from the graph as it is now.
   let planTitles = $state(new Map<string, string>());
   $effect(() => {
@@ -286,58 +286,54 @@
     if (publishing && publishFor !== 'never') edits.expires_at = new Date(Date.now() + Number(publishFor) * 86_400_000).toISOString();
     // The link exists only once it's carried out, but the clipboard write starts now, in the click, for browsers that
     // count that strictly.
-    const waiting = publishing ? awaitLink(detail.id) : null;
+    let waiting: LinkWait | null = null;
+    if (publishing) {
+      linkWait?.copy?.give(null);
+      waiting = linkWait = { proposal: detail.id, copy: publishCopy.enabled ? startCopy() : null };
+    }
     try {
       applyResult(await api.approveProposal(detail.id, edits, detail.version), waiting !== null);
       editing = false;
     } catch (error) {
       actionError = error instanceof Error ? error.message : String(error);
-      waiting?.give(null);
+      waiting?.copy?.give(null);
+      if (waiting && linkWait === waiting) linkWait = null;
     } finally {
       busy = null;
     }
   }
 
-  type LinkWait = { proposal: string; give: (link: string | null) => void; copying: Promise<boolean> | null };
+  type LinkWait = { proposal: string; copy: PendingCopy | null };
   /** A publish approved here, until it's carried out: the runtime does that after answering, and its result names only
    * the publication (results are kept in the clear), so the link is fetched once it's there. */
   let linkWait = $state<LinkWait | null>(null);
-
-  function awaitLink(proposal: string): LinkWait {
-    linkWait?.give(null);
-    let give: (link: string | null) => void = () => undefined;
-    const link = new Promise<string>((resolve, reject) => {
-      give = (value) => (value === null ? reject(new Error('not published')) : resolve(value));
-    });
-    const copying = publishCopy.enabled ? writeClipboard(link) : null;
-    copying?.catch(() => undefined);
-    const wait = { proposal, give, copying };
-    linkWait = wait;
-    // A browser holds the write only so long; past this, the link is offered with a button once it's there.
-    setTimeout(() => give(null), 30_000);
-    return wait;
-  }
 
   $effect(() => {
     const wait = linkWait;
     if (!wait || shown.id !== wait.proposal || shown.status === 'pending' || shown.status === 'approved') return;
     linkWait = null;
     const id = shown.status === 'executed' ? shown.result?.publication : undefined;
-    if (typeof id !== 'string') return wait.give(null);
-    void api
-      .listPublications()
-      .catch(() => [])
-      .then(async (list) => {
-        const publication = list.find((p) => p.id === id);
-        if (!publication) return wait.give(null);
-        const link = publicLink(publication);
-        wait.give(link);
-        const copied = wait.copying ? ((await wait.copying.catch(() => false)) ? 'copied' : 'failed') : 'idle';
-        published = { proposal: wait.proposal, link, copied };
-      });
+    if (typeof id === 'string') void lookUpLink(wait.proposal, id, wait.copy);
+    else wait.copy?.give(null);
   });
   // Closed before it's carried out: there's nothing left to copy into.
-  $effect(() => () => untrack(() => linkWait)?.give(null));
+  $effect(() => () => untrack(() => linkWait)?.copy?.give(null));
+
+  /** Fetches the link of what approving `proposal` published, and copies it if `copy` waits for it. */
+  async function lookUpLink(proposal: string, id: string, copy: PendingCopy | null) {
+    published = { proposal, id, link: null, copied: 'idle', missing: null };
+    const list = await api.listPublications().catch(() => null);
+    // A revoked one (from another tab, meanwhile) has no link to give.
+    const publication = list?.find((p) => p.id === id && !p.revoked_at && p.url);
+    if (!publication) {
+      copy?.give(null);
+      published = { proposal, id, link: null, copied: 'idle', missing: list === null ? 'unloaded' : 'revoked' };
+      return;
+    }
+    const link = publicLink(publication);
+    copy?.give(link);
+    published = { proposal, id, link, copied: copy ? await copy.outcome : 'idle', missing: null };
+  }
 
   /** The change's version a rejection being written was opened on: its comments are on that version's lines. */
   let rejectingOn = '';
@@ -659,9 +655,18 @@
         {:else if publishing}
           <div class="flex flex-col gap-3" data-testid="proposal-publish">
             <Heading tag="h2" size="tiny" data-testid="proposal-title">{summary.title}</Heading>
-            {#if published && published.proposal === shown.id}
+            {#if published && published.proposal === shown.id && published.link}
               <PublishedLink link={published.link} copied={published.copied} />
-            {:else if linkWait?.proposal === shown.id}
+            {:else if published && published.proposal === shown.id && published.missing === 'revoked'}
+              <Text size="small" data-testid="proposal-published-missing">Published, but its link was revoked since.</Text>
+            {:else if published && published.proposal === shown.id && published.missing === 'unloaded'}
+              {@const { proposal, id } = published}
+              <div class="flex flex-wrap items-center gap-2 text-sm" data-testid="proposal-published-missing">
+                <span class="text-danger">Published, but its link couldn't be loaded.</span>
+                <Button size="small" shape="round" variant="ghost" onclick={() => lookUpLink(proposal, id, null)}>Try again</Button>
+                <a class="text-primary underline" href="/settings#sessions">Published files</a>
+              </div>
+            {:else if linkWait?.proposal === shown.id || (published && published.proposal === shown.id)}
               <Text color="muted" size="small" data-testid="proposal-publishing">Publishing…</Text>
             {/if}
             <Text color="muted" size="small">

@@ -4,7 +4,7 @@
   import { api, type Publication, type Shown } from '#lib/api.ts';
   import { bytes, clockTime } from '#lib/format.ts';
   import { INLINE_TYPES, isPort, publicLink, shownUrl, type PaneTarget } from '#lib/shown.ts';
-  import { Copier, publishCopy, writeClipboard, type CopyState } from '#lib/copy.svelte.ts';
+  import { Copier, publishCopy, startCopy, type CopyState } from '#lib/copy.svelte.ts';
   import Dialog from './Dialog.svelte';
   import PublishedLink from './PublishedLink.svelte';
 
@@ -61,15 +61,15 @@
     publishing = true;
     publishError = null;
     justPublished = null;
-    const request = api.publishShown(file.session_id, file.id);
     // Started now, in what's left of the click on Publish, for browsers that count that strictly.
-    const copying = publishCopy.enabled ? writeClipboard(request.then(publicLink)) : null;
-    copying?.catch(() => undefined);
+    const copy = publishCopy.enabled ? startCopy() : null;
     try {
-      publishedHere = await request;
-      const copied: CopyState = copying ? ((await copying) ? 'copied' : 'failed') : 'idle';
-      justPublished = { id: publishedHere.id, link: publicLink(publishedHere), copied };
+      publishedHere = await api.publishShown(file.session_id, file.id);
+      const link = publicLink(publishedHere);
+      copy?.give(link);
+      justPublished = { id: publishedHere.id, link, copied: copy ? await copy.outcome : 'idle' };
     } catch (error) {
+      copy?.give(null);
       publishError = error instanceof Error ? error.message : String(error);
     } finally {
       publishing = false;

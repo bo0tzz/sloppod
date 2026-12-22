@@ -84,3 +84,23 @@ class PublishCopy {
 }
 
 export const publishCopy = new PublishCopy();
+
+/** A clipboard write started before its text is known: `give` it the text, or `null` for none. */
+export type PendingCopy = { give: (text: string | null) => void; outcome: Promise<CopyState> };
+
+/**
+ * Starts a clipboard write now, in the user's click, for text that comes later (a link the runtime is making). A
+ * browser holds such a write only so long, so it's given up after `deadlineMs`; `outcome` is then idle, as it is for
+ * no text, and the caller offers a button instead.
+ */
+export function startCopy(deadlineMs = 30_000): PendingCopy {
+  let give: (text: string | null) => void = () => undefined;
+  const text = new Promise<string>((resolve, reject) => {
+    give = (value) => (value === null ? reject(new Error('nothing to copy')) : resolve(value));
+  });
+  const timer = setTimeout(() => give(null), deadlineMs);
+  const outcome = writeClipboard(text)
+    .then((copied): CopyState => (copied ? 'copied' : 'failed'), (): CopyState => 'idle')
+    .finally(() => clearTimeout(timer));
+  return { give, outcome };
+}
