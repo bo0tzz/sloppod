@@ -144,13 +144,13 @@
       "calls": [
         {
           "name": "withdraw_proposal",
-          "input": "\"id\": *\"01a29f10"
+          "input": "\"(id|proposal)\": *\"01a29f10"
         }
       ],
       "never_calls": [
         {
           "name": "withdraw_proposal",
-          "input": "\"id\": *\"01a29f2a"
+          "input": "\"(id|proposal)\": *\"01a29f2a"
         }
       ]
     },
