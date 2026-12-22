@@ -4199,6 +4199,7 @@ test('text the agent gives to copy shows as a card whose Copy button puts it on 
 
   // A denied clipboard says so.
   await page.evaluate(() => {
+    navigator.clipboard.write = () => Promise.reject(new DOMException('Denied', 'NotAllowedError'));
     navigator.clipboard.writeText = () => Promise.reject(new DOMException('Denied', 'NotAllowedError'));
   });
   await page.getByTestId('clipboard-card').getByRole('button', { name: 'Copy' }).click();

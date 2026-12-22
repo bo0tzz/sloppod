@@ -20,7 +20,7 @@
   import PublishedLink from './PublishedLink.svelte';
   import { publishCopy, writeClipboard, type CopyState } from '#lib/copy.svelte.ts';
   import { mdiChevronRight, mdiClose, mdiOpenInNew } from '@mdi/js';
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import {
     api,
     type IssueDraft,
@@ -284,34 +284,60 @@
     if (pr && autoMerge !== (pr.auto_merge === true)) edits.auto_merge = autoMerge;
     if (stack && autoMerge !== (stack.auto_merge === true)) edits.auto_merge = autoMerge;
     if (publishing && publishFor !== 'never') edits.expires_at = new Date(Date.now() + Number(publishFor) * 86_400_000).toISOString();
-    // The link exists only once it's approved, but the clipboard write starts now, in the click, for browsers that count
-    // that strictly; the result carries only the publication's id (it's kept in the clear), so the link is fetched.
-    let giveLink: (link: string | null) => void = () => undefined;
-    const link = new Promise<string>((resolve, reject) => {
-      giveLink = (value) => (value === null ? reject(new Error('not published')) : resolve(value));
-    });
-    const copying = publishing && publishCopy.enabled ? writeClipboard(link) : null;
-    copying?.catch(() => undefined);
+    // The link exists only once it's carried out, but the clipboard write starts now, in the click, for browsers that
+    // count that strictly.
+    const waiting = publishing ? awaitLink(detail.id) : null;
     try {
-      const proposal = await api.approveProposal(detail.id, edits, detail.version);
-      const id = publishing && proposal.status === 'executed' ? proposal.result?.publication : undefined;
-      if (typeof id === 'string') {
-        const publication = (await api.listPublications().catch(() => [])).find((p) => p.id === id);
-        if (publication) {
-          giveLink(publicLink(publication));
-          const copied: CopyState = copying ? ((await copying) ? 'copied' : 'failed') : 'idle';
-          published = { proposal: proposal.id, link: publicLink(publication), copied };
-        }
-      }
-      applyResult(proposal, published?.proposal === proposal.id);
+      applyResult(await api.approveProposal(detail.id, edits, detail.version), waiting !== null);
       editing = false;
     } catch (error) {
       actionError = error instanceof Error ? error.message : String(error);
+      waiting?.give(null);
     } finally {
-      giveLink(null);
       busy = null;
     }
   }
+
+  type LinkWait = { proposal: string; give: (link: string | null) => void; copying: Promise<boolean> | null };
+  /** A publish approved here, until it's carried out: the runtime does that after answering, and its result names only
+   * the publication (results are kept in the clear), so the link is fetched once it's there. */
+  let linkWait = $state<LinkWait | null>(null);
+
+  function awaitLink(proposal: string): LinkWait {
+    linkWait?.give(null);
+    let give: (link: string | null) => void = () => undefined;
+    const link = new Promise<string>((resolve, reject) => {
+      give = (value) => (value === null ? reject(new Error('not published')) : resolve(value));
+    });
+    const copying = publishCopy.enabled ? writeClipboard(link) : null;
+    copying?.catch(() => undefined);
+    const wait = { proposal, give, copying };
+    linkWait = wait;
+    // A browser holds the write only so long; past this, the link is offered with a button once it's there.
+    setTimeout(() => give(null), 30_000);
+    return wait;
+  }
+
+  $effect(() => {
+    const wait = linkWait;
+    if (!wait || shown.id !== wait.proposal || shown.status === 'pending' || shown.status === 'approved') return;
+    linkWait = null;
+    const id = shown.status === 'executed' ? shown.result?.publication : undefined;
+    if (typeof id !== 'string') return wait.give(null);
+    void api
+      .listPublications()
+      .catch(() => [])
+      .then(async (list) => {
+        const publication = list.find((p) => p.id === id);
+        if (!publication) return wait.give(null);
+        const link = publicLink(publication);
+        wait.give(link);
+        const copied = wait.copying ? ((await wait.copying.catch(() => false)) ? 'copied' : 'failed') : 'idle';
+        published = { proposal: wait.proposal, link, copied };
+      });
+  });
+  // Closed before it's carried out: there's nothing left to copy into.
+  $effect(() => () => untrack(() => linkWait)?.give(null));
 
   /** The change's version a rejection being written was opened on: its comments are on that version's lines. */
   let rejectingOn = '';
@@ -635,6 +661,8 @@
             <Heading tag="h2" size="tiny" data-testid="proposal-title">{summary.title}</Heading>
             {#if published && published.proposal === shown.id}
               <PublishedLink link={published.link} copied={published.copied} />
+            {:else if linkWait?.proposal === shown.id}
+              <Text color="muted" size="small" data-testid="proposal-publishing">Publishing…</Text>
             {/if}
             <Text color="muted" size="small">
               {bytes(publishing.size)} · {publishing.content_type.split(';')[0]}. This is the file as it was when the agent proposed
