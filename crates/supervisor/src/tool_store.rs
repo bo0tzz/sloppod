@@ -237,7 +237,8 @@ fn refused(wanted: &Wanted, reason: Refusal, detail: &str) -> ToolOutcome {
 }
 
 /// The installer's own lock of each of `job`'s tools, in its order: each a lock with that tool's entry alone, from its
-/// cache where that holds, or else locked upstream, together and, if that fails, each on its own.
+/// cache where that holds and the job doesn't renew it, or else locked upstream, together and, if that fails, each on
+/// its own.
 async fn own_locks(
     job: &InstallJob,
     store: &Store,
@@ -246,7 +247,12 @@ async fn own_locks(
     let mut owns: Vec<Option<Result<toml::Table, (Refusal, String)>>> = job
         .tools
         .iter()
-        .map(|wanted| cached(wanted, &job.platform, store).map(Ok))
+        .map(|wanted| {
+            (!job.renew)
+                .then(|| cached(wanted, &job.platform, store))
+                .flatten()
+                .map(Ok)
+        })
         .collect();
     let missing: Vec<usize> = (0..owns.len()).filter(|&i| owns[i].is_none()).collect();
     if !missing.is_empty() {
@@ -780,6 +786,7 @@ backend = "core:rust"
             tools,
             rust_components: Vec::new(),
             rust_targets: Vec::new(),
+            renew: false,
         }
     }
 
@@ -951,6 +958,28 @@ backend = "core:rust"
         let fake = Fake::new(OWN);
         install(&job(vec![jq()]), &store, &fake, "linux-x64").await;
         assert!(fake.ran().is_empty(), "{:?}", fake.ran());
+    }
+
+    #[tokio::test]
+    async fn a_renewal_locks_upstream_again_a_kept_lock_that_still_holds() {
+        let store = store();
+        install(&job(vec![jq()]), &store, &Fake::new(OWN), "linux-x64").await;
+        let age = tool_store::LOCK_TTL - Duration::from_secs(3600);
+        age_lock(&store, &jq(), age);
+        let fake = Fake::new(OWN);
+        let renew = InstallJob {
+            renew: true,
+            ..job(vec![jq()])
+        };
+        let out = install(&renew, &store, &fake, "linux-x64").await;
+        assert_eq!(out[0].result, ToolResult::InStore);
+        assert_eq!(fake.ran(), ["mise lock --platform linux-x64"]);
+        let (locked_at, _) =
+            tool_store::kept_lock_of_any_age(&store.installs, &jq().entry, "linux-x64").unwrap();
+        assert!(
+            SystemTime::now().duration_since(locked_at).unwrap() < Duration::from_secs(60),
+            "the kept lock is fresh again"
+        );
     }
 
     #[tokio::test]

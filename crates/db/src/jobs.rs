@@ -33,10 +33,12 @@ pub enum Job {
     WorkPoll,
     /// Following what moved under undecided proposals (`proposals::follow_undecided`), for the same reason.
     UndecidedProposals,
+    /// Renewing the tool store's kept locks before they age (`tool_store::renew`), one installer run at a time.
+    ToolLocks,
 }
 
 impl Job {
-    pub const ALL: [Job; 11] = [
+    pub const ALL: [Job; 12] = [
         Job::Listener,
         Job::Leftovers,
         Job::Room,
@@ -48,6 +50,7 @@ impl Job {
         Job::GithubTokens,
         Job::WorkPoll,
         Job::UndecidedProposals,
+        Job::ToolLocks,
     ];
 
     /// The job's name in `job_leases`.
@@ -64,6 +67,7 @@ impl Job {
             Job::GithubTokens => "github_tokens",
             Job::WorkPoll => "work_poll",
             Job::UndecidedProposals => "undecided_proposals",
+            Job::ToolLocks => "tool_locks",
         }
     }
 }
