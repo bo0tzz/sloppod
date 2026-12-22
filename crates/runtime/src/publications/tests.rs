@@ -190,6 +190,7 @@ impl Setup {
                 name,
                 Some("sloppod.example"),
                 Some("http://sloppod.example"),
+                Some("https://sloppod.example"),
             )
             .await;
         let status = response.status();
@@ -1012,7 +1013,7 @@ async fn policy(
 ) -> String {
     let origin = host.map(|h| format!("http://{h}"));
     let response = publications
-        .serve(token, name, host, origin.as_deref())
+        .serve(token, name, host, origin.as_deref(), None)
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     response.headers()[header::CONTENT_SECURITY_POLICY]
@@ -1292,4 +1293,65 @@ fn the_rate_limiter_is_bounded() {
     let later = start + RATE_WINDOW;
     assert!(rates.allow("c", later));
     assert_eq!(rates.clients.len(), 1);
+}
+
+/// A page names its preview image as a path in its own site; served, the page's `og:image` is an absolute URL under its
+/// link, which an unfurler fetches and gets the image from. The snapshot keeps the bytes as approved.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_page_s_preview_image_is_at_an_absolute_url_under_its_link(pool: PgPool) {
+    let s = setup(pool, 1 << 20).await;
+    s.pods
+        .write("card/preview.png", b"\x89PNG\r\n\x1a\npreview", 1);
+    let page = br#"<html><head><title>Report</title>
+<meta property="og:title" content="Report">
+<meta property="og:image" content="preview.png">
+<meta name="twitter:card" content="summary_large_image">
+</head><body>hi</body></html>"#;
+    let shown = s.show("card/index.html", page, 1).await;
+    let payload = s.payload_of(shown, true).await.unwrap();
+    s.approve(&payload).await;
+    let publication = records::live_of_shown(&s.pool, shown)
+        .await
+        .unwrap()
+        .unwrap();
+    let (token, name) = s.link_of(&publication);
+
+    let (status, _, body) = s.get(&token, &name).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = String::from_utf8(body).unwrap();
+    let image = body
+        .split(r#"<meta property="og:image" content=""#)
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap();
+    let prefix = format!("https://sloppod.example/public/{token}/");
+    let path = image.strip_prefix(&prefix).unwrap_or_else(|| panic!("{image}"));
+    let (status, headers, bytes) = s.get(&token, path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+    assert_eq!(bytes, b"\x89PNG\r\n\x1a\npreview");
+
+    // On a publish URL of their own, links point there whichever host the request came on.
+    let elsewhere = s.publications.clone().with_links("https://pub.example/");
+    let response = elsewhere
+        .serve(&token, &name, Some("sloppod.example"), None, Some("http://sloppod.example"))
+        .await;
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(
+        body.contains(&format!(
+            r#"content="https://pub.example/public/{token}/preview.png""#
+        )),
+        "{body}"
+    );
+    // The frozen bytes are what was approved.
+    let frozen = s
+        .blobs
+        .get(&BlobKey::published(publication.snapshot_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&frozen[..], &page[..]);
 }
