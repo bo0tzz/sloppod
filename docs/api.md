@@ -2129,6 +2129,9 @@ Each client address (the last `X-Forwarded-For` entry, else the connection's) ma
 In the UI, a shown file's card has Publish, which asks first and publishes the file as it is now, and, once it's published, Copy public link and Publish again.
 A publish proposal's review shows the snapshot (a raster image inline, other types the pane shows in a frame with an empty `sandbox`, the rest as a download), beside what the link serves now when it updates one, and a first publication offers how long the link lasts.
 Settings lists the live publications, with when each was last opened, to copy or revoke.
+Publishing, from the card or by approving a proposal, puts the public link on the clipboard and says so next to the link, or, if the browser refuses, says that and offers a Copy button; the review stays on the link it published rather than moving on.
+The UI fetches that link with `GET /publications`, since the proposal's result names only the publication.
+Settings → Published files has "Copy the link when I publish", on by default and kept per browser.
 
 ### Waits
 
