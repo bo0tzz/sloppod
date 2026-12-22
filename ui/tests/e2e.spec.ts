@@ -10444,7 +10444,7 @@ test('a credential its provider refused needs the owner on the dashboard, and re
   }
 });
 
-test('a site proposed for publishing is reviewed whole: its page framed with its assets, and every file listed', async ({ page }) => {
+test('a site proposed for publishing is reviewed on the files host: its page with its assets, and every file listed', async ({ page }) => {
   await page.setViewportSize({ width: 1400, height: 900 });
   await createSession(page, 'Publish site: site/index.html');
   const card = page.getByTestId('proposal-card');
@@ -10452,7 +10452,8 @@ test('a site proposed for publishing is reviewed whole: its page framed with its
   await card.getByRole('button', { name: 'Review' }).click();
   const detail = page.getByTestId('proposal-detail');
   const snapshot = detail.getByTestId('proposal-publish-snapshot');
-  await expect(snapshot).toHaveAttribute('src', /\/api\/v1\/publications\/snapshots\/[0-9a-f-]+\/index\.html$/);
+  // Off the UI's origin, on the preview origin's files host, with nothing that runs.
+  await expect(snapshot).toHaveAttribute('src', /^http:\/\/127\.0\.0\.1:\d+\/_sloppod\/auth\?token=/);
   await expect(snapshot).toHaveAttribute('sandbox', 'allow-same-origin');
   // Its relative stylesheet loads from the snapshot.
   const frame = page.frameLocator('[data-testid="proposal-publish-snapshot"]');
@@ -10461,7 +10462,22 @@ test('a site proposed for publishing is reviewed whole: its page framed with its
   await expect(files).toHaveCount(2);
   await expect(files.nth(0)).toContainText('index.html');
   await expect(files.nth(1)).toContainText('style.css');
+  // Each file opens in the frame.
+  await files.nth(1).getByRole('button').click();
+  await expect(frame.locator('body')).toContainText('#styled');
 });
+
+test('without previews a site under review frames only its page, fully sandboxed on the UI origin', async ({ page }) => {
+  await previewsOff(page, async () => {
+    await createSession(page, 'Publish site: site/index.html');
+    await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
+    const snapshot = page.getByTestId('proposal-detail').getByTestId('proposal-publish-snapshot');
+    await expect(snapshot).toHaveAttribute('src', /^\/api\/v1\/publications\/snapshots\/[0-9a-f-]+$/);
+    await expect(snapshot).toHaveAttribute('sandbox', '');
+    await expect(page.getByTestId('proposal-publish-files').getByRole('button')).toHaveCount(0);
+  });
+});
+
 
 test('any credential takes a new secret in place, and a ChatGPT login for another account only once the owner confirms', async ({ page }) => {
   const auth = (account: string) => JSON.stringify({ tokens: { access_token: 'a', refresh_token: 'r', account_id: account } });

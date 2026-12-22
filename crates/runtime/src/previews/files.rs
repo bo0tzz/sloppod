@@ -2,7 +2,9 @@
 //! the pane and "open in new tab". It serves exactly those files, not their neighbours: a page's relative link to
 //! `style.css` beside it finds nothing. Each comes with its type where a browser shows it (raster images, SVG, HTML,
 //! PDF, text), anything else as an attachment, and always with the preview policy. Reads are `show_user`'s, live while
-//! the pod is up and from the copy while it's down, so a parked session's files still open here.
+//! the pod is up and from the copy while it's down, so a parked session's files still open here. It also serves the
+//! owner the files of the session's publications' snapshots under review (`/published/<snapshot>/<path>`, ADR 34,
+//! 2026-12-22).
 
 use axum::extract::Request;
 use axum::http::{HeaderValue, Method, StatusCode, header};
@@ -17,6 +19,33 @@ use crate::shown::{Serve, respond_with};
 pub async fn serve(previews: &Previews, login: &Login, request: Request) -> Response {
     if !matches!(*request.method(), Method::GET | Method::HEAD) {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    if let Some(rest) = request
+        .uri()
+        .path()
+        .strip_prefix(crate::publications::REVIEW_PREFIX)
+    {
+        let reviewed = crate::publications::review_file(
+            &previews.0.db,
+            previews.0.blobs.as_ref(),
+            &login.owner,
+            login.session_id,
+            &login.ui_origin,
+            rest,
+        )
+        .await;
+        let mut response = match reviewed {
+            Ok(Some(response)) => response,
+            Ok(None) => return not_here(login),
+            Err(e) => {
+                tracing::warn!(session = %login.session_id, error = %e, "reviewing a publication's snapshot");
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        };
+        if request.method() == Method::HEAD {
+            *response.body_mut() = axum::body::Body::empty();
+        }
+        return response;
     }
     let Some((id, name)) = named(request.uri().path()) else {
         return not_here(login);

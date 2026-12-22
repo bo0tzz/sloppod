@@ -1239,7 +1239,7 @@ pub mod link {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Listing {
         pub files: Vec<ListedFile>,
-        /// It had more files than the supervisor lists ([`LISTING_MAX`]).
+        /// It had more files than the supervisor lists ([`LISTING_MAX`]), or directories more than 16 deep.
         #[serde(default)]
         pub truncated: bool,
     }

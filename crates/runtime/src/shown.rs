@@ -588,12 +588,23 @@ impl Shown {
             }
         };
         let listing = self.pods.list(session, dir).await.map_err(unread)?;
+        // The page is one of the regular files listed, not a symlink to one elsewhere.
+        if !listing.truncated && !listing.files.iter().any(|f| f.path == entry_name) {
+            return Err(format!(
+                "{entry} isn't a regular file in its directory (a symlink, say), so it can't be a site's page"
+            ));
+        }
         let files: Vec<_> = listing
             .files
             .into_iter()
             .filter(|f| f.path != entry_name)
             .collect();
-        let too_many = || format!("a site has at most {} files", max_files + 1);
+        let too_many = || {
+            format!(
+                "a site has at most {} files, in directories at most 16 deep",
+                max_files + 1
+            )
+        };
         if listing.truncated || files.len() > max_files {
             return Err(too_many());
         }

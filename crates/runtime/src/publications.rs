@@ -49,12 +49,9 @@ pub const CSP: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inli
 /// A site's files' policy (ADR 34, 2026-12-22): as [`CSP`], and images, styles, fonts and media from their own origin.
 pub const SITE_CSP: &str = "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; \
     media-src 'self'; sandbox";
-/// A site's files' policy for its owner's review: framed with `sandbox="allow-same-origin"`, so its assets load with the
-/// owner's login, and kept from scripts, forms and other origins by the policy.
-pub const REVIEW_CSP: &str = "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; \
-    media-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
-/// The most files a site has besides its entry page.
-pub const SITE_FILES: usize = 199;
+/// The most files a site has besides its entry page: a cold load of the whole site stays within one window's [`RATE`].
+pub const SITE_FILES: usize = 99;
+const _: () = assert!(SITE_FILES as u32 + 1 < RATE);
 /// How long a snapshot nothing names yet is kept: it's recorded just before the proposal that names it.
 const SNAPSHOT_GRACE: chrono::Duration = chrono::Duration::hours(1);
 /// Requests a client address may make of public links in a window, on each replica.
@@ -731,54 +728,84 @@ pub async fn publish_api(
     )))
 }
 
-/// `GET /api/v1/publications/snapshots/{id}`: a snapshot's entry page, for its owner to review before it's published.
+/// `GET /api/v1/publications/snapshots/{id}`: a snapshot's entry page, for its owner to review before it's published,
+/// under [`CSP`] whatever it is: a site's other files are reviewed on the session's files host ([`review_file`]).
 pub async fn snapshot_api(
-    state: State<AppState>,
-    user: User,
-    Path(id): Path<Uuid>,
-) -> Result<Response, ApiError> {
-    snapshot_file(state, user, id, None).await
-}
-
-/// `GET /api/v1/publications/snapshots/{id}/{*path}`: a snapshot's file at `path`, for its owner to review: a site's
-/// files there, so the entry page's relative links resolve within the snapshot.
-pub async fn snapshot_path_api(
-    state: State<AppState>,
-    user: User,
-    Path((id, path)): Path<(Uuid, String)>,
-) -> Result<Response, ApiError> {
-    snapshot_file(state, user, id, Some(path)).await
-}
-
-async fn snapshot_file(
     State(state): State<AppState>,
     User(user): User,
-    id: Uuid,
-    path: Option<String>,
+    Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
     let snapshot = records::snapshot(&state.db, id)
         .await?
         .filter(|s| s.owner == user)
         .ok_or_else(|| ApiError::not_found("no such snapshot"))?;
-    let served = Publications::of(&state)
-        .file(
-            &Served {
-                snapshot: snapshot.id,
-                name: &snapshot.name,
-                content_type: &snapshot.content_type,
-                site: snapshot.site,
-            },
-            path.as_deref().unwrap_or(&snapshot.name),
-        )
-        .await
-        .map_err(ApiError::internal)?
-        .ok_or_else(|| ApiError::not_found("no such file in the snapshot"))?;
-    let csp = if snapshot.site { REVIEW_CSP } else { CSP };
-    let mut response = respond(&served.0, &served.1, served.2.into(), csp);
+    let (name, content_type, bytes) = snapshot_file(
+        &state.db,
+        state.blobs.as_ref(),
+        &Served::of_snapshot(&snapshot),
+        &snapshot.name,
+    )
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(|| ApiError::not_found("no such snapshot"))?;
+    let mut response = respond(&name, &content_type, bytes.into(), CSP);
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
+}
+
+/// Where a session's snapshots are reviewed on its files host (ADR 34, 2026-12-22): `/published/<snapshot>/<path>`.
+pub const REVIEW_PREFIX: &str = "/published/";
+
+/// The policy a site's file is reviewed with on the files host: its own images, styles, fonts and media, and nothing
+/// that runs or sends. It's framed same-origin with the files host, which holds no credential of the UI's.
+pub fn review_policy(ui_origin: &str) -> String {
+    format!(
+        "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; \
+         media-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors {ui_origin}"
+    )
+}
+
+/// `GET /published/<snapshot>/<path>` on a session's files host: a file of one of that session's snapshots, for the
+/// owner whose login it is, under [`review_policy`]. `None` for a path it doesn't name, or a snapshot that isn't the
+/// login's session's and owner's.
+pub async fn review_file(
+    db: &PgPool,
+    blobs: &dyn BlobStore,
+    owner: &str,
+    session: Uuid,
+    ui_origin: &str,
+    rest: &str,
+) -> anyhow::Result<Option<Response>> {
+    let Some((id, path)) = rest.split_once('/') else {
+        return Ok(None);
+    };
+    let Ok(id) = id.parse::<Uuid>() else {
+        return Ok(None);
+    };
+    let Some(snapshot) = records::snapshot(db, id)
+        .await?
+        .filter(|s| s.owner == owner && s.session_id == session)
+    else {
+        return Ok(None);
+    };
+    let path = percent_encoding::percent_decode_str(path).decode_utf8()?;
+    let Some((name, content_type, bytes)) =
+        snapshot_file(db, blobs, &Served::of_snapshot(&snapshot), &path).await?
+    else {
+        return Ok(None);
+    };
+    let mut response = respond(
+        &name,
+        &content_type,
+        bytes.into(),
+        &review_policy(ui_origin),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(Some(response))
 }
 
 /// What a snapshot's files are found by.
@@ -787,6 +814,17 @@ struct Served<'a> {
     name: &'a str,
     content_type: &'a str,
     site: bool,
+}
+
+impl<'a> Served<'a> {
+    fn of_snapshot(snapshot: &'a Snapshot) -> Self {
+        Self {
+            snapshot: snapshot.id,
+            name: &snapshot.name,
+            content_type: &snapshot.content_type,
+            site: snapshot.site,
+        }
+    }
 }
 
 /// One of a snapshot's files, as its review lists them.
@@ -817,46 +855,46 @@ impl Publications {
         }));
         Ok(files)
     }
+}
 
-    /// The file at `path` in a snapshot: its entry page by its name, else one of a site's other files, matched exactly
-    /// against the paths recorded; an empty path, or one ending in `/`, is the `index.html` there. Its name, type and
-    /// bytes, or `None` when it has no such file.
-    async fn file(
-        &self,
-        served: &Served<'_>,
-        path: &str,
-    ) -> anyhow::Result<Option<(String, String, Vec<u8>)>> {
-        let path = match path.is_empty() || path.ends_with('/') {
-            true => format!("{path}index.html"),
-            false => path.to_owned(),
-        };
-        let (key, content_type) = if path == served.name {
-            (
-                BlobKey::published(served.snapshot),
-                served.content_type.to_owned(),
-            )
-        } else if served.site {
-            match records::snapshot_file(&self.db, served.snapshot, &path).await? {
-                Some(file) => (
-                    BlobKey::published_file(served.snapshot, file.n),
-                    file.content_type,
-                ),
-                None => return Ok(None),
-            }
-        } else {
-            return Ok(None);
-        };
-        let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
-        Ok(self
-            .blobs
-            .get(&key)
-            .await?
-            .map(|bytes| (name, content_type, bytes.to_vec())))
-    }
+/// The file at `path` in a snapshot: its entry page by its name, else one of a site's other files, matched exactly
+/// against the paths recorded; an empty path, or one ending in `/`, is the `index.html` there. Its name, type and
+/// bytes, or `None` when it has no such file.
+async fn snapshot_file(
+    db: &PgPool,
+    blobs: &dyn BlobStore,
+    served: &Served<'_>,
+    path: &str,
+) -> anyhow::Result<Option<(String, String, Vec<u8>)>> {
+    let path = match path.is_empty() || path.ends_with('/') {
+        true => format!("{path}index.html"),
+        false => path.to_owned(),
+    };
+    let (key, content_type) = if path == served.name {
+        (
+            BlobKey::published(served.snapshot),
+            served.content_type.to_owned(),
+        )
+    } else if served.site {
+        match records::snapshot_file(db, served.snapshot, &path).await? {
+            Some(file) => (
+                BlobKey::published_file(served.snapshot, file.n),
+                file.content_type,
+            ),
+            None => return Ok(None),
+        }
+    } else {
+        return Ok(None);
+    };
+    let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+    Ok(blobs
+        .get(&key)
+        .await?
+        .map(|bytes| (name, content_type, bytes.to_vec())))
 }
 
 /// A published file's response: its type where a browser shows it, else an attachment, under `csp`.
-fn respond(name: &str, content_type: &str, body: Body, csp: &'static str) -> Response {
+fn respond(name: &str, content_type: &str, body: Body, csp: &str) -> Response {
     let (content_type, disposition) = match crate::shown::pane_type(content_type) {
         Some(ty) => (ty.to_owned(), "inline".to_owned()),
         None => (
@@ -873,10 +911,7 @@ fn respond(name: &str, content_type: &str, body: Body, csp: &'static str) -> Res
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(csp),
-    );
+    headers.insert(header::CONTENT_SECURITY_POLICY, value(csp));
     headers.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
@@ -963,7 +998,14 @@ impl Publications {
             content_type: &publication.content_type,
             site: publication.site,
         };
-        let (name, content_type, bytes) = match self.file(&served, path).await {
+        let (name, content_type, bytes) = match snapshot_file(
+            &self.db,
+            self.blobs.as_ref(),
+            &served,
+            path,
+        )
+        .await
+        {
             Ok(Some(file)) => file,
             Ok(None) => return not_found(),
             Err(e) => {

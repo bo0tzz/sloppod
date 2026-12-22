@@ -2881,17 +2881,6 @@ async function handleApi(req, res, url) {
       const list = [...publications.values()].sort((a, b) => b.created_at.localeCompare(a.created_at));
       return json(res, 200, list.map((p) => publicPublication(p.revoked_at ? { ...p, url: '' } : p)));
     }
-    if (parts.length >= 4 && parts[1] === 'snapshots' && method === 'GET') {
-      // A site's file by its path, without `sandbox` so the review's same-origin frame loads its assets.
-      const file = snapshots.get(parts[2])?.files?.[parts.slice(3).map(decodeURIComponent).join('/')];
-      if (!file) return json(res, 404, { error: { code: 'not_found', message: 'no such file in the snapshot' } });
-      res.writeHead(200, {
-        'content-type': file.type,
-        'x-content-type-options': 'nosniff',
-        'content-security-policy': "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; form-action 'none'; base-uri 'none'",
-      });
-      return res.end(file.bytes);
-    }
     if (parts.length === 3 && parts[1] === 'snapshots' && method === 'GET') {
       const snapshot = snapshots.get(parts[2]);
       if (!snapshot) return json(res, 404, { error: { code: 'not_found', message: 'no such snapshot' } });
@@ -5115,7 +5104,7 @@ server.on('upgrade', (req, socket, head) => {
 
 if (!args['no-seed']) await seed();
 /** The stand-in preview origin (`mock/previews.mjs`): another origin, as the preview domain's hosts are. */
-const previewOrigin = await startPreviewHost({ files: shownFiles, bytes: shownBytes, deleted: shownDeleted });
+const previewOrigin = await startPreviewHost({ files: shownFiles, bytes: shownBytes, deleted: shownDeleted, snapshots });
 server.listen(Number(args.port), () => {
   // The port it got, which `--port 0` leaves to the system: the end-to-end tests read it from this line.
   console.log(`mock sloppod runtime on http://localhost:${server.address().port}${args.static ? ` serving ${args.static}` : ''}`);

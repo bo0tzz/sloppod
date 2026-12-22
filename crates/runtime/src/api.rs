@@ -78,10 +78,6 @@ pub fn routes() -> Router<AppState> {
             "/publications/snapshots/{id}",
             get(crate::publications::snapshot_api),
         )
-        .route(
-            "/publications/snapshots/{id}/{*path}",
-            get(crate::publications::snapshot_path_api),
-        )
         .route("/sessions/{id}/waits", get(crate::waits::list_api))
         .route("/sessions/{id}/waits/{wait}", delete(crate::waits::end_api))
         .route(

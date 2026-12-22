@@ -39,7 +39,8 @@
   import { readStored, writeStored } from '#lib/storage.ts';
   import { workHref, workTitle } from '#lib/work-refs.svelte.ts';
   import { absoluteTime, bytes } from '#lib/format.ts';
-  import { INLINE_TYPES, snapshotFileUrl, snapshotUrl } from '#lib/shown.ts';
+  import { INLINE_TYPES, snapshotUrl } from '#lib/shown.ts';
+  import SiteReview from './SiteReview.svelte';
   import {
     actingAs,
     planChanges,
@@ -633,7 +634,12 @@
                 <div class="flex flex-col gap-1">
                   <Text size="small" fontWeight="semi-bold">Published now</Text>
                   {#if detail.previous_site}
-                    {@render siteView(detail.previous_snapshot, detail.previous_name ?? publishing.name, 'proposal-publish-previous')}
+                    <SiteReview
+                      sessionId={shown.session_id}
+                      snapshot={detail.previous_snapshot}
+                      entry={detail.previous_name ?? publishing.name}
+                      testid="proposal-publish-previous"
+                    />
                   {:else}
                     {@render snapshotView(detail.previous_snapshot, publishing.content_type, 'proposal-publish-previous')}
                   {/if}
@@ -642,25 +648,18 @@
               <div class="flex flex-col gap-1">
                 {#if detail?.previous_snapshot}<Text size="small" fontWeight="semi-bold">Proposed</Text>{/if}
                 {#if publishing.site}
-                  {@render siteView(publishing.snapshot, publishing.name, 'proposal-publish-snapshot')}
+                  <SiteReview
+                    sessionId={shown.session_id}
+                    snapshot={publishing.snapshot}
+                    entry={publishing.name}
+                    files={detail?.files}
+                    testid="proposal-publish-snapshot"
+                  />
                 {:else}
                   {@render snapshotView(publishing.snapshot, publishing.content_type, 'proposal-publish-snapshot')}
                 {/if}
               </div>
             </div>
-            {#if publishing.site && detail?.files}
-              <div class="flex flex-col gap-1">
-                <Text size="small" fontWeight="semi-bold">Every file it publishes</Text>
-                <ul class="border-light-200 divide-light-200 max-h-64 divide-y overflow-y-auto rounded-xl border text-sm" data-testid="proposal-publish-files">
-                  {#each detail.files as file (file.path)}
-                    <li class="flex gap-3 px-3 py-1">
-                      <a class="text-primary min-w-0 grow truncate font-mono" href={snapshotFileUrl(publishing.snapshot, file.path)} target="_blank" rel="noreferrer noopener">{file.path}</a>
-                      <span class="text-muted">{bytes(file.size)}</span>
-                    </li>
-                  {/each}
-                </ul>
-              </div>
-            {/if}
             {#if pending && !publishing.update}
               <label class="flex items-center gap-2 text-sm">
                 The link lasts
@@ -804,19 +803,6 @@
     </div>
   </ModalFooter>
 </Dialog>
-
-{#snippet siteView(snapshot: string, entry: string, testid: string)}
-  <!-- A site's entry page, its assets loaded from the snapshot with the owner's login: same-origin, but with no scripts, forms,
-       popups or navigation of the UI (ADR 34, 2026-12-22). -->
-  <iframe
-    src={snapshotFileUrl(snapshot, entry)}
-    title="The snapshot"
-    sandbox="allow-same-origin"
-    referrerpolicy="no-referrer"
-    class="border-light-200 h-96 w-full rounded-lg border bg-white"
-    data-testid={testid}
-  ></iframe>
-{/snippet}
 
 {#snippet snapshotView(snapshot: string, type: string, testid: string)}
   {#if INLINE_TYPES.includes(type)}

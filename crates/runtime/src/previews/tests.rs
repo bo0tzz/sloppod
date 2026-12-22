@@ -164,6 +164,7 @@ struct Setup {
     pods: Arc<FakePods>,
     files: Arc<FakeFiles>,
     shown: crate::shown::Shown,
+    blobs: Arc<sloppod_contracts::blob::Memory>,
     previews: Previews,
     addr: SocketAddr,
     session: Uuid,
@@ -179,13 +180,16 @@ async fn setup(pool: PgPool) -> Setup {
         woken: Mutex::default(),
     });
     let files = Arc::new(FakeFiles::default());
-    let shown = crate::shown::Shown::new(
+    let blobs = Arc::new(sloppod_contracts::blob::Memory::default());
+    let shown = crate::shown::Shown::new(pool.clone(), blobs.clone(), files.clone());
+    let previews = Previews::new(
+        DOMAIN.into(),
         pool.clone(),
-        Arc::new(sloppod_contracts::blob::Memory::default()),
-        files.clone(),
-    );
-    let previews = Previews::new(DOMAIN.into(), pool.clone(), pods.clone(), shown.clone())
-        .rechecking(Duration::from_millis(100));
+        pods.clone(),
+        shown.clone(),
+        blobs.clone(),
+    )
+    .rechecking(Duration::from_millis(100));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = previews.clone().router();
@@ -195,6 +199,7 @@ async fn setup(pool: PgPool) -> Setup {
         pool,
         pods,
         files,
+        blobs,
         shown,
         previews,
         addr,
@@ -825,6 +830,7 @@ async fn a_port_nothing_listens_on_gets_its_own_page(pool: PgPool) {
         s.pool.clone(),
         s.pods.clone(),
         s.shown.clone(),
+        s.blobs.clone(),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     s.addr = listener.local_addr().unwrap();
@@ -1129,4 +1135,97 @@ async fn a_parked_sessions_files_are_served_from_their_copies(pool: PgPool) {
     assert_eq!(page.status(), StatusCode::OK);
     assert!(page.headers().contains_key(crate::shown::COPY_HEADER));
     assert_eq!(page.text().await.unwrap(), "<p>kept</p>");
+}
+
+/// A publication's snapshot is reviewed on its session's files host, away from the UI's origin: a site's page and its
+/// assets at their paths, with no scripts; another session's snapshot, or a path it doesn't have, isn't there.
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn the_files_host_serves_a_snapshot_for_review(pool: PgPool) {
+    use sloppod_contracts::blob::{BlobKey, BlobStore};
+    use sloppod_db::publications as records;
+    let s = setup(pool).await;
+    let shown = s
+        .show("site/index.html", b"<link rel=stylesheet href=style.css>")
+        .await;
+    let snapshot = |session| records::Snapshot {
+        id: Uuid::now_v7(),
+        owner: "dev".into(),
+        session_id: session,
+        shown_id: shown,
+        name: "index.html".into(),
+        content_type: "text/html".into(),
+        size: 40,
+        created_at: chrono::Utc::now(),
+        site: true,
+        files: 2,
+    };
+    let ours = snapshot(s.session);
+    records::add_snapshot(&s.pool, &ours).await.unwrap();
+    records::add_snapshot_files(
+        &s.pool,
+        &[records::SnapshotFile {
+            snapshot_id: ours.id,
+            n: 1,
+            path: "css/style.css".into(),
+            content_type: "text/css".into(),
+            size: 4,
+        }],
+    )
+    .await
+    .unwrap();
+    s.blobs
+        .put(&BlobKey::published(ours.id), b"<p>".to_vec())
+        .await
+        .unwrap();
+    s.blobs
+        .put(&BlobKey::published_file(ours.id, 1), b"p {}".to_vec())
+        .await
+        .unwrap();
+    let other_session = sloppod_db::test_util::session(&s.pool, "dev").await;
+    let theirs = snapshot(other_session);
+    records::add_snapshot(&s.pool, &theirs).await.unwrap();
+    s.blobs
+        .put(&BlobKey::published(theirs.id), b"<p>".to_vec())
+        .await
+        .unwrap();
+    let host = files_host(DOMAIN, s.session);
+    let cookie = s.login(&host).await;
+
+    let page = s
+        .get(
+            &host,
+            &format!("/published/{}/index.html", ours.id),
+            &cookie,
+        )
+        .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let policy = page.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(policy, crate::publications::review_policy(UI));
+    assert!(!policy.contains("script"), "{policy}");
+    assert_eq!(page.text().await.unwrap(), "<p>");
+    let style = s
+        .get(
+            &host,
+            &format!("/published/{}/css/style.css", ours.id),
+            &cookie,
+        )
+        .await;
+    assert_eq!(style.status(), StatusCode::OK);
+    assert_eq!(style.headers()[header::CONTENT_TYPE], "text/css");
+
+    for path in [
+        format!("/published/{}/index.html", theirs.id),
+        format!("/published/{}/../index.html", ours.id),
+        format!("/published/{}/nope.css", ours.id),
+        "/published/not-an-id/index.html".to_owned(),
+    ] {
+        assert_eq!(
+            s.get(&host, &path, &cookie).await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
 }

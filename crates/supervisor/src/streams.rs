@@ -142,17 +142,22 @@ fn list_dir(workdir: &Path, request: &ListingRequest) -> Result<Listing, String>
         Mode::empty(),
     )
     .map_err(|e| format!("opening the workspace: {e}"))?;
+    // No symlink anywhere on its path, so the directory listed is the one its path names: the runtime's checks of
+    // which directories can't be a site's compare that path.
     let dir = rustix::fs::openat2(
         &root,
         path.as_str(),
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
-        ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
+        ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS | ResolveFlags::NO_SYMLINKS,
     )
     .map_err(|e| match e {
         Errno::NOENT => format!("{shown} doesn't exist"),
         Errno::NOTDIR => format!("{shown} isn't a directory"),
-        Errno::XDEV | Errno::LOOP => format!("{shown} leads outside the workspace"),
+        Errno::LOOP => {
+            format!("{shown} goes through a symlink; name the site's directory by its real path")
+        }
+        Errno::XDEV => format!("{shown} leads outside the workspace"),
         Errno::ACCESS | Errno::PERM => format!("{shown} can't be read"),
         Errno::NOSYS => "the session's pod can't open files safely (no openat2)".to_owned(),
         e => format!("opening {shown}: {e}"),
@@ -195,7 +200,11 @@ fn walk(
                     size: stat.st_size as u64,
                 });
             }
-            FileType::Directory if depth < LISTING_DEPTH => {
+            FileType::Directory if depth >= LISTING_DEPTH => {
+                listing.truncated = true;
+                return Ok(());
+            }
+            FileType::Directory => {
                 let sub = rustix::fs::openat(
                     dir,
                     name,
@@ -576,14 +585,27 @@ mod tests {
         assert!(!listing.truncated);
 
         symlink(outside.path(), dir.path().join("repo/out")).unwrap();
+        symlink("site", dir.path().join("repo/alias")).unwrap();
         for (path, why) in [
             ("../x", "dot segment"),
-            ("repo/out", "outside the workspace"),
+            ("repo/out", "goes through a symlink"),
+            ("repo/alias", "goes through a symlink"),
+            ("repo/alias/img", "goes through a symlink"),
             ("repo/site/index.html", "isn't a directory"),
             ("repo/gone", "doesn't exist"),
         ] {
             let e = list_dir(dir.path(), &request(path)).unwrap_err();
             assert!(e.contains(why), "{path}: {e}");
         }
+
+        // A tree deeper than a listing goes is incomplete, not listed short.
+        let deep = (0..=LISTING_DEPTH).fold(site.clone(), |dir, n| dir.join(format!("d{n}")));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("far.txt"), b"far").unwrap();
+        assert!(
+            list_dir(dir.path(), &request("repo/site"))
+                .unwrap()
+                .truncated
+        );
     }
 }

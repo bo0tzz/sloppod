@@ -1981,6 +1981,7 @@ Both routes are the owner's only (`404` for anyone else, and for a session that'
 
 With previews on, the session's files host, `https://<first 12 hex digits of the session id>-files.<domain>/<shown id>/<file name>`, serves each shown file for the pane, behind the same login as a port (`POST /sessions/{id}/previews` with `{files: true, path: "/<shown id>/<file name>"}`; a port's login doesn't open it).
 It serves exactly the shown files: the name must be the file's own (percent-encoded), so a page's relative link to a file beside it is `404`.
+It also serves the owner the files of the session's publications' snapshots under review, at `/published/<snapshot id>/<path>` (Published files below).
 Raster images, SVG, HTML, CSS, PDF and JSON go with their own type, other text as `text/plain; charset=utf-8`, anything else as `application/octet-stream` with `attachment`; all with the preview `Content-Security-Policy`, `nosniff`, `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
 Reads are the same live-but-cached reads as above, so a parked session's files still open there from their copies (with `sloppod-copy-read-at`); a retracted file is `410`.
 Only `GET` and `HEAD`.
@@ -2008,7 +2009,7 @@ Each publication is the owner's decision on exactly the bytes that go out.
 The agent proposes one with `propose_publish {shown}`, the shown id of a file it showed, or shows and proposes at once with `show_user {path, publish: true}` (a port can't be published).
 `propose_publish {shown, site: true}` publishes a small site (ADR 34, its 2026-12-22 note): the shown file, its entry page, together with every regular file under its directory, recursively, without following symlinks and leaving out anything whose name starts with `.`.
 The supervisor lists the directory (a pod from before 2026-12-22 can't, and says so), and the runtime reads each file live, as `show_user` does.
-A site has at most 200 files and 25 MB in all, and its directory can't be the workspace's root or the session's working directory.
+A site has at most 100 files, in directories at most 16 deep, and 25 MB in all; its directory can't be the workspace's root or the session's working directory, nor be named through a symlink, and the entry page has to be one of its regular files.
 Without `site`, a file published as a site is published as one again, and any other as a single file.
 The entry page is stored as `published/<snapshot id>` and each other file as `published/<snapshot id>/<n>`; publishing again replaces the whole set.
 The runtime reads the file once, as `show_user` does (live while the pod is up, its copy while it's down; never one over 25 MB), and freezes it as a snapshot in the blob store (`published/<snapshot id>`).
@@ -2028,7 +2029,6 @@ GET    /api/v1/publications -> Publication[]  the owner's publications, live one
 DELETE /api/v1/publications/{id} -> 204  revokes it for good and deletes its snapshot
 POST   /api/v1/sessions/{id}/shown/{shown}/publish {expires_at?, site?} -> Publication  the owner publishes a shown file (or its site) as it is now, with no proposal
 GET    /api/v1/publications/snapshots/{id} -> the entry page's bytes  for its owner, to review a proposal
-GET    /api/v1/publications/snapshots/{id}/{*path} -> the file's bytes  a site's file at its path, for its owner
 GET    /public/{token}/{*path} -> the file's bytes  without a user; HEAD too
 GET    /public/{token}/ -> the index.html  a site's, without a user; HEAD too
 ```
@@ -2056,13 +2056,16 @@ An unknown, revoked or expired link, a path the snapshot doesn't have (`..` amon
 Raster images, SVG, HTML, CSS, PDF and JSON go with their own type, other text as `text/plain; charset=utf-8`, anything else as `application/octet-stream` with `attachment`.
 Every response carries `Content-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox`, `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`, `X-Content-Type-Options: nosniff` and `Cache-Control: private, max-age=300`.
 A site's files carry `default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; sandbox` instead, so a page loads its images, stylesheets, fonts and media from its own origin and still runs no script.
-The snapshot routes carry the same, with `Cache-Control: no-store`, except that a site's files there carry `default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'`, without `sandbox`, so the review's frame (`sandbox="allow-same-origin"`) loads their assets with the owner's login.
+The snapshot route carries `CSP`, the single file's policy, whatever the snapshot is, with `Cache-Control: no-store`.
+With previews on, a site's files are reviewed on the session's files host instead (Shown files above), at `/published/<snapshot id>/<path>`, for the owner and the session the snapshot is of, with `default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors <the UI's origin>` and `Cache-Control: no-store`; anything else there is the files host's plain `404`.
+Each request is answered from the snapshot the link serves when it comes, so a page loaded just before an update can get the next version's assets until it's reloaded.
 Each client address (the last `X-Forwarded-For` entry, else the connection's) may make 120 requests a minute of each replica, and gets `429` past that.
 `last_served_at` is when the link was last served, to the minute.
 
 In the UI, a shown file's card has Publish, which asks first and publishes the file as it is now, and, once it's published, Copy public link and Publish again.
 A publish proposal's review shows the snapshot (a raster image inline, other types the pane shows in a frame with an empty `sandbox`, the rest as a download), beside what the link serves now when it updates one, and a first publication offers how long the link lasts.
-For a site it frames the entry page from the snapshot, so its assets resolve there, and lists every file with its size, each opening from the snapshot.
+For a site it mints a files host login (`{files: true, path: "/published/<snapshot>/<entry>"}`) and frames the entry page there with `sandbox="allow-same-origin"`, so its assets load, and lists every file with its size, each opening in that frame with a login of its own.
+Without a preview domain it frames only the entry page, from the snapshot route with an empty `sandbox`, and lists the files.
 Settings lists the live publications, with when each was last opened and how many files a site has, to copy or revoke.
 
 ### Waits
