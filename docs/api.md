@@ -179,7 +179,7 @@ type NewSession = {
   repo?: string | null;  // "owner/name"; derived from the prompt when absent; null for none (e.g. a suggested one the user cleared)
   title?: string;        // kept as given; without one, the agent names the session (`name_session`, below)
   agent?: string;        // the agent to run: "claude-code" (the default) or "codex"
-  capabilities?: string[]; // what it starts with, from "github", "packages", "history", "subsessions", "web:read" and, with a ChatGPT login, "codex"; all but "subsessions", "web:read" and "codex" when absent (ADR 2, 2026-12-14). Model access (the agent's own: "codex" for Codex) and "docs" always come, memory with the user's memini, and "github" with a repository. 400 for anything else
+  capabilities?: string[]; // what it starts with, from "github", "packages", "history", "subsessions", "web:read" and, with a ChatGPT login, "codex"; all but "subsessions" and "codex" when absent (ADR 2, 2026-12-14 and 2026-12-22). Model access (the agent's own: "codex" for Codex) and "docs" always come, memory with the user's memini, and "github" with a repository. 400 for anything else
   model?: string;        // instead of the user's default model
   grants?: StartingGrant[]; // the starting set as grants, instead of repo and capabilities (400 if both): see below
   work_item?: string;    // one of the user's work items (ADR 30) the session is for; needs grants (400 without). 400 if it isn't theirs, 409 unless it's open. A `work` grant of its graph is added at "track" if grants has none, and the session is linked to it ("completes") as it's created, which makes it active, so it's claimed before the agent is up
@@ -197,7 +197,7 @@ type StartingGrant = {
 type StartingSet = {
   repo: string | null;   // one the message names that the user's GitHub App reaches, as GitHub spells it, or failing that the work item's (below), or none
   repo_from: "message" | "work_item" | null; // which of them named it
-  capabilities: string[]; // all those on by default (not "subsessions", "web:read" or "codex")
+  capabilities: string[]; // all those on by default (not "subsessions" or "codex")
   offered: string[];     // the built-ins the user can choose from
   repos_error?: string;  // why there's no repository: listing the GitHub App's repositories failed (it's left out otherwise); the UI says so, and a first send stops once
 };
@@ -316,7 +316,8 @@ The owner changes a session's grants while it runs ([ADR 2](adr/0002-capabilitie
 A grant that has run out or been revoked stops counting at once, wherever the session's grants are read (the authorizer reads them on every request); egress that depends on grants (direct access to package hosts with `packages`, and to a `host` grant's host) is applied again, and the agent is told what changed.
 A minute's sweep removes grants that have run out and tells their agents.
 `web:read` ([ADR 11](adr/0011-enforcement-at-the-pod-boundary.md), 2026-12-14) lets a session read any public host: `GET` and `HEAD` without a body, no upgrade, to a public address, with the agent's own headers (`Authorization` included) and no credential of sloppod's, over HTTPS through the pod's proxy and over plain HTTP.
-It's offered in the starting set but off unless chosen, granted from the grants list, or asked for with `request_grant`.
+It's on in the starting set unless left out (ADR 2, 2026-12-22), so an autopilot run's sessions have it too, and can be granted from the grants list or asked for with `request_grant`.
+With it, plain HTTP to a direct host (`packages`) goes through its rule too, so only `GET` and `HEAD` reach one on port 80.
 Given without an expiry, it runs out a day after it was last used: it starts with `expires_at` a day on and `idle_for` 86400, and a request it lets through moves `expires_at` a day on again, at most every five minutes.
 An expiry set or cleared by hand (`PATCH`) is fixed, and doesn't move.
 

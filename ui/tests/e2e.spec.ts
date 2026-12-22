@@ -3333,7 +3333,7 @@ test('the new-session page suggests a starting set, and sends the one the user e
   const card = page.getByTestId('starting-card');
   // The empty draft is suggested at once; it says what can be chosen.
   await expect(card).toBeVisible();
-  for (const capability of ['github', 'packages']) {
+  for (const capability of ['github', 'packages', 'web:read']) {
     await expect(card.getByTestId(`capability-${capability}`).getByRole('checkbox')).toBeChecked();
   }
   // Docs come with every session, so there's nothing to choose.
@@ -6188,12 +6188,7 @@ test('grants, narrows, times and revokes the grants of a running session', async
   // One that doesn't run out says so, rather than saying nothing.
   await expect(grants.getByTestId('grant-packages')).toContainText("Doesn't run out");
   await expect(codex).not.toContainText("Doesn't run out");
-  // web:read given without an expiry runs out a day after it was last used (ADR 11), and says so.
-  await add.getByRole('combobox', { name: 'Grant' }).click();
-  await page.getByRole('option', { name: 'web:read' }).click();
-  await add.getByRole('combobox', { name: 'Runs out' }).click();
-  await page.getByRole('option', { name: 'Never' }).click();
-  await add.getByRole('button', { name: 'Grant' }).click();
+  // web:read, on from the start without an expiry, runs out a day after it was last used (ADR 11), and says so.
   const web = grants.getByTestId('grant-web:read');
   await expect(web).toContainText('read only');
   await expect(web).toContainText('unless used');
