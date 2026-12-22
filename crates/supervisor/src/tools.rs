@@ -262,8 +262,7 @@ fn tool_versions(file: &str) -> toml::Table {
     tools
 }
 
-/// How mise is given `outcome`'s tool on the command line: `tool@version`, or the tool alone (the versions its config
-/// names) when the outcome has no version.
+/// How the session is told of `outcome`'s tool: `tool@version`, or the tool alone when the outcome has no version.
 pub fn spec(outcome: &ToolOutcome) -> String {
     match &outcome.version {
         Some(version) => format!("{}@{version}", outcome.tool),
@@ -271,32 +270,84 @@ pub fn spec(outcome: &ToolOutcome) -> String {
     }
 }
 
-/// The tools the store doesn't take by design (`Refusal::Unsupported`: other backends, tool options), which install
-/// into the session's own volume instead, as [`spec`]s, each once. Tools refused for cause aren't among them: most
+/// Whether the store refused a version of `tool` for cause, so mise isn't to install it into the session's volume.
+fn refused_for_cause(tools: &[ToolOutcome], tool: &str) -> bool {
+    tools
+        .iter()
+        .any(|t| t.tool == tool && matches!(t.result, ToolResult::Refused { .. }) && !not_taken(t))
+}
+
+/// Whether `outcome`'s tool installs into the session's own volume: the store doesn't take it by design
+/// (`Refusal::Unsupported`: other backends, tool options), and refused no version of it for cause: most of those
 /// would fail there too, and a broken store should show (ADR 12).
+fn installs_locally(tools: &[ToolOutcome], outcome: &ToolOutcome) -> bool {
+    not_taken(outcome) && !refused_for_cause(tools, &outcome.tool)
+}
+
+/// The tools that install into the session's own volume ([`installs_locally`]), as [`spec`]s, each once.
 pub fn local_installs(tools: &[ToolOutcome]) -> Vec<String> {
     let mut specs = Vec::new();
-    for outcome in tools {
-        if let ToolResult::Refused {
-            reason: Refusal::Unsupported,
-            ..
-        } = outcome.result
-        {
-            let spec = spec(outcome);
-            if !specs.contains(&spec) {
-                specs.push(spec);
-            }
+    for outcome in tools.iter().filter(|t| installs_locally(tools, t)) {
+        let spec = spec(outcome);
+        if !specs.contains(&spec) {
+            specs.push(spec);
         }
     }
     specs
 }
 
+/// What `mise install` is given as `MISE_ENABLE_TOOLS` to install the [`local_installs`] into the session's volume:
+/// the repository's tools but those refused for cause. mise then installs them from the repository's config as it
+/// would without a store: their versions locked (refusing a lock entry the config no longer asks for), lazy tools left
+/// for their first use, and the tools the store served there as their dependencies (a `go:` tool needs go) without
+/// installing them again. `None` when nothing installs locally.
+pub fn local_enabled_tools(tools: &[ToolOutcome]) -> Option<String> {
+    if !tools.iter().any(|t| installs_locally(tools, t)) {
+        return None;
+    }
+    let mut names: Vec<&str> = Vec::new();
+    for outcome in tools {
+        if refused_for_cause(tools, &outcome.tool) {
+            continue;
+        }
+        // mise matches names without a tool's options (`tool[opt=x]`), and splits the list at commas.
+        let name = outcome.tool.split('[').next().unwrap_or_default();
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Some(names.join(","))
+}
+
+/// Gives the session a rustup of its own in its `CARGO_HOME`, a copy of the store's, in place of [`link_rust`]'s link
+/// to it, when the store doesn't take a rust version the repository asks for and mise installs it into the session's
+/// volume: rustup writes next to itself as it installs (its proxies, its self-update), which the read-only store
+/// refuses. A rustup the session has of its own already stays.
+pub fn own_rustup(store: &Path, home: &Path, tools: &[ToolOutcome]) -> anyhow::Result<()> {
+    if !tools
+        .iter()
+        .any(|t| installs_locally(tools, t) && matches!(t.tool.as_str(), "rust" | "core:rust"))
+    {
+        return Ok(());
+    }
+    let store_rustup = store.join(RUSTUP_BIN);
+    let own = cargo_home(home).join("bin").join("rustup");
+    if std::fs::read_link(&own).ok() != Some(store_rustup.clone()) {
+        return Ok(());
+    }
+    let partial = own.with_extension("partial");
+    std::fs::copy(&store_rustup, &partial)
+        .with_context(|| format!("copying {}", store_rustup.display()))?;
+    std::fs::rename(&partial, &own).with_context(|| format!("replacing {}", own.display()))?;
+    Ok(())
+}
+
 /// What the session is told of an answer: nothing when every tool is there, else why each that isn't, isn't.
-/// `local_failures` are the [`local_installs`] that failed, by spec, with why; the others installed.
+/// `local_failure` is why installing the [`local_installs`] into the session's volume failed, if it did.
 pub fn report(
     tools: &[ToolOutcome],
     error: Option<&str>,
-    local_failures: &HashMap<String, String>,
+    local_failure: Option<&str>,
 ) -> Option<String> {
     if let Some(error) = error {
         return Some(format!(
@@ -308,17 +359,19 @@ pub fn report(
         let ToolResult::Refused { reason, detail } = &outcome.result else {
             continue;
         };
-        let spec = spec(outcome);
-        let line = match reason {
-            Refusal::Unsupported => match local_failures.get(&spec) {
-                Some(e) => format!("{spec}: installing it into the session's volume failed: {e}"),
-                None => continue,
-            },
-            _ => format!("{spec}: {} ({detail})", reason_text(*reason)),
-        };
+        if installs_locally(tools, outcome) {
+            continue;
+        }
+        let line = format!("{}: {} ({detail})", spec(outcome), reason_text(*reason));
         if !missing.contains(&line) {
             missing.push(line);
         }
+    }
+    if let Some(e) = local_failure {
+        missing.push(format!(
+            "{}: installing them into the session's volume failed: {e}",
+            local_installs(tools).join(", ")
+        ));
     }
     (!missing.is_empty()).then(|| {
         format!(
@@ -814,8 +867,7 @@ mod tests {
                 result: ToolResult::Installed,
             },
         ];
-        let none = HashMap::new();
-        assert_eq!(report(&tools, None, &none), None);
+        assert_eq!(report(&tools, None, None), None);
 
         let mut refused = tools.clone();
         refused.push(ToolOutcome::refused(
@@ -838,25 +890,21 @@ mod tests {
         ));
         // The store doesn't take npm:prettier or kubevirt; they installed into the session's volume.
         assert_eq!(
-            report(&refused, None, &none).unwrap(),
+            report(&refused, None, None).unwrap(),
             "some of the repository's tools weren't installed, so the session starts without them: \
              github:cli/cli@2.62.0: its lock disagrees with upstream (checksum: the session's lock has sha256:a, \
              upstream sha256:b)"
         );
-        let failed = HashMap::from([(
-            "github:kubevirt/kubevirt@1.10.0".to_owned(),
-            "mise install failed: no lock entry".to_owned(),
-        )]);
         assert_eq!(
-            report(&refused, None, &failed).unwrap(),
+            report(&refused, None, Some("mise install failed: no lock entry")).unwrap(),
             "some of the repository's tools weren't installed, so the session starts without them: \
              github:cli/cli@2.62.0: its lock disagrees with upstream (checksum: the session's lock has sha256:a, \
-             upstream sha256:b); github:kubevirt/kubevirt@1.10.0: installing it into the session's volume failed: \
-             mise install failed: no lock entry"
+             upstream sha256:b); npm:prettier, github:kubevirt/kubevirt@1.10.0: installing them into the session's \
+             volume failed: mise install failed: no lock entry"
         );
-        assert_eq!(report(&refused[3..], None, &none), None);
+        assert_eq!(report(&refused[3..], None, None), None);
         assert_eq!(
-            report(&[], Some("the tool installer gave no answer"), &none).unwrap(),
+            report(&[], Some("the tool installer gave no answer"), None).unwrap(),
             "the tool store didn't install the repository's tools, so the session starts without them: the tool \
              installer gave no answer"
         );
@@ -899,6 +947,70 @@ mod tests {
                 "rust@1.90.0"
             ]
         );
+        assert_eq!(
+            local_enabled_tools(&tools).as_deref(),
+            Some("node,jq,npm:prettier,github:kubevirt/kubevirt,rust"),
+            "mise installs from the config, with the store's tools there for dependencies, and none refused for cause"
+        );
+        assert_eq!(local_enabled_tools(&tools[..2]), None, "nothing to install");
+
+        let mut with_options = tools[..2].to_vec();
+        with_options.push(refused("http:thing[a=1,b=2]", None, Refusal::Unsupported));
+        // A tool with a version the store doesn't take and another it refuses for cause isn't installed locally.
+        with_options.push(refused("go", Some("1.25.0"), Refusal::Unsupported));
+        with_options.push(refused("go", Some("1.24.0"), Refusal::LockDisagrees));
+        assert_eq!(
+            local_enabled_tools(&with_options).as_deref(),
+            Some("node,jq,http:thing")
+        );
+        assert_eq!(local_installs(&with_options), ["http:thing[a=1,b=2]"]);
+        assert_eq!(
+            report(&with_options, None, None).unwrap(),
+            "some of the repository's tools weren't installed, so the session starts without them: \
+             go@1.25.0: the store doesn't take it (why); go@1.24.0: its lock disagrees with upstream (why)"
+        );
+    }
+
+    #[test]
+    fn rust_the_store_doesnt_take_installs_with_a_rustup_the_session_owns() {
+        let root = scratch();
+        let store = store(&root);
+        let home = root.join("home");
+        link_rust(&store, &home).unwrap();
+        let rustup = cargo_home(&home).join("bin/rustup");
+        let served = [ToolOutcome {
+            tool: "rust".into(),
+            version: Some("1.90.0".into()),
+            result: ToolResult::InStore,
+        }];
+        own_rustup(&store, &home, &served).unwrap();
+        assert_eq!(
+            std::fs::read_link(&rustup).unwrap(),
+            store.join(RUSTUP_BIN),
+            "nothing to install"
+        );
+
+        let not_taken = [ToolOutcome::refused(
+            "rust",
+            Some("1.90.0"),
+            Refusal::Unsupported,
+            "it has tool options",
+        )];
+        own_rustup(&store, &home, &not_taken).unwrap();
+        let meta = rustup.symlink_metadata().unwrap();
+        assert!(meta.is_file(), "a copy, which rustup may write beside");
+        assert_eq!(std::fs::read_to_string(&rustup).unwrap(), "rustup");
+        assert_eq!(
+            std::fs::read_link(cargo_home(&home).join("bin/cargo")).unwrap(),
+            store.join(RUSTUP_BIN),
+            "the proxies stay until rustup replaces them"
+        );
+
+        // It stays the session's: neither copied again nor linked over.
+        std::fs::write(&rustup, "updated").unwrap();
+        own_rustup(&store, &home, &not_taken).unwrap();
+        link_rust(&store, &home).unwrap();
+        assert_eq!(std::fs::read_to_string(&rustup).unwrap(), "updated");
     }
 
     #[tokio::test]

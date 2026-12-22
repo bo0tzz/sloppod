@@ -625,6 +625,7 @@ A session keeps an answer with no tool refused for cause on its volume, and when
 So a wake doesn't wait on the installer when the tools haven't changed, and a session that already had a tool keeps its build until its request changes, even if upstream has since replaced that version's asset.
 A store entry the installer refuses because upstream has since replaced it is left out of the session's view of the store, so the old build doesn't run.
 A tool the store doesn't take (an `npm:`, `cargo:`, `go:` or `pipx:` tool, one with tool options) installs into the session's own volume instead, only at its locked version and verified against the lockfile, as without the store; the store's build of such a tool without its options is left out of the session's view.
+mise installs them from the repository's config as a plain `mise install` would, so a lock entry the config no longer asks for is refused, and a lazy tool (`lazy = true`) waits for its first use.
 A tool the installer refuses for cause (a lock that disagrees with upstream, a store entry upstream has replaced, a failed download) isn't installed into the session's volume: the session starts without it, and its status says why, per tool.
 Tools the agent adds later, and versions the store lacks, install into the session's own volume as before.
 Rust toolchains in the store are linked into each session's own `RUSTUP_HOME`, so a toolchain the store lacks still installs there.
