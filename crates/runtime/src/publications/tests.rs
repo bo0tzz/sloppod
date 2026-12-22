@@ -1459,7 +1459,7 @@ fn a_link_without_a_base_is_told_as_a_path() {
         files: 1,
     };
     let path = "/public/t/index.html";
-    let told = published_notice(&path, &publication, false, By::Proposal);
+    let told = published_notice(path, &publication, false, By::Proposal);
     assert!(
         told.starts_with(&format!(
             "sloppod: index.html is published at {path} (publication {})",
