@@ -14,8 +14,9 @@
   const date = (iso: string) => new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
   const count = $derived(`${banked.count} ${banked.count === 1 ? 'reset' : 'resets'}`);
   const labels = $derived([...new Set(banked.resets.map((reset) => reset.label).filter((label) => label))].join(', '));
+  const title = $derived([labels, first && `First expires ${absoluteTime(first)}`].filter(Boolean).join('\n'));
 </script>
 
-<div class="text-muted" data-testid="banked-resets" title={labels || undefined}>
-  {#if first}<span title={absoluteTime(first)}>{`${count} · first expires ${date(first)}`}</span>{:else}{count}{/if}
+<div class="text-muted" data-testid="banked-resets" title={title || undefined}>
+  {first ? `${count} · first expires ${date(first)}` : count}
 </div>

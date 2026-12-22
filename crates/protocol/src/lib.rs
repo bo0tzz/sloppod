@@ -904,7 +904,7 @@ pub mod api {
         /// How many it holds. `resets` lists them where the provider said, so it may be shorter.
         pub count: u32,
         pub resets: Vec<BankedReset>,
-        /// When they were last read.
+        /// When they were last read: listed, or only counted where they weren't listed.
         pub observed_at: String,
     }
 

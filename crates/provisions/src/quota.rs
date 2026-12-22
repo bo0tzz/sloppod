@@ -361,7 +361,8 @@ async fn list_resets(
                 && kept.resets.len() == kept.count as usize
                 && observation.observed_at - at < RESETS_LISTED_FOR =>
         {
-            banked.resets = kept.resets;
+            // Saying nothing of them keeps them, as read when they were listed, so they're listed again an hour on.
+            observation.banked = None;
             return;
         }
         Ok(_) => {}
@@ -382,7 +383,13 @@ async fn list_resets(
             .error_for_status()?
             .json()
             .await?;
-        from_codex_resets(&list, &windows).map_err(anyhow::Error::msg)
+        let resets = from_codex_resets(&list, &windows).map_err(anyhow::Error::msg)?;
+        // A reset granted or used between the two reads would be listed against the wrong count.
+        let listed_count = list["available_count"].as_u64();
+        if listed_count != Some(u64::from(banked.count)) || resets.len() > banked.count as usize {
+            anyhow::bail!("the list holds a different count than the usage report");
+        }
+        Ok(resets)
     };
     match listed.await {
         Ok(resets) => banked.resets = resets,

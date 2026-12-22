@@ -631,7 +631,7 @@ type QuotaWindow = {
 type BankedResets = {
   count: number;           // how many it holds
   resets: BankedReset[];   // those the provider listed: may be fewer than count, or none
-  observed_at: string;     // when they were read
+  observed_at: string;     // when they were last read: listed, or only counted where they weren't listed
 };
 
 type BankedReset = {
@@ -647,7 +647,8 @@ type BankedReset = {
 ```
 
 **Banked resets**: an account may hold resets of its limits, to use when it chooses: a ChatGPT login's reset credits.
-ChatGPT's usage report counts them (`rate_limit_reset_credits.available_count`), and only when it counts some does the runtime list them (`/wham/rate-limit-reset-credits`, as the Codex CLI does), keeping that list for up to an hour while the count stays the same.
+ChatGPT's usage report counts them (`rate_limit_reset_credits.available_count`), and only when it counts some does the runtime list them (`/wham/rate-limit-reset-credits`, as the Codex CLI does), keeping that list for an hour from when it was read while the count stays the same.
+A list whose own count differs from the usage report's (a reset granted or used between the two reads) is left out until the next read.
 A `codex_rate_limits` reset refills every window of the login.
 Neither is documented, so a report without the count, or with one this doesn't recognise, counts none, and a list that can't be read or isn't as expected leaves `resets` empty; neither changes the limits themselves.
 A reset whose `expires_at` has passed is dropped, and the count with it.
