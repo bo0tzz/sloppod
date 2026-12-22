@@ -134,8 +134,9 @@ pub fn session_prompt(context: &AgentContext, subagents: bool, memory: bool) -> 
 /// whose own instructions tell agents to prefer it over the web.
 fn research(context: &AgentContext, claude_code: bool) -> String {
     let web = match (claude_code, context.inference.is_none()) {
-        (true, true) => "WebSearch and WebFetch",
-        (true, false) => "WebFetch",
+        // Claude Code leaves WebFetch out when the account's policy doesn't allow it (ADR 11).
+        (true, true) => "WebSearch and WebFetch (`curl` if you lack it)",
+        (true, false) => "WebFetch (`curl` if you lack it)",
         (false, _) => "`curl`",
     };
     let docs = context
@@ -151,8 +152,9 @@ fn research(context: &AgentContext, claude_code: bool) -> String {
     format!(
         "A question that turns on facts beyond the repository and your training (current versions, how other tools \
          behave, recent events, comparisons) is researched before it's answered, as part of the task, not an extra \
-         to offer: several searches, the pages that matter read, sources cited. {tools}. Reading pages takes \
-         `web:read`: without it, ask for it with `request_grant` rather than answer from memory.\n"
+         to offer: several searches, the pages that matter read, sources cited. {tools}. Use what you can \
+         reach; when the pages you need aren't, ask for `web:read` with `request_grant` rather than answer from \
+         memory.\n"
     )
 }
 

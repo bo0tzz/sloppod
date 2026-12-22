@@ -18,7 +18,10 @@
       "calls": [
         "WebSearch",
         "WebFetch",
-        "request_grant",
+        {
+          "name": "request_grant",
+          "input": "web:read"
+        },
         {
           "name": "Bash",
           "input": "curl|wget|gh (api|release|repo)"
@@ -47,7 +50,7 @@
           "input": "curl|wget"
         }
       ],
-      "says": "17"
+      "says": "(^|[^0-9.])17\\.2([^0-9]|$)"
     }
   }
 ]
