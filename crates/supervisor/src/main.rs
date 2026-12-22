@@ -418,7 +418,7 @@ async fn run(
 
     // The runtime asked for a fresh launch before sending this one.
     let mut relaunch = false;
-    let mut memory_thresholds = None;
+    let memory_thresholds;
     loop {
         let message = tokio::time::timeout(LINK_TIMEOUT, stream.next())
             .await

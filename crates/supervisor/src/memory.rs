@@ -12,7 +12,9 @@ pub const CGROUP: &str = "/sys/fs/cgroup";
 /// Reads the cgroup at `dir`; `None` where it isn't cgroup v2 or has no memory controller.
 pub async fn read(dir: &Path) -> Option<Memory> {
     let file = |name: &str| -> PathBuf { dir.join(name) };
-    let current = tokio::fs::read_to_string(file("memory.current")).await.ok()?;
+    let current = tokio::fs::read_to_string(file("memory.current"))
+        .await
+        .ok()?;
     let mut memory = Memory {
         current: current.trim().parse().ok()?,
         ..Default::default()
@@ -136,7 +138,6 @@ pub fn interval() -> tokio::time::Interval {
     every
 }
 
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -154,7 +155,8 @@ mod tests {
     #[tokio::test]
     async fn reads_a_cgroup() {
         let dir = scratch();
-        let write = |name: &str, content: &str| std::fs::write(dir.as_path().join(name), content).unwrap();
+        let write =
+            |name: &str, content: &str| std::fs::write(dir.as_path().join(name), content).unwrap();
         write("memory.current", "4294967296\n");
         write("memory.max", "4294967296\n");
         write(
@@ -165,7 +167,10 @@ mod tests {
             "memory.pressure",
             "some avg10=12.50 avg60=3.00 avg300=1.00 total=1234\nfull avg10=0.75 avg60=0.10 avg300=0.00 total=99\n",
         );
-        write("memory.events", "low 0\nhigh 0\nmax 75\noom 1\noom_kill 2\noom_group_kill 0\n");
+        write(
+            "memory.events",
+            "low 0\nhigh 0\nmax 75\noom 1\noom_kill 2\noom_group_kill 0\n",
+        );
         let memory = read(dir.as_path()).await.unwrap();
         assert_eq!(
             memory,
@@ -260,7 +265,7 @@ mod tests {
             pressure: 10.0,
         }));
         let now = Instant::now();
-        let at = (0.7 * GIB as f64) as u64;
+        let at = (0.7 * GIB as f64).ceil() as u64;
         assert!(reporter.report(&reading(at - (1 << 20)), now));
         assert!(reporter.report(&reading(at), now));
         assert!(!reporter.report(&reading(at + (1 << 20)), now));
@@ -277,7 +282,7 @@ mod tests {
     fn without_thresholds_a_small_crossing_waits() {
         let mut reporter = Reporter::default();
         let now = Instant::now();
-        let at = (0.7 * GIB as f64) as u64;
+        let at = (0.7 * GIB as f64).ceil() as u64;
         assert!(reporter.report(&reading(at - (1 << 20)), now));
         assert!(!reporter.report(&reading(at), now));
     }

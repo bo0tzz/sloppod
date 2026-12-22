@@ -2172,7 +2172,9 @@ fn keep_memory(state: &AppState, id: Uuid, reading: sloppod_protocol::link::Memo
     for (kind, count) in [("oom", new.oom), ("oom_kill", new.oom_kill)] {
         if count > 0 {
             tracing::warn!(session = %id, kind, count, "the session's pod ran out of memory");
-            state.events.emit(id, crate::events::out_of_memory(kind, count));
+            state
+                .events
+                .emit(id, crate::events::out_of_memory(kind, count));
         }
     }
 }
