@@ -931,7 +931,7 @@ pub mod api {
     pub struct UseReset {
         /// Made once when the owner confirms and sent again on every retry, so a retry never uses a second reset.
         pub redeem_request_id: String,
-        /// The reset to use; the earliest to expire of those kept when absent.
+        /// The reset to use; ChatGPT chooses when absent. A retry sends the same as the first try.
         #[serde(default)]
         pub credit_id: Option<String>,
     }

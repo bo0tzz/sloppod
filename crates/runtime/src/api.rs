@@ -1998,12 +1998,15 @@ async fn use_reset(
         Err(e @ (quota::NotUsed::NotChatGpt | quota::NotUsed::Invalid(_))) => {
             Err(bad_request(e.to_string()))
         }
-        Err(quota::NotUsed::Provider(e @ sloppod_accounts::resets::UseFailed::Refused(_))) => Err(
-            ApiError::upstream(format!("{e}; sign in again and replace its secret")),
-        ),
-        Err(quota::NotUsed::Provider(e)) => Err(ApiError::upstream(format!(
-            "{e}; whether a reset was used isn't known, so try again: the same request uses at most one"
-        ))),
+        // ChatGPT said no before any try went unanswered: none was used.
+        Err(quota::NotUsed::Provider(sloppod_accounts::resets::UseFailed::Rejected(why))) => {
+            Err(ApiError::conflict(why))
+        }
+        Err(quota::NotUsed::Provider(sloppod_accounts::resets::UseFailed::Uncertain(why))) => {
+            Err(ApiError::upstream(format!(
+                "{why}; whether a reset was used isn't known, so try again: the same request uses at most one"
+            )))
+        }
         Err(quota::NotUsed::Other(e)) => Err(e.into()),
     }
 }

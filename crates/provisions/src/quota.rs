@@ -418,7 +418,7 @@ pub enum NotUsed {
 }
 
 /// Uses one of the resets of its limits a ChatGPT login holds, as its owner asked: the one `request` names, or the
-/// first of those kept to expire. Then reads the login's usage again at once, so a limit the reset ended ends now:
+/// one ChatGPT chooses. Then reads the login's usage again at once, so a limit the reset ended ends now:
 /// the sessions waiting on it carry on (`limits::follow_quotas`) and the login is attached again. Never an agent's
 /// or autopilot's call: a used reset can't be got back.
 pub async fn use_reset(
@@ -435,17 +435,13 @@ pub async fn use_reset(
             "`redeem_request_id` must be 1 to 128 characters".into(),
         ));
     }
+    // Never chosen here: a retry of the same request has to send ChatGPT the same one, and what's kept changes as the
+    // login is read again after each try. Without one, ChatGPT chooses.
     let credit = match &request.credit_id {
         Some(credit) if credit.is_empty() => {
             return Err(NotUsed::Invalid("`credit_id` is empty".into()));
         }
-        Some(credit) => Some(credit.clone()),
-        None => kept_banked(&state.db, login.id)
-            .await
-            .map_err(anyhow::Error::from)?
-            .and_then(|(banked, _)| {
-                sloppod_accounts::resets::earliest_expiring(&banked, Utc::now()).map(str::to_owned)
-            }),
+        credit => credit.clone(),
     };
     let Some(tokens) = state.credentials.chatgpt(login).await? else {
         return Err(NotUsed::Invalid("the login has no tokens to use".into()));
@@ -472,12 +468,17 @@ pub async fn use_reset(
         windows_reset,
     ));
     // Read again whatever it said: a reset may have been used even by a request whose answer was lost, and one the
-    // provider says there's none of means the count kept is stale.
+    // provider says there's none of means the count kept is stale. A read that stored nothing leaves the quota kept
+    // from before, which isn't the answer.
+    let reading = Utc::now();
     read_chatgpt_login(state, login).await;
     let (outcome, windows_reset) = used?;
     let quota = for_credential(&state.db, login.id, Utc::now())
         .await
-        .map_err(anyhow::Error::from)?;
+        .map_err(anyhow::Error::from)?
+        .filter(|quota| {
+            DateTime::parse_from_rfc3339(&quota.observed_at).is_ok_and(|at| at >= reading)
+        });
     Ok(UsedReset {
         outcome,
         windows_reset,

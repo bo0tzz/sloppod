@@ -1,24 +1,23 @@
 //! Using one of the resets of its limits a ChatGPT login holds, as its owner asks: never an agent's or autopilot's
 //! call, since a used reset can't be got back.
 
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use sloppod_protocol::api::ResetOutcome;
-
-use crate::quota::Banked;
 
 /// How often a request that didn't get an answer is sent again. Each carries the same `redeem_request_id`, so ChatGPT
 /// uses one reset however many get through.
 const ATTEMPTS: u32 = 3;
 
-/// Why a reset couldn't be used, as far as is known: it may have been, if a request got through unanswered.
+/// Why a reset wasn't used, or may not have been.
 #[derive(Debug, thiserror::Error)]
 pub enum UseFailed {
-    /// ChatGPT refused the login.
-    #[error("ChatGPT refused the login: {0}")]
-    Refused(String),
+    /// ChatGPT refused the login, or the request, before any try got through unanswered: none was used.
     #[error("{0}")]
-    Failed(String),
+    Rejected(String),
+    /// Whether one was used isn't known: a try may have got through unanswered. Trying again with the same
+    /// `redeem_request_id` uses at most one.
+    #[error("{0}")]
+    Uncertain(String),
 }
 
 #[derive(Deserialize)]
@@ -26,16 +25,6 @@ struct Answer {
     code: ResetOutcome,
     #[serde(default)]
     windows_reset: i64,
-}
-
-/// The reset to use of those kept: the first to expire, as ChatGPT uses one that doesn't expire last.
-pub fn earliest_expiring(banked: &Banked, now: DateTime<Utc>) -> Option<&str> {
-    banked
-        .resets
-        .iter()
-        .filter(|reset| reset.expires_at.is_none_or(|at| at > now))
-        .min_by_key(|reset| (reset.expires_at.is_none(), reset.expires_at))
-        .map(|reset| reset.id.as_str())
 }
 
 /// Uses a reset of a login's limits (`POST {url}` as the Codex CLI does, `url` ChatGPT's
@@ -52,7 +41,14 @@ pub async fn use_chatgpt_reset(
     if let Some(credit_id) = credit_id {
         body["credit_id"] = credit_id.into();
     }
-    let mut last = String::new();
+    // Whether a try may have got through unanswered, after which no answer says that none was used.
+    let mut lost = None;
+    let definite = |lost: &Option<String>, why: String| match lost {
+        Some(earlier) => UseFailed::Uncertain(format!(
+            "{why}, after an earlier try went unanswered ({earlier})"
+        )),
+        None => UseFailed::Rejected(why),
+    };
     for attempt in 0..ATTEMPTS {
         if attempt > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt))).await;
@@ -67,39 +63,39 @@ pub async fn use_chatgpt_reset(
         {
             Ok(response) => response,
             Err(e) => {
-                last = format!("ChatGPT didn't answer: {e}");
+                lost = Some(format!("ChatGPT didn't answer: {e}"));
                 continue;
             }
         };
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            return Err(UseFailed::Refused(
-                crate::credentials::refusal(response).await,
+            let refusal = crate::credentials::refusal(response).await;
+            return Err(definite(
+                &lost,
+                format!("ChatGPT refused the login: {refusal}"),
             ));
         }
         if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            last = format!("ChatGPT answered {status}");
+            lost = Some(format!("ChatGPT answered {status}"));
             continue;
         }
         if !status.is_success() {
-            return Err(UseFailed::Failed(format!("ChatGPT answered {status}")));
+            return Err(definite(&lost, format!("ChatGPT answered {status}")));
         }
-        let answer: Answer = match response.json().await {
-            Ok(answer) => answer,
+        return match response.json::<Answer>().await {
+            Ok(answer) => Ok((answer.code, answer.windows_reset)),
             // An answer cut off may still have used it: the same id is sent again, which says so.
             Err(e) if e.is_body() || e.is_timeout() => {
-                last = format!("ChatGPT's answer was cut off: {e}");
+                lost = Some(format!("ChatGPT's answer was cut off: {e}"));
                 continue;
             }
-            Err(e) => {
-                return Err(UseFailed::Failed(format!(
-                    "ChatGPT's answer wasn't as expected: {e}"
-                )));
-            }
+            // A success it can't read may have used one.
+            Err(e) => Err(UseFailed::Uncertain(format!(
+                "ChatGPT's answer wasn't as expected: {e}"
+            ))),
         };
-        return Ok((answer.code, answer.windows_reset));
     }
-    Err(UseFailed::Failed(last))
+    Err(UseFailed::Uncertain(lost.unwrap_or_default()))
 }
 
 #[cfg(test)]
@@ -112,41 +108,6 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::quota::BankedReset;
-
-    fn reset(id: &str, expires_at: Option<&str>) -> BankedReset {
-        BankedReset {
-            id: id.into(),
-            kind: "codex_rate_limits".into(),
-            label: None,
-            count: 1,
-            expires_at: expires_at.map(|at| at.parse().unwrap()),
-            clears: None,
-            usable_now: None,
-            use_requires_limit: None,
-        }
-    }
-
-    #[test]
-    fn the_first_to_expire_is_used() {
-        let now = "2030-01-10T00:00:00Z".parse().unwrap();
-        let banked = Banked {
-            count: 4,
-            resets: vec![
-                reset("never", None),
-                reset("later", Some("2030-02-01T00:00:00Z")),
-                reset("gone", Some("2030-01-01T00:00:00Z")),
-                reset("first", Some("2030-01-17T00:00:00Z")),
-            ],
-        };
-        assert_eq!(earliest_expiring(&banked, now), Some("first"));
-        let banked = Banked {
-            count: 1,
-            resets: vec![reset("never", None)],
-        };
-        assert_eq!(earliest_expiring(&banked, now), Some("never"));
-        assert_eq!(earliest_expiring(&Banked::default(), now), None);
-    }
 
     /// A fake ChatGPT's consume endpoint: it fails the first `fail` requests with a 503 *after* using the reset, as a
     /// lost answer would, and answers a request id it has seen with `already_redeemed`. It holds `credits` resets.
@@ -156,6 +117,8 @@ mod tests {
         seen: Vec<Value>,
         redeemed: Vec<String>,
         limited: bool,
+        /// What it answers once it stops failing, in place of the outcome.
+        then: Option<StatusCode>,
     }
 
     async fn fake(fake: Fake) -> (String, Arc<Mutex<Fake>>) {
@@ -193,6 +156,9 @@ mod tests {
                             fake.fail -= 1;
                             return StatusCode::SERVICE_UNAVAILABLE.into_response();
                         }
+                        if let Some(status) = fake.then {
+                            return status.into_response();
+                        }
                         Json(answer).into_response()
                     }
                 },
@@ -214,6 +180,7 @@ mod tests {
             seen: Vec::new(),
             redeemed: Vec::new(),
             limited: true,
+            then: None,
         }
     }
 
@@ -264,7 +231,7 @@ mod tests {
         let (url, fake) = fake(holding(5, 10)).await;
         let http = reqwest::Client::new();
         let failed = use_chatgpt_reset(&http, &url, "a", "acct", "r-1", None).await;
-        assert!(matches!(failed, Err(UseFailed::Failed(why)) if why.contains("503")));
+        assert!(matches!(failed, Err(UseFailed::Uncertain(why)) if why.contains("503")));
         assert_eq!(fake.lock().unwrap().seen.len(), ATTEMPTS as usize);
     }
 
@@ -284,9 +251,36 @@ mod tests {
         assert_eq!(used.unwrap().0, ResetOutcome::NoCredit);
         let refused = use_chatgpt_reset(&http, &url, "stale", "acct", "r-3", None).await;
         assert!(
-            matches!(&refused, Err(UseFailed::Refused(why)) if why.contains("token_expired")),
+            matches!(&refused, Err(UseFailed::Rejected(why)) if why.contains("token_expired")),
             "{refused:?}"
         );
         assert_eq!(fake.lock().unwrap().seen.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_rejection_is_definite_only_if_no_try_went_unanswered() {
+        let http = reqwest::Client::new();
+        let (url, _) = fake(Fake {
+            then: Some(StatusCode::BAD_REQUEST),
+            ..holding(1, 0)
+        })
+        .await;
+        let rejected = use_chatgpt_reset(&http, &url, "a", "acct", "r-1", None).await;
+        assert!(
+            matches!(&rejected, Err(UseFailed::Rejected(why)) if why.contains("400")),
+            "{rejected:?}"
+        );
+        // The first try used it but its answer was lost: a 400 after that doesn't say none was used.
+        let (url, fake) = fake(Fake {
+            then: Some(StatusCode::BAD_REQUEST),
+            ..holding(1, 1)
+        })
+        .await;
+        let unsure = use_chatgpt_reset(&http, &url, "a", "acct", "r-1", None).await;
+        assert!(
+            matches!(&unsure, Err(UseFailed::Uncertain(why)) if why.contains("400")),
+            "{unsure:?}"
+        );
+        assert_eq!(fake.lock().unwrap().credits, 0);
     }
 }

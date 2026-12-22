@@ -549,7 +549,7 @@ GET    /api/v1/credentials                -> Credential[]
 POST   /api/v1/credentials                -> Credential   body: NewCredential
 POST   /api/v1/credentials/{id}/default   -> Credential   makes it the default for its kind
 POST   /api/v1/credentials/{id}/refresh   -> Credential   reads a github-user token's reach again from GitHub (above)
-POST   /api/v1/credentials/{id}/resets/use -> UsedReset   body: UseReset; uses one of the resets of its limits a ChatGPT login holds (Quotas, "Using a reset"); 400 for a credential that isn't a ChatGPT login, 404 for one that isn't the user's, 502 `upstream` when ChatGPT refused the login or didn't answer
+POST   /api/v1/credentials/{id}/resets/use -> UsedReset   body: UseReset; uses one of the resets of its limits a ChatGPT login holds (Quotas, "Using a reset"); 400 for a credential that isn't a ChatGPT login, 404 for one that isn't the user's, 409 `conflict` when ChatGPT refused the login or the request and none was used, 502 `upstream` when whether one was used isn't known
 PUT    /api/v1/credentials/{id}/secret    -> Credential   body: {secret: string, other_account?: boolean}; gives a credential a new secret in place, clearing a refusal (above); 400 for one that doesn't check out, another GitHub user's token or an oauth sign-in; 409 for a ChatGPT login of another account without other_account; 404 for one that isn't the user's
 PUT    /api/v1/credentials/{id}/webhook-secret -> Credential   body: {secret: string | null}; sets a GitHub App's webhook secret, or clears it with null; 400 for an empty one, 404 for one that isn't one of the user's GitHub Apps
 DELETE /api/v1/credentials/{id}           -> 204
@@ -658,19 +658,19 @@ The web UI shows "N resets · first expires <date>" with the account's limits, i
 ```ts
 type UseReset = {
   redeem_request_id: string;  // made once when the owner confirms, and sent again on every retry
-  credit_id?: string;         // the reset to use; the first of those kept to expire when absent
+  credit_id?: string;         // the reset to use; ChatGPT chooses when absent; a retry sends the same as the first try
 };
 
 type UsedReset = {
   outcome: 'reset' | 'already_redeemed' | 'nothing_to_reset' | 'no_credit';
   windows_reset: number;      // how many windows it refilled, as ChatGPT says
-  quota: Quota | null;        // the login's quota, read again just after
+  quota: Quota | null;        // the login's quota, read again just after; null if that read stored nothing
 };
 ```
 
 **Using a reset**: the login's owner uses one of its resets themselves, from the web UI (`POST /credentials/{id}/resets/use`); nothing lets an agent or autopilot use one, since a used reset can't be got back.
-The runtime sends ChatGPT's `/wham/rate-limit-reset-credits/consume` (as the Codex CLI does) the request's `redeem_request_id` and the reset's id, the first to expire unless the request names one.
-It tries again, with the same id, up to three times while ChatGPT doesn't answer; a client trying again after a `502` sends the same id too, so however many tries get through, ChatGPT uses one reset, and answers the later ones `already_redeemed`, which is as good as `reset`.
+The runtime sends ChatGPT's `/wham/rate-limit-reset-credits/consume` (as the Codex CLI does) the request's `redeem_request_id` and `credit_id`, as given: it never chooses one itself, so a retry sends what the first try did. The web UI names the first to expire.
+It tries again, with the same id, up to three times while ChatGPT doesn't answer, and answers `502` if none of them gets an answer, or a refusal comes after a try went unanswered (`409` when ChatGPT refused before any did, which used none); a client trying again after a `502` sends the same request, so however many tries get through, ChatGPT uses one reset, and answers the later ones `already_redeemed`, which is as good as `reset`.
 `nothing_to_reset` means ChatGPT's limits on using one don't allow it now, and none was used: a reset can be used only while one of the login's windows has less than 80% left, or any of it used in the reset's last 48 hours.
 `no_credit` means the login holds no such reset any more.
 Whatever ChatGPT answers, the runtime reads the login's usage again at once: a limit the reset ended ends then, so the login is attached again and the sessions waiting on it carry on, as for any report that a limit ended.

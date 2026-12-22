@@ -223,9 +223,10 @@
             </div>
             {#if bankedOf(credential)}
               <div class="text-xs"><BankedResets banked={bankedOf(credential)!} /></div>
-              {#if spec.kind === 'chatgpt'}
-                <UseReset quota={quotaOf(credential)!} />
-              {/if}
+            {/if}
+            {#if spec.kind === 'chatgpt'}
+              <!-- Kept whether or not it holds any: what a use came to stays shown once its last reset is spent. -->
+              <UseReset credentialId={credential.id} quota={quotaOf(credential)} />
             {/if}
             {#if credential.rejected}
               <span class="text-danger text-xs" data-testid="credential-rejected" title={absoluteTime(credential.rejected.at)}>

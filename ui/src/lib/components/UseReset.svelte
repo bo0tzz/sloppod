@@ -6,21 +6,26 @@
   import { quotas } from '#lib/quotas.svelte.ts';
   import { NOT_ALLOWED, outcomeMessage, resetAllowed, resetToUse } from '#lib/resets.ts';
 
-  /** "Use a reset" for a ChatGPT login that holds some: confirmed first, since a used reset can't be got back. */
-  let { quota }: { quota: Quota } = $props();
+  /**
+   * "Use a reset" for a ChatGPT login: offered while it holds some, confirmed first, since a used reset can't be got back.
+   * What a use came to, and trying one again, stay shown once the login holds none.
+   */
+  let { credentialId, quota }: { credentialId: string; quota: Quota | undefined } = $props();
 
-  const reset = $derived(quota.banked_resets ? resetToUse(quota.banked_resets) : undefined);
-  const allowed = $derived(resetAllowed(quota, reset));
+  const holds = $derived((quota?.banked_resets?.count ?? 0) > 0);
+  const reset = $derived(quota?.banked_resets ? resetToUse(quota.banked_resets) : undefined);
+  const allowed = $derived(!quota || resetAllowed(quota, reset));
   let using = $state(false);
   let result = $state<{ ok: boolean; text: string } | null>(null);
-  /** The id of a use that failed without an answer: trying again sends it again, so at most one reset is used. */
+  /** The request of a use that went unanswered: trying again sends it again, so at most one reset is used. */
   let pending = $state<{ id: string; credit?: string } | null>(null);
 
-  const refills = $derived(reset?.clears?.length ? reset.clears.map((w) => w.replaceAll('_', ' ')).join(' and ') : "the login's limits");
-
   async function confirm() {
-    const what = reset?.label ? `“${reset.label}”` : 'a reset';
-    const expires = reset?.expires_at ? `, which expires ${absoluteTime(reset.expires_at)}` : '';
+    // As shown: a quota change while the dialog is open doesn't change which reset is used.
+    const shown = reset;
+    const what = shown?.label ? `“${shown.label}”` : 'a reset';
+    const expires = shown?.expires_at ? `, which expires ${absoluteTime(shown.expires_at)}` : '';
+    const refills = shown?.clears?.length ? shown.clears.map((w) => w.replaceAll('_', ' ')).join(' and ') : "the login's limits";
     const confirmed = await modalManager.showDialog({
       title: 'Use a reset?',
       prompt: `This uses ${what}${expires}, and refills ${refills} now. A used reset can't be got back.`,
@@ -28,7 +33,7 @@
       icon: mdiRestore,
     });
     if (!confirmed) return;
-    await send({ id: crypto.randomUUID(), credit: reset?.id });
+    await send({ id: crypto.randomUUID(), credit: shown?.id });
   }
 
   async function send(request: { id: string; credit?: string }) {
@@ -36,12 +41,12 @@
     result = null;
     pending = null;
     try {
-      const used = await api.useReset(quota.credential_id, request.id, request.credit);
-      if (used.quota) quotas.apply(quota.credential_id, used.quota);
+      const used = await api.useReset(credentialId, request.id, request.credit);
+      if (used.quota) quotas.apply(credentialId, used.quota);
       result = outcomeMessage(used.outcome, used.windows_reset);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      // The runtime refusing the request outright (4xx) used nothing; anything else may have.
+      // The runtime or ChatGPT refusing it outright (4xx) used nothing; anything else may have.
       if (error instanceof ApiError && error.status < 500) {
         result = { ok: false, text: `No reset was used: ${message}` };
       } else {
@@ -54,22 +59,26 @@
   }
 </script>
 
-<div class="flex flex-col gap-1" data-testid="use-reset">
-  <div>
+{#if holds || pending || result}
+  <div class="flex flex-col gap-1" data-testid="use-reset">
     {#if pending}
-      <Button size="tiny" variant="outline" loading={using} disabled={using} onclick={() => send(pending!)} data-testid="use-reset-again"
-        >Try again</Button
-      >
-    {:else}
-      <Button size="tiny" variant="outline" loading={using} disabled={using || !allowed} onclick={confirm} data-testid="use-reset-button"
-        >Use a reset</Button
-      >
+      <div>
+        <Button size="tiny" variant="outline" loading={using} disabled={using} onclick={() => send(pending!)} data-testid="use-reset-again"
+          >Try again</Button
+        >
+      </div>
+    {:else if holds}
+      <div>
+        <Button size="tiny" variant="outline" loading={using} disabled={using || !allowed} onclick={confirm} data-testid="use-reset-button"
+          >Use a reset</Button
+        >
+      </div>
+      {#if !allowed}
+        <span class="text-muted text-xs" data-testid="use-reset-not-allowed">{NOT_ALLOWED}</span>
+      {/if}
+    {/if}
+    {#if result}
+      <span class="text-xs {result.ok ? 'text-success' : 'text-danger'}" data-testid="use-reset-result">{result.text}</span>
     {/if}
   </div>
-  {#if !allowed && !pending}
-    <span class="text-muted text-xs" data-testid="use-reset-not-allowed">{NOT_ALLOWED}</span>
-  {/if}
-  {#if result}
-    <span class="text-xs {result.ok ? 'text-success' : 'text-danger'}" data-testid="use-reset-result">{result.text}</span>
-  {/if}
-</div>
+{/if}
