@@ -792,7 +792,10 @@ pub fn prompt_for(
             text.push_str(TAKING);
             text.push_str(FILING);
             text.push_str(HANDING_BACK);
-            if granted(session).iter().any(|(_, level)| *level >= Level::Plan) {
+            if granted(session)
+                .iter()
+                .any(|(_, level)| *level >= Level::Plan)
+            {
                 text.push_str(REMARKING);
             }
             if autopilot {
