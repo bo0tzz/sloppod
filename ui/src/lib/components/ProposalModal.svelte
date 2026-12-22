@@ -42,7 +42,7 @@
   import { workHref, workTitle } from '#lib/work-refs.svelte.ts';
   import { absoluteTime, bytes } from '#lib/format.ts';
   import { INLINE_TYPES, publicLink, snapshotUrl } from '#lib/shown.ts';
-  import { DEFAULT_PUBLISH_FOR, PUBLISH_FOR, publishExpiry, type PublishFor } from '#lib/publishing.svelte.ts';
+  import { DEFAULT_PUBLISH_FOR, PUBLISH_FOR, publishExpiry, publishedHere, type PublishFor } from '#lib/publishing.svelte.ts';
   import SiteReview from './SiteReview.svelte';
   import {
     actingAs,
@@ -304,6 +304,7 @@
     if (publishing) {
       linkWait?.copy?.give(null);
       waiting = linkWait = { proposal: detail.id, copy: publishCopy.enabled ? startCopy() : null };
+      publishedHere.approved.add(detail.id);
     }
     try {
       applyResult(await api.approveProposal(detail.id, edits, detail.version), waiting !== null);

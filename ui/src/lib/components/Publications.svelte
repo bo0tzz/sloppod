@@ -4,7 +4,7 @@
   import { api, type Publication } from '#lib/api.ts';
   import { absoluteTime, bytes } from '#lib/format.ts';
   import { sessions } from '#lib/sessions.svelte.ts';
-  import { clock, endedText, expiryText, isLive } from '#lib/publishing.svelte.ts';
+  import { clock, endedText, expiryText, isLive, publishedHere } from '#lib/publishing.svelte.ts';
   import { Copier, publishCopy } from '#lib/copy.svelte.ts';
   import { publicLink } from '#lib/shown.ts';
 
@@ -37,6 +37,8 @@
     actionError = null;
     try {
       await api.revokePublication(id);
+      // A session view this tab keeps may still hold it as live.
+      publishedHere.revoke(id);
       await refresh();
     } catch (e) {
       actionError = errorText(e);
