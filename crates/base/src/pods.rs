@@ -170,6 +170,8 @@ pub struct Footprint {
     pub memory: PodMemory,
     /// Neither being deleted nor ended.
     pub live: bool,
+    /// When its deletion began, if it has.
+    pub deleting_since: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Footprint {
@@ -195,6 +197,7 @@ fn footprint(pod: &Pod) -> Option<Footprint> {
         node: pod.spec.as_ref().and_then(|s| s.node_name.clone()),
         memory: memory_of(pod),
         live: is_live(pod),
+        deleting_since: pod.metadata.deletion_timestamp.as_ref().and_then(time),
     })
 }
 

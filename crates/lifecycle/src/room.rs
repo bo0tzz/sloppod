@@ -1,4 +1,4 @@
-//! Room in the cluster         .map(|f| f.node.clone())|f| f.node.clone())or session pods (#454). Every session pod has the same priority, so Kubernetes never preempts
+//! Room in the cluster for session pods (#454). Every session pod has the same priority, so Kubernetes never preempts
 //! one for another: a pod it can't place, or a growth its node can't fit now (ADR 39), waits until something makes room.
 //! This says why a session's pod waits, keeps image rolls from taking room while one does, and parks quiet sessions to
 //! make room when lack of it is why, counting the memory each frees.
@@ -25,6 +25,9 @@ const SAY_AFTER: Duration = Duration::from_secs(20);
 const MAKE_ROOM_AFTER: Duration = Duration::from_secs(90);
 /// How long a session has to have been quiet to be parked to make room.
 const QUIET_FOR: chrono::Duration = chrono::Duration::minutes(5);
+/// How long a parked session's pod still going holds off more parks: longer than a pod takes to end in its termination
+/// grace.
+const RELEASING_HOLDS_FOR: chrono::Duration = chrono::Duration::minutes(5);
 
 /// Why a session's pod can't be placed, in words.
 pub fn reason(pending: &Unschedulable) -> String {
@@ -310,6 +313,11 @@ async fn counted(
     let releasing = pods
         .iter()
         .filter(|f| parked.contains(&f.session))
+        // One stuck going (its node lost) stops holding off parks after a while.
+        .filter(|f| {
+            f.deleting_since
+                .is_none_or(|since| now - since < RELEASING_HOLDS_FOR)
+        })
         .map(|f| f.node.clone())
         .collect();
     Ok((candidates, releasing))
@@ -411,6 +419,7 @@ mod tests {
                 resize,
             },
             live: true,
+            deleting_since: None,
         }
     }
 
