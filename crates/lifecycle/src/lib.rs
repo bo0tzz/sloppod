@@ -1,7 +1,7 @@
 //! Sessions' lifecycle: starting, parking, waking and archiving them (`lifecycle`, with what a new session starts with
 //! in `starting` and its sub-sessions in `subsessions`), the supervisor link to their pods (`link`, with the sealed
 //! files it delivers in `sealed`), the model endpoints they reach through the runtime (`endpoint`, `litellm`), their
-//! storage and the cluster's room for them (`storage`, `room`), the links sent to them (`sent_links`), the runtime's
+//! storage, their pods' memory and the cluster's room for them (`storage`, `resize`, `room`), the links sent to them (`sent_links`), the runtime's
 //! own model calls about them (`inference`), their telemetry (`telemetry`) and their agents' raw transcript files, across
 //! the database and the blob store (`transcripts`).
 
@@ -11,6 +11,7 @@ pub mod kube;
 pub mod lifecycle;
 pub mod link;
 pub mod litellm;
+pub mod resize;
 pub mod reviewer;
 pub mod room;
 pub mod sealed;

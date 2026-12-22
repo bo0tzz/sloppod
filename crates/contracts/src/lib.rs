@@ -344,6 +344,16 @@ pub fn storage_bytes(quantity: &str) -> Option<u64> {
     Some((number * factor).round() as u64)
 }
 
+/// Bytes as a Kubernetes quantity, in the largest binary unit that holds them whole: `2Gi`, `1536Mi`.
+pub fn quantity(bytes: u64) -> String {
+    for (unit, shift) in [("Ti", 40), ("Gi", 30), ("Mi", 20), ("Ki", 10)] {
+        if bytes > 0 && bytes.is_multiple_of(1 << shift) {
+            return format!("{}{unit}", bytes >> shift);
+        }
+    }
+    bytes.to_string()
+}
+
 /// A repository grant's `access`: read only, or read and push the session's branches (ADR 2).
 pub const READ_ONLY: &str = "ro";
 pub const READ_WRITE: &str = "rw";
@@ -771,6 +781,14 @@ pub trait PlacementBackend: Send + Sync {
             "growing a session's volume isn't supported by this placement backend",
         ))
     }
+    /// Asks the cluster to resize the session's running pod in place to `bytes` of memory, request and limit together
+    /// (ADR 39). `TooBig` when the cluster refuses it as more than the pod's node could ever have. An error for
+    /// anything else that refuses it, and by default, for a backend that can't resize pods.
+    async fn resize_memory(&self, _session_id: &str, _bytes: u64) -> Result<ResizeAsked> {
+        Err(Error::new(
+            "resizing a session's pod isn't supported by this placement backend",
+        ))
+    }
     /// Runs the tool store's installer (ADR 12) on `job` (its JSON), in a pod of its own that alone mounts the store
     /// read-write, and gives the answer it printed (JSON). Its GitHub calls carry the token `github_token` gives, if it
     /// gives one, which the backend awaits just before it starts the installer, so the token's lifetime goes to the
@@ -779,6 +797,15 @@ pub trait PlacementBackend: Send + Sync {
     async fn run_installer(&self, _job: &str, _github_token: InstallerToken<'_>) -> Result<String> {
         Err(Error::new("this placement backend has no tool store"))
     }
+}
+
+/// What came of asking for a session pod's memory to be resized (ADR 39).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResizeAsked {
+    /// The cluster took it; the kubelet applies it, or says why it can't.
+    Asked,
+    /// Refused as more than the node could ever have, in the cluster's words.
+    TooBig(String),
 }
 
 /// A volume the placement backend holds for a session, as the cluster has it.
@@ -1275,6 +1302,17 @@ mod storage_tests {
         assert_eq!(storage_bytes(" 512Mi "), Some(512 * 1024 * 1024));
         assert_eq!(storage_bytes("lots"), None);
         assert_eq!(storage_bytes("20GiB"), None);
+    }
+
+    #[test]
+    fn writes_bytes_in_the_largest_whole_unit() {
+        assert_eq!(quantity(2 << 30), "2Gi");
+        assert_eq!(quantity(1536 << 20), "1536Mi");
+        assert_eq!(quantity(1000), "1000");
+        assert_eq!(quantity(0), "0");
+        for bytes in [1 << 30, 3 << 20, 4097] {
+            assert_eq!(storage_bytes(&quantity(bytes)), Some(bytes));
+        }
     }
 
     #[test]

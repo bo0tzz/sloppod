@@ -562,9 +562,11 @@ pub async fn place(state: &AppState, session: &db::SessionRow, why: &str) -> any
     if !apply_egress(state, session.id).await? {
         anyhow::bail!("session {id} stopped acting while it was being placed");
     }
-    // A utility session (ADR 26) only runs one-shot judgements, so it gets a pod of its own size.
-    let memory = if session.kind == sloppod_protocol::api::SessionKind::Utility {
-        state.config.utility_memory.clone()
+    // A utility session (ADR 26) only runs one-shot judgements, so it gets a pod of its own size. Others start at the
+    // floor and grow in place (ADR 39); cargo's jobs follow the most they can grow to, set once for the pod's life.
+    let memory = crate::resize::placed_with(&state.config, session.kind);
+    let jobs_for = if session.kind == sloppod_protocol::api::SessionKind::Utility {
+        memory.clone()
     } else {
         state.config.session_memory.clone()
     };
@@ -594,7 +596,7 @@ pub async fn place(state: &AppState, session: &db::SessionRow, why: &str) -> any
             ]
             .into_iter()
             .chain(
-                memory
+                jobs_for
                     .as_deref()
                     .and_then(crate::placement::build_jobs)
                     .map(|jobs| ("CARGO_BUILD_JOBS".into(), jobs.to_string())),

@@ -628,7 +628,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
         uploads,
         redirect,
         streams_to,
-        memory: _,
+        memory: reports_memory,
     }) = hello(&mut stream).await
     else {
         tracing::warn!(session = %session_id, "supervisor connected without a hello");
@@ -760,6 +760,11 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     state.hub.attach_agent(session_id, agent.clone()).await;
     let _over = sloppod_session::agent::LinkOver(agent.clone());
     let _memory_linked = state.pod_memory.link(session_id);
+    // Its pod is resized from here (ADR 39), on its supervisor's readings, while this link lasts: only where the session is
+    // owned, and only with a supervisor that reports them.
+    let resizing = crate::resize::resized(&state.config, session.kind).filter(|_| reports_memory);
+    let resizer =
+        resizing.map(|_| Arc::new(tokio::sync::Mutex::new(crate::resize::Tracker::default())));
     // Linked as the replica started to drain: whether the hand-off found it or not, it's to link to the next owner
     // instead, so a session it took as unlinked and released keeps no link here.
     if state.hub.draining() {
@@ -775,7 +780,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             let _ = tx.send(ToSupervisor::Attach {
                 runtime_build: state.config.build.clone(),
                 address: state.config.own_url(),
-                memory_thresholds: None,
+                memory_thresholds: resizing.map(|sizes| sizes.thresholds()),
             });
             state.traces.found_running(session_id);
             agent.started_as(&running.ready);
@@ -817,7 +822,8 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             )
             .await
             {
-                Ok((launch, agent_launch, identities_owed)) => {
+                Ok((mut launch, agent_launch, identities_owed)) => {
+                    launch.memory_thresholds = resizing.map(|sizes| sizes.thresholds());
                     if let Some(identities) = &launch.git_identities {
                         agent.launched_with_git_identities(identities);
                     }
@@ -1084,7 +1090,22 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                     report,
                 ));
             }
-            FromSupervisor::Memory(reading) => keep_memory(&state, session_id, reading),
+            FromSupervisor::Memory(reading) => {
+                if let (Some(sizes), Some(resizer)) = (resizing, &resizer) {
+                    // In the background, one reading at a time: one that comes while the last is still being acted on
+                    // is left to the next: a resize asks the cluster once, and readings come at least every 30 s.
+                    if let Ok(tracker) = resizer.clone().try_lock_owned() {
+                        tokio::spawn(crate::resize::on_reading(
+                            state.clone(),
+                            session_id,
+                            sizes,
+                            tracker,
+                            reading.clone(),
+                        ));
+                    }
+                }
+                keep_memory(&state, session_id, reading);
+            }
             FromSupervisor::RunResult { id, output, error } => {
                 agent.run_result(id, output, error);
             }
@@ -2112,6 +2133,7 @@ mod tests {
                 at: Some(at),
             }),
             memory_limit: Some("4Gi".into()),
+            ..SessionPod::default()
         }
     }
 

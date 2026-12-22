@@ -96,7 +96,9 @@ Each image records what it was built from, and the runtime reports it: a page's 
   The chart always applies its own: the runtime's ingress (the ports above, and `networkPolicy.httpFrom` to the API, by default `[cluster, ingress]`) and, with the tool store, its installer's egress (below).
   There's no value that turns them off.
   **Upgrading from a release that had `networkPolicy.enabled`:** a deployment that set it to `false` gets both policies on upgrade, so check that `httpFrom` covers whatever reaches the API (an ingress controller in the cluster is `cluster`; one outside it needs `world` or its own entity), and drop the stale value.
-- **Room for session pods:** each session pod requests its `session.memory` (and CPU) at the same priority as the others, so Kubernetes doesn't preempt one for another.
+- **Room for session pods:** each session pod requests memory equal to its limit, at the same priority as the others, so Kubernetes doesn't preempt one for another.
+  It starts at `session.memoryFloor` (1Gi) and grows in place, a `session.memoryStep` (1Gi) at a time, up to `session.memory` (4Gi), ahead of need ([ADR 39](adr/0039-session-memory-grows-in-place.md), below).
+  A floor at or above `session.memory` places every pod at `session.memory`, never resized.
   An owner's utility session, which runs the runtime's judgements ([ADR 26](adr/0026-runtime-inference.md)), requests `session.utilityMemory` (1Gi) instead.
   `session.priorityClassName` sets that priority for all of them, and `priorityClassName` the runtime pod's, so a busy cluster doesn't preempt what every session depends on; the chart doesn't create either PriorityClass, so it has to exist already.
   A session pod already running keeps the priority it was placed with, so changing `session.priorityClassName` mixes old and new until each is placed again, and a new session at a higher class can preempt a running one meanwhile: park the live sessions before changing it (they take the new class when they wake), or give the new class `preemptionPolicy: Never`.
@@ -104,7 +106,7 @@ Each image records what it was built from, and the runtime reports it: a page's 
   A utility session isn't parked to make room: the next judgement would only wake it to wait for room itself.
   Size the nodes for the sessions you expect to have working at once; parked ones take no room.
   The runtime reads pods' `PodScheduled` condition, through its watch on session pods.
-  Cargo in a session runs one job per GiB of `session.memory` (at least 2; `CARGO_BUILD_JOBS` in the pod), rather than one per CPU of the node, so a fresh build of a large dependency tree fits the pod: sloppod's own peaked at about 4.9 GB with 20 jobs, 3.6 GB with 8 and 2 GB with 4.
+  Cargo in a session runs one job per GiB of `session.memory` (at least 2; `CARGO_BUILD_JOBS` in the pod), the most it can grow to rather than what it starts with, and rather than one per CPU of the node, so a fresh build of a large dependency tree fits the pod: sloppod's own peaked at about 4.9 GB with 20 jobs, 3.6 GB with 8 and 2 GB with 4.
   A session container that goes over its memory is killed whole, not just its largest process (Kubernetes puts every process in it in one OOM group), and the kubelet starts it again: the agent and all its commands end.
   The agent starting again within 10 minutes of that is told so, and why (`OOMKilled` and the memory limit, or the reason and exit code the kubelet gives), from the container's last state in the runtime's watch on session pods.
 
@@ -328,6 +330,9 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   The supervisor link has no version check.
   Each side ignores message types and fields it doesn't know, and the runtime sends newer messages only when the supervisor's `Hello` says it can take them.
   So an old runtime works with a newer supervisor, and a new one with an older supervisor.
+  Session pods' memory (ADR 39): a runtime from before the resize loop drops the supervisor's `Memory` readings, so a running pod can no longer grow from the floor it was placed at.
+  The rollback brings back the earlier session image as well (unless `session.image.tag` is pinned: then park the live sessions instead), and that runtime replaces each pod on another image at its next quiet moment, at its fixed `session.memory`.
+  Until then, a pod that needs more than it has runs out of memory, and the agent is told so after.
 - **Helm.**
   `helm rollback` (and Flux's `rollback` remediation, which uses it) applies the earlier revision's manifests.
   It deletes resources that only the newer revision has, such as #755's headless `-peers` Service, and puts back removed fields, such as the main Service's `authz` port.
@@ -804,6 +809,16 @@ While the cluster still owes the room it was asked for, the size the claim asks 
 A session that isn't acting — parked, stopped or deleted — is told in its transcript rather than through its agent, since a notice kept for an absent agent wakes the session when the queues are restored; one still full when it runs again is told then.
 The runtime needs `get`, `list`, `delete` and `patch` on `persistentvolumeclaims`, which the chart grants.
 
+A session pod's **memory** grows and shrinks in place ([ADR 39](adr/0039-session-memory-grows-in-place.md)), request and limit together.
+Its supervisor reads the pod's memory cgroup every second and reports it over its link, at once when use crosses `SLOPPOD_SESSION_MEMORY_GROW_AT` (0.7) of the limit or memory pressure (`some avg10`) crosses 10%; the replica the link is on, the session's owner, resizes it.
+Use is what the kernel can't reclaim (`memory.current` less page cache, tmpfs counted back in), so a build's page cache doesn't grow a pod.
+At 70% of the limit, or under pressure, the runtime patches the pod's `resize` subresource to the next size that puts use back under 70%, a step at a time, up to `session.memory`, and asks nothing more until the kubelet has applied it.
+Once the session has been idle for 10 minutes (no turn, nothing queued, none of its commands running), it shrinks to the smallest step that puts use under half, never below the floor, and only when `memory.current`, page cache included, is 256 MiB under that: the kubelet won't shrink a container below what it holds, so a pod that built stays at its size until it's parked or replaced, and starts at the floor again.
+When the node has no room for a growth (`PodResizePending`, `Deferred` or `Infeasible`, or the API server refusing a size above the node's allocatable memory), the agent is told once to carry on with less; the kubelet retries a `Deferred` one by itself, and the agent hears if it goes through.
+One that hasn't gone through by the time the session has been idle for a minute is withdrawn, back to the size the pod has, so it doesn't hold room on the node.
+The runtime needs `patch` on `pods/resize`, which the chart grants.
+Only a supervisor that says it reports its memory is given the thresholds, and only its pod is resized: one from before ADR 39 keeps the size it was placed with, the floor.
+
 A sub-session's workspace can start as a **copy** of its parent's volume ([#478](https://github.com/bo0tzz/sloppod/issues/478)).
 `spawn_session`'s `workspace: "copy"` has the child's claim cloned from the parent's (`dataSource: {kind: PersistentVolumeClaim, name: workdir-sloppod-<parent>}`, which the storage class has to support: `CloneVolume` on a CSI driver), at least as big as the one it copies; `"fresh"` gives it a volume of its own.
 It's the default for a child working on the parent's repository and fresh for one working elsewhere, and the parent's answer says which the child got — including when a copy it asked for couldn't be made, which is where a storage class with no clone support shows.
@@ -965,6 +980,7 @@ Those that end something that took a while also record it in `sloppod.event.dura
 | `sloppod.session.restarted` | `sloppod.restart.what` (`agent`, `pod`), `.why` (`mcp_servers`, `agent_exited`, `image`, `user`: its owner asked for the agent to restart mid-turn, recorded as the request goes to the supervisor) |
 | `sloppod.session.unschedulable`: a pod the cluster can't place, once it's said so | `sloppod.room.short_of` (the resources, empty when it waits for something else), `.reason` |
 | `sloppod.session.volume_grown` | `sloppod.volume.from`, `.to` (bytes) |
+| `sloppod.session.memory_resized`: a resize of a session pod's memory (ADR 39), as asked and as the kubelet answers it | `sloppod.memory.direction` (`grow`, `shrink`, `withdraw`: a growth the node couldn't fit, given up as the session went idle), `sloppod.memory.outcome` (`asked`; `done`; `deferred`: no room on the node now, the kubelet retries; `infeasible`: the node can never fit it; `error`: applying it failed, the kubelet retries; `refused`: the API server refused the ask for another reason, such as RBAC), and on the event only `.from`, `.to` (bytes) |
 | `sloppod.session.out_of_memory`: a session's pod ran out of memory (ADR 39), as its supervisor's reading shows a new count in `memory.events` (not one before the first reading on the pod's current link: the event is best-effort, and the `.events` gauge has the counts), or as the kubelet reports its container `OOMKilled` to an agent starting in it within 10 minutes (one that never starts again isn't recorded; kube-state-metrics' termination reasons show the ones it observed) | `sloppod.memory.kind` (`oom`: it hit its limit with nothing left to reclaim; `oom_kill`: the kernel killed a process for it; `container`: the whole container was killed, with the supervisor in it), and on the event only `.count` (how many since the reading before; 1 for `container`) |
 | `sloppod.quota.fell_back`: a session moved to another account because its own hit the usage limit | `sloppod.credential.kind`, `.from`, `.to` (the accounts' ids) |
 | `sloppod.quota.reset`: one of an account's quota windows started over, about the account rather than a session | `sloppod.credential.id`, `.kind`, `.owner`, `.name`, `sloppod.quota.window` (`five_hour`, `seven_day`, …), `sloppod.quota.why` (`due` when its reset passed, `early` when a report showed its use fall before that) |
