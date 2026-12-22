@@ -663,6 +663,7 @@ impl Credentials {
                 new.kind
             ))));
         };
+        tracing::info!(%owner, credential = %row.id, kind = %row.kind, name = %row.name, "a credential was added");
         Ok(Ok(row))
     }
 
@@ -779,6 +780,7 @@ impl Credentials {
         if rejected(&row).is_some() {
             self.announce(&replaced, None);
         }
+        tracing::info!(%owner, credential = %id, kind = %replaced.kind, was_refused = rejected(&row).is_some(), "a credential was given a new secret");
         Ok(Some(Ok(replaced)))
     }
 
@@ -962,6 +964,7 @@ impl Credentials {
             return Ok(false);
         }
         self.github.lock().await.remove(&id);
+        tracing::info!(%owner, credential = %id, %kind, "a credential was deleted");
         Ok(true)
     }
 
