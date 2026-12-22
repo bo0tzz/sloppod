@@ -55,6 +55,8 @@ session:
   cpu: ""
   # Also sets how many jobs cargo runs at once in a session pod: one per GiB, at least 2.
   memory: 4Gi
+  # The memory of each owner's utility session pod, which only runs the runtime's one-shot judgements (ADR 26).
+  utilityMemory: 1Gi
   # The PriorityClass every session pod runs at; empty leaves it to the cluster's default. The chart doesn't create it:
   # it has to exist already. All sessions share the one class, so none preempts another, which room-making relies on.
   # Running session pods keep the class they were placed with: park live sessions before changing it (docs/deploy.md).

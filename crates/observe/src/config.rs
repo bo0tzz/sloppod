@@ -274,6 +274,10 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_SESSION_MEMORY", default_value = "4Gi")]
     pub session_memory: Option<String>,
 
+    /// The memory of an owner's utility session pod (ADR 26), which only runs one-shot `claude -p` judgements.
+    #[arg(long, env = "SLOPPOD_UTILITY_MEMORY", default_value = "1Gi")]
+    pub utility_memory: Option<String>,
+
     /// The PriorityClass every session pod runs at. It has to exist already.
     #[arg(long, env = "SLOPPOD_SESSION_PRIORITY_CLASS")]
     pub session_priority_class: Option<String>,
