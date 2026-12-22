@@ -789,6 +789,12 @@ pub trait PlacementBackend: Send + Sync {
             "resizing a session's pod isn't supported by this placement backend",
         ))
     }
+    /// Whether the session's workspace volume can follow its pod to another node (ADR 39): bound to a volume that
+    /// isn't tied to a node, as network block storage is and local-path isn't. A pod is only moved for memory where it
+    /// can. False by default, for a backend that can't tell.
+    async fn volume_follows(&self, _session_id: &str) -> Result<bool> {
+        Ok(false)
+    }
     /// Runs the tool store's installer (ADR 12) on `job` (its JSON), in a pod of its own that alone mounts the store
     /// read-write, and gives the answer it printed (JSON). Its GitHub calls carry the token `github_token` gives, if it
     /// gives one, which the backend awaits just before it starts the installer, so the token's lifetime goes to the
@@ -957,6 +963,9 @@ pub struct AgentContext {
     /// Where the agent sends its OpenTelemetry, when the deployment collects any (#487).
     #[serde(default)]
     pub telemetry: Option<TelemetryContext>,
+    /// Whether the agent can ask for more memory for its pod (`request_memory`, ADR 39).
+    #[serde(default)]
+    pub request_memory: bool,
 }
 
 /// An Anthropic-compatible endpoint the agent's model is on, reached through the runtime, which attaches its key.

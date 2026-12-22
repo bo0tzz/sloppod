@@ -63,6 +63,7 @@ fn session_prompt(repository: bool) -> String {
         memory: None,
         work,
         telemetry: None,
+        request_memory: true,
     };
     crate::adapter::session_prompt(&context, true, true)
 }

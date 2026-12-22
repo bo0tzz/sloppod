@@ -9,6 +9,7 @@ pub mod endpoint;
 pub mod inference;
 pub mod kube;
 pub mod lifecycle;
+pub mod moves;
 pub mod link;
 pub mod litellm;
 pub mod resize;
