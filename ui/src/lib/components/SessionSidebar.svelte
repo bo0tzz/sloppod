@@ -3,10 +3,12 @@
   import { mdiChevronDown, mdiChevronRight, mdiClose } from '@mdi/js';
   import type { Snippet } from 'svelte';
   import type { PlanItem } from '#lib/acp/transcript.svelte.ts';
-  import type { Session, WorkDone } from '#lib/api.ts';
+  import type { Session, Shown, WorkDone } from '#lib/api.ts';
+  import type { PaneTarget } from '#lib/shown.ts';
   import type { QueuedMessage } from '#lib/session.svelte.ts';
   import SessionActivity from './SessionActivity.svelte';
   import SessionInfo from './SessionInfo.svelte';
+  import SessionPublications from './SessionPublications.svelte';
   import SessionTags from './SessionTags.svelte';
   import SessionWaits from './SessionWaits.svelte';
   import WorkDoneList from './WorkDoneList.svelte';
@@ -17,6 +19,9 @@
     snoozed,
     snoozedCount,
     workDone,
+    shown,
+    onOpenShown,
+    onShownChanged,
     session,
     onSessionChange,
     plan,
@@ -37,6 +42,10 @@
     snoozed: Snippet;
     snoozedCount: number;
     workDone: WorkDone[];
+    /** The files and ports shown in the session, for its live public links. */
+    shown: Shown[];
+    onOpenShown?: (target: PaneTarget) => void;
+    onShownChanged: () => void;
     session: Session | null;
     onSessionChange: (session: Session) => void;
     /** The agent's latest plan in the transcript loaded, if it holds one. */
@@ -102,6 +111,7 @@
     <SessionWaits {session} />
     <SessionActivity {session} {plan} {running} {queue} />
   {/if}
+  <SessionPublications {shown} onOpen={onOpenShown} onChanged={onShownChanged} />
   <section class="flex flex-col gap-2 border-t pt-3" aria-label="Work done">
     <h2 class="text-sm font-semibold">Work done</h2>
     <WorkDoneList items={workDone} />

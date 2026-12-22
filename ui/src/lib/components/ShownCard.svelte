@@ -3,7 +3,7 @@
   import { mdiDownload, mdiEarth, mdiFileOutline, mdiImageOutline, mdiLanConnect, mdiOpenInApp } from '@mdi/js';
   import { api, type Publication, type Shown } from '#lib/api.ts';
   import { absoluteTime, bytes, clockTime } from '#lib/format.ts';
-  import { clock, expiryText, isLive } from '#lib/publishing.svelte.ts';
+  import { clock, expiryText, isLive, publishedHere as published } from '#lib/publishing.svelte.ts';
   import { INLINE_TYPES, isPort, publicLink, shownUrl, type PaneTarget } from '#lib/shown.ts';
   import { Copier, publishCopy, startCopy, type CopyState } from '#lib/copy.svelte.ts';
   import Dialog from './Dialog.svelte';
@@ -50,7 +50,7 @@
     const here = publishedHere?.shown_id === file?.id ? publishedHere : null;
     const fetched = file?.publication ?? null;
     const newest = here && (!fetched || here.updated_at >= fetched.updated_at) ? here : fetched;
-    return newest && newest.id !== endedHere && isLive(newest, clock.now) ? newest : null;
+    return newest && newest.id !== endedHere && !published.revoked.has(newest.id) && isLive(newest, clock.now) ? newest : null;
   });
   let publishing = $state(false);
   let publishError = $state<string | null>(null);
@@ -92,6 +92,7 @@
         expiresAt = live.expires_at;
       }
       publishedHere = await api.publishShown(file.session_id, file.id, expiresAt);
+      published.publish(publishedHere.id, publishedHere);
       if (!publishedHere.url) {
         copy?.give(null);
         publishError = "Published, but its link couldn't be loaded: find it in Settings, under Published files.";
