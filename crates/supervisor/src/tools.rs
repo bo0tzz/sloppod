@@ -85,13 +85,50 @@ pub fn env(home: &Path) -> Vec<(String, String)> {
     ]
 }
 
+/// The directory mise installs `tool` (a `mise.toml` name or a backend, e.g. `sops` or `aqua:getsops/sops`) under, in
+/// an installs directory such as the store: its name in kebab case, without core's prefix.
+pub fn install_dir(tool: &str) -> PathBuf {
+    use heck::ToKebabCase;
+    PathBuf::from(tool.strip_prefix("core:").unwrap_or(tool).to_kebab_case())
+}
+
+/// For each tool of `request` that `mise.toml` names other than by its backend (`sops` for `aqua:getsops/sops`): the
+/// directory mise looks for it under, and the one the installer installed it under, which it names by the backend. The
+/// session's view links the first to the second ([`build_view`]).
+pub fn aliases(request: &InstallRequest) -> Vec<(PathBuf, PathBuf)> {
+    let Ok(entries) =
+        sloppod_protocol::tool_store::lock_entries(&request.mise_lock, &request.platform)
+    else {
+        return Vec::new();
+    };
+    let mut aliases: Vec<(PathBuf, PathBuf)> = entries
+        .iter()
+        .flat_map(|(tool, entries)| {
+            entries
+                .iter()
+                .filter_map(|e| e.backend.as_deref())
+                .map(|backend| (install_dir(tool), install_dir(backend)))
+        })
+        .filter(|(named, installed)| named != installed)
+        .collect();
+    aliases.sort();
+    aliases.dedup();
+    aliases
+}
+
 /// Makes the session's view of the store: links to everything in it but the entries in `hidden` (`<tool dir>/<version>`,
 /// e.g. `jq/1.7.1`), which mise then doesn't see. That's how a store entry the installer refused (one upstream has since
 /// replaced) stays out of the session's reach rather than running from the store anyway. A tool directory with nothing
 /// hidden is one link, so versions installed into it later show; one with something hidden is a directory of links,
 /// without the hidden versions and the aliases (`latest`, `1`) that point at them. The view is replaced whole, through
-/// a link swapped in at once.
-pub fn build_view(store: &Path, home: &Path, hidden: &[PathBuf]) -> anyhow::Result<()> {
+/// a link swapped in at once. Each of `aliases` (as [`aliases`] gives them) links the name mise looks for a tool under
+/// to the view's entry for the directory the installer installed it under, so what that leaves out stays out.
+pub fn build_view(
+    store: &Path,
+    home: &Path,
+    hidden: &[PathBuf],
+    aliases: &[(PathBuf, PathBuf)],
+) -> anyhow::Result<()> {
     let link = view_path(home);
     let parent = link.parent().expect("the view is in a directory");
     std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
@@ -127,6 +164,12 @@ pub fn build_view(store: &Path, home: &Path, hidden: &[PathBuf]) -> anyhow::Resu
                 continue;
             }
             symlink(&version.path(), &view.join(&tool).join(&at))?;
+        }
+    }
+    for (named, installed) in aliases {
+        let at = view.join(named);
+        if view.join(installed).exists() && at.symlink_metadata().is_err() {
+            symlink(installed, &at)?;
         }
     }
     let swap = parent.join(format!("{name}.link"));
@@ -669,7 +712,7 @@ mod tests {
         std::fs::write(store.join(".mise-installs.toml"), "").unwrap();
         let home = root.join("home");
 
-        build_view(&store, &home, &[]).unwrap();
+        build_view(&store, &home, &[], &[]).unwrap();
         let view = view_path(&home);
         assert_eq!(
             names(&view),
@@ -684,6 +727,7 @@ mod tests {
             &store,
             &home,
             &[PathBuf::from("github-burnt-sushi-ripgrep/14.1.1")],
+            &[],
         )
         .unwrap();
         let rg = view.join("github-burnt-sushi-ripgrep");
@@ -706,6 +750,79 @@ mod tests {
     }
 
     #[test]
+    fn install_dirs_are_named_as_mise_names_them() {
+        // What mise 2026.12 makes of each, read off its installs directory.
+        for (tool, dir) in [
+            ("aqua:getsops/sops", "aqua-getsops-sops"),
+            ("aqua:FiloSottile/age", "aqua-filo-sottile-age"),
+            ("github:XAMPPRocky/tokei", "github-xampp-rocky-tokei"),
+            (
+                "github:theseus-rs/postgresql-binaries",
+                "github-theseus-rs-postgresql-binaries",
+            ),
+            ("gitlab:gitlab-org/cli", "gitlab-gitlab-org-cli"),
+            ("github:a.b/c.d", "github-a-b-c-d"),
+            ("core:node", "node"),
+            ("sops", "sops"),
+        ] {
+            assert_eq!(install_dir(tool), PathBuf::from(dir), "{tool}");
+        }
+    }
+
+    /// A tool `mise.toml` names by its short name is found under that name, which mise looks for, in the directory the
+    /// installer named by its backend; one named by its backend, or core's, needs nothing. What the view leaves out of
+    /// the installer's directory, it leaves out under the short name too.
+    #[test]
+    fn a_tool_named_short_is_found_under_its_backends_directory() {
+        let request = InstallRequest {
+            mise_toml: String::new(),
+            mise_lock: r#"
+[[tools.sops]]
+version = "3.13.3"
+backend = "aqua:getsops/sops"
+[[tools.sops]]
+version = "3.12.0"
+backend = "aqua:getsops/sops"
+[[tools."github:cli/cli"]]
+version = "2.62.0"
+backend = "github:cli/cli"
+[[tools.node]]
+version = "24.1.0"
+backend = "core:node"
+"#
+            .into(),
+            platform: "linux-x64".into(),
+            rust_toolchain: None,
+        };
+        let aliases = aliases(&request);
+        assert_eq!(
+            aliases,
+            [(PathBuf::from("sops"), PathBuf::from("aqua-getsops-sops"))]
+        );
+
+        let root = scratch();
+        let store = root.join("store");
+        tool(&store, "aqua-getsops-sops", &["3.13.3", "3.12.0"], &[]);
+        let home = root.join("home");
+        build_view(&store, &home, &[], &aliases).unwrap();
+        let view = view_path(&home);
+        assert_eq!(
+            std::fs::canonicalize(view.join("sops/3.13.3")).unwrap(),
+            std::fs::canonicalize(store.join("aqua-getsops-sops/3.13.3")).unwrap()
+        );
+
+        build_view(
+            &store,
+            &home,
+            &[PathBuf::from("aqua-getsops-sops/3.12.0")],
+            &aliases,
+        )
+        .unwrap();
+        assert!(view.join("sops/3.13.3").exists());
+        assert!(!view.join("sops/3.12.0").exists());
+    }
+
+    #[test]
     fn only_the_views_it_made_are_cleared() {
         let root = scratch();
         let store = root.join("store");
@@ -713,8 +830,8 @@ mod tests {
         let home = root.join("home");
         let parent = view_path(&home).parent().unwrap().to_owned();
         std::fs::create_dir_all(parent.join("tool-store-mine")).unwrap();
-        build_view(&store, &home, &[]).unwrap();
-        build_view(&store, &home, &[]).unwrap();
+        build_view(&store, &home, &[], &[]).unwrap();
+        build_view(&store, &home, &[], &[]).unwrap();
         let names = names(&parent);
         assert!(names.contains(&"tool-store-mine".to_owned()), "{names:?}");
         assert_eq!(

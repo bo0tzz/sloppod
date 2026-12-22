@@ -4620,6 +4620,7 @@ dependencies = [
  "base64 0.23.1",
  "clap",
  "futures",
+ "heck",
  "rcgen",
  "reqwest",
  "rustix",

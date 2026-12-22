@@ -330,14 +330,15 @@ echo "$out" | tail -3
 kill "$installer_follower" 2>/dev/null || true
 # Both run from the store: mise resolves them to the session's view of it, which links into what the installer wrote
 # into it, and the store is read-only to the session. The versions come from the fixture itself, so a Renovate bump of
-# it needs no change here.
+# it needs no change here. The fixture names them short (`sops`, `age`), and the installer installs them under their
+# backends (`aqua-getsops-sops`): the view links the one to the other.
 locked() { sed -n "s/^$1 = \"\(.*\)\"$/\1/p" "$here/e2e-repo/mise.toml"; }
 sops_version=$(locked sops)
 age_version=$(locked age)
 [[ -n $sops_version && -n $age_version ]] || fail "the fixture's mise.toml doesn't name sops and age"
-grep -q "from-store sops=.* real=/opt/sloppod/tool-store/sops/$sops_version/" <<<"$out" ||
+grep -q "from-store sops=.* real=/opt/sloppod/tool-store/aqua-getsops-sops/$sops_version/" <<<"$out" ||
   { installer_diagnosis; fail "sops isn't the store's: $out"; }
-grep -q "from-store age=.* real=/opt/sloppod/tool-store/age/$age_version/" <<<"$out" ||
+grep -q "from-store age=.* real=/opt/sloppod/tool-store/aqua-filo-sottile-age/$age_version/" <<<"$out" ||
   { installer_diagnosis; fail "age isn't the store's: $out"; }
 grep -q "sops $sops_version" <<<"$out" || { installer_diagnosis; fail "sops --version: $out"; }
 grep -q "v$age_version" <<<"$out" || { installer_diagnosis; fail "age --version: $out"; }

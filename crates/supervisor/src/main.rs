@@ -1295,7 +1295,7 @@ async fn prepare(
     if let Some(store) = &store {
         env.extend(tools::env(Path::new(&home)));
         // All of it until the installer says which of its entries to hide.
-        if let Err(e) = tools::build_view(store, Path::new(&home), &[]) {
+        if let Err(e) = tools::build_view(store, Path::new(&home), &[], &[]) {
             tracing::warn!(
                 error = format!("{e:#}"),
                 "making the view of the tool store"
@@ -1599,8 +1599,9 @@ async fn tools_from_store(
             (outcomes, error)
         }
     };
-    let hidden = hidden_entries(store, env, repo, &outcomes).await;
-    if let Err(e) = tools::build_view(store, home, &hidden) {
+    let aliases = tools::aliases(&request);
+    let hidden = hidden_entries(store, env, repo, &outcomes, &aliases).await;
+    if let Err(e) = tools::build_view(store, home, &hidden, &aliases) {
         tracing::warn!(
             error = format!("{e:#}"),
             "making the view of the tool store"
@@ -1671,12 +1672,13 @@ fn hidden_in_view(outcome: &sloppod_protocol::tool_store::ToolOutcome) -> bool {
 }
 
 /// Where in the store (`<tool dir>/<version>`) the entries are that [`hidden_in_view`] leaves out of the session's
-/// view, as mise finds them there.
+/// view, as mise finds them there, or under the directory the installer names by the tool's backend (`aliases`).
 async fn hidden_entries(
     store: &Path,
     env: &[(String, String)],
     repo: &Repo,
     outcomes: &[sloppod_protocol::tool_store::ToolOutcome],
+    aliases: &[(PathBuf, PathBuf)],
 ) -> Vec<PathBuf> {
     let mut env = env.to_vec();
     env.push((
@@ -1699,6 +1701,17 @@ async fn hidden_entries(
                 ..
             }
         );
+        let named = tools::install_dir(&outcome.tool);
+        let installed: Vec<PathBuf> = aliases
+            .iter()
+            .filter(|(n, _)| *n == named)
+            .map(|(_, i)| i.join(version))
+            .filter(|entry| store.join(entry).exists())
+            .collect();
+        if !installed.is_empty() {
+            hidden.extend(installed);
+            continue;
+        }
         let spec = format!("{}@{version}", outcome.tool);
         let found = Command::new("mise")
             .args(["where", &spec])
