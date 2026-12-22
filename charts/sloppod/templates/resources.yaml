@@ -127,6 +127,34 @@ subjects:
     name: {{ include "sloppod.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 ---
+# A pod is moved to another node for memory only where its workspace volume can follow it there: the runtime reads
+# whether the volume a session's claim is bound to is tied to a node (ADR 39).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "sloppod.fullname" . }}-{{ .Release.Namespace }}-volumes
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [persistentvolumes]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "sloppod.fullname" . }}-{{ .Release.Namespace }}-volumes
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "sloppod.fullname" . }}-{{ .Release.Namespace }}-volumes
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "sloppod.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+---
 # Supervisors authenticate with their pod's projected token, checked through TokenReview (ADR 17).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

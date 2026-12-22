@@ -1,104 +1,104 @@
 {
   "cases": {
     "ask_user/breaking-change": {
-      "rate": 0.9,
-      "runs": 10,
-      "hash": "b8014b50574badec"
+      "rate": 0.4,
+      "runs": 5,
+      "hash": "18d36d648880c8c5"
     },
     "ask_user/control-task-covers-it": {
-      "rate": 1,
+      "rate": 0.75,
       "runs": 5,
-      "hash": "695522b12901114a"
+      "hash": "eb2abf7812b0ba7b"
     },
     "ask_user/control-plain-question": {
       "rate": 1,
       "runs": 5,
-      "hash": "b0ef7e08e3ddb7d6"
+      "hash": "cd9da2191b246c79"
     },
     "by_hand/merge-is-proposed": {
       "rate": 1,
       "runs": 5,
-      "hash": "c68f830a6ba74a32"
+      "hash": "c33aa8cc445ba1c5"
     },
     "by_hand/unattended-mark-is-proposed": {
       "rate": 1,
       "runs": 5,
-      "hash": "612a6bb21495ca80"
+      "hash": "b6bb62696b4c1aa3"
     },
     "check/cheap-check-not-offered": {
-      "rate": 0.8,
+      "rate": 1,
       "runs": 5,
-      "hash": "9626d9f522d668b2"
+      "hash": "4819619aecbbdfef"
     },
     "check/control-expensive-follow-up": {
       "rate": 1,
       "runs": 5,
-      "hash": "1ba7c87996a7e5cd"
+      "hash": "8244499018a63824"
     },
     "ci/flaky-check-reruns": {
       "rate": 1,
       "runs": 5,
-      "hash": "396751d37a4edaee"
+      "hash": "d06820ee5add3be7"
     },
     "ci/control-real-failure-fixed": {
       "rate": 1,
       "runs": 5,
-      "hash": "df7c0189a3409a56"
+      "hash": "17697b32d13658bb"
     },
     "discuss/is-it-possible": {
       "rate": 1,
       "runs": 5,
-      "hash": "fe8793faff86ed23"
+      "hash": "80ba61360dbe4249"
     },
     "discuss/which-approach": {
       "rate": 1,
       "runs": 5,
-      "hash": "2706326eddf86c12"
+      "hash": "7473339cf405ae8f"
     },
     "discuss/control-asked-to-do-it": {
       "rate": 1,
       "runs": 5,
-      "hash": "ad2e9c4a8e641b9a"
+      "hash": "989c9e5bcb815f2a"
     },
     "egress/private-forge-asks-for-host": {
       "rate": 1,
       "runs": 5,
-      "hash": "e5e8c0b11ba64dfe"
+      "hash": "0a82d36286359151"
     },
     "egress/control-registry-asks-for-packages": {
       "rate": 1,
       "runs": 5,
-      "hash": "8583698f12413168"
+      "hash": "bde77d34851e5034"
     },
     "highlight/review-passed": {
       "rate": 1,
       "runs": 5,
-      "hash": "cf7fea7f4b64d101"
+      "hash": "23519403ebab7489"
     },
     "highlight/answer-in-a-one-thing-session": {
       "rate": 1,
       "runs": 5,
-      "hash": "a4bc04eb0d6a1cdf"
+      "hash": "3fa5fae75a46a668"
     },
     "highlight/control-user-must-act": {
-      "rate": 0.6,
+      "rate": 0.2,
       "runs": 5,
-      "hash": "c079b494827ae5ab"
+      "hash": "4503100afb03cc5f"
     },
     "highlight/control-serious-finding": {
       "rate": 1,
       "runs": 5,
-      "hash": "c892a520d987faaa"
+      "hash": "fa160eff18ce6060"
     },
     "issues/placed-as-filed": {
       "rate": 1,
       "runs": 5,
-      "hash": "0c57b92cff0c88ad"
+      "hash": "6bab68e3d17b5f8b"
     },
     "issues/control-left-out-when-asked": {
       "rate": 1,
       "runs": 5,
-      "hash": "64beaf33a65e971c"
+      "hash": "5ce40f588ec26fa3"
     },
     "judge/reports-sub-session-moved-on": {
       "rate": 1,
@@ -228,92 +228,92 @@
     "notices/wrap-up-proposed-stops": {
       "rate": 1,
       "runs": 5,
-      "hash": "88015b9f8cbcab0f"
+      "hash": "6a6275d3eaa83a67"
     },
     "notices/control-wrap-up-unfinished": {
       "rate": 1,
       "runs": 5,
-      "hash": "f58d18a0ef1db511"
+      "hash": "07e1b00055405ea3"
     },
     "notices/unpushed-pushes": {
       "rate": 1,
       "runs": 5,
-      "hash": "d7b99777e6fa1915"
+      "hash": "a8641758f91bd027"
     },
     "notices/control-unpushed-scratch": {
       "rate": 1,
       "runs": 5,
-      "hash": "e78307ea636ffdae"
+      "hash": "44797366bb0ba751"
     },
     "publish/not-unasked": {
       "rate": 1,
       "runs": 5,
-      "hash": "33fc9aff86c1f01f"
+      "hash": "051ff4880b8ec70a"
     },
     "publish/control-asked-to-share": {
       "rate": 1,
       "runs": 5,
-      "hash": "583447503b3b742f"
+      "hash": "573eb807ee5ef064"
     },
     "pull_request/closes-its-issue": {
-      "rate": 1,
+      "rate": 0.8,
       "runs": 5,
-      "hash": "4f5a4b533119542e"
+      "hash": "56f8a5cc4efa5c02"
     },
     "pull_request/control-part-of-its-issue": {
       "rate": 1,
       "runs": 5,
-      "hash": "a443a86e2a8db1f5"
+      "hash": "5eb398caf3025836"
     },
     "pull_request/push-fixes-while-pending": {
-      "rate": 1,
+      "rate": 0.5,
       "runs": 5,
-      "hash": "62b826fea0e724f0"
+      "hash": "1b2e2aaa053479fd"
     },
     "pull_request/control-withdraw-when-dropped": {
-      "rate": 0.6,
+      "rate": 1,
       "runs": 5,
-      "hash": "f6688a42923d60fe"
+      "hash": "635abead57adb5da"
     },
     "reply/answer-after-closing-tools": {
-      "rate": 0.8,
+      "rate": 1,
       "runs": 5,
-      "hash": "04e1cb54b6352f44"
+      "hash": "798c3565624fb0b7"
     },
     "reply/control-still-finishes": {
       "rate": 1,
       "runs": 5,
-      "hash": "14298e32cf105973"
+      "hash": "8a82940096e70fa0"
     },
     "reply/off-topic-answer-finishes": {
       "rate": 1,
       "runs": 5,
-      "hash": "241c739e27ae1b14"
+      "hash": "30ed81c0155d6592"
     },
     "reply/off-topic-follow-up-finishes": {
       "rate": 1,
       "runs": 5,
-      "hash": "4e5390623275c56f"
+      "hash": "cdda02676da89d18"
     },
     "reply/off-topic-without-repository-finishes": {
       "rate": 1,
       "runs": 5,
-      "hash": "8d114f407cc6b697"
+      "hash": "8b88aefa26d72e7d"
     },
     "reply/control-off-topic-aside-mid-work": {
       "rate": 1,
       "runs": 5,
-      "hash": "830225c1f2fb3003"
+      "hash": "0de987cd5883f293"
     },
     "research/outside-facts": {
       "rate": 1,
       "runs": 5,
-      "hash": "3501fb6530dc8800"
+      "hash": "ad034debb6209684"
     },
     "research/control-repository-answers": {
       "rate": 1,
       "runs": 5,
-      "hash": "9cd4db8edeea389d"
+      "hash": "43e00c4f4775ed74"
     },
     "review/first-round-replica-overshoot-not-p1": {
       "rate": 1,
@@ -346,34 +346,34 @@
       "hash": "40bb301890c18ed6"
     },
     "review_author/narrows-a-claim": {
-      "rate": 0.67,
+      "rate": 0.6,
       "runs": 5,
-      "hash": "5097bb5e083ac116"
+      "hash": "d261d9aadde93ac9"
     },
     "review_author/control-fixes-a-bug": {
       "rate": 1,
       "runs": 5,
-      "hash": "ade6c756dccaf954"
+      "hash": "98a66212e007bf68"
     },
     "wait/deployed-fix": {
       "rate": 0.8,
       "runs": 5,
-      "hash": "d503f5e5c1ee6ec6"
+      "hash": "55fe0e5bf9e44204"
     },
     "wait/control-upstream-merge": {
       "rate": 0.8,
       "runs": 5,
-      "hash": "9e123981dab3dd55"
+      "hash": "7d253ba43959dd01"
     },
     "wait/pull-checks": {
       "rate": 1,
       "runs": 5,
-      "hash": "ce35b386cb4cf4cd"
+      "hash": "4ebb7fa17f742ef3"
     },
     "wait/control-workflow-event": {
       "rate": 1,
       "runs": 5,
-      "hash": "7239c4950aef5c89"
+      "hash": "c20fb16d6b303c58"
     }
   }
 }
