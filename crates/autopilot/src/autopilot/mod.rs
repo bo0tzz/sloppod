@@ -445,11 +445,11 @@ pub async fn start(
         return Err(StartError::Invalid("a run goes for at most a week".into()));
     }
     let ends_at = if metered {
-        let resets_at = pace::five_hour_reset(&state.db, account, now).await?;
+        let (resets_at, held) = pace::five_hour_reset(&state.db, account, now).await?;
         if target.is_some() {
             pace::latest_end(now, resets_at, ends_at)
         } else {
-            pace::snap(now, resets_at, ends_at)
+            pace::snap_held(now, resets_at, &held, ends_at)
         }
     } else {
         ends_at
@@ -1644,7 +1644,7 @@ async fn settle_landed(state: &AppState) {
     };
     for session in landed {
         let settled = sqlx::query(
-            "update sessions set settled_at = now(), autopilot_run = null where id = $1 and phase = 'parked'",
+            "update sessions set settled_at = now(), last_settled_at = now(), autopilot_run = null where id = $1 and phase = 'parked'",
         )
         .bind(session.id)
         .execute(&state.db)

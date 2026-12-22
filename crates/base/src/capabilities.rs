@@ -144,8 +144,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: capability::WEB_READ,
         grantable: true,
-        // It reaches any host, so a session has it only when its owner chooses it.
-        start: Start::Optional,
+        // On unless the owner leaves it out (ADR 2, 2026-12-22): a session asked about outside facts needs it, and
+        // asking for it mid-turn is a delay agents skip by answering from memory.
+        start: Start::Offered,
         // Passed on like `packages`, unless the parent leaves it out.
         always_inherited: false,
         needs: None,
@@ -222,6 +223,16 @@ pub const BUILTINS: &[Builtin] = &[
         name: capability::KUBE,
         // Asked for with `request_grant` or given from the grants list, with its level and scope; never in a starting
         // set (ADR 2, 2026-12-10).
+        grantable: true,
+        start: Start::Not,
+        always_inherited: false,
+        needs: None,
+        parts: &[Part::Kube],
+    },
+    Builtin {
+        name: capability::NAMESPACE,
+        // Asked for with `request_grant` or given from the grants list, with its quota; never in a starting set, like
+        // `kube`, whose machinery it's made with (ADR 13, 2026-12-22).
         grantable: true,
         start: Start::Not,
         always_inherited: false,
@@ -404,6 +415,7 @@ pub fn describe(grant: &Grant) -> String {
             }
         ),
         capability::KUBE => crate::kube_access::describe(&grant.params),
+        capability::NAMESPACE => crate::namespaces::describe(&grant.params),
         // A capability the owner defined says what it is itself.
         other => match grant.param("description") {
             Some(description) => description.to_owned(),
@@ -455,7 +467,7 @@ mod tests {
             offered(|_| false),
             ["github", "packages", "history", "subsessions", "web:read"]
         );
-        assert!(!on_by_default("web:read") && builtin("web:read").unwrap().grantable);
+        assert!(on_by_default("web:read") && builtin("web:read").unwrap().grantable);
         assert!(has_part("web:read", &Part::Web) && !has_part("packages", &Part::Web));
         assert_eq!(
             offered(|kind| kind == CHATGPT),

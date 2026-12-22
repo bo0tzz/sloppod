@@ -4349,7 +4349,7 @@ async fn a_session_parked_while_it_waits_for_its_limit_is_woken_at_the_reset() {
     let mut woken = wakes(&h.hub);
 
     h.hub.resume_after_limit(h.id, until).await;
-    assert_eq!(woken.recv().await, Some((h.id, WakeFor::Message)));
+    assert_eq!(woken.recv().await, Some((h.id, WakeFor::LimitReset)));
     assert!(kept_texts(&h).await[0].contains("usage limit"));
     assert_eq!(h.hub.limited_until(h.id).await, None);
 }
@@ -4733,6 +4733,7 @@ fn egress_spec(row: &SessionRow) -> sloppod_contracts::EgressSpec {
         kube: false,
         kube_epoch: String::new(),
         web_read: false,
+        workload_namespace: None,
     }
 }
 

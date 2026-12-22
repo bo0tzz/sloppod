@@ -165,6 +165,10 @@ const offered = [
 ];
 /** Set by `/_mock/quotas`: what `GET /api/v1/quotas` answers. */
 let quotas = [];
+/** Set by `/_mock/reset-answers`: what using a reset answers, one per request (`{outcome, windows_reset}` or `{status, message}`). */
+let resetAnswers = [];
+/** The bodies of the requests to use a reset, since the answers were last set. */
+let resetUses = [];
 /** Set by `/_mock/suggestions`: what `GET /api/v1/autopilot/suggestions` answers, less the runs suggested on an account a run is going on. */
 let suggested = { suggestions: [], recheck_at: null };
 
@@ -543,7 +547,32 @@ const KUBE = {
   max_write_hours: 8,
 };
 /** A `kube` grant checked as the runtime would (`KubeAccess::check`), or why it's refused. */
+/** What the mock offers of `namespace` (ADR 13): the default quota and the most a grant may ask for. */
+const NAMESPACE = {
+  default: { cpu: '2', memory: '4Gi', storage: '10Gi', pods: '10' },
+  max: { cpu: '8', memory: '16Gi', storage: '50Gi', pods: '50' },
+};
+const quantity = (text) => {
+  const m = /^(\d+(?:\.\d+)?)(m|k|M|G|T|Ki|Mi|Gi|Ti)?$/.exec(String(text).trim());
+  if (!m) return NaN;
+  const scale = { m: 1e-3, k: 1e3, M: 1e6, G: 1e9, T: 1e12, Ki: 2 ** 10, Mi: 2 ** 20, Gi: 2 ** 30, Ti: 2 ** 40 }[m[2]] ?? 1;
+  return Number(m[1]) * scale;
+};
+/** A `namespace` grant's quota, checked as the runtime does: the default for what it leaves out, within the max. */
+function checkQuota(asked) {
+  const quota = { ...NAMESPACE.default, ...(asked ?? {}) };
+  for (const part of ['cpu', 'memory', 'storage', 'pods']) {
+    const value = quantity(quota[part]);
+    if (!(value > 0)) return { error: `\`quota.${part}\` is a Kubernetes quantity above none` };
+    if (value > quantity(NAMESPACE.max[part])) return { error: `\`quota.${part}\` is at most ${NAMESPACE.max[part]} on this deployment` };
+  }
+  return { quota };
+}
+const namespaceDescription = (namespace, q) =>
+  `A namespace of its own, ${namespace}, for workloads such as a throwaway database; at most ${q.cpu} CPU, ${q.memory} of memory, ${q.storage} of storage and ${q.pods} pods in all.`;
+
 function checkKube(params) {
+
   const level = KUBE.levels.find((l) => l.name === params?.level && !l.unavailable);
   if (!level) return { error: '`level` is one of read, write' };
   const cluster = params.cluster === true;
@@ -1500,6 +1529,33 @@ async function agentScript(session, turn, prompt) {
     return;
   }
 
+  // `Publish site: <path>` shows the page and proposes publishing its directory with it (`propose_publish {site: true}`).
+  if (/^publish site:/i.test(prompt)) {
+    const path = prompt.replace(/^publish site:\s*/i, '').trim();
+    await step(1);
+    const file = createShown(session, path);
+    const snapshot = randomUUID();
+    const files = {
+      [file.name]: { type: 'text/html', bytes: Buffer.from('<link rel="stylesheet" href="style.css"><p id="styled">site</p>') },
+      'style.css': { type: 'text/css', bytes: Buffer.from('#styled { color: rgb(1, 2, 3) }') },
+    };
+    snapshots.set(snapshot, { bytes: files[file.name].bytes, type: 'text/html', name: file.name, files });
+    const size = Object.values(files).reduce((sum, f) => sum + f.bytes.length, 0);
+    const proposal = {
+      id: randomUUID(),
+      session_id: session.data.id,
+      kind: 'sloppod.shown.publish',
+      status: 'pending',
+      payload: { shown: file.id, snapshot, name: file.name, content_type: 'text/html', size, site: true, files: 2, update: false },
+      summary: `publishing the site at ${file.name} (2 files) at a public link`,
+      created_at: now(),
+    };
+    proposals.set(proposal.id, proposal);
+    broadcastProposal(proposal);
+    await say("I've proposed publishing the site.");
+    return;
+  }
+
   // `Publish: <path>` shows the file and proposes publishing it (`show_user {path, publish: true}`).
   if (/^publish:/i.test(prompt)) {
     const path = prompt.replace(/^publish:\s*/i, '').trim();
@@ -2177,8 +2233,8 @@ const availableRepos = () => (credentials.some((c) => c.kind === 'github-app') ?
 /** What a new session can start with besides model access, memory and the repository: the runtime's `starting::offered`. */
 // Model access and docs come with every session, so they aren't chosen.
 const startingCapabilities = () => ['github', 'packages', 'history', 'subsessions', 'web:read', ...(credentials.some((c) => c.kind === 'chatgpt') ? ['codex'] : [])];
-/** Those a session has unless the user leaves them out: codex, sub-sessions and web:read only when chosen. */
-const onByDefault = () => startingCapabilities().filter((capability) => !['codex', 'subsessions', 'web:read'].includes(capability));
+/** Those a session has unless the user leaves them out: codex and sub-sessions only when chosen. */
+const onByDefault = () => startingCapabilities().filter((capability) => !['codex', 'subsessions'].includes(capability));
 /** A suggestion, as `starting::suggestion` makes it. */
 const suggestion = (repo, from = repo ? 'message' : null) => ({ repo, repo_from: from, capabilities: onByDefault(), offered: startingCapabilities() });
 
@@ -2212,7 +2268,7 @@ function createSession({ prompt, repo, title, capabilities, parent, starting, im
   const sessionRepo = starting ? starting.repo : repo === undefined ? deriveRepo(prompt) : repo;
   const branch = sessionRepo ? `sloppod/${id.slice(0, 8)}` : null;
   // Like the runtime: the chosen capabilities, and GitHub too when there's a repository, which needs it.
-  const chosen = (capability) => (capabilities ?? ['github', 'packages', 'history']).includes(capability) || (capability === 'github' && sessionRepo);
+  const chosen = (capability) => (capabilities ?? ['github', 'packages', 'history', 'web:read']).includes(capability) || (capability === 'github' && sessionRepo);
   const session = new MockSession({
     id,
     title: title ?? (defaultTitle(prompt) || images[0]?.uri || uploaded.get(uploads[0])?.upload.name || 'Image'),
@@ -2866,6 +2922,17 @@ async function handleApi(req, res, url) {
       });
       return res.end(snapshot.bytes);
     }
+    if (parts.length >= 5 && parts[1] === 'snapshots' && parts[3] === 'files' && method === 'GET') {
+      const path = parts.slice(4).map(decodeURIComponent).join('/');
+      const file = snapshots.get(parts[2])?.files?.[path];
+      if (!file) return json(res, 404, { error: { code: 'not_found', message: 'no such file' } });
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-disposition': `attachment; filename="${path.split('/').pop()}"`,
+        'x-content-type-options': 'nosniff',
+      });
+      return res.end(file.bytes);
+    }
     if (parts.length === 2 && method === 'DELETE') {
       const publication = publications.get(parts[1]);
       if (!publication) return json(res, 404, { error: { code: 'not_found', message: 'no such publication' } });
@@ -2875,6 +2942,7 @@ async function handleApi(req, res, url) {
     }
   }
   if (parts[0] === 'kube' && parts.length === 1 && method === 'GET') return json(res, 200, KUBE);
+  if (parts[0] === 'namespace' && parts.length === 1 && method === 'GET') return json(res, 200, NAMESPACE);
   if (parts[0] === 'kube' && parts[1] === 'check' && method === 'POST') {
     const { params: _, ...checked } = checkKube(await readBody(req));
     return checked.error ? json(res, 400, { error: checked.error }) : json(res, 200, checked);
@@ -3293,7 +3361,21 @@ async function handleApi(req, res, url) {
         void notifyAgent(session, 'sloppod: the user granted this session work.', 'Thanks, I can see the work graph now.');
         return json(res, 201, session.data);
       }
+      if (body.capability === 'namespace') {
+        const checked = checkQuota(body.params?.quota);
+        if (checked.error) return json(res, 400, { error: checked.error });
+        const namespace = `sloppod-s-${session.data.id}`;
+        const description = namespaceDescription(namespace, checked.quota);
+        const held = session.data.grants.find((grant) => grant.capability === 'namespace');
+        // Another quota for the one it has changes it in place.
+        if (held) Object.assign(held, { params: { ...held.params, quota: checked.quota }, description });
+        else session.data.grants.push(newGrant('namespace', { namespace, quota: checked.quota }, description, body.expires_at));
+        session.broadcast();
+        void notifyAgent(session, 'sloppod: the user granted this session namespace.', 'Thanks, I have a namespace of my own now.');
+        return json(res, 201, session.data);
+      }
       if (body.capability === 'kube') {
+
         const checked = checkKube(body.params);
         if (checked.error) return json(res, 400, { error: checked.error });
         if (body.params.checked && body.params.checked !== checked.checked) {
@@ -3421,7 +3503,7 @@ async function handleApi(req, res, url) {
       if (proposal.kind === 'sloppod.skill.save') return json(res, 200, { ...proposal, ...proposedSkillDetail(proposal.payload) });
       if (proposal.kind === 'sloppod.shown.publish') {
         const live = [...publications.values()].find((p) => p.shown_id === proposal.payload.shown && !p.revoked_at);
-        return json(res, 200, { ...proposal, previous_snapshot: live?.snapshot ?? null, previous_content_type: (live && snapshots.get(live.snapshot)?.type) ?? null });
+        return json(res, 200, { ...proposal, previous_snapshot: live?.snapshot ?? null, previous_content_type: (live && snapshots.get(live.snapshot)?.type) ?? null, files: Object.entries(snapshots.get(proposal.payload.snapshot)?.files ?? {}).map(([path, f]) => ({ path, content_type: f.type, size: f.bytes.length })) });
       }
       if (proposal.kind !== 'sloppod.repo.act_as_owner') return json(res, 200, proposal);
       // As the runtime's detail: the tokens the user can pick from.
@@ -3791,12 +3873,20 @@ function approve(proposal, body, decidedBy) {
       ack = 'Thanks, the skill is yours now.';
     }
   } else if (proposal.kind === 'sloppod.shown.publish') {
-    const file = shownFiles.get(proposal.payload.shown);
-    const publication = publishSnapshot(file, proposal.payload.snapshot, body.expires_at);
-    proposal.status = 'executed';
-    proposal.result = { message: `${file.name} is published at a public link (publication ${publication.id}).`, publication: publication.id };
-    notice = `Your proposal was approved and done. ${proposal.result.message}`;
-    ack = 'Thanks, it is published.';
+    // As the runtime: a site only from a review that listed all its files.
+    if (proposal.payload.site && body.reviewed_files !== proposal.payload.files) {
+      proposal.status = 'failed';
+      proposal.error = 'a site is approved from a review that lists every one of its files';
+      notice = `Your proposal was approved, but carrying it out failed: ${proposal.error}`;
+      ack = 'I see.';
+    } else {
+      const file = shownFiles.get(proposal.payload.shown);
+      const publication = publishSnapshot(file, proposal.payload.snapshot, body.expires_at);
+      proposal.status = 'executed';
+      proposal.result = { message: `${file.name} is published at a public link (publication ${publication.id}).`, publication: publication.id };
+      notice = `Your proposal was approved and done. ${proposal.result.message}`;
+      ack = 'Thanks, it is published.';
+    }
   } else if (proposal.kind === 'sloppod.tag.create') {
     proposal.status = 'executed';
     const message = session ? createTagOnSession(session, proposal.payload.name) : '';
@@ -4197,6 +4287,28 @@ async function handleCredentials(req, res, parts) {
     credential.config = inspected.config;
     return json(res, 200, credential);
   }
+  if (parts.length === 4 && parts[2] === 'resets' && parts[3] === 'use' && method === 'POST') {
+    // As the runtime does: ChatGPT logins only; the answers set by `/_mock/reset-answers`, one per request, and each
+    // request kept for `/_mock/reset-uses`. A `reset` takes one of the quota's resets and refills its windows.
+    if (credential.kind !== 'chatgpt') return json(res, 400, { error: "only a ChatGPT login's resets can be used" });
+    const body = await readBody(req);
+    resetUses.push(body);
+    const answer = resetAnswers.shift() ?? { outcome: 'reset', windows_reset: 1 };
+    if (answer.status) return json(res, answer.status, { error: { message: answer.message ?? 'ChatGPT answered 503', code: 'upstream' } });
+    let quota = quotas.find((q) => q.credential_id === credential.id) ?? null;
+    if (quota && answer.outcome === 'reset') {
+      const resets = (quota.banked_resets?.resets ?? []).filter((r) => r.id !== body.credit_id);
+      const count = (quota.banked_resets?.count ?? 1) - 1;
+      quota = {
+        ...quota,
+        limited: false,
+        windows: quota.windows.map((w) => ({ ...w, utilization: 0, status: 'allowed' })),
+        banked_resets: count > 0 ? { ...quota.banked_resets, count, resets } : null,
+      };
+      quotas = quotas.map((q) => (q.credential_id === credential.id ? quota : q));
+    }
+    return json(res, 200, { outcome: answer.outcome, windows_reset: answer.windows_reset ?? 0, quota });
+  }
   if (parts.length === 3 && parts[2] === 'secret' && method === 'PUT') {
     // A new secret in place, which mends a refusal (refused credentials).
     if (credential.kind === 'oauth') return json(res, 400, { error: 'an oauth sign-in is renewed by signing in to its server again' });
@@ -4565,6 +4677,12 @@ const server = http.createServer(async (req, res) => {
       suggested = { recheck_at: null, ...(await readBody(req)) };
       return json(res, 200, {});
     }
+    if (url.pathname === '/_mock/reset-answers' && req.method === 'POST') {
+      resetAnswers = await readBody(req);
+      resetUses = [];
+      return json(res, 200, {});
+    }
+    if (url.pathname === '/_mock/reset-uses' && req.method === 'GET') return json(res, 200, resetUses);
     if (url.pathname === '/_mock/quotas' && req.method === 'POST') {
       const before = quotas;
       quotas = await readBody(req);
@@ -5079,7 +5197,7 @@ server.on('upgrade', (req, socket, head) => {
 
 if (!args['no-seed']) await seed();
 /** The stand-in preview origin (`mock/previews.mjs`): another origin, as the preview domain's hosts are. */
-const previewOrigin = await startPreviewHost({ files: shownFiles, bytes: shownBytes, deleted: shownDeleted });
+const previewOrigin = await startPreviewHost({ files: shownFiles, bytes: shownBytes, deleted: shownDeleted, snapshots });
 server.listen(Number(args.port), () => {
   // The port it got, which `--port 0` leaves to the system: the end-to-end tests read it from this line.
   console.log(`mock sloppod runtime on http://localhost:${server.address().port}${args.static ? ` serving ${args.static}` : ''}`);

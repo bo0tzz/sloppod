@@ -49,6 +49,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::config::Config;
+use crate::events::Events;
 use crate::texts::Texts;
 
 pub mod requests;
@@ -57,9 +58,19 @@ mod start;
 pub use requests::Request;
 pub use start::Stage as StartStage;
 
-/// The runtime's tracer, or nothing when the deployment doesn't collect traces. Cheap to clone.
+/// The runtime's tracer, or nothing when the deployment doesn't collect traces, and what's kept either way. Cheap to
+/// clone.
 #[derive(Clone, Default)]
-pub struct Traces(Option<Arc<Inner>>);
+pub struct Traces(Option<Arc<Inner>>, Arc<Kept>);
+
+/// What's kept whether or not traces are collected, as the events about starts and turns are counted from it too.
+#[derive(Default)]
+struct Kept {
+    /// Each session's start under way (`start`).
+    starts: Mutex<HashMap<Uuid, start::Pending>>,
+    /// Where starts and turns are counted, once [`Traces::count_in`] says.
+    events: OnceLock<Events>,
+}
 
 struct Inner {
     tracer: SdkTracer,
@@ -68,8 +79,6 @@ struct Inner {
     turns: Mutex<HashMap<Uuid, Running>>,
     /// The span each session was started from, which its turns link to.
     started_from: Mutex<HashMap<Uuid, SpanContext>>,
-    /// Each session's start under way (`start`).
-    starts: Mutex<HashMap<Uuid, start::Pending>>,
     /// Each session's agent working with no turn running ([`Traces::agent_working`]).
     unprompted: Mutex<HashMap<Uuid, Unprompted>>,
     /// Each session's last turn, which the agent's work after it links to.
@@ -243,22 +252,36 @@ impl Traces {
     }
 
     fn with_provider(provider: SdkTracerProvider) -> Self {
-        Self(Some(Arc::new(Inner {
-            tracer: provider.tracer("sloppod"),
-            provider,
-            turns: Mutex::default(),
-            started_from: Mutex::default(),
-            starts: Mutex::default(),
-            unprompted: Mutex::default(),
-            last_turn: Mutex::default(),
-            sessions: OnceLock::new(),
-        })))
+        Self(
+            Some(Arc::new(Inner {
+                tracer: provider.tracer("sloppod"),
+                provider,
+                turns: Mutex::default(),
+                started_from: Mutex::default(),
+                unprompted: Mutex::default(),
+                last_turn: Mutex::default(),
+                sessions: OnceLock::new(),
+            })),
+            Arc::default(),
+        )
     }
 
     /// Reads the attributes of the session a span is about ([`Traces::finished_about`]) from `db`.
     pub fn read_sessions_from(&self, db: PgPool, texts: Arc<Texts>) {
         if let Some(inner) = &self.0 {
             let _ = inner.sessions.set((db, texts));
+        }
+    }
+
+    /// Counts sessions' starts and turns' ends in `events` (`sloppod.session.start`, `sloppod.turn.ended`), traces or
+    /// not.
+    pub fn count_in(&self, events: Events) {
+        let _ = self.1.events.set(events);
+    }
+
+    fn emit(&self, session: Uuid, event: crate::events::Event) {
+        if let Some(events) = self.1.events.get() {
+            events.emit(session, event);
         }
     }
 
@@ -380,7 +403,13 @@ impl Traces {
     /// It links to each.
     pub fn turn_from(&self, session: Uuid, senders: Vec<SpanContext>) -> Turn {
         let Some(inner) = &self.0 else {
-            return Turn::default();
+            return Turn {
+                traces: self.clone(),
+                session,
+                turn: None,
+                prompt: None,
+                stamp: Arc::default(),
+            };
         };
         let mut links: Vec<Link> = inner
             .started_from
@@ -744,6 +773,8 @@ impl Turn {
 
     /// How the turn ended: `ended`, `cancelled`, `limited`, `failed` (with the error) or `unsent`.
     pub fn end(&mut self, how: &str, error: Option<&str>) {
+        self.traces
+            .emit(self.session, crate::events::turn_ended(how));
         for context in [&self.prompt, &self.turn].into_iter().flatten() {
             let span = context.span();
             span.set_attribute(KeyValue::new("sloppod.turn.end", how.to_owned()));

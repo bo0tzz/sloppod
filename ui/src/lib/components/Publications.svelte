@@ -4,13 +4,14 @@
   import { api, type Publication } from '#lib/api.ts';
   import { bytes } from '#lib/format.ts';
   import { sessions } from '#lib/sessions.svelte.ts';
+  import { Copier, publishCopy } from '#lib/copy.svelte.ts';
   import { publicLink } from '#lib/shown.ts';
 
   /** The files the user published at public links (ADR 34, 2026-12-21): live ones to copy or revoke, revoked ones after. */
   let publications = $state<Publication[] | null>(null);
   let loadError = $state<string | null>(null);
   let actionError = $state<string | null>(null);
-  let copied = $state<string | null>(null);
+  const copier = new Copier();
 
   const sessionTitle = (id: string) => sessions.list.find((session) => session.id === id)?.title || 'a session';
   const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -39,10 +40,8 @@
     }
   }
 
-  async function copy(publication: Publication) {
-    await navigator.clipboard.writeText(publicLink(publication));
-    copied = publication.id;
-    setTimeout(() => (copied = null), 2000);
+  function copy(publication: Publication) {
+    void copier.copy(publicLink(publication), publication.id);
   }
 </script>
 
@@ -54,6 +53,16 @@
       file as it was published, without signing in. Revoking ends the link for good.
     </Text>
   </div>
+  <label class="flex items-center gap-2 text-sm">
+    <input
+      type="checkbox"
+      checked={publishCopy.enabled}
+      onchange={(event) => publishCopy.set(event.currentTarget.checked)}
+      data-testid="publish-copy-setting"
+    />
+    Copy the link when I publish
+    <span class="text-muted">(in this browser)</span>
+  </label>
 
   {#if loadError}
     <Alert color="danger" size="small" title="Couldn't load your published files">{loadError}</Alert>
@@ -67,7 +76,7 @@
         <li class="flex items-center gap-3 px-3 py-2" data-testid="publication">
           <span class="min-w-0 grow">
             <span class="font-medium">{publication.name}</span>
-            <span class="text-muted">({bytes(publication.size)})</span>
+            <span class="text-muted">({#if publication.site}a site of {publication.files} files, {/if}{bytes(publication.size)})</span>
             from <a class="underline" href="/sessions/{publication.session_id}">{sessionTitle(publication.session_id)}</a>
             <span class="text-muted">
               {#if publication.last_served_at}, last opened {new Date(publication.last_served_at).toLocaleString()}{:else}, not opened yet{/if}
@@ -75,7 +84,7 @@
             </span>
           </span>
           <Button size="small" shape="round" variant="ghost" onclick={() => copy(publication)} data-testid="publication-copy">
-            {copied === publication.id ? 'Copied' : 'Copy link'}
+            {copier.of(publication.id) === 'copied' ? 'Copied' : copier.of(publication.id) === 'failed' ? "Couldn't copy" : 'Copy link'}
           </Button>
           <Button
             size="small"

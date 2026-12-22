@@ -4,7 +4,7 @@
   import Dialog from './Dialog.svelte';
   import Markdown from './Markdown.svelte';
   import { mdiClockOutline, mdiEyeOutline, mdiShieldKeyOutline, mdiSourceRepository } from '@mdi/js';
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import {
     api,
     type Credential,
@@ -13,6 +13,8 @@
     type KubeCheck,
     type KubeOffer,
     type KubeParams,
+    type NamespaceOffer,
+    type NamespaceQuota,
     type Session,
     type WorkGraph,
     type WorkLevel,
@@ -53,6 +55,25 @@
       },
       (e) => (kubeOfferError = e instanceof Error ? e.message : String(e)),
     );
+  /** What the deployment offers of `namespace` (ADR 13); `null` where it doesn't, which leaves it out of the picker. */
+  let namespaceOffer = $state<NamespaceOffer | null>(null);
+  /** For a `namespace` grant: its quota, from the one held or the deployment's default. */
+  let quota = $state<NamespaceQuota>({ cpu: '', memory: '', storage: '', pods: '' });
+  const heldNamespace = $derived(session.grants.find((grant) => grant.capability === 'namespace'));
+  const quotaParts = [
+    { key: 'cpu', label: 'CPU' },
+    { key: 'memory', label: 'Memory' },
+    { key: 'storage', label: 'Storage' },
+    { key: 'pods', label: 'Pods' },
+  ] as const;
+  const resetQuota = () => {
+    const from = (heldNamespace?.params.quota as NamespaceQuota | undefined) ?? namespaceOffer?.default;
+    if (from) quota = { ...from };
+  };
+  // Each time `namespace` is chosen, its fields start from the quota held now, or the default.
+  $effect(() => {
+    if (capability === 'namespace' && namespaceOffer) untrack(resetQuota);
+  });
   onMount(() => {
     Promise.all([api.listCapabilities(), api.listOfferedServers().catch(() => [])]).then(
       ([definitions, offered]) => {
@@ -62,6 +83,10 @@
       () => {},
     );
     void loadKubeOffer();
+    api.getNamespaceOffer().then(
+      (offer) => (namespaceOffer = offer),
+      () => {},
+    );
     api.listWorkGraphs().then(
       (listed) => (graphs = listed),
       () => {},
@@ -88,7 +113,7 @@
   let level = $state<WorkLevel>('track');
   let capability = $state<string>();
   let lasts = $state('never');
-  const grantable = $derived([...builtIn, ...(kubeOffer ? ['kube'] : []), ...own]);
+  const grantable = $derived([...builtIn, ...(kubeOffer ? ['kube'] : []), ...(namespaceOffer ? ['namespace'] : []), ...own]);
   const durations: Record<string, number> = { hour: 3600_000, day: 24 * 3600_000, week: 7 * 24 * 3600_000 };
   const runsOut = [
     { value: 'never', label: 'Never' },
@@ -158,7 +183,7 @@
     grantable.filter((capability) =>
       capability === 'work'
         ? ungranted.length > 0
-        : capability === 'host' || capability === 'kube' || !session.grants.some((grant) => grant.capability === capability),
+        : capability === 'host' || capability === 'kube' || capability === 'namespace' || !session.grants.some((grant) => grant.capability === capability),
     ),
   );
   /** What the picker offers: the capabilities by name, then the offered servers, by a value no capability's name has. */
@@ -194,7 +219,9 @@
         ? String(grant.params.name ?? '')
         : grant.capability === 'host'
           ? String(grant.params.host ?? '')
-          : grant.capability === 'kube'
+          : grant.capability === 'namespace'
+            ? String(grant.params.namespace ?? '')
+            : grant.capability === 'kube'
             ? grant.params.cluster === true && !Array.isArray(grant.params.namespaces)
               ? 'the cluster'
               : ((grant.params.namespaces as string[] | undefined) ?? []).join(', ')
@@ -240,7 +267,8 @@
     !!capability &&
       !(capability === 'work' && !graph) &&
       !(capability === 'host' && !host.trim()) &&
-      !(capability === 'kube' && !kubeCheck),
+      !(capability === 'kube' && !kubeCheck) &&
+      !(capability === 'namespace' && quotaParts.some(({ key }) => !String(quota[key]).trim())),
   );
   async function add() {
     const chosen = capability;
@@ -252,7 +280,9 @@
         ? { graph, level }
         : chosen === 'host'
           ? { host: host.trim() }
-          : chosen === 'kube' && kubeParams && kubeCheck
+          : chosen === 'namespace'
+            ? { quota: Object.fromEntries(quotaParts.map(({ key }) => [key, String(quota[key]).trim()])) }
+            : chosen === 'kube' && kubeParams && kubeCheck
             ? { ...kubeParams, checked: kubeCheck.checked }
             : offer
               ? { offered: offer.reference }
@@ -461,6 +491,22 @@
                     {/if}
                   </div>
                 {/if}
+              {/if}
+              {#if capability === 'namespace' && namespaceOffer}
+                {#each quotaParts as part (part.key)}
+                  <div class="w-24">
+                    <Field label={part.label}>
+                      <Input size="small" bind:value={quota[part.key]} autocomplete="off" class="font-mono" />
+                    </Field>
+                  </div>
+                {/each}
+                <Text size="tiny" color="muted" class="w-full" data-testid="namespace-quota">
+                  {heldNamespace
+                    ? `It has ${heldNamespace.params.namespace} already: granting it again changes its quota in place.`
+                    : 'A namespace of its own for workloads such as a throwaway database, with this quota in all.'}
+                  At most {namespaceOffer.max.cpu} CPU, {namespaceOffer.max.memory} of memory, {namespaceOffer.max.storage} of storage and
+                  {namespaceOffer.max.pods} pods.
+                </Text>
               {/if}
               <div class="w-36">
                 <Field label="Runs out">

@@ -660,6 +660,7 @@ fn the_files_host_shows_what_a_browser_renders_and_sends_the_rest_as_attachments
     assert_eq!(pane_type("image/png"), Some("image/png"));
     assert_eq!(pane_type("image/svg+xml"), Some("image/svg+xml"));
     assert_eq!(pane_type("text/html"), Some("text/html"));
+    assert_eq!(pane_type("text/css"), Some("text/css"));
     assert_eq!(pane_type("application/pdf"), Some("application/pdf"));
     assert_eq!(
         pane_type("text/markdown"),

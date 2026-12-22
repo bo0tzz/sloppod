@@ -17,8 +17,10 @@
     modalManager,
   } from '@immich/ui';
   import Dialog from './Dialog.svelte';
+  import PublishedLink from './PublishedLink.svelte';
+  import { publishCopy, startCopy, type CopyState, type PendingCopy } from '#lib/copy.svelte.ts';
   import { mdiChevronRight, mdiClose, mdiOpenInNew } from '@mdi/js';
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import {
     api,
     type IssueDraft,
@@ -39,7 +41,8 @@
   import { readStored, writeStored } from '#lib/storage.ts';
   import { workHref, workTitle } from '#lib/work-refs.svelte.ts';
   import { absoluteTime, bytes } from '#lib/format.ts';
-  import { INLINE_TYPES, snapshotUrl } from '#lib/shown.ts';
+  import { INLINE_TYPES, publicLink, snapshotUrl } from '#lib/shown.ts';
+  import SiteReview from './SiteReview.svelte';
   import {
     actingAs,
     planChanges,
@@ -148,11 +151,24 @@
   const newTag = $derived(shown.kind === 'sloppod.tag.create' ? (shown.payload as { name: string; reason?: string | null }) : null);
   const publishing = $derived(
     shown.kind === 'sloppod.shown.publish'
-      ? (shown.payload as { snapshot: string; name: string; content_type: string; size: number; update?: boolean; expires_at?: string | null; scripts_off?: boolean })
+      ? (shown.payload as {
+          snapshot: string;
+          name: string;
+          content_type: string;
+          size: number;
+          site?: boolean;
+          files?: number;
+          update?: boolean;
+          expires_at?: string | null;
+          scripts_off?: boolean;
+        })
       : null,
   );
   /** For publishing: how long the link lasts, in days, or never. */
   let publishFor = $state<'never' | '1' | '7' | '30'>('never');
+  /** What approving a publish here made: its link, and whether that went to the clipboard by itself. The modal stays on
+   * it to say so, rather than moving on. */
+  let published = $state<{ proposal: string; id: string; link: string | null; copied: CopyState; missing: 'unloaded' | 'revoked' | 'unknown' | null } | null>(null);
   // The titles of the items a plan's moves point at, from the graph as it is now.
   let planTitles = $state(new Map<string, string>());
   $effect(() => {
@@ -259,12 +275,12 @@
     labelDrafts = {};
   }
 
-  /** Records the decision; the modal only stays on this proposal to show a failure. */
-  function applyResult(proposal: Proposal) {
+  /** Records the decision; the modal only stays on this proposal to show a failure, or the link it published. */
+  function applyResult(proposal: Proposal, stay = false) {
     if (proposal.status !== 'pending' && proposal.status !== 'failed') comments?.clear();
     if (detail) detail = { ...detail, ...proposal };
     onChange(proposal);
-    if (proposal.status !== 'failed') onDecided(proposal);
+    if (proposal.status !== 'failed' && !stay) onDecided(proposal);
   }
 
   async function approve() {
@@ -279,14 +295,97 @@
     if (pr && autoMerge !== (pr.auto_merge === true)) edits.auto_merge = autoMerge;
     if (stack && autoMerge !== (stack.auto_merge === true)) edits.auto_merge = autoMerge;
     if (publishing && publishFor !== 'never') edits.expires_at = new Date(Date.now() + Number(publishFor) * 86_400_000).toISOString();
+    if (publishing?.site && detail.files) edits.reviewed_files = detail.files.length;
+    // The link exists only once it's carried out, but the clipboard write starts now, in the click, for browsers that
+    // count that strictly.
+    let waiting: LinkWait | null = null;
+    if (publishing) {
+      linkWait?.copy?.give(null);
+      waiting = linkWait = { proposal: detail.id, copy: publishCopy.enabled ? startCopy() : null };
+    }
     try {
-      applyResult(await api.approveProposal(detail.id, edits, detail.version));
+      applyResult(await api.approveProposal(detail.id, edits, detail.version), waiting !== null);
       editing = false;
     } catch (error) {
       actionError = error instanceof Error ? error.message : String(error);
+      waiting?.copy?.give(null);
+      if (waiting && linkWait === waiting) linkWait = null;
     } finally {
       busy = null;
     }
+  }
+
+  type LinkWait = { proposal: string; copy: PendingCopy | null };
+  /** A publish approved here, until it's carried out: the runtime does that after answering, and its result names only
+   * the publication (results are kept in the clear), so the link is fetched once it's there. */
+  let linkWait = $state<LinkWait | null>(null);
+
+  $effect(() => {
+    const wait = linkWait;
+    if (!wait || shown.id !== wait.proposal || shown.status === 'pending' || shown.status === 'approved') return;
+    linkWait = null;
+    const id = shown.status === 'executed' ? shown.result?.publication : undefined;
+    if (typeof id === 'string') void lookUpLink(wait.proposal, id, wait.copy);
+    else wait.copy?.give(null);
+  });
+  // Its outcome reaches the modal as an update of the proposal where the page follows it; a page that doesn't (the
+  // dashboard leaves out one approved but not yet carried out) is caught up by asking, for as long as it waits.
+  $effect(() => {
+    const wait = linkWait;
+    if (!wait) return;
+    const started = Date.now();
+    const timer = setInterval(async () => {
+      if (Date.now() - started > 120_000) {
+        clearInterval(timer);
+        // Stopped asking: say so, and offer to ask again rather than show progress forever.
+        if (linkWait === wait) {
+          linkWait = null;
+          wait.copy?.give(null);
+          published = { proposal: wait.proposal, id: '', link: null, copied: 'idle', missing: 'unknown' };
+        }
+        return;
+      }
+      const fetched = await api.getProposal(wait.proposal).catch(() => null);
+      if (fetched && linkWait === wait && proposal.id === wait.proposal && fetched.status !== 'approved') detail = fetched;
+    }, 2000);
+    return () => clearInterval(timer);
+  });
+  /** The copy a link lookup will fill, until it does. */
+  let lookupCopy: PendingCopy | null = null;
+  let closed = false;
+  // Closed before it's carried out or its link is in: there's nothing left to copy into.
+  $effect(() => () => {
+    closed = true;
+    untrack(() => linkWait)?.copy?.give(null);
+    lookupCopy?.give(null);
+  });
+
+  /** Asks again whether approving `proposal` has published, after the modal stopped asking by itself. */
+  async function recheck(proposal: string) {
+    const fetched = await api.getProposal(proposal).catch(() => null);
+    if (closed || !fetched) return;
+    const id = fetched.status === 'executed' ? fetched.result?.publication : undefined;
+    if (typeof id === 'string') void lookUpLink(proposal, id, null);
+    if (fetched.status !== 'approved' && shown.id === proposal) detail = fetched;
+  }
+
+  /** Fetches the link of what approving `proposal` published, and copies it if `copy` waits for it. */
+  async function lookUpLink(proposal: string, id: string, copy: PendingCopy | null) {
+    published = { proposal, id, link: null, copied: 'idle', missing: null };
+    lookupCopy = copy;
+    const list = await api.listPublications().catch(() => null);
+    if (lookupCopy === copy) lookupCopy = null;
+    if (closed) return copy?.give(null);
+    const publication = list?.find((p) => p.id === id);
+    // Revoked meanwhile (from another tab) there's no link to give; one live with no link is a lookup to try again.
+    if (!publication?.url || publication.revoked_at) {
+      copy?.give(null);
+      published = { proposal, id, link: null, copied: 'idle', missing: publication?.revoked_at ? 'revoked' : 'unloaded' };
+      return;
+    }
+    const link = publicLink(publication);
+    copy?.give(link);
+    published = { proposal, id, link, copied: copy ? await copy.outcome : 'idle', missing: null };
   }
 
   /** The change's version a rejection being written was opened on: its comments are on that version's lines. */
@@ -609,9 +708,34 @@
         {:else if publishing}
           <div class="flex flex-col gap-3" data-testid="proposal-publish">
             <Heading tag="h2" size="tiny" data-testid="proposal-title">{summary.title}</Heading>
+            {#if published && published.proposal === shown.id && published.link}
+              <PublishedLink link={published.link} copied={published.copied} />
+            {:else if published && published.proposal === shown.id && published.missing === 'revoked'}
+              <Text size="small" data-testid="proposal-published-missing">Published, but its link was revoked since.</Text>
+            {:else if published && published.proposal === shown.id && published.missing === 'unloaded'}
+              {@const { proposal, id } = published}
+              <div class="flex flex-wrap items-center gap-2 text-sm" data-testid="proposal-published-missing">
+                <span class="text-danger">Published, but its link couldn't be loaded.</span>
+                <Button size="small" shape="round" variant="ghost" onclick={() => lookUpLink(proposal, id, null)}>Try again</Button>
+                <a class="text-primary underline" href="/settings#sessions">Published files</a>
+              </div>
+            {:else if published && published.proposal === shown.id && published.missing === 'unknown'}
+              {@const { proposal } = published}
+              <div class="flex flex-wrap items-center gap-2 text-sm" data-testid="proposal-published-missing">
+                <span class="text-danger">Approved, but whether it's published yet couldn't be checked.</span>
+                <Button size="small" shape="round" variant="ghost" onclick={() => recheck(proposal)}>Check again</Button>
+              </div>
+            {:else if linkWait?.proposal === shown.id || (published && published.proposal === shown.id)}
+              <Text color="muted" size="small" data-testid="proposal-publishing">Publishing…</Text>
+            {/if}
             <Text color="muted" size="small">
-              {bytes(publishing.size)} · {publishing.content_type.split(';')[0]}. This is the file as it was when the agent proposed
-              it: approving publishes exactly these bytes, which anyone with the link can open without signing in, until you
+              {#if publishing.site}
+                A site of {publishing.files} files, {bytes(publishing.size)} in all, opening at {publishing.name}. This is every file as
+                it was when the agent proposed it:
+              {:else}
+                {bytes(publishing.size)} · {publishing.content_type.split(';')[0]}. This is the file as it was when the agent proposed
+                it:
+              {/if} approving publishes exactly these bytes, which anyone with the link can open without signing in, until you
               revoke it in Settings.
             </Text>
             {#if publishing.scripts_off}
@@ -624,12 +748,31 @@
               {#if detail?.previous_snapshot}
                 <div class="flex flex-col gap-1">
                   <Text size="small" fontWeight="semi-bold">Published now</Text>
-                  {@render snapshotView(detail.previous_snapshot, detail.previous_content_type ?? publishing.content_type, 'proposal-publish-previous')}
+                  {#if detail.previous_site}
+                    <SiteReview
+                      sessionId={shown.session_id}
+                      snapshot={detail.previous_snapshot}
+                      entry={detail.previous_name ?? publishing.name}
+                      testid="proposal-publish-previous"
+                    />
+                  {:else}
+                    {@render snapshotView(detail.previous_snapshot, detail.previous_content_type ?? publishing.content_type, 'proposal-publish-previous')}
+                  {/if}
                 </div>
               {/if}
               <div class="flex flex-col gap-1">
                 {#if detail?.previous_snapshot}<Text size="small" fontWeight="semi-bold">Proposed</Text>{/if}
-                {@render snapshotView(publishing.snapshot, publishing.content_type, 'proposal-publish-snapshot')}
+                {#if publishing.site}
+                  <SiteReview
+                    sessionId={shown.session_id}
+                    snapshot={publishing.snapshot}
+                    entry={publishing.name}
+                    files={detail?.files}
+                    testid="proposal-publish-snapshot"
+                  />
+                {:else}
+                  {@render snapshotView(publishing.snapshot, publishing.content_type, 'proposal-publish-snapshot')}
+                {/if}
               </div>
             </div>
             {#if pending && !publishing.update}

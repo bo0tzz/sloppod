@@ -87,7 +87,7 @@ fn child_grants(
         }
         // Kubernetes access is approved for the session it was asked for, and the child's copy would outlive a revoke of
         // the parent's: a child asks for its own (ADR 2, 2026-12-10).
-        if capability == capability::KUBE {
+        if capability == capability::KUBE || capability == capability::NAMESPACE {
             return false;
         }
         crate::capabilities::always_inherited(capability)
@@ -945,6 +945,10 @@ mod tests {
                 capability::KUBE,
                 json!({"level": "write", "namespaces": ["app"]}),
             ),
+            grant(
+                capability::NAMESPACE,
+                json!({"namespace": "sloppod-s-p", "own": true}),
+            ),
         ];
         let child = Uuid::new_v4();
         let names =
@@ -953,7 +957,7 @@ mod tests {
         assert_eq!(
             names(child_grants(
                 &parent,
-                Some(&["kube".to_owned()]),
+                Some(&["kube".to_owned(), "namespace".to_owned()]),
                 child,
                 false
             )),

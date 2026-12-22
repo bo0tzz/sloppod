@@ -352,3 +352,36 @@ kube:
   # seconds, at least 1. One opened under a grant revoked since ends by then; kubectl opens a watch again by itself, and
   # that's checked anew.
   maxStreamSeconds: 600
+
+# The `namespace` capability (ADR 13): a session asks for a namespace of its own, `sloppod-s-<session id>`, for
+# workloads such as a throwaway Postgres, with a quota its grant carries. Its pods reach only each other and cluster
+# DNS, and only the session's pod reaches them. Off by default: it gives the runtime create and delete on namespaces,
+# and writes to quotas, LimitRanges, CiliumNetworkPolicies and RoleBindings, cluster-wide, which admission policies keep
+# to `sloppod-s-*` namespaces. See docs/deploy.md.
+namespace:
+  enabled: false
+  quota:
+    # What a grant gets for each part it doesn't name. Within it, a standing approval may cover a grant; above it, a
+    # person approves each.
+    default:
+      cpu: "2"
+      memory: 4Gi
+      storage: 10Gi
+      pods: 10
+    # The most a grant may ask for of each.
+    max:
+      cpu: "8"
+      memory: 16Gi
+      storage: 50Gi
+      pods: 50
+  # What a container that sets no resources requests and is limited to, so the quota doesn't refuse it.
+  limitRange:
+    defaultRequest:
+      cpu: 100m
+      memory: 128Mi
+      ephemeral-storage: 256Mi
+    default:
+      cpu: 500m
+      memory: 512Mi
+      ephemeral-storage: 1Gi
+

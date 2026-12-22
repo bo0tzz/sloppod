@@ -2,6 +2,7 @@
   import type { Quota, QuotaWindow } from '#lib/api.ts';
   import { absoluteTime, hoursMinutes, timeAgo } from '#lib/format.ts';
   import AutopilotSuggestion from './AutopilotSuggestion.svelte';
+  import BankedResets from './BankedResets.svelte';
   import { quotas } from '#lib/quotas.svelte.ts';
   import { spending } from '#lib/spend.svelte.ts';
   import { onMount } from 'svelte';
@@ -113,6 +114,9 @@
             {/if}
           </div>
         {/each}
+        {#if quota.banked_resets}
+          <BankedResets banked={quota.banked_resets} />
+        {/if}
         {#each quotas.suggestions.filter((s) => s.account === quota.credential_id) as suggestion (suggestion.graph_id)}
           <AutopilotSuggestion {suggestion} />
         {/each}

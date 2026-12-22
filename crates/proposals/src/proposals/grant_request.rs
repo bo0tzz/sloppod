@@ -46,13 +46,25 @@ impl GrantRequest {
         self
     }
 
-    /// The grant a request asks for, checked against the session as it is now.
+    /// The grant a request asks for, checked against the session as it is now; one it holds already is refused.
     async fn giving(
         &self,
         session: &SessionContext,
         capability: &str,
         params: &Value,
     ) -> Result<Giving> {
+        self.giving_or_held(session, capability, params)
+            .await?
+            .map_err(Error::new)
+    }
+
+    /// The grant a request asks for, checked against the session as it is now, or why the session holds it already.
+    async fn giving_or_held(
+        &self,
+        session: &SessionContext,
+        capability: &str,
+        params: &Value,
+    ) -> Result<std::result::Result<Giving, String>> {
         match grants::to_give(
             &self.db,
             &session.owner,
@@ -66,12 +78,12 @@ impl GrantRequest {
         .await
         .map_err(err)?
         {
-            Ok(giving) => Ok(giving),
+            Ok(giving) => Ok(Ok(giving)),
+            Err(Refusal::Held(why)) => Ok(Err(why)),
             Err(Refusal::NotGrantable(_)) => Err(Error::new(format!(
                 "there's no capability called {capability} to ask for; `list_grants` says what you can ask for"
             ))),
             Err(Refusal::Invalid(why)) => Err(Error::new(why)),
-            Err(Refusal::Held(why)) => Err(Error::new(why)),
         }
     }
 
@@ -220,6 +232,12 @@ impl ProposalKind for GrantRequest {
             // Kubernetes access that writes, or crosses one of sloppod's sensitive namespaces, is approved one grant at
             // a time, by a person who sees what it would get around (ADR 2, 2026-12-10).
             Some(capability::KUBE) => !kube_access::one_at_a_time(&payload["params"]),
+            // A namespace of its own within the deployment's default quota may be standing; past it, a person sees the
+            // amounts (ADR 13, 2026-12-22).
+            Some(capability::NAMESPACE) => sloppod_base::namespaces::within_default(
+                self.kube.settings.own.as_ref(),
+                &payload["params"],
+            ),
             _ => true,
         }
     }
@@ -235,6 +253,21 @@ impl ProposalKind for GrantRequest {
             return format!(
                 "the grant of {capability}{until}: {}",
                 kube_access::describe(params)
+            );
+        }
+        if capability == capability::NAMESPACE {
+            let quota = |params: &Value| {
+                sloppod_base::namespaces::quota(params)
+                    .map_or_else(|| "?".to_owned(), |q| q.words())
+            };
+            let held = match payload.get(HELD_QUOTA) {
+                Some(held) => format!(" in place of {}", quota(&json!({"quota": held}))),
+                None => String::new(),
+            };
+            return format!(
+                "the grant of a namespace of its own ({}) with {}{held}",
+                params["namespace"].as_str().unwrap_or_default(),
+                quota(params)
             );
         }
         if capability == capability::HOST {
@@ -351,6 +384,7 @@ impl ProposalKind for GrantRequest {
         } else {
             params
         };
+        let mut held_quota = Value::Null;
         // A branch is told apart by the grant of it the session holds now, read with its row, not by the session as
         // it was read: a raise to force-push names the very grant it was told apart by, so approving it can't raise
         // one granted since.
@@ -375,6 +409,25 @@ impl ProposalKind for GrantRequest {
             }
             let giving = self.giving(&now, wanted, &params).await?;
             let raises = live.filter(|_| giving.raises).map(|(row, _)| row);
+            (giving, raises)
+        } else if wanted == capability::NAMESPACE {
+            // Like a branch, a change of quota names the very grant it was told apart by.
+            let id: Uuid = session.session_id.parse().map_err(err)?;
+            let live = sloppod_db::kube::live_namespace_grant(&self.db, id)
+                .await
+                .map_err(err)?;
+            let mut now = session.clone();
+            now.grants.retain(|g| g.capability != capability::NAMESPACE);
+            if let Some((_, held)) = &live {
+                now.grants
+                    .push(Grant::new(capability::NAMESPACE, held.clone()));
+            }
+            let giving = self.giving(&now, wanted, &params).await?;
+            let raises = live.filter(|_| giving.raises);
+            if let Some((_, held)) = &raises {
+                held_quota = held["quota"].clone();
+            }
+            let raises = raises.map(|(row, _)| row);
             (giving, raises)
         } else {
             (self.giving(session, wanted, &params).await?, None)
@@ -411,6 +464,9 @@ impl ProposalKind for GrantRequest {
             "expires_at": expires_at.map(|at| at.to_rfc3339()),
             "raises": raises,
         });
+        if !held_quota.is_null() {
+            payload[HELD_QUOTA] = held_quota;
+        }
         if wanted == capability::HOST {
             let host = giving.grant.param("host").unwrap_or_default();
             if self.owner_has(&session.owner, host).await? {
@@ -534,7 +590,8 @@ impl ProposalKind for GrantRequest {
                 "owner_hosts_changed": true,
             }));
         }
-        // Checked again: the session may have been granted it meanwhile, or the definition removed.
+        // Checked again: the definition may have been removed, or the session granted it meanwhile, which leaves
+        // nothing to do: it has what it asked for.
         let mut asked_scope = payload["params"].clone();
         if capability == capability::KUBE && asked_scope["cluster"] == true {
             // Checked from the scope asked for: the namespaces a write level at `cluster` scope is bound in are
@@ -543,7 +600,21 @@ impl ProposalKind for GrantRequest {
                 params.remove("namespaces");
             }
         }
-        let mut giving = self.giving(session, capability, &asked_scope).await?;
+        if capability == capability::NAMESPACE {
+            asked_scope = json!({"quota": payload["params"]["quota"]});
+        }
+        let mut giving = match self
+            .giving_or_held(session, capability, &asked_scope)
+            .await?
+        {
+            Ok(giving) => giving,
+            // At `cluster` scope, what's held was checked against the namespaces as they are now, not those approved,
+            // which may have been more: that isn't what was asked for.
+            Err(why) if capability == capability::KUBE && payload["params"]["cluster"] == true => {
+                return Err(Error::new(why));
+            }
+            Err(why) => return Ok(held_already(&why)),
+        };
         if capability == capability::KUBE {
             // What's granted is what was approved: when its level's rules or the namespaces it covers changed, the
             // session asks again.
@@ -628,7 +699,39 @@ impl ProposalKind for GrantRequest {
                 .await
                 .map_err(err)?
             {
-                return Err(Error::new("the session was granted that host meanwhile"));
+                return Ok(held_already(&format!(
+                    "the session already reaches {} directly",
+                    giving.grant.param("host").unwrap_or_default()
+                )));
+            }
+        } else if capability == capability::NAMESPACE {
+            // Checked again from the quota alone, since the rest is derived: a change of quota replaces the very grant
+            // it was asked against, and a first grant lands only while the session holds none.
+            let held: Option<Uuid> = payload[RAISES].as_str().and_then(|held| held.parse().ok());
+            let done = match (held, giving.raises) {
+                (Some(held), true) => sloppod_db::kube::replace_namespace_grant(
+                    &self.db,
+                    id,
+                    held,
+                    &payload[HELD_QUOTA],
+                    &giving.grant,
+                    expires_at,
+                )
+                .await
+                .map_err(err)?,
+                (None, false) if payload[RAISES].is_null() => {
+                    sloppod_db::kube::grant_namespace_once(&self.db, id, &giving.grant, expires_at)
+                        .await
+                        .map_err(err)?
+                }
+                _ => false,
+            };
+            if !done {
+                return Err(Error::new(if payload[RAISES].is_null() {
+                    "the session was granted a namespace meanwhile; it can ask again for the quota it needs now"
+                } else {
+                    "the namespace grant whose quota it was to change was revoked, ran out or had its quota changed meanwhile; it can ask again"
+                }));
             }
         } else if giving.raises {
             db::replace_work_grant(&self.db, id, &giving.grant, expires_at)
@@ -650,6 +753,9 @@ const PROPOSAL: &str = "proposal";
 /// for a new grant.
 const RAISES: &str = "raises";
 
+/// The payload's field with the quota of the `namespace` grant a request changes in place, for whoever approves it.
+const HELD_QUOTA: &str = "held_quota";
+
 /// A carried-out request's result: what the session now has, for its agent, and that its grants changed.
 fn granted(grant: &Grant, expires_at: Option<DateTime<Utc>>) -> Value {
     let until = match expires_at {
@@ -659,6 +765,16 @@ fn granted(grant: &Grant, expires_at: Option<DateTime<Utc>>) -> Value {
     json!({
         "message": format!("This session now has {}{until}", grants::granted(grant)),
         "grants_changed": true,
+    })
+}
+
+/// The result of a request approved for what the session was granted since it asked: carried out with nothing to do,
+/// since it has what it asked for, and nothing granted twice. It wakes the session, which may have parked waiting on it.
+fn held_already(why: &str) -> Value {
+    json!({
+        "message": format!("Nothing changed: {why}, granted since it was asked for."),
+        "grants_changed": false,
+        "wakes": true,
     })
 }
 
