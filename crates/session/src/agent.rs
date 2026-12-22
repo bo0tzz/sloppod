@@ -167,6 +167,8 @@ pub struct AgentConn {
     /// It also dials them back to the replica the runtime names (`streams_to`, ADR 38); older ones dial back to the
     /// replica their link is on.
     streams_to: std::sync::atomic::AtomicBool,
+    /// It also lists directories (`StreamTarget::Listing`, ADR 34 2026-12-22); older ones don't.
+    listings: std::sync::atomic::AtomicBool,
     /// The supervisor writes files uploaded to the session; older ones don't.
     uploads: std::sync::atomic::AtomicBool,
     /// Uploaded files sent to the supervisor (`ToSupervisor::Upload`), waiting to hear where they were written.
@@ -206,6 +208,7 @@ impl AgentConn {
             write_files: std::sync::atomic::AtomicBool::new(false),
             streams: std::sync::atomic::AtomicBool::new(false),
             streams_to: std::sync::atomic::AtomicBool::new(false),
+            listings: std::sync::atomic::AtomicBool::new(false),
             uploads: std::sync::atomic::AtomicBool::new(false),
             writes: Mutex::default(),
             up: std::sync::atomic::AtomicBool::new(false),
@@ -463,6 +466,10 @@ impl AgentConn {
         self.streams_to.store(true, Ordering::Relaxed);
     }
 
+    pub fn allow_listings(&self) {
+        self.listings.store(true, Ordering::Relaxed);
+    }
+
     /// Asks the supervisor to open a stream (ADR 34), which it dials back with `id` to `to`, or to the replica its link
     /// is on without one, or answers `StreamFailed`.
     pub fn open_stream(
@@ -473,6 +480,8 @@ impl AgentConn {
     ) -> Result<(), StreamRefused> {
         if !self.streams.load(Ordering::Relaxed)
             || (to.is_some() && !self.streams_to.load(Ordering::Relaxed))
+            || (matches!(target, StreamTarget::Listing(_))
+                && !self.listings.load(Ordering::Relaxed))
         {
             return Err(StreamRefused::TooOld);
         }

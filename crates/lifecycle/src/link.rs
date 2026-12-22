@@ -628,6 +628,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
         uploads,
         redirect,
         streams_to,
+        listings,
         memory: _,
     }) = hello(&mut stream).await
     else {
@@ -729,6 +730,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     }
     if streams_to {
         agent.allow_streams_to();
+    }
+    if listings {
+        agent.allow_listings();
     }
     if redirect {
         agent.allow_redirect();

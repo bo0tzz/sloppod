@@ -85,7 +85,65 @@ enum Ending {
     Redirect(String),
 }
 
-type Sink = SplitSink<Socket, Message>;
+/// The link's sending half, shared with what reports on it from a task of its own: the pod's memory, which is read
+/// while the pod is prepared too.
+#[derive(Clone)]
+struct Sink(std::sync::Arc<tokio::sync::Mutex<SplitSink<Socket, Message>>>);
+
+impl Sink {
+    fn new(sink: SplitSink<Socket, Message>) -> Self {
+        Self(std::sync::Arc::new(tokio::sync::Mutex::new(sink)))
+    }
+
+    async fn send(&self, message: Message) -> Result<(), tokio_tungstenite::tungstenite::Error> {
+        self.0.lock().await.send(message).await
+    }
+
+    async fn close(&self) -> Result<(), tokio_tungstenite::tungstenite::Error> {
+        self.0.lock().await.close().await
+    }
+}
+
+/// Reports the pod's memory (ADR 39) from the cgroup at `cgroup` on the link, from when the runtime's launch or attach
+/// is accepted, so a pod being prepared (cloning, installing tools, waiting to try again) is reported too. Ends when a
+/// send fails, or once dropped.
+struct MemoryReports(tokio::task::JoinHandle<()>);
+
+impl MemoryReports {
+    fn start(
+        mut sink: Sink,
+        cgroup: PathBuf,
+        thresholds: Option<sloppod_protocol::link::MemoryThresholds>,
+    ) -> Self {
+        Self(tokio::spawn(async move {
+            let mut every = memory::interval();
+            let mut reports = memory::Reporter::default();
+            reports.linked(thresholds);
+            loop {
+                every.tick().await;
+                if let Some(reading) = memory::read(&cgroup).await
+                    && reports.report(&reading, std::time::Instant::now())
+                    && send(&mut sink, &FromSupervisor::Memory(reading))
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+            }
+        }))
+    }
+
+    /// Once a send failed: the link is gone.
+    async fn failed(&mut self) {
+        let _ = (&mut self.0).await;
+    }
+}
+
+impl Drop for MemoryReports {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// How long the link may be silent before it counts as dead; the runtime pings every 20 s.
 const LINK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -385,7 +443,8 @@ async fn run(
     terminate: &mut tokio::signal::unix::Signal,
 ) -> anyhow::Result<Ending> {
     let socket = connect(args, to, PATH).await?;
-    let (mut sink, mut stream) = socket.split();
+    let (sink, mut stream) = socket.split();
+    let mut sink = Sink::new(sink);
     heartbeat();
 
     // An agent that exited while the link was down isn't read from then, so check before saying it's running.
@@ -411,6 +470,7 @@ async fn run(
             uploads: true,
             redirect: true,
             streams_to: true,
+            listings: true,
             memory: true,
         },
     )
@@ -418,7 +478,7 @@ async fn run(
 
     // The runtime asked for a fresh launch before sending this one.
     let mut relaunch = false;
-    let memory_thresholds;
+    let mut memory_reports;
     loop {
         let message = tokio::time::timeout(LINK_TIMEOUT, stream.next())
             .await
@@ -441,9 +501,10 @@ async fn run(
             ToSupervisor::Attach {
                 runtime_build,
                 address,
-                memory_thresholds: thresholds,
+                memory_thresholds,
             } => {
-                memory_thresholds = thresholds;
+                memory_reports =
+                    MemoryReports::start(sink.clone(), memory::CGROUP.into(), memory_thresholds);
                 if agent.is_none() {
                     bail!("the runtime attached, but no agent is running");
                 }
@@ -456,7 +517,11 @@ async fn run(
             ToSupervisor::Launch(launch) => {
                 // Before preparing, whose transcript fetches go to the replica too.
                 args.runtime.link(launch.address.as_deref());
-                memory_thresholds = launch.memory_thresholds;
+                memory_reports = MemoryReports::start(
+                    sink.clone(),
+                    memory::CGROUP.into(),
+                    launch.memory_thresholds,
+                );
                 redirects.linked();
                 if let Some(mut old) = agent.take() {
                     tracing::info!("replacing the running agent");
@@ -512,9 +577,6 @@ async fn run(
     }
     let mut ping = tokio::time::interval(sloppod_protocol::link::COMMANDS_EVERY);
     let mut disk = tokio::time::interval(sloppod_protocol::link::DISK_EVERY);
-    let mut memory_every = memory::interval();
-    let mut memory_reports = memory::Reporter::default();
-    memory_reports.linked(memory_thresholds);
     // What the runtime was last told about the agent's commands; a new link starts out telling it.
     let mut commands_told = None;
     // Whether this link was told that the endpoints the agent started without answer now.
@@ -726,14 +788,7 @@ async fn run(
                     commands_told = Some(lines);
                 }
             }
-            _ = memory_every.tick() => {
-                if let Some(reading) = memory::read(Path::new(memory::CGROUP)).await
-                    && memory_reports.report(&reading, std::time::Instant::now())
-                    && send(&mut sink, &FromSupervisor::Memory(reading)).await.is_err()
-                {
-                    break Event::LinkEnded;
-                }
-            }
+            _ = memory_reports.failed() => break Event::LinkEnded,
             _ = disk.tick() => {
                 report_checkouts(false);
                 if let Some((used, size)) = disk_use(&args.workdir).await
@@ -1685,11 +1740,14 @@ fn local_install_env(env: &[(String, String)], enabled: &str) -> Vec<(String, St
 }
 
 /// `env` for installing the repository's tools: only locked versions, verified against the lockfile's checksums and
-/// provenance (ADR 12). Only for that install: the agent may still add tools and lock them.
+/// provenance (ADR 12). Only for that install: the agent may still add tools and lock them. Quiet, so a failure's
+/// error, which the session keeps and tells the agent of when it differs from the last start's, has no progress lines
+/// with timings that differ on every start.
 fn locked_install_env(env: &[(String, String)]) -> Vec<(String, String)> {
     let mut env = env.to_vec();
     env.push(("MISE_LOCKED".into(), "1".into()));
     env.push(("MISE_LOCKED_VERIFY_PROVENANCE".into(), "1".into()));
+    env.push(("MISE_QUIET".into(), "1".into()));
     env
 }
 
@@ -2255,6 +2313,13 @@ fn parse_df(output: &str) -> Option<(u64, u64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_sessions_own_installs_are_quiet() {
+        // mise's progress lines carry timings, which made every pod start tell the agent of the same failure anew.
+        let env = super::locked_install_env(&[]);
+        assert!(env.contains(&("MISE_QUIET".into(), "1".into())));
+    }
+
     #[test]
     fn a_sync_goes_in_bounded_pieces_and_an_empty_file_still_syncs() {
         let big = vec![b'x'; SYNC_CHUNK * 2 + 1];
@@ -3016,7 +3081,7 @@ mod retry_tests {
                 .await
                 .unwrap();
         let (sink, stream) = socket.split();
-        (sink, stream, accept.await.unwrap())
+        (Sink::new(sink), stream, accept.await.unwrap())
     }
 
     async fn status(runtime: &mut WebSocketStream<TcpStream>) -> String {
@@ -3052,6 +3117,50 @@ mod retry_tests {
         tell(&mut runtime, &ToSupervisor::RetryLaunch).await;
         let asked = tokio::time::timeout(Duration::from_secs(5), waiting).await;
         assert!(asked.unwrap().unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn memory_is_reported_while_preparing_waits_to_try_again() {
+        let (mut sink, mut stream, mut runtime) = link().await;
+        let cgroup = std::env::temp_dir().join(format!("cgroup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cgroup).unwrap();
+        for (name, content) in [
+            ("memory.current", "1024\n"),
+            ("memory.max", "max\n"),
+            ("memory.stat", "anon 512\n"),
+            ("memory.events", "oom 0\n"),
+        ] {
+            std::fs::write(cgroup.join(name), content).unwrap();
+        }
+        let reports = MemoryReports::start(sink.clone(), cgroup.clone(), None);
+        // Preparing holds the link's sink, waiting to try again, while the reports go out beside it.
+        let due = tokio::time::Instant::now() + Duration::from_secs(300);
+        let _waiting =
+            tokio::spawn(async move { wait_to_retry(due, &mut sink, &mut stream).await });
+        let (mut status, mut memory) = (false, None);
+        while !status || memory.is_none() {
+            let next = tokio::time::timeout(Duration::from_secs(5), runtime.next()).await;
+            let Ok(Some(Ok(Message::Text(text)))) = next else {
+                panic!("the runtime was told nothing");
+            };
+            match serde_json::from_str(&text).unwrap() {
+                FromSupervisor::Status { .. } => status = true,
+                FromSupervisor::Memory(reading) => memory = Some(reading),
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
+        assert_eq!(memory.unwrap().current, 1024);
+        // Dropped with the link, it stops.
+        let task = reports.0.abort_handle();
+        drop(reports);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::remove_dir_all(&cgroup).unwrap();
     }
 
     #[tokio::test]
@@ -3384,6 +3493,8 @@ mod local_tools_tests {
             let output = std::process::Command::new("mise")
                 .args(["install", "--dry-run"])
                 .envs(local_install_env(&env, &enabled))
+                // A dry run says what it would install only in the progress output that quiet hides.
+                .env("MISE_QUIET", "0")
                 .current_dir(&repo)
                 .stdin(Stdio::null())
                 .output()

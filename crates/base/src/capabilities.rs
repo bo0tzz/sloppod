@@ -144,8 +144,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: capability::WEB_READ,
         grantable: true,
-        // It reaches any host, so a session has it only when its owner chooses it.
-        start: Start::Optional,
+        // On unless the owner leaves it out (ADR 2, 2026-12-22): a session asked about outside facts needs it, and
+        // asking for it mid-turn is a delay agents skip by answering from memory.
+        start: Start::Offered,
         // Passed on like `packages`, unless the parent leaves it out.
         always_inherited: false,
         needs: None,
@@ -466,7 +467,7 @@ mod tests {
             offered(|_| false),
             ["github", "packages", "history", "subsessions", "web:read"]
         );
-        assert!(!on_by_default("web:read") && builtin("web:read").unwrap().grantable);
+        assert!(on_by_default("web:read") && builtin("web:read").unwrap().grantable);
         assert!(has_part("web:read", &Part::Web) && !has_part("packages", &Part::Web));
         assert_eq!(
             offered(|kind| kind == CHATGPT),

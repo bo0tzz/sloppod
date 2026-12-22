@@ -3333,7 +3333,7 @@ test('the new-session page suggests a starting set, and sends the one the user e
   const card = page.getByTestId('starting-card');
   // The empty draft is suggested at once; it says what can be chosen.
   await expect(card).toBeVisible();
-  for (const capability of ['github', 'packages']) {
+  for (const capability of ['github', 'packages', 'web:read']) {
     await expect(card.getByTestId(`capability-${capability}`).getByRole('checkbox')).toBeChecked();
   }
   // Docs come with every session, so there's nothing to choose.
@@ -5773,7 +5773,7 @@ test("a session's context menu in the sidebar renames, pins, parks and wakes it"
   await menu(first);
   await expect(page.getByRole('menuitem', { name: 'Unpin' })).toBeVisible();
   await page.getByRole('menuitem', { name: 'Wake' }).click();
-  await expect(page.getByTestId('parked-sessions')).toHaveCount(0);
+  await expect(page.getByTestId('parked-sessions').locator(`[href="/sessions/${first}"]`)).toHaveCount(0);
   await expect(page.getByTestId('session-list').locator(`[href="/sessions/${first}"]`)).toBeVisible();
   // Once it has started: a row that moves to another group takes its open menu with it.
   await expect(row(first).getByTestId('phase')).toHaveAttribute('data-phase', 'idle');
@@ -6188,12 +6188,7 @@ test('grants, narrows, times and revokes the grants of a running session', async
   // One that doesn't run out says so, rather than saying nothing.
   await expect(grants.getByTestId('grant-packages')).toContainText("Doesn't run out");
   await expect(codex).not.toContainText("Doesn't run out");
-  // web:read given without an expiry runs out a day after it was last used (ADR 11), and says so.
-  await add.getByRole('combobox', { name: 'Grant' }).click();
-  await page.getByRole('option', { name: 'web:read' }).click();
-  await add.getByRole('combobox', { name: 'Runs out' }).click();
-  await page.getByRole('option', { name: 'Never' }).click();
-  await add.getByRole('button', { name: 'Grant' }).click();
+  // web:read, on from the start without an expiry, runs out a day after it was last used (ADR 11), and says so.
   const web = grants.getByTestId('grant-web:read');
   await expect(web).toContainText('read only');
   await expect(web).toContainText('unless used');
@@ -9590,6 +9585,87 @@ test('the usage meter suggests an autopilot run before the weekly reset, started
   await expect(suggested).toHaveCount(0);
 });
 
+test("a held reset's expiry is an end to run until, in the picker and as a suggestion", async ({ page }) => {
+  const name = await workGraph(page, ['Overnight']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const account = (await (await page.request.get('/api/v1/credentials')).json()).find((c: { kind: string }) => c.kind === 'claude');
+  await page.request.put(`/api/v1/work/graphs/${graph}/autopilot/settings`, { data: { account: account.id, slots: 2 } });
+  const at = (hours: number) => new Date(Date.now() + hours * 3600_000).toISOString();
+  const expires = at(13);
+  const reset = (id: string) => ({
+    id,
+    kind: 'codex_rate_limits',
+    label: null,
+    count: 1,
+    expires_at: expires,
+    clears: ['five_hour', 'seven_day'],
+    usable_now: null,
+    use_requires_limit: null,
+  });
+  await page.request.post('/_mock/quotas', {
+    data: [
+      {
+        credential_id: account.id,
+        kind: 'claude',
+        name: account.name,
+        limited: false,
+        resets_at: null,
+        windows: [
+          { window: 'five_hour', utilization: 0.2, resets_at: at(2), status: 'allowed' },
+          { window: 'seven_day', utilization: 1, resets_at: at(60), status: 'allowed' },
+        ],
+        observed_at: new Date().toISOString(),
+        banked_resets: { count: 2, resets: [reset('a'), reset('b')], observed_at: new Date().toISOString() },
+      },
+    ],
+  });
+  try {
+    // The end picker offers it among the windows' boundaries, and a run started on it ends then.
+    await page.goto(`/work/${graph}?view=autopilot`);
+    const start = page.getByTestId('autopilot').getByTestId('autopilot-start');
+    await start.getByRole('combobox', { name: 'Until' }).click();
+    await page.getByRole('option', { name: /^Until 2 of your resets expire on / }).click();
+    await start.getByRole('button', { name: 'Start a run' }).click();
+    await expect(page.getByTestId('autopilot').getByTestId('autopilot-run')).toBeVisible();
+    const run = (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).run;
+    expect(Date.parse(run.ends_at)).toBe(Date.parse(expires));
+    await page.request.post(`/api/v1/work/autopilot/runs/${run.id}/stop`, { data: { sessions: 'finish' } });
+
+    // Suggested, it says what it ends by.
+    const suggestion = {
+      account: account.id,
+      graph_id: graph,
+      graph_name: name,
+      weekly_reset: at(60),
+      left: 0,
+      until: 'reset_expiry',
+      ends_at: expires,
+      resets_expiring: 2,
+      windows: 3,
+      slots: 2,
+      ready: 1,
+      estimate: null,
+      caps: null,
+      rate_per_session: null,
+      other_use_per_hour: null,
+      need: null,
+    };
+    await page.request.post('/_mock/suggestions', { data: { suggestions: [suggestion] } });
+    await page.goto('/settings');
+    const suggested = page.getByTestId('quota').getByTestId('autopilot-suggestion');
+    await expect(suggested.getByTestId('autopilot-suggestion-title')).toHaveText('Autopilot run until your reset expires');
+    await expect(suggested.getByText('Run until', { exact: true })).toHaveAttribute('title', /2 resets the account holds expire: lost unless you use it by then/);
+    // Put off, it stays off until that expiry, not the weekly reset.
+    await suggested.getByRole('button', { name: 'Not now' }).click();
+    await expect(suggested).toHaveCount(0);
+    const dismissed = await page.evaluate(() => localStorage.getItem('sloppod.autopilot-suggestions-dismissed'));
+    expect(JSON.parse(dismissed ?? '[]')).toContain(`${account.id}@${expires}`);
+  } finally {
+    await page.request.post('/_mock/quotas', { data: [] });
+    await page.request.post('/_mock/suggestions', { data: { suggestions: [] } });
+  }
+});
+
 test('when autopilot is suggested is a setting', async ({ page }) => {
   await page.goto('/settings');
   const setting = page.getByTestId('autopilot-suggestion-setting');
@@ -10645,6 +10721,50 @@ test('a credential its provider refused needs the owner on the dashboard, and re
     await page.request.delete(`/api/v1/credentials/${added.id}`);
   }
 });
+
+test('a site proposed for publishing is reviewed on the files host: its page with its assets, and every file listed', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await createSession(page, 'Publish site: site/index.html');
+  const card = page.getByTestId('proposal-card');
+  await expect(card.getByTestId('proposal-card-title')).toHaveText('Publish the site at index.html at a public link');
+  await card.getByRole('button', { name: 'Review' }).click();
+  const detail = page.getByTestId('proposal-detail');
+  const snapshot = detail.getByTestId('proposal-publish-snapshot');
+  // Off the UI's origin, on the preview origin's files host, with nothing that runs.
+  await expect(snapshot).toHaveAttribute('src', /^http:\/\/127\.0\.0\.1:\d+\/_sloppod\/auth\?token=/);
+  await expect(snapshot).toHaveAttribute('sandbox', 'allow-same-origin');
+  // Its relative stylesheet loads from the snapshot.
+  const frame = page.frameLocator('[data-testid="proposal-publish-snapshot"]');
+  await expect(frame.locator('#styled')).toHaveCSS('color', 'rgb(1, 2, 3)');
+  const files = detail.getByTestId('proposal-publish-files').getByRole('listitem');
+  await expect(files).toHaveCount(2);
+  await expect(files.nth(0)).toContainText('index.html');
+  await expect(files.nth(1)).toContainText('style.css');
+  // Each file opens in the frame.
+  await files.nth(1).getByRole('button').click();
+  await expect(frame.locator('body')).toContainText('#styled');
+  // Approving says how many files the review listed, which the runtime requires of a site, and stays on its link.
+  await page.getByTestId('proposal-approve').click();
+  await expect(detail.getByTestId('published-link-url')).toHaveText(/^http:\/\/[^/]+\/public\/[0-9a-f]+\/index\.html$/);
+});
+
+test('without previews a site under review frames only its page, fully sandboxed on the UI origin', async ({ page }) => {
+  await previewsOff(page, async () => {
+    await createSession(page, 'Publish site: site/index.html');
+    await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
+    const snapshot = page.getByTestId('proposal-detail').getByTestId('proposal-publish-snapshot');
+    await expect(snapshot).toHaveAttribute('src', /^\/api\/v1\/publications\/snapshots\/[0-9a-f-]+$/);
+    await expect(snapshot).toHaveAttribute('sandbox', '');
+    await expect(page.getByTestId('proposal-publish-files').getByRole('button')).toHaveCount(0);
+    // Each file can still be inspected, as the frozen bytes it would publish.
+    const download = page.waitForEvent('download');
+    await page.getByTestId('proposal-publish-files').getByRole('listitem').nth(1).getByTestId('proposal-publish-file-download').click();
+    const file = await download;
+    expect(file.suggestedFilename()).toBe('style.css');
+    expect(await readFile((await file.path())!, 'utf8')).toBe('#styled { color: rgb(1, 2, 3) }');
+  });
+});
+
 
 /** The policies a published page is served with (ADR 34, 2026-12-22), read from the runtime's source so they can't
  * drift from what this test checks. */

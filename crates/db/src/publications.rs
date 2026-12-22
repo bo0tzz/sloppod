@@ -15,10 +15,25 @@ pub struct Snapshot {
     pub content_type: String,
     pub size: i64,
     pub created_at: DateTime<Utc>,
+    /// A site: the shown file is its entry page, and its directory's other files are [`SnapshotFile`]s.
+    pub site: bool,
+    /// How many files it has, the entry page among them.
+    pub files: i32,
 }
 
 const SNAPSHOT_COLUMNS: &str =
-    "id, owner, session_id, shown_id, name, content_type, size, created_at";
+    "id, owner, session_id, shown_id, name, content_type, size, created_at, site, files";
+
+/// A site's file other than its entry page (ADR 34, 2026-12-22), stored as `published/<snapshot>/<n>`.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct SnapshotFile {
+    pub snapshot_id: Uuid,
+    pub n: i32,
+    /// Relative to the site's directory, `/`-separated, with no dot segments.
+    pub path: String,
+    pub content_type: String,
+    pub size: i64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct Publication {
@@ -37,10 +52,15 @@ pub struct Publication {
     pub expires_at: Option<DateTime<Utc>>,
     pub last_served_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
+    pub site: bool,
+    pub files: i32,
 }
 
 const COLUMNS: &str = "id, owner, session_id, shown_id, name, token_hash, sealed_token, snapshot_id, content_type, \
-    size, created_at, updated_at, expires_at, last_served_at, revoked_at";
+    size, created_at, updated_at, expires_at, last_served_at, revoked_at, \
+    coalesce(site_snapshot = snapshot_id, false) as site, \
+    case when site_snapshot = snapshot_id \
+      then coalesce((select s.files from publication_snapshots s where s.id = snapshot_id), 1) else 1 end as files";
 
 /// Records a snapshot whose bytes are about to be stored, if the owner's snapshots stay within `quota` bytes with it;
 /// whether it did. One owner's snapshots are recorded one at a time, so two at once can't both take the last room.
@@ -61,8 +81,9 @@ pub async fn add_snapshot(db: &PgPool, snapshot: &Snapshot, quota: u64) -> sqlx:
         return Ok(false);
     }
     sqlx::query(
-        "insert into publication_snapshots (id, owner, session_id, shown_id, name, content_type, size, created_at) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "insert into publication_snapshots \
+             (id, owner, session_id, shown_id, name, content_type, size, created_at, site, files) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(snapshot.id)
     .bind(&snapshot.owner)
@@ -72,10 +93,58 @@ pub async fn add_snapshot(db: &PgPool, snapshot: &Snapshot, quota: u64) -> sqlx:
     .bind(&snapshot.content_type)
     .bind(snapshot.size)
     .bind(snapshot.created_at)
+    .bind(snapshot.site)
+    .bind(snapshot.files)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(true)
+}
+
+/// Records a site's other files, before their bytes are stored.
+pub async fn add_snapshot_files(db: &PgPool, files: &[SnapshotFile]) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    for file in files {
+        sqlx::query(
+            "insert into publication_snapshot_files (snapshot_id, n, path, content_type, size) \
+             values ($1, $2, $3, $4, $5)",
+        )
+        .bind(file.snapshot_id)
+        .bind(file.n)
+        .bind(&file.path)
+        .bind(&file.content_type)
+        .bind(file.size)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await
+}
+
+/// A site's files other than its entry page, by path.
+pub async fn snapshot_files(db: &PgPool, snapshot: Uuid) -> sqlx::Result<Vec<SnapshotFile>> {
+    sqlx::query_as(
+        "select snapshot_id, n, path, content_type, size from publication_snapshot_files \
+         where snapshot_id = $1 order by path",
+    )
+    .bind(snapshot)
+    .fetch_all(db)
+    .await
+}
+
+/// A site's file at `path`, other than its entry page.
+pub async fn snapshot_file(
+    db: &PgPool,
+    snapshot: Uuid,
+    path: &str,
+) -> sqlx::Result<Option<SnapshotFile>> {
+    sqlx::query_as(
+        "select snapshot_id, n, path, content_type, size from publication_snapshot_files \
+         where snapshot_id = $1 and path = $2",
+    )
+    .bind(snapshot)
+    .bind(path)
+    .fetch_optional(db)
+    .await
 }
 
 pub async fn snapshot(db: &PgPool, id: Uuid) -> sqlx::Result<Option<Snapshot>> {
@@ -127,16 +196,24 @@ pub struct New<'a> {
     pub token_hash: &'a [u8],
     pub sealed_token: &'a [u8],
     pub expires_at: Option<DateTime<Utc>>,
+    /// The owner's own publishing of a single file: refused while the link is a live site, whose updates are reviewed.
+    pub not_over_site: bool,
+}
+
+/// What publishing came to.
+pub enum Published {
+    /// The publication, and whether it was already live.
+    Done(Box<Publication>, bool),
+    /// The shown file is retracted, or its session archived or deleted.
+    Gone,
+    /// The link is a live site, and `not_over_site` was set.
+    Site,
 }
 
 /// Publishes `snapshot` at the live link its shown file has, or at a new one; the publication, and whether it was
 /// already live. `None` once the shown file is retracted or its session archived or deleted: the row and the session's
 /// lock are held until the publication is in, so a retraction, archive or deletion meanwhile waits and revokes it.
-pub async fn publish(
-    db: &PgPool,
-    snapshot: &Snapshot,
-    new: New<'_>,
-) -> sqlx::Result<Option<(Publication, bool)>> {
+pub async fn publish(db: &PgPool, snapshot: &Snapshot, new: New<'_>) -> sqlx::Result<Published> {
     let mut tx = db.begin().await?;
     crate::db::lock_session_previews(&mut tx, snapshot.session_id).await?;
     let session: Option<(Uuid,)> = sqlx::query_as(
@@ -146,7 +223,7 @@ pub async fn publish(
     .fetch_optional(&mut *tx)
     .await?;
     if session.is_none() {
-        return Ok(None);
+        return Ok(Published::Gone);
     }
     // A link past its expiry the sweep hasn't revoked yet ends here: publishing again makes a new link rather than
     // bringing that one back. Expired by the clock now, after waiting for the locks, not when the transaction began.
@@ -164,11 +241,23 @@ pub async fn publish(
     .fetch_optional(&mut *tx)
     .await?;
     if shown.is_none() {
-        return Ok(None);
+        return Ok(Published::Gone);
+    }
+    if new.not_over_site {
+        let (site,): (bool,) = sqlx::query_as(
+            "select exists (select 1 from publications where shown_id = $1 and revoked_at is null \
+               and site_snapshot = snapshot_id)",
+        )
+        .bind(snapshot.shown_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if site {
+            return Ok(Published::Site);
+        }
     }
     let updated: Option<Publication> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "update publications set snapshot_id = $2, name = $3, content_type = $4, size = $5, updated_at = now(), \
-             expires_at = coalesce($6, expires_at) \
+             expires_at = coalesce($6, expires_at), site_snapshot = $7 \
          where shown_id = $1 and revoked_at is null returning {COLUMNS}"
     )))
     .bind(snapshot.shown_id)
@@ -177,16 +266,17 @@ pub async fn publish(
     .bind(&snapshot.content_type)
     .bind(snapshot.size)
     .bind(new.expires_at)
+    .bind(snapshot.site.then_some(snapshot.id))
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(publication) = updated {
         tx.commit().await?;
-        return Ok(Some((publication, true)));
+        return Ok(Published::Done(Box::new(publication), true));
     }
     let publication = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "insert into publications (id, owner, session_id, shown_id, name, token_hash, sealed_token, snapshot_id, \
-             content_type, size, expires_at) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning {COLUMNS}"
+             content_type, size, expires_at, site_snapshot) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) returning {COLUMNS}"
     )))
     .bind(new.id)
     .bind(&snapshot.owner)
@@ -199,10 +289,11 @@ pub async fn publish(
     .bind(&snapshot.content_type)
     .bind(snapshot.size)
     .bind(new.expires_at)
+    .bind(snapshot.site.then_some(snapshot.id))
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Some((publication, false)))
+    Ok(Published::Done(Box::new(publication), false))
 }
 
 /// The live publication of a shown file, if it has one.
