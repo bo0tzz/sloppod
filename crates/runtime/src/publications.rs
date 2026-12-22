@@ -278,6 +278,7 @@ fn revoked_notice(publication: &Publication, expired: bool) -> String {
         "sloppod: {}'s public link (publication {}) {what}; it serves nothing now, so don't offer it again",
         publication.name, publication.id
     )
+}
 
 /// What publishing sets a link's expiry to.
 #[derive(Clone, Copy, Debug)]
