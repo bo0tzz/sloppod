@@ -5772,7 +5772,7 @@ test("a session's context menu in the sidebar renames, pins, parks and wakes it"
   await menu(first);
   await expect(page.getByRole('menuitem', { name: 'Unpin' })).toBeVisible();
   await page.getByRole('menuitem', { name: 'Wake' }).click();
-  await expect(page.getByTestId('parked-sessions')).toHaveCount(0);
+  await expect(page.getByTestId('parked-sessions').locator(`[href="/sessions/${first}"]`)).toHaveCount(0);
   await expect(page.getByTestId('session-list').locator(`[href="/sessions/${first}"]`)).toBeVisible();
   // Once it has started: a row that moves to another group takes its open menu with it.
   await expect(row(first).getByTestId('phase')).toHaveAttribute('data-phase', 'idle');

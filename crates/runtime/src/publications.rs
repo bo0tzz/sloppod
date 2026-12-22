@@ -86,6 +86,9 @@ pub fn request_origin(headers: &HeaderMap, uri: &Uri) -> Option<String> {
     let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
     Some(format!("http://{host}{port}"))
 }
+/// Why the owner's own Publish refuses a live site.
+const SITE_BY_PROPOSAL: &str =
+    "a site is published again through a proposal, where each of its files is reviewed";
 /// The most files a site has besides its entry page: a cold load of the whole site stays within one window's [`RATE`].
 pub const SITE_FILES: usize = 99;
 const _: () = assert!(SITE_FILES as u32 + 1 < RATE);
@@ -348,11 +351,13 @@ impl Publications {
         Ok((snapshot, scripted))
     }
 
-    /// Publishes a snapshot: at its shown file's live link, or a new one. Fails once the file is retracted.
+    /// Publishes a snapshot: at its shown file's live link, or a new one. Fails once the file is retracted, and, for
+    /// the owner's own publishing (`direct`), while the link is a live site, checked under the same lock as the update.
     pub async fn publish(
         &self,
         snapshot: &Snapshot,
         expires_at: Option<DateTime<Utc>>,
+        direct: bool,
     ) -> Result<(Publication, bool), String> {
         let shown = sloppod_db::shown::get(&self.db, snapshot.session_id, snapshot.shown_id)
             .await
@@ -381,7 +386,7 @@ impl Publications {
                 tracing::warn!(error = %e, "sealing a publication's token");
                 "sloppod couldn't seal its link".to_owned()
             })?;
-        let (publication, updated) = records::publish(
+        let published = records::publish(
             &self.db,
             snapshot,
             records::New {
@@ -389,11 +394,23 @@ impl Publications {
                 token_hash: &token_hash(&token),
                 sealed_token: &sealed,
                 expires_at,
+                not_over_site: direct,
             },
         )
         .await
-        .map_err(internal)?
-        .ok_or("the file was retracted, or its session archived or deleted, since, so it isn't published")?;
+        .map_err(internal)?;
+        let (publication, updated) = match published {
+            records::Published::Done(publication, updated) => (publication, updated),
+            records::Published::Gone => {
+                return Err(
+                    "the file was retracted, or its session archived or deleted, since, so it isn't published".into(),
+                );
+            }
+            records::Published::Site => {
+                self.drop_snapshot(snapshot.id).await;
+                return Err(SITE_BY_PROPOSAL.into());
+            }
+        };
         if let Some(previous) = previous.filter(|p| p.snapshot_id != snapshot.id && updated) {
             self.drop_snapshot(previous.snapshot_id).await;
         }
@@ -668,7 +685,7 @@ impl ProposalKind for Publish {
         };
         let (publication, updated) = self
             .publications
-            .publish(&snapshot, expires_at)
+            .publish(&snapshot, expires_at, false)
             .await
             .map_err(Error::new)?;
         // The link isn't in the result, which the database keeps in the clear: the owner copies it from the card.
@@ -823,9 +840,7 @@ pub async fn publish_api(
         .await?
         .is_some_and(|p| p.site && p.expires_at.is_none_or(|at| at > chrono::Utc::now()))
     {
-        return Err(ApiError::invalid(
-            "a site is published again through a proposal, where each of its files is reviewed",
-        ));
+        return Err(ApiError::invalid(SITE_BY_PROPOSAL));
     }
     let publications = Publications::of(&state);
     let (snapshot, _) = publications
@@ -833,7 +848,7 @@ pub async fn publish_api(
         .await
         .map_err(ApiError::invalid)?;
     let (publication, _) = publications
-        .publish(&snapshot, expires_at)
+        .publish(&snapshot, expires_at, true)
         .await
         .map_err(ApiError::invalid)?;
     Ok(Json(to_api(

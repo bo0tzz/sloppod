@@ -20,7 +20,7 @@
     sessionId: string;
     snapshot: string;
     entry: string;
-    files?: { path: string; size: number }[];
+    files?: { path: string; content_type: string; size: number }[];
     testid: string;
   } = $props();
 
@@ -52,6 +52,10 @@
       gone = true;
     };
   });
+
+  /** Whether the frame shows a file of this type, as the runtime's `pane_type` does: anything else is an attachment. */
+  const renders = (type: string) =>
+    /^image\/(png|jpeg|gif|webp|svg\+xml)$/.test(type) || type.startsWith('text/') || type === 'application/pdf' || type === 'application/json';
 
   /** Opens one of its files in the frame, with a fresh login, as the pane does. */
   const open = async (path: string) => {
@@ -100,7 +104,7 @@
       <ul class="border-light-200 divide-light-200 max-h-64 divide-y overflow-y-auto rounded-xl border text-sm" data-testid="proposal-publish-files">
         {#each files as file (file.path)}
           <li class="flex gap-3 px-3 py-1">
-            {#if onHost}
+            {#if onHost && renders(file.content_type)}
               <button type="button" class="text-primary min-w-0 grow truncate text-left font-mono" onclick={() => open(file.path)}>
                 {file.path}
               </button>

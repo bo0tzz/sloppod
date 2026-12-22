@@ -2066,7 +2066,7 @@ Publication: {id, session_id, shown_id, name: string, url: string, content_type:
 
 `ShownFile` has `publication`, its live `Publication`, when it has one.
 Publishing a file that has a live link, by proposal or directly, keeps the link and replaces the snapshot behind it (`updated_at`), deleting the old one.
-`site` and `files` come from the snapshot the link serves.
+A publication is a site (`site`, with `files`) only while it serves the site snapshot this release recorded when it published it (`site_snapshot`), so an older release that publishes the entry page again, or approves a site's proposal, leaves the link serving the entry page alone.
 After a revocation, or once the link has expired (even before the hourly job revokes it), publishing makes a new link.
 Retracting the file (`retract_shown`, whose answer then says its public link is revoked too), and deleting or archiving its session, revoke its publication.
 
@@ -2099,7 +2099,7 @@ Each client address (the last `X-Forwarded-For` entry, else the connection's) ma
 
 In the UI, a shown file's card has Publish, which asks first and publishes the file as it is now, and, once it's published, Copy public link and Publish again (not for a site, which is published again only through a proposal).
 A publish proposal's review shows the snapshot (a raster image inline, other types the pane shows in a frame with an empty `sandbox`, the rest as a download), beside what the link serves now when it updates one, and a first publication offers how long the link lasts.
-For a site it mints a files host login (`{files: true, path: "/published/<snapshot>/<entry>"}`) and frames the entry page there with `sandbox="allow-same-origin"`, so its assets load, and lists every file with its size, each opening in that frame with a login of its own.
+For a site it mints a files host login (`{files: true, path: "/published/<snapshot>/<entry>"}`) and frames the entry page there with `sandbox="allow-same-origin"`, so its assets load, and lists every file with its size, each that the frame can show (a type the pane shows) opening in that frame with a login of its own.
 Without a preview domain it frames only the entry page, from the snapshot route with an empty `sandbox`, and lists the files.
 Either way each listed file has a Download link, to `/files/{*path}`.
 Settings lists the live publications, with when each was last opened and how many files a site has, to copy or revoke.

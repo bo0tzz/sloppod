@@ -838,6 +838,25 @@ async fn a_site_serves_its_files_at_their_paths(pool: PgPool) {
         .unwrap();
     assert!(!now.site);
     assert_eq!(now.files, 1);
+
+    // Nor does an older release that approves a site's proposal, which it can only show as its entry page: the link
+    // serves the entry page alone, under the single file's policy.
+    let (fresh, _) = s
+        .publications
+        .freeze(&s.shown, &s.session, shown, true)
+        .await
+        .unwrap();
+    assert!(fresh.site);
+    sqlx::query("update publications set snapshot_id = $1 where id = $2")
+        .bind(fresh.id)
+        .bind(publication.id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let (status, headers, _) = s.get(&token, "index.html").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_SECURITY_POLICY], CSP);
+    assert_eq!(s.get(&token, "style.css").await.0, StatusCode::NOT_FOUND);
 }
 
 /// Publishing a site again replaces the whole set behind its link, and keeps it a site; revoking removes all of it.
@@ -855,6 +874,31 @@ async fn a_site_is_replaced_whole_and_revoked_whole(pool: PgPool) {
     let first_files = records::snapshot_files(&s.pool, first.snapshot_id)
         .await
         .unwrap();
+    // The owner's own Publish of the entry page alone is refused over a live site, checked as it publishes.
+    let (single, _) = s
+        .publications
+        .freeze(&s.shown, &s.session, shown, false)
+        .await
+        .unwrap();
+    let refused = s
+        .publications
+        .publish(&single, None, true)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("proposal"), "{refused}");
+    assert!(
+        records::snapshot(&s.pool, single.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        records::live_of_shown(&s.pool, shown)
+            .await
+            .unwrap()
+            .unwrap()
+            .site
+    );
     assert_eq!(first_files.len(), 2);
 
     s.pods.files.lock().unwrap().remove("work/site/style.css");
@@ -873,7 +917,7 @@ async fn a_site_is_replaced_whole_and_revoked_whole(pool: PgPool) {
         .freeze(&s.shown, &s.session, shown, site)
         .await
         .unwrap();
-    publications.publish(&snapshot, None).await.unwrap();
+    publications.publish(&snapshot, None, false).await.unwrap();
     let second = records::live_of_shown(&s.pool, shown)
         .await
         .unwrap()
