@@ -78,8 +78,13 @@ function freezeShown(file) {
 
 /** Publishes a snapshot of a shown file: at its live link, or a new one. */
 function publishSnapshot(file, snapshot, expiresAt) {
+  // A link past its expiry ends here, as the runtime ends it: publishing again makes a new link.
+  for (const p of publications.values()) {
+    if (p.shown_id === file.id && !p.revoked_at && p.expires_at && Date.parse(p.expires_at) <= Date.now()) p.revoked_at = p.expires_at;
+  }
   const live = [...publications.values()].find((p) => p.shown_id === file.id && !p.revoked_at);
-  if (live) return Object.assign(live, { snapshot, updated_at: now() });
+  // Again, it keeps the link's expiry unless one is given, as the runtime does.
+  if (live) return Object.assign(live, { snapshot, updated_at: now() }, expiresAt ? { expires_at: expiresAt } : {});
   const id = randomUUID();
   const publication = {
     id,
@@ -165,6 +170,10 @@ const offered = [
 ];
 /** Set by `/_mock/quotas`: what `GET /api/v1/quotas` answers. */
 let quotas = [];
+/** Set by `/_mock/reset-answers`: what using a reset answers, one per request (`{outcome, windows_reset}` or `{status, message}`). */
+let resetAnswers = [];
+/** The bodies of the requests to use a reset, since the answers were last set. */
+let resetUses = [];
 /** Set by `/_mock/suggestions`: what `GET /api/v1/autopilot/suggestions` answers, less the runs suggested on an account a run is going on. */
 let suggested = { suggestions: [], recheck_at: null };
 
@@ -1525,6 +1534,33 @@ async function agentScript(session, turn, prompt) {
     return;
   }
 
+  // `Publish site: <path>` shows the page and proposes publishing its directory with it (`propose_publish {site: true}`).
+  if (/^publish site:/i.test(prompt)) {
+    const path = prompt.replace(/^publish site:\s*/i, '').trim();
+    await step(1);
+    const file = createShown(session, path);
+    const snapshot = randomUUID();
+    const files = {
+      [file.name]: { type: 'text/html', bytes: Buffer.from('<link rel="stylesheet" href="style.css"><p id="styled">site</p>') },
+      'style.css': { type: 'text/css', bytes: Buffer.from('#styled { color: rgb(1, 2, 3) }') },
+    };
+    snapshots.set(snapshot, { bytes: files[file.name].bytes, type: 'text/html', name: file.name, files });
+    const size = Object.values(files).reduce((sum, f) => sum + f.bytes.length, 0);
+    const proposal = {
+      id: randomUUID(),
+      session_id: session.data.id,
+      kind: 'sloppod.shown.publish',
+      status: 'pending',
+      payload: { shown: file.id, snapshot, name: file.name, content_type: 'text/html', size, site: true, files: 2, update: false },
+      summary: `publishing the site at ${file.name} (2 files) at a public link`,
+      created_at: now(),
+    };
+    proposals.set(proposal.id, proposal);
+    broadcastProposal(proposal);
+    await say("I've proposed publishing the site.");
+    return;
+  }
+
   // `Publish: <path>` shows the file and proposes publishing it (`show_user {path, publish: true}`).
   if (/^publish:/i.test(prompt)) {
     const path = prompt.replace(/^publish:\s*/i, '').trim();
@@ -2202,8 +2238,8 @@ const availableRepos = () => (credentials.some((c) => c.kind === 'github-app') ?
 /** What a new session can start with besides model access, memory and the repository: the runtime's `starting::offered`. */
 // Model access and docs come with every session, so they aren't chosen.
 const startingCapabilities = () => ['github', 'packages', 'history', 'subsessions', 'web:read', ...(credentials.some((c) => c.kind === 'chatgpt') ? ['codex'] : [])];
-/** Those a session has unless the user leaves them out: codex, sub-sessions and web:read only when chosen. */
-const onByDefault = () => startingCapabilities().filter((capability) => !['codex', 'subsessions', 'web:read'].includes(capability));
+/** Those a session has unless the user leaves them out: codex and sub-sessions only when chosen. */
+const onByDefault = () => startingCapabilities().filter((capability) => !['codex', 'subsessions'].includes(capability));
 /** A suggestion, as `starting::suggestion` makes it. */
 const suggestion = (repo, from = repo ? 'message' : null) => ({ repo, repo_from: from, capabilities: onByDefault(), offered: startingCapabilities() });
 
@@ -2237,7 +2273,7 @@ function createSession({ prompt, repo, title, capabilities, parent, starting, im
   const sessionRepo = starting ? starting.repo : repo === undefined ? deriveRepo(prompt) : repo;
   const branch = sessionRepo ? `sloppod/${id.slice(0, 8)}` : null;
   // Like the runtime: the chosen capabilities, and GitHub too when there's a repository, which needs it.
-  const chosen = (capability) => (capabilities ?? ['github', 'packages', 'history']).includes(capability) || (capability === 'github' && sessionRepo);
+  const chosen = (capability) => (capabilities ?? ['github', 'packages', 'history', 'web:read']).includes(capability) || (capability === 'github' && sessionRepo);
   const session = new MockSession({
     id,
     title: title ?? (defaultTitle(prompt) || images[0]?.uri || uploaded.get(uploads[0])?.upload.name || 'Image'),
@@ -2891,6 +2927,17 @@ async function handleApi(req, res, url) {
       });
       return res.end(snapshot.bytes);
     }
+    if (parts.length >= 5 && parts[1] === 'snapshots' && parts[3] === 'files' && method === 'GET') {
+      const path = parts.slice(4).map(decodeURIComponent).join('/');
+      const file = snapshots.get(parts[2])?.files?.[path];
+      if (!file) return json(res, 404, { error: { code: 'not_found', message: 'no such file' } });
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-disposition': `attachment; filename="${path.split('/').pop()}"`,
+        'x-content-type-options': 'nosniff',
+      });
+      return res.end(file.bytes);
+    }
     if (parts.length === 2 && method === 'DELETE') {
       const publication = publications.get(parts[1]);
       if (!publication) return json(res, 404, { error: { code: 'not_found', message: 'no such publication' } });
@@ -3461,7 +3508,7 @@ async function handleApi(req, res, url) {
       if (proposal.kind === 'sloppod.skill.save') return json(res, 200, { ...proposal, ...proposedSkillDetail(proposal.payload) });
       if (proposal.kind === 'sloppod.shown.publish') {
         const live = [...publications.values()].find((p) => p.shown_id === proposal.payload.shown && !p.revoked_at);
-        return json(res, 200, { ...proposal, previous_snapshot: live?.snapshot ?? null, previous_content_type: (live && snapshots.get(live.snapshot)?.type) ?? null });
+        return json(res, 200, { ...proposal, previous_snapshot: live?.snapshot ?? null, previous_content_type: (live && snapshots.get(live.snapshot)?.type) ?? null, files: Object.entries(snapshots.get(proposal.payload.snapshot)?.files ?? {}).map(([path, f]) => ({ path, content_type: f.type, size: f.bytes.length })) });
       }
       if (proposal.kind !== 'sloppod.repo.act_as_owner') return json(res, 200, proposal);
       // As the runtime's detail: the tokens the user can pick from.
@@ -3831,12 +3878,20 @@ function approve(proposal, body, decidedBy) {
       ack = 'Thanks, the skill is yours now.';
     }
   } else if (proposal.kind === 'sloppod.shown.publish') {
-    const file = shownFiles.get(proposal.payload.shown);
-    const publication = publishSnapshot(file, proposal.payload.snapshot, body.expires_at);
-    proposal.status = 'executed';
-    proposal.result = { message: `${file.name} is published at a public link (publication ${publication.id}).`, publication: publication.id };
-    notice = `Your proposal was approved and done. ${proposal.result.message}`;
-    ack = 'Thanks, it is published.';
+    // As the runtime: a site only from a review that listed all its files.
+    if (proposal.payload.site && body.reviewed_files !== proposal.payload.files) {
+      proposal.status = 'failed';
+      proposal.error = 'a site is approved from a review that lists every one of its files';
+      notice = `Your proposal was approved, but carrying it out failed: ${proposal.error}`;
+      ack = 'I see.';
+    } else {
+      const file = shownFiles.get(proposal.payload.shown);
+      const publication = publishSnapshot(file, proposal.payload.snapshot, body.expires_at);
+      proposal.status = 'executed';
+      proposal.result = { message: `${file.name} is published at a public link (publication ${publication.id}).`, publication: publication.id };
+      notice = `Your proposal was approved and done. ${proposal.result.message}`;
+      ack = 'Thanks, it is published.';
+    }
   } else if (proposal.kind === 'sloppod.tag.create') {
     proposal.status = 'executed';
     const message = session ? createTagOnSession(session, proposal.payload.name) : '';
@@ -4237,6 +4292,28 @@ async function handleCredentials(req, res, parts) {
     credential.config = inspected.config;
     return json(res, 200, credential);
   }
+  if (parts.length === 4 && parts[2] === 'resets' && parts[3] === 'use' && method === 'POST') {
+    // As the runtime does: ChatGPT logins only; the answers set by `/_mock/reset-answers`, one per request, and each
+    // request kept for `/_mock/reset-uses`. A `reset` takes one of the quota's resets and refills its windows.
+    if (credential.kind !== 'chatgpt') return json(res, 400, { error: "only a ChatGPT login's resets can be used" });
+    const body = await readBody(req);
+    resetUses.push(body);
+    const answer = resetAnswers.shift() ?? { outcome: 'reset', windows_reset: 1 };
+    if (answer.status) return json(res, answer.status, { error: { message: answer.message ?? 'ChatGPT answered 503', code: 'upstream' } });
+    let quota = quotas.find((q) => q.credential_id === credential.id) ?? null;
+    if (quota && answer.outcome === 'reset') {
+      const resets = (quota.banked_resets?.resets ?? []).filter((r) => r.id !== body.credit_id);
+      const count = (quota.banked_resets?.count ?? 1) - 1;
+      quota = {
+        ...quota,
+        limited: false,
+        windows: quota.windows.map((w) => ({ ...w, utilization: 0, status: 'allowed' })),
+        banked_resets: count > 0 ? { ...quota.banked_resets, count, resets } : null,
+      };
+      quotas = quotas.map((q) => (q.credential_id === credential.id ? quota : q));
+    }
+    return json(res, 200, { outcome: answer.outcome, windows_reset: answer.windows_reset ?? 0, quota });
+  }
   if (parts.length === 3 && parts[2] === 'secret' && method === 'PUT') {
     // A new secret in place, which mends a refusal (refused credentials).
     if (credential.kind === 'oauth') return json(res, 400, { error: 'an oauth sign-in is renewed by signing in to its server again' });
@@ -4605,6 +4682,12 @@ const server = http.createServer(async (req, res) => {
       suggested = { recheck_at: null, ...(await readBody(req)) };
       return json(res, 200, {});
     }
+    if (url.pathname === '/_mock/reset-answers' && req.method === 'POST') {
+      resetAnswers = await readBody(req);
+      resetUses = [];
+      return json(res, 200, {});
+    }
+    if (url.pathname === '/_mock/reset-uses' && req.method === 'GET') return json(res, 200, resetUses);
     if (url.pathname === '/_mock/quotas' && req.method === 'POST') {
       const before = quotas;
       quotas = await readBody(req);
@@ -5119,7 +5202,7 @@ server.on('upgrade', (req, socket, head) => {
 
 if (!args['no-seed']) await seed();
 /** The stand-in preview origin (`mock/previews.mjs`): another origin, as the preview domain's hosts are. */
-const previewOrigin = await startPreviewHost({ files: shownFiles, bytes: shownBytes, deleted: shownDeleted });
+const previewOrigin = await startPreviewHost({ files: shownFiles, bytes: shownBytes, deleted: shownDeleted, snapshots });
 server.listen(Number(args.port), () => {
   // The port it got, which `--port 0` leaves to the system: the end-to-end tests read it from this line.
   console.log(`mock sloppod runtime on http://localhost:${server.address().port}${args.static ? ` serving ${args.static}` : ''}`);

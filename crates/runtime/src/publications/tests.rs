@@ -50,6 +50,33 @@ impl Pods for FakePods {
     async fn listens(&self, _: Uuid, _: u16) -> Result<(), String> {
         Ok(())
     }
+
+    async fn list(&self, _: Uuid, path: &str) -> Result<sloppod_protocol::link::Listing, Unread> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(Unread::Down("down".into()));
+        }
+        let prefix = format!("{path}/");
+        let mut files: Vec<_> = self
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(key, (bytes, _))| {
+                let rest = key.strip_prefix(&prefix)?;
+                (!rest.split('/').any(|s| s.starts_with('.'))).then(|| {
+                    sloppod_protocol::link::ListedFile {
+                        path: rest.to_owned(),
+                        size: bytes.len() as u64,
+                    }
+                })
+            })
+            .collect();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(sloppod_protocol::link::Listing {
+            files,
+            truncated: false,
+        })
+    }
 }
 
 /// The notices sessions' agents were told, in order.
@@ -134,23 +161,50 @@ impl Setup {
 
     /// The payload `propose` files for a shown file.
     async fn payload(&self, shown: Uuid) -> Value {
+        self.payload_of(shown, false).await.unwrap()
+    }
+
+    /// The payload `propose` files for a shown file, or for its site.
+    async fn payload_of(&self, shown: Uuid, site: bool) -> Result<Value, String> {
         let (snapshot, _) = self
             .publications
-            .freeze(&self.shown, &self.session, shown)
-            .await
-            .unwrap();
+            .freeze(&self.shown, &self.session, shown, site)
+            .await?;
         let live = records::live_of_shown(&self.pool, shown).await.unwrap();
-        json!({
+        Ok(json!({
             "shown": shown,
             "snapshot": snapshot.id,
             "name": snapshot.name,
+            "site": snapshot.site,
+            "files": snapshot.files,
             "update": live.is_some(),
-        })
+        }))
+    }
+
+    /// Approves it as the UI does: a site with the count of files its review listed.
+    /// The owner publishes a shown file from its card, as `publish_api` does.
+    async fn publish_from_card(&self, shown: Uuid) -> Publication {
+        let (snapshot, _) = self
+            .publications
+            .freeze(&self.shown, &self.session, shown, false)
+            .await
+            .unwrap();
+        self.publications
+            .publish(&snapshot, None, true)
+            .await
+            .unwrap()
+            .0
     }
 
     async fn approve(&self, payload: &Value) -> Value {
-        Publish::new(self.publications.clone())
-            .execute(&self.context(), Uuid::now_v7(), payload)
+        let kind = Publish::new(self.publications.clone());
+        let payload = match payload["site"].as_bool() {
+            Some(true) => kind
+                .edit(payload, &json!({"reviewed_files": payload["files"]}))
+                .unwrap(),
+            _ => payload.clone(),
+        };
+        kind.execute(&self.context(), Uuid::now_v7(), &payload)
             .await
             .unwrap()
     }
@@ -168,7 +222,12 @@ impl Setup {
     async fn get(&self, token: &str, name: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
         let response = self
             .publications
-            .serve(token, name, Some("sloppod.example"))
+            .serve(
+                token,
+                name,
+                Some("sloppod.example"),
+                Some("http://sloppod.example"),
+            )
             .await;
         let status = response.status();
         let headers = response.headers().clone();
@@ -463,12 +522,12 @@ async fn the_quota_caps_snapshots(pool: PgPool) {
     let shown = s.show("a.txt", b"12345678", 1).await;
     let (first, _) = s
         .publications
-        .freeze(&s.shown, &s.session, shown)
+        .freeze(&s.shown, &s.session, shown, false)
         .await
         .unwrap();
     let refused = s
         .publications
-        .freeze(&s.shown, &s.session, shown)
+        .freeze(&s.shown, &s.session, shown, false)
         .await
         .unwrap_err();
     assert!(refused.contains("quota"), "{refused}");
@@ -493,7 +552,7 @@ async fn the_quota_caps_snapshots(pool: PgPool) {
             .is_none()
     );
     s.publications
-        .freeze(&s.shown, &s.session, shown)
+        .freeze(&s.shown, &s.session, shown, false)
         .await
         .unwrap();
 }
@@ -623,7 +682,7 @@ async fn a_parked_sessions_file_is_frozen_from_its_copy(pool: PgPool) {
     s.pods.down.store(true, Ordering::SeqCst);
     let (snapshot, _) = s
         .publications
-        .freeze(&s.shown, &s.session, shown)
+        .freeze(&s.shown, &s.session, shown, false)
         .await
         .unwrap();
     assert_eq!(
@@ -658,6 +717,330 @@ fn the_rate_is_limited_per_client() {
     assert!(within_rate(&format!("other-{}", Uuid::new_v4())));
 }
 
+/// Shows `site/index.html` with a stylesheet, an image in a subdirectory, a dotfile and a file outside the directory.
+async fn site(s: &Setup) -> Uuid {
+    s.pods.write(
+        "site/style.css",
+        b"body { background: url(img/logo.png) }",
+        1,
+    );
+    s.pods
+        .write("site/img/logo.png", b"\x89PNG\r\n\x1a\nlogo", 1);
+    s.pods.write("site/.env", b"SECRET=1", 1);
+    s.pods.write("site/.git/config", b"[core]", 1);
+    s.pods.write("elsewhere.txt", b"not the site's", 1);
+    s.show(
+        "site/index.html",
+        b"<link rel=stylesheet href=style.css><img src=img/logo.png>",
+        1,
+    )
+    .await
+}
+
+/// A site's page loads its relative stylesheet and image from its own publication, under the site's policy; dotfiles
+/// and files outside its directory aren't in it.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_site_serves_its_files_at_their_paths(pool: PgPool) {
+    let s = setup(pool, 1 << 20).await;
+    s.pods.write("site/fonts/a.woff2", b"wOF2font", 1);
+    let shown = site(&s).await;
+    let payload = s.payload_of(shown, true).await.unwrap();
+    assert_eq!(payload["files"], 4);
+    let detail = Publish::new(s.publications.clone())
+        .detail(&s.context(), &payload)
+        .await
+        .unwrap();
+    let listed: Vec<&str> = detail["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        listed,
+        ["index.html", "fonts/a.woff2", "img/logo.png", "style.css"]
+    );
+    // An approval that doesn't say its review listed every file (a UI from before sites) doesn't publish it.
+    let kind = Publish::new(s.publications.clone());
+    // It's refused as it's approved, so the proposal stays pending; carrying it out checks again.
+    for edits in [json!({}), json!({"reviewed_files": 1})] {
+        assert!(kind.edit(&payload, &edits).is_err(), "{edits}");
+    }
+    assert!(
+        kind.execute(&s.context(), Uuid::now_v7(), &payload)
+            .await
+            .is_err()
+    );
+    s.approve(&payload).await;
+    let publication = records::live_of_shown(&s.pool, shown)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(publication.site);
+    assert_eq!(publication.files, 4);
+    let (token, name) = s.link_of(&publication);
+    assert_eq!(name, "index.html");
+    // Its assets are its own link's, never anything else on the host.
+    let site_csp = site_policy(
+        Some(&format!("http://sloppod.example/public/{token}/")),
+        false,
+    );
+    assert!(
+        site_csp.contains("img-src http://sloppod.example/public/"),
+        "{site_csp}"
+    );
+    assert!(!site_csp.contains("'self'"), "{site_csp}");
+
+    let (status, headers, body) = s.get(&token, "index.html").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.starts_with(b"<link rel=stylesheet"));
+    assert_eq!(headers[header::CONTENT_SECURITY_POLICY], site_csp);
+    // The directory's own path is its index.
+    assert_eq!(s.get(&token, "").await.2, body);
+
+    let (status, headers, body) = s.get(&token, "style.css").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "text/css");
+    assert_eq!(headers[header::CONTENT_SECURITY_POLICY], site_csp);
+    assert!(body.starts_with(b"body"));
+    let (status, headers, body) = s.get(&token, "img/logo.png").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+    assert_eq!(body, b"\x89PNG\r\n\x1a\nlogo");
+    // A font loads in CORS mode from the sandboxed page's opaque origin.
+    let (status, headers, body) = s.get(&token, "fonts/a.woff2").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "font/woff2");
+    assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    assert_eq!(body, b"wOF2font");
+    assert!(
+        !s.get(&token, "style.css")
+            .await
+            .1
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+
+    // Unknown paths, dot segments, dotfiles and what's outside the directory get the same plain 404 as no link.
+    let missing = s.get(&new_token(), "index.html").await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    for path in [
+        "nope.css",
+        ".env",
+        ".git/config",
+        "../elsewhere.txt",
+        "img/../style.css",
+        "/style.css",
+        "img/",
+        "img",
+    ] {
+        let got = s.get(&token, path).await;
+        assert_eq!(got.0, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(got.2, missing.2, "{path}");
+    }
+
+    // A single file's publication serves nothing beside it.
+    let single = s.show("site/style.css", b"body {}", 2).await;
+    let payload = s.payload(single).await;
+    s.approve(&payload).await;
+    let single = records::live_of_shown(&s.pool, single)
+        .await
+        .unwrap()
+        .unwrap();
+    let (single_token, _) = s.link_of(&single);
+    assert_eq!(
+        s.get(&single_token, "style.css").await.1[header::CONTENT_SECURITY_POLICY],
+        CSP
+    );
+    assert_eq!(
+        s.get(&single_token, "img/logo.png").await.0,
+        StatusCode::NOT_FOUND
+    );
+    // Nor is a single file named `index.html` served at its directory's path.
+    let index = s.show("page/index.html", b"<p>page</p>", 1).await;
+    let payload = s.payload(index).await;
+    s.approve(&payload).await;
+    let index = records::live_of_shown(&s.pool, index)
+        .await
+        .unwrap()
+        .unwrap();
+    let (index_token, _) = s.link_of(&index);
+    assert_eq!(s.get(&index_token, "index.html").await.0, StatusCode::OK);
+    assert_eq!(s.get(&index_token, "").await.0, StatusCode::NOT_FOUND);
+
+    // A release from before sites publishes the entry page again as a single file: the link reads what it serves now.
+    let older = records::Snapshot {
+        id: Uuid::now_v7(),
+        site: false,
+        files: 1,
+        ..records::snapshot(&s.pool, publication.snapshot_id)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert!(
+        records::add_snapshot(&s.pool, &older, u64::MAX)
+            .await
+            .unwrap()
+    );
+    sqlx::query("update publications set snapshot_id = $1 where id = $2")
+        .bind(older.id)
+        .bind(publication.id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let now = records::live_of_shown(&s.pool, shown)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!now.site);
+    assert_eq!(now.files, 1);
+
+    // Nor does an older release that approves a site's proposal, which it can only show as its entry page: the link
+    // serves the entry page alone, under the single file's policy.
+    let (fresh, _) = s
+        .publications
+        .freeze(&s.shown, &s.session, shown, true)
+        .await
+        .unwrap();
+    assert!(fresh.site);
+    sqlx::query("update publications set snapshot_id = $1 where id = $2")
+        .bind(fresh.id)
+        .bind(publication.id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let (status, headers, _) = s.get(&token, "index.html").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_SECURITY_POLICY], CSP);
+    assert_eq!(s.get(&token, "style.css").await.0, StatusCode::NOT_FOUND);
+}
+
+/// Publishing a site again replaces the whole set behind its link, and keeps it a site; revoking removes all of it.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_site_is_replaced_whole_and_revoked_whole(pool: PgPool) {
+    let s = setup(pool, 1 << 20).await;
+    let shown = site(&s).await;
+    let payload = s.payload_of(shown, true).await.unwrap();
+    s.approve(&payload).await;
+    let first = records::live_of_shown(&s.pool, shown)
+        .await
+        .unwrap()
+        .unwrap();
+    let (token, _) = s.link_of(&first);
+    let first_files = records::snapshot_files(&s.pool, first.snapshot_id)
+        .await
+        .unwrap();
+    // The owner's own Publish of the entry page alone is refused over a live site, checked as it publishes.
+    let (single, _) = s
+        .publications
+        .freeze(&s.shown, &s.session, shown, false)
+        .await
+        .unwrap();
+    let refused = s
+        .publications
+        .publish(&single, None, true)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("proposal"), "{refused}");
+    assert!(
+        records::snapshot(&s.pool, single.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        records::live_of_shown(&s.pool, shown)
+            .await
+            .unwrap()
+            .unwrap()
+            .site
+    );
+    assert_eq!(first_files.len(), 2);
+
+    s.pods.files.lock().unwrap().remove("work/site/style.css");
+    s.pods.write("site/new.css", b"p {}", 2);
+    // Left out, `site` follows what's published.
+    let publications = Publications::new(
+        s.pool.clone(),
+        s.blobs.clone(),
+        s.credentials.clone(),
+        1 << 20,
+    );
+    let live = records::live_of_shown(&s.pool, shown).await.unwrap();
+    let site = live.is_some_and(|p| p.site);
+    assert!(site);
+    let (snapshot, _) = publications
+        .freeze(&s.shown, &s.session, shown, site)
+        .await
+        .unwrap();
+    publications.publish(&snapshot, None, false).await.unwrap();
+    let second = records::live_of_shown(&s.pool, shown)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.id, first.id);
+    assert_eq!(s.get(&token, "new.css").await.0, StatusCode::OK);
+    assert_eq!(s.get(&token, "style.css").await.0, StatusCode::NOT_FOUND);
+    // The old set is gone, every file of it.
+    for file in &first_files {
+        assert!(
+            s.blobs
+                .get(&BlobKey::published_file(first.snapshot_id, file.n))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(
+        records::snapshot_files(&s.pool, first.snapshot_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    s.publications.revoke(Which::One(second.id)).await.unwrap();
+    for path in ["index.html", "new.css", "img/logo.png"] {
+        assert_eq!(s.get(&token, path).await.0, StatusCode::NOT_FOUND, "{path}");
+    }
+    assert!(
+        s.blobs
+            .list(&BlobKey::published_all())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A site is within the same limits as a file: its page can't be at the workspace's root, the whole set counts
+/// towards the quota, and the sweep deletes a site's files with no record.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_site_is_limited_and_swept(pool: PgPool) {
+    let s = setup(pool, 100).await;
+    let root = s.show("index.html", b"<p>root</p>", 1).await;
+    let refused = s.payload_of(root, true).await.unwrap_err();
+    assert!(refused.contains("working directory"), "{refused}");
+
+    let shown = site(&s).await;
+    let refused = s.payload_of(shown, true).await.unwrap_err();
+    assert!(refused.contains("quota"), "{refused}");
+    // The page alone fits.
+    s.payload_of(shown, false).await.unwrap();
+
+    let orphan = Uuid::now_v7();
+    s.blobs
+        .put(&BlobKey::published_file(orphan, 1), b"left".to_vec())
+        .await
+        .unwrap();
+    s.publications.sweep().await.unwrap();
+    assert!(
+        s.blobs
+            .get(&BlobKey::published_file(orphan, 1))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 /// A page's policy at its link, requested on `host`.
 async fn policy(
     publications: &Publications,
@@ -665,7 +1048,10 @@ async fn policy(
     name: &str,
     host: Option<&str>,
 ) -> String {
-    let response = publications.serve(token, name, host).await;
+    let origin = host.map(|h| format!("http://{h}"));
+    let response = publications
+        .serve(token, name, host, origin.as_deref())
+        .await;
     assert_eq!(response.status(), StatusCode::OK);
     response.headers()[header::CONTENT_SECURITY_POLICY]
         .to_str()
@@ -783,7 +1169,7 @@ async fn a_script_that_wont_run_is_told(pool: PgPool) {
     let s = &s;
     let frozen = |id| async move {
         s.publications
-            .freeze(&s.shown, &s.session, id)
+            .freeze(&s.shown, &s.session, id, false)
             .await
             .unwrap()
             .1
@@ -794,8 +1180,10 @@ async fn a_script_that_wont_run_is_told(pool: PgPool) {
     assert!(!frozen(lookalike).await, "a tag only named like one");
 
     let id = Uuid::now_v7();
-    assert!(proposed(id, false, true).contains("seems to have a `<script>`, which won't run"));
-    assert!(!proposed(id, false, false).contains("<script>"));
+    assert!(
+        proposed(id, false, None, true).contains("seems to have a `<script>`, which won't run")
+    );
+    assert!(!proposed(id, false, None, false).contains("<script>"));
     let kind = Publish::new(s.publications.clone());
     let note = kind
         .proposed_note(&json!({"update": false, "scripts_off": true}))
@@ -816,7 +1204,7 @@ async fn freezing_at_once_stays_within_the_quota(pool: PgPool) {
     let b = s.show("b.txt", b"87654321", 1).await;
     let freezes = futures::future::join_all((0..8).map(|i| {
         let shown = if i % 2 == 0 { a } else { b };
-        s.publications.freeze(&s.shown, &s.session, shown)
+        s.publications.freeze(&s.shown, &s.session, shown, false)
     }))
     .await;
     assert_eq!(
@@ -850,12 +1238,12 @@ async fn a_snapshot_that_isnt_stored_frees_its_room(pool: PgPool) {
         10,
     );
     let refused = failing
-        .freeze(&s.shown, &s.session, shown)
+        .freeze(&s.shown, &s.session, shown, false)
         .await
         .unwrap_err();
     assert!(refused.contains("couldn't store"), "{refused}");
     s.publications
-        .freeze(&s.shown, &s.session, shown)
+        .freeze(&s.shown, &s.session, shown, false)
         .await
         .unwrap();
 }
@@ -885,8 +1273,8 @@ impl BlobStore for FailingPuts {
     }
 }
 
-/// Only `/public/{token}/{name}` reaches the handler; any other path under `/public` gets the plain `404`, never the
-/// UI the app falls back to.
+/// Only `/public/{token}/` and `/public/{token}/{*path}` reach the handler (which 404s a path the snapshot lacks); any
+/// other path under `/public` gets the plain `404`, never the UI the app falls back to.
 #[tokio::test]
 async fn malformed_public_paths_are_not_found() {
     use tower::ServiceExt;
@@ -906,16 +1294,20 @@ async fn malformed_public_paths_are_not_found() {
             (status, cache, body)
         }
     };
-    let (status, _, body) = get("/public/token/name.html").await;
-    assert_eq!((status, &body[..]), (StatusCode::OK, &b"served"[..]));
     for path in [
-        "/public",
-        "/public/",
-        "/public/token",
+        "/public/token/name.html",
         "/public/token/",
-        "/public/token/name.html/",
-        "/public/token/name.html/more",
+        "/public/token/dir/",
+        "/public/token/img/logo.png",
     ] {
+        let (status, _, body) = get(path).await;
+        assert_eq!(
+            (status, &body[..]),
+            (StatusCode::OK, &b"served"[..]),
+            "{path}"
+        );
+    }
+    for path in ["/public", "/public/", "/public/token"] {
         let (status, cache, body) = get(path).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
         assert_eq!(cache, Some(HeaderValue::from_static("no-store")), "{path}");
@@ -972,10 +1364,7 @@ async fn the_agent_hears_of_its_links(pool: PgPool) {
 
     // Published again by the owner from the card: the same link, now serving the file as it is.
     s.pods.write("out/report.html", b"<h1>v2</h1>", 2);
-    s.publications
-        .publish_now(&s.shown, &s.session, shown, None)
-        .await
-        .unwrap();
+    s.publish_from_card(shown).await;
     assert_eq!(
         s.told.take(),
         [(
@@ -1006,11 +1395,7 @@ async fn the_agent_hears_of_its_links(pool: PgPool) {
     assert!(s.told.take().is_empty());
 
     // A first publication from the card gives a new link; its expiry is told too.
-    let again = s
-        .publications
-        .publish_now(&s.shown, &s.session, shown, None)
-        .await
-        .unwrap();
+    let again = s.publish_from_card(shown).await;
     let (new_token, _) = s.link_of(&again);
     assert_ne!(new_token, token);
     assert_eq!(

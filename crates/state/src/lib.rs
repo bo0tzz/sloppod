@@ -10,6 +10,7 @@ pub mod identity;
 pub mod inference;
 pub mod mcp;
 mod oidc;
+pub mod pod_memory;
 pub mod policies;
 pub mod quota;
 pub mod rebases;
@@ -100,6 +101,8 @@ pub struct Inner {
     pub fanout: fanout::Fanout,
     /// The connections this replica holds open, for its gauges.
     pub connections: connections::Connections,
+    /// What the session pods linked here last said of their memory (ADR 39).
+    pub pod_memory: pod_memory::PodMemory,
     /// Where large bytes the runtime can lose are kept, such as copies of shown files (ADR 34).
     pub blobs: Arc<dyn BlobStore>,
     /// Streams asked of session pods (ADR 34), awaiting their dial-backs.

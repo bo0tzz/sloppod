@@ -272,8 +272,38 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_SESSION_CPU")]
     pub session_cpu: Option<String>,
 
+    /// The most memory a session pod grows to (ADR 39), a Kubernetes quantity; the size it's placed at when it isn't
+    /// resized.
     #[arg(long, env = "SLOPPOD_SESSION_MEMORY", default_value = "4Gi")]
     pub session_memory: Option<String>,
+
+    /// The memory a session pod starts with (ADR 39), clamped to `session_memory`: at or above it, pods are placed at
+    /// that fixed size and never resized.
+    #[arg(
+        long,
+        env = "SLOPPOD_SESSION_MEMORY_FLOOR",
+        default_value = "1Gi",
+        value_parser = some_quantity
+    )]
+    pub session_memory_floor: u64,
+
+    /// How much each growth of a session pod's memory adds, and each shrink takes off (ADR 39).
+    #[arg(
+        long,
+        env = "SLOPPOD_SESSION_MEMORY_STEP",
+        default_value = "1Gi",
+        value_parser = some_quantity
+    )]
+    pub session_memory_step: u64,
+
+    /// The fraction of its limit a session pod's memory use grows it at (ADR 39).
+    #[arg(
+        long,
+        env = "SLOPPOD_SESSION_MEMORY_GROW_AT",
+        default_value = "0.7",
+        value_parser = fraction
+    )]
+    pub session_memory_grow_at: f64,
 
     /// The memory of an owner's utility session pod (ADR 26), which only runs one-shot `claude -p` judgements.
     #[arg(long, env = "SLOPPOD_UTILITY_MEMORY", default_value = "1Gi")]
@@ -720,6 +750,14 @@ fn fraction(given: &str) -> Result<f64, String> {
     match given.parse::<f64>() {
         Ok(fraction) if fraction > 0.0 => Ok(fraction),
         _ => Err(format!("a fraction above zero, e.g. 0.85: {given}")),
+    }
+}
+
+/// A Kubernetes quantity above zero, e.g. `1Gi`, as bytes.
+fn some_quantity(given: &str) -> Result<u64, String> {
+    match quantity(given)? {
+        0 => Err(format!("a quantity above zero, e.g. 1Gi: {given}")),
+        bytes => Ok(bytes),
     }
 }
 

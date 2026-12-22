@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sloppod_contracts::blob::{BlobKey, BlobStore};
 use sloppod_contracts::{Error, Manifest, ProposalKind, SessionContext, ToolSpec};
-use sloppod_db::publications::{self as records, Publication, Snapshot, Which};
+use sloppod_db::publications::{self as records, Publication, Snapshot, SnapshotFile, Which};
 use sloppod_protocol::api;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -52,6 +52,50 @@ pub const CSP: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inli
 /// The policy on a publish host of its own (ADR 34, 2026-12-22): the page's own inline scripts run, still in an opaque
 /// origin with no fetches. WebRTC, which today's browsers don't let CSP stop, is the gap previews have too.
 pub const SCRIPTED_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; img-src data:; style-src 'unsafe-inline'; webrtc 'block'; sandbox allow-scripts";
+/// A site's files' policy (ADR 34, 2026-12-22): as [`CSP`], or [`SCRIPTED_CSP`] with `scripts`, and images, styles,
+/// fonts and media from `assets`, a CSP source for the publication's own URL prefix, and nowhere else on its host.
+/// Without one it's the single file's policy.
+pub fn site_policy(assets: Option<&str>, scripts: bool) -> String {
+    match (assets, scripts) {
+        (None, false) => CSP.to_owned(),
+        (None, true) => SCRIPTED_CSP.to_owned(),
+        (Some(a), false) => format!(
+            "default-src 'none'; img-src {a} data:; style-src {a} 'unsafe-inline'; font-src {a}; media-src {a}; sandbox"
+        ),
+        (Some(a), true) => format!(
+            "default-src 'none'; script-src 'unsafe-inline'; img-src {a} data:; style-src {a} 'unsafe-inline'; \
+             font-src {a}; media-src {a}; webrtc 'block'; sandbox allow-scripts"
+        ),
+    }
+}
+
+/// The origin a request was made on, as a CSP source to put a path under: its `Host`, with its port, and `http`, which
+/// matches `https` too. `None` when the host isn't a plain host name or address.
+pub fn request_origin(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    let authority = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .or_else(|| uri.authority().map(|a| a.as_str()))?;
+    let url = url::Url::parse(&format!("http://{authority}")).ok()?;
+    if url.path() != "/"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Some(format!("http://{host}{port}"))
+}
+/// Why a site's approval is refused without the count of files its review listed.
+const SITE_REVIEW: &str = "a site is approved from a review that lists every one of its files; reload the proposal and approve it again";
+/// Why the owner's own Publish refuses a live site.
+const SITE_BY_PROPOSAL: &str =
+    "a site is published again through a proposal, where each of its files is reviewed";
+/// The most files a site has besides its entry page: a cold load of the whole site stays within one window's [`RATE`].
+pub const SITE_FILES: usize = 99;
+const _: () = assert!(SITE_FILES as u32 + 1 < RATE);
 /// How long a snapshot nothing names yet is kept: it's recorded just before the proposal that names it.
 const SNAPSHOT_GRACE: chrono::Duration = chrono::Duration::hours(1);
 /// Requests a client address may make of public links in a window, on each replica.
@@ -166,6 +210,8 @@ pub fn to_api(
         expires_at: publication.expires_at.map(|t| t.to_rfc3339()),
         last_served_at: publication.last_served_at.map(|t| t.to_rfc3339()),
         revoked_at: publication.revoked_at.map(|t| t.to_rfc3339()),
+        site: publication.site,
+        files: publication.files.max(1) as u32,
     }
 }
 
@@ -302,14 +348,32 @@ impl Publications {
         self.scripts_host.is_some()
     }
 
-    /// Freezes a session's shown file as a snapshot, within its owner's quota; with whether it holds a `<script>`.
+    /// Freezes a session's shown file as a snapshot, within its owner's quota: with `site`, together with every other
+    /// file under its directory (ADR 34, 2026-12-22). With whether any of its pages holds a `<script>`.
     pub async fn freeze(
         &self,
         shown: &crate::shown::Shown,
         session: &db::SessionRow,
         id: Uuid,
+        site: bool,
     ) -> Result<(Snapshot, bool), String> {
         let (record, content_type, bytes) = shown.frozen(session.id, id).await?;
+        let others = match site {
+            true => {
+                let room = crate::shown::MAX_COPY.saturating_sub(bytes.len() as u64);
+                shown
+                    .site_files(
+                        session.id,
+                        &record.path,
+                        crate::link::work_dir(session),
+                        SITE_FILES,
+                        room,
+                    )
+                    .await?
+            }
+            false => Vec::new(),
+        };
+        let total = bytes.len() as u64 + others.iter().map(|(_, _, b)| b.len() as u64).sum::<u64>();
         let snapshot = Snapshot {
             id: Uuid::now_v7(),
             owner: session.owner.clone(),
@@ -321,11 +385,25 @@ impl Publications {
                 .next()
                 .unwrap_or(&record.path)
                 .to_owned(),
-            size: bytes.len() as i64,
-            created_at: Utc::now(),
             content_type,
+            size: total as i64,
+            created_at: Utc::now(),
+            site,
+            files: 1 + others.len() as i32,
         };
-        let scripted = has_script(&snapshot.content_type, &bytes);
+        let files: Vec<SnapshotFile> = others
+            .iter()
+            .enumerate()
+            .map(|(n, (path, content_type, bytes))| SnapshotFile {
+                snapshot_id: snapshot.id,
+                n: n as i32 + 1,
+                path: path.clone(),
+                content_type: content_type.clone(),
+                size: bytes.len() as i64,
+            })
+            .collect();
+        let scripted = has_script(&snapshot.content_type, &bytes)
+            || others.iter().any(|(_, ty, bytes)| has_script(ty, bytes));
         // Recorded before it's stored, so the sweep never takes a stored snapshot for one nothing recorded; the record
         // holds its room in the quota, and is let go if storing fails.
         if !records::add_snapshot(&self.db, &snapshot, self.quota)
@@ -338,23 +416,38 @@ impl Publications {
                 self.quota / (1024 * 1024)
             ));
         }
-        if let Err(e) = self
-            .blobs
-            .put(&BlobKey::published(snapshot.id), bytes.to_vec())
-            .await
-        {
+        let stored = async {
+            records::add_snapshot_files(&self.db, &files)
+                .await
+                .map_err(anyhow::Error::from)?;
+            self.blobs
+                .put(&BlobKey::published(snapshot.id), bytes.to_vec())
+                .await?;
+            for (file, (_, _, bytes)) in files.iter().zip(&others) {
+                self.blobs
+                    .put(
+                        &BlobKey::published_file(snapshot.id, file.n),
+                        bytes.to_vec(),
+                    )
+                    .await?;
+            }
+            anyhow::Ok(())
+        };
+        if let Err(e) = stored.await {
             tracing::warn!(session = %session.id, error = %e, "storing a publication's snapshot");
-            let _ = records::delete_snapshot(&self.db, snapshot.id).await;
+            self.drop_snapshot(snapshot.id).await;
             return Err("sloppod couldn't store it; try again".into());
         }
         Ok((snapshot, scripted))
     }
 
-    /// Publishes a snapshot: at its shown file's live link, or a new one. Fails once the file is retracted.
+    /// Publishes a snapshot: at its shown file's live link, or a new one, and tells the session's agent the link. Fails once the file is retracted, and, for
+    /// the owner's own publishing (`direct`), while the link is a live site, checked under the same lock as the update.
     pub async fn publish(
         &self,
         snapshot: &Snapshot,
         expires_at: Option<DateTime<Utc>>,
+        direct: bool,
     ) -> Result<(Publication, bool), String> {
         let shown = sloppod_db::shown::get(&self.db, snapshot.session_id, snapshot.shown_id)
             .await
@@ -383,7 +476,7 @@ impl Publications {
                 tracing::warn!(error = %e, "sealing a publication's token");
                 "sloppod couldn't seal its link".to_owned()
             })?;
-        let (publication, updated) = records::publish(
+        let published = records::publish(
             &self.db,
             snapshot,
             records::New {
@@ -391,29 +484,32 @@ impl Publications {
                 token_hash: &token_hash(&token),
                 sealed_token: &sealed,
                 expires_at,
+                not_over_site: direct,
             },
         )
         .await
-        .map_err(internal)?
-        .ok_or("the file was retracted, or its session archived or deleted, since, so it isn't published")?;
+        .map_err(internal)?;
+        let (publication, updated) = match published {
+            records::Published::Done(publication, updated) => (*publication, updated),
+            records::Published::Gone => {
+                return Err(
+                    "the file was retracted, or its session archived or deleted, since, so it isn't published".into(),
+                );
+            }
+            records::Published::Site => {
+                self.drop_snapshot(snapshot.id).await;
+                return Err(SITE_BY_PROPOSAL.into());
+            }
+        };
         if let Some(previous) = previous.filter(|p| p.snapshot_id != snapshot.id && updated) {
             self.drop_snapshot(previous.snapshot_id).await;
         }
+        let by = match direct {
+            true => By::Owner,
+            false => By::Proposal,
+        };
+        self.tell_published(&publication, updated, by).await;
         Ok((publication, updated))
-    }
-
-    /// The owner publishes a shown file as it is now, with no proposal, and its agent hears of the link.
-    pub async fn publish_now(
-        &self,
-        shown: &crate::shown::Shown,
-        session: &db::SessionRow,
-        id: Uuid,
-        expires_at: Option<DateTime<Utc>>,
-    ) -> Result<Publication, String> {
-        let (snapshot, _) = self.freeze(shown, session, id).await?;
-        let (publication, updated) = self.publish(&snapshot, expires_at).await?;
-        self.tell_published(&publication, updated, By::Owner).await;
-        Ok(publication)
     }
 
     /// The owner revokes a publication, and its agent hears the link is gone.
@@ -452,8 +548,13 @@ impl Publications {
             match (
                 parts.next().and_then(|s| s.parse::<Uuid>().ok()),
                 parts.next(),
+                parts.next(),
             ) {
-                (Some(id), None) => keyed.push((id, entry.key)),
+                (Some(id), None, None) => keyed.push((id, entry.key)),
+                // A site's other file.
+                (Some(id), Some(n), None) if n.parse::<i32>().is_ok() => {
+                    keyed.push((id, entry.key))
+                }
                 _ => {
                     tracing::warn!(key = %entry.key, "a blob under published/ that isn't a snapshot")
                 }
@@ -489,6 +590,19 @@ pub async fn revoke(
 
 /// Deletes a snapshot, its bytes first, so one whose delete failed is still found by the sweep.
 async fn drop_snapshot(db: &PgPool, blobs: &dyn BlobStore, id: Uuid) {
+    let files = match records::snapshot_files(db, id).await {
+        Ok(files) => files,
+        Err(e) => {
+            tracing::warn!(snapshot = %id, error = %e, "finding a publication snapshot's files");
+            return;
+        }
+    };
+    for file in files {
+        if let Err(e) = blobs.delete(&BlobKey::published_file(id, file.n)).await {
+            tracing::warn!(snapshot = %id, error = %e, "deleting a publication's file");
+            return;
+        }
+    }
     if let Err(e) = blobs.delete(&BlobKey::published(id)).await {
         tracing::warn!(snapshot = %id, error = %e, "deleting a publication's snapshot");
         return;
@@ -560,6 +674,11 @@ impl ProposalKind for Publish {
 
     fn summary(&self, payload: &Value) -> String {
         let name = payload["name"].as_str().unwrap_or_default();
+        let files = payload["files"].as_u64().unwrap_or(1);
+        let name = match payload["site"].as_bool() == Some(true) {
+            true => format!("the site at {name} ({files} files)"),
+            false => name.to_owned(),
+        };
         if payload["update"].as_bool() == Some(true) {
             format!("publishing {name} again at its public link")
         } else {
@@ -616,23 +735,60 @@ impl ProposalKind for Publish {
         let previous = records::live_of_shown(&self.publications.db, shown)
             .await
             .map_err(|e| Error::new(e.to_string()))?;
+        let files = match payload["snapshot"]
+            .as_str()
+            .and_then(|s| s.parse::<Uuid>().ok())
+        {
+            Some(id) => self
+                .publications
+                .files(id)
+                .await
+                .map_err(|e| Error::new(e.to_string()))?,
+            None => Vec::new(),
+        };
         Ok(json!({
             "snapshot": payload["snapshot"],
             "previous_snapshot": previous.as_ref().map(|p| p.snapshot_id),
-            "previous_content_type": previous.map(|p| p.content_type),
+            "previous_name": previous.as_ref().map(|p| p.name.clone()),
+            "previous_site": previous.as_ref().is_some_and(|p| p.site),
+            "files": files,
+            "previous_content_type": previous.as_ref().map(|p| p.content_type.clone()),
         }))
     }
 
     fn edit(&self, payload: &Value, edits: &Value) -> sloppod_contracts::Result<Value> {
+        // Refused before it's recorded as approved, so the owner can approve again from a review that lists them all;
+        // `execute` checks it against the snapshot too.
+        if payload["site"].as_bool() == Some(true)
+            && edits["reviewed_files"].as_u64() != payload["files"].as_u64()
+        {
+            return Err(Error::new(SITE_REVIEW));
+        }
         let Some(edits) = edits.as_object().filter(|e| !e.is_empty()) else {
             return Ok(payload.clone());
         };
-        if edits.keys().any(|k| k != "expires_at") {
-            return Err(Error::new("only `expires_at` can be set on publishing"));
+        if edits
+            .keys()
+            .any(|k| k != "expires_at" && k != "reviewed_files")
+        {
+            return Err(Error::new(
+                "only `expires_at` and `reviewed_files` can be set on publishing",
+            ));
         }
-        expiry(&edits["expires_at"])?;
         let mut payload = payload.clone();
-        payload["expires_at"] = edits["expires_at"].clone();
+        if let Some(at) = edits.get("expires_at") {
+            expiry(at)?;
+            payload["expires_at"] = at.clone();
+        }
+        // How many files the review listed, which a site's approval has to carry.
+        if let Some(reviewed) = edits.get("reviewed_files") {
+            if !reviewed.is_u64() {
+                return Err(Error::new(
+                    "`reviewed_files` is how many files the review listed",
+                ));
+            }
+            payload["reviewed_files"] = reviewed.clone();
+        }
         Ok(payload)
     }
 
@@ -652,6 +808,11 @@ impl ProposalKind for Publish {
             .map_err(|e| Error::new(e.to_string()))?
             .filter(|s| s.owner == session.owner && s.session_id.to_string() == session.session_id)
             .ok_or_else(|| Error::new("its snapshot is gone"))?;
+        // A site goes out only from a review that listed all of its files: an approval from a UI that showed only its
+        // entry page (one from before sites, during a rolling deploy) doesn't say how many it listed.
+        if snapshot.site && payload["reviewed_files"].as_u64() != Some(snapshot.files as u64) {
+            return Err(Error::new(SITE_REVIEW));
+        }
         let expires_at = match &payload["expires_at"] {
             Value::String(at) => DateTime::parse_from_rfc3339(at)
                 .ok()
@@ -660,14 +821,10 @@ impl ProposalKind for Publish {
         };
         let (publication, updated) = self
             .publications
-            .publish(&snapshot, expires_at)
+            .publish(&snapshot, expires_at, false)
             .await
             .map_err(Error::new)?;
-        // The link goes to the agent in a notice of its own, not in the result, so the proposal's record doesn't hold it
-        // too.
-        self.publications
-            .tell_published(&publication, updated, By::Proposal)
-            .await;
+        // `publish` gave the agent the link in a notice of its own, so the proposal's result doesn't hold it too.
         let message = format!(
             "{} is published (publication {}); its link is in the notice before this one.",
             publication.name, publication.id
@@ -685,15 +842,17 @@ pub async fn propose(
     state: &AppState,
     row: &db::SessionRow,
     shown: Uuid,
+    site: Option<bool>,
     trace_parent: Option<String>,
 ) -> Result<String, String> {
     let publications = Publications::of(state);
-    let (snapshot, scripted) = publications
-        .freeze(&crate::shown::Shown::of(state), row, shown)
-        .await?;
     let live = records::live_of_shown(&state.db, shown)
         .await
         .map_err(internal)?;
+    let site = site.unwrap_or_else(|| live.as_ref().is_some_and(|p| p.site));
+    let (snapshot, scripted) = publications
+        .freeze(&crate::shown::Shown::of(state), row, shown, site)
+        .await?;
     let scripts_off = scripted && !publications.scripts_on();
     let payload = json!({
         "shown": shown,
@@ -701,19 +860,31 @@ pub async fn propose(
         "name": snapshot.name,
         "content_type": snapshot.content_type,
         "size": snapshot.size,
+        "site": snapshot.site,
+        "files": snapshot.files,
         "update": live.is_some(),
         "scripts_off": scripts_off,
     });
     let proposal =
         crate::proposals::propose_prepared(state, row.id, KIND, payload, trace_parent).await?;
-    Ok(proposed(proposal.id, live.is_some(), scripts_off))
+    let site_files = snapshot.site.then_some(snapshot.files);
+    Ok(proposed(
+        proposal.id,
+        live.is_some(),
+        site_files,
+        scripts_off,
+    ))
 }
 
-/// What `propose` tells the agent of the proposal it made.
-fn proposed(proposal: Uuid, update: bool, scripts_off: bool) -> String {
+/// What `propose` tells the agent of the proposal it made: of a site, with how many files it has.
+fn proposed(proposal: Uuid, update: bool, site_files: Option<i32>, scripts_off: bool) -> String {
     let what = match update {
         true => "to publish it again at its public link",
         false => "to publish it at a public link",
+    };
+    let what = match site_files {
+        Some(files) => format!("{what}, as a site of {files} files"),
+        None => what.to_owned(),
     };
     let warning = match scripts_off {
         true => format!(" {SCRIPTS_OFF}"),
@@ -730,11 +901,12 @@ fn proposed(proposal: Uuid, update: bool, scripts_off: bool) -> String {
 pub fn tool() -> Value {
     json!({
         "name": TOOL,
-        "description": "Propose publishing a file you showed with `show_user` at a public link anyone can open without a sloppod login; `show_user {path, publish: true}` shows and proposes at once. The file is frozen now, and approving publishes exactly those bytes; a notice then gives you the link. Proposing a published file again updates what its link serves. Only when the user wants it shared: anyone with the link reads it.",
+        "description": "Propose publishing a file you showed with `show_user` at a public link anyone can open without a sloppod login; `show_user {path, publish: true}` shows and proposes at once. The file is frozen now, and approving publishes exactly those bytes; a notice then gives you the link. Proposing a published file again updates what its link serves. `site: true` adds every file under its directory (no dotfiles), so its relative links work. Only when the user wants it shared: anyone with the link reads it.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "shown": {"type": "string", "description": "The shown id, from `show_user`'s result"},
+                "site": {"type": "boolean", "description": "Left out: as published now"},
             },
             "required": ["shown"],
         },
@@ -778,7 +950,7 @@ pub struct PublishBody {
 }
 
 /// `POST /api/v1/sessions/{id}/shown/{shown}/publish`: the owner publishes a shown file as it is now, with no
-/// proposal; again, it updates what its link serves.
+/// proposal; again, it updates what its link serves. Never a site's: its files are reviewed in a proposal first.
 pub async fn publish_api(
     State(state): State<AppState>,
     User(user): User,
@@ -789,12 +961,24 @@ pub async fn publish_api(
         .await?
         .filter(|s| s.deleted_at.is_none())
         .ok_or_else(|| ApiError::not_found("no such session"))?;
-    let expires_at = match body.and_then(|Json(b)| b.expires_at) {
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let expires_at = match body.expires_at {
         Some(at) => expiry(&Value::String(at)).map_err(|e| ApiError::invalid(e.0))?,
         None => None,
     };
-    let publication = Publications::of(&state)
-        .publish_now(&crate::shown::Shown::of(&state), &row, shown, expires_at)
+    if records::live_of_shown(&state.db, shown)
+        .await?
+        .is_some_and(|p| p.site && p.expires_at.is_none_or(|at| at > chrono::Utc::now()))
+    {
+        return Err(ApiError::invalid(SITE_BY_PROPOSAL));
+    }
+    let publications = Publications::of(&state);
+    let (snapshot, _) = publications
+        .freeze(&crate::shown::Shown::of(&state), &row, shown, false)
+        .await
+        .map_err(ApiError::invalid)?;
+    let (publication, _) = publications
+        .publish(&snapshot, expires_at, true)
         .await
         .map_err(ApiError::invalid)?;
     Ok(Json(to_api(
@@ -804,7 +988,8 @@ pub async fn publish_api(
     )))
 }
 
-/// `GET /api/v1/publications/snapshots/{id}`: a snapshot, for its owner to review before it's published.
+/// `GET /api/v1/publications/snapshots/{id}`: a snapshot's entry page, for its owner to review before it's published,
+/// under [`CSP`] whatever it is: a site's other files are reviewed on the session's files host ([`review_file`]).
 pub async fn snapshot_api(
     State(state): State<AppState>,
     User(user): User,
@@ -814,24 +999,204 @@ pub async fn snapshot_api(
         .await?
         .filter(|s| s.owner == user)
         .ok_or_else(|| ApiError::not_found("no such snapshot"))?;
-    let bytes = state
-        .blobs
-        .get(&BlobKey::published(id))
-        .await
-        .map_err(ApiError::internal)?
-        .ok_or_else(|| ApiError::not_found("no such snapshot"))?;
+    let (name, content_type, bytes) = snapshot_file(
+        &state.db,
+        state.blobs.as_ref(),
+        &Served::of_snapshot(&snapshot),
+        &snapshot.name,
+    )
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(|| ApiError::not_found("no such snapshot"))?;
     // On the UI's host, like the owner's other routes: never with scripts.
-    let mut response = respond(&snapshot.name, &snapshot.content_type, bytes.into(), CSP);
+    let mut response = respond(&name, &content_type, bytes.into(), CSP);
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
 }
 
-/// A published file's response: its type where a browser shows it, else an attachment, under `policy`.
-fn respond(name: &str, content_type: &str, body: Body, policy: &'static str) -> Response {
+/// `GET /api/v1/publications/snapshots/{id}/files/{*path}`: one of a snapshot's files, for its owner to download
+/// before it's published, always as an attachment: each file can be inspected, whether or not it renders in a frame.
+pub async fn snapshot_download_api(
+    State(state): State<AppState>,
+    User(user): User,
+    Path((id, path)): Path<(Uuid, String)>,
+) -> Result<Response, ApiError> {
+    let snapshot = records::snapshot(&state.db, id)
+        .await?
+        .filter(|s| s.owner == user)
+        .ok_or_else(|| ApiError::not_found("no such snapshot"))?;
+    let (name, _, bytes) = snapshot_file(
+        &state.db,
+        state.blobs.as_ref(),
+        &Served::of_snapshot(&snapshot),
+        &path,
+    )
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(|| ApiError::not_found("no such file"))?;
+    let mut response = respond(&name, "application/octet-stream", bytes.into(), CSP);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+/// Where a session's snapshots are reviewed on its files host (ADR 34, 2026-12-22): `/published/<snapshot>/<path>`.
+pub const REVIEW_PREFIX: &str = "/published/";
+
+/// The policy a site's file is reviewed with on the files host: images, styles, fonts and media from `assets`, a CSP
+/// source for the reviewed snapshot's own URL prefix, so nothing else the files host serves shows in its review, and
+/// nothing that runs or sends. It's framed same-origin with the files host, which holds no credential of the UI's.
+pub fn review_policy(ui_origin: &str, assets: Option<&str>) -> String {
+    let assets = assets.unwrap_or("'none'");
+    format!(
+        "default-src 'none'; img-src {assets} data:; style-src {assets} 'unsafe-inline'; font-src {assets}; \
+         media-src {assets}; form-action 'none'; base-uri 'none'; frame-ancestors {ui_origin}"
+    )
+}
+
+/// `GET /published/<snapshot>/<path>` on a session's files host: a file of one of that session's snapshots, for the
+/// owner whose login it is, under [`review_policy`], made on `origin` ([`request_origin`]). `None` for a path it doesn't name, or a snapshot that isn't the
+/// login's session's and owner's.
+pub async fn review_file(
+    db: &PgPool,
+    blobs: &dyn BlobStore,
+    owner: &str,
+    session: Uuid,
+    ui_origin: &str,
+    origin: Option<&str>,
+    rest: &str,
+) -> anyhow::Result<Option<Response>> {
+    let Some((id, path)) = rest.split_once('/') else {
+        return Ok(None);
+    };
+    let Ok(id) = id.parse::<Uuid>() else {
+        return Ok(None);
+    };
+    let Some(snapshot) = records::snapshot(db, id)
+        .await?
+        .filter(|s| s.owner == owner && s.session_id == session)
+    else {
+        return Ok(None);
+    };
+    let path = percent_encoding::percent_decode_str(path).decode_utf8()?;
+    let Some((name, content_type, bytes)) =
+        snapshot_file(db, blobs, &Served::of_snapshot(&snapshot), &path).await?
+    else {
+        return Ok(None);
+    };
+    let mut response = respond(
+        &name,
+        &content_type,
+        bytes.into(),
+        &review_policy(
+            ui_origin,
+            origin
+                .map(|o| format!("{o}{REVIEW_PREFIX}{id}/"))
+                .as_deref(),
+        ),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(Some(response))
+}
+
+/// What a snapshot's files are found by.
+struct Served<'a> {
+    snapshot: Uuid,
+    name: &'a str,
+    content_type: &'a str,
+    site: bool,
+}
+
+impl<'a> Served<'a> {
+    fn of_snapshot(snapshot: &'a Snapshot) -> Self {
+        Self {
+            snapshot: snapshot.id,
+            name: &snapshot.name,
+            content_type: &snapshot.content_type,
+            site: snapshot.site,
+        }
+    }
+}
+
+/// One of a snapshot's files, as its review lists them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SiteFile {
+    pub path: String,
+    pub content_type: String,
+    pub size: u64,
+}
+
+impl Publications {
+    /// A snapshot's files, its entry page first, then a site's others by path.
+    pub async fn files(&self, id: Uuid) -> sqlx::Result<Vec<SiteFile>> {
+        let Some(snapshot) = records::snapshot(&self.db, id).await? else {
+            return Ok(Vec::new());
+        };
+        let others = records::snapshot_files(&self.db, id).await?;
+        let rest: i64 = others.iter().map(|f| f.size).sum();
+        let mut files = vec![SiteFile {
+            path: snapshot.name,
+            content_type: snapshot.content_type,
+            size: (snapshot.size - rest).max(0) as u64,
+        }];
+        files.extend(others.into_iter().map(|f| SiteFile {
+            path: f.path,
+            content_type: f.content_type,
+            size: f.size as u64,
+        }));
+        Ok(files)
+    }
+}
+
+/// The file at `path` in a snapshot: its entry page by its name, else one of a site's other files, matched exactly
+/// against the paths recorded; for a site, an empty path, or one ending in `/`, is the `index.html` there. Its name, type and
+/// bytes, or `None` when it has no such file.
+async fn snapshot_file(
+    db: &PgPool,
+    blobs: &dyn BlobStore,
+    served: &Served<'_>,
+    path: &str,
+) -> anyhow::Result<Option<(String, String, Vec<u8>)>> {
+    let path = match served.site && (path.is_empty() || path.ends_with('/')) {
+        true => format!("{path}index.html"),
+        false => path.to_owned(),
+    };
+    let (key, content_type) = if path == served.name {
+        (
+            BlobKey::published(served.snapshot),
+            served.content_type.to_owned(),
+        )
+    } else if served.site {
+        match records::snapshot_file(db, served.snapshot, &path).await? {
+            Some(file) => (
+                BlobKey::published_file(served.snapshot, file.n),
+                file.content_type,
+            ),
+            None => return Ok(None),
+        }
+    } else {
+        return Ok(None);
+    };
+    let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+    Ok(blobs
+        .get(&key)
+        .await?
+        .map(|bytes| (name, content_type, bytes.to_vec())))
+}
+
+/// A published file's response: its type where a browser shows it or a page loads it (a font), else an attachment,
+/// under `csp`.
+fn respond(name: &str, content_type: &str, body: Body, csp: &str) -> Response {
     let (content_type, disposition) = match crate::shown::pane_type(content_type) {
         Some(ty) => (ty.to_owned(), "inline".to_owned()),
+        None if content_type.starts_with("font/") => {
+            (content_type.to_owned(), crate::shown::attachment(name))
+        }
         None => (
             "application/octet-stream".to_owned(),
             crate::shown::attachment(name),
@@ -846,10 +1211,7 @@ fn respond(name: &str, content_type: &str, body: Body, policy: &'static str) -> 
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(policy),
-    );
+    headers.insert(header::CONTENT_SECURITY_POLICY, value(csp));
     headers.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
@@ -924,14 +1286,15 @@ fn client(headers: &HeaderMap, peer: SocketAddr) -> String {
         .unwrap_or_else(|| peer.ip().to_string())
 }
 
-/// The public routes, `serve` at `/public/{token}/{name}`: anything else under `/public` gets the same `404`, never the
-/// UI, which the deployer may route there without a login.
+/// The public routes, `serve` at `/public/{token}/{*path}` and `/public/{token}/`: anything else under `/public` gets
+/// the same `404`, never the UI, which the deployer may route there without a login.
 pub fn routes<S: Clone + Send + Sync + 'static>(serve: MethodRouter<S>) -> Router<S> {
     Router::new()
         .nest(
             PREFIX,
             Router::new()
-                .route("/{token}/{name}", serve)
+                .route("/{token}/", serve.clone())
+                .route("/{token}/{*path}", serve)
                 .fallback(not_found),
         )
         // The nested router's fallback doesn't take the bare prefix with a trailing slash.
@@ -950,42 +1313,66 @@ fn not_found_response() -> Response {
     response
 }
 
-/// `GET` (and `HEAD`) `/public/{token}/{name}`, without a user: the snapshot a live publication serves. An unknown,
-/// revoked, expired or misnamed link gets the same plain `404`.
+/// `GET` (and `HEAD`) `/public/{token}/{*path}`, without a user: the file at `path` of the snapshot a live publication
+/// serves; `/public/{token}/` is a site's `index.html`. An unknown, revoked or expired link, or a path the snapshot
+/// doesn't have, gets the same plain `404`.
 pub async fn serve(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     uri: Uri,
-    Path((token, name)): Path<(String, String)>,
+    Path(params): Path<HashMap<String, String>>,
 ) -> Response {
     if !within_rate(&client(&headers, peer)) {
         return (StatusCode::TOO_MANY_REQUESTS, "too many requests").into_response();
     }
+    let (Some(token), path) = (params.get("token"), params.get("path")) else {
+        return not_found_response();
+    };
     let host = request_host(&headers, &uri);
     Publications::of(&state)
-        .serve(&token, &name, host.as_deref())
+        .serve(
+            token,
+            path.map_or("", String::as_str),
+            host.as_deref(),
+            request_origin(&headers, &uri).as_deref(),
+        )
         .await
 }
 
 impl Publications {
-    /// A public link's response to a request made on `host`: with the page's scripts on a publish host of its own,
-    /// without them anywhere else, such as the UI's host, which may route the same path.
-    pub async fn serve(&self, token: &str, name: &str, host: Option<&str>) -> Response {
+    /// A public link's response to a request made on `host`, at `origin` ([`request_origin`]): with the page's scripts on
+    /// a publish host of its own, without them anywhere else, such as the UI's host, which may route the same path.
+    pub async fn serve(
+        &self,
+        token: &str,
+        path: &str,
+        host: Option<&str>,
+        origin: Option<&str>,
+    ) -> Response {
         let publication = match records::by_token(&self.db, &token_hash(token)).await {
-            Ok(Some(p)) if p.name == name => p,
-            Ok(_) => return not_found_response(),
+            Ok(Some(p)) => p,
+            Ok(None) => return not_found_response(),
             Err(e) => {
                 tracing::warn!(error = %e, "finding a publication");
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
         };
-        let bytes = match self
-            .blobs
-            .get(&BlobKey::published(publication.snapshot_id))
-            .await
+        let served = Served {
+            snapshot: publication.snapshot_id,
+            name: &publication.name,
+            content_type: &publication.content_type,
+            site: publication.site,
+        };
+        let (name, content_type, bytes) = match snapshot_file(
+            &self.db,
+            self.blobs.as_ref(),
+            &served,
+            path,
+        )
+        .await
         {
-            Ok(Some(bytes)) => bytes,
+            Ok(Some(file)) => file,
             Ok(None) => return not_found_response(),
             Err(e) => {
                 tracing::warn!(publication = %publication.id, error = %e, "reading a publication's snapshot");
@@ -995,20 +1382,30 @@ impl Publications {
         if let Err(e) = records::served(&self.db, publication.id).await {
             tracing::warn!(publication = %publication.id, error = %e, "noting a publication served");
         }
-        let policy = match (&self.scripts_host, host) {
-            (Some(scripts), Some(host)) if scripts == host => SCRIPTED_CSP,
-            _ => CSP,
-        };
-        let mut response = respond(
-            &publication.name,
-            &publication.content_type,
-            bytes.into(),
-            policy,
-        );
+        let scripts =
+            matches!((&self.scripts_host, host), (Some(scripts), Some(host)) if scripts == host);
+        // A site's assets are its link's own, never anything else on the host, which may be the UI's.
+        let assets = origin
+            .filter(|_| publication.site)
+            .filter(|_| {
+                token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+            .map(|origin| format!("{origin}{PREFIX}/{token}/"));
+        let policy = site_policy(assets.as_deref(), scripts);
+        let mut response = respond(&name, &content_type, bytes.into(), &policy);
         response.headers_mut().insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("private, max-age=300"),
         );
+        // A sandboxed page's origin is opaque, so its fonts, which load in CORS mode, are cross-origin to it.
+        if content_type.starts_with("font/") {
+            response.headers_mut().insert(
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                HeaderValue::from_static("*"),
+            );
+        }
         response
     }
 }

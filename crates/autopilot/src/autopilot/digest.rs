@@ -193,6 +193,10 @@ pub struct Report {
     pub ends_at: DateTime<Utc>,
     pub stop_reason: Option<String>,
     pub sessions: Vec<Reported>,
+    /// The resets of its limits the account still holds as the run ends: how many, and when those listed with an
+    /// expiry expire, with how many then.
+    pub resets_held: u32,
+    pub resets_expiring: Vec<(DateTime<Utc>, u32)>,
 }
 
 /// The digest session's first message.
@@ -271,7 +275,45 @@ pub fn prompt(report: &Report) -> String {
             text.push_str(&format!("\n  Failed: {failure}"));
         }
     }
+    text.push_str(&resets_held(report));
     text
+}
+
+/// What the digest session is told of the resets the account still holds as the run ends, if any.
+fn resets_held(report: &Report) -> String {
+    if report.resets_held == 0 {
+        return String::new();
+    }
+    let held = match report.resets_held {
+        1 => "a reset".to_owned(),
+        n => format!("{n} resets"),
+    };
+    let when = if report.resets_expiring.is_empty() {
+        match report.resets_held {
+            1 => "; when it expires isn't known".to_owned(),
+            _ => "; when they expire isn't known".to_owned(),
+        }
+    } else {
+        let at: Vec<String> = report
+            .resets_expiring
+            .iter()
+            .map(|(at, count)| {
+                let at = at.format("%Y-%m-%d %H:%M UTC");
+                if *count == 1 {
+                    at.to_string()
+                } else {
+                    format!("{at} ({count} of them)")
+                }
+            })
+            .collect();
+        format!(", expiring at {}", at.join(", "))
+    };
+    format!(
+        "\n\nThe run ended with the account still holding {held} of its usage limits{when}. A reset is room the \
+         account has until it expires, and one that runs out unused is lost, as what's left of a window is at its \
+         reset. Autopilot never uses one: only the user does. Say in the digest that the run ended with resets held \
+         and when they expire, so the user can use one in time."
+    )
 }
 
 /// What the run's digest session is told of it.
@@ -284,6 +326,19 @@ async fn report(state: &AppState, run: &Run) -> anyhow::Result<Report> {
     let failures =
         sloppod_db::dashboard::failures(db, &run.owner, run.started_at, Some(&ids)).await?;
     let graph = super::graph_name(state, run).await?;
+    let now = Utc::now();
+    let quota = crate::quota::for_credential(db, run.account, now).await?;
+    let resets_held = quota
+        .as_ref()
+        .and_then(|q| q.banked_resets.as_ref())
+        .map_or(0, |banked| banked.count);
+    let mut resets_expiring: Vec<(DateTime<Utc>, u32)> = Vec::new();
+    for held in super::pace::held(quota.as_ref(), now) {
+        match resets_expiring.last_mut() {
+            Some((at, count)) if *at == held.expires_at => *count += held.count,
+            _ => resets_expiring.push((held.expires_at, held.count)),
+        }
+    }
     let sessions = sessions
         .into_iter()
         .map(|s| Reported {
@@ -337,6 +392,8 @@ async fn report(state: &AppState, run: &Run) -> anyhow::Result<Report> {
         ends_at: run.ends_at,
         stop_reason: run.stop_reason.clone(),
         sessions,
+        resets_held,
+        resets_expiring,
     })
 }
 

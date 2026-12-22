@@ -325,6 +325,7 @@ async fn main() -> anyhow::Result<()> {
         replica,
         fanout: sloppod_state::fanout::Fanout::new(outbox.clone()),
         connections: Default::default(),
+        pod_memory: Default::default(),
         blobs,
         dialbacks: Default::default(),
         kube_access,
@@ -815,6 +816,7 @@ async fn main() -> anyhow::Result<()> {
                 state.db.clone(),
                 Arc::new(previews::LivePods(state.clone())),
                 shown::Shown::of(&state),
+                state.blobs.clone(),
             )
             .router();
             let listener = tokio::net::TcpListener::bind(config.previews_listen).await?;

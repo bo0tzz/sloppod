@@ -283,6 +283,8 @@ fn the_digest_session_is_told_what_the_run_did_and_what_to_write() {
             failure: Some("The turn failed: overloaded (2 times)".into()),
             ..Default::default()
         }],
+        resets_held: 0,
+        resets_expiring: Vec::new(),
     });
     for expected in [
         "graph `sloppod`",
@@ -493,4 +495,41 @@ async fn a_digest_whose_wait_moved_before_its_run_s_end_is_held_at_the_end(db: P
     .unwrap();
     assert_eq!(digest::hold_past_end(&db).await.unwrap(), [writer]);
     assert!(held(&db, writer).await.unwrap());
+}
+
+#[test]
+fn the_digest_says_when_the_run_ended_with_resets_held_and_when_they_expire() {
+    let at = |d: u32, h: u32| {
+        chrono::NaiveDate::from_ymd_opt(2026, 12, d)
+            .unwrap()
+            .and_hms_opt(h, 0, 0)
+            .unwrap()
+            .and_utc()
+    };
+    let report = |resets_held, resets_expiring| Report {
+        run: Uuid::nil(),
+        graph: "sloppod".into(),
+        graph_id: Uuid::nil(),
+        started_at: at(6, 22),
+        ends_at: at(7, 7),
+        stop_reason: None,
+        sessions: Vec::new(),
+        resets_held,
+        resets_expiring,
+    };
+    let none = digest::prompt(&report(0, Vec::new()));
+    assert!(!none.contains("reset is room"), "{none}");
+    let held = digest::prompt(&report(3, vec![(at(8, 14), 1), (at(9, 2), 2)]));
+    for expected in [
+        "still holding 3 resets of its usage limits, expiring at 2026-12-08 14:00 UTC, 2026-12-09 02:00 UTC (2 of them)",
+        "Autopilot never uses one: only the user does",
+        "Say in the digest that the run ended with resets held and when they expire",
+    ] {
+        assert!(held.contains(expected), "{expected:?} in:\n{held}");
+    }
+    let unlisted = digest::prompt(&report(1, Vec::new()));
+    assert!(
+        unlisted.contains("still holding a reset of its usage limits; when it expires isn't known"),
+        "{unlisted}"
+    );
 }

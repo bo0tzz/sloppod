@@ -20,9 +20,10 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use serde::Deserialize;
 use sloppod_contracts::blob::{BlobKey, BlobStore};
+use sloppod_contracts::workspace_path;
 use sloppod_db::shown::{self as records, ShownFile};
 use sloppod_protocol::api;
-use sloppod_protocol::link::FileStamp;
+use sloppod_protocol::link::{FileStamp, Listing};
 use sloppod_session::agent::StreamRefused;
 use sloppod_state::streams::DialbackError;
 use sqlx::PgPool;
@@ -69,6 +70,11 @@ pub fn content_type(path: &str, head: &[u8]) -> String {
     match ext.as_str() {
         "svg" => "image/svg+xml",
         "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
         "pdf" => "application/pdf",
         "json" => "application/json",
         "csv" => "text/csv",
@@ -113,6 +119,13 @@ pub trait Pods: Send + Sync + 'static {
 
     /// Whether something listens on `port` in the session's pod: a stream to it opens. Why not, in words for the agent.
     async fn listens(&self, session: Uuid, port: u16) -> Result<(), String>;
+
+    /// Lists `path`, a directory relative to the workspace root (ADR 34, 2026-12-22).
+    async fn list(&self, _session: Uuid, _path: &str) -> Result<Listing, Unread> {
+        Err(Unread::Failed(
+            "listing a directory isn't supported here".into(),
+        ))
+    }
 }
 
 /// The runtime's own pods, through their supervisors' streams.
@@ -152,6 +165,20 @@ impl Pods for LivePods {
             )),
             Err(e) => Err(format!("couldn't reach port {port}: {e}")),
         }
+    }
+
+    async fn list(&self, session: Uuid, path: &str) -> Result<Listing, Unread> {
+        crate::streams::list_dir(&self.0, session, path)
+            .await
+            .map_err(|e| match e {
+                StreamError::Dialback(DialbackError::Failed(why)) => Unread::Failed(why),
+                StreamError::Path(e) => Unread::Failed(e.to_string()),
+                StreamError::Refused(StreamRefused::TooOld) => Unread::Failed(
+                    "the session's pod is too old to list a directory; it can once it's restarted"
+                        .into(),
+                ),
+                e => Unread::Down(e.to_string()),
+            })
     }
 }
 
@@ -536,6 +563,88 @@ impl Shown {
         }
     }
 
+    /// The files of a site whose entry page is `entry` (ADR 34, 2026-12-22): every other file under the entry page's
+    /// directory, read live, with their paths relative to it. At most `max_files` of them, together at most `room`
+    /// bytes. Each is its path, its type and its bytes.
+    pub async fn site_files(
+        &self,
+        session: Uuid,
+        entry: &str,
+        work_dir: &str,
+        max_files: usize,
+        room: u64,
+    ) -> Result<Vec<(String, String, Bytes)>, String> {
+        let whole = || {
+            "the page's directory is the workspace's root or the session's working directory, which hold much more than a \
+             site; put the site in a directory of its own"
+                .to_owned()
+        };
+        let Some((dir, entry_name)) = entry.rsplit_once('/') else {
+            return Err(whole());
+        };
+        if Some(dir) == workspace_path(work_dir, work_dir).ok().as_deref() {
+            return Err(whole());
+        }
+        let unread = |e| match e {
+            Unread::Failed(why) => why,
+            Unread::Down(why) => {
+                format!("couldn't read the site's files (they're read live): {why}")
+            }
+        };
+        let listing = self.pods.list(session, dir).await.map_err(unread)?;
+        // The page is one of the regular files listed, not a symlink to one elsewhere.
+        if !listing.truncated && !listing.files.iter().any(|f| f.path == entry_name) {
+            return Err(format!(
+                "{entry} isn't a regular file in its directory (a symlink, say), so it can't be a site's page"
+            ));
+        }
+        let files: Vec<_> = listing
+            .files
+            .into_iter()
+            .filter(|f| f.path != entry_name)
+            .collect();
+        let too_many = || {
+            format!(
+                "a site has at most {} files, in directories at most 16 deep",
+                max_files + 1
+            )
+        };
+        if listing.truncated || files.len() > max_files {
+            return Err(too_many());
+        }
+        let too_large = || {
+            format!(
+                "the site is over {} MB, larger than a publication may be",
+                self.limits.copy / (1024 * 1024)
+            )
+        };
+        if files.iter().map(|f| f.size).sum::<u64>() > room {
+            return Err(too_large());
+        }
+        let mut read = Vec::with_capacity(files.len());
+        let mut left = room;
+        for file in files {
+            let path = format!("{dir}/{}", file.path);
+            let Live::Changed { mut bytes, .. } =
+                self.pods.read(session, &path, None).await.map_err(unread)?
+            else {
+                return Err(format!("couldn't read {path}"));
+            };
+            let mut whole = Vec::new();
+            while let Some(chunk) = bytes.next().await {
+                let chunk = chunk.map_err(|e| format!("reading {path}: {e}"))?;
+                if chunk.len() as u64 > left {
+                    return Err(too_large());
+                }
+                left -= chunk.len() as u64;
+                whole.extend_from_slice(&chunk);
+            }
+            let ty = content_type(&file.path, &whole);
+            read.push((file.path, ty, Bytes::from(whole)));
+        }
+        Ok(read)
+    }
+
     /// Reads a record's file from the pod, writing its copy when it changed, or confirming the copy when it didn't.
     async fn refresh(
         &self,
@@ -758,7 +867,7 @@ pub fn respond(served: Served, serve: Serve) -> Response {
 pub fn pane_type(content_type: &str) -> Option<&str> {
     match content_type {
         ty if inline(ty) => Some(ty),
-        "image/svg+xml" | "text/html" | "application/pdf" | "application/json" => {
+        "image/svg+xml" | "text/html" | "text/css" | "application/pdf" | "application/json" => {
             Some(content_type)
         }
         ty if ty.starts_with("text/") => Some("text/plain; charset=utf-8"),

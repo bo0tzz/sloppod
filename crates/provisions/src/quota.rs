@@ -6,6 +6,7 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use sloppod_protocol::api::{ResetOutcome, UseReset, UsedReset};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -396,6 +397,104 @@ async fn list_resets(
         Err(e) => {
             tracing::warn!(owner = %login.owner, credential = %login.id, error = %e, "listing a ChatGPT login's resets")
         }
+    }
+}
+
+/// Where the Codex CLI uses one of a ChatGPT login's resets.
+const CHATGPT_USE_RESET_URL: &str =
+    "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume";
+
+/// Why the owner's reset wasn't used, or may not have been.
+#[derive(Debug, thiserror::Error)]
+pub enum NotUsed {
+    #[error("only a ChatGPT login's resets can be used")]
+    NotChatGpt,
+    #[error("{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Provider(#[from] sloppod_accounts::resets::UseFailed),
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
+}
+
+/// Uses one of the resets of its limits a ChatGPT login holds, as its owner asked: the one `request` names, or the
+/// one ChatGPT chooses. Then reads the login's usage again at once, so a limit the reset ended ends now:
+/// the sessions waiting on it carry on (`limits::follow_quotas`) and the login is attached again. Never an agent's
+/// or autopilot's call: a used reset can't be got back.
+pub async fn use_reset(
+    state: &AppState,
+    login: &CredentialRow,
+    request: &UseReset,
+) -> Result<UsedReset, NotUsed> {
+    if login.kind != CHATGPT {
+        return Err(NotUsed::NotChatGpt);
+    }
+    let id = request.redeem_request_id.trim();
+    if id.is_empty() || id.len() > 128 {
+        return Err(NotUsed::Invalid(
+            "`redeem_request_id` must be 1 to 128 characters".into(),
+        ));
+    }
+    // Never chosen here: a retry of the same request has to send ChatGPT the same one, and what's kept changes as the
+    // login is read again after each try. Without one, ChatGPT chooses.
+    let credit = match &request.credit_id {
+        Some(credit) if credit.is_empty() => {
+            return Err(NotUsed::Invalid("`credit_id` is empty".into()));
+        }
+        credit => credit.clone(),
+    };
+    let Some(tokens) = state.credentials.chatgpt(login).await? else {
+        return Err(NotUsed::Invalid("the login has no tokens to use".into()));
+    };
+    let used = sloppod_accounts::resets::use_chatgpt_reset(
+        &state.quotas.http,
+        CHATGPT_USE_RESET_URL,
+        &tokens.access_token,
+        &tokens.account_id,
+        id,
+        credit.as_deref(),
+    )
+    .await;
+    let (outcome, windows_reset) = match &used {
+        Ok((outcome, windows)) => (outcome_name(*outcome), *windows),
+        Err(_) => ("failed", 0),
+    };
+    state.events.emit_unattached(events::quota_reset_used(
+        &login.owner,
+        login.id,
+        &login.kind,
+        &login.name,
+        outcome,
+        windows_reset,
+    ));
+    // Read again whatever it said: a reset may have been used even by a request whose answer was lost, and one the
+    // provider says there's none of means the count kept is stale. A read that stored nothing leaves the quota kept
+    // from before, which isn't the answer.
+    let reading = Utc::now();
+    read_chatgpt_login(state, login).await;
+    let (outcome, windows_reset) = used?;
+    // The outcome is known whatever the lookup does: a failed one only leaves the quota out.
+    let quota = match for_credential(&state.db, login.id, Utc::now()).await {
+        Ok(quota) => quota,
+        Err(e) => {
+            tracing::warn!(credential = %login.id, error = %e, "reading a quota after using a reset");
+            None
+        }
+    }
+    .filter(|quota| DateTime::parse_from_rfc3339(&quota.observed_at).is_ok_and(|at| at >= reading));
+    Ok(UsedReset {
+        outcome,
+        windows_reset,
+        quota,
+    })
+}
+
+fn outcome_name(outcome: ResetOutcome) -> &'static str {
+    match outcome {
+        ResetOutcome::Reset => "reset",
+        ResetOutcome::AlreadyRedeemed => "already_redeemed",
+        ResetOutcome::NothingToReset => "nothing_to_reset",
+        ResetOutcome::NoCredit => "no_credit",
     }
 }
 

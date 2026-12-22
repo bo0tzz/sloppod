@@ -1118,6 +1118,17 @@ enum Start {
     Cancelled(Vec<Queued>, Option<(Vec<Queued>, Option<Uuid>)>),
 }
 
+/// What a park checks first ([`Hub::park`], [`Hub::park_quiet`], [`Hub::park_idle`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Quiet {
+    /// Nothing: it parks between turns.
+    No,
+    /// That nothing is going on.
+    Yes,
+    /// That nothing is going on, but for an `ask_user` question open in a session that isn't a sub-session.
+    PastQuestions,
+}
+
 /// Why a session couldn't be parked.
 #[derive(Debug, thiserror::Error)]
 pub enum ParkError {
@@ -3225,6 +3236,14 @@ impl Hub {
             Some(running) => Some(running > 0),
             None => None,
         }
+    }
+
+    /// How long ago the session's last turn ended, if one has while this replica held it: what tells a session idle
+    /// since a short turn from one idle all along, when both are only sampled now and then.
+    pub async fn since_last_turn(&self, id: Uuid) -> Option<std::time::Duration> {
+        let live = self.live(id);
+        let at = live.state.lock().await.last_turn_at?;
+        (self.now() - at).to_std().ok()
     }
 
     /// How many of the agent's commands are running, if its supervisor says.
@@ -6860,7 +6879,7 @@ impl Hub {
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<()>>,
     {
-        self.park_if(id, false, suspend, || async { Ok(()) })
+        self.park_if(id, Quiet::No, suspend, || async { Ok(()) })
             .await
             .map(|_| ())
     }
@@ -6879,11 +6898,13 @@ impl Hub {
         G: FnOnce() -> GFut,
         GFut: Future<Output = anyhow::Result<()>>,
     {
-        self.park_if(id, false, suspend, parked).await.map(|_| ())
+        self.park_if(id, Quiet::No, suspend, parked)
+            .await
+            .map(|_| ())
     }
 
     /// Parks a session like [`Hub::park`], but only if it's idle with nothing going on: no turn, nothing queued, no
-    /// open request, its supervisor says none of the agent's commands are running, and no task in the agent's own
+    /// permission request or `ask_user` question open, its supervisor says none of the agent's commands are running, and no task in the agent's own
     /// process (a Workflow, a background Agent) started within [`HOLDS_PARK_FOR`](crate::background::HOLDS_PARK_FOR) is running as far as its updates
     /// tell. Checked under its transition
     /// lock; says whether it parked it.
@@ -6896,13 +6917,30 @@ impl Hub {
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<()>>,
     {
-        self.park_if(id, true, suspend, || async { Ok(()) }).await
+        self.park_if(id, Quiet::Yes, suspend, || async { Ok(()) })
+            .await
+    }
+
+    /// Parks a session like [`Hub::park_quiet`], except that an `ask_user` question open doesn't keep it up unless it's
+    /// a sub-session: for the idle sweep (ADR 25), whose caller has checked that the answer's news would wake it. A
+    /// sub-session's answer can find its tree full, whose wake then waits for another reason to come.
+    pub async fn park_idle<F, Fut>(
+        self: &Arc<Self>,
+        id: Uuid,
+        suspend: F,
+    ) -> Result<bool, ParkError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<()>>,
+    {
+        self.park_if(id, Quiet::PastQuestions, suspend, || async { Ok(()) })
+            .await
     }
 
     async fn park_if<F, Fut, G, GFut>(
         self: &Arc<Self>,
         id: Uuid,
-        quiet: bool,
+        quiet: Quiet,
         suspend: F,
         parked: G,
     ) -> Result<bool, ParkError>
@@ -6914,7 +6952,7 @@ impl Hub {
     {
         let live = self.live(id);
         let _transition = live.transition.lock().await;
-        match self
+        let questions_hold = match self
             .store
             .get_session(id)
             .await
@@ -6923,26 +6961,27 @@ impl Hub {
             Some(row) if row.phase() == Phase::Stopped => return Err(ParkError::Stopped),
             Some(row) if row.phase() == Phase::Parked => {
                 parked().await?;
-                return Ok(!quiet);
+                return Ok(quiet == Quiet::No);
             }
-            Some(row) if quiet && row.phase() != Phase::Idle => return Ok(false),
-            Some(_) => {}
+            Some(row) if quiet != Quiet::No && row.phase() != Phase::Idle => return Ok(false),
+            Some(row) => quiet != Quiet::PastQuestions || row.parent_id.is_some(),
             None => return Err(ParkError::Stopped),
-        }
+        };
         let (agent, agent_session_id) = {
             let mut state = live.state.lock().await;
             if state.turn_running {
-                return if quiet {
+                return if quiet != Quiet::No {
                     Ok(false)
                 } else {
                     Err(ParkError::InTurn)
                 };
             }
             let busy = asks_for_agent(&state.queue)
-                || !state.permissions.is_empty()
+                || agent_blocked(&state)
+                || (questions_hold && !state.permissions.is_empty())
                 || live.running_commands().is_none_or(|running| running > 0)
                 || state.background.holds_park(Instant::now());
-            if quiet && busy {
+            if quiet != Quiet::No && busy {
                 return Ok(false);
             }
             live.end_work(&mut state);

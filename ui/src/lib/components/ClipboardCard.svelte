@@ -2,6 +2,7 @@
   import { Button, Icon } from '@immich/ui';
   import { mdiAlertCircleOutline, mdiCheck, mdiClipboardTextOutline, mdiContentCopy } from '@mdi/js';
   import type { ClipboardText } from '#lib/clipboard.ts';
+  import { Copier } from '#lib/copy.svelte.ts';
 
   /**
    * Text the agent gave the user to copy (#53). A browser writes to the clipboard only on the user's click, so the agent
@@ -17,17 +18,9 @@
   let expanded = $state(false);
   const shown = $derived(expanded || lines.length <= SHOWN_LINES ? clip.text : lines.slice(0, SHOWN_LINES).join('\n'));
 
-  let copyState = $state<'idle' | 'copied' | 'failed'>('idle');
-
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(clip.text);
-      copyState = 'copied';
-    } catch {
-      // The clipboard needs a secure context and the user's permission.
-      copyState = 'failed';
-    }
-  }
+  const copier = new Copier(null);
+  const copyState = $derived(copier.state);
+  const copy = () => copier.copy(clip.text);
 </script>
 
 <div
