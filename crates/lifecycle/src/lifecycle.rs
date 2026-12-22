@@ -536,6 +536,17 @@ pub async fn sweep_expired_grants(state: &AppState) {
 
 /// Makes sure a session's pod and egress policy exist.
 pub async fn place(state: &AppState, session: &db::SessionRow, why: &str) -> anyhow::Result<()> {
+    place_at(state, session, why, None).await
+}
+
+/// As [`place`], with the pod's memory `memory` bytes rather than what a new pod starts with: for a pod moved to a
+/// node with room for that (ADR 39).
+pub async fn place_at(
+    state: &AppState,
+    session: &db::SessionRow,
+    why: &str,
+    memory: Option<u64>,
+) -> anyhow::Result<()> {
     state.traces.placing(session.id, why);
     if let Err(e) = ensure_memini_key(state, session).await {
         tracing::warn!(session = %session.id, error = %e, "minting the session's memini key; no memory");
@@ -564,7 +575,14 @@ pub async fn place(state: &AppState, session: &db::SessionRow, why: &str) -> any
     }
     // A utility session (ADR 26) only runs one-shot judgements, so it gets a pod of its own size. Others start at the
     // floor and grow in place (ADR 39); cargo's jobs follow the most they can grow to, set once for the pod's life.
-    let memory = crate::resize::placed_with(&state.config, session.kind);
+    // A move under way keeps its size, whichever replica places the session meanwhile, until it's over (ADR 39).
+    let memory = match memory {
+        Some(memory) => Some(memory),
+        None => sloppod_db::memory_moves::under_way(&state.db, session.id).await?,
+    };
+    let memory = memory
+        .map(sloppod_contracts::quantity)
+        .or_else(|| crate::resize::placed_with(&state.config, session.kind));
     let jobs_for = if session.kind == sloppod_protocol::api::SessionKind::Utility {
         memory.clone()
     } else {

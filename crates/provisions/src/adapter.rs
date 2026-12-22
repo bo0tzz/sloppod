@@ -275,6 +275,14 @@ fn environment(context: &AgentContext, acts: bool, web_fetch: bool) -> String {
          the pod reconnects, e.g. after a deploy. Your session image only changes when your pod is recreated.\n",
         context.workdir
     ));
+    if context.request_memory {
+        lines.push_str(
+            "- Your pod's memory grows by itself as use climbs, but a fast build can outrun that: before heavy work \
+             (a clean or release build, a large test suite), ask for it with `request_memory`. If the node has no \
+             room, your pod moves to one at your first quiet moment, which ends your background commands and leaves \
+             the next build cold.\n",
+        );
+    }
     lines
 }
 
@@ -904,6 +912,7 @@ pub fn prompt_texts() -> Vec<String> {
                 memory: None,
                 work: work.clone(),
                 telemetry: None,
+                request_memory: true,
             };
             for extras in [true, false] {
                 texts.push(session_prompt(&context, extras, extras));
@@ -955,6 +964,7 @@ mod tests {
             memory: None,
             work: None,
             telemetry: None,
+            request_memory: false,
         }
     }
 
