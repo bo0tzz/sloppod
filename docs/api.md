@@ -179,7 +179,7 @@ type NewSession = {
   repo?: string | null;  // "owner/name"; derived from the prompt when absent; null for none (e.g. a suggested one the user cleared)
   title?: string;        // kept as given; without one, the agent names the session (`name_session`, below)
   agent?: string;        // the agent to run: "claude-code" (the default) or "codex"
-  capabilities?: string[]; // what it starts with, from "github", "packages", "history", "subsessions", "web:read" and, with a ChatGPT login, "codex"; all but "subsessions", "web:read" and "codex" when absent (ADR 2, 2026-12-14). Model access (the agent's own: "codex" for Codex) and "docs" always come, memory with the user's memini, and "github" with a repository. 400 for anything else
+  capabilities?: string[]; // what it starts with, from "github", "packages", "history", "subsessions", "web:read" and, with a ChatGPT login, "codex"; all but "subsessions" and "codex" when absent (ADR 2, 2026-12-14 and 2026-12-22). Model access (the agent's own: "codex" for Codex) and "docs" always come, memory with the user's memini, and "github" with a repository. 400 for anything else
   model?: string;        // instead of the user's default model
   grants?: StartingGrant[]; // the starting set as grants, instead of repo and capabilities (400 if both): see below
   work_item?: string;    // one of the user's work items (ADR 30) the session is for; needs grants (400 without). 400 if it isn't theirs, 409 unless it's open. A `work` grant of its graph is added at "track" if grants has none, and the session is linked to it ("completes") as it's created, which makes it active, so it's claimed before the agent is up
@@ -197,7 +197,7 @@ type StartingGrant = {
 type StartingSet = {
   repo: string | null;   // one the message names that the user's GitHub App reaches, as GitHub spells it, or failing that the work item's (below), or none
   repo_from: "message" | "work_item" | null; // which of them named it
-  capabilities: string[]; // all those on by default (not "subsessions", "web:read" or "codex")
+  capabilities: string[]; // all those on by default (not "subsessions" or "codex")
   offered: string[];     // the built-ins the user can choose from
   repos_error?: string;  // why there's no repository: listing the GitHub App's repositories failed (it's left out otherwise); the UI says so, and a first send stops once
 };
@@ -316,7 +316,8 @@ The owner changes a session's grants while it runs ([ADR 2](adr/0002-capabilitie
 A grant that has run out or been revoked stops counting at once, wherever the session's grants are read (the authorizer reads them on every request); egress that depends on grants (direct access to package hosts with `packages`, and to a `host` grant's host) is applied again, and the agent is told what changed.
 A minute's sweep removes grants that have run out and tells their agents.
 `web:read` ([ADR 11](adr/0011-enforcement-at-the-pod-boundary.md), 2026-12-14) lets a session read any public host: `GET` and `HEAD` without a body, no upgrade, to a public address, with the agent's own headers (`Authorization` included) and no credential of sloppod's, over HTTPS through the pod's proxy and over plain HTTP.
-It's offered in the starting set but off unless chosen, granted from the grants list, or asked for with `request_grant`.
+It's on in the starting set unless left out (ADR 2, 2026-12-22), so an autopilot run's sessions have it too, and can be granted from the grants list or asked for with `request_grant`.
+With it, plain HTTP to a direct host (`packages`) goes through its rule too, so only `GET` and `HEAD` reach one on port 80.
 Given without an expiry, it runs out a day after it was last used: it starts with `expires_at` a day on and `idle_for` 86400, and a request it lets through moves `expires_at` a day on again, at most every five minutes.
 An expiry set or cleared by hand (`PATCH`) is fixed, and doesn't move.
 
@@ -805,8 +806,11 @@ Kinds:
   A sub-session asks like any other session.
   The detail adds nothing.
   Edits: `{expires_at}`, a later time or `null` for none.
-  Approving grants it as asked, checked again (held meanwhile, it fails), as the user's grant from the grants list does: egress is applied again, an MCP server it brings reaches the agent through the in-place restart, and the agent is told the outcome with what it now has, woken for it if it parked meanwhile.
-  The grant it makes names the proposal (`params.proposal`), so carrying it out again after a restart finds it made rather than failing as held.
+  Approving grants it as asked, checked again, as the user's grant from the grants list does: egress is applied again, an MCP server it brings reaches the agent through the in-place restart, and the agent is told the outcome with what it now has, woken for it if it parked meanwhile.
+  Held by then (granted since it was asked for, e.g. by the user from the grants list, or a `work` grant at that level or higher), approving carries it out with nothing to do: it ends `executed`, its result's `message` says the session held it already and nothing changed, `grants_changed` is `false` (egress isn't applied again) and `wakes` is `true` (the agent is woken for the outcome if it parked, as for a grant), and nothing is granted twice.
+  A `kube` request at `cluster` scope still fails then, since what's held was checked against the namespaces as they are now, not those approved.
+  A raise (a `work` grant to a higher level, `force` on a held branch, another quota for a namespace) is not held, and goes ahead as below.
+  The grant it makes names the proposal (`params.proposal`), so carrying it out again after a restart finds it made and gives the result it would have, rather than saying it was held.
   A `work` grant held at a lower level is raised in place, taking the request's expiry.
   Its target is the capability's name, and a standing approval for this kind has to name one (`400` without), so none covers every capability.
   A `branch` request (ADR 2's 2026-12-09 note) names `{repo, branch}` or `{repo, pull}`, an open pull request whose head is on the repository itself, and `force` (default `false`); the repository has to be one the session can push to, the branch not one of its own, and its name letters, digits, `.`, `_` and `-` in parts separated by `/`, not under `refs/` (a full ref given for `branch` names its branch: `refs/heads/x` asks for `x`).
@@ -816,10 +820,10 @@ Kinds:
   A session holds one grant per branch.
   Where the session names its own branches (ADR 2's 2026-12-10 note), a branch under `sloppod/` is refused, as is one another session holds (unless it was deleted and purged: an archived one can be woken, so it still holds it), other than its parent or child (when asked for, and again when carried out, under a lock on the branch); a session on its session branch there is refused one such a session holds, too.
   There the runtime looks the branch up on GitHub: `params.exists` says whether it was there, and the description says "a new branch" or "a branch that exists already".
-  A raise keeps the `exists` of the grant it raises; one approved as new is looked up again when it's carried out, and fails if it was created meanwhile.
+  A raise keeps the `exists` of the grant it raises; one approved as new is looked up again when it's carried out, and fails if it was created meanwhile, unless the session holds it by then (above), which grants nothing.
   A branch granted as new is what `head` defaults to (below), but like any granted branch it's set to merge with `propose_merge`, not `auto_merge`, since the user can push to it on GitHub.
   A `host` request (#95) names `{host}`, checked as Hosts below says, and its payload adds `scope`: `session` as asked, or `owner`, which only the user's approval sets (edit `{scope}`).
-  With `session`, approving grants the session `host` like any other grant (one per host, so a host it holds already fails).
+  With `session`, approving grants the session `host` like any other grant (one per host, so for a host it holds already it changes nothing, as above).
   With `owner`, it adds the host to the user's hosts for all their sessions instead (no grant, no expiry: the edit clears `expires_at`), and the result has `owner_hosts_changed: true`, after which every acting session of the user's has its egress applied again.
   Refused when proposed, besides held: a host the user's sessions all reach already.
   A standing approval naming `host` approves requests as asked, for the session only.
@@ -1366,6 +1370,11 @@ type AutopilotSettings = {
 type AutopilotWindows = {     // for the settings' account when it's a Claude account; null on an endpoint
   boundaries: string[];       // the ends a run can pick: when each five-hour window from now resets, more than 21 minutes away, at most 12
   weekly_reset: string | null; // when its weekly window resets; the windows after it spend the next week's
+  reset_expiries: {           // when the resets of its limits the account holds (`Quota.banked_resets`, those listed with an expiry) expire, offered as ends too: more than 21 minutes and at most a week away, the soonest first
+    at: string;
+    count: number;            // how many expire then
+    caps: AutopilotSuggestion["caps"];  // as a boundary's; null without a projection or past the weekly reset
+  }[];
   metrics_query: boolean;     // whether the deployment has the query API a run on it needs
   projection: {               // how much of the week a run ending at each boundary could use, estimated as a suggestion's is (Suggesting a run) for this graph; null without the query API or when the account's past week doesn't say
     left: number;             // how much of the week is left, 0 to 1
@@ -1445,11 +1454,13 @@ type AutopilotSuggestion = {
   account: string;            // the Claude account
   graph_id: string;           // the graph a run would go on, and its name
   graph_name: string;
-  weekly_reset: string;       // when the account's week resets
+  weekly_reset: string | null; // when the account's week resets; null only on a run until a reset expires, when it isn't known
   left: number;               // how much of the week is left, 0 to 1
-  ends_at: string;            // where the run would end: the last window boundary before the reset
-  windows: number;            // how many five-hour windows it runs into
-  estimate: number | null;    // how much of the week they could use, from the account's past week: the least of `caps`; null when that doesn't say
+  until: "weekly_reset" | "reset_expiry";  // what the run ends by: the weekly reset, or a reset the account holds expiring
+  ends_at: string;            // where the run would end: the last window boundary before the weekly reset, or when the held reset expires (which may fall inside a window)
+  resets_expiring: number;    // how many of the account's resets expire at `ends_at`; 0 until the weekly reset
+  windows: number;            // how many five-hour windows it runs into, the one an expiry falls in included
+  estimate: number | null;    // how much of the week they could use, from the account's past week: the least of `caps`; null when that doesn't say, or when the run ends past the weekly reset or that isn't known
   caps: {                     // what the estimate is the least of, in week; null with it
     windows: number;          //   what the run's windows could use
     week: number;             //   what's left of the week less the account's other use until `ends_at`
@@ -1498,6 +1509,8 @@ Both are kept on the run, so a restart of the runtime keeps the clock.
 **Pacing.**
 On a Claude account, a run fills the account's five-hour windows rather than its slots ([ADR 32](adr/0032-graph-autopilot.md)), reading how fast its sessions spend back from the quota gauges (`docs/deploy.md`) through the metrics query API.
 The ends offered are the windows' boundaries: the running window's reset and every five hours after it, or every five hours from now when none is running, leaving out any 21 minutes away or less, which a run couldn't wrap up by; an end between two stops at the one before it (or the one up to 5 minutes after it, as one offered a moment ago is), and one before the first stays as it is.
+The resets the account holds (`Quota.banked_resets`, those listed with an expiry) are offered as ends too, at their expiry (`windows.reset_expiries`; the web UI says "until your reset expires on …"): a reset that runs out unused is lost, as what's left of a window is at its boundary.
+An end at an expiry, or up to 5 minutes before it, ends there rather than at the boundary before it.
 At each pass it measures the rate per session by what the run's own sessions spend, once it can: every 15 minutes it fits the account's last 3 days, in intervals of at least 30 minutes (leaving out those the window resets in), as the `five_hour` utilization's rise ≈ a share of the window per dollar × the dollars the account's sessions spent (Claude Code's `claude_code.cost.usage`: each rise, and on a drop, a process that started over, all of the new reading) + a baseline per hour, the account's use outside sloppod (a negative baseline fits as none), from the first spend stamped with an account on, since the window rose with uncounted spend before the runtime stamped it.
 The fit needs at least 4 hours of intervals, $1 spent, spend that varies apart from time (not the same every interval) and a positive share per dollar.
 Then the rate is what the run's sessions spent over the last 30 minutes over the hours its sessions held slots then (the `sloppod.autopilot.slots_taken` gauge), in window by the fit, and the account's other use is the baseline plus what its other sessions spent per hour over the last 5 hours (over 30 minutes, a burst of theirs would read as their pace for the rest of the window); it needs 10 minutes of slots taken and some spend.
@@ -1505,6 +1518,8 @@ A session spends fastest while it reads itself in, so until those slot-hours cov
 With the fit but too little slot time or spend to measure, as when no slot was held of late, the rate is the finished sessions' per hour of slot time (`finished`), or else the run's last rate when that was by spend (`last`; one by the account's whole rise counts its other use already), and the account's other use counts as above, so a run that had a rate keeps its target across the gap rather than starting sessions as if it had none.
 Until the fit is there, or with it while there's none of those rates, the rate is the rise of the `five_hour` utilization over the last 20 minutes (every step up, so a reset in between doesn't count against it) over the hours sessions held the run's slots then (`sloppod.autopilot.slots_taken`; not their time in a turn, which misses the spend of a session woken by its background commands or running sub-agents), which counts all of the account's use as its sessions'; it needs at least 10 minutes of readings, 10 minutes of slots held and a rise.
 The target is what's left of the window, less what the account's other use takes in the hours left in it, over those hours, over the rate, rounded and capped by `slots`.
+What's left of the window counts each held reset that refills the `five_hour` window (`clears`) and expires before the window ends as a whole window more, since it's lost unless used by then; one that expires later counts in the window it expires in.
+Autopilot never uses a reset: that stays yours to do, and a run at the usage limit waits as before, saying how many resets the account holds.
 Before each start or wake the run waits while: every slot is taken; the account is at its usage limit; it added a session less than 10 minutes ago and one still holds a slot; it has no rate and 2 sessions hold slots; its sessions holding slots reach the target; or, in its last window (the one its end falls in), what's left for it (as for the target) is less than its sessions holding slots and one more, times what a session needs: by spend, what its sessions whose work has landed spent each on average, in window by the fit (those of the last 3 days; the owner's earlier runs' when it has none yet), or otherwise the rate times how long those sessions held a slot on average (the controller counts each session's slot time a minute at a time; sessions from before it did aren't averaged).
 Once that last rule holds with no session holding a slot, the run ends there, with `stop_reason` `spent`: nothing would start before its end, and waiting on without a fit, its rate would go unmeasured with no slot held and it would start one anyway.
 Without the query API, or while it fails, it starts and wakes nothing.
@@ -1536,6 +1551,7 @@ It starts on the run's account and model, with the repositories the run's sessio
 Its id is on the run (`digest_session`) before its pod is placed.
 Once the run is past its `ends_at`, the digest session is held to the run as the run's own sessions are (The end): a turn still running is stopped, it's parked, and only you wake it (which lets it go, for good); the next run doesn't take it over.
 A digest session that stopped at the account's usage limit isn't held, though, if the retry it was given when it last hit the limit (just after the reset) is at the run's end or later: it keeps its wait, and the retry carries it on to write the digest then.
+A run that ends with the account still holding resets of its limits tells its digest session how many and when they expire, and the digest says so, since one that runs out unused is lost.
 Its first message lists the run's sessions with their items, summaries, pull requests (with their state) and failures.
 It asks the digest to open with a short overview of what the run landed: the features and fixes merged or ready to merge, and the items done, grouped by what they do for the user rather than by session or pull request, in a few lines with links rather than the list again.
 After that it asks for what the list on the run's view (Dashboard) can't say: pull requests that conflict or overlap, patterns across sessions, an order for the morning, and the graph changes it proposes (`propose_work_plan`, not edited directly), linking what it mentions, and to be done by the run's end, or, carried on past it by a usage limit's reset, to write the digest and finish then.
@@ -1546,6 +1562,7 @@ One held up by GitHub failing to list the GitHub App's repositories isn't record
 **Suggesting a run.**
 Quota left in an account's week when it resets is lost, so the runtime suggests a run before it, which the web UI shows by the account's usage meter with a one-click start (`POST .../autopilot/runs` with the suggestion's `ends_at`) and a "Not now" that puts it off, in the browser, until that reset; it reads them when its connection comes up, a minute after a quota changes, and at `recheck_at`: the next time they change with no quota changing, when an account's weekly reset comes within the hours or a suggested run would be under 30 minutes.
 A Claude account gets one while its `seven_day` window resets within the settings' `autopilot_suggest_hours` (24 until set; 0 for never) with any of it left, no run goes on it, and the deployment has the metrics query API; it's for the first of your graphs by name whose settings hand the account over, with no run going and a ready item marked `unattended`, and ends at the last window boundary at or before the reset, at least 30 minutes away (none when there's no such boundary).
+It also gets one that ends when a reset it holds expires, while that's within the same hours and at least 30 minutes away, whatever is left of its week (a reset may refill it); of the two, the one that ends sooner is suggested, with `until` saying which and `resets_expiring` how many resets expire then, and "Not now" puts it off until that expiry.
 Its `estimate` is read from the account's gauges and Claude Code's cost counter over the past week (read again at most every 15 minutes), earlier runs and all other use of it alike.
 Where the account's spend can be fitted, as pacing fits it but over the week and for each window (the `five_hour` and the `seven_day` utilization's rise ≈ a share per dollar × the dollars the account's sessions spent + a baseline per hour), a session's rate in each window is what the sessions of the account's runs spent per hour of slots taken (`sloppod.autopilot.slots_taken`, each reading holding until the next but for one step of the query at most, since the gauge is only exported while a run goes) times that window's share per dollar, and the account's other use is the baseline plus what its other sessions spent per hour, in that window by the fit; all of it over the readings from the first spend stamped with an account on.
 Without a fit, a session's rate is each window's rise (every step up) over the hours sessions held the account's runs' slots, which counts all of the account's use as theirs, and there's no other use apart.
