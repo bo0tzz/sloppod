@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::dashboard;
 use crate::db;
 use crate::test_util::*;
+use sloppod_protocol::api::Phase;
 
 async fn proposal(
     db: &PgPool,
@@ -250,12 +251,21 @@ async fn a_failed_proposal_goes_once_its_session_settles_after_it_or_is_archived
     let after = failed(settled_after).await;
     let settled_before = session(&db, "dev").await;
     let before = failed(settled_before).await;
+    let declined = session(&db, "dev").await;
+    let still = failed(declined).await;
     let archived = session(&db, "dev").await;
     let gone = failed(archived).await;
     let awake = session(&db, "dev").await;
     let open = failed(awake).await;
-    db::set_settled(&db, settled_after, true).await.unwrap();
-    db::set_settled(&db, settled_before, true).await.unwrap();
+    // Settling counts once the session parks on it; a park that was declined takes it back.
+    for s in [settled_after, settled_before, declined] {
+        db::set_phase(&db, s, Phase::Idle).await.unwrap();
+        db::set_settled(&db, s, true).await.unwrap();
+    }
+    for s in [settled_after, settled_before] {
+        db::set_phase(&db, s, Phase::Parked).await.unwrap();
+    }
+    db::set_settled(&db, declined, false).await.unwrap();
     sqlx::query("update sessions set last_settled_at = now() - interval '2 days' where id = $1")
         .bind(settled_before)
         .execute(&db)
@@ -277,16 +287,13 @@ async fn a_failed_proposal_goes_once_its_session_settles_after_it_or_is_archived
         ids.sort();
         ids
     };
-    let mut expected = vec![before, open];
+    let mut expected = vec![before, still, open];
     expected.sort();
     assert_eq!(shown(db.clone()).await, expected);
     assert!(![after, gone].iter().any(|id| expected.contains(id)));
 
     // Woken again later (which clears `settled_at`), it has still dealt with that failure.
-    db::set_phase(&db, settled_after, sloppod_protocol::api::Phase::Parked)
-        .await
-        .unwrap();
-    db::set_phase(&db, settled_after, sloppod_protocol::api::Phase::Starting)
+    db::set_phase(&db, settled_after, Phase::Starting)
         .await
         .unwrap();
     assert_eq!(shown(db.clone()).await, expected);
