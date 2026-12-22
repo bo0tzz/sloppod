@@ -484,6 +484,7 @@ async fn launch_for(
         skills,
         git_identities,
         kube: crate::kube::config_for(state, session.id).await,
+        memory_thresholds: None,
     };
     Ok((launch, agent, identities_owed))
 }
@@ -627,6 +628,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
         uploads,
         redirect,
         streams_to,
+        memory: _,
     }) = hello(&mut stream).await
     else {
         tracing::warn!(session = %session_id, "supervisor connected without a hello");
@@ -757,6 +759,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     }
     state.hub.attach_agent(session_id, agent.clone()).await;
     let _over = sloppod_session::agent::LinkOver(agent.clone());
+    let _memory_linked = state.pod_memory.link(session_id);
     // Linked as the replica started to drain: whether the hand-off found it or not, it's to link to the next owner
     // instead, so a session it took as unlinked and released keeps no link here.
     if state.hub.draining() {
@@ -772,6 +775,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             let _ = tx.send(ToSupervisor::Attach {
                 runtime_build: state.config.build.clone(),
                 address: state.config.own_url(),
+                memory_thresholds: None,
             });
             state.traces.found_running(session_id);
             agent.started_as(&running.ready);
@@ -1080,6 +1084,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                     report,
                 ));
             }
+            FromSupervisor::Memory(reading) => keep_memory(&state, session_id, reading),
             FromSupervisor::RunResult { id, output, error } => {
                 agent.run_result(id, output, error);
             }
@@ -1266,13 +1271,28 @@ fn tell_of_container_end(state: &AppState, session: Uuid) {
             CONTAINER_END_LOOK_EVERY,
         )
         .await;
-        if let Some((at, notice)) = found
-            && state.hub.first_told_of_container_end(session, at)
+        if let Some(end) = found
+            && state.hub.first_told_of_container_end(session, end.at)
         {
             tracing::info!(%session, "telling the agent its container ended");
-            state.hub.notify(session, notice).await;
+            // The supervisor ends with its container, before it can report the kill (ADR 39).
+            if end.oom_killed {
+                state
+                    .events
+                    .emit(session, crate::events::out_of_memory("container", 1));
+            }
+            state.hub.notify(session, end.notice).await;
         }
     });
+}
+
+/// A recent end of a session's container, as one look at its pod saw it.
+#[derive(Debug, PartialEq)]
+struct ContainerEnd {
+    at: chrono::DateTime<chrono::Utc>,
+    /// What the agent is told of it.
+    notice: String,
+    oom_killed: bool,
 }
 
 /// Looks at the session's pod up to `looks` times, `every` apart, for a recent end of its container, and says what
@@ -1281,7 +1301,7 @@ async fn find_container_end(
     pod: impl Fn() -> Option<crate::pods::SessionPod>,
     looks: u32,
     every: Duration,
-) -> Option<(chrono::DateTime<chrono::Utc>, String)> {
+) -> Option<ContainerEnd> {
     for look in 0..looks {
         if look > 0 {
             tokio::time::sleep(every).await;
@@ -1298,7 +1318,7 @@ async fn find_container_end(
 fn container_end_notice(
     pod: &crate::pods::SessionPod,
     now: chrono::DateTime<chrono::Utc>,
-) -> Option<(chrono::DateTime<chrono::Utc>, String)> {
+) -> Option<ContainerEnd> {
     let ended = pod.container_ended.as_ref()?;
     let at = ended.at?;
     if now - at > CONTAINER_END_NEWS_FOR {
@@ -1312,20 +1332,22 @@ fn container_end_notice(
         (Some(reason), _) => format!(" ({reason}, exit code {})", ended.exit_code),
         (None, _) => format!(" (exit code {})", ended.exit_code),
     };
-    let memory = if ended.reason.as_deref() == Some("OOMKilled") {
+    let oom_killed = ended.reason.as_deref() == Some("OOMKilled");
+    let memory = if oom_killed {
         " Running out of memory ends everything in it, not just the largest process: run less at once (fewer \
          parallel jobs, one large build at a time, less debug info)."
     } else {
         ""
     };
-    Some((
+    Some(ContainerEnd {
         at,
-        format!(
+        notice: format!(
             "sloppod: your session's container ended{why} and was restarted, ending your agent and all its \
              commands, background ones too: output that stops partway was killed, not finished. Your files are \
              intact. Check what finished, then rerun what you still need.{memory}"
         ),
-    ))
+        oom_killed,
+    })
 }
 
 pub(crate) async fn agent_failed(state: &AppState, session: Uuid, title: &str, error: &str) {
@@ -2106,7 +2128,7 @@ mod tests {
             Some(pod)
         };
         let found = find_container_end(pod, 5, Duration::from_millis(1)).await;
-        assert_eq!(found.map(|(at, _)| at), Some(ended));
+        assert_eq!(found.map(|end| end.at), Some(ended));
         assert_eq!(looked.load(std::sync::atomic::Ordering::Relaxed), 3);
 
         // One that never shows is given up on.
@@ -2127,8 +2149,10 @@ mod tests {
         let now = chrono::Utc::now();
         let ended = now - chrono::TimeDelta::minutes(2);
 
-        let (at, oom) = container_end_notice(&pod(Some("OOMKilled"), ended), now).unwrap();
-        assert_eq!(at, ended);
+        let end = container_end_notice(&pod(Some("OOMKilled"), ended), now).unwrap();
+        assert_eq!(end.at, ended);
+        assert!(end.oom_killed);
+        let oom = end.notice;
         assert!(
             oom.contains("ran out of memory (its limit is 4Gi)"),
             "{oom}"
@@ -2136,7 +2160,9 @@ mod tests {
         assert!(oom.contains("background ones too"), "{oom}");
         assert!(oom.contains("run less at once"), "{oom}");
 
-        let (_, error) = container_end_notice(&pod(Some("Error"), ended), now).unwrap();
+        let end = container_end_notice(&pod(Some("Error"), ended), now).unwrap();
+        assert!(!end.oom_killed);
+        let error = end.notice;
         assert!(error.contains("ended (Error, exit code 137)"), "{error}");
         assert!(!error.contains("memory"), "{error}");
 
@@ -2166,5 +2192,20 @@ mod tests {
                 .contains("no problem")
         );
         assert_eq!(tools_news(None, None), None);
+    }
+}
+
+/// Keeps a pod's memory reading for the replica's gauges (ADR 39), and records the `oom`s and `oom_kill`s new in it.
+fn keep_memory(state: &AppState, id: Uuid, reading: sloppod_protocol::link::Memory) {
+    let new = state
+        .pod_memory
+        .keep(id, reading, std::time::Instant::now());
+    for (kind, count) in [("oom", new.oom), ("oom_kill", new.oom_kill)] {
+        if count > 0 {
+            tracing::warn!(session = %id, kind, count, "the session's pod ran out of memory");
+            state
+                .events
+                .emit(id, crate::events::out_of_memory(kind, count));
+        }
     }
 }
