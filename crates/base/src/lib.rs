@@ -7,6 +7,7 @@ pub mod kube_access;
 pub mod limit_text;
 pub mod locks;
 pub mod memini;
+pub mod namespaces;
 pub mod paging;
 pub mod placement;
 pub mod pods;

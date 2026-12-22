@@ -1,0 +1,178 @@
+{{- if .Values.namespace.enabled }}
+{{- $fullname := include "sloppod.fullname" . }}
+{{- $runtime := include "sloppod.serviceAccountName" . }}
+{{- $runtimeUser := printf "system:serviceaccount:%s:%s" .Release.Namespace $runtime }}
+# The `namespace` capability (ADR 13): a namespace of a session's own, `sloppod-s-<session id>`, with a quota from its
+# grant. Its level, bound there to the session's ServiceAccount: `write` without NetworkPolicy or Ingress writes, written
+# out rather than aggregated.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $fullname }}-namespace
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+rules:
+{{- include "sloppod.namespaceRules" . }}
+---
+# The runtime makes and deletes sessions' namespaces, with their quota, LimitRange and network policy. Making namespaces
+# is cluster-wide, so the admission policy below keeps it to `sloppod-s-*`.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $fullname }}-{{ .Release.Namespace }}-namespaces
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [get, create, patch, delete]
+  - apiGroups: [""]
+    resources: [resourcequotas, limitranges]
+    verbs: [get, create, patch]
+  - apiGroups: [cilium.io]
+    resources: [ciliumnetworkpolicies]
+    verbs: [get, create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $fullname }}-{{ .Release.Namespace }}-namespaces
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $fullname }}-{{ .Release.Namespace }}-namespaces
+subjects:
+  - kind: ServiceAccount
+    name: {{ $runtime }}
+    namespace: {{ .Release.Namespace }}
+---
+# What the runtime writes with that is kept to sessions' namespaces, even if it's compromised: namespaces named
+# `sloppod-s-*` carrying their session's label, and quotas, LimitRanges and network policies only in them (or, for
+# policies, in sloppod's own namespace, where sessions' pods are).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $fullname }}-{{ .Release.Namespace }}-namespaces
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [namespaces, resourcequotas, limitranges]
+      - apiGroups: [cilium.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [ciliumnetworkpolicies]
+  matchConditions:
+    - name: written-by-the-runtime
+      expression: request.userInfo.username == {{ $runtimeUser | quote }}
+  variables:
+    - name: written
+      expression: "request.operation == 'DELETE' ? oldObject : object"
+  validations:
+    - expression: >-
+        request.resource.resource != 'namespaces' ||
+        (variables.written.metadata.name.startsWith('sloppod-s-') &&
+        has(variables.written.metadata.labels) && 'sloppod.dev/session' in variables.written.metadata.labels)
+      message: sloppod makes and deletes only sessions' own namespaces, `sloppod-s-*` with their session's label
+    - expression: >-
+        request.resource.resource == 'namespaces' || request.namespace.startsWith('sloppod-s-') ||
+        (request.resource.resource == 'ciliumnetworkpolicies' && request.namespace == {{ .Release.Namespace | squote }})
+      message: sloppod writes quotas, LimitRanges and network policies only in sessions' own namespaces
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $fullname }}-{{ .Release.Namespace }}-namespaces
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $fullname }}-{{ .Release.Namespace }}-namespaces
+  validationActions: [Deny]
+---
+# A session's Services in its own namespace stay inside the cluster: no `LoadBalancer`, `NodePort` or `ExternalName`,
+# and no `externalIPs`, which would ask a controller for outside exposure its network policy can't see.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $fullname }}-{{ .Release.Namespace }}-namespace-services
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [services]
+  matchConditions:
+    - name: in-a-session-namespace
+      expression: request.namespace.startsWith('sloppod-s-')
+  validations:
+    - expression: >-
+        (!has(object.spec.type) || object.spec.type == 'ClusterIP') &&
+        (!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0)
+      message: a session's own namespace has only ClusterIP Services, without externalIPs
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $fullname }}-{{ .Release.Namespace }}-namespace-services
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $fullname }}-{{ .Release.Namespace }}-namespace-services
+  validationActions: [Deny]
+---
+# What a kubelet sends for a session's pods stays with them: a probe or lifecycle hook that names a `host` would have
+# the node send it there, past the namespace's network policy, so only the pod's own address (no `host`) is allowed.
+{{- $handler := "((!has(%[1]s.httpGet) || !has(%[1]s.httpGet.host) || %[1]s.httpGet.host == '') && (!has(%[1]s.tcpSocket) || !has(%[1]s.tcpSocket.host) || %[1]s.tcpSocket.host == ''))" }}
+{{- $checks := list }}
+{{- range list "livenessProbe" "readinessProbe" "startupProbe" }}
+{{- $checks = append $checks (printf "(!has(c.%s) || %s)" . (printf $handler (printf "c.%s" .))) }}
+{{- end }}
+{{- range list "postStart" "preStop" }}
+{{- $checks = append $checks (printf "(!has(c.lifecycle) || !has(c.lifecycle.%s) || %s)" . (printf $handler (printf "c.lifecycle.%s" .))) }}
+{{- end }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $fullname }}-{{ .Release.Namespace }}-namespace-pods
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+  matchConditions:
+    - name: in-a-session-namespace
+      expression: request.namespace.startsWith('sloppod-s-')
+  variables:
+    - name: containers
+      expression: "object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : [])"
+  validations:
+    - expression: >-
+        variables.containers.all(c, {{ join " && " $checks }})
+      message: a session's pods probe and hook only themselves; a probe or lifecycle hook names no `host`
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $fullname }}-{{ .Release.Namespace }}-namespace-pods
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $fullname }}-{{ .Release.Namespace }}-namespace-pods
+  validationActions: [Deny]
+{{- end }}

@@ -228,6 +228,16 @@ pub const BUILTINS: &[Builtin] = &[
         needs: None,
         parts: &[Part::Kube],
     },
+    Builtin {
+        name: capability::NAMESPACE,
+        // Asked for with `request_grant` or given from the grants list, with its quota; never in a starting set, like
+        // `kube`, whose machinery it's made with (ADR 13, 2026-12-22).
+        grantable: true,
+        start: Start::Not,
+        always_inherited: false,
+        needs: None,
+        parts: &[Part::Kube],
+    },
 ];
 
 pub fn builtin(name: &str) -> Option<&'static Builtin> {
@@ -404,6 +414,7 @@ pub fn describe(grant: &Grant) -> String {
             }
         ),
         capability::KUBE => crate::kube_access::describe(&grant.params),
+        capability::NAMESPACE => crate::namespaces::describe(&grant.params),
         // A capability the owner defined says what it is itself.
         other => match grant.param("description") {
             Some(description) => description.to_owned(),
