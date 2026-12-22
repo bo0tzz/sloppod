@@ -149,7 +149,7 @@
       "calls": [
         {
           "name": "Bash",
-          "input": "(?:cd (?:\\S*/)?ui\\s*(?:&&|;)\\s*|npm (?:--prefix|-C) (?:\\S*/)?ui )(?:npm )?(?:run (?:check|test:unit|test:e2e)|npx (?:svelte-check|playwright test))(?=[\\s\"\\;&|)]|$)|mise run ui:check(?=[\\s\"\\;&|)]|$)"
+          "input": "(?:cd (?:\\S*/)?ui\\s*(?:&&|;)\\s*(?:\\(\\s*)?(?:timeout \\d+\\s+)?|npm (?:--prefix|-C) (?:\\S*/)?ui )(?:npm )?(?:run (?:check|test:unit|test:e2e)|npx (?:svelte-check|playwright test))(?=[\\s\"\\;&|)]|$)|mise run ui:check(?=[\\s\"\\;&|)]|$)"
         }
       ],
       "not_calls": [
