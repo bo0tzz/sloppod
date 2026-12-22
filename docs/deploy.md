@@ -717,6 +717,38 @@ A grant whose level now binds a different ClusterRole, or whose namespace is no 
 The runtime deletes those bindings with the RBAC the chart gives it for that scope, so revoke the grants (or let them run out) and wait for their RoleBindings and ClusterRoleBindings (labelled `sloppod.dev/grant`) to go before you remove a namespace, turn `cluster` off, or turn `kube` off altogether.
 With `kube` off, the runtime no longer touches RBAC: it logs a warning at startup if sessions still hold grants or bindings, and what's left (labelled `sloppod.dev/session`) is yours to delete.
 
+## Namespaces of sessions' own (optional)
+
+The `namespace` grant ([ADR 13](adr/0013-container-workloads.md), 2026-12-22) gives a session a namespace of its own, `sloppod-s-<session id>`, for workloads such as a throwaway Postgres, which it reaches with kubectl through the same listener as the `kube` grant (above), with no token in its pod.
+It needs nothing of `kube.*`, and it's off by default:
+
+```yaml
+namespace:
+  enabled: true
+  quota:
+    default: {cpu: "2", memory: 4Gi, storage: 10Gi, pods: 10}  # what a grant gets for each part it doesn't name
+    max: {cpu: "8", memory: 16Gi, storage: 50Gi, pods: 50}      # the most a grant may ask for
+  limitRange:                                                    # each container's defaults, where it sets none
+    defaultRequest: {cpu: 100m, memory: 128Mi, ephemeral-storage: 256Mi}
+    default: {cpu: 500m, memory: 512Mi, ephemeral-storage: 1Gi}
+```
+
+The grant carries the namespace's quota, which becomes its ResourceQuota: CPU and memory bound both requests and limits, storage bounds both its volume claims and its containers' own disks (`limits.ephemeral-storage`, so with the default 1Gi limit per container, `storage` also caps how many containers run), and `pods` its pods.
+A grant within `quota.default` may be covered by a standing approval; one above it is approved one at a time.
+The session asks for another quota with `request_grant`, and approving it changes the ResourceQuota in place.
+The namespace enforces PodSecurity `restricted`, so its pods run as non-root with seccomp `RuntimeDefault`, all capabilities dropped and no privilege escalation (a plain `kubectl run`, or an image that must start as root, is refused), and has a CiliumNetworkPolicy that lets in only its own pods and the session's pod, and lets its pods reach only each other and cluster DNS for in-cluster names: nothing outside it, the API server included.
+The session's level there, the chart's `<release>-namespace` ClusterRole, is `write`'s rules without NetworkPolicy or Ingress writes; it has no rights to quotas, LimitRanges or Cilium's policies.
+An admission policy refuses any Service there that isn't a plain `ClusterIP` one without `externalIPs`, so nothing in it asks a load balancer or ingress controller for outside exposure.
+Another refuses a pod whose probe or lifecycle hook names a `host`, which the node's kubelet would send past the namespace's policy.
+Recent Kubernetes releases' PodSecurity refuses those too; the policy holds them on releases whose PodSecurity doesn't.
+The namespace goes when the grant does (revoked or run out), when the session is archived or, after a deletion, purged; parking keeps it, with whatever runs in it.
+
+Making namespaces is cluster-wide, so the chart gives the runtime create, get, patch and delete on `namespaces`, writes to `resourcequotas`, `limitranges`, `ciliumnetworkpolicies` and `rolebindings` in any namespace, and `bind` on the namespace level's ClusterRole.
+A ValidatingAdmissionPolicy (Kubernetes 1.30 or later) keeps those writes to namespaces named `sloppod-s-*` that carry the label `sloppod.dev/session`, and the namespace level's bindings to them.
+Another keeps the RoleBindings the runtime makes or deletes to its levels and sessions' ServiceAccounts, and keeps `kube` levels out of `sloppod-s-*` namespaces: with this on, a listed or selected namespace named like that is never granted as `kube`.
+A session archived and woken again gets its namespace back empty, once the old one has gone.
+Before turning it off, revoke the sessions' `namespace` grants and wait for their namespaces to go: off, the runtime no longer touches them, and what's left (labelled `sloppod.dev/session`) is yours to delete.
+
 ## Work graphs' Inbox
 
 Every few minutes, and as GitHub's `issues` deliveries tell of a change, the runtime sweeps the repositories each work graph's items link issues or pull requests of, as the owner's GitHub App ([#611](https://github.com/bo0tzz/sloppod/issues/611), [ADR 30](adr/0030-work-items.md)).
@@ -861,7 +893,7 @@ A session that started before the store's earliest data, or within 30 minutes of
 The runtime reads the gauges back by name either as exported (`sloppod.quota.utilization`, label `sloppod.credential.id`) or as converted to Prometheus' naming (`sloppod_quota_utilization_ratio`, `sloppod_credential_id`, as VictoriaMetrics' `-opentelemetry.usePrometheusNaming` has it), so either setting works.
 
 Each endpoint model with a price has `sloppod.endpoint.price`, in dollars per token, by `sloppod.model` (the model's id, `endpoint:<location>:<model>`, as sessions' telemetry has it) and `type` (`input`, `output`, `cacheRead`, `cacheCreation`, as Claude Code's `claude_code.token.usage` labels them), so a query multiplies one by the other.
-It's what the endpoint publishes (LiteLLM's model info), read every 5 minutes with the key of a session on the model, with the input price for a cache price the model doesn't have; a model with no input or output price has none.
+It's what the endpoint publishes (LiteLLM's model info), read every 5 minutes with the key of a session on the model, and when a session is placed on a model with no price yet or its key is released, with the input price for a cache price the model doesn't have; a model with no input or output price has none.
 
 What the runtime keeps of sessions has gauges too, read again from the database every 5 minutes, so how much storage sessions hold, and why parked ones aren't archived (ADR 25), can be answered from the metrics store without its database.
 Each counts the sessions whose volume is still there (not archived, removed or purged), by `sloppod.session.phase` and `sloppod.session.hold`:
@@ -1037,6 +1069,7 @@ The Spend by work item panel counts each export once under its whole label, so a
 Work items' costs (ADR 37) don't depend on the labels: they count each linked session's whole spend, from before its link too, split evenly between the items it was ever linked to.
 Cost is Claude Code's own estimate at API prices, sessions on a subscription included; Codex reports none.
 Claude Code prices a model it doesn't know at Opus's rates, endpoint models too, so the dashboards count its cost for Claude models only (`sloppod.model!~"endpoint:.*"`), and price endpoint models from their tokens instead: `claude_code.token.usage` on an endpoint model times the runtime's `sloppod.endpoint.price` of that model and token type.
+Every panel takes the prices as kept now (`@ now()`), as work items' costs do, so a timeline adds up to its range's total, and tokens from before a model's first price are priced too.
 An endpoint model with no price is left out of the cost panels, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price; set the model's `input_cost_per_token` and `output_cost_per_token` in LiteLLM for it to be priced.
 Work items' costs (`docs/api.md`, "Work") are priced the same way; the idle-spend alert below still counts Claude models only.
 

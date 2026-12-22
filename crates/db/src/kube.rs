@@ -41,7 +41,7 @@ pub struct KubeState {
 /// The session's `kube` grants that haven't run out, by `now` (the time of the request, so an expiry needs no event).
 pub async fn live_grants(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<KubeGrant>> {
     sqlx::query_as(
-        "select id, params, expires_at from session_grants where session_id = $1 and capability = 'kube' \
+        "select id, params, expires_at from session_grants where session_id = $1 and capability in ('kube', 'namespace') \
          and (expires_at is null or expires_at > now()) order by created_at",
     )
     .bind(session)
@@ -65,7 +65,7 @@ pub async fn state(db: &PgPool, session: Uuid) -> sqlx::Result<KubeState> {
         .execute(&mut *tx)
         .await?;
     let grants = sqlx::query_as(
-        "select id, params, expires_at from session_grants where session_id = $1 and capability = 'kube' \
+        "select id, params, expires_at from session_grants where session_id = $1 and capability in ('kube', 'namespace') \
          order by created_at",
     )
     .bind(session)
@@ -172,7 +172,7 @@ pub async fn in_teardown(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
 pub async fn sessions(db: &PgPool) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(
         "select g.session_id from session_grants g join sessions s on s.id = g.session_id \
-         where g.capability = 'kube' and s.deleted_at is null union select session_id from kube_bindings union select session_id from kube_teardowns",
+         where g.capability in ('kube', 'namespace') and s.deleted_at is null union select session_id from kube_bindings union select session_id from kube_teardowns",
     )
     .fetch_all(db)
     .await
@@ -181,11 +181,97 @@ pub async fn sessions(db: &PgPool) -> sqlx::Result<Vec<Uuid>> {
 /// The live sessions holding a grant of `level`, whose bindings follow when its rules change.
 pub async fn sessions_with_level(db: &PgPool, level: &str) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(
-        "select distinct session_id from session_grants where capability = 'kube' and params->>'level' = $1",
+        "select distinct session_id from session_grants where capability in ('kube', 'namespace') and params->>'level' = $1",
     )
     .bind(level)
     .fetch_all(db)
     .await
+}
+
+/// Whether a session's purge has begun: a deleted session keeps its namespace until then (ADR 13, 2026-12-22).
+pub async fn purging(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "select coalesce((select purge_started_at is not null from sessions where id = $1), true)",
+    )
+    .bind(session)
+    .fetch_one(db)
+    .await
+}
+
+/// The session's live `namespace` grant, with its row's id: what a request to change its quota names.
+pub async fn live_namespace_grant(
+    db: &PgPool,
+    session: Uuid,
+) -> sqlx::Result<Option<(Uuid, serde_json::Value)>> {
+    sqlx::query_as(
+        "select id, params from session_grants where session_id = $1 and capability = 'namespace' \
+         and (expires_at is null or expires_at > now()) order by created_at limit 1",
+    )
+    .bind(session)
+    .fetch_optional(db)
+    .await
+}
+
+/// Grants the session its namespace unless it holds one already; says whether it was granted. One that ran out but
+/// wasn't swept yet makes way for it. Two grants at once can't both land: they hold the session's lock.
+pub async fn grant_namespace_once(
+    db: &PgPool,
+    session: Uuid,
+    grant: &sloppod_contracts::Grant,
+    expires_at: Option<DateTime<Utc>>,
+) -> sqlx::Result<bool> {
+    let mut tx = db.begin().await?;
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('namespace ' || $1::text, 0))")
+        .bind(session)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "delete from session_grants where session_id = $1 and capability = 'namespace' and expires_at <= now()",
+    )
+    .bind(session)
+    .execute(&mut *tx)
+    .await?;
+    let held: bool = sqlx::query_scalar(
+        "select exists(select 1 from session_grants where session_id = $1 and capability = 'namespace')",
+    )
+    .bind(session)
+    .fetch_one(&mut *tx)
+    .await?;
+    if held {
+        return Ok(false);
+    }
+    let expires_at = expires_at.map(|at| at.to_rfc3339());
+    crate::db::insert_grant(&mut *tx, session, grant, expires_at.as_deref()).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Replaces the session's live `namespace` grant `held` with `grant`, another quota for the same namespace, expiry and
+/// all (ADR 13, 2026-12-22): the same row, so its binding stays. False if that grant is gone, e.g. revoked meanwhile,
+/// even if the session was granted a namespace again since, or
+/// if its quota is no longer `quota`, the one the change was asked against: a change made meanwhile isn't undone.
+pub async fn replace_namespace_grant(
+    db: &PgPool,
+    session: Uuid,
+    held: Uuid,
+    quota: &serde_json::Value,
+    grant: &sloppod_contracts::Grant,
+    expires_at: Option<DateTime<Utc>>,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "update session_grants set params = $3, expires_at = $4 \
+         where id = $2 and session_id = $1 and capability = 'namespace' and params->'quota' = $5 \
+         and (expires_at is null or expires_at > now())",
+    )
+    .bind(session)
+    .bind(held)
+    .bind(&grant.params)
+    .bind(expires_at)
+    .bind(quota)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
 }
 
 #[cfg(test)]
@@ -263,5 +349,58 @@ mod tests {
         forget_binding(&db, &binding).await.unwrap();
         assert!(!in_teardown(&db, id).await.unwrap());
         assert!(bindings(&db, id).await.unwrap().is_empty());
+    }
+
+    #[sqlx::test(migrator = "crate::MIGRATOR")]
+    async fn a_namespace_grant_counts_as_kube_access_and_its_quota_changes_in_place(db: PgPool) {
+        let id = session(&db).await;
+        let first = sloppod_contracts::Grant::new(
+            "namespace",
+            json!({"namespace": "sloppod-s-x", "quota": {"pods": "4"}, "own": true}),
+        );
+        assert!(grant_namespace_once(&db, id, &first, None).await.unwrap());
+        // A second is refused: the session holds one.
+        assert!(!grant_namespace_once(&db, id, &first, None).await.unwrap());
+        let grant = live_namespace_grant(&db, id).await.unwrap().unwrap().0;
+        assert_eq!(live_grants(&db, id).await.unwrap()[0].id, grant);
+        assert_eq!(sessions(&db).await.unwrap(), vec![id]);
+        let more = sloppod_contracts::Grant::new(
+            "namespace",
+            json!({"namespace": "sloppod-s-x", "quota": {"pods": "8"}, "own": true}),
+        );
+        assert!(
+            replace_namespace_grant(&db, id, grant, &first.params["quota"], &more, None)
+                .await
+                .unwrap()
+        );
+        let live = live_grants(&db, id).await.unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(
+            (live[0].id, &live[0].params["quota"]["pods"]),
+            (grant, &json!("8"))
+        );
+        // Asked against the quota it had before, a change is refused: it would undo the one made since.
+        assert!(
+            !replace_namespace_grant(&db, id, grant, &first.params["quota"], &first, None)
+                .await
+                .unwrap()
+        );
+        // Another session holds none to change.
+        let other = session(&db).await;
+        assert!(
+            !replace_namespace_grant(&db, other, grant, &first.params["quota"], &more, None)
+                .await
+                .unwrap()
+        );
+        assert!(!purging(&db, id).await.unwrap());
+        sqlx::query(
+            "update sessions set deleted_at = now(), purge_started_at = now() where id = $1",
+        )
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+        assert!(purging(&db, id).await.unwrap());
+        assert!(purging(&db, Uuid::now_v7()).await.unwrap());
     }
 }
