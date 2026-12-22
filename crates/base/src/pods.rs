@@ -106,6 +106,8 @@ fn session_pod(pods: &[std::sync::Arc<Pod>], session: Uuid) -> Option<SessionPod
             let memory = memory_of(pod);
             Some(SessionPod {
                 name: pod.metadata.name.clone().unwrap_or_default(),
+                uid: pod.metadata.uid.clone(),
+                resource_version: pod.metadata.resource_version.clone(),
                 node: pod.spec.as_ref().and_then(|s| s.node_name.clone()),
                 image,
                 made,
@@ -171,6 +173,10 @@ fn time(
 pub struct SessionPod {
     /// Its name in the cluster.
     pub name: String,
+    /// Its UID, which tells it from a pod that replaced it under the same name.
+    pub uid: Option<String>,
+    /// Its resourceVersion as the watch last saw it: what a delete conditional on its not having changed names.
+    pub resource_version: Option<String>,
     /// The node it's bound to, once it is.
     pub node: Option<String>,
     pub image: String,

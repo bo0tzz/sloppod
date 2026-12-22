@@ -447,7 +447,7 @@ async fn launch_for(
                     .or_else(|| context.session.readable_repo_for(repo))
             })
             .map(|grant| Repo {
-                clone_url: format!("https://github.com/{}.git", grant.repo),
+                clone_url: sloppod_contracts::clone_url(&state.config.git_base, grant.repo),
                 branch: grant.branch.map(str::to_owned),
                 path: REPO_DIR.to_owned(),
                 commit: context
@@ -576,6 +576,9 @@ pub async fn agent_context(state: &AppState, session: &db::SessionRow) -> AgentC
         work,
         memory,
         telemetry,
+        // As `request_memory` is offered (ADR 39).
+        request_memory: session.kind == SessionKind::Work
+            && crate::resize::resized(&state.config, session.kind).is_some(),
     }
 }
 
@@ -1729,6 +1732,7 @@ mod restart_tests {
             }),
             work: None,
             telemetry: None,
+            request_memory: false,
         };
         let endpoint = |name: &str, url: &str| Endpoint {
             name: name.into(),

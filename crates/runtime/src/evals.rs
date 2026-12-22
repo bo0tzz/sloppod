@@ -63,16 +63,19 @@ fn session_prompt(repository: bool) -> String {
         memory: None,
         work,
         telemetry: None,
+        request_memory: true,
     };
     crate::adapter::session_prompt(&context, true, true)
 }
 
-/// That session's sloppod tools, with the proposal kinds the runtime registers and the secret tools.
+/// That session's sloppod tools, with the proposal kinds the runtime registers, the secret tools and `request_memory`.
 async fn tools() -> Vec<Value> {
     let proposals = crate::texts::builtin_proposals().await;
     let (_, session) = crate::texts::sample_sessions().swap_remove(0);
     let mut tools = crate::mcp::listed(&proposals, SessionKind::Work, &session, false, &[], true);
     tools.extend(crate::secrets::tools(&crate::secrets::Sealers::builtin()));
+    // Where pods are resized, as the session prompt above says (ADR 39).
+    tools.push(crate::moves::tool());
     tools
 }
 

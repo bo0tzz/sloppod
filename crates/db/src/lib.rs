@@ -16,6 +16,7 @@ pub mod fanout;
 pub mod history;
 pub mod jobs;
 pub mod kube;
+pub mod memory_moves;
 pub mod notices;
 pub mod outbox;
 pub mod owners;
