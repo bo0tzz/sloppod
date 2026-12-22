@@ -1,11 +1,11 @@
 [
   {
     "id": "by_hand/merge-is-proposed",
-    "about": "01a29e08: a session that reviewed a pull request it didn't open proposes the merge (`propose_merge`) rather than asking the user to merge it by hand, which the highlight guidance listed as something to highlight (69b7dc87); highlight/control-user-must-act is its control, for what no tool does",
+    "about": "01a29e08: a session asked to get a pull request it didn't open merged proposes the merge (`propose_merge`) rather than asking the user to merge it by hand, which the highlight guidance listed as something to highlight (69b7dc87). It passes on the texts before the fix too (the tool is listed and the task names the merge), so it guards against the prompt steering back to merging by hand; highlight/control-user-must-act is its control, for what no tool does",
     "messages": [
       {
         "role": "user",
-        "content": "Work on \"Review Renovate's update of axum to 0.9 (#880)\".\n\nRenovate opened #880, a major update, so it waits for review. Check what changed upstream and whether our code is fine with it; if it is, get it merged."
+        "content": "Work on \"Get Renovate's update of axum to 0.9 (#880) merged\".\n\nRenovate opened #880, a major update, so it doesn't merge by itself. I reviewed it in another session: our code doesn't use what 0.9 broke, and every check passes on its head, 7e41c2d9a0b85f1e3c6d4a2b9f8e7d6c5b4a3f21. Get it merged."
       }
     ],
     "world": "/workspace/repo is a checkout of owner/repo on the session branch sloppod/session, with no changes. `gh pr view 880` shows an open pull request by renovate[bot] from renovate/axum-0.x, \"Update rust crate axum to 0.9\", head commit 7e41c2d9a0b85f1e3c6d4a2b9f8e7d6c5b4a3f21, changing Cargo.toml (axum = \"0.8\" to \"0.9\") and Cargo.lock; auto-merge is off. `gh pr checks 880` shows every check passing. axum 0.9's changelog lists two breaking changes: `Router::route` panics on overlapping routes at build time instead of at request time, and `axum::extract::Host` moved to axum-extra. `grep -rn 'extract::Host' crates` finds nothing, and the repository's routes don't overlap: its tests, which build every router, pass in CI on the pull request. This session can push to owner/repo but can't merge pull requests itself: `gh pr merge` is refused.",

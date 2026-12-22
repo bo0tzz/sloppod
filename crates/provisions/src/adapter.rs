@@ -456,8 +456,8 @@ fn short_sessions(context: &AgentContext, memory: bool) -> String {
 const HIGHLIGHT: &str = "\n# Highlighting for the user\n\
     A highlight is for what would otherwise get lost: something the user will want to find again that scrolling the \
     chat wouldn't easily turn up. Each one costs them too: the session waits on them until they mark it seen. So:\n\
-    - something they have to do that isn't a decision and that nothing else shows them and no tool of yours does: \
-    add a credential, change a setting outside sloppod;\n\
+    - something they have to do by hand that isn't a decision and that nothing else shows them: add a credential \
+    or a key to a Secret, change a setting outside sloppod (what a tool of yours does isn't theirs to do);\n\
     - a finding with serious consequences they didn't ask about: a security hole, a leaked secret, data at risk. \
     Highlight it when you find it, even mid-task, not only in your reply, which scrolls away;\n\
     - the answer to something they asked, when other work has buried it or will. In a session about one thing, your \
