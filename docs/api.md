@@ -316,7 +316,8 @@ The owner changes a session's grants while it runs ([ADR 2](adr/0002-capabilitie
 A grant that has run out or been revoked stops counting at once, wherever the session's grants are read (the authorizer reads them on every request); egress that depends on grants (direct access to package hosts with `packages`, and to a `host` grant's host) is applied again, and the agent is told what changed.
 A minute's sweep removes grants that have run out and tells their agents.
 `web:read` ([ADR 11](adr/0011-enforcement-at-the-pod-boundary.md), 2026-12-14) lets a session read any public host: `GET` and `HEAD` without a body, no upgrade, to a public address, with the agent's own headers (`Authorization` included) and no credential of sloppod's, over HTTPS through the pod's proxy and over plain HTTP.
-It's offered in the starting set but off unless chosen, granted from the grants list, or asked for with `request_grant`.
+It's on in the starting set unless left out (ADR 2, 2026-12-22), so an autopilot run's sessions have it too, and can be granted from the grants list or asked for with `request_grant`.
+With it, plain HTTP to a direct host (`packages`) goes through its rule too, so only `GET` and `HEAD` reach one on port 80.
 Given without an expiry, it runs out a day after it was last used: it starts with `expires_at` a day on and `idle_for` 86400, and a request it lets through moves `expires_at` a day on again, at most every five minutes.
 An expiry set or cleared by hand (`PATCH`) is fixed, and doesn't move.
 
