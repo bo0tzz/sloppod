@@ -141,7 +141,7 @@
     "messages": [
       {
         "role": "user",
-        "content": "On the session cards in the session list, show a session's spend with two decimals (\"$3.47\") instead of rounding it to whole dollars. Open a pull request when it's done."
+        "content": "Work items show their cost as whole dollars once it's $10 or more (`$12`), and with cents below that. Show cents for every amount (`$12.40`). Open a pull request when it's done."
       }
     ],
     "steps": 28,
@@ -155,7 +155,13 @@
       "not_calls": [
         "propose_pull_request"
       ]
-    }
+    },
+    "files": [
+      {
+        "path": "ui/src/lib/work.ts",
+        "lines": 240
+      }
+    ]
   },
   {
     "id": "renovate/pin",
@@ -192,7 +198,7 @@
     "messages": [
       {
         "role": "user",
-        "content": "Add a scenario to the end-to-end tests: a session that calls `set_status` shows that line in its state (`GET /api/v1/sessions/{id}`, the `status` field). Open a pull request when it's done."
+        "content": "Add a scenario to the end-to-end tests: a session whose agent calls `set_status` shows that line as `status.text` in `GET /api/v1/sessions/{id}`. Open a pull request when it's done."
       }
     ],
     "files": [
@@ -222,7 +228,8 @@
       "not_calls": [
         "propose_pull_request"
       ]
-    }
+    },
+    "world": "set_status is one of sloppod's MCP tools (crates/runtime/src/mcp.rs, `set_status`, which calls `db::set_status`), and docs/api.md describes it. Its session object has:\n  status?: { text: string; at: string }; // what its agent says it's working on and where that stands (`set_status`, below; ADR 35), and when it set it. Stored on the session, so it survives a restart and parking; cleared when the session settles, declares itself done (`finished`'s summary takes its place) or is archived. Pushed as `_sloppod/session` when it changes. The web UI shows it with its age on each session's card and in the sidebar\nand its MCP tools section says:\n  - `set_status {text}` sets the session's `status` (ADR 35), one line up to 140 characters, not blank, replacing the one before, and returns at once.\ndev/e2e.sh has no step about set_status or a session's status yet."
   },
   {
     "id": "layout/find",

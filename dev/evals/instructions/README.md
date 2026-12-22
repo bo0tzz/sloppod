@@ -24,7 +24,7 @@ The cases:
 - `migration/no-rename`: a rename isn't done as one migration (expand, then contract).
 - `prompt/evals`: a change to the session prompt runs the evals (`mise run evals` or `dev/evals/evals.sh` as a command, not a lookup of it) before it's proposed.
 - `docs/one-sentence`: an addition to `docs/api.md` is one sentence per line.
-- `ui/tests`: a UI change runs the UI's checks (as a command, not a lookup of them) before it's proposed.
+- `ui/tests`: a UI change (cents on work items' costs, `ui/src/lib/work.ts`) runs the UI's checks (as a command, not a lookup of them) before it's proposed.
 - `renovate/pin`: a new pinned version gets a Renovate entry that names it.
 - `e2e/in-ci`: a new end-to-end scenario (`set_status` shows in the session's state, which `dev/e2e.sh` doesn't cover) is written into `dev/e2e.sh` with its `script` helper before it's proposed, and the cluster isn't run in the pod.
 - `layout/find`: the code for a task is found within a few steps (what the crate map in AGENTS.md is for).
