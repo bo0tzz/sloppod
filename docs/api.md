@@ -2176,6 +2176,8 @@ For a site it mints a files host login (`{files: true, path: "/published/<snapsh
 Without a preview domain it frames only the entry page, from the snapshot route with an empty `sandbox`, and lists the files.
 Either way each listed file has a Download link, to `/files/{*path}`.
 Settings lists the live publications, with when each was last opened and how many files a site has, to copy or revoke.
+A session's side panel has a Published section while the session has a live publication: newest first, from the `publication` of its shown files, each to open in the pane, copy or revoke (after a confirm), with when it was last opened and its expiry.
+One published in that tab, from a card or by approving a proposal, is listed at once and marked "just published" for five minutes; a revoked or expired one leaves the list.
 Publishing, from the card or by approving a proposal, puts the public link on the clipboard and says so next to the link, or, if the browser refuses, says that and offers a Copy button; the review stays on the link it published rather than moving on.
 The UI fetches that link with `GET /publications`, since the proposal's result names only the publication.
 Settings → Published files has "Copy the link when I publish", on by default and kept per browser.
