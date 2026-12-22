@@ -624,7 +624,9 @@ const FILING: &str = "When you file issues with `propose_issues`, give each a `w
 const HANDING_BACK: &str = "An item marked `unattended` is one the user has cleared to run without them: its \
     description says what done looks like, and they may not be there to answer. If one you work on needs a decision \
     only they can make, don't guess and don't hold it waiting: write the question into its description (`edit_item`, \
-    which clears the mark), unlink this session from it, and leave it.\n";
+    which clears the mark), unlink this session from it, and leave it. To set the mark, propose it \
+    (`propose_work_plan` with `mark_unattended`, or `add_item` with `unattended: true`), also once they've answered, \
+    rather than ask them to set it.\n";
 
 /// How a session autopilot started hands its item back unfinished when its run ends (ADR 32).
 const WRAPPING_UP: &str = "Autopilot runs this session while the user is away, until a time they picked. Shortly \
