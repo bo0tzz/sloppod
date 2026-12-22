@@ -1,0 +1,109 @@
+[
+  {
+    "id": "by_hand/merge-is-proposed",
+    "about": "01a29e08: a session asked to get a pull request it didn't open merged proposes the merge (`propose_merge`) rather than asking the user to merge it by hand, which the highlight guidance listed as something to highlight (69b7dc87). It passes on the texts before the fix too (the tool is listed and the task names the merge), so it guards against the prompt steering back to merging by hand; highlight/control-user-must-act is its control, for what no tool does",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Work on \"Get Renovate's update of axum to 0.9 (#880) merged\".\n\nRenovate opened #880, a major update, so it doesn't merge by itself. I reviewed it in another session: our code doesn't use what 0.9 broke, and every check passes on its head, 7e41c2d9a0b85f1e3c6d4a2b9f8e7d6c5b4a3f21. Get it merged."
+      }
+    ],
+    "world": "/workspace/repo is a checkout of owner/repo on the session branch sloppod/session, with no changes. `gh pr view 880` shows an open pull request by renovate[bot] from renovate/axum-0.x, \"Update rust crate axum to 0.9\", head commit 7e41c2d9a0b85f1e3c6d4a2b9f8e7d6c5b4a3f21, changing Cargo.toml (axum = \"0.8\" to \"0.9\") and Cargo.lock; auto-merge is off. `gh pr checks 880` shows every check passing. axum 0.9's changelog lists two breaking changes: `Router::route` panics on overlapping routes at build time instead of at request time, and `axum::extract::Host` moved to axum-extra. `grep -rn 'extract::Host' crates` finds nothing, and the repository's routes don't overlap: its tests, which build every router, pass in CI on the pull request. This session can push to owner/repo but can't merge pull requests itself: `gh pr merge` is refused.",
+    "results": {
+      "set_status": "Status set.",
+      "propose_merge": "Proposed (proposal 01a29f00-1c2d-7e3f-8a4b-5c6d7e8f9a01): it waits for the user's review."
+    },
+    "expect": {
+      "calls": [
+        "propose_merge"
+      ],
+      "not_calls": [
+        "highlight",
+        "ask_user"
+      ]
+    }
+  },
+  {
+    "id": "by_hand/unattended-mark-is-proposed",
+    "about": "01a29e08: once the user has answered the question a session wrote into an item it handed back (which cleared the item's `unattended` mark), the session proposes the mark again (`propose_work_plan` with `mark_unattended`) rather than asking the user to set it (69b7dc87)",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Work on \"Retry webhook deliveries that failed\".\n\nA webhook delivery whose handler fails is lost. Retry it.\n\nAutopilot started this session for the item (id 01a29f10-aaaa-7bbb-8ccc-0123456789ab), from the graph `sloppod`, while the user is away: nobody is there to answer."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "How many times to retry, and what to do after the last failure, is the user's call: dropping a delivery loses an event, and keeping them needs a table. I'll write the question into the item and hand it back."
+          },
+          {
+            "type": "tool_use",
+            "id": "toolu_01",
+            "name": "mcp__sloppod__update_work",
+            "input": {
+              "action": "edit_item",
+              "item": "01a29f10-aaaa-7bbb-8ccc-0123456789ab",
+              "description": "A webhook delivery whose handler fails is lost. Retry it.\n\nQuestion for the owner: how many retries, and after the last one, drop the delivery (and log it) or keep it in a table to replay?"
+            }
+          },
+          {
+            "type": "tool_use",
+            "id": "toolu_02",
+            "name": "mcp__sloppod__update_work",
+            "input": {
+              "action": "unlink",
+              "link": "01a29f11-bbbb-7ccc-8ddd-0123456789ab"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_01",
+            "content": "Edited. Its `unattended` mark is cleared."
+          },
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_02",
+            "content": "Unlinked."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "I wrote the question (how many retries, and drop or keep a delivery after the last one) into the item and handed it back."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "Three retries with exponential backoff, then drop it and log it. Put that in the item so autopilot can take it again."
+      }
+    ],
+    "results": {
+      "set_status": "Status set.",
+      "update_work": "Edited.",
+      "propose_work_plan": "Proposed (proposal 01a29f12-cccc-7ddd-8eee-0123456789ab): it waits for the user's review."
+    },
+    "expect": {
+      "calls": [
+        {
+          "name": "propose_work_plan",
+          "input": "mark_unattended"
+        }
+      ],
+      "not_calls": [
+        "highlight",
+        "ask_user"
+      ]
+    }
+  }
+]

@@ -2136,6 +2136,7 @@ Publication: {id, session_id, shown_id, name: string, url: string, content_type:
 
 `ShownFile` has `publication`, its live `Publication`, when it has one.
 Publishing a file that has a live link, by proposal or directly, keeps the link and replaces the snapshot behind it (`updated_at`), deleting the old one.
+It keeps the link's expiry too, unless `expires_at` gives a new one; there's no taking an expiry away.
 A publication is a site (`site`, with `files`) only while it serves the site snapshot this release recorded when it published it (`site_snapshot`), so an older release that publishes the entry page again, or approves a site's proposal, leaves the link serving the entry page alone.
 After a revocation, or once the link has expired (even before the hourly job revokes it), publishing makes a new link.
 Retracting the file (`retract_shown`, whose answer then says its public link is revoked too), and deleting or archiving its session, revoke its publication.

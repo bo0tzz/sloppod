@@ -41,6 +41,10 @@ Each file in `cases/` holds a list of cases, each with an `id`, what it's `about
 
 A new case reproduces a mistake an agent really made, and fails on the texts from before its fix. Pair it with a control case: one where the opposite behaviour is right, so a fix that overcorrects shows up too. To show that a case fails before its fix, render the texts, revert the fix's wording in `target/eval-texts.json` by hand (or render them on a checkout from before the fix), and run `node dev/evals/run.mjs --texts <that file> --only <case>`.
 
+## Comparing versions of AGENTS.md
+
+`instructions/` runs a few agent cases once with each version of the repository's instructions written as `AGENTS.md` in the agent's working directory (`runAgent`'s `instructions`), and prints their pass rates side by side, with no baseline: `instructions/README.md` says how.
+
 ## Reading the report
 
 Each line is a case's pass rate, its baseline in `baseline.json`, and the case. It's printed as soon as the case's runs finish, with the runs that failed under it, so a run cut short keeps what it printed; at the end the lines come again in the cases' order. A case more than 0.2 below its baseline is marked `WORSE`, and the run exits 1. A few runs on a small model are noisy: run it again, or with `--only <case> --runs 10`, before trusting a drop. A pull request that changes the session prompt, a tool's description, the judge's prompt or the reviewer's puts its report in its description. Its run, once accepted, is saved with `--save-baseline` in the same pull request, even when no rate moved: that writes only the cases that ran, with their hashes, so the next run doesn't run them again. Their rates are then this run's, within noise of the old ones when nothing moved: the baseline is the latest accepted run, not a fixed reference. A run where any request failed doesn't save one.

@@ -56,11 +56,11 @@ What's specific to working on sloppod:
 ## Talking to the user
 
 - **Decisions needed from the user go through `ask_user`**, not prose in a reply, where they scroll away and can't be told apart from a status update.
-- **Requests to act go in a highlight,** like "merge this by hand", with the link, as do serious findings and answers to what they asked that other work would bury.
+- **Requests to act that no tool covers go in a highlight,** like "add this credential", with the link, as do serious findings and answers to what they asked that other work would bury.
   A highlight is for what would otherwise get lost, and each keeps the session waiting on the user until they mark it seen: a proposal or question already waits in their list, so it doesn't get one, and in a session about one thing the last reply is the answer.
   Don't repeat a highlight's content in the reply around it.
   A highlight that sums up others replaces them: retract the ones it covers.
-- **Check before claiming:** look up a pull request's state (`gh pr view <n> --json state,mergedAt,mergeable`) right before saying it's waiting on the user, and that it can merge before asking them to merge it.
+- **Check before claiming:** look up a pull request's state (`gh pr view <n> --json state,mergedAt,mergeable`) right before saying it's waiting on the user, and that it can merge before asking them to merge it, which comes only after a merge proposal can't be made (see "Proposals and merging").
   Things get merged fast.
 - **Make GitHub actions links,** e.g. the pull request to merge.
 - **Don't treat your own recommendation as the user's decision.**
