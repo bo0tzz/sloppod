@@ -4591,3 +4591,99 @@ async fn a_proposal_is_marked_unreviewed_only_with_the_move_that_sends_it_on(db:
     db::set_review_skipped(&db, in_review, false).await.unwrap();
     assert!(!skipped(in_review).await);
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_new_reviewer_is_never_idle(db: PgPool) {
+    let author = session(&db, "dev").await;
+    let p = db::insert_proposal(
+        &db,
+        author,
+        "github.pr.create",
+        ProposalStatus::InReview,
+        &json!({}),
+    )
+    .await
+    .unwrap()
+    .id;
+    let reviewer = Uuid::now_v7();
+    db::insert_review_session(
+        &db,
+        NewSessionRow {
+            id: reviewer,
+            owner: "dev",
+            title: "Review: test",
+            custom_title: true,
+            pending_prompt: "",
+            agent: "codex",
+            kind: SessionKind::Review,
+            review: ReviewPolicy::Off,
+            model: None,
+            repo: None,
+            grants: &[],
+        },
+        p,
+    )
+    .await
+    .unwrap();
+    // Made and linked at once: the sweep of kept reviewers, on any replica, never finds it unlinked and retires it.
+    assert_eq!(
+        db::reviewed_proposal(&db, reviewer)
+            .await
+            .unwrap()
+            .map(|p| p.id),
+        Some(p)
+    );
+    assert!(
+        !db::idle_review_sessions(&db, Utc::now() - Duration::hours(24))
+            .await
+            .unwrap()
+            .contains(&reviewer)
+    );
+    assert!(!db::retire_reviewer(&db, reviewer).await.unwrap());
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_reviewer_whose_link_fails_is_never_made(db: PgPool) {
+    let author = session(&db, "dev").await;
+    let p = db::insert_proposal(
+        &db,
+        author,
+        "github.pr.create",
+        ProposalStatus::InReview,
+        &json!({}),
+    )
+    .await
+    .unwrap()
+    .id;
+    sqlx::raw_sql(
+        "create function refuse_link() returns trigger language plpgsql as \
+         $$ begin raise exception 'link refused'; end $$; \
+         create trigger refuse_link before update of review_session_id on proposals \
+         for each row execute function refuse_link();",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let reviewer = Uuid::now_v7();
+    let made = db::insert_review_session(
+        &db,
+        NewSessionRow {
+            id: reviewer,
+            owner: "dev",
+            title: "Review: test",
+            custom_title: true,
+            pending_prompt: "",
+            agent: "codex",
+            kind: SessionKind::Review,
+            review: ReviewPolicy::Off,
+            model: None,
+            repo: None,
+            grants: &[],
+        },
+        p,
+    )
+    .await;
+    assert!(made.is_err());
+    // Committed before its link, it would be there for a sweep to find unlinked.
+    assert!(db::get_session(&db, reviewer).await.unwrap().is_none());
+}

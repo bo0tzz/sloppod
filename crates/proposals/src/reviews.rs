@@ -174,7 +174,7 @@ pub async fn start(
         Grant::new(capability::PACKAGES, json!({})),
         reviewer_repo(&author.context(), subject),
     ];
-    db::insert_session(
+    db::insert_review_session(
         &state.db,
         db::NewSessionRow {
             id,
@@ -189,9 +189,9 @@ pub async fn start(
             repo: Some(&subject.repo),
             grants: &grants,
         },
+        proposal.id,
     )
     .await?;
-    db::set_review_session(&state.db, proposal.id, id).await?;
     // The reviewer's turns link to the span the proposal was made in.
     if state.traces.on()
         && let Ok(Some(traceparent)) = db::proposal_trace(&state.db, proposal.id).await
