@@ -32,7 +32,7 @@ const { values: args } = parseArgs({
 });
 const texts = JSON.parse(readFileSync(args.texts, 'utf8'));
 const runs = Number(args.runs);
-const cases = JSON.parse(readFileSync(join(here, 'cases.json'), 'utf8')).filter((c) => !args.only || c.id.includes(args.only));
+const cases = JSON.parse(readFileSync(join(here, 'cases.json'), 'utf8')).filter((c) => !args.only || args.only.split(',').some((o) => c.id.includes(o)));
 const variants = JSON.parse(readFileSync(join(here, 'variants.json'), 'utf8')).filter(
   (v) => !args.variants || args.variants.split(',').includes(v.name),
 );
