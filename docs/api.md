@@ -2036,7 +2036,7 @@ The kind's own tool (`propose_publish.prepared`) refuses every call, so only the
 A standing approval never approves one, and it isn't reviewed.
 The proposal's detail has `previous_snapshot`, the snapshot the file's live link serves now, or `null`, and `previous_content_type`, that snapshot's type.
 Approving it takes one edit, `expires_at` (RFC 3339, in the future), when the link ends; carrying it out publishes the snapshot it names, never a later read, and fails when the agent has retracted the file since, or its session was archived or deleted.
-Its result says it's published, and doesn't carry the link.
+Its result says it's published, and doesn't carry the link: the agent gets that in a `sloppod:` notice just before, `<name> is published at <link>` (ADR 34, its later 2026-12-22 note).
 
 A snapshot counts towards its owner's quota (`SLOPPOD_PUBLISH_QUOTA`, 500 MiB by default) until it's deleted, and a proposal or publication that would go past it is refused.
 The hourly `shown_copies` job also revokes expired publications and deletes the snapshots no live publication serves and no undecided proposal names.
@@ -2058,6 +2058,7 @@ Publication: {id, session_id, shown_id, name: string, url: string, content_type:
 Publishing a file that has a live link, by proposal or directly, keeps the link and replaces the snapshot behind it (`updated_at`), deleting the old one.
 After a revocation, or once the link has expired (even before the hourly job revokes it), publishing makes a new link.
 Retracting the file (`retract_shown`, whose answer then says its public link is revoked too), and deleting or archiving its session, revoke its publication.
+The session's agent hears of its links in `sloppod:` notices that don't wake a parked session: the owner publishing a file from its card (`the user published <name> at <link>`, or `again`), revoking it with `DELETE /api/v1/publications/{id}`, and the hourly job revoking an expired one (`<name>'s public link was revoked` or `expired`, with not to offer it again).
 
 `url` is `<base>/public/<token>/<name>`: `<base>` is `SLOPPOD_PUBLISH_URL`, else `SLOPPOD_PUBLIC_URL`, else empty, a path on the UI's own origin.
 It's empty once revoked.

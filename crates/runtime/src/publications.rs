@@ -5,7 +5,9 @@
 //! (`published/<snapshot>`), and approving it publishes that snapshot, never a later read. The owner can also publish a
 //! shown file from its card. Publishing the same file again moves its live link onto the new snapshot; revoking ends
 //! the link for good. The link is `/public/<token>/<name>`: the token is 32 random bytes, found by its SHA-256 and kept
-//! sealed with the master key so the owner can copy the link again.
+//! sealed with the master key so the owner can copy the link again. The agent hears of the link in a notice when it's
+//! published, by its proposal or from the card, and that it's gone when the owner revokes it or it expires (ADR 34,
+//! 2026-12-22): notices are the session's transcript, not the proposal's result.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -67,7 +69,7 @@ fn token_hash(token: &str) -> Vec<u8> {
 
 /// Where public links point: `SLOPPOD_PUBLISH_URL`, else `SLOPPOD_PUBLIC_URL`, else the UI's own origin (empty: the
 /// link is a path).
-fn base(config: &crate::config::Config) -> &str {
+pub fn base(config: &crate::config::Config) -> &str {
     config
         .publish_url
         .as_deref()
@@ -167,6 +169,56 @@ pub fn to_api(
     }
 }
 
+/// Where a session's agent hears what became of its files' public links.
+#[async_trait]
+pub trait Notices: Send + Sync {
+    async fn tell(&self, session: Uuid, text: String);
+}
+
+/// The hub's notices: information, which doesn't wake a parked session.
+pub struct HubNotices(pub Arc<crate::session::Hub>);
+
+#[async_trait]
+impl Notices for HubNotices {
+    async fn tell(&self, session: Uuid, text: String) {
+        self.0.notify_info(session, text).await;
+    }
+}
+
+/// Who published a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    Proposal,
+    Owner,
+}
+
+/// What `publication` being published at `link` tells its session's agent.
+fn published_notice(link: &str, publication: &Publication, updated: bool, by: By) -> String {
+    let name = &publication.name;
+    match (by, updated) {
+        (By::Proposal, false) => format!("sloppod: {name} is published at {link}"),
+        (By::Proposal, true) => format!(
+            "sloppod: {name} is published again: {link} now serves the file as it was proposed"
+        ),
+        (By::Owner, false) => format!("sloppod: the user published {name} at {link}"),
+        (By::Owner, true) => format!(
+            "sloppod: the user published {name} again: {link} now serves the file as it is now"
+        ),
+    }
+}
+
+/// What `publication`'s link ending tells its session's agent.
+fn revoked_notice(publication: &Publication, expired: bool) -> String {
+    let what = match expired {
+        true => "expired",
+        false => "was revoked",
+    };
+    format!(
+        "sloppod: {}'s public link {what}; it serves nothing now, so don't offer it again",
+        publication.name
+    )
+}
+
 /// Publications: their snapshots, links and revocations.
 #[derive(Clone)]
 pub struct Publications {
@@ -175,6 +227,8 @@ pub struct Publications {
     credentials: Arc<Credentials>,
     quota: u64,
     scripts_host: Option<String>,
+    base: String,
+    notices: Option<Arc<dyn Notices>>,
 }
 
 impl Publications {
@@ -190,7 +244,16 @@ impl Publications {
             credentials,
             quota,
             scripts_host: None,
+            base: String::new(),
+            notices: None,
         }
+    }
+
+    /// Tells sessions' agents of their links, which start with `base` ([`base`]), through `notices`.
+    pub fn with_notices(mut self, base: &str, notices: Arc<dyn Notices>) -> Self {
+        self.base = base.to_owned();
+        self.notices = Some(notices);
+        self
     }
 
     /// Runs published pages' scripts when they're requested on `host` ([`scripts_host`]).
@@ -207,6 +270,31 @@ impl Publications {
             state.config.publish_quota,
         )
         .with_scripts_on(scripts_host(&state.config))
+        .with_notices(base(&state.config), Arc::new(HubNotices(state.hub.clone())))
+    }
+
+    /// Tells the session's agent its file is published, and at which link.
+    pub async fn tell_published(&self, publication: &Publication, updated: bool, by: By) {
+        let Some(notices) = &self.notices else {
+            return;
+        };
+        match link(&self.base, &self.credentials, publication) {
+            Ok(link) => {
+                let text = published_notice(&link, publication, updated, by);
+                notices.tell(publication.session_id, text).await;
+            }
+            Err(e) => {
+                tracing::warn!(publication = %publication.id, error = %e, "unsealing a publication's token")
+            }
+        }
+    }
+
+    /// Tells the session's agent its file's link has ended.
+    pub async fn tell_revoked(&self, publication: &Publication, expired: bool) {
+        if let Some(notices) = &self.notices {
+            let text = revoked_notice(publication, expired);
+            notices.tell(publication.session_id, text).await;
+        }
     }
 
     /// Whether published pages run their scripts at their links.
@@ -314,8 +402,30 @@ impl Publications {
         Ok((publication, updated))
     }
 
-    /// Revokes publications and deletes the snapshots they served; how many it revoked.
-    pub async fn revoke(&self, which: Which) -> sqlx::Result<usize> {
+    /// The owner publishes a shown file as it is now, with no proposal, and its agent hears of the link.
+    pub async fn publish_now(
+        &self,
+        shown: &crate::shown::Shown,
+        session: &db::SessionRow,
+        id: Uuid,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<Publication, String> {
+        let (snapshot, _) = self.freeze(shown, session, id).await?;
+        let (publication, updated) = self.publish(&snapshot, expires_at).await?;
+        self.tell_published(&publication, updated, By::Owner).await;
+        Ok(publication)
+    }
+
+    /// The owner revokes a publication, and its agent hears the link is gone.
+    pub async fn revoke_by_owner(&self, id: Uuid) -> sqlx::Result<()> {
+        for publication in self.revoke(Which::One(id)).await? {
+            self.tell_revoked(&publication, false).await;
+        }
+        Ok(())
+    }
+
+    /// Revokes publications and deletes the snapshots they served; the ones it revoked.
+    pub async fn revoke(&self, which: Which) -> sqlx::Result<Vec<Publication>> {
         revoke(&self.db, self.blobs.as_ref(), which).await
     }
 
@@ -328,6 +438,7 @@ impl Publications {
     pub async fn sweep(&self) -> anyhow::Result<usize> {
         for publication in records::revoke_expired(&self.db).await? {
             self.drop_snapshot(publication.snapshot_id).await;
+            self.tell_revoked(&publication, true).await;
         }
         let mut removed = 0;
         for id in records::unneeded_snapshots(&self.db, SNAPSHOT_GRACE).await? {
@@ -363,13 +474,17 @@ impl Publications {
     }
 }
 
-/// Revokes publications and deletes the snapshots they served; how many it revoked.
-pub async fn revoke(db: &PgPool, blobs: &dyn BlobStore, which: Which) -> sqlx::Result<usize> {
+/// Revokes publications and deletes the snapshots they served; the ones it revoked.
+pub async fn revoke(
+    db: &PgPool,
+    blobs: &dyn BlobStore,
+    which: Which,
+) -> sqlx::Result<Vec<Publication>> {
     let revoked = records::revoke(db, which).await?;
     for publication in &revoked {
         drop_snapshot(db, blobs, publication.snapshot_id).await;
     }
-    Ok(revoked.len())
+    Ok(revoked)
 }
 
 /// Deletes a snapshot, its bytes first, so one whose delete failed is still found by the sweep.
@@ -548,17 +663,15 @@ impl ProposalKind for Publish {
             .publish(&snapshot, expires_at)
             .await
             .map_err(Error::new)?;
-        // The link isn't in the result, which the database keeps in the clear: the owner copies it from the card.
-        let message = match updated {
-            true => format!(
-                "{} is published again: its public link now serves the file as it was proposed.",
-                publication.name
-            ),
-            false => format!(
-                "{} is published at a public link (publication {}); the user copies it from the file's card or Settings.",
-                publication.name, publication.id
-            ),
-        };
+        // The link goes to the agent in a notice of its own, not in the result, so the proposal's record doesn't hold it
+        // too.
+        self.publications
+            .tell_published(&publication, updated, By::Proposal)
+            .await;
+        let message = format!(
+            "{} is published (publication {}); its link is in the notice before this one.",
+            publication.name, publication.id
+        );
         Ok(json!({"message": message, "publication": publication.id}))
     }
 }
@@ -609,7 +722,7 @@ fn proposed(proposal: Uuid, update: bool, scripts_off: bool) -> String {
     format!(
         "Proposal {proposal} created {what}, waiting for the user. The file is frozen as it is now: approving it \
          publishes these bytes, not a later version, so change the file and propose again if it has to differ.{warning} \
-         Check its status with get_proposal."
+         Check its status with get_proposal; once it's published, a notice gives you its link."
     )
 }
 
@@ -617,7 +730,7 @@ fn proposed(proposal: Uuid, update: bool, scripts_off: bool) -> String {
 pub fn tool() -> Value {
     json!({
         "name": TOOL,
-        "description": "Propose publishing a file you showed with `show_user` at a public link anyone can open without a sloppod login, for the user to share; `show_user {path, publish: true}` shows and proposes at once. The file is frozen now, and approving publishes exactly those bytes. Proposing a published file again updates what its link serves. Only when the user wants it shared: anyone with the link reads it.",
+        "description": "Propose publishing a file you showed with `show_user` at a public link anyone can open without a sloppod login, for the user to share; `show_user {path, publish: true}` shows and proposes at once. The file is frozen now, and approving publishes exactly those bytes; a notice then gives you the link. Proposing a published file again updates what its link serves. Only when the user wants it shared: anyone with the link reads it.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -654,7 +767,7 @@ pub async fn revoke_api(
     records::get(&state.db, &user, id)
         .await?
         .ok_or_else(|| ApiError::not_found("no such publication"))?;
-    Publications::of(&state).revoke(Which::One(id)).await?;
+    Publications::of(&state).revoke_by_owner(id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -680,13 +793,8 @@ pub async fn publish_api(
         Some(at) => expiry(&Value::String(at)).map_err(|e| ApiError::invalid(e.0))?,
         None => None,
     };
-    let publications = Publications::of(&state);
-    let (snapshot, _) = publications
-        .freeze(&crate::shown::Shown::of(&state), &row, shown)
-        .await
-        .map_err(ApiError::invalid)?;
-    let (publication, _) = publications
-        .publish(&snapshot, expires_at)
+    let publication = Publications::of(&state)
+        .publish_now(&crate::shown::Shown::of(&state), &row, shown, expires_at)
         .await
         .map_err(ApiError::invalid)?;
     Ok(Json(to_api(
