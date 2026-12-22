@@ -863,7 +863,7 @@ pub async fn mark_limited(db: &PgPool, credential: Uuid, now: DateTime<Utc>) -> 
     .execute(&mut *tx)
     .await?;
     let current: State = sqlx::query_as(
-        "select limited, resets_at, windows, observed_at from credential_quotas where credential_id = $1 \
+        "select limited, resets_at, windows, observed_at, banked_resets from credential_quotas where credential_id = $1 \
          for update",
     )
     .bind(credential)
