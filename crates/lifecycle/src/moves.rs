@@ -25,6 +25,9 @@ const ASK_AGAIN_AFTER: Duration = Duration::from_secs(3);
 /// How long a moved pod may wait for a node with room before the move is given up, once parking has nothing left to
 /// free (`room::left_to_park`).
 const GIVE_UP_AFTER: chrono::Duration = chrono::Duration::minutes(5);
+/// How long a moved pod may wait for room at most, whatever is left to park: a session that looks quiet may still refuse
+/// a park (a background task of its agent's holds it), and its owner is another replica.
+const GIVE_UP_BY: chrono::Duration = chrono::Duration::minutes(15);
 
 pub fn tool() -> Value {
     json!({
@@ -401,8 +404,12 @@ async fn carry_on(state: &AppState, wanted: &memory_moves::Move) -> anyhow::Resu
             state.hub.notify_info(id, text).await;
         }
         Next::GiveUp => {
-            // Parking quiet sessions may still make room for it: given up once there's nothing left to park.
-            if crate::room::left_to_park(state, id).await? {
+            // Parking quiet sessions may still make room for it: given up once there's nothing left to park, or
+            // it has waited [`GIVE_UP_BY`].
+            let waited = wanted
+                .moved_at
+                .is_some_and(|moved| chrono::Utc::now() - moved >= GIVE_UP_BY);
+            if !waited && crate::room::left_to_park(state, id).await? {
                 return Ok(());
             }
             // Read again just before: a park since the sweep began must not be undone by placing the session.

@@ -1,4 +1,4 @@
-//! Room in the cluster for session pods (#454). Every session pod has the same priority, so Kubernetes never preempts
+//! Room in the cluster         .map(|f| f.node.clone())|f| f.node.clone())or session pods (#454). Every session pod has the same priority, so Kubernetes never preempts
 //! one for another: a pod it can't place, or a growth its node can't fit now (ADR 39), waits until something makes room.
 //! This says why a session's pod waits, keeps image rolls from taking room while one does, and parks quiet sessions to
 //! make room when lack of it is why, counting the memory each frees.
@@ -68,15 +68,8 @@ pub struct Need {
     pub memory: u64,
 }
 
-/// Memory a parked session's pod, still on its way out, is about to free.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Releasing {
-    pub node: Option<String>,
-    pub memory: u64,
-}
-
 /// What room the session pods need, from the cluster as the pod watch shows it: a pod that has waited
-/// [`MAKE_ROOM_AFTER`] for lack of room needs what it asks for anywhere, and a growth the node has Deferred needs what
+/// [`MAKE_ROOM_AFTER`] short of memory needs what it asks for anywhere, and a growth the node has Deferred needs what
 /// it adds on that node. An Infeasible growth needs nothing: no node it's on can ever fit it. A pod waiting for another
 /// reason (a taint, a volume, a quota) needs nothing either.
 pub fn needs(pending: &[Unschedulable], pods: &[Footprint]) -> Vec<Need> {
@@ -85,12 +78,16 @@ pub fn needs(pending: &[Unschedulable], pods: &[Footprint]) -> Vec<Need> {
         .filter(|p| !p.short_of.is_empty() && p.pending_for >= MAKE_ROOM_AFTER)
         .filter_map(|p| {
             let session: Uuid = p.session_id.parse().ok()?;
-            // A pod whose size the watch doesn't show counts as needing something, so at least one session parks.
-            let memory = pods
-                .iter()
-                .find(|f| f.session == session && f.live && f.node.is_none())
-                .map_or(0, Footprint::holds)
-                .max(1);
+            // A pod short of something else (`cpu`), or whose size the watch doesn't show, makes one session park at a
+            // time: memory doesn't say how much of it parking frees.
+            let memory = if p.short_of.iter().any(|r| r == "memory") {
+                pods.iter()
+                    .find(|f| f.session == session && f.live && f.node.is_none())
+                    .map_or(0, Footprint::holds)
+                    .max(1)
+            } else {
+                1
+            };
             Some(Need {
                 session,
                 node: None,
@@ -113,21 +110,24 @@ pub fn needs(pending: &[Unschedulable], pods: &[Footprint]) -> Vec<Need> {
 }
 
 /// Which sessions to park to make room, in order: enough to free the memory `needs` adds up to, kept reviewers first,
-/// then the longest quiet. A growth Deferred on a node counts only the sessions on that node; a pod that can't be
-/// placed counts any left. Neither counts a session that needs room itself. `releasing` is what parked sessions' pods,
-/// still going, are about to free: it's on its way, so it counts against what's needed.
+/// then the longest quiet. A growth Deferred on a node counts only the sessions on that node, and what they free beyond
+/// it counts for pods that can't be placed, which count any session left. Neither counts a session that needs room
+/// itself. `releasing` has the nodes of parked sessions' pods still going: while one is on a node with a Deferred
+/// growth, nothing more parks for that growth, and while any is, nothing more parks for pods that can't be placed. The
+/// room a batch frees is on its way, and the next check counts again once it has come.
 ///
 /// Memory freed on several nodes is counted together for a pod that can go anywhere, though it needs it on one: the
 /// scheduler doesn't say how much each node is short of. A pod that still waits once they're gone makes more park.
 pub fn to_park(
     needs: &[Need],
     candidates: &[Candidate],
-    releasing: &[Releasing],
+    releasing: &[Option<String>],
     now: DateTime<Utc>,
 ) -> Vec<Uuid> {
     let mut parkable: Vec<&Candidate> = parkable(needs, candidates, now).collect();
     parkable.sort_by_key(|c| (!c.kept_reviewer, c.active_at));
     let mut parked = Vec::new();
+    // Parks the first that fit, until they free `short`; says how much they free.
     let mut take = |on: Option<&str>, short: u64, parkable: &mut Vec<&Candidate>| {
         let mut freed = 0;
         parkable.retain(|c| {
@@ -138,25 +138,25 @@ pub fn to_park(
             parked.push(c.id);
             false
         });
+        freed
     };
     let mut nodes: Vec<&str> = needs.iter().filter_map(|n| n.node.as_deref()).collect();
     nodes.sort_unstable();
     nodes.dedup();
-    // What's on its way out on a node with a Deferred growth counts for that first.
-    let mut spare: u64 = releasing.iter().map(|r| r.memory).sum();
+    let mut spare = 0;
     for node in nodes {
+        if releasing.iter().any(|r| r.as_deref() == Some(node)) {
+            continue;
+        }
         let need: u64 = needs
             .iter()
             .filter(|n| n.node.as_deref() == Some(node))
             .map(|n| n.memory)
             .sum();
-        let freeing: u64 = releasing
-            .iter()
-            .filter(|r| r.node.as_deref() == Some(node))
-            .map(|r| r.memory)
-            .sum();
-        spare -= freeing.min(need);
-        take(Some(node), need.saturating_sub(freeing), &mut parkable);
+        spare += take(Some(node), need, &mut parkable).saturating_sub(need);
+    }
+    if !releasing.is_empty() {
+        return parked;
     }
     let anywhere: u64 = needs
         .iter()
@@ -279,13 +279,13 @@ pub async fn check(state: &AppState, lease: &sloppod_db::jobs::Lease, told: &Tol
     true
 }
 
-/// The sessions parking could make room with, each with its pod's node and memory, and what parks still under way are
-/// about to free: their pods may take a while (up to their termination grace) to go.
+/// The sessions parking could make room with, each with its pod's node and memory, and the nodes of parks still under
+/// way: their pods may take a while (up to their termination grace) to go.
 async fn counted(
     state: &AppState,
     pods: &[Footprint],
     now: DateTime<Utc>,
-) -> anyhow::Result<(Vec<Candidate>, Vec<Releasing>)> {
+) -> anyhow::Result<(Vec<Candidate>, Vec<Option<String>>)> {
     let live = |id: Uuid| pods.iter().find(|f| f.session == id && f.live);
     let candidates = db::room_candidates(&state.db, now - QUIET_FOR)
         .await?
@@ -310,10 +310,7 @@ async fn counted(
     let releasing = pods
         .iter()
         .filter(|f| parked.contains(&f.session))
-        .map(|f| Releasing {
-            node: f.node.clone(),
-            memory: f.holds(),
-        })
+        .map(|f| f.node.clone())
         .collect();
     Ok((candidates, releasing))
 }
@@ -482,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn a_park_still_releasing_its_room_counts_towards_what_a_waiting_pod_needs() {
+    fn a_batch_still_releasing_its_room_holds_off_more_parks() {
         let now = Utc::now();
         let need = [anywhere(2 * GI)];
         let (first, second) = (
@@ -495,22 +492,36 @@ mod tests {
             [first.id, second.id]
         );
         let third = candidate(20, false, true, now);
-        // Their pods are still terminating at the next checks, and the same pod still waits: nothing more parks.
-        let releasing = [
-            Releasing {
-                node: Some("a".into()),
-                memory: GI,
-            },
-            Releasing {
-                node: Some("b".into()),
-                memory: GI,
-            },
-        ];
+        // Their pods are still terminating at the next checks, and the same pod still waits: nothing more parks, even
+        // once one has gone.
+        let releasing = [Some("a".to_owned()), Some("b".to_owned())];
         assert!(to_park(&need, std::slice::from_ref(&third), &releasing, now).is_empty());
-        // One gone, the other still going: one more.
+        assert!(to_park(&need, std::slice::from_ref(&third), &releasing[..1], now).is_empty());
+        // Both gone and the pod still waiting: one more.
         assert_eq!(
-            to_park(&need, std::slice::from_ref(&third), &releasing[..1], now),
+            to_park(&need, std::slice::from_ref(&third), &[], now),
             [third.id]
+        );
+    }
+
+    #[test]
+    fn a_pod_short_of_cpu_alone_parks_one_at_a_time() {
+        let now = Utc::now();
+        let waiting = Uuid::new_v4();
+        let cpu = pending(
+            waiting,
+            "0/4 nodes are available: 4 Insufficient cpu.",
+            &["cpu"],
+            120,
+        );
+        let need = needs(&[cpu], &[footprint(waiting, None, 8 * GI, None, None)]);
+        let (first, second) = (
+            candidate(60, false, true, now),
+            candidate(30, false, true, now),
+        );
+        assert_eq!(
+            to_park(&need, &[first.clone(), second], &[], now),
+            [first.id]
         );
     }
 
@@ -569,19 +580,15 @@ mod tests {
         );
         // Nothing on its node to park: none elsewhere park for it.
         assert!(to_park(&need, std::slice::from_ref(&elsewhere), &[], now).is_empty());
-        // A park releasing on its node counts for it; one on another node doesn't.
-        let releasing = |node: &str| {
-            [Releasing {
-                node: Some(node.into()),
-                memory: GI,
-            }]
-        };
-        assert_eq!(to_park(&need, &candidates, &releasing("a"), now), [here.id]);
+        // A park releasing on its node holds off more there; one on another node doesn't.
+        let releasing = |node: &str| [Some(node.to_owned())];
+        assert!(to_park(&need, &candidates, &releasing("a"), now).is_empty());
         assert_eq!(
             to_park(&need, &candidates, &releasing("b"), now),
             [here.id, also_here.id]
         );
-        // With a pod waiting to be placed as well, that one takes what's left anywhere, after the node's own.
+        // With a pod waiting to be placed as well, that one takes what's left anywhere, after the node's own, once
+        // nothing is releasing.
         let both = [need[0].clone(), anywhere(GI)];
         assert_eq!(
             to_park(&both, &candidates, &releasing("b"), now),
@@ -591,6 +598,13 @@ mod tests {
             to_park(&both, &candidates, &[], now),
             [here.id, also_here.id, elsewhere.id]
         );
+        // What a park for the growth frees beyond it counts for the pod that can go anywhere, as it does once it's
+        // releasing.
+        let big = on("a", 3 * GI, candidate(70, false, true, now));
+        let candidates = [elsewhere.clone(), big.clone(), here.clone()];
+        assert_eq!(to_park(&both, &candidates, &[], now), [big.id]);
+        let left = [elsewhere.clone(), here.clone()];
+        assert!(to_park(&both, &left, &releasing("a"), now).is_empty());
     }
 
     #[test]
