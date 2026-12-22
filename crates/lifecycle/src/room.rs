@@ -310,17 +310,24 @@ async fn counted(
         .iter()
         .map(|row| row.id)
         .collect();
-    let releasing = pods
-        .iter()
+    Ok((candidates, releasing(pods, &parked, now)))
+}
+
+/// The nodes of parked sessions' pods still going. One stuck going (its node lost) stops holding off parks
+/// [`RELEASING_HOLDS_FOR`] after its deletion was asked for.
+fn releasing(
+    pods: &[Footprint],
+    parked: &HashSet<Uuid>,
+    now: DateTime<Utc>,
+) -> Vec<Option<String>> {
+    pods.iter()
         .filter(|f| parked.contains(&f.session))
-        // One stuck going (its node lost) stops holding off parks after a while.
         .filter(|f| {
             f.deleting_since
                 .is_none_or(|since| now - since < RELEASING_HOLDS_FOR)
         })
         .map(|f| f.node.clone())
-        .collect();
-    Ok((candidates, releasing))
+        .collect()
 }
 
 /// Whether making room for the session's pod has anything left to do: a park still under way, or a quiet session
@@ -510,6 +517,40 @@ mod tests {
         assert_eq!(
             to_park(&need, std::slice::from_ref(&third), &[], now),
             [third.id]
+        );
+    }
+
+    #[test]
+    fn a_parked_pod_stuck_going_stops_holding_off_parks_after_a_while() {
+        let now = Utc::now();
+        let going = |node: &str, since: Option<DateTime<Utc>>| Footprint {
+            deleting_since: since,
+            live: since.is_none(),
+            ..footprint(Uuid::new_v4(), Some(node), GI, Some(GI), None)
+        };
+        let (asked, recent, stuck, at_cutoff) = (
+            going("a", None),
+            going("b", Some(now - chrono::Duration::minutes(1))),
+            going("c", Some(now - chrono::Duration::minutes(30))),
+            going("d", Some(now - RELEASING_HOLDS_FOR)),
+        );
+        let awake = going("e", None);
+        let pods = [
+            asked.clone(),
+            recent.clone(),
+            stuck.clone(),
+            at_cutoff.clone(),
+            awake,
+        ];
+        let parked = HashSet::from([
+            asked.session,
+            recent.session,
+            stuck.session,
+            at_cutoff.session,
+        ]);
+        assert_eq!(
+            releasing(&pods, &parked, now),
+            [Some("a".to_owned()), Some("b".to_owned())]
         );
     }
 

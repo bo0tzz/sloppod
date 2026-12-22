@@ -197,7 +197,17 @@ fn footprint(pod: &Pod) -> Option<Footprint> {
         node: pod.spec.as_ref().and_then(|s| s.node_name.clone()),
         memory: memory_of(pod),
         live: is_live(pod),
-        deleting_since: pod.metadata.deletion_timestamp.as_ref().and_then(time),
+        // The timestamp is when the grace runs out, set as the deletion is asked for.
+        deleting_since: pod
+            .metadata
+            .deletion_timestamp
+            .as_ref()
+            .and_then(time)
+            .map(|at| {
+                at - chrono::Duration::seconds(
+                    pod.metadata.deletion_grace_period_seconds.unwrap_or(0),
+                )
+            }),
     })
 }
 
