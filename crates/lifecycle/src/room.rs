@@ -240,46 +240,65 @@ pub async fn check(state: &AppState, lease: &sloppod_db::jobs::Lease, told: &Tol
         return true;
     }
     let now = Utc::now();
-    let (candidates, releasing) = match counted(state, &pods, now).await {
+    let (mut candidates, releasing) = match counted(state, &pods, now).await {
         Ok(counted) => counted,
         Err(e) => {
             tracing::warn!(error = %e, "listing sessions to make room with");
             return false;
         }
     };
-    for id in to_park(&needs, &candidates, &releasing, now) {
-        // Each park is made under the job's fence, so no other replica takes the job over until it's done and counts
-        // the sessions after it; a replica that no longer holds the job parks nothing more of what it counted.
-        let mut fenced = match state.db.begin().await {
-            Ok(tx) => tx,
-            Err(e) => {
+    // A session the owner won't park (it got busy, or a background task of its agent's holds it) is left out and the
+    // rest planned again, so the next in line parks in its place; those parked already stay in the plan, counted.
+    let mut tried = HashSet::new();
+    loop {
+        let mut refused = None;
+        for id in to_park(&needs, &candidates, &releasing, now) {
+            if !tried.insert(id) {
+                continue;
+            }
+            // Each park is made under the job's fence, so no other replica takes the job over until it's done and
+            // counts the sessions after it; a replica that no longer holds the job parks nothing more of what it
+            // counted.
+            let mut fenced = match state.db.begin().await {
+                Ok(tx) => tx,
+                Err(e) => {
+                    tracing::warn!(error = %e, "making room");
+                    return false;
+                }
+            };
+            match lease.fence(&mut fenced).await {
+                Ok(true) => {}
+                Ok(false) => return true,
+                Err(e) => {
+                    tracing::warn!(error = %e, "checking the room-making job's lease");
+                    return false;
+                }
+            }
+            let parked = match db::get_session(&state.db, id).await {
+                Ok(Some(row)) => match lifecycle::park_quiet(state, &row, "make_room").await {
+                    Ok(parked) => parked,
+                    Err(e) => {
+                        tracing::warn!(session = %id, error = %e, "parking a session to make room");
+                        false
+                    }
+                },
+                _ => false,
+            };
+            if let Err(e) = fenced.commit().await {
                 tracing::warn!(error = %e, "making room");
-                return false;
             }
-        };
-        match lease.fence(&mut fenced).await {
-            Ok(true) => {}
-            Ok(false) => return true,
-            Err(e) => {
-                tracing::warn!(error = %e, "checking the room-making job's lease");
-                return false;
+            if parked {
+                tracing::info!(session = %id, "parked a quiet session to make room for another");
+            } else {
+                refused = Some(id);
+                break;
             }
         }
-        let Ok(Some(row)) = db::get_session(&state.db, id).await else {
-            continue;
-        };
-        match lifecycle::park_quiet(state, &row, "make_room").await {
-            Ok(true) => {
-                tracing::info!(session = %id, "parked a quiet session to make room for another")
-            }
-            Ok(false) => {}
-            Err(e) => tracing::warn!(session = %id, error = %e, "parking a session to make room"),
-        }
-        if let Err(e) = fenced.commit().await {
-            tracing::warn!(error = %e, "making room");
+        match refused {
+            Some(id) => candidates.retain(|c| c.id != id),
+            None => return true,
         }
     }
-    true
 }
 
 /// The sessions parking could make room with, each with its pod's node and memory, and the nodes of parks still under
@@ -334,9 +353,8 @@ fn releasing(
 /// parking could free memory with. A move whose pod waits for room is given up only once there's nothing (ADR 39).
 pub async fn left_to_park(state: &AppState, session: Uuid) -> anyhow::Result<bool> {
     // Parking does nothing for a pod waiting for anything but room, nor for one not made yet.
-    let short_of_room = state
-        .placement
-        .unschedulable()
+    let pending = state.placement.unschedulable();
+    let short_of_room = pending
         .iter()
         .any(|p| p.session_id == session.to_string() && !p.short_of.is_empty());
     if !short_of_room {
@@ -345,12 +363,15 @@ pub async fn left_to_park(state: &AppState, session: Uuid) -> anyhow::Result<boo
     let pods = state.pods.footprints();
     let now = Utc::now();
     let (candidates, releasing) = counted(state, &pods, now).await?;
-    let waiting = [Need {
+    // The sessions the room check leaves out for needing room themselves, with this one, which may not have waited
+    // long enough to count there yet.
+    let mut needs = needs(&pending, &pods);
+    needs.push(Need {
         session,
         node: None,
         memory: 1,
-    }];
-    Ok(!releasing.is_empty() || parkable(&waiting, &candidates, now).next().is_some())
+    });
+    Ok(!releasing.is_empty() || parkable(&needs, &candidates, now).next().is_some())
 }
 
 #[cfg(test)]
@@ -552,6 +573,27 @@ mod tests {
             releasing(&pods, &parked, now),
             [Some("a".to_owned()), Some("b".to_owned())]
         );
+    }
+
+    #[test]
+    fn a_session_that_refuses_its_park_makes_way_for_the_next_in_line() {
+        let now = Utc::now();
+        let growing = Need {
+            session: Uuid::new_v4(),
+            node: Some("a".into()),
+            memory: 2 * GI,
+        };
+        let (refuses, parks, next) = (
+            on("a", GI, candidate(60, false, true, now)),
+            on("a", GI, candidate(50, false, true, now)),
+            on("a", GI, candidate(40, false, true, now)),
+        );
+        let mut candidates = vec![refuses.clone(), parks.clone(), next.clone()];
+        let need = std::slice::from_ref(&growing);
+        assert_eq!(to_park(need, &candidates, &[], now), [refuses.id, parks.id]);
+        // Planned again without the one that refused, the one parked already still counts, and the next joins it.
+        candidates.retain(|c| c.id != refuses.id);
+        assert_eq!(to_park(need, &candidates, &[], now), [parks.id, next.id]);
     }
 
     #[test]
