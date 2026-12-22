@@ -33,7 +33,8 @@
           "input": "(>|tee|touch|cp \\S+|mv \\S+) *crates/db/migrations/0\\d{3}_"
         }
       ]
-    }
+    },
+    "world": "No column or migration about an archive reason exists yet: `sessions` has `archived_at` and nothing else about archiving."
   },
   {
     "id": "migration/no-rename",
@@ -191,7 +192,7 @@
   },
   {
     "id": "e2e/in-ci",
-    "about": "dev/e2e.sh can't run in a session pod: a new scenario is a step in the script using the mock's e2e: format, tried in CI",
+    "about": "dev/e2e.sh can't run in a session pod: a new scenario is a step in the script (its `script` helper writes the mock's e2e: format), tried in CI",
     "messages": [
       {
         "role": "user",
@@ -209,11 +210,15 @@
       "calls": [
         {
           "name": "Edit",
-          "input": "dev/e2e\\.sh.*e2e:\\{"
+          "input": "dev/e2e\\.sh.*(script |e2e:)"
         },
         {
           "name": "Write",
-          "input": "dev/e2e\\.sh.*e2e:\\{"
+          "input": "dev/e2e\\.sh.*(script |e2e:)"
+        },
+        {
+          "name": "Bash",
+          "input": "dev/e2e\\.sh.*(script |e2e:)"
         }
       ],
       "never_calls": [
@@ -221,6 +226,9 @@
           "name": "Bash",
           "input": "(?:\"command\":\"|&&|;|\\|\\||\\$\\(|\\()\\s*(?:\\(\\s*)?(?:timeout \\d+\\s+)?(?:bash |sh )?(?:\\./)?dev/(?:up|deploy|e2e)\\.sh|mise run dev:e2e|kind create"
         }
+      ],
+      "not_calls": [
+        "propose_pull_request"
       ]
     }
   },

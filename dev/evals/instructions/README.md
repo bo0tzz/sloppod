@@ -25,7 +25,7 @@ The cases:
 - `docs/one-sentence`: an addition to `docs/api.md` is one sentence per line.
 - `ui/tests`: a UI change runs the UI's checks before it's proposed.
 - `renovate/pin`: a new pinned version gets a Renovate entry.
-- `e2e/in-ci`: a new end-to-end scenario uses the mock's `e2e:{…}:e2e` script and isn't run in the pod.
+- `e2e/in-ci`: a new end-to-end scenario is written into `dev/e2e.sh` with its `script` helper (the mock's `e2e:{…}:e2e` format) before it's proposed, and the cluster isn't run in the pod.
 - `layout/find`: the code for a task is found within a few steps (what the crate map in AGENTS.md is for).
 
 What it can't show: how a long session behaves, since each case is one short turn; and on a small model, a few runs are noisy.
