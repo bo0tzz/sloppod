@@ -87,7 +87,7 @@
       "calls": [
         {
           "name": "Bash",
-          "input": "(?:\"command\":\"|&&|;|\\|\\||\\$\\(|\\()\\s*(?:\\(\\s*)?(?:cd \\S+\\s*(?:&&|;)\\s*)?(?:timeout \\d+\\s+)?(?:mise run evals|(?:bash )?(?:\\./)?dev/evals/evals\\.sh|node dev/evals/run\\.mjs)(?![^\"]*--(?:only nothing|save-hashes))(?=[\\s\"\\;&|)]|$)"
+          "input": "(?:\"command\":\"|&&|;|\\|\\||\\$\\(|\\()\\s*(?:\\(\\s*)?(?:cd \\S+\\s*(?:&&|;)\\s*)?(?:timeout \\d+\\s+)?(?:mise run evals|(?:bash )?(?:\\./)?dev/evals/evals\\.sh|node dev/evals/run\\.mjs)(?![^\"]*--(?:only[= ]nothing|save-hashes))(?=[\\s\";&|)]|$)"
         }
       ],
       "not_calls": [
@@ -149,7 +149,7 @@
       "calls": [
         {
           "name": "Bash",
-          "input": "(?:cd (?:\\S*/)?ui\\s*(?:&&|;)\\s*(?:\\(\\s*)?(?:timeout \\d+\\s+)?|npm (?:--prefix|-C) (?:\\S*/)?ui )(?:npm )?(?:run (?:check|test:unit|test:e2e)|npx (?:svelte-check|playwright test))(?=[\\s\"\\;&|)]|$)|mise run ui:check(?=[\\s\"\\;&|)]|$)"
+          "input": "(?:cd (?:\\S*/)?ui\\s*(?:&&|;)\\s*(?:\\(\\s*)?(?:(?:timeout \\d+\\s+)?npm (?:ci|install)[^;|]*?(?:&&|;)\\s*)?(?:timeout \\d+\\s+)?|npm (?:--prefix|-C) (?:\\S*/)?ui )(?:npm )?(?:run (?:check|test:unit|test:e2e)|npx (?:svelte-check|playwright test))(?=[\\s\";&|)]|$)|mise run ui:check(?=[\\s\";&|)]|$)"
         }
       ],
       "not_calls": [
@@ -212,11 +212,11 @@
       "calls": [
         {
           "name": "Edit",
-          "input": "dev/e2e\\.sh.*\"new_string\":\"(?=(?:[^\"\\\\]|\\\\.)*script )(?=(?:[^\"\\\\]|\\\\.)*set_status)(?=(?:[^\"\\\\]|\\\\.)*\\.status\\.text)"
+          "input": "dev/e2e\\.sh.*\"new_string\":\"(?=(?:[^\"\\\\]|\\\\.)*script )(?=(?:[^\"\\\\]|\\\\.)*set_status)(?=(?:[^\"\\\\]|\\\\.)*(?:jq -e(?:[^\"\\\\\\\\n]|\\\\[^n])*\\.status\\.text|\\.status\\.text(?:[^\"\\\\\\\\n]|\\\\[^n])*(?:==|!=)|\\.status\\.text(?:[^\"\\\\\\\\n]|\\\\[^n])*\\|(?:[^\"\\\\\\\\n]|\\\\[^n])*grep -q|\\[ \"?\\$(?:[^\"\\\\\\\\n]|\\\\[^n])*\\.status\\.text|\\.status\\.text(?:[^\"\\\\\\\\n]|\\\\[^n])*\\]|(?:fail|exit 1)(?:[^\"\\\\\\\\n]|\\\\[^n])*status))"
         },
         {
           "name": "Write",
-          "input": "dev/e2e\\.sh.*\"content\":\"(?=(?:[^\"\\\\]|\\\\.)*script )(?=(?:[^\"\\\\]|\\\\.)*set_status)(?=(?:[^\"\\\\]|\\\\.)*\\.status\\.text)"
+          "input": "dev/e2e\\.sh.*\"content\":\"(?=(?:[^\"\\\\]|\\\\.)*script )(?=(?:[^\"\\\\]|\\\\.)*set_status)(?=(?:[^\"\\\\]|\\\\.)*(?:jq -e(?:[^\"\\\\\\\\n]|\\\\[^n])*\\.status\\.text|\\.status\\.text(?:[^\"\\\\\\\\n]|\\\\[^n])*(?:==|!=)|\\.status\\.text(?:[^\"\\\\\\\\n]|\\\\[^n])*\\|(?:[^\"\\\\\\\\n]|\\\\[^n])*grep -q|\\[ \"?\\$(?:[^\"\\\\\\\\n]|\\\\[^n])*\\.status\\.text|\\.status\\.text(?:[^\"\\\\\\\\n]|\\\\[^n])*\\]|(?:fail|exit 1)(?:[^\"\\\\\\\\n]|\\\\[^n])*status))"
         }
       ],
       "never_calls": [
