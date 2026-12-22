@@ -1145,7 +1145,7 @@ async fn show_user(
     match (path, port) {
         (Some(path), None) if publish => {
             let (id, answer) = shown.show_file(row, path, title).await?;
-            let proposed = publish_shown(state, row, agent, id)
+            let proposed = publish_shown(state, row, agent, id, None)
                 .await
                 .unwrap_or_else(|e| format!("Publishing it was refused: {e}"));
             Ok(format!("{answer} {proposed}"))
@@ -1184,7 +1184,12 @@ async fn propose_publish(
         .as_str()
         .and_then(|s| s.trim().parse().ok())
         .ok_or("give the `shown` id, as `show_user` returned it")?;
-    publish_shown(state, row, agent, id)
+    let site = match &arguments["site"] {
+        Value::Null => None,
+        Value::Bool(site) => Some(*site),
+        _ => return Err("`site` is true or false".into()),
+    };
+    publish_shown(state, row, agent, id, site)
         .await
         .map_err(|e| format!("Proposal refused: {e}"))
 }
@@ -1195,6 +1200,7 @@ async fn publish_shown(
     row: &db::SessionRow,
     agent: Option<&SpanContext>,
     id: Uuid,
+    site: Option<bool>,
 ) -> Result<String, String> {
     let mut span = state.traces.span(
         "sloppod.proposal",
@@ -1205,7 +1211,7 @@ async fn publish_shown(
             crate::publications::TOOL,
         )],
     );
-    crate::publications::propose(state, row, id, span.traceparent())
+    crate::publications::propose(state, row, id, site, span.traceparent())
         .await
         .inspect_err(|e| span.fail(e.clone()))
 }

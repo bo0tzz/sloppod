@@ -434,6 +434,8 @@ pub struct Shared {
     pods: Arc<dyn Pods>,
     /// What sessions showed, which the files host serves.
     shown: crate::shown::Shown,
+    /// Where publications' snapshots are, which the files host serves to their owners to review.
+    blobs: std::sync::Arc<dyn sloppod_contracts::blob::BlobStore>,
     pool: proxy::Pool,
     /// How often a login that opened a WebSocket is checked again.
     recheck: Duration,
@@ -447,12 +449,14 @@ impl Previews {
         db: PgPool,
         pods: Arc<dyn Pods>,
         shown: crate::shown::Shown,
+        blobs: std::sync::Arc<dyn sloppod_contracts::blob::BlobStore>,
     ) -> Self {
         Self::of(Shared {
             domain,
             db,
             pods,
             shown,
+            blobs,
             pool: proxy::Pool::default(),
             recheck: RECHECK,
             touched: Mutex::default(),

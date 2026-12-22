@@ -353,9 +353,7 @@ export function proposalSummary(
     case 'sloppod.shown.publish':
       return {
         label: payload.update ? 'Publish again' : 'Publish',
-        title: payload.update
-          ? `Publish ${payloadText(payload.name)} again at its public link`
-          : `Publish ${payloadText(payload.name)} at a public link`,
+        title: `Publish ${payload.site ? `the site at ${payloadText(payload.name)}` : payloadText(payload.name)}${payload.update ? ' again at its public link' : ' at a public link'}`,
         icon: mdiEarth,
         approve: payload.update ? 'Publish again' : 'Publish',
       };

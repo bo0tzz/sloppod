@@ -239,6 +239,10 @@ export type Publication = {
   expires_at?: string;
   last_served_at?: string;
   revoked_at?: string;
+  /** A site (ADR 34, 2026-12-22): the file is its entry page, published with the other files under its directory. */
+  site?: boolean;
+  /** How many files it serves, the entry page among them. */
+  files?: number;
 };
 
 /** A port the agent showed the user with `show_user {port}` (ADR 34): it opens on the preview domain. */
@@ -789,6 +793,8 @@ export type ProposalEdits = {
   credential?: string;
   /** `sloppod.grant.request`: when the grant runs out, or `null` for never; `sloppod.shown.publish`: when the link does. */
   expires_at?: string | null;
+  /** `sloppod.shown.publish` of a site: how many files its review listed, which the runtime requires to approve one. */
+  reviewed_files?: number;
   /** `sloppod.grant.request` for a `host`: this session, or all the user's sessions. */
   scope?: 'session' | 'owner';
 };
@@ -1007,6 +1013,11 @@ export type ProposalDetail = Proposal & {
   previous_snapshot?: string | null;
   /** The type of that snapshot, which may differ from the proposed one's. */
   previous_content_type?: string | null;
+  /** `sloppod.shown.publish`: the entry page's name and whether it's a site, of what its link serves now. */
+  previous_name?: string | null;
+  previous_site?: boolean;
+  /** `sloppod.shown.publish`: every file the snapshot holds, its entry page first. */
+  files?: { path: string; content_type: string; size: number }[];
 };
 
 /** Pull requests that build on each other, bottom first; each merges into the one below it. */
