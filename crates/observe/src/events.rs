@@ -49,6 +49,9 @@ pub struct Event {
     /// The stages of a session's start, each by who timed it and in seconds, recorded in
     /// `sloppod.session.start.stage`.
     stages: Vec<(String, &'static str, f64)>,
+    /// Counted by its session too, in `sloppod.session.start_failures`, whose many series stay out of
+    /// `sloppod.events`'s.
+    by_session: bool,
 }
 
 impl Event {
@@ -60,6 +63,7 @@ impl Event {
             seconds: None,
             text: None,
             stages: Vec::new(),
+            by_session: false,
         }
     }
 
@@ -266,10 +270,8 @@ pub fn woken(why: &str, news: bool) -> Event {
 /// A session's start or wake ended, `took` after it was asked for: `kind` is `new` or `wake`, `why` what it was
 /// for (`started`, or why it was woken), `end` how it ended (`turn` as its first turn was sent, `ready` with nothing to
 /// run, `failed`, `parked` or `stopped` first, `placed_again` by another start), and `stages` where it spent its time:
-/// each stage's name, who timed it (`runtime`, `supervisor`) and its seconds. One that failed is counted by the
-/// session's id too, so a session that keeps failing to start can be told from many failing once.
+/// each stage's name, who timed it (`runtime`, `supervisor`) and its seconds.
 pub fn session_start(
-    session: Uuid,
     kind: &'static str,
     why: &str,
     end: &'static str,
@@ -281,10 +283,17 @@ pub fn session_start(
         .label("sloppod.wake.why", why.to_owned())
         .label("sloppod.start.end", end)
         .took(took);
-    if end == "failed" {
-        event = event.label("sloppod.session.id", session.to_string());
-    }
     event.stages = stages;
+    event
+}
+
+/// Starting or waking a session failed `at`: `place` (placing its pod, which ends the start), or in the pod, where it
+/// may be tried again: `supervisor` (preparing the pod or spawning the agent), `launch` (what to launch), `agent` (the
+/// agent's session). Each failure is counted, retries too, and by its session as well, so one that keeps failing stands
+/// out.
+pub fn start_failed(at: &'static str) -> Event {
+    let mut event = Event::new("sloppod.session.start_failed").label("sloppod.start.failed_at", at);
+    event.by_session = true;
     event
 }
 
@@ -439,6 +448,7 @@ struct Sink {
     count: Option<Counter<u64>>,
     duration: Option<Histogram<f64>>,
     stage: Option<Histogram<f64>>,
+    start_failures: Option<Counter<u64>>,
     /// Held so their export goes on.
     _providers: (Option<SdkLoggerProvider>, Option<SdkMeterProvider>),
 }
@@ -492,6 +502,13 @@ impl Events {
                     .with_boundaries(vec![
                         0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0,
                     ])
+                    .build()
+            }),
+            start_failures: meter.as_ref().map(|meter| {
+                meter
+                    .u64_counter("sloppod.session.start_failures")
+                    .with_description("Sessions' failures to start or wake, by session")
+                    .with_unit("{failure}")
                     .build()
             }),
             _providers: (logs, meters),
@@ -559,6 +576,20 @@ impl Sink {
                 .map(|(key, value)| KeyValue::new(key.clone(), value.clone())),
         );
         labels.extend(event.labels);
+        if let (Some(failures), true) = (&self.start_failures, event.by_session) {
+            let mut by_session: Vec<KeyValue> = labels
+                .iter()
+                .filter(|kv| kv.key.as_str() != "event.name")
+                .cloned()
+                .collect();
+            by_session.extend(
+                session
+                    .iter()
+                    .filter(|(key, _)| key == "sloppod.session.id")
+                    .map(|(key, value)| KeyValue::new(key.clone(), value.clone())),
+            );
+            failures.add(1, &by_session);
+        }
         if let Some(stage) = &self.stage {
             for (name, by, seconds) in event.stages {
                 let mut stage_labels: Vec<KeyValue> = labels
@@ -817,13 +848,17 @@ mod tests {
         traces.turn(session).end("ended", None);
 
         let wanted = |counted: &[(HashMap<String, String>, u64)]| {
-            let start = counted
-                .iter()
-                .find(|(a, _)| a["event.name"] == "sloppod.session.start")?;
-            let turn = counted
-                .iter()
-                .find(|(a, _)| a["event.name"] == "sloppod.turn.ended")?;
-            Some((start.0.clone(), turn.0.clone()))
+            let of = |name: &str| {
+                counted
+                    .iter()
+                    .find(|(a, _)| a["event.name"] == name)
+                    .map(|(a, _)| a.clone())
+            };
+            Some((
+                of("sloppod.session.start")?,
+                of("sloppod.session.start_failed")?,
+                of("sloppod.turn.ended")?,
+            ))
         };
         let mut found = None;
         for _ in 0..100 {
@@ -834,37 +869,57 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let (start, turn) = found.expect("the start and the turn are counted");
+        let (start, failed, turn) = found.expect("the start, its failure and the turn are counted");
         assert_eq!(start["sloppod.start.kind"], "wake");
         assert_eq!(start["sloppod.wake.why"], "user_spoke");
         assert_eq!(start["sloppod.start.end"], "failed");
-        // A failed start is counted by its session, so one that keeps failing can be alerted on.
-        assert_eq!(start["sloppod.session.id"], session.to_string());
         assert_eq!(start["sloppod.session.owner"], "dev");
+        assert_eq!(failed["sloppod.start.failed_at"], "place");
+        // Nothing in `sloppod.events` is counted by session: its series are shared by every event.
+        assert!(!start.contains_key("sloppod.session.id"));
+        assert!(!failed.contains_key("sloppod.session.id"));
         assert_eq!(turn["sloppod.turn.end"], "ended");
 
+        // The last export is cumulative: it has everything recorded, once.
+        let last = metrics.get_finished_metrics().unwrap().pop().unwrap();
+        let metric = |name: &str| {
+            last.scope_metrics()
+                .flat_map(|scope| scope.metrics())
+                .find(|m| m.name() == name)
+                .unwrap_or_else(|| panic!("{name} wasn't exported"))
+        };
+        let attributes = |kvs: &mut dyn Iterator<Item = &KeyValue>| -> HashMap<String, String> {
+            kvs.map(|kv| (kv.key.to_string(), kv.value.to_string()))
+                .collect()
+        };
+
+        // A failure is counted by its session in an instrument of its own, so one that keeps failing can be alerted on.
+        let AggregatedMetrics::U64(MetricData::Sum(failures)) =
+            metric("sloppod.session.start_failures").data()
+        else {
+            panic!("sloppod.session.start_failures isn't a sum");
+        };
+        let failures: Vec<_> = failures
+            .data_points()
+            .map(|p| (attributes(&mut p.attributes()), p.value()))
+            .collect();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].1, 1);
+        assert_eq!(failures[0].0["sloppod.session.id"], session.to_string());
+        assert_eq!(failures[0].0["sloppod.start.failed_at"], "place");
+        assert_eq!(failures[0].0["sloppod.session.owner"], "dev");
+
+        let AggregatedMetrics::F64(MetricData::Histogram(histogram)) =
+            metric("sloppod.session.start.stage").data()
+        else {
+            panic!("sloppod.session.start.stage isn't a histogram");
+        };
         let mut stages = Vec::new();
-        for resource in metrics.get_finished_metrics().unwrap() {
-            for scope in resource.scope_metrics() {
-                for metric in scope
-                    .metrics()
-                    .filter(|m| m.name() == "sloppod.session.start.stage")
-                {
-                    let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data()
-                    else {
-                        panic!("sloppod.session.start.stage isn't a histogram");
-                    };
-                    for point in histogram.data_points() {
-                        let attributes: HashMap<String, String> = point
-                            .attributes()
-                            .map(|kv| (kv.key.to_string(), kv.value.to_string()))
-                            .collect();
-                        assert_eq!(attributes["sloppod.start.kind"], "wake");
-                        assert!(!attributes.contains_key("sloppod.session.id"));
-                        stages.push((attributes["sloppod.start.stage"].clone(), point.sum()));
-                    }
-                }
-            }
+        for point in histogram.data_points() {
+            let attributes = attributes(&mut point.attributes());
+            assert_eq!(attributes["sloppod.start.kind"], "wake");
+            assert!(!attributes.contains_key("sloppod.session.id"));
+            stages.push((attributes["sloppod.start.stage"].clone(), point.sum()));
         }
         stages.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(stages.len(), 2, "{stages:?}");
@@ -1076,8 +1131,8 @@ pub mod test_util {
             fell_back("claude", id, id),
             egress_denied("example.com", "GET", "/x", 403, "no grant"),
             tool_called("set_status", "ok", std::time::Duration::from_millis(40)),
+            start_failed("supervisor"),
             session_start(
-                session,
                 "wake",
                 "user_spoke",
                 "failed",

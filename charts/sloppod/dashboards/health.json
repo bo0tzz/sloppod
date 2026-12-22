@@ -2428,7 +2428,7 @@
     {
       "type": "timeseries",
       "title": "Failed starts by session",
-      "description": "Each session whose start or wake failed, by why it was started. One that fails again and again (a wake for news retried every few minutes) stands out here.",
+      "description": "Each session whose start or wake failed, by where: place (placing its pod), supervisor (preparing the pod), launch, agent. Retries are counted too, so one that fails again and again (a wake for news retried every few minutes, or a pod that can't prepare) stands out here.",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -2440,9 +2440,9 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum by (sloppod.session.id, sloppod.wake.why) (increase(sloppod.events{event.name=\"sloppod.session.start\", sloppod.session.owner=~\"$owner\", sloppod.start.end=\"failed\"}[$__interval]))",
+          "expr": "sum by (sloppod.session.id, sloppod.start.failed_at) (increase(sloppod.session.start_failures{sloppod.session.owner=~\"$owner\"}[$__interval]))",
           "refId": "A",
-          "legendFormat": "{{sloppod.session.id}} {{sloppod.wake.why}}",
+          "legendFormat": "{{sloppod.session.id}} {{sloppod.start.failed_at}}",
           "range": true,
           "instant": false,
           "format": "time_series"
