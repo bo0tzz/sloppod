@@ -652,3 +652,84 @@ async fn a_sessions_tokens_on_endpoint_models_are_kept_by_model_and_type(db: PgP
         "{actual:?}"
     );
 }
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_session_with_endpoint_cost_and_no_tokens_there_leaves_its_item_uncosted(db: PgPool) {
+    let graph = crate::work::create_graph(&db, "dev", "costs")
+        .await
+        .unwrap()
+        .id;
+    let flash = "endpoint:litellm/ai/main:deepseek-v4.1-flash";
+    let glm = "endpoint:team:glm-5.2";
+    let on_endpoint = |session: Uuid, model: &str, readings: &[(i64, f64)]| {
+        series(
+            json!({"__name__": "claude_code.cost.usage", "sloppod.temporality": "delta", "sloppod.session.id": session.to_string(), "sloppod.model": model}),
+            readings,
+        )
+    };
+    // Its cost counter says it used an endpoint model, but none of its tokens reached the store.
+    let lost_item = item(&db, graph, "lost").await;
+    let lost = linked_session(&db, lost_item, 60, 100).await;
+    // On two endpoints, with tokens of only one.
+    let half_item = item(&db, graph, "half").await;
+    let half = linked_session(&db, half_item, 60, 100).await;
+    // Tokens on every endpoint its counter names: the control.
+    let whole_item = item(&db, graph, "whole").await;
+    let whole = linked_session(&db, whole_item, 60, 100).await;
+    let base = query_api(vec![
+        // Another session's, from when the store's data starts.
+        cost(Uuid::now_v7(), &[(0, 0.5)]),
+        cost(lost, &[(70, 1.0)]),
+        on_endpoint(lost, flash, &[(80, 164.0)]),
+        cost(half, &[(70, 1.0)]),
+        on_endpoint(half, flash, &[(80, 164.0)]),
+        on_endpoint(half, glm, &[(85, 20.0)]),
+        endpoint_tokens(half, flash, "input", &[(80, 1000.0)]),
+        cost(whole, &[(70, 1.0)]),
+        on_endpoint(whole, flash, &[(80, 164.0)]),
+        on_endpoint(whole, glm, &[(85, 20.0)]),
+        endpoint_tokens(whole, flash, "input", &[(80, 1000.0)]),
+        endpoint_tokens(whole, glm, "output", &[(85, 100.0)]),
+    ])
+    .await;
+    read_all(&db, &base, 200).await;
+    for model in [flash, glm] {
+        sqlx::query(
+            "insert into endpoint_prices (model, input, output, fetched_at) values ($1, 1e-6, 2e-6, now())",
+        )
+        .bind(model)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    done(&db, &[lost_item, half_item, whole_item]).await;
+    crate::work::costs::settle(&db).await.unwrap();
+    let costs = crate::work::costs::load(&db, graph).await.unwrap();
+    assert_eq!(costs.actual(lost_item), None);
+    assert_eq!(costs.actual(half_item), None);
+    let expected = 1.0 + 1000.0 * 1e-6 + 100.0 * 2e-6;
+    let actual = costs.actual(whole_item);
+    assert!(
+        actual.is_some_and(|a| (a - expected).abs() < 1e-9),
+        "{actual:?}"
+    );
+
+    // Woken since: it keeps the cost settled from its tokens, kept apart from what the release before settles.
+    sqlx::query("update work_item_costs set settled_usd = 99.0 where item_id = $1")
+        .bind(whole_item)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("update sessions set active_at = $2 where id = $1")
+        .bind(whole)
+        .bind(at(300))
+        .execute(&db)
+        .await
+        .unwrap();
+    let costs = crate::work::costs::load(&db, graph).await.unwrap();
+    let actual = costs.actual(whole_item);
+    assert!(
+        actual.is_some_and(|a| (a - expected).abs() < 1e-9),
+        "{actual:?}"
+    );
+}

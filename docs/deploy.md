@@ -860,7 +860,7 @@ A session that started before the store's earliest data, or within 30 minutes of
 The runtime reads the gauges back by name either as exported (`sloppod.quota.utilization`, label `sloppod.credential.id`) or as converted to Prometheus' naming (`sloppod_quota_utilization_ratio`, `sloppod_credential_id`, as VictoriaMetrics' `-opentelemetry.usePrometheusNaming` has it), so either setting works.
 
 Each endpoint model with a price has `sloppod.endpoint.price`, in dollars per token, by `sloppod.model` (the model's id, `endpoint:<location>:<model>`, as sessions' telemetry has it) and `type` (`input`, `output`, `cacheRead`, `cacheCreation`, as Claude Code's `claude_code.token.usage` labels them), so a query multiplies one by the other.
-It's what the endpoint publishes (LiteLLM's model info), read every 5 minutes with the key of a session on the model, with the input price for a cache price the model doesn't have; a model with no input or output price has none.
+It's what the endpoint publishes (LiteLLM's model info), read every 5 minutes with the key of a session on the model, and when a session is placed on a model with no price yet or its key is released, with the input price for a cache price the model doesn't have; a model with no input or output price has none.
 
 What the runtime keeps of sessions has gauges too, read again from the database every 5 minutes, so how much storage sessions hold, and why parked ones aren't archived (ADR 25), can be answered from the metrics store without its database.
 Each counts the sessions whose volume is still there (not archived, removed or purged), by `sloppod.session.phase` and `sloppod.session.hold`:
@@ -1036,6 +1036,7 @@ The Spend by work item panel counts each export once under its whole label, so a
 Work items' costs (ADR 37) don't depend on the labels: they count each linked session's whole spend, from before its link too, split evenly between the items it was ever linked to.
 Cost is Claude Code's own estimate at API prices, sessions on a subscription included; Codex reports none.
 Claude Code prices a model it doesn't know at Opus's rates, endpoint models too, so the dashboards count its cost for Claude models only (`sloppod.model!~"endpoint:.*"`), and price endpoint models from their tokens instead: `claude_code.token.usage` on an endpoint model times the runtime's `sloppod.endpoint.price` of that model and token type.
+Every panel takes the prices as kept now (`@ now()`), as work items' costs do, so a timeline adds up to its range's total, and tokens from before a model's first price are priced too.
 An endpoint model with no price is left out of the cost panels, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price; set the model's `input_cost_per_token` and `output_cost_per_token` in LiteLLM for it to be priced.
 Work items' costs (`docs/api.md`, "Work") are priced the same way; the idle-spend alert below still counts Claude models only.
 
