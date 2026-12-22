@@ -2098,7 +2098,7 @@ An image in a tool's output (the agent's own Read tool reading a screenshot, say
 ### Published files
 
 A shown file can be published at a public link, for people with no sloppod login ([ADR 34](adr/0034-reaching-what-a-session-serves.md), its 2026-12-21 notes).
-Each publication is the owner's decision on exactly the bytes that go out.
+Each publication is the owner's decision on exactly the bytes that go out: the approved snapshot is served as it is, except that an HTML page's relative preview URLs are made absolute under its link (below).
 
 The agent proposes one with `propose_publish {shown}`, the shown id of a file it showed, or shows and proposes at once with `show_user {path, publish: true}` (a port can't be published).
 `propose_publish {shown, site: true}` publishes a small site (ADR 34, its 2026-12-22 note): the shown file, its entry page, together with every regular file under its directory, recursively, without following symlinks and leaving out anything whose name starts with `.`.

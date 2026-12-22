@@ -50,8 +50,8 @@ pub fn absolute(html: &[u8], page: &Url) -> Option<Vec<u8>> {
             edits.push(edit);
         }
         i = end;
-        // A script's or style's text isn't markup: skip it whole.
-        for raw in [&b"script"[..], b"style"] {
+        // A script's, style's or title's text isn't markup: skip it whole.
+        for raw in [&b"script"[..], b"style", b"title", b"textarea"] {
             if name.eq_ignore_ascii_case(raw) {
                 let close = [b"</", raw].concat();
                 i = find_ignore_case(html, i, &close).unwrap_or(html.len());
@@ -201,7 +201,7 @@ fn decode(value: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let Some(end) = rest[..rest.len().min(12)].find(';') else {
+        let Some(end) = rest.bytes().take(12).position(|b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -313,6 +313,27 @@ mod tests {
         assert_eq!(
             out,
             r#"<meta property="og:image" content="https://pub.example/public/tok/docs/a.png?x=1&amp;y=%222">"#
+        );
+    }
+
+    #[test]
+    fn an_ampersand_before_multibyte_text_is_kept() {
+        let out = rewrite(r#"<meta property="og:image" content="a.png?q=&ééééééé">"#);
+        assert!(
+            out.contains("/public/tok/docs/a.png?q=&amp;%C3%A9"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_title_s_text_is_not_markup() {
+        let out = rewrite(
+            r#"<head><title>Using <body> and <meta property="og:image" content="x.png"></title><meta property="og:image" content="p.png"></head>"#,
+        );
+        assert!(out.contains(r#"content="x.png""#), "{out}");
+        assert!(
+            out.contains(r#"content="https://pub.example/public/tok/docs/p.png""#),
+            "{out}"
         );
     }
 }

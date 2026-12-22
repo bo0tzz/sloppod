@@ -1363,3 +1363,30 @@ async fn a_page_s_preview_image_is_at_an_absolute_url_under_its_link(pool: PgPoo
         .unwrap();
     assert_eq!(&frozen[..], &page[..]);
 }
+
+/// Preview URLs point at the scheme and host the gateway says the request was made on.
+#[test]
+fn the_request_root_is_its_forwarded_scheme_and_host() {
+    let uri: Uri = "/public/t/index.html".parse().unwrap();
+    let headers = |pairs: &[(&'static str, &str)]| {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(*k, HeaderValue::from_str(v).unwrap());
+        }
+        h
+    };
+    let root = |pairs| request_root(&headers(pairs), &uri);
+    assert_eq!(
+        root(&[("host", "Pub.Example:8443"), ("x-forwarded-proto", "https")]).as_deref(),
+        Some("https://pub.example:8443")
+    );
+    assert_eq!(
+        root(&[("host", "pub.example")]).as_deref(),
+        Some("http://pub.example")
+    );
+    assert_eq!(
+        root(&[("host", "pub.example"), ("x-forwarded-proto", "javascript")]).as_deref(),
+        Some("http://pub.example")
+    );
+    assert_eq!(root(&[("host", "a@b")]), None);
+}
