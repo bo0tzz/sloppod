@@ -566,6 +566,12 @@ async fn tools(state: &AppState, row: &db::SessionRow) -> Vec<Value> {
     if crate::secrets::offered(&row.context()) {
         tools.extend(crate::secrets::tools(&state.sealers));
     }
+    // Where session pods are resized (ADR 39).
+    if row.kind == SessionKind::Work
+        && sloppod_lifecycle::resize::resized(&state.config, row.kind).is_some()
+    {
+        tools.push(crate::moves::tool());
+    }
     // Only the session an autopilot run started to write its digest (#137).
     if row.kind == SessionKind::Work
         && matches!(
@@ -728,7 +734,10 @@ pub(crate) fn tool_texts(proposals: &ProposalKinds) -> Vec<String> {
                 })
         })
         .map(|tool| tool.to_string())
-        .chain([crate::autopilot::digest::tool().to_string()])
+        .chain([
+            crate::autopilot::digest::tool().to_string(),
+            crate::moves::tool().to_string(),
+        ])
         .chain(
             crate::secrets::tools(&crate::secrets::Sealers::builtin())
                 .iter()
@@ -741,7 +750,7 @@ pub(crate) fn tool_texts(proposals: &ProposalKinds) -> Vec<String> {
 }
 
 /// Every tool a work session with every grant gets at most: with an endpoint model, search that matches related
-/// wording, the secret tools and an autopilot run's digest. Its size is budgeted (#447).
+/// wording, the secret tools, `request_memory` and an autopilot run's digest. Its size is budgeted (#447).
 #[cfg(test)]
 pub(crate) fn full_tools(proposals: &ProposalKinds) -> Vec<Value> {
     let (kind, context) = crate::texts::sample_sessions().swap_remove(0);
@@ -754,6 +763,7 @@ pub(crate) fn full_tools(proposals: &ProposalKinds) -> Vec<Value> {
         true,
     );
     tools.extend(crate::secrets::tools(&crate::secrets::Sealers::builtin()));
+    tools.push(crate::moves::tool());
     tools.push(crate::autopilot::digest::tool());
     tools
 }
@@ -1019,6 +1029,7 @@ async fn run(
         crate::secrets::REQUEST => crate::secrets::request(state, row, &arguments).await,
         crate::secrets::WITHDRAW => crate::secrets::withdraw(state, session, &arguments).await,
         NAME_SESSION => name_session(state, session, &arguments).await,
+        crate::moves::REQUEST_MEMORY => crate::moves::request(state, row, &arguments).await,
         SET_STATUS => set_status(state, session, &arguments).await,
         FINISH_SESSION => finish_session(state, session, &arguments).await,
         crate::autopilot::digest::WRITE => {

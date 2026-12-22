@@ -59,7 +59,7 @@ use sloppod_db::{db, history, semantic, store};
 use sloppod_enforcer::{self as enforcer, tls};
 use sloppod_github as github;
 use sloppod_lifecycle::{
-    endpoint, inference, lifecycle, link, litellm, room, sent_links, starting, storage,
+    endpoint, inference, lifecycle, link, litellm, moves, room, sent_links, starting, storage,
     subsessions, telemetry, transcripts,
 };
 use sloppod_observe::{config, events, traces};
@@ -582,6 +582,17 @@ async fn main() -> anyhow::Result<()> {
             loop {
                 every.tick().await;
                 room::say_why(&state).await;
+            }
+        });
+    }
+    {
+        // Often enough that a pod moving for memory goes soon after its agent ends its turn (ADR 39).
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(Duration::from_secs(10));
+            loop {
+                every.tick().await;
+                moves::sweep(&state).await;
             }
         });
     }
