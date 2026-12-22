@@ -4208,6 +4208,14 @@ async function handleCredentials(req, res, parts) {
       if (inspected.error) return json(res, 400, { error: inspected.error });
       config = inspected.config;
     }
+    // A ChatGPT login's account is read from its auth.json, as the runtime does (other tests' secrets aren't one).
+    if (body.kind === 'chatgpt') {
+      try {
+        config = { account_id: JSON.parse(body.secret).tokens.account_id };
+      } catch {
+        config = {};
+      }
+    }
     const added = addCredential({ kind: body.kind, name: body.name.trim(), config });
     if (body.kind === 'github-user') tokenSecrets.set(added.id, body.secret.trim());
     return json(res, 201, added);
@@ -4227,11 +4235,21 @@ async function handleCredentials(req, res, parts) {
   }
   if (parts.length === 3 && parts[2] === 'secret' && method === 'PUT') {
     // A new secret in place, which mends a refusal (refused credentials).
-    if (credential.kind !== 'claude' && credential.kind !== 'chatgpt') {
-      return json(res, 400, { error: 'only a Claude account or a ChatGPT login is given a new secret in place; add another credential instead' });
-    }
+    if (credential.kind === 'oauth') return json(res, 400, { error: 'an oauth sign-in is renewed by signing in to its server again' });
     const body = await readBody(req);
     if (!String(body.secret ?? '').trim()) return json(res, 400, { error: 'a secret is required' });
+    if (credential.kind === 'chatgpt') {
+      let account;
+      try {
+        account = JSON.parse(body.secret).tokens.account_id;
+      } catch {
+        return json(res, 400, { error: 'paste the whole ~/.codex/auth.json from a `codex login` made just for sloppod' });
+      }
+      if (credential.config.account_id && account !== credential.config.account_id && !body.other_account) {
+        return json(res, 409, { error: `this login is for another ChatGPT account (${account}) than ${credential.name}'s (${credential.config.account_id})` });
+      }
+      credential.config = { ...credential.config, account_id: account };
+    }
     delete credential.rejected;
     return json(res, 200, credential);
   }

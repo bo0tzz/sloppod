@@ -10426,12 +10426,12 @@ test('a credential its provider refused needs the owner on the dashboard, and re
     await expect(refused).toContainText('refused-account');
     await expect(refused).toContainText('401 Unauthorized');
     await refused.getByRole('link').click();
-    await expect(page).toHaveURL(new RegExp(`/settings#credential-${added.id}$`));
+    // Straight to signing in again: the row, with its form open.
+    await expect(page).toHaveURL(new RegExp(`/settings\\?replace=${added.id}#credential-${added.id}$`));
     const row = page.locator(`#credential-${added.id}`);
     await expect(row).toBeInViewport();
     await expect(row.getByTestId('rejected-badge')).toBeVisible();
     await expect(row.getByTestId('credential-rejected')).toContainText('Refused by its provider');
-    await row.getByRole('button', { name: 'Replace token' }).click();
     const form = row.getByTestId('replace-secret-form');
     await form.locator('input').fill('new-token');
     await form.getByRole('button', { name: 'Save' }).click();
@@ -10461,4 +10461,43 @@ test('a site proposed for publishing is reviewed whole: its page framed with its
   await expect(files).toHaveCount(2);
   await expect(files.nth(0)).toContainText('index.html');
   await expect(files.nth(1)).toContainText('style.css');
+});
+
+test('any credential takes a new secret in place, and a ChatGPT login for another account only once the owner confirms', async ({ page }) => {
+  const auth = (account: string) => JSON.stringify({ tokens: { access_token: 'a', refresh_token: 'r', account_id: account } });
+  const login: { id: string } = await (
+    await page.request.post('/api/v1/credentials', {
+      data: { kind: 'chatgpt', name: 'reviews', config: {}, secret: auth('acct-1') },
+    })
+  ).json();
+  const key: { id: string } = await (
+    await page.request.post('/api/v1/credentials', { data: { kind: 'memini', name: 'mem', config: { url: 'https://memini.example' }, secret: 'k1' } })
+  ).json();
+  try {
+    await page.goto('/settings');
+    const memini = page.locator(`#credential-${key.id}`);
+    await memini.getByRole('button', { name: /^Replace / }).click();
+    await memini.getByTestId('replace-secret-form').locator('input').fill('k2');
+    await memini.getByTestId('replace-secret-form').getByRole('button', { name: 'Save' }).click();
+    await expect(memini.getByTestId('replace-secret-form')).toBeHidden();
+
+    const row = page.locator(`#credential-${login.id}`);
+    await row.getByRole('button', { name: /^Replace / }).click();
+    const form = row.getByTestId('replace-secret-form');
+    await form.locator('textarea').fill(auth('acct-2'));
+    await form.getByRole('button', { name: 'Save' }).click();
+    const confirm = form.getByTestId('replace-other-account');
+    await expect(confirm).toContainText('another ChatGPT account (acct-2)');
+    // Confirming is for the login it was about: another one pasted since isn't offered it.
+    await form.locator('textarea').fill(auth('acct-3'));
+    await expect(confirm).toBeHidden();
+    await form.locator('textarea').fill(auth('acct-2'));
+    await confirm.getByRole('button', { name: 'Replace it anyway' }).click();
+    await expect(form).toBeHidden();
+    const stored: { config: { account_id: string } }[] = await (await page.request.get('/api/v1/credentials')).json();
+    expect(stored.some((c) => c.config.account_id === 'acct-2')).toBe(true);
+  } finally {
+    await page.request.delete(`/api/v1/credentials/${login.id}`);
+    await page.request.delete(`/api/v1/credentials/${key.id}`);
+  }
 });
