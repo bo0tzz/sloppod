@@ -3394,6 +3394,8 @@ mod local_tools_tests {
             let output = std::process::Command::new("mise")
                 .args(["install", "--dry-run"])
                 .envs(local_install_env(&env, &enabled))
+                // A dry run says what it would install only in the progress output that quiet hides.
+                .env("MISE_QUIET", "0")
                 .current_dir(&repo)
                 .stdin(Stdio::null())
                 .output()
