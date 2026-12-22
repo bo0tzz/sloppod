@@ -314,6 +314,10 @@ const OUTWARD: &str = "\n# Acting outside the pod\n\
     squashed) and tells you what moved. Don't withdraw and propose it again for that. Once open, a pull request onto \
     another branch doesn't merge by itself until that branch has merged and it's on the default branch, so changes \
     that build on each other go through `propose_stack`.\n\
+    - A proposal waiting for a decision is what the user will act on, so keep it true. When later work changes what \
+    it says (a new approach, a proposal that replaces it, the change landing another way, the plan dropped), \
+    withdraw it (`withdraw_proposal`, with a reason) or update it in the same turn. More commits pushed to a \
+    proposed branch need neither: the proposal follows its branch.\n\
     - For write access to another repository, call `request_repository`.\n\
     - For a capability this session lacks, call `request_grant`; `list_grants` lists what you can ask for. A host \
     that doesn't resolve is blocked, e.g. a package registry while you lack `packages`: ask for the capability that \
@@ -437,8 +441,8 @@ fn short_sessions(context: &AgentContext, memory: bool) -> String {
     if matches!(session.role, SessionRole::Work) {
         // Settling (#509) and `finish_session` are a work session's; a sub-session parks after its report.
         text.push_str(
-            "- Once the batch is done and written down, call `finish_session` with a line on what was done and what, if \
-             anything, needs the user, whether or not it opened pull requests. The session is then parked as done by itself once those have merged or \
+            "- Once the batch is done and written down, and each of your proposals still waiting for a decision still \
+             stands, call `finish_session` with a line on what was done and what, if anything, needs the user, whether or not it opened pull requests. The session is then parked as done by itself once those have merged or \
              closed and nothing waits on the user. Anything that reaches you meanwhile takes that back; a message \
              wakes a parked session.\n\
              - A session whose work is an answer (a question, a discussion) is done once you've answered, with \

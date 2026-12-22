@@ -611,7 +611,7 @@ pub(crate) fn listed(
     }));
     tools.push(json!({
         "name": "withdraw_proposal",
-        "description": "Withdraw a proposal of yours that hasn't been decided yet, e.g. one that's wrong or that you've replaced. Nothing it proposed is carried out, and it's no longer shown to the reviewer.",
+        "description": "Withdraw a proposal of yours that hasn't been decided yet, as soon as later work makes it stale: it's wrong, you took another approach or proposed a replacement, the change landed another way, or you dropped the plan. Not for more commits on a proposed branch, which the proposal follows. Nothing it proposed is carried out, and it's no longer shown to the reviewer.",
         "inputSchema": {
             "type": "object",
             "properties": {

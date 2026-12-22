@@ -187,7 +187,8 @@ pub async fn park_idle(state: &AppState) {
 /// agent's commands are running, and not for the turn that answers an earlier notice. The supervisor reports its
 /// commands every [`COMMANDS_EVERY`], so the check waits for one report after the turn ends: a command started in
 /// the turn's last seconds is running though the last report didn't have it yet (#429). It's skipped while work goes
-/// on elsewhere for the session (`InFlight::busy`), and otherwise the judgement is given what's in flight.
+/// on elsewhere for the session (`InFlight::busy`), and otherwise the judgement is given what's in flight. A turn
+/// that sends no notice may still remind the agent of its undecided proposals ([`remind_of_proposals`]).
 pub async fn check_turn_end(state: &AppState, id: Uuid) {
     let Ok(Some(session)) = db::get_session(&state.db, id).await else {
         return;
@@ -219,37 +220,45 @@ pub async fn check_turn_end(state: &AppState, id: Uuid) {
     {
         return;
     }
-    let in_flight = InFlight::of(state, &session).await;
+    if !judge_turn(state, &session, checked).await {
+        remind_of_proposals(state, &session, checked).await;
+    }
+}
+
+/// The judgement of a turn that ended with nothing running, and its notice if it fails; whether a notice went out.
+async fn judge_turn(state: &AppState, session: &db::SessionRow, checked: u64) -> bool {
+    let id = session.id;
+    let in_flight = InFlight::of(state, session).await;
     if in_flight.busy() {
-        return;
+        return false;
     }
     let Some(turn) = last_turn(state, id).await else {
-        return;
+        return false;
     };
-    let task = unreported_task(state, &session).await;
+    let task = unreported_task(state, session).await;
     let prompt = match (&task, &turn.asked, turn.shown.last()) {
         (Some(task), _, Some(message)) => sub_session_turn_end_prompt(task, message, &in_flight),
         (None, Some(asked), _) => {
             asked_turn_end_prompt(asked, &turn.shown, &turn.highlights, &in_flight)
         }
         (None, None, Some(message)) => turn_end_prompt(message, &in_flight),
-        (_, _, None) => return,
+        (_, _, None) => return false,
     };
     let judged = |ok, nudged| events::judged(ok, nudged, task.is_some());
     let Ok(verdict) = judge(state, &session.owner, "turn-end", MODEL, &prompt).await else {
         state.events.emit(id, judged(None, false));
-        return;
+        return false;
     };
     if verdict["ok"] != false {
         state.events.emit(id, judged(Some(true), false));
-        return;
+        return false;
     }
     let Some(reason) = notice(&verdict) else {
         // Not the reason itself: it quotes the session, which the runtime's logs don't keep.
         let chars = verdict["reason"].as_str().map(|r| r.chars().count());
         tracing::warn!(session = %id, ?chars, "turn-end judgement failed: its reason isn't a sentence to the agent");
         state.events.emit(id, judged(None, false));
-        return;
+        return false;
     };
     // Marked first, so the notice's own turn can't end unmarked; unmarked if the session moved on and it isn't sent.
     state.inference.nudged.lock().unwrap().insert(id);
@@ -261,6 +270,115 @@ pub async fn check_turn_end(state: &AppState, id: Uuid) {
         state.inference.nudged.lock().unwrap().remove(&id);
     }
     state.events.emit(id, judged(Some(false), sent));
+    sent
+}
+
+/// Reminds the agent to check that its proposals still waiting for a decision (pending, or with changes requested)
+/// still stand, when the turn that just ended did work that may have made them stale: it pushed to a branch of its
+/// own, or made another proposal. Only proposals made before the turn began count, and each is reminded of once, so a
+/// session that keeps working isn't told again for the same ones. No model call: what the turn did is in the database.
+async fn remind_of_proposals(state: &AppState, session: &db::SessionRow, checked: u64) {
+    let Ok(proposals) = db::list_proposals(&state.db, &session.owner, Some(session.id), None).await
+    else {
+        return;
+    };
+    let undecided: Vec<&db::ProposalRow> = proposals
+        .iter()
+        .filter(|p| matches!(p.status, ProposalStatus::Pending | ProposalStatus::ChangesRequested))
+        .collect();
+    if undecided.is_empty() {
+        state.inference.reminded.lock().unwrap().remove(&session.id);
+        return;
+    }
+    let Ok(events) = state.hub.events_before(session.id, i64::MAX, 500).await else {
+        return;
+    };
+    let Some(began) = turn_began(&events) else {
+        return;
+    };
+    let due: Vec<&db::ProposalRow> = {
+        let mut reminded = state.inference.reminded.lock().unwrap();
+        let reminded = reminded.entry(session.id).or_default();
+        reminded.retain(|id| undecided.iter().any(|p| p.id == *id));
+        undecided
+            .iter()
+            .filter(|p| p.created_at < began && !reminded.contains(&p.id))
+            .copied()
+            .collect()
+    };
+    if due.is_empty() {
+        return;
+    }
+    let because = if proposals.iter().any(|p| p.created_at >= began) {
+        "proposed"
+    } else {
+        let branch = sloppod_github::names::session_branch(session.id);
+        match sloppod_db::pushes::session_pushed_since(&state.db, session.id, &branch, began).await
+        {
+            Ok(true) => "pushed",
+            _ => return,
+        }
+    };
+    let listed: Vec<(String, Uuid)> = due
+        .iter()
+        .map(|p| {
+            let about = state.proposals.get(&p.kind).map_or_else(
+                || p.kind.clone(),
+                |kind| kind.summary(&p.payload),
+            );
+            (about, p.id)
+        })
+        .collect();
+    let sent = state
+        .hub
+        .notify_when_idle(session.id, Some(checked), proposals_notice(because, &listed))
+        .await;
+    if sent {
+        let mut reminded = state.inference.reminded.lock().unwrap();
+        reminded
+            .entry(session.id)
+            .or_default()
+            .extend(due.iter().map(|p| p.id));
+        state
+            .events
+            .emit(session.id, events::proposals_reminded(because, due.len()));
+    }
+}
+
+/// When the session's last turn began, from its log, oldest first: the first of the run of messages that started it,
+/// the user's or the runtime's notices. A message steered into a running turn doesn't start one.
+fn turn_began(events: &[(i64, chrono::DateTime<chrono::Utc>, Value)]) -> Option<chrono::DateTime<chrono::Utc>> {
+    let user = |u: &Value| u["sessionUpdate"] == "user_message_chunk";
+    let last = events
+        .iter()
+        .rposition(|(_, _, u)| user(u) && u["_meta"]["sloppod"]["steering"] != true)?;
+    let first = events[..last]
+        .iter()
+        .rposition(|(_, _, u)| !user(u))
+        .map_or(0, |i| i + 1);
+    Some(events[first].1)
+}
+
+/// What a session is told to check its undecided proposals: why (`because`, as [`remind_of_proposals`] names it), and
+/// each proposal, what it is and its id.
+pub fn proposals_notice(because: &str, proposals: &[(String, Uuid)]) -> String {
+    let did = if because == "proposed" {
+        "made another proposal"
+    } else {
+        "pushed commits"
+    };
+    let listed: Vec<String> = proposals
+        .iter()
+        .map(|(about, id)| format!("- {about} (`{id}`)"))
+        .collect();
+    format!(
+        "sloppod: this turn {did} while these proposals of yours wait for a decision:\n{}\n\
+         Check that each still says what you'd do now. If later work changed that (another approach, a proposal \
+         that replaces it, the change landing another way, the plan dropped), withdraw it with `withdraw_proposal` \
+         and a reason, or update it. Commits pushed to a proposal's branch are followed by it and need neither. If \
+         each still stands, leave them as they are.",
+        listed.join("\n")
+    )
 }
 
 /// The longest `reason` taken for the one sentence to the agent the prompts ask for. Haiku's own run to about 450
@@ -708,6 +826,7 @@ pub fn judge_texts() -> Vec<String> {
         ));
         texts.push(sub_session_turn_end_prompt("task", "message", &in_flight));
     }
+    texts.push(proposals_notice("pushed", &[("proposal".into(), Uuid::nil())]));
     texts
 }
 
@@ -897,6 +1016,44 @@ mod tests {
         assert_eq!(answer((3, false), (4, false), Some(1)), None);
         // No report on the commands.
         assert_eq!(answer((3, false), (3, false), None), None);
+    }
+
+    #[test]
+    fn a_turn_begins_with_the_messages_that_started_it_notices_included() {
+        let at = |s: i64| chrono::DateTime::from_timestamp(s, 0).unwrap();
+        let user = json!({"sessionUpdate": "user_message_chunk"});
+        let notice = json!({"sessionUpdate": "user_message_chunk", "_meta": {"sloppod": {"notice": true}}});
+        let steered = json!({"sessionUpdate": "user_message_chunk", "_meta": {"sloppod": {"steering": true}}});
+        let agent = json!({"sessionUpdate": "agent_message_chunk"});
+        let events = |updates: Vec<Value>| -> Vec<(i64, chrono::DateTime<chrono::Utc>, Value)> {
+            updates
+                .into_iter()
+                .enumerate()
+                .map(|(i, u)| (i as i64, at(i as i64), u))
+                .collect()
+        };
+        assert_eq!(turn_began(&events(vec![agent.clone()])), None);
+        assert_eq!(
+            turn_began(&events(vec![user.clone(), agent.clone(), notice.clone(), agent.clone()])),
+            Some(at(2)),
+            "a notice starts a turn"
+        );
+        assert_eq!(
+            turn_began(&events(vec![agent.clone(), user.clone(), user.clone(), agent.clone(), steered, agent])),
+            Some(at(1)),
+            "a steered message doesn't, and the run of messages that did begins it"
+        );
+    }
+
+    #[test]
+    fn the_proposals_notice_names_each_and_leaves_pushes_to_a_proposed_branch_alone() {
+        let id = Uuid::nil();
+        let text = proposals_notice("pushed", &[("pull request \"Fix it\" on o/r".into(), id)]);
+        assert!(text.starts_with("sloppod: this turn pushed commits"));
+        assert!(text.contains(&format!("- pull request \"Fix it\" on o/r (`{id}`)")));
+        assert!(text.contains("`withdraw_proposal`"));
+        assert!(text.contains("followed by it"));
+        assert!(proposals_notice("proposed", &[]).contains("made another proposal"));
     }
 
     #[test]

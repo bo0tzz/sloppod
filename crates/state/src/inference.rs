@@ -15,6 +15,8 @@ pub struct Inference {
     last_used: StdMutex<HashMap<Uuid, Instant>>,
     /// Sessions sent a turn-end notice: the next turn that ends there is the answer to it, and isn't checked.
     pub nudged: StdMutex<HashSet<Uuid>>,
+    /// Each session's undecided proposals it was reminded to check still stand: each is reminded of once.
+    pub reminded: StdMutex<HashMap<Uuid, HashSet<Uuid>>>,
 }
 
 impl Inference {
