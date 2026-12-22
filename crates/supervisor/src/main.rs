@@ -105,8 +105,8 @@ impl Sink {
 }
 
 /// Reports the pod's memory (ADR 39) from the cgroup at `cgroup` on the link, from when the runtime's launch or attach
-/// is accepted, so a pod being prepared (cloning, installing tools, waiting to try again) is reported too and can be
-/// grown meanwhile. Ends when a send fails, or once dropped.
+/// is accepted, so a pod being prepared (cloning, installing tools, waiting to try again) is reported too. Ends when a
+/// send fails, or once dropped.
 struct MemoryReports(tokio::task::JoinHandle<()>);
 
 impl MemoryReports {
