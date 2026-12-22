@@ -1933,6 +1933,7 @@ mod tests {
             _ => unreachable!(),
         };
         let observation = crate::quota::Observation {
+            banked: None,
             observed_at: Utc::now(),
             limited: true,
             resets_at: Some(Utc::now() + chrono::Duration::hours(1)),
@@ -1982,6 +1983,7 @@ mod tests {
         };
         let limit = async |id: Uuid, minutes: i64| {
             let observation = crate::quota::Observation {
+                banked: None,
                 observed_at: Utc::now(),
                 limited: true,
                 resets_at: Some(Utc::now() + chrono::Duration::minutes(minutes)),
@@ -1997,6 +1999,7 @@ mod tests {
         assert_eq!(used().await, "Work");
         // A limit whose reset has passed is over, and the first account is used again.
         let over = crate::quota::Observation {
+            banked: None,
             observed_at: Utc::now(),
             limited: true,
             resets_at: Some(Utc::now() - chrono::Duration::minutes(1)),
@@ -2035,6 +2038,7 @@ mod tests {
             _ => unreachable!(),
         };
         let reported = |minutes_ago: i64| crate::quota::Observation {
+            banked: None,
             observed_at: Utc::now() - chrono::Duration::minutes(minutes_ago),
             limited: true,
             resets_at: None,

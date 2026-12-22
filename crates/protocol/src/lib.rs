@@ -903,6 +903,37 @@ pub mod api {
         pub resets_at: Option<String>,
         pub windows: Vec<QuotaWindow>,
         pub observed_at: String,
+        /// The resets of its limits it holds to use when it chooses; `None` when it holds none, as far as is known.
+        #[serde(default)]
+        pub banked_resets: Option<BankedResets>,
+    }
+
+    /// Resets of an account's limits that it holds, to use when it chooses: a ChatGPT login's reset credits.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct BankedResets {
+        /// How many it holds. `resets` lists them where the provider said, so it may be shorter.
+        pub count: u32,
+        pub resets: Vec<BankedReset>,
+        /// When they were last read: listed, or only counted where they weren't listed.
+        pub observed_at: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct BankedReset {
+        pub id: String,
+        /// The provider's kind of reset, e.g. ChatGPT's `codex_rate_limits`.
+        pub kind: String,
+        /// What the provider calls it, e.g. "Full reset (Weekly + 5 hr)".
+        pub label: Option<String>,
+        /// How many uses it holds.
+        pub count: u32,
+        pub expires_at: Option<String>,
+        /// The windows it refills, where known.
+        pub clears: Option<Vec<String>>,
+        /// Whether it can be used now, where the provider says.
+        pub usable_now: Option<bool>,
+        /// Whether it can be used only once a limit is reached, where the provider says.
+        pub use_requires_limit: Option<bool>,
     }
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

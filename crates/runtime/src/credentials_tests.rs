@@ -54,6 +54,7 @@ async fn a_limit_is_kept_against_the_account_that_was_used(db: PgPool) {
     // Work's report that it's limited comes before the turn fails: the account chosen now moves on, but the
     // failure is still Work's.
     let rejected = crate::quota::Observation {
+        banked: None,
         observed_at: Utc::now(),
         limited: true,
         resets_at: Some(Utc::now() + chrono::Duration::hours(1)),
@@ -124,6 +125,7 @@ async fn a_wait_ends_when_a_limit_with_no_known_reset_is_tried_again(db: PgPool)
     let now = Utc::now();
     // Work said it's limited 20 minutes ago, without a reset; Personal is limited for five hours.
     let unknown = crate::quota::Observation {
+        banked: None,
         observed_at: now - chrono::Duration::minutes(20),
         limited: true,
         resets_at: None,
@@ -131,6 +133,7 @@ async fn a_wait_ends_when_a_limit_with_no_known_reset_is_tried_again(db: PgPool)
     };
     crate::quota::store(&db, work.id, &unknown).await.unwrap();
     let known = crate::quota::Observation {
+        banked: None,
         observed_at: now,
         limited: true,
         resets_at: Some(now + chrono::Duration::hours(5)),

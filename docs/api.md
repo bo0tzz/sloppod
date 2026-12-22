@@ -614,6 +614,7 @@ type Quota = {
   resets_at: string | null;
   windows: QuotaWindow[];
   observed_at: string;     // when the last report came
+  banked_resets: BankedResets | null;  // the resets of its limits it holds (below); null when it holds none
 };
 
 type QuotaWindow = {
@@ -626,6 +627,33 @@ type QuotaWindow = {
   runs_out_at: string | null;  // when that pace runs it out, if before its reset
 };
 ```
+
+```ts
+type BankedResets = {
+  count: number;           // how many it holds
+  resets: BankedReset[];   // those the provider listed: may be fewer than count, or none
+  observed_at: string;     // when they were last read: listed, or only counted where they weren't listed
+};
+
+type BankedReset = {
+  id: string;
+  kind: string;            // the provider's kind of reset, e.g. "codex_rate_limits"
+  label: string | null;    // what the provider calls it, e.g. "Full reset (Weekly + 5 hr)"
+  count: number;           // how many uses it holds
+  expires_at: string | null;
+  clears: string[] | null; // the windows it refills, where known
+  usable_now: boolean | null;          // where the provider says
+  use_requires_limit: boolean | null;  // whether it can be used only once a limit is reached, where the provider says
+};
+```
+
+**Banked resets**: an account may hold resets of its limits, to use when it chooses: a ChatGPT login's reset credits.
+ChatGPT's usage report counts them (`rate_limit_reset_credits.available_count`), and only when it counts some does the runtime list them (`/wham/rate-limit-reset-credits`, as the Codex CLI does), keeping that list for an hour from when it was read while the count stays the same.
+A list whose own count differs from the usage report's (a reset granted or used between the two reads) is left out until the next read.
+A `codex_rate_limits` reset refills every window of the login.
+Neither is documented, so a report without the count, or with one this doesn't recognise, counts none, and a list that can't be read or isn't as expected leaves `resets` empty; neither changes the limits themselves.
+A reset whose `expires_at` has passed is dropped, and the count with it.
+The web UI shows "N resets · first expires <date>" with the account's limits, in the sidebar, on the home page and in Settings.
 
 **Spend** ([#461](https://github.com/bo0tzz/sloppod/issues/461)): what sessions on endpoint models have spent, as the endpoints say.
 An endpoint like LiteLLM prices every call and keeps each key's spend and budget, which the key itself reads (`GET /key/info`), so the runtime reads it every five minutes, for each key a session not stopped or purged uses, the way it reads a ChatGPT login's limits, and once more before a key goes (the session stops or is purged, or moves off the endpoint), and keeps each key's latest.

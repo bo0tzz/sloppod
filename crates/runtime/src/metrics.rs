@@ -818,6 +818,7 @@ pub(crate) mod tests {
         .unwrap();
         let resets_at = Utc::now() + Duration::hours(3);
         let report = Observation {
+            banked: None,
             observed_at: Utc::now(),
             limited: false,
             resets_at: None,

@@ -23,6 +23,68 @@ pub struct Observation {
     pub resets_at: Option<DateTime<Utc>>,
     /// The windows it reports; others keep what was last reported of them.
     pub windows: BTreeMap<String, Window>,
+    /// The resets of its limits the credential holds, if the report says; otherwise they stay as they were.
+    pub banked: Option<Banked>,
+}
+
+/// Resets of its limits a credential holds, to use when it chooses.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Banked {
+    /// How many it holds; `resets` lists them where the provider said, so it may be shorter.
+    pub count: u32,
+    pub resets: Vec<BankedReset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BankedReset {
+    pub id: String,
+    pub kind: String,
+    pub label: Option<String>,
+    pub count: u32,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub clears: Option<Vec<String>>,
+    pub usable_now: Option<bool>,
+    pub use_requires_limit: Option<bool>,
+}
+
+/// Banked resets as kept, with when they were read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct KeptBanked {
+    #[serde(flatten)]
+    banked: Banked,
+    observed_at: DateTime<Utc>,
+}
+
+impl KeptBanked {
+    /// As they stand at `now`: those that have expired are gone. `None` once none are left.
+    fn at(self, now: DateTime<Utc>) -> Option<sloppod_protocol::api::BankedResets> {
+        let (expired, resets): (Vec<_>, Vec<_>) = self
+            .banked
+            .resets
+            .into_iter()
+            .partition(|reset| reset.expires_at.is_some_and(|at| at <= now));
+        let count = self
+            .banked
+            .count
+            .saturating_sub(expired.iter().map(|reset| reset.count).sum());
+        (count > 0).then(|| sloppod_protocol::api::BankedResets {
+            count,
+            resets: resets
+                .into_iter()
+                .map(|r| sloppod_protocol::api::BankedReset {
+                    id: r.id,
+                    kind: r.kind,
+                    label: r.label,
+                    count: r.count,
+                    expires_at: r.expires_at.map(|at| at.to_rfc3339()),
+                    clears: r.clears,
+                    usable_now: r.usable_now,
+                    use_requires_limit: r.use_requires_limit,
+                })
+                .collect(),
+            observed_at: self.observed_at.to_rfc3339(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -197,6 +259,7 @@ pub fn from_claude(info: &Value, observed_at: DateTime<Utc>) -> Option<Observati
     }
     let limited = status == QuotaStatus::Rejected;
     Some(Observation {
+        banked: None,
         observed_at,
         limited,
         resets_at: if limited {
@@ -270,11 +333,65 @@ pub fn from_codex(usage: &Value, now: DateTime<Utc>) -> Result<Option<Observatio
         .filter_map(|w| w.resets_at)
         .max();
     Ok(Some(Observation {
+        banked: Some(Banked {
+            count: codex_banked_count(usage),
+            resets: Vec::new(),
+        }),
         observed_at: now,
         limited,
         resets_at: resets_at.filter(|_| limited),
         windows,
     }))
+}
+
+/// How many resets of its limits ChatGPT's usage report says a login holds (`rate_limit_reset_credits`): none for a
+/// report without them or that says it in a way this doesn't recognise, as the report's limits stand either way.
+fn codex_banked_count(usage: &Value) -> u32 {
+    usage["rate_limit_reset_credits"]["available_count"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0)
+}
+
+/// ChatGPT's list of a login's resets (`/wham/rate-limit-reset-credits`): those it can use now. `windows` are the
+/// login's, which a `codex_rate_limits` reset refills all of. An error for a list this doesn't recognise.
+pub fn from_codex_resets(list: &Value, windows: &[String]) -> Result<Vec<BankedReset>, String> {
+    let credits = list["credits"]
+        .as_array()
+        .ok_or("the list has no `credits`")?;
+    let mut resets = Vec::new();
+    for credit in credits {
+        let (Some(id), Some(kind), Some(status)) = (
+            credit["id"].as_str(),
+            credit["reset_type"].as_str(),
+            credit["status"].as_str(),
+        ) else {
+            return Err("a credit has no `id`, `reset_type` or `status`".into());
+        };
+        if status != "available" {
+            continue;
+        }
+        let expires_at = match &credit["expires_at"] {
+            Value::Null => None,
+            Value::String(at) => Some(
+                DateTime::parse_from_rfc3339(at)
+                    .map_err(|e| format!("credit `{id}`'s `expires_at`: {e}"))?
+                    .to_utc(),
+            ),
+            _ => return Err(format!("credit `{id}`'s `expires_at` isn't a time")),
+        };
+        resets.push(BankedReset {
+            id: id.to_owned(),
+            kind: kind.to_owned(),
+            label: credit["title"].as_str().map(str::to_owned),
+            count: 1,
+            expires_at,
+            clears: (kind == "codex_rate_limits" && !windows.is_empty()).then(|| windows.to_vec()),
+            usable_now: None,
+            use_requires_limit: None,
+        });
+    }
+    Ok(resets)
 }
 
 /// What's kept of a credential's quota.
@@ -284,6 +401,7 @@ struct State {
     resets_at: Option<DateTime<Utc>>,
     windows: Json<BTreeMap<String, Kept>>,
     observed_at: DateTime<Utc>,
+    banked_resets: Option<Json<KeptBanked>>,
 }
 
 /// When a limit ends: at its reset, or, when nobody said when that is, [`PROBE_AFTER`] after it was reported, when
@@ -337,6 +455,17 @@ fn merge(mut state: State, observation: &Observation) -> (State, Vec<String>) {
             );
         }
     }
+    if let Some(banked) = &observation.banked
+        && state
+            .banked_resets
+            .as_ref()
+            .is_none_or(|kept| at >= kept.observed_at)
+    {
+        state.banked_resets = Some(Json(KeptBanked {
+            banked: banked.clone(),
+            observed_at: at,
+        }));
+    }
     (state, started_over)
 }
 
@@ -384,7 +513,7 @@ pub async fn store_under(
     .execute(&mut *tx)
     .await?;
     let current: State = sqlx::query_as(
-        "select limited, resets_at, windows, observed_at from credential_quotas where credential_id = $1 \
+        "select limited, resets_at, windows, observed_at, banked_resets from credential_quotas where credential_id = $1 \
          for update",
     )
     .bind(credential)
@@ -395,14 +524,15 @@ pub async fn store_under(
     let (state, started_over) = merge(current, observation);
     let is = state.limited_at(at);
     sqlx::query(
-        "update credential_quotas set limited = $2, resets_at = $3, windows = $4, observed_at = $5 \
-         where credential_id = $1",
+        "update credential_quotas set limited = $2, resets_at = $3, windows = $4, observed_at = $5, \
+         banked_resets = $6 where credential_id = $1",
     )
     .bind(credential)
     .bind(state.limited)
     .bind(state.resets_at)
     .bind(&state.windows)
     .bind(state.observed_at)
+    .bind(&state.banked_resets)
     .execute(&mut *tx)
     .await?;
     plan_resets(&mut tx, credential, &state).await?;
@@ -422,6 +552,7 @@ struct QuotaRow {
     resets_at: Option<DateTime<Utc>>,
     windows: Json<BTreeMap<String, Kept>>,
     observed_at: DateTime<Utc>,
+    banked_resets: Option<Json<KeptBanked>>,
 }
 
 impl QuotaRow {
@@ -484,12 +615,13 @@ impl QuotaRow {
                 })
                 .collect(),
             observed_at: self.observed_at.to_rfc3339(),
+            banked_resets: self.banked_resets.and_then(|Json(kept)| kept.at(now)),
         }
     }
 }
 
-const SELECT: &str = "select q.credential_id, c.kind, c.name, q.limited, q.resets_at, q.windows, q.observed_at \
-                      from credential_quotas q join credentials c on c.id = q.credential_id";
+const SELECT: &str = "select q.credential_id, c.kind, c.name, q.limited, q.resets_at, q.windows, q.observed_at, \
+                      q.banked_resets from credential_quotas q join credentials c on c.id = q.credential_id";
 
 /// The quotas of an owner's credentials that have had one reported, as they stand at `now`.
 pub async fn list(db: &PgPool, owner: &str, now: DateTime<Utc>) -> sqlx::Result<Vec<Quota>> {
@@ -695,6 +827,21 @@ pub async fn for_credential(
     Ok(row.map(|row| row.into_quota(now)))
 }
 
+/// The resets of its limits a credential's quota keeps, as last read, and when that was.
+pub async fn kept_banked(
+    db: &PgPool,
+    credential: Uuid,
+) -> sqlx::Result<Option<(Banked, DateTime<Utc>)>> {
+    let kept: Option<Option<Json<KeptBanked>>> =
+        sqlx::query_scalar("select banked_resets from credential_quotas where credential_id = $1")
+            .bind(credential)
+            .fetch_optional(db)
+            .await?;
+    Ok(kept
+        .flatten()
+        .map(|Json(kept)| (kept.banked, kept.observed_at)))
+}
+
 /// Whether a credential is at its usage limit now, as far as its quota says.
 pub async fn is_limited(db: &PgPool, credential: Uuid, now: DateTime<Utc>) -> sqlx::Result<bool> {
     Ok(for_credential(db, credential, now)
@@ -716,7 +863,7 @@ pub async fn mark_limited(db: &PgPool, credential: Uuid, now: DateTime<Utc>) -> 
     .execute(&mut *tx)
     .await?;
     let current: State = sqlx::query_as(
-        "select limited, resets_at, windows, observed_at from credential_quotas where credential_id = $1 \
+        "select limited, resets_at, windows, observed_at, banked_resets from credential_quotas where credential_id = $1 \
          for update",
     )
     .bind(credential)
@@ -743,7 +890,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::credentials::CLAUDE;
+    use crate::credentials::{CHATGPT, CLAUDE};
 
     fn at(s: &str) -> DateTime<Utc> {
         s.parse().unwrap()
@@ -862,6 +1009,7 @@ mod tests {
 
     fn observation(at_: &str, limited: bool, windows: &[(&str, f64)]) -> Observation {
         Observation {
+            banked: None,
             observed_at: at(at_),
             limited,
             resets_at: None,
@@ -884,6 +1032,7 @@ mod tests {
     #[test]
     fn an_older_report_never_replaces_a_newer_one() {
         let empty = State {
+            banked_resets: None,
             limited: false,
             resets_at: None,
             windows: Json(BTreeMap::new()),
@@ -907,6 +1056,7 @@ mod tests {
     #[test]
     fn a_quota_reads_as_of_now() {
         let row = || QuotaRow {
+            banked_resets: None,
             credential_id: Uuid::nil(),
             kind: CLAUDE.into(),
             name: "work".into(),
@@ -964,6 +1114,7 @@ mod tests {
 
     fn report(observed_at: DateTime<Utc>, window_resets: DateTime<Utc>) -> Observation {
         Observation {
+            banked: None,
             observed_at,
             limited: false,
             resets_at: None,
@@ -1232,6 +1383,7 @@ mod tests {
     }
     fn weekly(at_: &str, utilization: f64, resets: &str) -> Observation {
         Observation {
+            banked: None,
             observed_at: at(at_),
             limited: false,
             resets_at: None,
@@ -1253,6 +1405,7 @@ mod tests {
             resets_at: None,
             windows: Json(BTreeMap::new()),
             observed_at: DateTime::UNIX_EPOCH,
+            banked_resets: None,
         }
     }
 
@@ -1277,6 +1430,7 @@ mod tests {
         assert!(early.is_empty());
         assert_eq!(started_at(&state), Some(at("2026-12-10T14:00:00Z")));
         let quota = QuotaRow {
+            banked_resets: None,
             credential_id: Uuid::nil(),
             kind: CLAUDE.into(),
             name: "work".into(),
@@ -1380,6 +1534,7 @@ mod tests {
         report.windows.get_mut("seven_day").unwrap().status = QuotaStatus::Rejected;
         let (state, _) = merge(empty(), &report);
         let quota = QuotaRow {
+            banked_resets: None,
             credential_id: Uuid::nil(),
             kind: CLAUDE.into(),
             name: "work".into(),
@@ -1437,5 +1592,161 @@ mod tests {
             quota.windows[0].started_at.as_deref(),
             Some("2030-01-03T14:00:00+00:00")
         );
+    }
+
+    fn usage(resets: Value) -> Value {
+        let mut usage = json!({
+            "rate_limit": {
+                "allowed": true,
+                "limit_reached": false,
+                "primary_window": {"used_percent": 10.0, "limit_window_seconds": 18_000, "reset_after_seconds": 60},
+            },
+        });
+        if !resets.is_null() {
+            usage["rate_limit_reset_credits"] = resets;
+        }
+        usage
+    }
+
+    #[test]
+    fn chatgpt_counts_the_resets_a_login_holds_and_none_it_cant_read() {
+        let now = at("2026-12-22T12:00:00Z");
+        let counted = |resets: Value| {
+            let observation = from_codex(&usage(resets), now).unwrap().unwrap();
+            assert_eq!(observation.windows.len(), 1, "the limits stand either way");
+            observation.banked.unwrap().count
+        };
+        assert_eq!(counted(json!({"available_count": 2})), 2);
+        assert_eq!(counted(Value::Null), 0);
+        assert_eq!(counted(json!({"available_count": -1})), 0);
+        assert_eq!(counted(json!({"available_count": "2"})), 0);
+        assert_eq!(counted(json!([2])), 0);
+        assert_eq!(counted(json!({})), 0);
+    }
+
+    #[test]
+    fn chatgpt_lists_the_resets_it_can_use() {
+        let windows = ["five_hour".to_owned(), "seven_day".to_owned()];
+        let list = json!({
+            "credits": [
+                {"id": "credit-1", "reset_type": "codex_rate_limits", "status": "available",
+                 "granted_at": "2026-06-17T00:00:00Z", "expires_at": "2026-07-17T00:00:00Z",
+                 "title": "Full reset (Weekly + 5 hr)", "description": "Ready to redeem"},
+                {"id": "credit-2", "reset_type": "something_new", "status": "available",
+                 "granted_at": "2026-06-18T00:00:00Z", "expires_at": null},
+                {"id": "credit-3", "reset_type": "codex_rate_limits", "status": "redeemed",
+                 "granted_at": "2026-06-18T00:00:00Z"},
+            ],
+            "available_count": 2,
+        });
+        let resets = from_codex_resets(&list, &windows).unwrap();
+        assert_eq!(
+            resets,
+            [
+                BankedReset {
+                    id: "credit-1".into(),
+                    kind: "codex_rate_limits".into(),
+                    label: Some("Full reset (Weekly + 5 hr)".into()),
+                    count: 1,
+                    expires_at: Some(at("2026-07-17T00:00:00Z")),
+                    clears: Some(windows.to_vec()),
+                    usable_now: None,
+                    use_requires_limit: None,
+                },
+                BankedReset {
+                    id: "credit-2".into(),
+                    kind: "something_new".into(),
+                    label: None,
+                    count: 1,
+                    expires_at: None,
+                    clears: None,
+                    usable_now: None,
+                    use_requires_limit: None,
+                },
+            ]
+        );
+        for list in [
+            json!({}),
+            json!({"credits": {}}),
+            json!({"credits": [{"id": "c", "status": "available"}]}),
+            json!({"credits": [{"id": "c", "reset_type": "x", "status": "available", "expires_at": "soon"}]}),
+            json!({"credits": [{"id": "c", "reset_type": "x", "status": "available", "expires_at": 5}]}),
+        ] {
+            assert!(from_codex_resets(&list, &windows).is_err(), "{list}");
+        }
+    }
+
+    fn reset(id: &str, expires_at: Option<&str>) -> BankedReset {
+        BankedReset {
+            id: id.into(),
+            kind: "codex_rate_limits".into(),
+            label: None,
+            count: 1,
+            expires_at: expires_at.map(at),
+            clears: None,
+            usable_now: None,
+            use_requires_limit: None,
+        }
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn banked_resets_are_kept_until_a_report_says_otherwise_and_drop_as_they_expire(
+        db: PgPool,
+    ) {
+        let credential = sloppod_db::test_util::credential(&db, "dev", CHATGPT).await;
+        let reset_ = "2030-01-08T06:00:00Z";
+        let mut report = weekly("2030-01-03T13:00:00Z", 0.5, reset_);
+        report.banked = Some(Banked {
+            count: 3,
+            resets: vec![
+                reset("a", Some("2030-01-10T00:00:00Z")),
+                reset("b", Some("2030-01-05T00:00:00Z")),
+                reset("c", None),
+            ],
+        });
+        store(&db, credential, &report).await.unwrap();
+        // A report that doesn't say keeps them.
+        store(
+            &db,
+            credential,
+            &weekly("2030-01-03T14:00:00Z", 0.6, reset_),
+        )
+        .await
+        .unwrap();
+        let banked = |now: &str| {
+            let db = db.clone();
+            let now = at(now);
+            async move {
+                for_credential(&db, credential, now)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .banked_resets
+            }
+        };
+        let held = banked("2030-01-04T00:00:00Z").await.unwrap();
+        assert_eq!(held.count, 3);
+        assert_eq!(held.observed_at, "2030-01-03T13:00:00+00:00");
+        let after_one = banked("2030-01-06T00:00:00Z").await.unwrap();
+        assert_eq!(after_one.count, 2);
+        assert_eq!(
+            after_one
+                .resets
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "c"]
+        );
+        let (kept, at_) = kept_banked(&db, credential).await.unwrap().unwrap();
+        assert_eq!((kept.count, at_), (3, at("2030-01-03T13:00:00Z")));
+        // An older report changes nothing; a newer one that holds none clears them.
+        let mut older = weekly("2030-01-03T12:00:00Z", 0.4, reset_);
+        older.banked = Some(Banked::default());
+        store(&db, credential, &older).await.unwrap();
+        assert_eq!(banked("2030-01-04T00:00:00Z").await.unwrap().count, 3);
+        let mut none = weekly("2030-01-03T15:00:00Z", 0.7, reset_);
+        none.banked = Some(Banked::default());
+        store(&db, credential, &none).await.unwrap();
+        assert_eq!(banked("2030-01-04T00:00:00Z").await, None);
     }
 }

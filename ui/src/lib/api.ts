@@ -1137,6 +1137,28 @@ export type Quota = {
   resets_at: string | null;
   windows: QuotaWindow[];
   observed_at: string;
+  /** The resets of its limits it holds to use when it chooses; absent or `null` when it holds none. */
+  banked_resets?: BankedResets | null;
+};
+
+/** Resets of an account's limits it holds (a ChatGPT login's reset credits): `resets` lists them where the provider said. */
+export type BankedResets = {
+  count: number;
+  resets: BankedReset[];
+  observed_at: string;
+};
+
+export type BankedReset = {
+  id: string;
+  /** The provider's kind, e.g. `codex_rate_limits`. */
+  kind: string;
+  label: string | null;
+  count: number;
+  expires_at: string | null;
+  /** The windows it refills, where known. */
+  clears: string[] | null;
+  usable_now: boolean | null;
+  use_requires_limit: boolean | null;
 };
 
 /** What sessions on endpoint models have spent, as the endpoints last said (#461). */
