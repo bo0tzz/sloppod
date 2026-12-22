@@ -806,8 +806,11 @@ Kinds:
   A sub-session asks like any other session.
   The detail adds nothing.
   Edits: `{expires_at}`, a later time or `null` for none.
-  Approving grants it as asked, checked again (held meanwhile, it fails), as the user's grant from the grants list does: egress is applied again, an MCP server it brings reaches the agent through the in-place restart, and the agent is told the outcome with what it now has, woken for it if it parked meanwhile.
-  The grant it makes names the proposal (`params.proposal`), so carrying it out again after a restart finds it made rather than failing as held.
+  Approving grants it as asked, checked again, as the user's grant from the grants list does: egress is applied again, an MCP server it brings reaches the agent through the in-place restart, and the agent is told the outcome with what it now has, woken for it if it parked meanwhile.
+  Held by then (granted since it was asked for, e.g. by the user from the grants list, or a `work` grant at that level or higher), approving carries it out with nothing to do: it ends `executed`, its result's `message` says the session held it already and nothing changed, `grants_changed` is `false` (egress isn't applied again) and `wakes` is `true` (the agent is woken for the outcome if it parked, as for a grant), and nothing is granted twice.
+  A `kube` request at `cluster` scope still fails then, since what's held was checked against the namespaces as they are now, not those approved.
+  A raise (a `work` grant to a higher level, `force` on a held branch, another quota for a namespace) is not held, and goes ahead as below.
+  The grant it makes names the proposal (`params.proposal`), so carrying it out again after a restart finds it made and gives the result it would have, rather than saying it was held.
   A `work` grant held at a lower level is raised in place, taking the request's expiry.
   Its target is the capability's name, and a standing approval for this kind has to name one (`400` without), so none covers every capability.
   A `branch` request (ADR 2's 2026-12-09 note) names `{repo, branch}` or `{repo, pull}`, an open pull request whose head is on the repository itself, and `force` (default `false`); the repository has to be one the session can push to, the branch not one of its own, and its name letters, digits, `.`, `_` and `-` in parts separated by `/`, not under `refs/` (a full ref given for `branch` names its branch: `refs/heads/x` asks for `x`).
@@ -817,10 +820,10 @@ Kinds:
   A session holds one grant per branch.
   Where the session names its own branches (ADR 2's 2026-12-10 note), a branch under `sloppod/` is refused, as is one another session holds (unless it was deleted and purged: an archived one can be woken, so it still holds it), other than its parent or child (when asked for, and again when carried out, under a lock on the branch); a session on its session branch there is refused one such a session holds, too.
   There the runtime looks the branch up on GitHub: `params.exists` says whether it was there, and the description says "a new branch" or "a branch that exists already".
-  A raise keeps the `exists` of the grant it raises; one approved as new is looked up again when it's carried out, and fails if it was created meanwhile.
+  A raise keeps the `exists` of the grant it raises; one approved as new is looked up again when it's carried out, and fails if it was created meanwhile, unless the session holds it by then (above), which grants nothing.
   A branch granted as new is what `head` defaults to (below), but like any granted branch it's set to merge with `propose_merge`, not `auto_merge`, since the user can push to it on GitHub.
   A `host` request (#95) names `{host}`, checked as Hosts below says, and its payload adds `scope`: `session` as asked, or `owner`, which only the user's approval sets (edit `{scope}`).
-  With `session`, approving grants the session `host` like any other grant (one per host, so a host it holds already fails).
+  With `session`, approving grants the session `host` like any other grant (one per host, so for a host it holds already it changes nothing, as above).
   With `owner`, it adds the host to the user's hosts for all their sessions instead (no grant, no expiry: the edit clears `expires_at`), and the result has `owner_hosts_changed: true`, after which every acting session of the user's has its egress applied again.
   Refused when proposed, besides held: a host the user's sessions all reach already.
   A standing approval naming `host` approves requests as asked, for the session only.

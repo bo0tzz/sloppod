@@ -46,13 +46,25 @@ impl GrantRequest {
         self
     }
 
-    /// The grant a request asks for, checked against the session as it is now.
+    /// The grant a request asks for, checked against the session as it is now; one it holds already is refused.
     async fn giving(
         &self,
         session: &SessionContext,
         capability: &str,
         params: &Value,
     ) -> Result<Giving> {
+        self.giving_or_held(session, capability, params)
+            .await?
+            .map_err(Error::new)
+    }
+
+    /// The grant a request asks for, checked against the session as it is now, or why the session holds it already.
+    async fn giving_or_held(
+        &self,
+        session: &SessionContext,
+        capability: &str,
+        params: &Value,
+    ) -> Result<std::result::Result<Giving, String>> {
         match grants::to_give(
             &self.db,
             &session.owner,
@@ -66,12 +78,12 @@ impl GrantRequest {
         .await
         .map_err(err)?
         {
-            Ok(giving) => Ok(giving),
+            Ok(giving) => Ok(Ok(giving)),
+            Err(Refusal::Held(why)) => Ok(Err(why)),
             Err(Refusal::NotGrantable(_)) => Err(Error::new(format!(
                 "there's no capability called {capability} to ask for; `list_grants` says what you can ask for"
             ))),
             Err(Refusal::Invalid(why)) => Err(Error::new(why)),
-            Err(Refusal::Held(why)) => Err(Error::new(why)),
         }
     }
 
@@ -578,7 +590,8 @@ impl ProposalKind for GrantRequest {
                 "owner_hosts_changed": true,
             }));
         }
-        // Checked again: the session may have been granted it meanwhile, or the definition removed.
+        // Checked again: the definition may have been removed, or the session granted it meanwhile, which leaves
+        // nothing to do: it has what it asked for.
         let mut asked_scope = payload["params"].clone();
         if capability == capability::KUBE && asked_scope["cluster"] == true {
             // Checked from the scope asked for: the namespaces a write level at `cluster` scope is bound in are
@@ -590,7 +603,18 @@ impl ProposalKind for GrantRequest {
         if capability == capability::NAMESPACE {
             asked_scope = json!({"quota": payload["params"]["quota"]});
         }
-        let mut giving = self.giving(session, capability, &asked_scope).await?;
+        let mut giving = match self
+            .giving_or_held(session, capability, &asked_scope)
+            .await?
+        {
+            Ok(giving) => giving,
+            // At `cluster` scope, what's held was checked against the namespaces as they are now, not those approved,
+            // which may have been more: that isn't what was asked for.
+            Err(why) if capability == capability::KUBE && payload["params"]["cluster"] == true => {
+                return Err(Error::new(why));
+            }
+            Err(why) => return Ok(held_already(&why)),
+        };
         if capability == capability::KUBE {
             // What's granted is what was approved: when its level's rules or the namespaces it covers changed, the
             // session asks again.
@@ -675,7 +699,10 @@ impl ProposalKind for GrantRequest {
                 .await
                 .map_err(err)?
             {
-                return Err(Error::new("the session was granted that host meanwhile"));
+                return Ok(held_already(&format!(
+                    "the session already reaches {} directly",
+                    giving.grant.param("host").unwrap_or_default()
+                )));
             }
         } else if capability == capability::NAMESPACE {
             // Checked again from the quota alone, since the rest is derived: a change of quota replaces the very grant
@@ -738,6 +765,16 @@ fn granted(grant: &Grant, expires_at: Option<DateTime<Utc>>) -> Value {
     json!({
         "message": format!("This session now has {}{until}", grants::granted(grant)),
         "grants_changed": true,
+    })
+}
+
+/// The result of a request approved for what the session was granted since it asked: carried out with nothing to do,
+/// since it has what it asked for, and nothing granted twice. It wakes the session, which may have parked waiting on it.
+fn held_already(why: &str) -> Value {
+    json!({
+        "message": format!("Nothing changed: {why}, granted since it was asked for."),
+        "grants_changed": false,
+        "wakes": true,
     })
 }
 
