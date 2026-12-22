@@ -10479,6 +10479,35 @@ test('the agent proposes publishing a file: the review shows the frozen snapshot
   await expect(shownCard.getByTestId('shown-publish')).toHaveText('Publish again');
 });
 
+test('approving a publish from the dashboard stays on it through a refresh that leaves it out, and copies its link', async ({ page }) => {
+  await stubClipboard(page);
+  await createSession(page, 'Publish: out/report.html');
+  await expect(page.getByTestId('proposal-card')).toBeVisible();
+  // The runtime's dashboard leaves out a proposal approved but not yet carried out; after approving, this one leaves it
+  // out altogether, so only the modal's own asking brings its outcome.
+  let approved = false;
+  let refreshes = 0;
+  await page.route(/\/api\/v1\/dashboard(\?.*)?$/, async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    if (approved) {
+      refreshes += 1;
+      body.proposals = body.proposals.filter((p: { kind: string }) => p.kind !== 'sloppod.shown.publish');
+    }
+    await route.fulfill({ response, json: body });
+  });
+  await page.goto('/');
+  const row = page.getByTestId('dashboard-proposal').filter({ hasText: 'report.html' });
+  await row.getByRole('button', { name: 'Review' }).click();
+  const detail = page.getByTestId('proposal-detail');
+  await expect(detail.getByTestId('proposal-publish-snapshot')).toBeVisible();
+  approved = true;
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect.poll(() => refreshes).toBeGreaterThan(0);
+  await expect(detail.getByTestId('published-link-status')).toHaveText('Published: link copied to your clipboard');
+  expect(await copiedTexts(page)).toEqual([await detail.getByTestId('published-link-url').textContent()]);
+});
+
 test('the owner publishes a shown file from its card, which copies its link, and revokes it in Settings', async ({ page }) => {
   await stubClipboard(page);
   const id = await createSession(page, 'Show: out/notes.txt');
@@ -10504,6 +10533,17 @@ test('the owner publishes a shown file from its card, which copies its link, and
   await expect(card.getByTestId('shown-copy-link')).toHaveText('Copied');
   expect(await copiedTexts(page)).toHaveLength(1);
   expect((await copiedTexts(page))[0]).toMatch(PUBLIC_LINK);
+  // Revoked elsewhere while the card still holds it, publishing again makes a new link, which the card then offers.
+  const old = (await copiedTexts(page))[0];
+  const live: { id: string; shown_id: string; revoked_at?: string }[] = await (await page.request.get('/api/v1/publications')).json();
+  const [file]: { id: string }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
+  await page.request.delete(`/api/v1/publications/${live.find((p) => p.shown_id === file.id && !p.revoked_at)!.id}`);
+  await card.getByTestId('shown-publish').click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish again' }).click();
+  await expect(card.getByTestId('published-link-url')).toHaveText(PUBLIC_LINK);
+  await expect(card.getByTestId('published-link-url')).not.toHaveText(old);
+  await expect(card.getByTestId('shown-copy-link')).toHaveCount(0);
+  expect((await copiedTexts(page))[1]).toBe(await card.getByTestId('published-link-url').textContent());
 
   await page.goto('/settings#sessions');
   const row = page.getByTestId('publication').filter({ hasText: 'notes.txt' });

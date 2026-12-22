@@ -12,6 +12,8 @@ export async function writeClipboard(text: string | Promise<string>): Promise<bo
   try {
     if (typeof ClipboardItem !== 'undefined' && typeof navigator.clipboard?.write === 'function') {
       const blob = pending.then((value) => new Blob([value], { type: 'text/plain' }));
+      // A browser that refuses the item without reading it leaves this unread.
+      blob.catch(() => undefined);
       item = navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })]);
       // Awaited below once the text is there; until then a refusal isn't unhandled.
       item.catch(() => undefined);

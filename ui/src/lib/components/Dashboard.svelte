@@ -98,7 +98,14 @@
 
   let openId = $state<string | null>(null);
   let previousId = $state<string | null>(null);
-  const opened = $derived(proposals.find((p) => p.id === openId));
+  /** The open proposal as last seen: a refresh leaves out one that's approved but not yet carried out, and the modal
+   * stays on it until it is. */
+  let lastOpened = $state<Proposal | null>(null);
+  $effect(() => {
+    const found = proposals.find((p) => p.id === openId);
+    if (found) lastOpened = found;
+  });
+  const opened = $derived(proposals.find((p) => p.id === openId) ?? (lastOpened?.id === openId ? lastOpened : undefined));
   const previous = $derived(proposals.find((p) => p.id === previousId));
   /** Decided, the next in review order opens in its place: the one after it, else the first left. */
   function decided(proposal: Proposal) {

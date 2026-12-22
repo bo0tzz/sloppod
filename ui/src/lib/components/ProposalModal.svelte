@@ -316,6 +316,19 @@
     if (typeof id === 'string') void lookUpLink(wait.proposal, id, wait.copy);
     else wait.copy?.give(null);
   });
+  // Its outcome reaches the modal as an update of the proposal where the page follows it; a page that doesn't (the
+  // dashboard leaves out one approved but not yet carried out) is caught up by asking, for as long as it waits.
+  $effect(() => {
+    const wait = linkWait;
+    if (!wait) return;
+    const started = Date.now();
+    const timer = setInterval(async () => {
+      if (Date.now() - started > 120_000) return clearInterval(timer);
+      const fetched = await api.getProposal(wait.proposal).catch(() => null);
+      if (fetched && linkWait === wait && proposal.id === wait.proposal && fetched.status !== 'approved') detail = fetched;
+    }, 2000);
+    return () => clearInterval(timer);
+  });
   // Closed before it's carried out: there's nothing left to copy into.
   $effect(() => () => untrack(() => linkWait)?.copy?.give(null));
 

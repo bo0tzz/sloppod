@@ -40,7 +40,8 @@
 
   /** What publishing from this card made, until the records are fetched again. */
   let publishedHere = $state<Publication | null>(null);
-  const publication = $derived(file?.publication ?? (publishedHere?.shown_id === file?.id ? publishedHere : null) ?? null);
+  // What this card just published is newer than what it was loaded with, which may have expired or been revoked since.
+  const publication = $derived((publishedHere?.shown_id === file?.id ? publishedHere : null) ?? file?.publication ?? null);
   let publishing = $state(false);
   let publishError = $state<string | null>(null);
   const linkCopier = new Copier();
@@ -65,6 +66,11 @@
     const copy = publishCopy.enabled ? startCopy() : null;
     try {
       publishedHere = await api.publishShown(file.session_id, file.id);
+      if (!publishedHere.url) {
+        copy?.give(null);
+        publishError = "Published, but its link couldn't be loaded: find it in Settings, under Published files.";
+        return;
+      }
       const link = publicLink(publishedHere);
       copy?.give(link);
       justPublished = { id: publishedHere.id, link, copied: copy ? await copy.outcome : 'idle' };
@@ -77,7 +83,7 @@
   }
 
   function copyLink() {
-    if (publication) void linkCopier.copy(publicLink(publication));
+    if (publication?.url) void linkCopier.copy(publicLink(publication));
   }
 
   function openImage() {
