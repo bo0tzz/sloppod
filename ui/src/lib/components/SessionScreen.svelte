@@ -1068,7 +1068,6 @@
                   onSnooze={(highlight, until) => view.snoozeHighlight(highlight, until)}
                   secretRequests={view.secretRequests}
                   shown={view.shown}
-          shownAsOf={view.shownAsOf}
                   {copies}
                   onOpenShown={openShown}
                   onSeal={(request, sealed) => view.sealSecretRequest(request, sealed)}
@@ -1176,6 +1175,7 @@
           snoozedCount={snoozedHighlights.length}
           workDone={view.workDone}
           shown={view.shown}
+          shownAsOf={view.shownAsOf}
           onOpenShown={openShown}
           onShownChanged={() => void view.refreshShown()}
           session={session ?? null}
