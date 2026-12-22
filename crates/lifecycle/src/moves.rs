@@ -25,11 +25,11 @@ const GIVE_UP_AFTER: chrono::Duration = chrono::Duration::minutes(5);
 pub fn tool() -> Value {
     json!({
         "name": REQUEST_MEMORY,
-        "description": format!("Grow this session's pod's memory now, before heavy work you know is coming (e.g. `4Gi` before a clean release build): it also grows by itself as use climbs, but a fast build can outrun that. Answers with what came of it. If the pod's node can't fit it, the pod moves to a node with room at your first quiet moment, once nothing of yours runs in the background and your turn has ended, and you carry on there. {MOVE_COSTS} Also how you take up a move you're offered."),
+        "description": format!("Grow this session's pod's memory before heavy work you know is coming (e.g. `4Gi` before a clean release build); it also grows by itself, but a fast build can outrun that. If its node can't fit it, the pod moves to a node with room once your turn ends with nothing running in the background. {MOVE_COSTS} Also takes up a move you're offered."),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "size": {"type": "string", "description": "e.g. \"4Gi\"; at most the most a session can have, which a refusal names"},
+                "size": {"type": "string", "description": "e.g. \"4Gi\""},
             },
             "required": ["size"],
         },

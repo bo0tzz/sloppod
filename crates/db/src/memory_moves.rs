@@ -79,9 +79,9 @@ mod tests {
         assert_eq!(get(&db, session).await.unwrap().unwrap().size, 3 << 30);
         assert!(!want(&db, session, 4 << 30, 1 << 30).await.unwrap());
         moved(&db, session).await.unwrap();
-        assert!(want(&db, session, 4 << 30, 1 << 30).await.unwrap());
+        assert!(want(&db, session, 5 << 30, 1 << 30).await.unwrap());
         let row = get(&db, session).await.unwrap().unwrap();
-        assert_eq!(row.size, 3 << 30);
+        assert_eq!(row.size, 4 << 30);
         assert!(row.moved_at.is_some());
         assert_eq!(all(&db).await.unwrap().len(), 1);
         forget(&db, session).await.unwrap();
