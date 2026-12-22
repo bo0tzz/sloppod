@@ -18,12 +18,19 @@
   import { absoluteTime } from '#lib/format.ts';
   import { opensForAdding } from '#lib/forms.ts';
   import { tokenExpiry, type CredentialKindSpec } from '#lib/presentation.ts';
+  import { quotas } from '#lib/quotas.svelte.ts';
+  import { onMount } from 'svelte';
+  import BankedResets from './BankedResets.svelte';
 
   let {
     spec,
     credentials,
     onChanged,
   }: { spec: CredentialKindSpec; credentials: Credential[]; onChanged: () => Promise<void> } = $props();
+
+  // The resets an inference account holds show by it, as they do with its limits.
+  onMount(() => (spec.kind === 'claude' || spec.kind === 'chatgpt' ? quotas.subscribe() : undefined));
+  const bankedOf = (credential: Credential) => quotas.list.find((quota) => quota.credential_id === credential.id)?.banked_resets;
 
   let adding = $state(false);
   let saving = $state(false);
@@ -212,6 +219,9 @@
                 <Badge size="tiny" shape="round" color="danger" data-testid="rejected-badge">Refused</Badge>
               {/if}
             </div>
+            {#if bankedOf(credential)}
+              <div class="text-xs"><BankedResets banked={bankedOf(credential)!} /></div>
+            {/if}
             {#if credential.rejected}
               <span class="text-danger text-xs" data-testid="credential-rejected" title={absoluteTime(credential.rejected.at)}>
                 Refused by its provider since {absoluteTime(credential.rejected.at)}: {credential.rejected.reason}. Sign in again and replace its
