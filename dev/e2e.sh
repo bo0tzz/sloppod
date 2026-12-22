@@ -514,10 +514,11 @@ done
 netpol="printf '%s' '{\"apiVersion\":\"networking.k8s.io/v1\",\"kind\":\"NetworkPolicy\",\"metadata\":{\"name\":\"open\"},\"spec\":{\"podSelector\":{},\"egress\":[{}]}}' | ~/kubectl -n $ns create -f - --request-timeout=10s 2>&1; echo \" exit=\$?\""
 session_until "$netpol" 'exit=[0-9]' 1
 ! grep -q 'exit=0' <<<"$out" || fail "the session could write a NetworkPolicy"
-# A probe naming a host would have the node's kubelet send it there, past the namespace's policy.
+# A probe naming a host would have the node's kubelet send it there, past the namespace's policy. Recent Kubernetes'
+# PodSecurity refuses it before the chart's admission policy, which holds it on releases that don't.
 outward="printf '%s' '{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"outward\"},\"spec\":{\"securityContext\":{\"runAsNonRoot\":true,\"runAsUser\":1000,\"seccompProfile\":{\"type\":\"RuntimeDefault\"}},\"containers\":[{\"name\":\"c\",\"image\":\"ghcr.io/bo0tzz/sloppod-session:dev\",\"imagePullPolicy\":\"Never\",\"command\":[\"sleep\",\"3600\"],\"securityContext\":{\"allowPrivilegeEscalation\":false,\"capabilities\":{\"drop\":[\"ALL\"]}},\"livenessProbe\":{\"httpGet\":{\"host\":\"1.1.1.1\",\"port\":80}}}]}}' | ~/kubectl -n $ns create -f - --request-timeout=10s 2>&1; echo \" exit=\$?\""
 session_until "$outward" 'exit=[0-9]' 1
-grep -q 'names no `host`' <<<"$out" || fail "a pod whose probe names another host wasn't refused"
+! grep -q 'exit=0' <<<"$out" && grep -Eqi 'names no `host`|PodSecurity.*(probe|lifecycle)' <<<"$out" || fail "a pod whose probe names another host wasn't refused"
 session_until "~/kubectl -n $ns create service clusterip e2e-ok --tcp=80 --request-timeout=10s 2>&1; echo \" exit=\$?\"" 'exit=0' 1 ||
   fail "the session couldn't make a plain ClusterIP Service"
 
