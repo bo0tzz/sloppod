@@ -1366,6 +1366,11 @@ type AutopilotSettings = {
 type AutopilotWindows = {     // for the settings' account when it's a Claude account; null on an endpoint
   boundaries: string[];       // the ends a run can pick: when each five-hour window from now resets, more than 21 minutes away, at most 12
   weekly_reset: string | null; // when its weekly window resets; the windows after it spend the next week's
+  reset_expiries: {           // when the resets of its limits the account holds (`Quota.banked_resets`, those listed with an expiry) expire, offered as ends too: more than 21 minutes and at most a week away, the soonest first
+    at: string;
+    count: number;            // how many expire then
+    caps: AutopilotSuggestion["caps"];  // as a boundary's; null without a projection or past the weekly reset
+  }[];
   metrics_query: boolean;     // whether the deployment has the query API a run on it needs
   projection: {               // how much of the week a run ending at each boundary could use, estimated as a suggestion's is (Suggesting a run) for this graph; null without the query API or when the account's past week doesn't say
     left: number;             // how much of the week is left, 0 to 1
@@ -1445,11 +1450,13 @@ type AutopilotSuggestion = {
   account: string;            // the Claude account
   graph_id: string;           // the graph a run would go on, and its name
   graph_name: string;
-  weekly_reset: string;       // when the account's week resets
+  weekly_reset: string | null; // when the account's week resets; null only on a run until a reset expires, when it isn't known
   left: number;               // how much of the week is left, 0 to 1
-  ends_at: string;            // where the run would end: the last window boundary before the reset
-  windows: number;            // how many five-hour windows it runs into
-  estimate: number | null;    // how much of the week they could use, from the account's past week: the least of `caps`; null when that doesn't say
+  until: "weekly_reset" | "reset_expiry";  // what the run ends by: the weekly reset, or a reset the account holds expiring
+  ends_at: string;            // where the run would end: the last window boundary before the weekly reset, or when the held reset expires (which may fall inside a window)
+  resets_expiring: number;    // how many of the account's resets expire at `ends_at`; 0 until the weekly reset
+  windows: number;            // how many five-hour windows it runs into, the one an expiry falls in included
+  estimate: number | null;    // how much of the week they could use, from the account's past week: the least of `caps`; null when that doesn't say, or when the run ends past the weekly reset or that isn't known
   caps: {                     // what the estimate is the least of, in week; null with it
     windows: number;          //   what the run's windows could use
     week: number;             //   what's left of the week less the account's other use until `ends_at`
@@ -1498,6 +1505,8 @@ Both are kept on the run, so a restart of the runtime keeps the clock.
 **Pacing.**
 On a Claude account, a run fills the account's five-hour windows rather than its slots ([ADR 32](adr/0032-graph-autopilot.md)), reading how fast its sessions spend back from the quota gauges (`docs/deploy.md`) through the metrics query API.
 The ends offered are the windows' boundaries: the running window's reset and every five hours after it, or every five hours from now when none is running, leaving out any 21 minutes away or less, which a run couldn't wrap up by; an end between two stops at the one before it (or the one up to 5 minutes after it, as one offered a moment ago is), and one before the first stays as it is.
+The resets the account holds (`Quota.banked_resets`, those listed with an expiry) are offered as ends too, at their expiry (`windows.reset_expiries`; the web UI says "until your reset expires on …"): a reset that runs out unused is lost, as what's left of a window is at its boundary.
+An end at an expiry, or up to 5 minutes before it, ends there rather than at the boundary before it.
 At each pass it measures the rate per session by what the run's own sessions spend, once it can: every 15 minutes it fits the account's last 3 days, in intervals of at least 30 minutes (leaving out those the window resets in), as the `five_hour` utilization's rise ≈ a share of the window per dollar × the dollars the account's sessions spent (Claude Code's `claude_code.cost.usage`: each rise, and on a drop, a process that started over, all of the new reading) + a baseline per hour, the account's use outside sloppod (a negative baseline fits as none), from the first spend stamped with an account on, since the window rose with uncounted spend before the runtime stamped it.
 The fit needs at least 4 hours of intervals, $1 spent, spend that varies apart from time (not the same every interval) and a positive share per dollar.
 Then the rate is what the run's sessions spent over the last 30 minutes over the hours its sessions held slots then (the `sloppod.autopilot.slots_taken` gauge), in window by the fit, and the account's other use is the baseline plus what its other sessions spent per hour over the last 5 hours (over 30 minutes, a burst of theirs would read as their pace for the rest of the window); it needs 10 minutes of slots taken and some spend.
@@ -1505,6 +1514,8 @@ A session spends fastest while it reads itself in, so until those slot-hours cov
 With the fit but too little slot time or spend to measure, as when no slot was held of late, the rate is the finished sessions' per hour of slot time (`finished`), or else the run's last rate when that was by spend (`last`; one by the account's whole rise counts its other use already), and the account's other use counts as above, so a run that had a rate keeps its target across the gap rather than starting sessions as if it had none.
 Until the fit is there, or with it while there's none of those rates, the rate is the rise of the `five_hour` utilization over the last 20 minutes (every step up, so a reset in between doesn't count against it) over the hours sessions held the run's slots then (`sloppod.autopilot.slots_taken`; not their time in a turn, which misses the spend of a session woken by its background commands or running sub-agents), which counts all of the account's use as its sessions'; it needs at least 10 minutes of readings, 10 minutes of slots held and a rise.
 The target is what's left of the window, less what the account's other use takes in the hours left in it, over those hours, over the rate, rounded and capped by `slots`.
+What's left of the window counts each held reset that refills the `five_hour` window (`clears`) and expires before the window ends as a whole window more, since it's lost unless used by then; one that expires later counts in the window it expires in.
+Autopilot never uses a reset: that stays yours to do, and a run at the usage limit waits as before, saying how many resets the account holds.
 Before each start or wake the run waits while: every slot is taken; the account is at its usage limit; it added a session less than 10 minutes ago and one still holds a slot; it has no rate and 2 sessions hold slots; its sessions holding slots reach the target; or, in its last window (the one its end falls in), what's left for it (as for the target) is less than its sessions holding slots and one more, times what a session needs: by spend, what its sessions whose work has landed spent each on average, in window by the fit (those of the last 3 days; the owner's earlier runs' when it has none yet), or otherwise the rate times how long those sessions held a slot on average (the controller counts each session's slot time a minute at a time; sessions from before it did aren't averaged).
 Once that last rule holds with no session holding a slot, the run ends there, with `stop_reason` `spent`: nothing would start before its end, and waiting on without a fit, its rate would go unmeasured with no slot held and it would start one anyway.
 Without the query API, or while it fails, it starts and wakes nothing.
@@ -1536,6 +1547,7 @@ It starts on the run's account and model, with the repositories the run's sessio
 Its id is on the run (`digest_session`) before its pod is placed.
 Once the run is past its `ends_at`, the digest session is held to the run as the run's own sessions are (The end): a turn still running is stopped, it's parked, and only you wake it (which lets it go, for good); the next run doesn't take it over.
 A digest session that stopped at the account's usage limit isn't held, though, if the retry it was given when it last hit the limit (just after the reset) is at the run's end or later: it keeps its wait, and the retry carries it on to write the digest then.
+A run that ends with the account still holding resets of its limits tells its digest session how many and when they expire, and the digest says so, since one that runs out unused is lost.
 Its first message lists the run's sessions with their items, summaries, pull requests (with their state) and failures.
 It asks the digest to open with a short overview of what the run landed: the features and fixes merged or ready to merge, and the items done, grouped by what they do for the user rather than by session or pull request, in a few lines with links rather than the list again.
 After that it asks for what the list on the run's view (Dashboard) can't say: pull requests that conflict or overlap, patterns across sessions, an order for the morning, and the graph changes it proposes (`propose_work_plan`, not edited directly), linking what it mentions, and to be done by the run's end, or, carried on past it by a usage limit's reset, to write the digest and finish then.
@@ -1546,6 +1558,7 @@ One held up by GitHub failing to list the GitHub App's repositories isn't record
 **Suggesting a run.**
 Quota left in an account's week when it resets is lost, so the runtime suggests a run before it, which the web UI shows by the account's usage meter with a one-click start (`POST .../autopilot/runs` with the suggestion's `ends_at`) and a "Not now" that puts it off, in the browser, until that reset; it reads them when its connection comes up, a minute after a quota changes, and at `recheck_at`: the next time they change with no quota changing, when an account's weekly reset comes within the hours or a suggested run would be under 30 minutes.
 A Claude account gets one while its `seven_day` window resets within the settings' `autopilot_suggest_hours` (24 until set; 0 for never) with any of it left, no run goes on it, and the deployment has the metrics query API; it's for the first of your graphs by name whose settings hand the account over, with no run going and a ready item marked `unattended`, and ends at the last window boundary at or before the reset, at least 30 minutes away (none when there's no such boundary).
+It also gets one that ends when a reset it holds expires, while that's within the same hours and at least 30 minutes away, whatever is left of its week (a reset may refill it); of the two, the one that ends sooner is suggested, with `until` saying which and `resets_expiring` how many resets expire then, and "Not now" puts it off until that expiry.
 Its `estimate` is read from the account's gauges and Claude Code's cost counter over the past week (read again at most every 15 minutes), earlier runs and all other use of it alike.
 Where the account's spend can be fitted, as pacing fits it but over the week and for each window (the `five_hour` and the `seven_day` utilization's rise ≈ a share per dollar × the dollars the account's sessions spent + a baseline per hour), a session's rate in each window is what the sessions of the account's runs spent per hour of slots taken (`sloppod.autopilot.slots_taken`, each reading holding until the next but for one step of the query at most, since the gauge is only exported while a run goes) times that window's share per dollar, and the account's other use is the baseline plus what its other sessions spent per hour, in that window by the fit; all of it over the readings from the first spend stamped with an account on.
 Without a fit, a session's rate is each window's rise (every step up) over the hours sessions held the account's runs' slots, which counts all of the account's use as theirs, and there's no other use apart.

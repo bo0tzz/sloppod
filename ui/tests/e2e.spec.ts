@@ -9590,6 +9590,87 @@ test('the usage meter suggests an autopilot run before the weekly reset, started
   await expect(suggested).toHaveCount(0);
 });
 
+test("a held reset's expiry is an end to run until, in the picker and as a suggestion", async ({ page }) => {
+  const name = await workGraph(page, ['Overnight']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const account = (await (await page.request.get('/api/v1/credentials')).json()).find((c: { kind: string }) => c.kind === 'claude');
+  await page.request.put(`/api/v1/work/graphs/${graph}/autopilot/settings`, { data: { account: account.id, slots: 2 } });
+  const at = (hours: number) => new Date(Date.now() + hours * 3600_000).toISOString();
+  const expires = at(13);
+  const reset = (id: string) => ({
+    id,
+    kind: 'codex_rate_limits',
+    label: null,
+    count: 1,
+    expires_at: expires,
+    clears: ['five_hour', 'seven_day'],
+    usable_now: null,
+    use_requires_limit: null,
+  });
+  await page.request.post('/_mock/quotas', {
+    data: [
+      {
+        credential_id: account.id,
+        kind: 'claude',
+        name: account.name,
+        limited: false,
+        resets_at: null,
+        windows: [
+          { window: 'five_hour', utilization: 0.2, resets_at: at(2), status: 'allowed' },
+          { window: 'seven_day', utilization: 1, resets_at: at(60), status: 'allowed' },
+        ],
+        observed_at: new Date().toISOString(),
+        banked_resets: { count: 2, resets: [reset('a'), reset('b')], observed_at: new Date().toISOString() },
+      },
+    ],
+  });
+  try {
+    // The end picker offers it among the windows' boundaries, and a run started on it ends then.
+    await page.goto(`/work/${graph}?view=autopilot`);
+    const start = page.getByTestId('autopilot').getByTestId('autopilot-start');
+    await start.getByRole('combobox', { name: 'Until' }).click();
+    await page.getByRole('option', { name: /^Until 2 of your resets expire on / }).click();
+    await start.getByRole('button', { name: 'Start a run' }).click();
+    await expect(page.getByTestId('autopilot').getByTestId('autopilot-run')).toBeVisible();
+    const run = (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).run;
+    expect(Date.parse(run.ends_at)).toBe(Date.parse(expires));
+    await page.request.post(`/api/v1/work/autopilot/runs/${run.id}/stop`, { data: { sessions: 'finish' } });
+
+    // Suggested, it says what it ends by.
+    const suggestion = {
+      account: account.id,
+      graph_id: graph,
+      graph_name: name,
+      weekly_reset: at(60),
+      left: 0,
+      until: 'reset_expiry',
+      ends_at: expires,
+      resets_expiring: 2,
+      windows: 3,
+      slots: 2,
+      ready: 1,
+      estimate: null,
+      caps: null,
+      rate_per_session: null,
+      other_use_per_hour: null,
+      need: null,
+    };
+    await page.request.post('/_mock/suggestions', { data: { suggestions: [suggestion] } });
+    await page.goto('/settings');
+    const suggested = page.getByTestId('quota').getByTestId('autopilot-suggestion');
+    await expect(suggested.getByTestId('autopilot-suggestion-title')).toHaveText('Autopilot run until your reset expires');
+    await expect(suggested.getByText('Run until', { exact: true })).toHaveAttribute('title', /2 resets the account holds expire: lost unless you use it by then/);
+    // Put off, it stays off until that expiry, not the weekly reset.
+    await suggested.getByRole('button', { name: 'Not now' }).click();
+    await expect(suggested).toHaveCount(0);
+    const dismissed = await page.evaluate(() => localStorage.getItem('sloppod.autopilot-suggestions-dismissed'));
+    expect(JSON.parse(dismissed ?? '[]')).toContain(`${account.id}@${expires}`);
+  } finally {
+    await page.request.post('/_mock/quotas', { data: [] });
+    await page.request.post('/_mock/suggestions', { data: { suggestions: [] } });
+  }
+});
+
 test('when autopilot is suggested is a setting', async ({ page }) => {
   await page.goto('/settings');
   const setting = page.getByTestId('autopilot-suggestion-setting');
