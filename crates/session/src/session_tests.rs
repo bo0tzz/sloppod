@@ -4758,6 +4758,7 @@ fn egress_spec(row: &SessionRow) -> sloppod_contracts::EgressSpec {
         kube: false,
         kube_epoch: String::new(),
         web_read: false,
+        workload_namespace: None,
     }
 }
 

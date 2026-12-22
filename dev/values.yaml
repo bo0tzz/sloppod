@@ -42,3 +42,9 @@ kube:
   namespaces: [e2e-kube]
   # Short, so the e2e sees streams under a revoked grant end.
   maxStreamSeconds: 90
+# Sessions' own namespaces (ADR 13, 2026-12-22), small, for dev/e2e.sh's Postgres, its quota and its adjustment.
+namespace:
+  enabled: true
+  quota:
+    default: {cpu: "1", memory: 1Gi, storage: 4Gi, pods: 4}
+    max: {cpu: "2", memory: 2Gi, storage: 8Gi, pods: 8}

@@ -245,6 +245,21 @@ spec:
             - name: SLOPPOD_KUBE_MAX_STREAM_SECONDS
               value: {{ .Values.kube.maxStreamSeconds | quote }}
             {{- end }}
+            {{- if .Values.namespace.enabled }}
+            {{- $q := .Values.namespace.quota }}
+            - name: SLOPPOD_NAMESPACE_ROLE
+              value: {{ printf "%s-namespace" (include "sloppod.fullname" .) | quote }}
+            - name: SLOPPOD_NAMESPACE_QUOTA_DEFAULT
+              value: {{ printf "cpu=%v,memory=%v,storage=%v,pods=%v" $q.default.cpu $q.default.memory $q.default.storage $q.default.pods | quote }}
+            - name: SLOPPOD_NAMESPACE_QUOTA_MAX
+              value: {{ printf "cpu=%v,memory=%v,storage=%v,pods=%v" $q.max.cpu $q.max.memory $q.max.storage $q.max.pods | quote }}
+            {{- with .Values.namespace.limitRange }}
+            - name: SLOPPOD_NAMESPACE_DEFAULT_REQUEST
+              value: {{ printf "cpu=%v,memory=%v,ephemeral-storage=%v" .defaultRequest.cpu .defaultRequest.memory (index .defaultRequest "ephemeral-storage") | quote }}
+            - name: SLOPPOD_NAMESPACE_DEFAULT_LIMIT
+              value: {{ printf "cpu=%v,memory=%v,ephemeral-storage=%v" .default.cpu .default.memory (index .default "ephemeral-storage") | quote }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.work.skipLabels }}
             - name: SLOPPOD_WORK_SKIP_LABELS
               value: {{ join "," . | quote }}
