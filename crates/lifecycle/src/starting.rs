@@ -828,7 +828,7 @@ mod tests {
         };
         assert_eq!(
             capabilities(grants(OFFERED, None, None, id).unwrap()),
-            ["model", "docs", "github", "packages"],
+            ["model", "docs", "github", "packages", "web:read"],
             "codex and sub-sessions only when chosen"
         );
         let codex = ["codex".to_owned()];
