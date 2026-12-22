@@ -65,6 +65,44 @@ const shownBytes = new Map();
 const shownDeleted = new Set();
 /** The ports sessions showed (`show_user {port}`, ADR 34), by id. */
 const shownPorts = new Map();
+// Shown files published at public links (ADR 34, 2026-12-21), by id, and the snapshots' bytes, by snapshot id.
+const publications = new Map();
+const snapshots = new Map();
+
+/** Freezes a shown file as a snapshot, as the runtime does when publishing is proposed or done. */
+function freezeShown(file) {
+  const id = randomUUID();
+  snapshots.set(id, { bytes: shownBytes.get(file.id), type: file.content_type, name: file.name });
+  return id;
+}
+
+/** Publishes a snapshot of a shown file: at its live link, or a new one. */
+function publishSnapshot(file, snapshot, expiresAt) {
+  const live = [...publications.values()].find((p) => p.shown_id === file.id && !p.revoked_at);
+  if (live) return Object.assign(live, { snapshot, updated_at: now() });
+  const id = randomUUID();
+  const publication = {
+    id,
+    session_id: file.session_id,
+    shown_id: file.id,
+    name: file.name,
+    url: `/public/${randomUUID().replaceAll('-', '')}/${encodeURIComponent(file.name)}`,
+    content_type: file.content_type,
+    size: file.size,
+    created_at: now(),
+    updated_at: now(),
+    ...(expiresAt ? { expires_at: expiresAt } : {}),
+    snapshot,
+  };
+  publications.set(id, publication);
+  return publication;
+}
+
+const publicPublication = ({ snapshot: _snapshot, ...publication }) => publication;
+const withPublication = (shown) => {
+  const live = [...publications.values()].find((p) => p.shown_id === shown.id && !p.revoked_at);
+  return live ? { ...shown, publication: publicPublication(live) } : shown;
+};
 /** Set by `/_mock/previews?off=1`: the deployment has no preview domain, so ports and the pane don't open. */
 let previewsOff = false;
 /** Sessions' waits (`wait_for`, #72) by id; `/_mock/wait` sets one, as the agent would. */
@@ -816,7 +854,15 @@ async function agentScript(session, turn, prompt) {
     checkCancel();
     while (turn.steers.length > 0) await say(takeSteer(session, turn));
   };
-  const tool = (fields) => session.emit({ sessionUpdate: 'tool_call', ...fields });
+  // As claude-agent-acp reports an MCP server's tool: titled "<server>: <tool>", its name `mcp__<server>__<tool>` in `_meta`.
+  const tool = (fields) => {
+    const mcp = /^mcp__(.+?)__(.+)$/.exec(fields.title ?? '');
+    session.emit({
+      sessionUpdate: 'tool_call',
+      ...fields,
+      ...(mcp ? { title: `${mcp[1]}: ${mcp[2]}`, _meta: { ...fields._meta, claudeCode: { toolName: fields.title } } } : {}),
+    });
+  };
   const update = (toolCallId, fields) => session.emit({ sessionUpdate: 'tool_call_update', toolCallId, ...fields });
   const plan = (statuses) =>
     session.emit({
@@ -1067,6 +1113,7 @@ async function agentScript(session, turn, prompt) {
       tool({ toolCallId: retractId, title: 'mcp__sloppod__retract_shown', kind: 'other', status: 'pending', rawInput: { id: last.id, reason } });
       await step(1);
       Object.assign(last, { retracted_at: now(), retraction_reason: reason, kept: false });
+      for (const p of publications.values()) if (p.shown_id === last.id) p.revoked_at ??= now();
       update(retractId, { status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Retracted.' } }] });
       await say('I took that file back.');
       return;
@@ -1453,6 +1500,36 @@ async function agentScript(session, turn, prompt) {
     return;
   }
 
+  // `Publish: <path>` shows the file and proposes publishing it (`show_user {path, publish: true}`).
+  if (/^publish:/i.test(prompt)) {
+    const path = prompt.replace(/^publish:\s*/i, '').trim();
+    await step(1);
+    const id = randomUUID();
+    tool({ toolCallId: id, title: 'mcp__sloppod__show_user', kind: 'other', status: 'pending', rawInput: { path, publish: true } });
+    await step(1);
+    const file = createShown(session, path);
+    const live = [...publications.values()].find((p) => p.shown_id === file.id && !p.revoked_at);
+    const proposal = {
+      id: randomUUID(),
+      session_id: session.data.id,
+      kind: 'sloppod.shown.publish',
+      status: 'pending',
+      payload: { shown: file.id, snapshot: freezeShown(file), name: file.name, content_type: file.content_type, size: file.size, update: live !== undefined,
+        // As the runtime with no publish host of its own: the mock's HTML has a `<script>`, which won't run at the link.
+        scripts_off: file.content_type === 'text/html' },
+      summary: `publishing ${file.name} at a public link`,
+      created_at: now(),
+    };
+    proposals.set(proposal.id, proposal);
+    update(id, {
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: `Shown (shown ${file.id}). It's a card in the chat. Proposal ${proposal.id} created to publish it at a public link.` } }],
+    });
+    broadcastProposal(proposal);
+    await say("I've shown the file and proposed publishing it.");
+    return;
+  }
+
   if (/propose a new tag/i.test(prompt)) {
     await step(2);
     const proposal = {
@@ -1656,7 +1733,7 @@ async function agentScript(session, turn, prompt) {
   const proposeId = randomUUID();
   tool({ toolCallId: proposeId, title: 'Propose pull request', kind: 'other', status: 'in_progress' });
   await step(2);
-  const proposal = createProposal(session, { draft: /propose a draft/i.test(prompt) });
+  const proposal = createProposal(session, { draft: /propose a draft/i.test(prompt), skipped: /past the review cap/i.test(prompt) });
   update(proposeId, {
     status: 'completed',
     content: [{ type: 'content', content: { type: 'text', text: `Proposal ${proposal.id} is pending review.` } }],
@@ -1730,7 +1807,7 @@ function actingAs(session, repo) {
   return grant ? { as: grant.params.as } : {};
 }
 
-function createProposal(session, { draft = false } = {}) {
+function createProposal(session, { draft = false, skipped = false } = {}) {
   const oldFile = `export class AcpConnection {\n  #timer: ReturnType<typeof setTimeout> | undefined;\n\n  connect() {\n    // …\n  }\n\n${OLD_SNIPPET}\n}\n`;
   const newFile = `const MAX_BACKOFF_MS = 10_000;\n\nexport class AcpConnection {\n  #timer: ReturnType<typeof setTimeout> | undefined;\n  #attempt = 0;\n\n  connect() {\n    // …\n  }\n\n${NEW_SNIPPET}\n}\n`;
   const testFile = `import { expect, test } from '@playwright/test';\n\ntest('reconnects after the socket drops', async ({ page }) => {\n  await page.goto('/');\n  await expect(page.getByTestId('reconnecting')).toBeHidden();\n});\n`;
@@ -1767,6 +1844,8 @@ function createProposal(session, { draft = false } = {}) {
     ],
   };
   if (session.data.review === 'required') addReview(proposal);
+  // Sent on after its last review round: no review covers this version (ADR 24).
+  if (skipped) proposal.review_skipped = true;
   proposals.set(id, proposal);
   broadcastProposal(proposal);
   applyStandingApproval(proposal);
@@ -2772,6 +2851,29 @@ async function handleApi(req, res, url) {
   }
   if (parts[0] === 'spend' && parts.length === 1 && method === 'GET') return json(res, 200, spend);
   if (parts[0] === 'standing-approvals') return handleStandingApprovals(req, res, parts);
+  if (parts[0] === 'publications') {
+    if (parts.length === 1 && method === 'GET') {
+      const list = [...publications.values()].sort((a, b) => b.created_at.localeCompare(a.created_at));
+      return json(res, 200, list.map((p) => publicPublication(p.revoked_at ? { ...p, url: '' } : p)));
+    }
+    if (parts.length === 3 && parts[1] === 'snapshots' && method === 'GET') {
+      const snapshot = snapshots.get(parts[2]);
+      if (!snapshot) return json(res, 404, { error: { code: 'not_found', message: 'no such snapshot' } });
+      res.writeHead(200, {
+        'content-type': snapshot.type,
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox",
+      });
+      return res.end(snapshot.bytes);
+    }
+    if (parts.length === 2 && method === 'DELETE') {
+      const publication = publications.get(parts[1]);
+      if (!publication) return json(res, 404, { error: { code: 'not_found', message: 'no such publication' } });
+      publication.revoked_at ??= now();
+      res.writeHead(204);
+      return res.end();
+    }
+  }
   if (parts[0] === 'kube' && parts.length === 1 && method === 'GET') return json(res, 200, KUBE);
   if (parts[0] === 'kube' && parts[1] === 'check' && method === 'POST') {
     const { params: _, ...checked } = checkKube(await readBody(req));
@@ -3020,7 +3122,14 @@ async function handleApi(req, res, url) {
     }
     if (parts.length === 3 && parts[2] === 'shown' && method === 'GET') {
       const mine = [...shownFiles.values(), ...shownPorts.values()].filter((f) => f.session_id === session.data.id);
-      return json(res, 200, mine.sort((a, b) => a.created_at.localeCompare(b.created_at)));
+      return json(res, 200, mine.sort((a, b) => a.created_at.localeCompare(b.created_at)).map(withPublication));
+    }
+    if (parts.length === 5 && parts[2] === 'shown' && parts[4] === 'publish' && method === 'POST') {
+      const file = shownFiles.get(parts[3]);
+      if (!file || file.session_id !== session.data.id) return json(res, 400, { error: { code: 'invalid', message: 'no such shown file in this session' } });
+      if (file.retracted_at) return json(res, 400, { error: { code: 'invalid', message: "it's retracted" } });
+      const body = await readBody(req);
+      return json(res, 200, publicPublication(publishSnapshot(file, freezeShown(file), body.expires_at)));
     }
     if (parts.length === 3 && parts[2] === 'previews' && method === 'POST') {
       if (previewsOff) return json(res, 409, { error: { code: 'conflict', message: 'previews are off: the deployment has no preview domain' } });
@@ -3310,6 +3419,10 @@ async function handleApi(req, res, url) {
     if (parts.length === 2 && method === 'GET') {
       if (proposalDetailDelay) await sleep(proposalDetailDelay);
       if (proposal.kind === 'sloppod.skill.save') return json(res, 200, { ...proposal, ...proposedSkillDetail(proposal.payload) });
+      if (proposal.kind === 'sloppod.shown.publish') {
+        const live = [...publications.values()].find((p) => p.shown_id === proposal.payload.shown && !p.revoked_at);
+        return json(res, 200, { ...proposal, previous_snapshot: live?.snapshot ?? null, previous_content_type: (live && snapshots.get(live.snapshot)?.type) ?? null });
+      }
       if (proposal.kind !== 'sloppod.repo.act_as_owner') return json(res, 200, proposal);
       // As the runtime's detail: the tokens the user can pick from.
       const tokens = credentials
@@ -3514,6 +3627,7 @@ function dashboard(sinceParam, runId) {
     summaries,
     runs: autopilotStopped(since),
     sign_ins: lapsedSignIns(),
+    rejected: credentials.filter((c) => c.rejected),
     ...(anchored ? { run: runView(anchored, scope) } : {}),
   };
 }
@@ -3676,6 +3790,13 @@ function approve(proposal, body, decidedBy) {
       notice = `Your skill proposal was approved: ${proposal.result.message}`;
       ack = 'Thanks, the skill is yours now.';
     }
+  } else if (proposal.kind === 'sloppod.shown.publish') {
+    const file = shownFiles.get(proposal.payload.shown);
+    const publication = publishSnapshot(file, proposal.payload.snapshot, body.expires_at);
+    proposal.status = 'executed';
+    proposal.result = { message: `${file.name} is published at a public link (publication ${publication.id}).`, publication: publication.id };
+    notice = `Your proposal was approved and done. ${proposal.result.message}`;
+    ack = 'Thanks, it is published.';
   } else if (proposal.kind === 'sloppod.tag.create') {
     proposal.status = 'executed';
     const message = session ? createTagOnSession(session, proposal.payload.name) : '';
@@ -4051,6 +4172,14 @@ async function handleCredentials(req, res, parts) {
       if (inspected.error) return json(res, 400, { error: inspected.error });
       config = inspected.config;
     }
+    // A ChatGPT login's account is read from its auth.json, as the runtime does (other tests' secrets aren't one).
+    if (body.kind === 'chatgpt') {
+      try {
+        config = { account_id: JSON.parse(body.secret).tokens.account_id };
+      } catch {
+        config = {};
+      }
+    }
     const added = addCredential({ kind: body.kind, name: body.name.trim(), config });
     if (body.kind === 'github-user') tokenSecrets.set(added.id, body.secret.trim());
     return json(res, 201, added);
@@ -4066,6 +4195,26 @@ async function handleCredentials(req, res, parts) {
     const inspected = inspectUserToken(tokenSecrets.get(credential.id) ?? '');
     if (inspected.error) return json(res, 400, { error: inspected.error });
     credential.config = inspected.config;
+    return json(res, 200, credential);
+  }
+  if (parts.length === 3 && parts[2] === 'secret' && method === 'PUT') {
+    // A new secret in place, which mends a refusal (refused credentials).
+    if (credential.kind === 'oauth') return json(res, 400, { error: 'an oauth sign-in is renewed by signing in to its server again' });
+    const body = await readBody(req);
+    if (!String(body.secret ?? '').trim()) return json(res, 400, { error: 'a secret is required' });
+    if (credential.kind === 'chatgpt') {
+      let account;
+      try {
+        account = JSON.parse(body.secret).tokens.account_id;
+      } catch {
+        return json(res, 400, { error: 'paste the whole ~/.codex/auth.json from a `codex login` made just for sloppod' });
+      }
+      if (credential.config.account_id && account !== credential.config.account_id && !body.other_account) {
+        return json(res, 409, { error: `this login is for another ChatGPT account (${account}) than ${credential.name}'s (${credential.config.account_id})` });
+      }
+      credential.config = { ...credential.config, account_id: account };
+    }
+    delete credential.rejected;
     return json(res, 200, credential);
   }
   if (parts.length === 3 && parts[2] === 'webhook-secret' && method === 'PUT') {
@@ -4107,6 +4256,11 @@ function serveStatic(res, url) {
   const root = path.resolve(args.static);
   let file = path.join(root, decodeURIComponent(url.pathname));
   if (!file.startsWith(root) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+    // As the runtime does (crates/runtime/src/csp.rs): a missing build file is a 404, a page route gets the page.
+    if (url.pathname.startsWith('/_app/')) {
+      res.writeHead(404, { 'content-security-policy': contentSecurityPolicy(root) });
+      return res.end();
+    }
     file = path.join(root, 'index.html');
   }
   res.writeHead(200, {
@@ -4255,6 +4409,14 @@ const server = http.createServer(async (req, res) => {
       if (!signIn) return json(res, 404, { error: 'not signed in' });
       signIn.config.signed_out = { at: now(), reason: body.reason ?? 'the authorization server refused its refresh token: invalid_grant' };
       return json(res, 200, signIn);
+    }
+    if (url.pathname === '/_mock/reject' && req.method === 'POST') {
+      // A credential's provider refused it, as the runtime keeps that: `{credential, reason}`.
+      const body = await readBody(req);
+      const credential = credentials.find((c) => c.id === body.credential);
+      if (!credential) return json(res, 404, { error: 'credential not found' });
+      credential.rejected = { at: now(), reason: body.reason ?? 'the ChatGPT login was refused when refreshing it (401 Unauthorized)' };
+      return json(res, 200, credential);
     }
     if (url.pathname === '/_mock/visit' && req.method === 'POST') {
       // When the user's last visit ended (#137): `{last_visit}`, null for none; they're seen now.

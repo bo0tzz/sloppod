@@ -38,7 +38,8 @@
   import { diffStats, diffTexts, parseUnifiedDiff } from '#lib/diff.ts';
   import { readStored, writeStored } from '#lib/storage.ts';
   import { workHref, workTitle } from '#lib/work-refs.svelte.ts';
-  import { absoluteTime } from '#lib/format.ts';
+  import { absoluteTime, bytes } from '#lib/format.ts';
+  import { INLINE_TYPES, snapshotUrl } from '#lib/shown.ts';
   import {
     actingAs,
     planChanges,
@@ -145,6 +146,13 @@
   const plan = $derived(shown.kind === 'sloppod.work.plan' ? planChanges(shown) : null);
   const skill = $derived(shown.kind === 'sloppod.skill.save' ? (shown.payload as SkillProposalPayload) : null);
   const newTag = $derived(shown.kind === 'sloppod.tag.create' ? (shown.payload as { name: string; reason?: string | null }) : null);
+  const publishing = $derived(
+    shown.kind === 'sloppod.shown.publish'
+      ? (shown.payload as { snapshot: string; name: string; content_type: string; size: number; update?: boolean; expires_at?: string | null; scripts_off?: boolean })
+      : null,
+  );
+  /** For publishing: how long the link lasts, in days, or never. */
+  let publishFor = $state<'never' | '1' | '7' | '30'>('never');
   // The titles of the items a plan's moves point at, from the graph as it is now.
   let planTitles = $state(new Map<string, string>());
   $effect(() => {
@@ -165,6 +173,8 @@
     return new LineComments(id, version);
   });
   const drafted = $derived(comments?.drafts.length ?? 0);
+  // Line comments go only with a rejection; approving drops them, so Reject takes the emphasis while there are some.
+  const commenting = $derived(drafted > 0 || !!comments?.composing);
   // The reviewer's findings on this version, at their lines: the last finished round's, if it reviewed this commit.
   $effect(() => {
     const lines = comments;
@@ -268,6 +278,7 @@
     if (issueUpdates) edits.updates = updateDrafts.filter((draft) => draft.make).map(({ make: _make, ...update }) => update);
     if (pr && autoMerge !== (pr.auto_merge === true)) edits.auto_merge = autoMerge;
     if (stack && autoMerge !== (stack.auto_merge === true)) edits.auto_merge = autoMerge;
+    if (publishing && publishFor !== 'never') edits.expires_at = new Date(Date.now() + Number(publishFor) * 86_400_000).toISOString();
     try {
       applyResult(await api.approveProposal(detail.id, edits, detail.version));
       editing = false;
@@ -486,6 +497,14 @@
           <Alert color="secondary" size="small" title="Rejected">{shown.reason || 'No reason given.'}</Alert>
         {/if}
 
+        {#if shown.review_skipped && shown.status === 'pending'}
+          <div data-testid="review-skipped">
+            <Alert color="warning" size="small" title="Not reviewed">
+            No review covers this version: its review ended after its last round, or a round got no verdict. Any review
+            below is of an earlier version, or didn't finish.
+            </Alert>
+          </div>
+        {/if}
         {#if shown.review_session_id}
           <ReviewHistory proposalId={shown.id} reviewSessionId={shown.review_session_id} />
         {/if}
@@ -586,6 +605,44 @@
                 pull requests from it. Merging stays with you.
               {/if}
             </Text>
+          </div>
+        {:else if publishing}
+          <div class="flex flex-col gap-3" data-testid="proposal-publish">
+            <Heading tag="h2" size="tiny" data-testid="proposal-title">{summary.title}</Heading>
+            <Text color="muted" size="small">
+              {bytes(publishing.size)} · {publishing.content_type.split(';')[0]}. This is the file as it was when the agent proposed
+              it: approving publishes exactly these bytes, which anyone with the link can open without signing in, until you
+              revoke it in Settings.
+            </Text>
+            {#if publishing.scripts_off}
+              <Text size="small" data-testid="proposal-publish-scripts-off">
+                It seems to have a <code>&lt;script&gt;</code>, which won't run at its public link: published pages run scripts only
+                on a publish host of their own.
+              </Text>
+            {/if}
+            <div class="grid gap-3 {detail?.previous_snapshot ? 'md:grid-cols-2' : ''}">
+              {#if detail?.previous_snapshot}
+                <div class="flex flex-col gap-1">
+                  <Text size="small" fontWeight="semi-bold">Published now</Text>
+                  {@render snapshotView(detail.previous_snapshot, detail.previous_content_type ?? publishing.content_type, 'proposal-publish-previous')}
+                </div>
+              {/if}
+              <div class="flex flex-col gap-1">
+                {#if detail?.previous_snapshot}<Text size="small" fontWeight="semi-bold">Proposed</Text>{/if}
+                {@render snapshotView(publishing.snapshot, publishing.content_type, 'proposal-publish-snapshot')}
+              </div>
+            </div>
+            {#if pending && !publishing.update}
+              <label class="flex items-center gap-2 text-sm">
+                The link lasts
+                <select class="bg-light-100 rounded-lg px-2 py-1" bind:value={publishFor} data-testid="proposal-publish-expiry">
+                  <option value="never">until you revoke it</option>
+                  <option value="1">a day</option>
+                  <option value="7">a week</option>
+                  <option value="30">30 days</option>
+                </select>
+              </label>
+            {/if}
           </div>
         {:else if newTag}
           <div class="flex flex-col gap-3">
@@ -688,7 +745,7 @@
           {/if}
           <Button
             color="danger"
-            variant="outline"
+            variant={commenting ? 'filled' : 'outline'}
             shape="round"
             disabled={busy !== null}
             onclick={startRejecting}
@@ -703,10 +760,13 @@
           {/if}
           <Button
             color="success"
+            variant={commenting ? 'outline' : 'filled'}
             shape="round"
+            title={commenting ? 'Approving drops your line comments: they go only with Reject' : undefined}
             loading={busy === 'approve'}
             disabled={!detail || busy === 'reject' || (issues !== null && filing === 0) || (issueUpdates !== null && making === 0)}
             onclick={approve}
+            data-testid="proposal-approve"
           >
             {proposalSummary(shown, issues ? filing : issueUpdates ? making : undefined).approve}
           </Button>
@@ -715,6 +775,24 @@
     </div>
   </ModalFooter>
 </Dialog>
+
+{#snippet snapshotView(snapshot: string, type: string, testid: string)}
+  {#if INLINE_TYPES.includes(type)}
+    <img src={snapshotUrl(snapshot)} alt="The snapshot" class="border-light-200 max-h-96 max-w-full self-start rounded-lg border" data-testid={testid} />
+  {:else if /^(text\/|image\/svg\+xml|application\/(pdf|json))/.test(type)}
+    <!-- Served sandboxed, with no scripts and no requests of its own (ADR 34). -->
+    <iframe
+      src={snapshotUrl(snapshot)}
+      title="The snapshot"
+      sandbox=""
+      referrerpolicy="no-referrer"
+      class="border-light-200 h-96 w-full rounded-lg border bg-white"
+      data-testid={testid}
+    ></iframe>
+  {:else}
+    <a href={snapshotUrl(snapshot)} download class="text-primary text-sm" data-testid={testid}>Download the snapshot</a>
+  {/if}
+{/snippet}
 
 {#snippet issueList()}
   <div class="flex flex-col gap-3">

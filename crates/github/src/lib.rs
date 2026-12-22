@@ -174,6 +174,15 @@ pub enum AutoMerge {
     Merged,
 }
 
+/// What [`GitHubApp::enable_auto_merge_held`] sets to merge.
+#[derive(Debug, Clone, Copy)]
+pub enum MergeTarget {
+    /// A pull request on its own; with `merge_if_clean`, one whose required checks have passed is merged now.
+    Pull { merge_if_clean: bool },
+    /// A stack's top pull request, for the whole stack.
+    Stack,
+}
+
 /// What [`GitHubApp::enable_auto_merge_held`] did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Held {
@@ -284,6 +293,20 @@ impl TokenScope {
         }
         body
     }
+}
+
+/// A workflow run, or one job of one, by its id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunRef {
+    Run(u64),
+    Job(u64),
+}
+
+/// Where a workflow run ran: its head branch, in `repo` (`owner/name`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunHead {
+    pub branch: String,
+    pub repo: String,
 }
 
 /// Repository names for a token's `repositories`, which are relative to the installation's account.
@@ -929,6 +952,73 @@ impl GitHubApp {
         .with_context(|| format!("the GitHub App's installation on {repo} keeps disappearing"))
     }
 
+    /// A session's token for re-running workflow runs' jobs on `repo`: that repository only, with `actions: write`.
+    /// `None` when the installation hasn't that permission, since asking for it would get the token refused.
+    pub async fn rerun_token(&self, repo: &str) -> anyhow::Result<Option<String>> {
+        if let Some(token) = self.user_token() {
+            return Ok(Some(token));
+        }
+        let installation = self.installation_for(repo).await?;
+        let writes = self
+            .installation_permissions(installation)
+            .await?
+            .is_some_and(|p| p.get("actions").is_some_and(|level| level == "write"));
+        if !writes {
+            return Ok(None);
+        }
+        self.mint_scoped(|| async move {
+            Ok(Some(TokenScope {
+                installation: self.installation_for(repo).await?,
+                repositories: Some(repository_names([repo])),
+                permissions: Some(BTreeMap::from([
+                    ("actions".to_owned(), "write".to_owned()),
+                    ("metadata".to_owned(), "read".to_owned()),
+                ])),
+            }))
+        })
+        .await
+    }
+
+    /// Where a workflow run of `repo` ran, or the run of one of its jobs: its head branch and the repository that
+    /// branch is in (a fork's, for a pull request from one). `None` when there's no such run or job.
+    pub async fn run_head(&self, repo: &str, run: RunRef) -> anyhow::Result<Option<RunHead>> {
+        let run = match run {
+            RunRef::Run(id) => id,
+            RunRef::Job(id) => {
+                let response = self
+                    .repo_get(
+                        repo,
+                        &format!("/actions/jobs/{id}"),
+                        "application/vnd.github+json",
+                    )
+                    .await?;
+                if response.status() == reqwest::StatusCode::NOT_FOUND {
+                    return Ok(None);
+                }
+                let job: Value = response.error_for_status()?.json().await?;
+                job["run_id"].as_u64().context("job without run_id")?
+            }
+        };
+        let response = self
+            .repo_get(
+                repo,
+                &format!("/actions/runs/{run}"),
+                "application/vnd.github+json",
+            )
+            .await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let run: Value = response.error_for_status()?.json().await?;
+        Ok(Some(RunHead {
+            branch: run["head_branch"].as_str().unwrap_or_default().to_owned(),
+            repo: run["head_repository"]["full_name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        }))
+    }
+
     /// A token from any of the app's installations, for the runtime's reads that aren't tied to one repository. Fails
     /// with [`NoInstallations`] when it has none.
     pub async fn any_token(&self) -> anyhow::Result<String> {
@@ -1535,41 +1625,56 @@ impl GitHubApp {
                 ),
             )
             .await?;
-        // A stack merges through auto-merge on its top pull request, so a push to any layer turns that off too.
-        let mut numbers: Vec<u64> = Vec::new();
+        // A stack merges through auto-merge on its top pull request covering the layers below, so a push to any layer
+        // turns that off too, for the whole stack.
+        let mut numbers: Vec<(u64, bool)> = Vec::new();
         for pull in headed.iter().filter_map(|p| p["number"].as_u64()) {
-            numbers.push(pull);
-            if let Some(stack) = self.stack_of(repo, pull).await? {
-                numbers.extend(self.stack_members(repo, stack).await?);
+            match self.stack_of(repo, pull).await? {
+                Some(stack) => numbers.extend(
+                    self.stack_members(repo, stack)
+                        .await?
+                        .into_iter()
+                        .map(|n| (n, true)),
+                ),
+                None => numbers.push((pull, false)),
             }
         }
         numbers.sort_unstable();
         numbers.dedup();
         let mut disabled = Vec::new();
-        for number in numbers {
+        for (number, stacked) in numbers {
             let pull: Value = self.repo_json(repo, &format!("/pulls/{number}")).await?;
             if pull["state"] != "open" || pull["auto_merge"].is_null() {
                 continue;
             }
-            self.disable_pull_auto_merge_in(repo, pull["node_id"].as_str().unwrap_or_default())
-                .await?;
+            self.disable_pull_auto_merge_in(
+                repo,
+                pull["node_id"].as_str().unwrap_or_default(),
+                stacked,
+            )
+            .await?;
             disabled.push(number);
         }
         Ok(disabled)
     }
 
+    /// Turns auto-merge off on the pull request `node_id`; with `include_stack`, the stack's auto-merge covering it,
+    /// for every layer it covers, as a stacked pull request's is.
     pub async fn disable_pull_auto_merge_in(
         &self,
         repo: &str,
         node_id: &str,
+        include_stack: bool,
     ) -> anyhow::Result<()> {
-        self.graphql(
-            repo,
-            "mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }",
-            json!({"id": node_id}),
-        )
-        .await
-        .map(|_| ())
+        let mutation = if include_stack {
+            "mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id, includeStack: true}) { \
+             clientMutationId } }"
+        } else {
+            "mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }"
+        };
+        self.graphql(repo, mutation, json!({"id": node_id}))
+            .await
+            .map(|_| ())
     }
 
     /// Runs a GraphQL query or mutation with the repository's token; GraphQL errors come back as errors.
@@ -1654,7 +1759,8 @@ impl GitHubApp {
     /// Has GitHub merge a pull request once its required checks pass, with a merge method the repository allows.
     /// GitHub won't set auto-merge on one that can merge already ("Pull request is in clean status"): with
     /// `merge_if_clean`, that one is merged now instead, at the same head and with the same message, as auto-merge would
-    /// have. A stack's top leaves it out: merging the top alone would merge it into the layer below, not the stack.
+    /// have. A stack's top goes through [`Self::enable_stack_auto_merge`] instead: GitHub refuses this on a stacked pull
+    /// request.
     pub async fn enable_auto_merge(
         &self,
         repo: &str,
@@ -1662,21 +1768,7 @@ impl GitHubApp {
         expected_head: &str,
         merge_if_clean: bool,
     ) -> anyhow::Result<AutoMerge> {
-        let info: Value = self
-            .repo_get(repo, "", "application/vnd.github+json")
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        let method = [
-            ("allow_squash_merge", "SQUASH"),
-            ("allow_merge_commit", "MERGE"),
-            ("allow_rebase_merge", "REBASE"),
-        ]
-        .into_iter()
-        .find(|(setting, _)| info[*setting].as_bool() == Some(true))
-        .map(|(_, method)| method)
-        .context("the repository allows no merge method")?;
+        let (info, method) = self.merge_method(repo).await?;
         let pull_info = || async {
             let pull = self
                 .graphql(
@@ -1697,28 +1789,16 @@ impl GitHubApp {
             let message = merge_message(&pull);
             (Some(pull), Some(message))
         };
-        let enabled = match &message {
-            None => {
-                self.graphql(
-                    repo,
-                    "mutation($id: ID!, $method: PullRequestMergeMethod!, $head: GitObjectID!) { \
-                     enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method, \
-                     expectedHeadOid: $head}) { clientMutationId } }",
-                    json!({"id": pull_node_id, "method": method, "head": expected_head}),
-                )
-                .await
-            }
-            Some((headline, body)) => {
-                self.graphql(
-                    repo,
-                    "mutation($id: ID!, $method: PullRequestMergeMethod!, $head: GitObjectID!, $headline: String!, \
-                     $body: String!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method, \
-                     expectedHeadOid: $head, commitHeadline: $headline, commitBody: $body}) { clientMutationId } }",
-                    json!({"id": pull_node_id, "method": method, "head": expected_head, "headline": headline, "body": body}),
-                )
-                .await
-            }
-        };
+        let enabled = self
+            .arm_auto_merge(
+                repo,
+                pull_node_id,
+                method,
+                expected_head,
+                message.as_ref(),
+                false,
+            )
+            .await;
         match enabled {
             Ok(_) => Ok(AutoMerge::Set),
             Err(e) if merge_if_clean && e.to_string().contains("clean status") => {
@@ -1755,6 +1835,91 @@ impl GitHubApp {
                 .await?;
                 Ok(AutoMerge::Merged)
             }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The repository's settings, and the merge method auto-merge uses: the first it allows of squash, merge and
+    /// rebase.
+    async fn merge_method(&self, repo: &str) -> anyhow::Result<(Value, &'static str)> {
+        let info: Value = self
+            .repo_get(repo, "", "application/vnd.github+json")
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let method = [
+            ("allow_squash_merge", "SQUASH"),
+            ("allow_merge_commit", "MERGE"),
+            ("allow_rebase_merge", "REBASE"),
+        ]
+        .into_iter()
+        .find(|(setting, _)| info[*setting].as_bool() == Some(true))
+        .map(|(_, method)| method)
+        .context("the repository allows no merge method")?;
+        Ok((info, method))
+    }
+
+    /// GitHub's `enablePullRequestAutoMerge` at `head`, with the commit message given if any; with `include_stack`, for
+    /// the pull request and every one below it in its stack.
+    async fn arm_auto_merge(
+        &self,
+        repo: &str,
+        node_id: &str,
+        method: &str,
+        head: &str,
+        message: Option<&(String, String)>,
+        include_stack: bool,
+    ) -> anyhow::Result<Value> {
+        let mut variables = json!({"id": node_id, "method": method, "head": head});
+        let (declared, given) = match message {
+            None => ("", ""),
+            Some((headline, body)) => {
+                variables["headline"] = json!(headline);
+                variables["body"] = json!(body);
+                (
+                    ", $headline: String!, $body: String!",
+                    ", commitHeadline: $headline, commitBody: $body",
+                )
+            }
+        };
+        let stack = if include_stack {
+            ", includeStack: true"
+        } else {
+            ""
+        };
+        let mutation = format!(
+            "mutation($id: ID!, $method: PullRequestMergeMethod!, $head: GitObjectID!{declared}) {{ \
+             enablePullRequestAutoMerge(input: {{pullRequestId: $id, mergeMethod: $method, expectedHeadOid: $head\
+             {stack}{given}}}) {{ clientMutationId }} }}"
+        );
+        self.graphql(repo, &mutation, variables).await
+    }
+
+    /// Has a stack merge itself once its required checks pass: auto-merge on its top pull request `node_id`, covering
+    /// every layer below it (`includeStack`; GitHub refuses auto-merge on a stacked pull request alone), with the top
+    /// pinned at `top_sha`. No commit message is given: it would be the top's, on every layer's commit, so GitHub's own
+    /// is kept for each.
+    ///
+    /// GitHub won't set it on a stack whose every layer can merge already ("not needed"). That one isn't merged now:
+    /// the only merge that takes a stack (`merge-async`) pins the top's head alone, so a layer below pushed to
+    /// meanwhile would merge unreviewed. It's refused, saying it needs merging by hand.
+    pub async fn enable_stack_auto_merge(
+        &self,
+        repo: &str,
+        node_id: &str,
+        top_sha: &str,
+    ) -> anyhow::Result<()> {
+        let (_, method) = self.merge_method(repo).await?;
+        match self
+            .arm_auto_merge(repo, node_id, method, top_sha, None, true)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if e.to_string().contains("not needed") => bail!(
+                "every layer's required checks have already passed, so GitHub won't set it to merge ({e}), and \
+                 sloppod doesn't merge a stack itself, since GitHub's merge of a stack pins only its top"
+            ),
             Err(e) => Err(e),
         }
     }
@@ -1836,8 +2001,9 @@ impl GitHubApp {
         Ok(stacks.first().and_then(|stack| stack["number"].as_u64()))
     }
 
-    /// Has a stack merge itself once its required checks pass, through auto-merge on its top pull request, at
-    /// `top_sha`. Refused unless the stack holds exactly `pulls`, bottom to top: others in it would merge unreviewed.
+    /// Has a stack merge itself once its required checks pass, through auto-merge on its top pull request covering the
+    /// whole stack ([`Self::enable_stack_auto_merge`]), at `top_sha`. Refused unless the stack holds exactly `pulls`,
+    /// bottom to top: others in it would merge unreviewed.
     ///
     /// `layers` are each layer's branch and the commit it was proposed at, bottom to top. After turning auto-merge
     /// on, every layer must still be there with no push let through to it since `since`, or it's turned off again:
@@ -1863,11 +2029,42 @@ impl GitHubApp {
             bail!("the stack has no layers");
         };
         match self
-            .enable_auto_merge_held(repo, top_node_id, layers, top_sha, pushes, since, false)
+            .enable_auto_merge_held(
+                repo,
+                top_node_id,
+                layers,
+                top_sha,
+                pushes,
+                since,
+                MergeTarget::Stack,
+            )
             .await?
         {
-            Held::Enabled | Held::Merged => Ok(()),
+            Held::Merged => Ok(()),
             Held::Unsettled(why) => bail!("{why}"),
+            Held::Enabled => {
+                // `includeStack` covers whatever is below the top when GitHub acts, and nothing pins that: a pull
+                // request added to the stack meanwhile would merge unreviewed, so its members are read again. One
+                // added after this read isn't caught here.
+                let doubt = match self.stack_members(repo, stack).await {
+                    Ok(members) if members == pulls => return Ok(()),
+                    Ok(_) => format!(
+                        "stack #{stack} came to hold other pull requests while it was being set to merge"
+                    ),
+                    Err(e) => {
+                        format!("stack #{stack}'s pull requests couldn't be read again ({e})")
+                    }
+                };
+                match self
+                    .disable_pull_auto_merge_in(repo, top_node_id, true)
+                    .await
+                {
+                    Ok(()) => bail!("{doubt}"),
+                    Err(e) => bail!(
+                        "{doubt}, and auto-merge couldn't be turned off again ({e}): turn it off by hand"
+                    ),
+                }
+            }
         }
     }
 
@@ -1877,7 +2074,8 @@ impl GitHubApp {
     /// within the last few minutes keeps it off (one sent from another commit can't land while the branch is at the
     /// given one), and one let through or landed while it went on turns it off again. GitHub can't merge
     /// commits before their required checks pass, so turning it off in time is enough. Any doubt turns it off.
-    /// With `merge_if_clean`, one whose required checks have already passed is merged now instead ([`Held::Merged`]).
+    /// With [`MergeTarget::Pull`]'s `merge_if_clean`, one whose required checks have already passed is merged now instead
+    /// ([`Held::Merged`]); a stack never is.
     #[allow(clippy::too_many_arguments)]
     pub async fn enable_auto_merge_held(
         &self,
@@ -1887,7 +2085,7 @@ impl GitHubApp {
         sha: &str,
         pushes: &dyn PushLog,
         since: DateTime<Utc>,
-        merge_if_clean: bool,
+        target: MergeTarget,
     ) -> anyhow::Result<Held> {
         let names: Vec<&str> = branches.iter().map(|(branch, _)| *branch).collect();
         // The authorizer sees a push start, not land, so a push it let through lately may still be on its way. Only one
@@ -1907,11 +2105,17 @@ impl GitHubApp {
             )));
         }
         // A merge made now is pinned to `sha`, so nothing landed on it since: there is nothing to turn off.
-        if self
-            .enable_auto_merge(repo, node_id, sha, merge_if_clean)
-            .await?
-            == AutoMerge::Merged
-        {
+        let armed = match target {
+            MergeTarget::Pull { merge_if_clean } => {
+                self.enable_auto_merge(repo, node_id, sha, merge_if_clean)
+                    .await?
+            }
+            MergeTarget::Stack => {
+                self.enable_stack_auto_merge(repo, node_id, sha).await?;
+                AutoMerge::Set
+            }
+        };
+        if armed == AutoMerge::Merged {
             return Ok(Held::Merged);
         }
         let doubt = match self.moved_layer(repo, branches).await {
@@ -1930,7 +2134,11 @@ impl GitHubApp {
         let Some(doubt) = doubt else {
             return Ok(Held::Enabled);
         };
-        match self.disable_pull_auto_merge_in(repo, node_id).await {
+        let stacked = matches!(target, MergeTarget::Stack);
+        match self
+            .disable_pull_auto_merge_in(repo, node_id, stacked)
+            .await
+        {
             Ok(()) => Ok(Held::Unsettled(doubt)),
             Err(e) => bail!(
                 "{doubt}, and auto-merge couldn't be turned off again ({e}): turn it off by hand"
@@ -2198,6 +2406,8 @@ impl GitHubApp {
 #[derive(Debug, PartialEq)]
 pub struct UserToken {
     pub login: String,
+    /// GitHub's number for the user, which stays when they rename themselves and isn't given to anyone else.
+    pub user_id: Option<u64>,
     pub expires_at: Option<DateTime<Utc>>,
     pub repositories: Vec<String>,
     /// Of those, the ones GitHub says the token's user can push to (`permissions.push`), so a picker can offer them
@@ -2253,10 +2463,12 @@ pub async fn inspect_user_token(
         .get("github-authentication-token-expiration")
         .and_then(|h| h.to_str().ok())
         .and_then(token_expiry);
-    let login = user.json::<Value>().await?["login"]
+    let user: Value = user.json().await?;
+    let login = user["login"]
         .as_str()
         .context("GitHub's /user has no login")?
         .to_owned();
+    let user_id = user["id"].as_u64();
     let mut repositories = Vec::new();
     let mut writable = Vec::new();
     let mut more_repositories = false;
@@ -2286,6 +2498,7 @@ pub async fn inspect_user_token(
     }
     Ok(Ok(UserToken {
         login,
+        user_id,
         expires_at,
         repositories,
         writable,
@@ -2368,7 +2581,7 @@ pub mod tests {
                     "github-authentication-token-expiration",
                     "2026-11-30 12:00:00 UTC",
                 )],
-                Json(json!({"login": "octo"})),
+                Json(json!({"login": "octo", "id": 583231})),
             ))
         }
         let router =
@@ -2461,6 +2674,8 @@ pub mod tests {
         stacks: Option<Vec<(u64, Vec<u64>)>>,
         /// Branch heads of `o/r`.
         heads: Mutex<HashMap<String, String>>,
+        /// A pull request that joins the bottom of every stack once any pull request has auto-merge on.
+        joins_once_merging: Option<u64>,
         /// Head lookups fail while any pull request has auto-merge on.
         heads_fail_once_merging: bool,
         /// Pull requests of `o/r` that are merged.
@@ -2485,9 +2700,26 @@ pub mod tests {
         pub more_private: usize,
         /// Commits on GitHub, each with its parents, which comparisons walk; any other commit isn't there.
         pub commits: Mutex<HashMap<String, Vec<String>>>,
+        /// Workflow runs of `o/r` by id: their head branch and the repository it's in.
+        pub runs: Mutex<HashMap<u64, (String, String)>>,
+        /// Jobs of `o/r` by id, with the run each is part of.
+        pub jobs: Mutex<HashMap<u64, u64>>,
+        /// The installations have `actions: write`.
+        pub actions: std::sync::atomic::AtomicBool,
     }
 
     impl Fake {
+        /// The pull requests of the stack `number` is in, from the bottom up to it; None if it's in none.
+        fn stack_below(&self, number: u64) -> Option<Vec<u64>> {
+            let (_, members) = self
+                .stacks
+                .iter()
+                .flatten()
+                .find(|(_, members)| members.contains(&number))?;
+            let at = members.iter().position(|n| *n == number)?;
+            Some(members[..=at].to_vec())
+        }
+
         /// Adds an open pull request of `o/r` from `head`.
         pub fn open_pull(&self, number: u64, head: &'static str) {
             self.pulls.lock().unwrap().push((number, head, false));
@@ -2677,11 +2909,17 @@ pub mod tests {
         Path((_, _, number)): Path<(String, String, u64)>,
     ) -> Result<Json<Value>, StatusCode> {
         let stacks = fake.stacks.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-        stacks
+        let mut members = stacks
             .iter()
             .find(|(n, _)| *n == number)
-            .map(|(n, members)| Json(stack_json(*n, members)))
-            .ok_or(StatusCode::NOT_FOUND)
+            .map(|(_, members)| members.clone())
+            .ok_or(StatusCode::NOT_FOUND)?;
+        if let Some(joining) = fake.joins_once_merging
+            && fake.pulls.lock().unwrap().iter().any(|p| p.2)
+        {
+            members.insert(0, joining);
+        }
+        Ok(Json(stack_json(number, &members)))
     }
 
     /// #1 has a body; #2 has none, which GitHub gives as null.
@@ -2754,44 +2992,60 @@ pub mod tests {
                 "body": format!("Does {number}.\n\nCo-Authored-By: Claude <noreply@anthropic.com>"),
             }}}));
         }
-        if query.contains("enablePullRequestAutoMerge") {
-            let id = body["variables"]["id"].as_str().unwrap_or_default();
-            if fake
-                .clean
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|n| format!("PR{n}") == id)
-            {
-                return Json(
-                    json!({"errors": [{"message": "Pull request Pull request is in clean status"}]}),
-                );
-            }
-        }
-        if query.contains("enablePullRequestAutoMerge") {
-            fake.auto_merges
-                .lock()
-                .unwrap()
-                .push(body["variables"].clone());
-        }
-        let on = body["query"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("enablePullRequestAutoMerge");
         let id = body["variables"]["id"]
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        if body["query"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("markPullRequestReadyForReview")
-        {
+        if query.contains("markPullRequestReadyForReview") {
             fake.readied.lock().unwrap().push(id);
             return Json(json!({"data": {}}));
         }
+        let number: u64 = id
+            .strip_prefix("PR")
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_default();
+        let on = query.contains("enablePullRequestAutoMerge");
+        let include_stack = query.contains("includeStack: true");
+        // What it covers: with `includeStack`, turning it on, the pull request and those below it in its stack, and
+        // turning it off, the stack's request covering it, which this models as the whole stack; GitHub refuses a
+        // stacked pull request on its own.
+        let covered = match (fake.stack_below(number), include_stack) {
+            (Some(below), true) if on => below,
+            (Some(_), true) => fake
+                .stacks
+                .iter()
+                .flatten()
+                .find(|(_, members)| members.contains(&number))
+                .map(|(_, members)| members.clone())
+                .unwrap_or_default(),
+            (Some(_), false) => {
+                return Json(
+                    json!({"errors": [{"message": "Auto-merge is not supported for stacked pull requests."}]}),
+                );
+            }
+            (None, false) => vec![number],
+            (None, true) => {
+                return Json(
+                    json!({"errors": [{"message": "Pull request is not part of a stack"}]}),
+                );
+            }
+        };
+        if on {
+            let clean = fake.clean.lock().unwrap();
+            if covered.iter().all(|n| clean.contains(n)) {
+                let message = if include_stack {
+                    "Auto-merge is not needed because all requested pull requests are already mergeable"
+                } else {
+                    "Pull request Pull request is in clean status"
+                };
+                return Json(json!({"errors": [{"message": message}]}));
+            }
+            let mut variables = body["variables"].clone();
+            variables["include_stack"] = json!(include_stack);
+            fake.auto_merges.lock().unwrap().push(variables);
+        }
         for pull in fake.pulls.lock().unwrap().iter_mut() {
-            if format!("PR{}", pull.0) == id {
+            if covered.contains(&pull.0) {
                 pull.2 = on;
             }
         }
@@ -2818,14 +3072,41 @@ pub mod tests {
             ("o", "other") => OTHER,
             _ => return Err(StatusCode::NOT_FOUND),
         };
-        let permissions = json!({
+        let mut permissions = json!({
             "contents": "write",
             "issues": "write",
             "metadata": "read",
             "pull_requests": "write",
             "workflows": "write",
         });
+        if fake.actions.load(Ordering::SeqCst) {
+            permissions["actions"] = json!("write");
+        }
         Ok(Json(json!({"id": id, "permissions": permissions})))
+    }
+
+    async fn workflow_run(
+        State(fake): State<Arc<Fake>>,
+        Path((_, _, id)): Path<(String, String, u64)>,
+    ) -> Result<Json<Value>, StatusCode> {
+        let runs = fake.runs.lock().unwrap();
+        let (branch, repo) = runs.get(&id).ok_or(StatusCode::NOT_FOUND)?;
+        Ok(Json(
+            json!({"id": id, "head_branch": branch, "head_repository": {"full_name": repo}}),
+        ))
+    }
+
+    async fn workflow_job(
+        State(fake): State<Arc<Fake>>,
+        Path((_, _, id)): Path<(String, String, u64)>,
+    ) -> Result<Json<Value>, StatusCode> {
+        let run = *fake
+            .jobs
+            .lock()
+            .unwrap()
+            .get(&id)
+            .ok_or(StatusCode::NOT_FOUND)?;
+        Ok(Json(json!({"id": id, "run_id": run})))
     }
 
     async fn mint(
@@ -2872,6 +3153,8 @@ pub mod tests {
             .route("/repos/{owner}/{name}/commits/{*reference}", get(commit))
             .route("/repos/{owner}/{name}/issues/{number}", get(issue))
             .route("/repos/{owner}/{name}/compare/{*range}", get(compare))
+            .route("/repos/{owner}/{name}/actions/runs/{id}", get(workflow_run))
+            .route("/repos/{owner}/{name}/actions/jobs/{id}", get(workflow_job))
             .route("/graphql", post(graphql))
             .route("/user", get(user))
             .route("/app", get(app))
@@ -2937,6 +3220,23 @@ pub mod tests {
         let (fake, app) = serve(stacked()).await;
         assert_eq!(app.disable_auto_merge("o/r", "s-1").await.unwrap(), [3]);
         assert_eq!(auto_merging(&fake), [4]);
+    }
+
+    #[tokio::test]
+    async fn a_push_to_a_lower_layer_stops_a_stack_set_to_merge_as_a_whole() {
+        let (fake, app) = serve(unmerged()).await;
+        app.auto_merge_stack(
+            "o/r",
+            &merge(&[1, 2, 3]),
+            &LocalPushes::default(),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(auto_merging(&fake), [1, 2, 3]);
+        // Turned off once, through the first layer it covers, for all of them.
+        assert_eq!(app.disable_auto_merge("o/r", "s-2").await.unwrap(), [1]);
+        assert!(auto_merging(&fake).is_empty());
     }
 
     #[tokio::test]
@@ -3016,11 +3316,35 @@ pub mod tests {
         app.auto_merge_stack("o/r", &merge(&[1, 2, 3]), &pushes, since)
             .await
             .unwrap();
-        assert_eq!(auto_merging(&fake), [3]);
+        // Set on the top for the whole stack.
+        assert_eq!(auto_merging(&fake), [1, 2, 3]);
     }
 
     #[tokio::test]
     async fn auto_merge_merges_with_the_pull_request_s_own_title_and_description() {
+        let (fake, app) = serve(Fake {
+            stacks: None,
+            ..unmerged()
+        })
+        .await;
+        assert_eq!(
+            app.enable_auto_merge("o/r", "PR3", "c", false)
+                .await
+                .unwrap(),
+            AutoMerge::Set
+        );
+        // The title with its number, as GitHub's default headline; its description, without the agent's credit,
+        // instead of GitHub's default body with every commit author as a co-author.
+        let merges = fake.auto_merges.lock().unwrap();
+        assert_eq!(merges.len(), 1);
+        assert_eq!(merges[0]["headline"], "Pull 3 (#3)");
+        assert_eq!(merges[0]["body"], "Does 3.");
+        assert_eq!(merges[0]["method"], "SQUASH");
+        assert_eq!(merges[0]["include_stack"], false);
+    }
+
+    #[tokio::test]
+    async fn a_stack_s_auto_merge_covers_the_stack_with_each_layer_s_own_message() {
         let (fake, app) = serve(unmerged()).await;
         app.auto_merge_stack(
             "o/r",
@@ -3030,19 +3354,104 @@ pub mod tests {
         )
         .await
         .unwrap();
-        // The top's title with its number, as GitHub's default headline; its description, without the agent's
-        // credit, instead of GitHub's default body with every commit author as a co-author.
+        // The top's message would be every layer's: GitHub's own is kept for each.
         let merges = fake.auto_merges.lock().unwrap();
         assert_eq!(merges.len(), 1);
-        assert_eq!(merges[0]["headline"], "Pull 3 (#3)");
-        assert_eq!(merges[0]["body"], "Does 3.");
+        assert_eq!(merges[0]["id"], "PR3");
+        assert_eq!(merges[0]["head"], "c");
+        assert_eq!(merges[0]["include_stack"], true);
+        assert!(merges[0].get("headline").is_none());
         assert_eq!(merges[0]["method"], "SQUASH");
+    }
+
+    #[tokio::test]
+    async fn a_stack_whose_layers_can_all_merge_already_is_left_to_merge_by_hand() {
+        let (fake, app) = serve(Fake {
+            clean: Mutex::new(vec![1, 2, 3]),
+            ..unmerged()
+        })
+        .await;
+        let told = app
+            .auto_merge_stack(
+                "o/r",
+                &merge(&[1, 2, 3]),
+                &LocalPushes::default(),
+                Utc::now(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(told.contains("already passed"), "{told}");
+        assert!(told.contains("not needed"), "{told}");
+        assert!(fake.auto_merges.lock().unwrap().is_empty());
+        assert!(fake.merged_now.lock().unwrap().is_empty());
+        assert!(fake.merged.lock().unwrap().is_empty());
+        assert!(auto_merging(&fake).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_joining_the_stack_as_it_is_set_to_merge_turns_it_off() {
+        let (fake, app) = serve(Fake {
+            joins_once_merging: Some(9),
+            ..unmerged()
+        })
+        .await;
+        let told = app
+            .auto_merge_stack(
+                "o/r",
+                &merge(&[1, 2, 3]),
+                &LocalPushes::default(),
+                Utc::now(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(told.contains("other pull requests"), "{told}");
+        assert!(auto_merging(&fake).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_outside_a_stack_is_turned_off_on_its_own() {
+        let (fake, app) = serve(Fake {
+            pulls: Mutex::new(vec![(1, "s-1", true)]),
+            stacks: Some(vec![]),
+            ..Fake::default()
+        })
+        .await;
+        assert!(
+            app.disable_pull_auto_merge_in("o/r", "PR1", true)
+                .await
+                .is_err()
+        );
+        app.disable_pull_auto_merge_in("o/r", "PR1", false)
+            .await
+            .unwrap();
+        assert!(auto_merging(&fake).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stack_with_a_layer_still_waiting_on_its_checks_is_set_to_merge() {
+        let (fake, app) = serve(Fake {
+            clean: Mutex::new(vec![2, 3]),
+            ..unmerged()
+        })
+        .await;
+        app.auto_merge_stack(
+            "o/r",
+            &merge(&[1, 2, 3]),
+            &LocalPushes::default(),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(auto_merging(&fake), [1, 2, 3]);
     }
 
     #[tokio::test]
     async fn a_pull_request_whose_checks_have_passed_merges_now_at_the_approved_head() {
         let (fake, app) = serve(Fake {
             clean: Mutex::new(vec![3]),
+            stacks: None,
             ..unmerged()
         })
         .await;
@@ -3071,15 +3480,21 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn a_stack_s_top_isn_t_merged_alone_when_its_checks_have_passed() {
+    async fn a_stack_s_top_isn_t_set_to_merge_or_merged_alone() {
         let (fake, app) = serve(Fake {
             clean: Mutex::new(vec![3]),
             ..unmerged()
         })
         .await;
-        let refused = app.enable_auto_merge("o/r", "PR3", "c", false).await;
-        assert!(refused.unwrap_err().to_string().contains("clean status"));
+        let refused = app.enable_auto_merge("o/r", "PR3", "c", true).await;
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("not supported for stacked pull requests")
+        );
         assert!(fake.merged_now.lock().unwrap().is_empty());
+        assert!(auto_merging(&fake).is_empty());
     }
 
     #[test]
@@ -3138,7 +3553,7 @@ pub mod tests {
         app.auto_merge_stack("o/r", &merge(&[1, 2, 3]), &pushes, settled)
             .await
             .unwrap();
-        assert_eq!(auto_merging(&fake), [3]);
+        assert_eq!(auto_merging(&fake), [1, 2, 3]);
     }
 
     #[tokio::test]
@@ -3152,7 +3567,7 @@ pub mod tests {
         app.auto_merge_stack("o/r", &merge(&[1, 2, 3]), &pushes, since)
             .await
             .unwrap();
-        assert_eq!(auto_merging(&fake), [3]);
+        assert_eq!(auto_merging(&fake), [1, 2, 3]);
     }
 
     #[tokio::test]
@@ -3205,9 +3620,17 @@ pub mod tests {
             app.check_merging_stack("o/r", WATCHED).await.unwrap(),
             StackWatch::Moved(1)
         );
-        // Left on for the watch, which turns it off once it has kept what it will tell.
+        // Left on for the watch, which turns it off once it has kept what it will tell: for the whole stack, as
+        // GitHub refuses it for a stacked pull request alone.
         assert_eq!(auto_merging(&fake), [3]);
-        app.disable_pull_auto_merge_in("o/r", "PR3").await.unwrap();
+        assert!(
+            app.disable_pull_auto_merge_in("o/r", "PR3", false)
+                .await
+                .is_err()
+        );
+        app.disable_pull_auto_merge_in("o/r", "PR3", true)
+            .await
+            .unwrap();
         assert!(auto_merging(&fake).is_empty());
     }
 

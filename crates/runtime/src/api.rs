@@ -65,6 +65,19 @@ pub fn routes() -> Router<AppState> {
         .route("/sessions/{id}/highlights", get(list_highlights))
         .route("/sessions/{id}/shown", get(crate::shown::list_api))
         .route("/sessions/{id}/shown/{shown}", get(crate::shown::open_api))
+        .route(
+            "/sessions/{id}/shown/{shown}/publish",
+            post(crate::publications::publish_api),
+        )
+        .route("/publications", get(crate::publications::list_api))
+        .route(
+            "/publications/{id}",
+            delete(crate::publications::revoke_api),
+        )
+        .route(
+            "/publications/snapshots/{id}",
+            get(crate::publications::snapshot_api),
+        )
         .route("/sessions/{id}/waits", get(crate::waits::list_api))
         .route("/sessions/{id}/waits/{wait}", delete(crate::waits::end_api))
         .route(
@@ -108,6 +121,7 @@ pub fn routes() -> Router<AppState> {
         .route("/credentials/{id}/default", post(default_credential))
         .route("/credentials/{id}/webhook-secret", put(set_webhook_secret))
         .route("/credentials/{id}/refresh", post(refresh_credential))
+        .route("/credentials/{id}/secret", put(replace_secret))
         .route("/quotas", get(list_quotas))
         .route("/spend", get(get_spend))
         .route(
@@ -140,7 +154,9 @@ pub fn routes() -> Router<AppState> {
 fn decide_error(e: DecideError) -> ApiError {
     match e {
         DecideError::Invalid(message) => bad_request(message),
-        DecideError::Decided | DecideError::Moved => ApiError::conflict(e.to_string()),
+        DecideError::Decided | DecideError::Moved | DecideError::Stale(_) => {
+            ApiError::conflict(e.to_string())
+        }
         DecideError::Failed(e) => e.into(),
     }
 }
@@ -1899,6 +1915,42 @@ async fn refresh_credential(
     match state.credentials.refresh_github_user(&user, id).await? {
         Some(Ok(row)) => Ok(Json(row.to_api())),
         Some(Err(invalid)) => Err(bad_request(invalid.0)),
+        None => Err(not_found()),
+    }
+}
+
+#[derive(Deserialize)]
+struct NewSecret {
+    secret: String,
+    /// Replace a ChatGPT login with one for another account, which is otherwise refused.
+    #[serde(default)]
+    other_account: bool,
+}
+
+/// Gives one of the user's credentials a new secret in place, e.g. signing in again to an account its provider
+/// refused, so the grants naming it keep it.
+async fn replace_secret(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(id): Path<Uuid>,
+    Json(body): Json<NewSecret>,
+) -> ApiResult<impl IntoResponse> {
+    match state
+        .credentials
+        .replace_secret(&user, id, &body.secret, body.other_account)
+        .await?
+    {
+        Some(Ok(row)) => {
+            if row.kind == crate::credentials::CHATGPT {
+                let (state, login) = (state.clone(), row.clone());
+                tokio::spawn(async move { quota::read_chatgpt_login(&state, &login).await });
+            }
+            Ok(Json(row.to_api()))
+        }
+        Some(Err(crate::credentials::NotReplaced::Invalid(invalid))) => Err(bad_request(invalid.0)),
+        Some(Err(crate::credentials::NotReplaced::OtherAccount(why))) => {
+            Err(ApiError::conflict(why))
+        }
         None => Err(not_found()),
     }
 }

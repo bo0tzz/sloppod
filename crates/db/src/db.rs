@@ -566,7 +566,7 @@ pub struct SessionRow {
     pub parent_id: Option<Uuid>,
     /// When the session, which hit its usage limit, carries on by itself (#251).
     pub limited_until: Option<DateTime<Utc>>,
-    /// The session image its agent was last asked to make room for (#416).
+    /// The session image its agent was last asked to move off: the one its pod ran then (#416).
     pub image_nudged: Option<String>,
     /// How much of its workspace volume is used, and its size, in bytes, as its supervisor last said, and when (#455).
     pub disk_used: Option<i64>,
@@ -1108,10 +1108,18 @@ pub async fn deleted_sessions(db: &PgPool, owner: &str) -> sqlx::Result<Vec<Sess
     .map(readable_rows)
 }
 
-/// Ends a session's preview logins and the tokens not yet used (ADR 34), in the transaction that deletes or archives
-/// it, under the lock trading a token takes for the session: they go with the change, or neither does.
+/// Ends a session's preview logins, the tokens not yet used and its public links (ADR 34), in the transaction that
+/// deletes or archives it, under the lock trading a token takes for the session: they go with the change, or neither
+/// does.
 async fn end_previews(tx: &mut sqlx::PgConnection, id: Uuid) -> sqlx::Result<()> {
     lock_session_previews(&mut *tx, id).await?;
+    // Its public links end with it (ADR 34, 2026-12-21); the sweep deletes their snapshots.
+    sqlx::query(
+        "update publications set revoked_at = now() where session_id = $1 and revoked_at is null",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("delete from preview_tokens where session_id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -2192,15 +2200,25 @@ pub async fn set_archived(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
 
 /// A session placed again after its archive, or before an archive it was asked for, is an ordinary one again.
 pub async fn set_unarchived(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    // Archiving revoked its public links (ADR 34); one a release without them archived past is revoked here, before
+    // waking would make it serve again.
+    sqlx::query(
+        "update publications set revoked_at = now() where session_id = $1 and revoked_at is null \
+         and exists (select 1 from sessions where id = $1 and archived_at is not null)",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "update sessions set archived_at = null, archive_requested_at = null, archive_started_at = null \
          where id = $1 \
          and (archived_at is not null or archive_requested_at is not null or archive_started_at is not null)",
     )
     .bind(id)
-    .execute(db)
-    .await
-    .map(|_| ())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 /// Notes that the session's agent is being nudged to push the work of its checkouts in the state `nudged` stands for,
@@ -2594,7 +2612,7 @@ pub async fn known_sessions(db: &PgPool, ids: &[Uuid]) -> sqlx::Result<(Vec<Uuid
     Ok((rows.into_iter().map(|(id, _)| id).collect(), purged))
 }
 
-/// Records that the session's agent was asked to make room for `image` (#416).
+/// Records that the session's agent was asked to move off `image`, the one its pod runs (#416).
 pub async fn set_image_nudged(db: &PgPool, id: Uuid, image: &str) -> sqlx::Result<()> {
     sqlx::query("update sessions set image_nudged = $2 where id = $1")
         .bind(id)
@@ -3048,6 +3066,10 @@ pub struct ProposalRow {
     pub review_session_id: Option<Uuid>,
     /// What carrying it out waits on, while it does.
     pub progress: Option<Value>,
+    /// Whether it waits for the user at a version no review covers (ADR 24).
+    pub review_skipped: bool,
+    /// Why it reached its owner without the review it was to have, until a round starts again.
+    pub unreviewed: Option<String>,
 }
 
 impl ProposalRow {
@@ -3065,12 +3087,14 @@ impl ProposalRow {
             decided_at: self.decided_at.map(|d| d.to_rfc3339()),
             decided_by: self.decided_by.clone(),
             review_session_id: self.review_session_id,
+            review_skipped: self.review_skipped,
             summary: None,
             version: Some(proposal_version(&self.payload)),
             progress: self
                 .progress
                 .clone()
                 .and_then(|progress| serde_json::from_value(progress).ok()),
+            unreviewed: self.unreviewed.clone(),
         }
     }
 }
@@ -3193,7 +3217,7 @@ pub async fn matching_standing_approval(
     .await
 }
 
-pub(crate) const PROPOSAL_COLUMNS: &str = "id, session_id, kind, status, payload, result, error, reason, created_at, decided_at, decided_by, review_session_id, progress";
+pub(crate) const PROPOSAL_COLUMNS: &str = "id, session_id, kind, status, payload, result, error, reason, created_at, decided_at, decided_by, review_session_id, progress, review_skipped, unreviewed";
 
 /// A new proposal, `pending` a human's review or `in_review` by a review session first (ADR 24).
 pub async fn insert_proposal(
@@ -3203,14 +3227,28 @@ pub async fn insert_proposal(
     status: ProposalStatus,
     payload: &Value,
 ) -> sqlx::Result<ProposalRow> {
+    insert_proposal_unreviewed(db, session_id, kind, status, payload, None).await
+}
+
+/// [`insert_proposal`], saying why it goes to its owner without the review it was to have, if it does.
+pub async fn insert_proposal_unreviewed(
+    db: &PgPool,
+    session_id: Uuid,
+    kind: &str,
+    status: ProposalStatus,
+    payload: &Value,
+    unreviewed: Option<&str>,
+) -> sqlx::Result<ProposalRow> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "insert into proposals (id, session_id, kind, status, payload) values ($1, $2, $3, $4, $5) returning {PROPOSAL_COLUMNS}"
+        "insert into proposals (id, session_id, kind, status, payload, unreviewed) values ($1, $2, $3, $4, $5, $6) \
+         returning {PROPOSAL_COLUMNS}"
     )))
     .bind(Uuid::now_v7())
     .bind(session_id)
     .bind(kind)
     .bind(status.as_str())
     .bind(payload)
+    .bind(unreviewed)
     .fetch_one(db)
     .await
 }
@@ -3511,44 +3549,6 @@ impl ChangeRequestRow {
 const CHANGE_REQUEST_COLUMNS: &str =
     "id, proposal_id, version, note, comments, requested_by, created_at, answered_at, replies";
 
-/// Sends a proposal waiting for the user back to its author with `note` and `comments` (#52): `changes_requested`,
-/// only while it's `pending` with `payload` (what the user commented on). `None` when it isn't any more.
-pub async fn request_changes(
-    db: &PgPool,
-    id: Uuid,
-    payload: &Value,
-    note: Option<&str>,
-    comments: &Value,
-    requested_by: &str,
-) -> sqlx::Result<Option<(ProposalRow, ChangeRequestRow)>> {
-    let mut tx = db.begin().await?;
-    let row: Option<ProposalRow> = sqlx::query_as(AssertSqlSafe(format!(
-        "update proposals set status = 'changes_requested' where id = $1 and status = 'pending' and payload = $2 \
-         returning {PROPOSAL_COLUMNS}"
-    )))
-    .bind(id)
-    .bind(payload)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let request: ChangeRequestRow = sqlx::query_as(AssertSqlSafe(format!(
-        "insert into change_requests (id, proposal_id, version, note, comments, requested_by) \
-         values ($1, $2, $3, $4, $5, $6) returning {CHANGE_REQUEST_COLUMNS}"
-    )))
-    .bind(Uuid::now_v7())
-    .bind(id)
-    .bind(proposal_version(payload))
-    .bind(note)
-    .bind(comments)
-    .bind(requested_by)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(Some((row, request)))
-}
-
 /// Rejects a proposal waiting for the user with `reason` and their line `comments`, only while it's `pending` with
 /// `payload` (what they commented on), and keeps the comments with it as a request already answered, so they're there to
 /// read whatever becomes of the notice. `None` when it isn't any more.
@@ -3590,7 +3590,8 @@ pub async fn reject_with_comments(
     Ok(Some(row))
 }
 
-/// A proposal's requests for changes by its user, first to last.
+/// What the user said on a proposal's lines: the comments rejections carried, and requests for changes from before
+/// Reject took them (#52); first to last.
 pub async fn change_requests(db: &PgPool, proposal: Uuid) -> sqlx::Result<Vec<ChangeRequestRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select {CHANGE_REQUEST_COLUMNS} from change_requests where proposal_id = $1 order by created_at, id"
@@ -3598,35 +3599,6 @@ pub async fn change_requests(db: &PgPool, proposal: Uuid) -> sqlx::Result<Vec<Ch
     .bind(proposal)
     .fetch_all(db)
     .await
-}
-
-/// The user's request for changes its author hasn't answered yet, if the proposal waits on one.
-pub async fn open_change_request(
-    db: &PgPool,
-    proposal: Uuid,
-) -> sqlx::Result<Option<ChangeRequestRow>> {
-    sqlx::query_as(AssertSqlSafe(format!(
-        "select {CHANGE_REQUEST_COLUMNS} from change_requests c where proposal_id = $1 and answered_at is null \
-         and exists (select 1 from proposals p where p.id = c.proposal_id and p.status = 'changes_requested') \
-         order by created_at desc, id desc limit 1"
-    )))
-    .bind(proposal)
-    .fetch_optional(db)
-    .await
-}
-
-/// Records that the author sent the proposal back after a request for changes, with their replies.
-pub async fn answer_change_request(
-    db: &PgPool,
-    id: Uuid,
-    replies: Option<&str>,
-) -> sqlx::Result<()> {
-    sqlx::query("update change_requests set answered_at = now(), replies = $2 where id = $1")
-        .bind(id)
-        .bind(replies)
-        .execute(db)
-        .await?;
-    Ok(())
 }
 
 /// Grants a session `grant` until `expires_at`, if it runs out; returns its id.
@@ -3688,6 +3660,28 @@ pub async fn session_grant(db: &PgPool, session: Uuid, id: Uuid) -> sqlx::Result
     .fetch_optional(db)
     .await?;
     Ok(row.map(|(capability, params)| Grant::new(&capability, params)))
+}
+
+/// Takes `credential` off the accounts a session's grant of `capability` names (ADR 29), so it acts with the next one,
+/// unless it's the only one left. How many it names now, if it was taken off.
+pub async fn drop_grant_credential(
+    db: &PgPool,
+    session: Uuid,
+    capability: &str,
+    credential: &str,
+) -> sqlx::Result<Option<i32>> {
+    sqlx::query_scalar(
+        "update session_grants set params = jsonb_set(params, '{credentials}', (params->'credentials') - $3) \
+         where session_id = $1 and capability = $2 and jsonb_typeof(params->'credentials') = 'array' \
+           and params->'credentials' ? $3 and jsonb_array_length(params->'credentials') > 1 \
+           and (expires_at is null or expires_at > now()) \
+         returning jsonb_array_length(params->'credentials')",
+    )
+    .bind(session)
+    .bind(capability)
+    .bind(credential)
+    .fetch_optional(db)
+    .await
 }
 
 /// Changes one of a session's grants in one transaction: new params (e.g. narrowed), a new expiry (`Some(None)`: never),
@@ -4318,6 +4312,24 @@ pub async fn move_proposal(
     .await
 }
 
+/// Moves a proposal in review that won't get a verdict (its round stalled, or its review couldn't start) to `pending`, marked
+/// as no review covering it (ADR 24) and saying why (`reason`), in one write, so it's never pending unmarked or without
+/// the reason. `None` if it left review meanwhile.
+pub async fn send_on_unreviewed(
+    db: &PgPool,
+    id: Uuid,
+    reason: &str,
+) -> sqlx::Result<Option<ProposalRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "update proposals set status = 'pending', review_skipped = true, unreviewed = $2 \
+         where id = $1 and status = 'in_review' returning {PROPOSAL_COLUMNS}"
+    )))
+    .bind(id)
+    .bind(reason)
+    .fetch_optional(db)
+    .await
+}
+
 /// Replaces the payload of a proposal in review, if it's still `before` and its round has no verdict yet, and marks
 /// the round edited: an author's update during a round, which mustn't overwrite what the runtime pinned meanwhile, or
 /// slip in after a verdict for what it said before. `None` if it's no longer in review, its round has a verdict, or
@@ -4371,14 +4383,16 @@ pub async fn running_round_edited(db: &PgPool, proposal: Uuid) -> sqlx::Result<b
 }
 
 /// Sessions that could be parked to make room for a pod the cluster can't place (`room::check`): up and idle, quiet
-/// since before `quiet_since`, not deleted; each with whether it's a review session with nothing to review.
+/// since before `quiet_since`, not deleted, and not a utility session (ADR 26): judgements don't move its `active_at`,
+/// so it would always look the longest quiet, and the next judgement would wake it to wait for room itself. Each with
+/// whether it's a review session with nothing to review.
 pub async fn room_candidates(
     db: &PgPool,
     quiet_since: DateTime<Utc>,
 ) -> sqlx::Result<Vec<(SessionRow, bool)>> {
     let rows: Vec<SessionRow> = sqlx::query_as(AssertSqlSafe(format!(
         "select {SESSION_COLUMNS} from sessions where deleted_at is null and phase = 'idle' and active_at < $1 \
-         order by active_at"
+         and kind <> 'utility' order by active_at"
     )))
     .bind(quiet_since)
     .fetch_all(db)
@@ -4451,6 +4465,16 @@ pub async fn set_review_session(db: &PgPool, proposal: Uuid, session: Uuid) -> s
     sqlx::query("update proposals set review_session_id = $2 where id = $1")
         .bind(proposal)
         .bind(session)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Marks whether a proposal waits for the user at a version no review covers (ADR 24).
+pub async fn set_review_skipped(db: &PgPool, proposal: Uuid, skipped: bool) -> sqlx::Result<()> {
+    sqlx::query("update proposals set review_skipped = $2 where id = $1")
+        .bind(proposal)
+        .bind(skipped)
         .execute(db)
         .await?;
     Ok(())
@@ -4543,6 +4567,40 @@ pub async fn insert_highlight(
     .bind(text)
     .fetch_one(db)
     .await
+}
+
+/// [`insert_highlight`], unless one that says the same is open on any of the session's owner's sessions: one the
+/// runtime makes each time something happens (a review that can't run) is said once until the user has seen it,
+/// however many of their sessions it happens in.
+pub async fn insert_highlight_once(
+    db: &PgPool,
+    session: Uuid,
+    text: &str,
+) -> sqlx::Result<Option<HighlightRow>> {
+    let mut tx = db.begin().await?;
+    // Two made at once would each miss the other's uncommitted row.
+    sqlx::query(
+        "select pg_advisory_xact_lock(hashtextextended( \
+           (select owner from sessions where id = $1) || ':' || $2, 0))",
+    )
+    .bind(session)
+    .bind(text)
+    .execute(&mut *tx)
+    .await?;
+    let row = sqlx::query_as(AssertSqlSafe(format!(
+        "insert into highlights (id, session_id, text) select $1, $2, $3 \
+         where not exists (select 1 from highlights h join sessions s on s.id = h.session_id \
+           where s.owner = (select owner from sessions where id = $2) and s.deleted_at is null and h.text = $3 \
+           and h.seen_at is null and h.retracted_at is null) \
+         returning {HIGHLIGHT_COLUMNS}"
+    )))
+    .bind(Uuid::new_v4())
+    .bind(session)
+    .bind(text)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(row)
 }
 
 /// One of a session's highlights.
@@ -4835,6 +4893,21 @@ where
     F: FnOnce(ProposalRow) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<Option<(ProposalStatus, Value, T)>>>,
 {
+    follow_while_undecided_marking(db, id, false, work).await
+}
+
+/// As [`follow_while_undecided`], and with `unreviewed`, a move to `pending` also marks it as no review covering it
+/// (ADR 24), in the same write: an author's version sent on after the last review round.
+pub async fn follow_while_undecided_marking<T, F, Fut>(
+    db: &PgPool,
+    id: Uuid,
+    unreviewed: bool,
+    work: F,
+) -> anyhow::Result<Option<(ProposalRow, ProposalStatus, T)>>
+where
+    F: FnOnce(ProposalRow) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<(ProposalStatus, Value, T)>>>,
+{
     let mut tx = db.begin().await?;
     let row: Option<ProposalRow> = sqlx::query_as(AssertSqlSafe(format!(
         "select {PROPOSAL_COLUMNS} from proposals where id = $1 and status in ('pending', 'changes_requested') \
@@ -4851,11 +4924,13 @@ where
         return Ok(None);
     };
     let moved: ProposalRow = sqlx::query_as(AssertSqlSafe(format!(
-        "update proposals set status = $2, payload = $3 where id = $1 returning {PROPOSAL_COLUMNS}"
+        "update proposals set status = $2, payload = $3, \
+         review_skipped = review_skipped or ($4 and $2 = 'pending') where id = $1 returning {PROPOSAL_COLUMNS}"
     )))
     .bind(id)
     .bind(to.as_str())
     .bind(&payload)
+    .bind(unreviewed)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -4908,6 +4983,25 @@ pub async fn undecided_proposals(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> 
          and exists (select 1 from sessions s where s.id = p.session_id and s.deleted_at is null) \
          order by created_at"
     )))
+    .fetch_all(db)
+    .await
+    .map(readable_rows)
+}
+
+/// The undecided proposals of `kind` whose payload contains `contains` (`@>`), e.g. the marks of a work item.
+pub async fn undecided_proposals_containing(
+    db: &PgPool,
+    kind: &str,
+    contains: &Value,
+) -> sqlx::Result<Vec<ProposalRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {PROPOSAL_COLUMNS} from proposals p where status in ('pending', 'in_review', 'changes_requested') \
+         and kind = $1 and payload @> $2 \
+         and exists (select 1 from sessions s where s.id = p.session_id and s.deleted_at is null) \
+         order by created_at"
+    )))
+    .bind(kind)
+    .bind(contains)
     .fetch_all(db)
     .await
     .map(readable_rows)
@@ -5096,7 +5190,7 @@ pub async fn unpause_review(
     .map(|_| ())
 }
 
-/// Starts the next review round of a proposal; returns its number.
+/// Starts the next review round of a proposal, which is no longer unreviewed then; returns its number.
 pub async fn start_review_round(
     db: &PgPool,
     proposal: Uuid,
@@ -5104,7 +5198,8 @@ pub async fn start_review_round(
     replies: Option<&str>,
 ) -> sqlx::Result<i32> {
     sqlx::query_scalar(
-        "insert into reviews (proposal_id, round, head_sha, replies) \
+        "with reviewed as (update proposals set unreviewed = null where id = $1 and unreviewed is not null) \
+         insert into reviews (proposal_id, round, head_sha, replies) \
          values ($1, coalesce((select max(round) from reviews where proposal_id = $1), 0) + 1, $2, $3) \
          returning round",
     )
@@ -5113,6 +5208,60 @@ pub async fn start_review_round(
     .bind(replies)
     .fetch_one(db)
     .await
+}
+
+/// Keeps a review round that ended without a verdict, and why, and says how many of the owner's review rounds in a row
+/// had then ended without one, looking at no more than `up_to`: counted back from it until one that passed or asked
+/// for changes. `None` if it was kept already. Kept and counted under a lock of the owner's, so two stalls at once
+/// each count the streak they make.
+pub async fn record_review_stall(
+    db: &PgPool,
+    proposal: Uuid,
+    round: i32,
+    owner: &str,
+    reason: &str,
+    up_to: i64,
+) -> sqlx::Result<Option<i64>> {
+    let mut tx = db.begin().await?;
+    sqlx::query(
+        "select pg_advisory_xact_lock(hashtextextended('sloppod.review_stalls:' || $1, 0))",
+    )
+    .bind(owner)
+    .execute(&mut *tx)
+    .await?;
+    let kept: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "insert into review_stalls (proposal_id, round, owner, reason, created_at) \
+         values ($1, $2, $3, $4, clock_timestamp()) on conflict do nothing returning created_at",
+    )
+    .bind(proposal)
+    .bind(round)
+    .bind(owner)
+    .bind(reason)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(at) = kept else {
+        return Ok(None);
+    };
+    let streak = sqlx::query_scalar(
+        "with ended as ( \
+           (select r.finished_at as at, false as stalled from reviews r \
+              join proposals p on p.id = r.proposal_id join sessions s on s.id = p.session_id \
+              where s.owner = $1 and r.verdict is not null and r.finished_at <= $3 \
+              order by r.finished_at desc limit $2) \
+           union all \
+           (select created_at, true from review_stalls where owner = $1 and created_at <= $3 \
+              order by created_at desc limit $2)), \
+         latest as (select at, stalled from ended order by at desc limit $2) \
+         select count(*) from (select bool_and(stalled) over (order by at desc) as unbroken from latest) l \
+         where unbroken",
+    )
+    .bind(owner)
+    .bind(up_to)
+    .bind(at)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(streak))
 }
 
 /// Records the verdict of a proposal's running review round; `None` if no round is running.

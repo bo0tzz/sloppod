@@ -61,6 +61,33 @@
     font-size: 0.8125rem;
     line-height: 1.5;
   }
+  & .code-block {
+    position: relative;
+  }
+  & .copy-code {
+    @apply bg-light-100 border-light-200 text-dark/70 hover:text-dark absolute top-1.5 right-1.5 rounded-md border p-1;
+    cursor: pointer;
+    & svg {
+      width: 1rem;
+      height: 1rem;
+      fill: currentColor;
+    }
+    &[data-state='failed'] {
+      @apply text-danger;
+    }
+  }
+  /* Where there's a pointer to hover with, the button shows on hover, out of the code's way; on touch it's always there. */
+  @media (hover: hover) {
+    & .copy-code {
+      opacity: 0;
+      transition: opacity 0.15s;
+    }
+    & .code-block:hover .copy-code,
+    & .copy-code:focus-visible,
+    & .copy-code:not([data-state='idle']) {
+      opacity: 1;
+    }
+  }
   & pre code {
     background: none;
     padding: 0;

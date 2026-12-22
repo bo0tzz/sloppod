@@ -540,3 +540,115 @@ async fn what_claude_code_counted_on_an_endpoint_model_is_left_out(db: PgPool) {
         Some(vec!["litellm/ns/p".to_owned()])
     );
 }
+
+/// What a session used on an endpoint model, as Claude Code exports it: a delta series of its token counter of a type.
+fn endpoint_tokens(
+    session: Uuid,
+    model: &str,
+    kind: &str,
+    readings: &[(i64, f64)],
+) -> serde_json::Value {
+    series(
+        json!({"__name__": "claude_code.token.usage", "sloppod.temporality": "delta", "sloppod.session.id": session.to_string(), "sloppod.model": model, "type": kind}),
+        readings,
+    )
+}
+
+async fn tokens(db: &PgPool, session: Uuid) -> Vec<(String, String, f64)> {
+    sqlx::query_as(
+        "select model, type, tokens from session_tokens where session_id = $1 order by model, type",
+    )
+    .bind(session)
+    .fetch_all(db)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_sessions_tokens_on_endpoint_models_are_kept_by_model_and_type(db: PgPool) {
+    let graph = crate::work::create_graph(&db, "dev", "costs")
+        .await
+        .unwrap()
+        .id;
+    let flash = "endpoint:litellm/ai/main:deepseek-v4.1-flash";
+    let flash_item = item(&db, graph, "flash").await;
+    let session = linked_session(&db, flash_item, 60, 100).await;
+    // One read by the release before tokens were, from the start: its tokens are read from its start, its cost isn't
+    // read again.
+    let earlier = linked_session(&db, item(&db, graph, "earlier").await, 60, 100).await;
+    sqlx::query(
+        "insert into session_costs (session_id, dollars, read_to, whole, endpoint_locations) \
+         values ($1, 1.0, $2, true, '{litellm/ai/main}')",
+    )
+    .bind(earlier)
+    .bind(at(150))
+    .execute(&db)
+    .await
+    .unwrap();
+    let on_endpoint = |session: Uuid, readings: &[(i64, f64)]| {
+        series(
+            json!({"__name__": "claude_code.cost.usage", "sloppod.temporality": "delta", "sloppod.session.id": session.to_string(), "sloppod.model": flash}),
+            readings,
+        )
+    };
+    let base = query_api(vec![
+        // Another session's, from when the store's data starts.
+        cost(Uuid::now_v7(), &[(0, 0.5)]),
+        cost(session, &[(70, 1.0)]),
+        on_endpoint(session, &[(80, 164.0)]),
+        endpoint_tokens(session, flash, "input", &[(80, 1000.0), (90, 500.0)]),
+        endpoint_tokens(session, flash, "output", &[(80, 200.0)]),
+        endpoint_tokens(session, flash, "cacheRead", &[(90, 30000.0)]),
+        // Not on an endpoint model: its cost counter has it.
+        series(
+            json!({"__name__": "claude_code.token.usage", "sloppod.temporality": "delta", "sloppod.session.id": session.to_string(), "type": "input"}),
+            &[(70, 99.0)],
+        ),
+        cost(earlier, &[(70, 1.0)]),
+        on_endpoint(earlier, &[(80, 164.0)]),
+        endpoint_tokens(earlier, flash, "output", &[(80, 70.0)]),
+    ])
+    .await;
+    read_all(&db, &base, 200).await;
+    assert_eq!(spend(&db, session).await, Some((1.0, true)));
+    assert_eq!(
+        tokens(&db, session).await,
+        vec![
+            (flash.to_owned(), "cacheRead".to_owned(), 30000.0),
+            (flash.to_owned(), "input".to_owned(), 1500.0),
+            (flash.to_owned(), "output".to_owned(), 200.0),
+        ]
+    );
+    assert_eq!(spend(&db, earlier).await, Some((1.0, true)));
+    assert_eq!(
+        tokens(&db, earlier).await,
+        vec![(flash.to_owned(), "output".to_owned(), 70.0)]
+    );
+    let tokens_to: Option<DateTime<Utc>> =
+        sqlx::query_scalar("select tokens_to from session_costs where session_id = $1")
+            .bind(earlier)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(tokens_to.is_some_and(|to| to >= at(100)));
+
+    // Priced at what the endpoint publishes, the item costs its counter's dollars off endpoints and its tokens.
+    sqlx::query(
+        "insert into endpoint_prices (model, input, output, cache_read, fetched_at) values ($1, 1e-6, 2e-6, 1e-7, now())",
+    )
+    .bind(flash)
+    .execute(&db)
+    .await
+    .unwrap();
+    done(&db, &[flash_item]).await;
+    let actual = crate::work::costs::load(&db, graph)
+        .await
+        .unwrap()
+        .actual(flash_item);
+    // $1 off endpoints, 1,500 input tokens, 200 output and 30,000 cache reads.
+    let expected = 1.0 + 1500.0 * 1e-6 + 200.0 * 2e-6 + 30000.0 * 1e-7;
+    assert!(
+        actual.is_some_and(|a| (a - expected).abs() < 1e-9),
+        "{actual:?}"
+    );
+}

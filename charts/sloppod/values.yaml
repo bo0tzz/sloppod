@@ -55,6 +55,8 @@ session:
   cpu: ""
   # Also sets how many jobs cargo runs at once in a session pod: one per GiB, at least 2.
   memory: 4Gi
+  # The memory of each owner's utility session pod, which only runs the runtime's one-shot judgements (ADR 26).
+  utilityMemory: 1Gi
   # The PriorityClass every session pod runs at; empty leaves it to the cluster's default. The chart doesn't create it:
   # it has to exist already. All sessions share the one class, so none preempts another, which room-making relies on.
   # Running session pods keep the class they were placed with: park live sessions before changing it (docs/deploy.md).
@@ -119,6 +121,15 @@ auth:
 # <publicUrl>/oauth/callback. Changing it later makes sloppod another client to them, and every sign-in is done again.
 # Empty, signing in is off.
 publicUrl: ""
+
+# Where published files' public links point (ADR 34, 2026-12-21), https, when /public/ is routed on another host than
+# publicUrl's, e.g. on an external gateway while the UI stays internal; see docs/deploy.md. Empty, links are on
+# publicUrl, or without it on the UI's own origin. On a host of its own (not publicUrl's), published pages also run their
+# own inline scripts, in an opaque origin with no fetches (ADR 34, 2026-12-22); never set it to the UI's host.
+publishUrl: ""
+
+# The most one owner's published files' snapshots may hold together, a Kubernetes quantity.
+publishQuota: 500Mi
 
 # Where the user opens what sessions serve (ADR 34): a domain under the UI's registrable domain, e.g.
 # preview.sloppod.example for a UI at sloppod.example. Each port a session serves gets a host of its own under it
@@ -188,10 +199,10 @@ tolerations: []
 # Empty spreads the replicas across nodes where it can (preferred anti-affinity), so one node going down takes one.
 affinity: {}
 
+# The chart always restricts the runtime's ingress (the authorizer port only from Cilium's Envoy, the API from these
+# entities), and with the tool store on, its installer's egress to DNS and public addresses over HTTP(S). There's no
+# switch for them: sloppod needs Cilium anyway, for its sessions' policies and listeners.
 networkPolicy:
-  # Restrict the runtime's ingress (the authorizer port only from Cilium's Envoy, the API from these entities), and with
-  # the tool store on, its installer's egress to DNS and public addresses over HTTP(S).
-  enabled: true
   httpFrom: [cluster, ingress]
 
 # `helm test`, which Flux runs after an upgrade with `spec.test.enable` and rolls back on failure (docs/deploy.md,
@@ -283,6 +294,14 @@ telemetry:
     idleSpend:
       window: 2h
       dollars: 5
+    # The runtime's own model calls (the utility session: cost estimates, the turn-end judge) costing at least `dollars`
+    # over `window` for an owner, and more than `share` of what that owner's work sessions and sub-sessions cost on
+    # Claude models then
+    # (work on endpoint models isn't counted).
+    runtimeInference:
+      window: 1d
+      dollars: 5
+      share: 0.1
     # A session's pod unschedulable for longer than this. Reads kube-state-metrics.
     unschedulableFor: 15m
     authorizer:
@@ -297,6 +316,11 @@ telemetry:
     flaky:
       window: 1d
       share: 0.2
+      min: 5
+    # Review rounds ending `stalled`, without a verdict, as a share of those over `window`, once at least `min` ended.
+    reviewStalls:
+      window: 2h
+      share: 0.5
       min: 5
     # The egress authorizer's p99 above `seconds` over `window`, for as long.
     authzSlow:

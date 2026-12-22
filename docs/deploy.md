@@ -6,7 +6,8 @@ sloppod ships as an OCI Helm chart, `oci://ghcr.io/bo0tzz/charts/sloppod`, publi
 - `ghcr.io/bo0tzz/sloppod-session`: the session image with the supervisor, the Claude Code adapter, mise and the memini plugin.
   A new session image reaches running sessions as they go quiet: a session idle for 15 minutes, with no turn, nothing queued, no open request and none of its agent's commands running, whose pod runs another image, gets a new pod, and its agent resumes the conversation.
   While any session pod can't be placed for lack of resources, no pod is replaced (#454).
-  A session whose agent was asked to make room for the image (its pod over a day old) gets one once it has been quiet for a minute, checked every minute.
+  An open `ask_user` question doesn't hold it up: the runtime keeps it, and its answer reaches the agent in the new pod.
+  A session whose agent was asked to make room (once its pod is over a day old, and once per pod: every merge to main publishes an image) gets one once it has been quiet for a minute, checked every minute.
   A session whose supervisor predates reporting its commands waits for 2 hours of quiet instead
 
 Releases are `v<version>` tags: chart `<version>` on images tagged `v<version>` (and `latest`).
@@ -92,10 +93,15 @@ Each image records what it was built from, and the runtime reports it: a page's 
   - the runtime → the Kubernetes API, GitHub, Postgres and the bucket
 
   sloppod writes its own CiliumNetworkPolicy per session pod.
+  The chart always applies its own: the runtime's ingress (the ports above, and `networkPolicy.httpFrom` to the API, by default `[cluster, ingress]`) and, with the tool store, its installer's egress (below).
+  There's no value that turns them off.
+  **Upgrading from a release that had `networkPolicy.enabled`:** a deployment that set it to `false` gets both policies on upgrade, so check that `httpFrom` covers whatever reaches the API (an ingress controller in the cluster is `cluster`; one outside it needs `world` or its own entity), and drop the stale value.
 - **Room for session pods:** each session pod requests its `session.memory` (and CPU) at the same priority as the others, so Kubernetes doesn't preempt one for another.
+  An owner's utility session, which runs the runtime's judgements ([ADR 26](adr/0026-runtime-inference.md)), requests `session.utilityMemory` (1Gi) instead.
   `session.priorityClassName` sets that priority for all of them, and `priorityClassName` the runtime pod's, so a busy cluster doesn't preempt what every session depends on; the chart doesn't create either PriorityClass, so it has to exist already.
   A session pod already running keeps the priority it was placed with, so changing `session.priorityClassName` mixes old and new until each is placed again, and a new session at a higher class can preempt a running one meanwhile: park the live sessions before changing it (they take the new class when they wake), or give the new class `preemptionPolicy: Never`.
   When a session's pod can't be scheduled for lack of resources, the runtime parks quiet sessions to make room for it and holds back image rolls ([ADR 25](adr/0025-session-lifecycle.md)); the session shows why it waits.
+  A utility session isn't parked to make room: the next judgement would only wake it to wait for room itself.
   Size the nodes for the sessions you expect to have working at once; parked ones take no room.
   The runtime reads pods' `PodScheduled` condition, through its watch on session pods.
   Cargo in a session runs one job per GiB of `session.memory` (at least 2; `CARGO_BUILD_JOBS` in the pod), rather than one per CPU of the node, so a fresh build of a large dependency tree fits the pod: sloppod's own peaked at about 4.9 GB with 20 jobs, 3.6 GB with 8 and 2 GB with 4.
@@ -119,6 +125,7 @@ Everything else is added in the UI, under Settings, after the first login:
 - **A GitHub App:** its app ID and private key (PEM).
   Sessions act through it, commit as its bot user (`<slug>[bot]`), and it opens approved pull requests and files approved issues, so it needs **Contents: read & write**, **Pull requests: read & write**, **Issues: read & write** and **Metadata: read**, installed on every repository sessions may work on.
   With **Workflows: read & write** as well, sessions can also push changes to `.github/workflows`; without it, GitHub refuses those pushes.
+  With **Actions: read & write**, sessions can re-run failed jobs of workflow runs on branches they may push, such as a flaky check; without it, the authorizer refuses those re-runs.
   The repositories a first message can pick from are its installations.
   (`sl0pz`, the app sloppod itself is developed with, has these on `bo0tzz/sloppod`.)
 - **The GitHub App's webhook, optionally** ([#204](https://github.com/bo0tzz/sloppod/issues/204)): without it, the runtime polls GitHub for what changes on the pull requests it opened, every minute (every 30 seconds for those waiting to merge).
@@ -190,6 +197,9 @@ With release `sloppod`, the runtime Service is `sloppod`, port `http` (8080).
 The runtime runs as `replicas` pods (2 by default) that share the sessions ([ADR 38](adr/0038-several-runtime-replicas.md)): each session is owned by one of them, and the others forward its calls there over the peer link (port 8083).
 A deploy rolls them one at a time (`RollingUpdate`, `maxSurge: 1`, `maxUnavailable: 0`): the new pod is ready before an old one stops, and the stopping one drains, handing its sessions to the others, turns in flight included (below, "What else a stopping runtime does").
 UIs reconnect to another replica and pick up where they were.
+While old and new pods both serve, a page's own files can be asked of a pod of the other build: a file under `/_app/` that a pod lacks is a 404 there (only page routes get `index.html`), and the page loads itself again rather than show an error.
+It tries that once a minute: if the load it tries asks a pod of the other build again, it shows SvelteKit's error page, and a reload then fixes it.
+This needs the release that added it on both sides: in the roll to that release, the old pods still answer a missing file with `index.html`, and pages they served don't reload themselves.
 With more than one replica, the chart adds a PodDisruptionBudget (`maxUnavailable: 1`), so a node drain takes one replica at a time, and prefers to put the replicas on different nodes (pod anti-affinity on `kubernetes.io/hostname`; an `affinity` value of your own replaces it).
 One replica is still supported: it owns every session and nothing is forwarded; a deploy surges a second pod and hands the sessions to it, but a node going down or a crash leaves nothing serving until it is replaced.
 Each replica needs its own Postgres connections (Cluster prerequisites, above), and so do the pods a deploy adds while it rolls.
@@ -369,7 +379,9 @@ One whose row was forgotten writes it again as no such target, and becomes one a
 Its supervisor is sent there first (`Redirect`): it stops reading the agent and ends the link, so what it sent before is recorded by the old owner, and what the agent says after waits for the new one.
 The old owner sends nothing on the link after the `Redirect`.
 A queued message it would have sent as the next turn goes back to the queue, and the new owner sends it once its link is up.
-A command run in the pod then fails at once, as on a link that went, and a Stop made then doesn't reach the agent: the turn carries on at the new owner.
+A Stop or a command run in the pod that the link refuses then waits for the lease to move (up to 15 seconds), and goes to the new owner, on whichever replica it was made.
+A command already sent to the pod isn't sent again: it fails as on a link that went.
+The new owner holds such a command, up to 10 seconds, until its link has taken over the agent; a Stop made before then cancels the turn it takes over (up to 15 seconds after the Stop).
 A permission answer doesn't reach the agent, whose supervisor still has the request waiting: the new owner asks it again.
 Once the link's handler has finished with it (or after 5 seconds, when the replica drops it; a handler still busy 2 seconds after that keeps the session), and a turn or steer answered on it has stored what that settled, the session's lease moves in one statement (a session where that takes over 3 seconds stays).
 The new owner's link waits up to 10 seconds for that lease rather than taking the session over, and is refused, to try again, if the old owner still has it by then.
@@ -378,6 +390,10 @@ A session whose supervisor is still preparing its pod or agent, or whose agent t
 Then it closes its UIs' `/acp` connections with "going away" (1001), and they reconnect to another replica.
 With no other replica to take them (a Deployment that stops its one replica before starting the next, as `Recreate` does), its sessions with a link stay where they are until it exits, and their supervisors reconnect to the next runtime as before; those without one are released as above.
 Sessions on Claude or Codex aren't affected: they reach their providers through the egress listener, not the runtime.
+Meanwhile it lets the model answers in flight on its endpoint proxy finish, for up to 60 seconds, and refuses new ones.
+Its servers (the UI and API, the sessions' port, the authorizer and the previews) keep accepting all along, and for at least 8 seconds after `SIGTERM`: its endpoint's removal takes about that long to reach Envoy Gateway and Cilium, which send it requests until then.
+Only once the drain is done and those seconds have passed do they stop accepting; the runtime waits up to 5 seconds for the requests in flight (the authorizer's connections get a GOAWAY, so Envoy opens new ones to another replica), and no later than 62 seconds after `SIGTERM`, so deregistering and sending its last traces still fit in the grace period.
+What's still open after that, such as Envoy's access log streams, goes on until the replica exits.
 
 **Context windows.**
 Claude Code doesn't know an endpoint's models, so without a window it assumes its default and compacts against that, often far too early.
@@ -386,12 +402,7 @@ Sessions get it as `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, and Claude Code's auto-comp
 A model without one keeps Claude Code's default and its warning about it.
 A manual endpoint that is a LiteLLM proxy isn't asked for its `/model/info`; give the windows by hand.
 
-**Auto mode on an endpoint model.**
-In auto mode Claude Code asks Anthropic's API to classify tool calls on the server, with the `auto-mode-classifier` beta (the change behind [auto-mode classifier billing](https://code.claude.com/docs/en/auto-mode-classifier-billing)).
-An endpoint that isn't Anthropic's answers without a verdict, so Claude Code would fall back to classifying with its own requests and warn that the session "isn't eligible because your requests go through 127.0.0.1:7811".
-There's nothing for the runtime's `/inference` route to implement there: the verdict comes from Anthropic's model, and the endpoint's model classifies anyway.
-So sessions on an endpoint model run with `CLAUDE_CODE_AUTO_MODE_SERVER=0`, which has Claude Code classify locally, on the endpoint's model, from the start, without the warning.
-Sessions on a Claude account reach Anthropic's API directly (through the egress proxy, not `/inference`), so the server classifier works for them and they don't see it.
+Sessions run Claude Code in `bypassPermissions` (docs/api.md), so it makes no auto mode classifier requests, to an endpoint or to Anthropic's API.
 
 ### With the LiteLLM operator
 
@@ -602,15 +613,19 @@ When a sign-in lapses (its refresh token was revoked or expired), the owner sees
 The tool store ([ADR 12](adr/0012-tooling-via-mise.md)) is one volume of the tools sessions' `mise.toml` files ask for, so each tool and version is downloaded and installed once for every session rather than once per session.
 Only the runtime's installer writes it: on a session's request it runs a Job (`sloppod-tool-install-…`, with the session image) that mounts the store read-write, one at a time across the runtime's replicas.
 The installer locks the requested versions itself, from mise's registry and upstream, and refuses a tool whose entry in the session's `mise.lock` disagrees, so one session can't poison a tool for the others.
-It keeps its own lock of each tool in its download cache for a day.
+It keeps its own lock of each tool in the store for a day.
 Within that day, it doesn't lock a tool upstream again when the store has it installed from what that lock names and the session's lock agrees with it; otherwise it locks the tool upstream then and there.
+The runtime mounts the store read-only and makes the same check itself, so it answers for such tools without starting a Job, and starts one only for the rest.
 Once a kept lock is a day old, the next request for that tool locks it upstream again, so an asset upstream replaced under the same version is found then, if that lock succeeds.
 A tool upstream won't lock is refused on its own, without the rest of the session's tools.
-It takes aqua, `github:`, packslip (for projects on GitHub) and core tools (node, rust and the like) without tool options.
+It takes aqua, `github:`, `gitlab:`, `forgejo:`, packslip (for projects on GitHub) and core tools (node, rust and the like) without tool options.
 Sessions mount the store read-only.
 At start, a session on a repository with a `mise.lock` asks the installer for the repository's tools instead of installing them into its own volume, and mise runs them from the store (`MISE_SHARED_INSTALL_DIRS`).
+A session keeps an answer with no tool refused for cause on its volume, and when it starts again (a wake) with the same request, and the store still records each tool it served as installed, it goes on from that answer without asking again; an answer that refused a tool as one the store doesn't take holds only until the runtime is upgraded, since which tools the store takes changes with it.
+So a wake doesn't wait on the installer when the tools haven't changed, and a session that already had a tool keeps its build until its request changes, even if upstream has since replaced that version's asset.
 A store entry the installer refuses because upstream has since replaced it is left out of the session's view of the store, so the old build doesn't run.
-A tool the installer refuses (one it doesn't take, a lock that disagrees with upstream, a failed download) isn't installed into the session's volume either: the session starts without it, and its status says why, per tool.
+A tool the store doesn't take (an `npm:`, `cargo:`, `go:` or `pipx:` tool, one with tool options) installs into the session's own volume instead, only at its locked version and verified against the lockfile, as without the store; the store's build of such a tool without its options is left out of the session's view.
+A tool the installer refuses for cause (a lock that disagrees with upstream, a store entry upstream has replaced, a failed download) isn't installed into the session's volume: the session starts without it, and its status says why, per tool.
 Tools the agent adds later, and versions the store lacks, install into the session's own volume as before.
 Rust toolchains in the store are linked into each session's own `RUSTUP_HOME`, so a toolchain the store lacks still installs there.
 Without the store, sessions install their locked tools into their own volume.
@@ -629,8 +644,10 @@ toolStore:
 ```
 
 The chart then makes both claims and grants the runtime `get`, `list`, `create` and `delete` on Jobs and `get` on `pods/log` in its namespace, where it reads each installer's answer.
-With `networkPolicy.enabled` (the default), the chart holds the installer's pods (`app.kubernetes.io/component: sloppod-tool-installer`) to DNS and public addresses on ports 443 and 80, never the cluster or a private network: a session can name a packslip project whose signed resources point anywhere.
-They need GitHub, the tools' download hosts (e.g. `nodejs.org`, `static.rust-lang.org`) and mise's aqua registry; a proxy or mirror on a private address needs that policy widened.
+It also mounts the store's claim read-only in the runtime's pods.
+The chart always holds the installer's pods (`app.kubernetes.io/component: sloppod-tool-installer`) to DNS and public addresses on ports 443 and 80, never the cluster or a private network: a session can name a GitLab or Forgejo project whose release links, or a packslip project whose signed resources, point anywhere.
+They need GitHub, GitLab and Forgejo hosts for their tools, the tools' download hosts (e.g. `nodejs.org`, `static.rust-lang.org`) and mise's aqua registry.
+A proxy or mirror on a private address needs a CiliumNetworkPolicy of your own that also selects those pods and allows it: Cilium adds up the policies that select a pod.
 If the namespace has other default-deny policies, allow them that egress too.
 
 ## Kubernetes access (optional)
@@ -829,7 +846,7 @@ Each account with usage limits (a Claude account, a ChatGPT login) whose quota h
 - `sloppod.quota.limited`: `1` while its provider refuses it, `0` otherwise;
 - `sloppod.quota.sessions_in_turn`: how many sessions are in a turn on it;
 - `sloppod.autopilot.slots_taken`: while an autopilot run goes on it, how many sessions hold the run's slots.
-While a run on it is paced (`docs/api.md`, Pacing), each also has, with `sloppod.credential.id`, `.owner` and `sloppod.autopilot.run.id`, what the run's last pass decided by, as the run's `pace` shows it: `sloppod.autopilot.rate` (five-hour utilization per hour per session), `.others` (per hour, the account's other use as projected over the window, when the rate is by spend), `.target` (sessions the window has room for) and `.need` (utilization a session takes to see it through).
+While a run on it is paced (`docs/api.md`, Pacing), each also has, with `sloppod.credential.id`, `.owner` and `sloppod.autopilot.run.id`, what the run's last pass decided by, as the run's `pace` shows it: `sloppod.autopilot.rate` (five-hour utilization per hour per session), `.others` (per hour, the account's other use as projected over the window, when the rate is by spend), `.target` (sessions the window has room for) and `.need` (utilization a session takes to see it through), and the account's fit as the pass went by it, once fitted: `sloppod.autopilot.fit.per_dollar` (five-hour utilization per dollar its sessions spend) and `.fit.baseline` (per hour, its use outside sloppod).
 They plot next to `sloppod.quota.utilization` and `.slots_taken`; the event below has what they were worked out from.
 
 They come from the same usage reports the usage meters show (Claude Code's in its sessions, ChatGPT's usage endpoint every 5 minutes), read again every 30 seconds; the runtime keeps no history of them, VictoriaMetrics does.
@@ -838,8 +855,12 @@ A run on a Claude account can't start without one, and starts nothing new while 
 It also reads a week of them to estimate what a run it suggests before an account's weekly reset could spend; without a query API it suggests none.
 Work items' costs and estimates ([ADR 37](adr/0037-cost-estimates.md)) come from the same counter: the runtime reads what each session linked to an item spent once it has gone quiet, a few sessions a minute, and keeps it, so it no longer depends on the store's retention; without a query API there are none.
 After the upgrade to the release that leaves endpoint models out, the runtime reads every session again from its start, a few a minute, into a table of its own (`session_costs`; the release before keeps `session_spend`, so a rollback and its return don't mix the two): until its sessions are read, an item shows no cost, and a session whose start the store no longer has leaves its items uncosted.
+After the upgrade to the release that prices endpoint models from their tokens, the runtime reads the tokens of each session that was on one from its start, a few a minute (`session_tokens`); until then, and for a session whose start the store no longer has, its items show no cost.
 A session that started before the store's earliest data, or within 30 minutes of it, leaves its items without a cost.
 The runtime reads the gauges back by name either as exported (`sloppod.quota.utilization`, label `sloppod.credential.id`) or as converted to Prometheus' naming (`sloppod_quota_utilization_ratio`, `sloppod_credential_id`, as VictoriaMetrics' `-opentelemetry.usePrometheusNaming` has it), so either setting works.
+
+Each endpoint model with a price has `sloppod.endpoint.price`, in dollars per token, by `sloppod.model` (the model's id, `endpoint:<location>:<model>`, as sessions' telemetry has it) and `type` (`input`, `output`, `cacheRead`, `cacheCreation`, as Claude Code's `claude_code.token.usage` labels them), so a query multiplies one by the other.
+It's what the endpoint publishes (LiteLLM's model info), read every 5 minutes with the key of a session on the model, with the input price for a cache price the model doesn't have; a model with no input or output price has none.
 
 What the runtime keeps of sessions has gauges too, read again from the database every 5 minutes, so how much storage sessions hold, and why parked ones aren't archived (ADR 25), can be answered from the metrics store without its database.
 Each counts the sessions whose volume is still there (not archived, removed or purged), by `sloppod.session.phase` and `sloppod.session.hold`:
@@ -904,8 +925,9 @@ Those that end something that took a while also record it in `sloppod.event.dura
 | `sloppod.quota.fell_back`: a session moved to another account because its own hit the usage limit | `sloppod.credential.kind`, `.from`, `.to` (the accounts' ids) |
 | `sloppod.quota.reset`: one of an account's quota windows started over, about the account rather than a session | `sloppod.credential.id`, `.kind`, `.owner`, `.name`, `sloppod.quota.window` (`five_hour`, `seven_day`, …), `sloppod.quota.why` (`due` when its reset passed, `early` when a report showed its use fall before that) |
 | `sloppod.quota.limited`, `.unlimited`: the provider started or stopped refusing an account, about the account rather than a session | `sloppod.credential.id`, `.kind`, `.owner`, `.name`, `sloppod.quota.why` (`reported` by a usage report, `failed_turn` for a turn that failed on the limit, or `reset` when the limit's end passed), `.resets_at` |
+| `sloppod.credential.rejected`, `.accepted`: an account's provider came to refuse it (it needs signing in again), or took it again, about the account rather than a session; each once, as the change is kept (an alert on `.rejected` catches a login that stopped working) | `sloppod.credential.id`, `.kind`, `.owner`, `.name`, and on the event only `.reason` (what the provider said) |
 | `sloppod.runtime.started`: the runtime started, about no session; the dashboards mark it as a deploy | `sloppod.replica.id` (new at each start, so each start is counted on its own), `sloppod.version` (when the build has one), `sloppod.prompt.session`, `.tools`, `.judge`, `.review` (the hashes of the texts it gives agents) |
-| `sloppod.egress.denied`: a request from a session that the authorizer refused by its decision (a grant, a policy, a link the user sent); not one from a session that is stopped, parked or unknown, nor one answered 503 because the decision failed, nor one its policy refused as expected (Claude Code's own `GET /api/claude_code/settings` and `/policy_limits`, which ADR 11 tolerates and which only the authorizer's debug log records) | `sloppod.egress.host`, `.method`, `.status`, and on the event only `.path` and `.reason` (what the agent was told) |
+| `sloppod.egress.denied`: a request from a session that the authorizer refused by its decision (a grant, a policy, a link the user sent); not one from a session that is stopped, parked or unknown, nor one answered 503 because the decision failed, nor one its policy refused as expected (Claude Code's own `GET /api/claude_code/settings`, which ADR 11 tolerates and which only the authorizer's debug log records) | `sloppod.egress.host`, `.method`, `.status`, and on the event only `.path` and `.reason` (what the agent was told) |
 | `sloppod.tool.called`: a call to one of sloppod's own MCP tools (took: until it answered), with none of its arguments or answer | `sloppod.tool.name` (`other` for a name the session wasn't given), `.outcome` (`ok`; `error` when the tool answered with an error, which covers a refusal, a bad argument and a failure alike; `unlisted` for a tool the session hasn't; `no_session` when the session couldn't be read) |
 
 The quota events are seen where the runtime already looks: a limit starting or ending when a report of it is kept, a reset when it passes, which the runtime wakes for to update the usage meters, and a window starting over before its reset when the report that shows it is kept.
@@ -931,7 +953,7 @@ A turn is a trace: a `sloppod.turn` span, ending with `sloppod.turn.end` (`ended
 Both carry the attributes of the session they're of, as the spans about a session do (below): `sloppod.session.kind`, `sloppod.agent`, `sloppod.model`, `sloppod.work_items` and the rest, read as the turn starts.
 What the agent asks of the runtime meanwhile goes under that: `sloppod.proposal` for each proposal it makes, `sloppod.spawn` for each sub-session it starts, and `sloppod.inference` for each model request through `/inference`.
 So does `sloppod.authz.check` for an egress check the authorizer refused or took 100 ms or more over, with `sloppod.egress.decision`, `.decided_by` and `server.address`, the host; a turn's hundreds of quick allowed ones would bury the rest, and are in `sloppod.authz.duration` instead.
-So would the refusals that are expected, which are left out likewise unless slow: those a policy expects the agent to meet and get past (Claude Code's settings and `policy_limits` requests, which `sloppod.egress.denied` leaves out too), and those of a session that can't act any more, such as a Codex reviewer retrying until its turn ends after its review is in and the session deleted.
+So would the refusals that are expected, which are left out likewise unless slow: those a policy expects the agent to meet and get past (Claude Code's settings request, which `sloppod.egress.denied` leaves out too), and those of a session that can't act any more, such as a Codex reviewer retrying until its turn ends after its review is in and the session deleted.
 Envoy spreads checks over the runtime's replicas, and only the one the session's agent is linked to knows its running turn: a check another replica answers is a trace of its own, found by its `sloppod.session.id`.
 Each proposal's review rounds are `sloppod.review_round` spans under its `sloppod.proposal`, written once the round has its verdict.
 A sub-session's turns, and a reviewer's, are traces of their own that link to the span they were started from.
@@ -998,22 +1020,24 @@ telemetry:
     kind: VMRule
 ```
 
-- **sloppod: Spend**: Claude Code's estimated cost and tokens by owner, model and session kind, the sessions that spent most, cost per merged pull request, each account's quota windows, sessions in a turn and refusals, where its weekly window is on course to be when it resets (at this week's pace and at the last day's, and when the last day's would run it out first), and each autopilot run's pace over time (rate, others, need, target, slots taken).
+- **sloppod: Spend**: Claude Code's estimated cost (endpoint models priced from their tokens) and tokens by owner, model and session kind, the endpoint tokens with no price, the sessions that spent most, cost per merged pull request, each account's quota windows, sessions in a turn and refusals, where its weekly window is on course to be when it resets (at this week's pace and at the last day's, and when the last day's would run it out first), and each autopilot run's pace over time (rate, others, need, target, slots taken), with the checks that would have caught 2026-12-06's pacing defect (`docs/findings/2026-12-06-autopilot-pacing.md`): others projected to the reset beside what's left of the five-hour window, the passes waiting for room in each window beside the utilization the window ended at, and the fit's predicted rise of the window over each 30 minutes beside its actual rise, with their ratio over the range.
 - **sloppod: Work**: cost, tokens and sessions by work item, next to its review rounds, checks and merges; one item followed by its id; the pull requests merged, with the session that proposed them; models compared on real work (cost per merge, share of proposals merged, review rounds per proposal, first rounds passed, sub-sessions' reviews passed, nudges per judged turn, and review findings by severity), by `sloppod.model` and session kind; a session's turns and the questions it asked the user (how long it waited on them) as traces; and autopilot runs that stopped.
-- **sloppod: Health**: the turn-end judge's verdicts, nudges and misfires by its version, review rounds and findings by the reviewer's version, proposals made, decided and carried out and how long that took, pull requests' checks (passed, failed, flaky) and merges, and sessions parking, waking, restarting, waiting for room and growing their volumes, and the requests sessions were denied, by host; and sessions' egress: the authorizer's p50 and p99 and its checks per second by what decided them, and requests' p99 through the listeners beside the authorizer's and the upstream's, and by new or reused upstream connection.
+- **sloppod: Health**: the turn-end judge's verdicts and nudges, the answers to them and the turns settled for silence, review rounds and findings and how each round number came out (passed, stalled), proposals made, decided and carried out and how long that took, pull requests' checks (passed, failed, flaky) and merges, and sessions parking, waking, restarting, waiting for room and growing their volumes, and the requests sessions were denied, by host; and sessions' egress: the authorizer's p50 and p99 and its checks per second by what decided them, and requests' p99 through the listeners beside the authorizer's and the upstream's, and by new or reused upstream connection; and calls to sloppod's own MCP tools (`sloppod.tool.called`) by outcome and by tool, with each tool's share of errors and how long it took.
 
 Each marks the quota events on its graphs as annotations, so spend and pacing can be read against them: an account's limit starting and ending (red), a session falling back to another account (orange), and, off by default since a five-hour window starts over often, windows resetting (blue; turn it on in the dashboard's annotation toggles).
 They're read from the counts in `sloppod.events`, a minute at a time, with the account and window in the text.
 Each also marks the runtime starting (purple), titled with its version and listing the prompts' hashes, so a change in what agents are told can be read as before and after.
 Denied egress is a panel on the health dashboard, by host, rather than an annotation, since denials come in bursts.
+On the Spend dashboard, "The runtime's own inference" is the utility session's cost by model, a day at a time (work items' cost estimates, the turn-end judge), which should stay small beside the work: before [#917](https://github.com/bo0tzz/sloppod/pull/917) the cost estimates alone cost about $10 a day.
 
 Each is a ConfigMap for the sidecar, with data sources picked in the dashboard: a Prometheus one on VictoriaMetrics, a VictoriaLogs one (the `victoriametrics-logs-datasource` plugin) for the tables read from events, and a Jaeger one on VictoriaTraces (`http://victoria-traces.monitoring.svc:10428/select/jaeger`) for traces.
 Each export, about once a minute, is labelled with the items linked to the session when it's sent, and a later link leaves earlier exports under their labels: an item linked later misses that session's spend from before, except what the first export after the link carries.
 The Spend by work item panel counts each export once under its whole label, so a session linked to several items counts under all of them together (`a|b`), not under each, and one whose links changed over the range counts under each label it had; the panels for one selected item match any label containing it.
 Work items' costs (ADR 37) don't depend on the labels: they count each linked session's whole spend, from before its link too, split evenly between the items it was ever linked to.
 Cost is Claude Code's own estimate at API prices, sessions on a subscription included; Codex reports none.
-Claude Code prices every model at Anthropic's rates, endpoint models too, so the dashboards and the alert below count it for Claude models only (`sloppod.model!~"endpoint:.*"`); where the endpoint is LiteLLM, what it says an endpoint session spent shows on the session in the UI.
-Work items' costs (`docs/api.md`, "Work") leave the same series out and take what LiteLLM recorded for an endpoint session instead.
+Claude Code prices a model it doesn't know at Opus's rates, endpoint models too, so the dashboards count its cost for Claude models only (`sloppod.model!~"endpoint:.*"`), and price endpoint models from their tokens instead: `claude_code.token.usage` on an endpoint model times the runtime's `sloppod.endpoint.price` of that model and token type.
+An endpoint model with no price is left out of the cost panels, not counted as free, and its tokens show in the Spend dashboard's Endpoint tokens with no price; set the model's `input_cost_per_token` and `output_cost_per_token` in LiteLLM for it to be priced.
+Work items' costs (`docs/api.md`, "Work") are priced the same way; the idle-spend alert below still counts Claude models only.
 
 The queries are MetricsQL on the names as sent (`sloppod.events{event.name="…"}`, `claude_code.cost.usage`), which is how VictoriaMetrics keeps OTLP metrics unless it's told otherwise: leave `-opentelemetry.usePrometheusNaming` and `-usePromCompatibleNaming` off.
 Claude Code exports its counters as deltas (`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`, its default), which VictoriaMetrics (v1.132 or later) keeps as they come, so the dashboards add them up with `sum_over_time` over `sloppod.temporality="delta"`; don't turn on deduplication or downsampling for them, which loses points.
@@ -1030,10 +1054,12 @@ Their labels have plain names (`owner`, `session`, `window`), not the series' do
 | `SloppodQuotaNearlyUsed` | an account's window is at least this used, for 5 minutes | `alerts.quotaUsed` (0.9) |
 | `SloppodQuotaWeekRunningOut` | for an hour, an account is on course to use up its weekly window at least this long before it resets, at both paces of the Spend dashboard's "Weekly quota at its reset, projected" (each above 1), going by when the day's pace runs out; it says how many hours early and where the day's pace ends the week | `alerts.weekRunningOut.before` (24h) |
 | `SloppodSpendingWithoutCommits` | a work session or sub-session on a Claude model spent at least this much of Claude Code's estimated cost over the window without a commit | `alerts.idleSpend.dollars` (5), `.window` (2h) |
+| `SloppodRuntimeInferenceSpend` | the runtime's own model calls for an owner (the utility session's, on Claude models) cost at least this much over the window, and more than this share of what that owner's work sessions and sub-sessions cost on Claude models over it (work on endpoint models isn't counted) | `alerts.runtimeInference.dollars` (5), `.share` (0.1), `.window` (1d) |
 | `SloppodPodUnschedulable` | a session's pod has been unschedulable this long, from kube-state-metrics | `alerts.unschedulableFor` (15m) |
 | `SloppodAuthorizerSilent` | a turn started (`sloppod.turns.last_started_at`) more than 5 seconds after the last request out the runtime saw (`sloppod.egress.last_seen_at`), on any replica, and none has been seen since, for this long | `alerts.authorizer.silentFor` (5m) |
 | `SloppodAuthorizerUnreachable` | off by default: Envoy failed to ask the authorizer more than this many times in 5 minutes, from its `envoy_http_ext_authz_error`; needs Cilium's Envoy metrics scraped | `alerts.authorizer.envoyErrors.enabled`, `.above` (5) |
 | `SloppodChecksFlaky` | this share of pull requests' checks passed only on retry over the window, once at least `min` settled | `alerts.flaky.share` (0.2), `.window` (1d), `.min` (5) |
+| `SloppodReviewsStalling` | this share of review rounds over the window ended `stalled`, without a verdict, once at least `min` ended: proposals reach their owners unreviewed | `alerts.reviewStalls.share` (0.5), `.window` (2h), `.min` (5) |
 | `SloppodAuthorizerSlow` | the egress authorizer's p99 over the window is above this, for as long | `alerts.authzSlow.seconds` (0.25), `.window` (10m) |
 
 The two authorizer alerts are for an egress outage: when Envoy can't ask the authorizer, it refuses every request itself and the runtime never sees them, so nothing else shows it. Sessions get a `503` whose body says it's sloppod's authorizer that didn't answer, not the upstream (Envoy refuses with `502`, which the authorizer never uses, and the listener rewrites that). `SloppodAuthorizerSilent` relies on every turn's first request reaching the runtime, through the authorizer or, for an endpoint model, to `/inference`. It misses an outage in two cases. One is an outage that starts partway through a turn, after that turn's requests have been seen, when no turn starts after it: the agent's retries then fail without a sign until some session starts a turn. The other is an outage whose only new turns start within 5 seconds of the last request seen. `SloppodAuthorizerUnreachable`, from Envoy's own count, covers both, where Cilium's Envoy metrics are scraped.
@@ -1134,6 +1160,16 @@ spec:
 
 For OAuth sign-ins (above), give `GET /oauth/client` the same treatment: add a rule to that HTTPRoute matching `{type: Exact, value: /oauth/client}` with `method: GET`.
 It serves only sloppod's public client metadata document and acts as no user.
+
+For published files ([ADR 34](adr/0034-reaching-what-a-session-serves.md), 2026-12-21), give `/public/` the same treatment: a rule matching `{type: PathPrefix, value: /public/}`, with no method (the runtime answers only `GET` and `HEAD` there).
+Anyone with a link reads the file it publishes, without signing in: a link is a capability, and the runtime serves nothing else there.
+To share links outside a UI that's only on an internal gateway, route `/public/` on another host, say on an external gateway, and set `publishUrl` to that host's `https` address, so the links the owner copies point there; unset, links are on `publicUrl`, or without it on the UI's own origin.
+Setting `publishUrl` to a host of its own also lets published pages run their own inline scripts (charts, small tools), still in an opaque origin that can't read cookies or fetch anything ([ADR 34](adr/0034-reaching-what-a-session-serves.md), 2026-12-22): the runtime turns them on for requests whose `Host` is `publishUrl`'s, when that host name isn't `publicUrl`'s or one of `auth.allowedOrigins`', and keeps them off everywhere else, the UI's host included.
+Such a script can still send what the page holds, or what its viewer types into it, by navigating away with it in the URL or over WebRTC, which browsers don't yet let the policy block.
+This applies to existing links: once the upgraded runtime serves them, every live HTML or SVG publication on a publish host of its own runs its scripts, including those approved while scripts were off; revoke any you don't want to run scripts before upgrading.
+Keep the original `Host` on that route (no hostname rewrite), and never set `publishUrl` to the UI's own host without `publicUrl`: the runtime can't tell that host is the UI's, and would run published pages' scripts beside it.
+Each client address may make 120 requests a minute there, of each replica: have the gateway append the client's address to `X-Forwarded-For`, which the runtime reads (the last entry), or every request counts as the gateway's.
+`publishQuota` caps what one owner's published files' snapshots hold together (default `500Mi`).
 
 Route only port 8080 (`http`), and 8082 (`previews`) for the preview hosts (below).
 Port 8081 (`sessions`) serves the supervisor link and the MCP endpoint for session pods, which can reach nothing else on the runtime; port 9001 is Envoy's authorizer and its listeners' access log.

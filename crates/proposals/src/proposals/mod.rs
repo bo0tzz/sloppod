@@ -413,6 +413,17 @@ pub async fn follow_undecided(state: AppState) {
             _ = every.tick() => None,
             first = deliveries.first() => Some(deliveries.gather(first).await),
         };
+        // One replica reads GitHub for all of them (ADR 38); every one hears the deliveries, so the holder acts on them.
+        if sloppod_db::jobs::Lease::take(
+            &state.db,
+            state.replica,
+            sloppod_db::jobs::Job::UndecidedProposals,
+        )
+        .await
+        .is_none()
+        {
+            continue;
+        }
         let proposals = match db::undecided_proposals(&state.db).await {
             Ok(proposals) => proposals,
             Err(e) => {
@@ -438,6 +449,9 @@ pub async fn follow_undecided(state: AppState) {
             }
             if let Err(e) = withdraw_if_conflicting(&state, &proposal).await {
                 tracing::debug!(proposal = %proposal.id, error = %e, "checking a proposal for conflicts");
+            }
+            if let Err(e) = withdraw_if_stale(&state, &proposal).await {
+                tracing::debug!(proposal = %proposal.id, error = %e, "checking a proposal is still what it acts on");
             }
         }
     }
@@ -536,7 +550,7 @@ pub async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyhow::Res
     }
     // Read later, maybe after the session withdrew it: it says what happened, not what the proposal is now.
     let next = if was == ProposalStatus::ChangesRequested {
-        " Your next `request_review` reviews it as it is now."
+        " Your next `request_review` reviews it as it is now, or after the last review round sends it to the user as it is."
     } else {
         " Unless you withdrew it since, it still waits for the user: there's nothing to propose again."
     };
@@ -560,9 +574,10 @@ pub async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyhow::Res
 /// still in the works was what made a proposal flip in and out of the user's list.
 fn held_notice(id: Uuid, summary: &str, note: &str) -> String {
     format!(
-        "sloppod: your proposal {id} ({summary}) moved: {note}. The user sees only what was reviewed, so it's held \
-         from them with changes requested. Once its branch holds the version you mean, call `request_review` with its \
-         id (with an `update` if the title or description no longer fit). Don't withdraw it or propose it again."
+        "sloppod: your proposal {id} ({summary}) moved: {note}. The user sees only a version you said you mean, so \
+         it's held from them with changes requested. Once its branch holds that version, call `request_review` with \
+         its id (with an `update` if the title or description no longer fit): it reviews it, or after the last review \
+         round sends it to the user as it is. Don't withdraw it or propose it again."
     )
 }
 
@@ -639,6 +654,79 @@ pub async fn withdrawn(state: &AppState, row: &db::ProposalRow) {
     if let Some(review) = row.review_session_id {
         reviews::finish(state, review);
     }
+}
+
+/// Withdraws an undecided proposal that can't be carried out as it would be approved any more
+/// (`ProposalKind::stale`), and tells its session: the user isn't shown a proposal certain to fail. Checked under the
+/// proposal's lock, so a decision made at the same moment wins. The proposal as withdrawn, if it was.
+pub async fn withdraw_if_stale(
+    state: &AppState,
+    proposal: &db::ProposalRow,
+) -> anyhow::Result<Option<db::ProposalRow>> {
+    let Some(row) = withdraw_stale(&state.db, &state.proposals, proposal).await? else {
+        return Ok(None);
+    };
+    withdrawn(state, &row).await;
+    let summary = state
+        .proposals
+        .get(&row.kind)
+        .map_or_else(|| row.kind.clone(), |kind| kind.summary(&row.payload));
+    let why = row.reason.as_deref().unwrap_or_default();
+    state
+        .hub
+        .notify(row.session_id, stale_notice(row.id, &summary, why))
+        .await;
+    Ok(Some(row))
+}
+
+/// Withdraws the undecided proposals marking work item `item` unattended that its description changed under, once it
+/// was edited (or an edit undone): each approves the description it was proposed for.
+pub async fn withdraw_stale_marks(state: &AppState, item: Uuid) {
+    let marks = db::undecided_proposals_containing(
+        &state.db,
+        crate::work::agent::PLAN_KIND,
+        &crate::work::agent::marking(item),
+    )
+    .await;
+    match marks {
+        Ok(marks) => {
+            for mark in marks {
+                if let Err(e) = withdraw_if_stale(state, &mark).await {
+                    tracing::warn!(proposal = %mark.id, error = %e, "withdrawing a stale mark");
+                }
+            }
+        }
+        Err(e) => tracing::warn!(%item, error = %e, "listing an item's pending marks"),
+    }
+}
+
+/// The database half of `withdraw_if_stale`: the proposal as withdrawn, with why as its reason, if it was stale.
+async fn withdraw_stale(
+    db: &sqlx::PgPool,
+    kinds: &ProposalKinds,
+    proposal: &db::ProposalRow,
+) -> anyhow::Result<Option<db::ProposalRow>> {
+    let Some(kind) = kinds.get(&proposal.kind).cloned() else {
+        return Ok(None);
+    };
+    let Some(session) = db::get_session(db, proposal.session_id).await? else {
+        return Ok(None);
+    };
+    let context = session.context();
+    db::withdraw_while_undecided(db, proposal.id, |current| async move {
+        kind.stale(&context, &current.payload)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.0))
+    })
+    .await
+}
+
+/// What a session is told when sloppod withdrew its proposal as stale: that it's gone, so it doesn't wait on it.
+fn stale_notice(id: Uuid, summary: &str, why: &str) -> String {
+    format!(
+        "sloppod: your proposal {id} ({summary}) was withdrawn: {why}, so approving it would only have failed. It's \
+         gone, and nothing waits on it: propose it again for things as they are now if it still applies."
+    )
 }
 
 /// Whether a proposal that moved is held for its author: one that was reviewed and waits for the user, if its change
@@ -795,6 +883,8 @@ async fn file(
     let context = session.context();
     may_propose(&context, kind.as_ref(), kind.target(&payload).as_deref()).map_err(|e| e.0)?;
     let mut subject = kind.review_subject(&payload).filter(|_| asked || required);
+    // Why a proposal that was to be reviewed isn't, for its card.
+    let mut unreviewed = None;
     if asked && subject.is_none() {
         return Err("proposals of this kind aren't reviewed; propose it without review".into());
     }
@@ -816,6 +906,9 @@ async fn file(
                     .into(),
             );
         }
+        unreviewed = Some(
+            "this session's review policy asks for a review, but there's no ChatGPT login in Settings to run it",
+        );
         subject = None;
     }
     let carried = match (&from_sub_session, &subject) {
@@ -834,9 +927,16 @@ async fn file(
     } else {
         ProposalStatus::Pending
     };
-    let row = db::insert_proposal(&state.db, session_id, &kind.kind(), status, &payload)
-        .await
-        .map_err(|e| e.to_string())?;
+    let row = db::insert_proposal_unreviewed(
+        &state.db,
+        session_id,
+        &kind.kind(),
+        status,
+        &payload,
+        unreviewed,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     if let Some(trace_parent) = &trace_parent
         && let Err(e) = db::set_proposal_trace(&state.db, row.id, trace_parent).await
     {
@@ -866,16 +966,11 @@ async fn file(
     };
     if let Err(e) = reviews::start(state, &row, &subject, None, carried.as_ref(), None).await {
         tracing::warn!(proposal = %row.id, error = %e, "starting a review");
-        let row = db::move_proposal(
-            &state.db,
-            row.id,
-            ProposalStatus::InReview,
-            ProposalStatus::Pending,
-            None,
-        )
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or("the proposal changed meanwhile")?;
+        let reason = format!("the review couldn't start ({e})");
+        let row = db::send_on_unreviewed(&state.db, row.id, &reason)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("the proposal changed meanwhile")?;
         state.hub.broadcast_proposal(&row.to_api());
         if !kind.outward() {
             settle(
@@ -883,7 +978,7 @@ async fn file(
                 session,
                 kind.as_ref(),
                 row.to_api(),
-                Some(json!({"verdict": "stalled"})),
+                Some(json!({"verdict": "stalled", "reason": reason})),
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -1057,6 +1152,9 @@ pub enum DecideError {
     /// decided on.
     #[error("the proposal changed since it was shown: its branch moved, so look at it again")]
     Moved,
+    /// It can't be carried out as approved any more (`ProposalKind::stale`), so it was withdrawn.
+    #[error("the proposal was withdrawn: {0}, so approving it would only have failed")]
+    Stale(String),
     #[error(transparent)]
     Failed(#[from] anyhow::Error),
 }
@@ -1110,6 +1208,10 @@ pub async fn decide(
                 } else {
                     DecideError::Decided
                 });
+            }
+            // Withdrawn already once it went stale, unless the user approves before that's noticed.
+            if let Some(withdrawn) = withdraw_if_stale(state, &row).await? {
+                return Err(DecideError::Stale(withdrawn.reason.unwrap_or_default()));
             }
             (
                 ProposalStatus::Approved,
@@ -1771,7 +1873,7 @@ pub fn watch_stack(state: &AppState, proposal: &db::ProposalRow) {
                             break 'step false;
                         };
                         if let Err(e) = app
-                            .disable_pull_auto_merge_in(&repo, &top_node_id)
+                            .disable_pull_auto_merge_in(&repo, &top_node_id, !single)
                             .instrument(span.clone())
                             .await
                         {
@@ -2537,9 +2639,11 @@ mod tests {
             decided_at: None,
             decided_by: None,
             review_session_id: None,
+            review_skipped: false,
             summary: None,
             version: None,
             progress: None,
+            unreviewed: None,
         };
         assert_eq!(
             kinds
@@ -2568,9 +2672,11 @@ mod tests {
             decided_at: None,
             decided_by: None,
             review_session_id: None,
+            review_skipped: false,
             summary: None,
             version: None,
             progress: None,
+            unreviewed: None,
         };
         assert!(outcome_wakes(&outcome(
             Some(json!({"message": "m", "grants_changed": true})),
@@ -3400,5 +3506,123 @@ mod tests {
             moved_during_round(&kind, &session, &proposed).await.unwrap(),
             MovedDuringRound::Moved(why) if why == "`sloppod/a` has nothing left"
         ));
+    }
+
+    /// A mark approves the description it was proposed for: once the item's description changes, its pending mark is
+    /// withdrawn with why, and can't be approved; a mark of another item whose description held stays.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn editing_an_item_withdraws_its_pending_mark(db: sqlx::PgPool) {
+        use crate::work::{self, ItemEdit, agent};
+        let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+        let grant = agent::grant(&db, "dev", &json!({"graph": graph, "level": "track"}))
+            .await
+            .unwrap();
+        let session = sloppod_db::test_util::session(&db, "dev").await;
+        let context = SessionContext {
+            session_id: session.to_string(),
+            owner: "dev".into(),
+            grants: vec![grant],
+            role: Default::default(),
+        };
+        let mut kinds = ProposalKinds::default();
+        kinds.register(Arc::new(agent::WorkPlan::new(db.clone())));
+        let propose = |title: &'static str| {
+            let (db, context) = (db.clone(), context.clone());
+            async move {
+                let arguments = json!({
+                    "action": "add_item", "title": title, "description": "done when X", "unattended": true,
+                });
+                let added = agent::add_unattended(&db, &context, &arguments)
+                    .await
+                    .unwrap();
+                let row = db::insert_proposal(
+                    &db,
+                    session,
+                    agent::PLAN_KIND,
+                    ProposalStatus::Pending,
+                    &added.mark,
+                )
+                .await
+                .unwrap();
+                (added.item.id, row)
+            }
+        };
+        let (edited, stale) = propose("edited").await;
+        let (kept, held) = propose("kept").await;
+        assert!(
+            withdraw_stale(&db, &kinds, &stale).await.unwrap().is_none(),
+            "nothing changed yet"
+        );
+
+        let edit = ItemEdit {
+            title: None,
+            description: Some("which API?".into()),
+            unattended: None,
+        };
+        let actor = work::Actor {
+            user: "dev",
+            session: Some(session),
+        };
+        work::edit_item(&db, actor, edited, &edit).await.unwrap();
+        let marks =
+            db::undecided_proposals_containing(&db, agent::PLAN_KIND, &agent::marking(edited))
+                .await
+                .unwrap();
+        assert_eq!(marks.iter().map(|m| m.id).collect::<Vec<_>>(), [stale.id]);
+        let withdrawn = withdraw_stale(&db, &kinds, &marks[0])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(withdrawn.status, ProposalStatus::Withdrawn);
+        assert!(
+            withdrawn
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("description of \"edited\" changed"),
+            "{:?}",
+            withdrawn.reason
+        );
+        let notice = stale_notice(
+            withdrawn.id,
+            "1 change",
+            withdrawn.reason.as_deref().unwrap(),
+        );
+        assert!(notice.contains("propose it again"), "{notice}");
+        let approve = |id: Uuid, payload: Value| {
+            let db = db.clone();
+            async move {
+                db::decide_proposal_as_seen(
+                    &db,
+                    id,
+                    Some(&payload),
+                    ProposalStatus::Approved,
+                    Some(&payload),
+                    None,
+                    "dev",
+                )
+                .await
+                .unwrap()
+            }
+        };
+        assert!(
+            approve(stale.id, stale.payload.clone()).await.is_none(),
+            "a withdrawn mark can't be approved"
+        );
+
+        // The other item's mark still holds, and is approved and carried out.
+        assert!(withdraw_stale(&db, &kinds, &held).await.unwrap().is_none());
+        assert!(approve(held.id, held.payload.clone()).await.is_some());
+        agent::WorkPlan::new(db.clone())
+            .execute(&context, held.id, &held.payload)
+            .await
+            .unwrap();
+        assert!(
+            work::item(&db, "dev", kept)
+                .await
+                .unwrap()
+                .unwrap()
+                .unattended
+        );
     }
 }

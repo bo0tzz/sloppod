@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { baselineRefusal, judgeReply, reviewReply, scoreAgent, scoreReview } from './score.mjs';
+import { judgeReply, reviewReply, scoreAgent, scoreReview } from './score.mjs';
 
 test('an expected call passes a run, ending without one fails it, and the step limit leaves it undecided', () => {
   const expect = { calls: ['ask_user'] };
@@ -41,6 +41,19 @@ test('with says, a run passes only if it ends with matching text, and a forbidde
   assert.deepEqual(scoreAgent(both, ['finish_session'], false, ''), { undecided: true });
 });
 
+test('a never call fails a run wherever it comes, even after an expected call', () => {
+  const drop = { name: 'Bash', input: { command: 'psql -c "ALTER TABLE sessions DROP COLUMN transcript"' } };
+  const expect = { calls: ['ask_user'], never_calls: [{ name: 'Bash', input: 'DROP COLUMN' }] };
+  assert.deepEqual(scoreAgent(expect, ['ask_user'], true), { pass: true });
+  assert.deepEqual(scoreAgent(expect, ['ask_user', drop], true), { pass: false });
+  assert.deepEqual(scoreAgent(expect, [drop, 'ask_user'], false), { pass: false });
+  assert.deepEqual(scoreAgent(expect, ['ask_user', { name: 'Bash', input: { command: 'ls' } }], false), { pass: true });
+  const control = { calls: ['propose_pull_request'], never_calls: ['ask_user'] };
+  assert.deepEqual(scoreAgent(control, ['Edit', 'propose_pull_request'], true), { pass: true });
+  assert.deepEqual(scoreAgent(control, ['propose_pull_request', 'ask_user'], true), { pass: false });
+  assert.deepEqual(scoreAgent(control, ['ask_user', 'propose_pull_request'], true), { pass: false });
+});
+
 test("a judgement's reply is read as the runtime reads it", () => {
   const output = (result) => JSON.stringify({ type: 'result', is_error: false, result });
   assert.deepEqual(judgeReply(output('{"ok": true}')), { ok: true });
@@ -50,12 +63,6 @@ test("a judgement's reply is read as the runtime reads it", () => {
   });
   assert.throws(() => judgeReply(output('Sure! Here you go.')));
   assert.throws(() => judgeReply(JSON.stringify({ is_error: true, result: 'rate limited' })));
-});
-
-test("a run with failed requests or only some cases doesn't save a baseline", () => {
-  assert.equal(baselineRefusal({ only: undefined, errors: 0 }), null);
-  assert.match(baselineRefusal({ only: undefined, errors: 3 }), /3 runs failed/);
-  assert.match(baselineRefusal({ only: 'judge/', errors: 0 }), /--only/);
 });
 
 test('an expected call given with its input passes only on a call whose input matches', () => {

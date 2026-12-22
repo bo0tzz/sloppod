@@ -598,13 +598,15 @@ pub(crate) fn listed(
         .into_iter()
         // The tag tools propose only for a tag with instructions or a new one; they're listed below, as tools of their own.
         .filter(|t| t.name != ADD_TAG && t.name != REMOVE_TAG && t.name != proposals::NEW_TAG_TOOL)
+        // Publishing freezes the file first, so `propose_publish` is listed below, as a tool of its own.
+        .filter(|t| t.name != crate::publications::KIND_TOOL)
         .filter(|t| work::agent::shown(context, &t.name))
         .map(|t| json!({"name": t.name, "description": t.description, "inputSchema": t.input_schema}))
         .collect();
     tools.push(list_grants());
     tools.push(json!({
         "name": "get_proposal",
-        "description": "Check the status of a proposal you made: in_review (another model is reviewing it), changes_requested (by that review or the user), pending (waiting for a human), approved, rejected (with the reviewer's reason), withdrawn, executed (with the result, e.g. the PR URL) or failed.",
+        "description": "Check the status of a proposal you made: in_review (another model is reviewing it), changes_requested (by that review, or held after a push), pending (waiting for a human), approved, rejected (with the reviewer's reason), withdrawn, executed (with the result, e.g. the PR URL) or failed.",
         "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
     }));
     tools.push(json!({
@@ -659,6 +661,7 @@ pub(crate) fn listed(
     // A sub-session's too: its files are its parent's user's to see (ADR 34).
     tools.push(show_user_tool());
     tools.push(retract_shown_tool());
+    tools.push(crate::publications::tool());
     // Only a session the user talks to: a sub-session's report goes to its parent, which highlights what they need
     // (ADR 27).
     if highlight_offered(&context.role) {
@@ -681,13 +684,13 @@ pub(crate) fn listed(
     tools.push(tag_tool(REMOVE_TAG, "Take one of the user's tags off this session, e.g. when the work turned out not to be about it. Taking off one that carries instructions is a proposal the user decides."));
     tools.push(json!({
         "name": "request_review",
-        "description": "Ask for the next review round once your proposal is the version you mean: after a review or the user asked for changes (to it, or to a branch from `request_code_review`) and you've met its findings by a fix, by narrowing the change or its claims, or by a reply; or after a push to a reviewed proposal waiting for the user, which holds it from them until you call this. It's re-pinned to your branch's new head. During a round, a pull request's `update` alone applies at once, and that round sends it back to you.",
+        "description": "Ask for the next review round once your proposal is the version you mean: after a review asked for changes (to it, or to a branch from `request_code_review`) and you've met its findings by a fix, by narrowing the change or its claims, or by a reply; or after a push to a reviewed proposal waiting for the user, which holds it from them until you call this. It's re-pinned to your branch's new head; after the last round it goes to the user unreviewed. During a round, a pull request's `update` alone applies at once, and that round sends it back to you.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "id": {"type": "string"},
                 "update": {"type": "object", "description": "A new title or description when they no longer describe the change: {title?, body?} for a pull request, {pull_requests: [{title?, body?}]} by position for a stack, {title?, summary?} for a report, {focus} for a code review. What's proposed (repository, branches) can't change; withdraw and propose again for that"},
-                "replies": {"type": "string", "description": "By finding or comment id: why one doesn't apply or isn't worth fixing here, or how you met it otherwise"},
+                "replies": {"type": "string", "description": "By finding id: why one doesn't apply or isn't worth fixing here, or how you met it otherwise"},
             },
             "required": ["id"],
         },
@@ -800,6 +803,7 @@ fn show_user_tool() -> Value {
                 "path": {"type": "string", "description": "The file: absolute under /workspace, or relative to your working directory"},
                 "port": {"type": "integer", "description": "Instead of `path`: a port your server listens on"},
                 "title": {"type": "string", "description": "A few words the card shows instead of the name"},
+                "publish": {"type": "boolean", "description": "Also propose publishing the file at a public link, as `propose_publish`; only when the user wants it shared"},
             },
         },
     })
@@ -1008,7 +1012,8 @@ async fn run(
         RETRACT_HIGHLIGHT => retract_highlight(state, session, &arguments).await,
         COPY_TO_CLIPBOARD => copy_to_clipboard(&arguments),
         RETRACT_CLIPBOARD => retract_clipboard(state, session, &arguments).await,
-        SHOW_USER => show_user(state, row, &arguments).await,
+        SHOW_USER => show_user(state, row, agent, &arguments).await,
+        crate::publications::TOOL => propose_publish(state, row, agent, &arguments).await,
         RETRACT_SHOWN => retract_shown(state, session, &arguments).await,
         WITHDRAW_QUESTION => withdraw_question(state, session, &arguments).await,
         crate::secrets::REQUEST => crate::secrets::request(state, row, &arguments).await,
@@ -1040,6 +1045,12 @@ async fn run(
                 && let Err(e) = crate::board::session_linked(&state.db, &state.hub, row, item).await
             {
                 tracing::warn!(%session, error = ?e, "posting a session's item on the board");
+            }
+            if result.is_ok()
+                && arguments["action"] == "edit_item"
+                && let Some(item) = arguments["item"].as_str().and_then(|i| i.parse().ok())
+            {
+                proposals::withdraw_stale_marks(state, item).await;
             }
             result
         }
@@ -1100,6 +1111,7 @@ fn copy_to_clipboard(arguments: &Value) -> Result<String, String> {
 async fn show_user(
     state: &AppState,
     row: &db::SessionRow,
+    agent: Option<&SpanContext>,
     arguments: &Value,
 ) -> Result<String, String> {
     let path = match arguments.get("path") {
@@ -1124,9 +1136,24 @@ async fn show_user(
         Some(Value::String(t)) if t.chars().count() <= 200 => Some(t.trim()),
         Some(_) => return Err("`title` is a few words of text".into()),
     };
+    let publish = match arguments.get("publish") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(publish)) => *publish,
+        Some(_) => return Err("`publish` is true or false".into()),
+    };
     let shown = crate::shown::Shown::of(state);
     match (path, port) {
+        (Some(path), None) if publish => {
+            let (id, answer) = shown.show_file(row, path, title).await?;
+            let proposed = publish_shown(state, row, agent, id)
+                .await
+                .unwrap_or_else(|e| format!("Publishing it was refused: {e}"));
+            Ok(format!("{answer} {proposed}"))
+        }
         (Some(path), None) => shown.show(row, path, title).await,
+        (None, Some(_)) if publish => {
+            Err("a port can't be published; publish a file you show instead".into())
+        }
         (None, Some(port)) => shown.show_port(row.id, port, title).await,
         (Some(_), Some(_)) => {
             Err("give `path` or `port`, not both: show each with its own call".into())
@@ -1145,6 +1172,42 @@ async fn retract_shown(
     crate::shown::Shown::of(state)
         .retract(session, id, reason)
         .await
+}
+
+async fn propose_publish(
+    state: &AppState,
+    row: &db::SessionRow,
+    agent: Option<&SpanContext>,
+    arguments: &Value,
+) -> Result<String, String> {
+    let id = arguments["shown"]
+        .as_str()
+        .and_then(|s| s.trim().parse().ok())
+        .ok_or("give the `shown` id, as `show_user` returned it")?;
+    publish_shown(state, row, agent, id)
+        .await
+        .map_err(|e| format!("Proposal refused: {e}"))
+}
+
+/// Freezes a shown file and proposes publishing it, traced as any other proposal.
+async fn publish_shown(
+    state: &AppState,
+    row: &db::SessionRow,
+    agent: Option<&SpanContext>,
+    id: Uuid,
+) -> Result<String, String> {
+    let mut span = state.traces.span(
+        "sloppod.proposal",
+        row.id,
+        agent,
+        vec![KeyValue::new(
+            "sloppod.proposal.tool",
+            crate::publications::TOOL,
+        )],
+    );
+    crate::publications::propose(state, row, id, span.traceparent())
+        .await
+        .inspect_err(|e| span.fail(e.clone()))
 }
 
 async fn retract_clipboard(
@@ -1381,6 +1444,9 @@ async fn list_grants_text(state: &AppState, session: Uuid) -> Result<String, Str
                     tracing::warn!(%session, error = %e, "listing a session's lapsed sign-ins")
                 }
             }
+            for line in sloppod_provisions::limits::refused_accounts(state, &row).await {
+                text.push_str(&format!("\n{line}"));
+            }
             Ok(text)
         }
         _ => Err("couldn't load the session".into()),
@@ -1489,7 +1555,7 @@ async fn add_unattended(
             ));
             Ok(format!(
                 "Done: {} (item {}). Proposal {} marks it unattended, with its description as written, once the user \
-                 approves it; changing the description before then makes the mark fail.",
+                 approves it; changing the description before then withdraws it, and you're told.",
                 added.line, added.item.id, proposal.id
             ))
         }
@@ -1770,9 +1836,11 @@ mod tests {
             decided_at: Some("2026-12-04T21:00:00Z".into()),
             decided_by: Some("dev".into()),
             review_session_id: None,
+            review_skipped: false,
             summary: Some("Open a pull request on o/r".into()),
             version: None,
             progress: None,
+            unreviewed: None,
         };
         assert_eq!(
             proposal_text(&proposal),

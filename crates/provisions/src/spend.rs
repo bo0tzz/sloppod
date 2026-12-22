@@ -1,6 +1,7 @@
 //! What sessions on endpoint models spend (#461). Endpoints like LiteLLM price every call and keep a key's spend and
 //! budget, which the key itself can read (`/key/info`), so the runtime reads it, the way it reads a ChatGPT login's
-//! limits, and shows running dollars per session and per user. It knows nothing of the providers behind the endpoint.
+//! limits, and shows running dollars per session and per user. Each pass also reads the prices of the models those
+//! sessions are on (`prices`). It knows nothing of the providers behind the endpoint.
 
 use std::collections::HashSet;
 
@@ -164,6 +165,7 @@ pub async fn poll(state: &AppState, lease: &sloppod_db::jobs::Lease) -> bool {
         }
     };
     let mut read = HashSet::new();
+    let mut priced = HashSet::new();
     let mut changed = HashSet::new();
     let mut through = true;
     for (session, _) in held {
@@ -183,14 +185,49 @@ pub async fn poll(state: &AppState, lease: &sloppod_db::jobs::Lease) -> bool {
         let Ok(Some(row)) = db::get_session(&state.db, id).await else {
             continue;
         };
-        if let Some(true) = read_session(state, &row.context(), &mut read, Some(lease)).await {
+        let context = row.context();
+        if let Some(true) = read_session(state, &context, &mut read, Some(lease)).await {
             changed.insert(row.owner.clone());
+        }
+        if let Some(model) = row.model.as_deref()
+            && priced.insert(model.to_owned())
+        {
+            read_prices(state, &context, model).await;
         }
     }
     for owner in changed {
         state.spending.send(owner);
     }
     through
+}
+
+/// Reads the prices of a session's endpoint model (`model`, its id) with the session's key and keeps them. Errors are
+/// logged: an endpoint without model info just leaves its models unpriced.
+async fn read_prices(state: &AppState, session: &SessionContext, model: &str) {
+    let Some(endpoint) = crate::endpoint::EndpointModel::parse(model) else {
+        return;
+    };
+    let target = match state.providers.target(session).await {
+        Ok(Some(target)) => target,
+        _ => return,
+    };
+    match crate::prices::record(
+        &state.db,
+        &state.inference_reach,
+        &target,
+        model,
+        &endpoint.model,
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::debug!(%model, "an endpoint model's info has no prices");
+        }
+        Err(e) => {
+            tracing::debug!(%model, error = %format!("{e:#}"), "reading an endpoint model's prices");
+        }
+    }
 }
 
 /// Reads the spend of the key a session's endpoint grant uses, once more before it goes: the session stopped or was

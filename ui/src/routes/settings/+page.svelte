@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Alert, Button, Heading, LoadingSpinner } from '@immich/ui';
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { account } from '#lib/account.svelte.ts';
   import { api, type Credential } from '#lib/api.ts';
   import ChatHeader from '#lib/components/ChatHeader.svelte';
@@ -12,6 +12,7 @@
   import SkillsSection from '#lib/components/SkillsSection.svelte';
   import HostsSection from '#lib/components/HostsSection.svelte';
   import StandingApprovals from '#lib/components/StandingApprovals.svelte';
+  import Publications from '#lib/components/Publications.svelte';
   import AutopilotSuggestionSetting from '#lib/components/AutopilotSuggestionSetting.svelte';
   import DeletedSessions from '#lib/components/DeletedSessions.svelte';
   import StorageSection from '#lib/components/StorageSection.svelte';
@@ -35,7 +36,12 @@
 
   onMount(() => {
     account.load();
-    void refresh();
+    void refresh().then(async () => {
+      // A link to one credential (the dashboard's to one refused) lands on it once the rows are there.
+      if (!location.hash.startsWith('#credential-')) return;
+      await tick();
+      document.getElementById(location.hash.slice(1))?.scrollIntoView({ block: 'center' });
+    });
   });
 
   /** The sections, grouped, so ten of them in one scroll aren't a page you have to hunt through (#370). */
@@ -112,6 +118,7 @@
         <HostsSection />
         <TagsSection />
         <StorageSection />
+        <Publications />
         <DeletedSessions />
       </section>
     </div>

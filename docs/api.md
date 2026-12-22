@@ -36,6 +36,16 @@ A request the API can't take as it is (a body that isn't the JSON the route read
 The codes for `unauthenticated` and `not_found` are ACP's own; JSON-RPC's protocol errors (parse error, method not found) keep their codes.
 An answer that doesn't come from the runtime (a proxy in front of it, say) may not have this shape, so a client falls back to the status.
 
+#### Which errors to retry
+
+During a rolling deploy (ADR 38) a call can fail for a moment: the replica it reached forwards a call on a session to the replica that owns it, and while the session moves that answers `503` (`unavailable`), "can't be reached; try again" or "the link ... dropped; the call may not have been made".
+A replica that's stopping answers `503` with `retry-after`, and the gateway in front may answer `502`, `503` or `504`, or drop the connection.
+A client tries a call again on `503`, `504`, a `502` that isn't the runtime's own `upstream`, or a network error before the answer's headers, but only a call that's safe to repeat: `GET`, `HEAD`, `PUT` (except `PUT /credentials/{id}/secret`, which checks a ChatGPT login by spending its refresh token), and a `POST` that only reads (`/kube/check`, `/skills/fetch`, `/image-link`).
+Any other `POST`, every `PATCH` and every `DELETE` is sent once, since it may have been carried out before it failed (a `DELETE` repeated after it went through answers `404`); its error goes to the user.
+The web UI waits 250 ms, then 1 s, then 2 s (three more tries), or what `retry-after` says when that's at most 10 s; an error after the last try, or a longer `retry-after`, is shown.
+The web UI repeats nothing over `/acp` by itself: a `session/load` that fails is tried again with the connection's own backoff, as on a reconnect, and a call cut off by the socket closing fails, since the runtime may have received it.
+`502` `upstream` and the other codes are the runtime's answer about something else (GitHub refusing, say), which trying again at once doesn't mend.
+
 ### Sessions
 
 ```
@@ -69,6 +79,10 @@ GET    /api/v1/sessions/{id}/work-done -> WorkDone[]  the issues and pull reques
 GET    /api/v1/sessions/{id}/highlights -> Highlight[]  what the agent highlighted for the user in this session (#439), oldest first, the ones marked seen included
 GET    /api/v1/sessions/{id}/shown -> (ShownFile | ShownPort)[]  the files and ports the agent showed with `show_user` (ADR 34), oldest first, retracted ones included; see Shown files
 GET    /api/v1/sessions/{id}/shown/{shown}[?download] -> the file's bytes  a shown PNG, JPEG, GIF or WebP inline, or any shown file with `?download`; see Shown files
+POST   /api/v1/sessions/{id}/shown/{shown}/publish {expires_at?} -> Publication  the owner publishes a shown file at a public link; see Published files
+GET    /api/v1/publications -> Publication[]  the owner's published files; see Published files
+DELETE /api/v1/publications/{id} -> 204  revokes a public link; see Published files
+GET    /api/v1/publications/snapshots/{id} -> the snapshot's bytes  a publish proposal's snapshot, for its owner; see Published files
 POST   /api/v1/sessions/{id}/highlights/{highlight}/seen -> Highlight  the user marks it seen; that's all it does: no turn starts and the agent isn't told. Marking one seen again changes nothing
 POST   /api/v1/sessions/{id}/highlights/{highlight}/snooze -> Highlight  body: {until: string}; the user puts it off until then (#467), an RFC 3339 time: it stops counting in `waiting.highlights` until then, and the runtime brings it back at that time itself (below). 400 for a time that isn't one, 404 when it isn't the session's open highlight, or the agent has taken it back
 GET    /api/v1/sessions/{id}/waits -> Wait[]  the session's open waits (#72), the soonest timer first (see "Waits" below)
@@ -402,6 +416,24 @@ The first credential of a kind becomes the default for it; deleting the default 
 The default is what new grants get first (above) and what the runtime's judgements use; a running session uses the accounts its grants name.
 An invalid credential (unknown kind, a private key that doesn't parse, a URL without a host) gets `400` with `{error}`.
 
+**A credential its provider refuses** is kept as refused (`rejected: {at, reason}`), so the owner hears of it rather than sessions failing turn by turn: a ChatGPT login whose refresh the token endpoint refuses (a `4xx` other than `429`), or whose limits ChatGPT won't read (`401`, `403`); a GitHub token GitHub refuses when its reach is read again; and the account a session's turn used when the turn fails with the provider refusing it (`401`, `authentication_error`, an expired or revoked token; not sloppod's own refusals, which say `sloppod:`, nor an endpoint's model's errors).
+`at` is the first refusal since it last worked, and `reason` what the provider said then (up to 500 characters).
+It's cleared once it works again: a ChatGPT login whose limits are read, a Claude account whose limits a session's agent reports, a GitHub token read again, or a new secret given to it.
+Each change is kept once in the database, so it's told once across replicas: as the `sloppod.credential.rejected` or `.accepted` event (docs/deploy.md), and a `warn` in the runtime's log.
+The dashboard lists the owner's refused credentials under Needs you (`rejected`, below), and Settings marks each, with a link from one to the other.
+The dashboard's link (`/settings?replace={id}#credential-{id}`) opens the credential's form for a new secret in Settings, and every credential there has a "Replace" action for one.
+A session that starts with a refused account on its grant says so in a warning notice (`An account was refused`), and `list_grants` says so for its accounts.
+The runtime's own checks (a ChatGPT refresh or usage read, a GitHub token's reach read) count only for the exact secret they sent: a credential given a new secret or refreshed since isn't marked or cleared by them.
+What a session's agent reports (a failed turn, a Claude usage report) is about the account attached to the session's requests as it came, with the secret it has then, since the runtime doesn't keep which secret each request carried; so one that comes within 5 minutes after the account was given a new secret (`config.replaced_at`) counts for neither, even when it was the new secret's, and the account's standing waits for the next report or check.
+The hourly GitHub token read keeps the standing it found in the same transaction as the reach, under its job's lease.
+Any credential but an `oauth` sign-in is signed in to again by giving it a new secret in place (`PUT /credentials/{id}/secret`), so the grants naming it, its default and what's known of its limits stay with it.
+The new secret is checked as one added would be, with the credential's config (what's derived from the secret read again); a ChatGPT login's waits for a refresh going on with the old one.
+A GitHub token's reach is read again with the new token, which must be the same GitHub user's (`400` otherwise): the grants naming it chose to act as that user (ADR 29).
+The user is told by GitHub's number for them (`config.user_id`), which a rename keeps; a token added before that was kept is told by its login.
+A reach read with the old token that ends after the replacement isn't kept, each replica builds its client for a GitHub App or token again from the new secret, and a GraphQL read allowed on a token's reach carries the token that reach was read for, not one given since.
+A ChatGPT login is refreshed with ChatGPT's token endpoint before it's kept, so one already spent or revoked gets `400` (one ChatGPT can't be asked about is kept, for the next refresh to check), as does one whose refresh ChatGPT took but answered unreadably, leaving the credential as it was; one for another ChatGPT account than the credential's gets `409` unless the body says `other_account: true`, since what's known of its limits is the old account's.
+An `oauth` sign-in gets `400`: it's renewed by signing in to its server again.
+
 **Own capabilities** ([ADR 2](adr/0002-capabilities.md)): the user defines capabilities sloppod passes through without knowing what they are.
 So far that's an MCP server, e.g. their VictoriaLogs or VictoriaMetrics one.
 A definition is theirs alone, and is granted like a built-in, by its name, through `POST /api/v1/sessions/{id}/grants`; it's in no starting set.
@@ -500,6 +532,7 @@ GET    /api/v1/credentials                -> Credential[]
 POST   /api/v1/credentials                -> Credential   body: NewCredential
 POST   /api/v1/credentials/{id}/default   -> Credential   makes it the default for its kind
 POST   /api/v1/credentials/{id}/refresh   -> Credential   reads a github-user token's reach again from GitHub (above)
+PUT    /api/v1/credentials/{id}/secret    -> Credential   body: {secret: string, other_account?: boolean}; gives a credential a new secret in place, clearing a refusal (above); 400 for one that doesn't check out, another GitHub user's token or an oauth sign-in; 409 for a ChatGPT login of another account without other_account; 404 for one that isn't the user's
 PUT    /api/v1/credentials/{id}/webhook-secret -> Credential   body: {secret: string | null}; sets a GitHub App's webhook secret, or clears it with null; 400 for an empty one, 404 for one that isn't one of the user's GitHub Apps
 DELETE /api/v1/credentials/{id}           -> 204
 ```
@@ -524,6 +557,7 @@ type Credential = {
   config: Record<string, string>;
   default: boolean;
   created_at: string;
+  rejected?: { at: string; reason: string };  // its provider refuses it (above): when it first did since it last worked, and what it said
 };
 ```
 
@@ -579,6 +613,7 @@ type QuotaWindow = {
 An endpoint like LiteLLM prices every call and keeps each key's spend and budget, which the key itself reads (`GET /key/info`), so the runtime reads it every five minutes, for each key a session not stopped or purged uses, the way it reads a ChatGPT login's limits, and once more before a key goes (the session stops or is purged, or moves off the endpoint), and keeps each key's latest.
 A session on a LiteLLM operator model has a key of its own per proxy, so its spend is its own: the sum of its keys', if it moved between proxies or came back to one (each key minted is kept apart); an endpoint credential's one key serves every session on it, so its spend is the credential's.
 An endpoint without key info (one that isn't LiteLLM) has none to show.
+This is what LiteLLM says each key spent; work items' costs and the Spend dashboard price endpoint models from their tokens instead ("Work", costs), which doesn't need a key of the session's own.
 A session's figure stays after it stops; the user's total is the sum over every key their sessions used.
 When a figure changes, every `/acp` connection of the owner gets `_sloppod/spend` (below), for the UI to read it again.
 The user's `session_budget` setting is set as `maxBudget` on each new session's virtual key (and on a move to another of a proxy's models), which LiteLLM enforces: a session past it is refused by LiteLLM, and its turn fails with LiteLLM's error, as other endpoint refusals do.
@@ -611,7 +646,7 @@ Kinds:
   While it waits, a push to `head` moves it there (below), so that only happens to one approved in the moment before the push is followed.
   With `auto_merge`, which the agent can ask for and the reviewer decides, sloppod turns on GitHub's auto-merge after opening the PR (with the first merge method the repository allows), so it merges once its required checks pass, and only at the reviewed commit (`expectedHeadOid`); the result's `message` says whether that worked.
   GitHub refuses auto-merge on a pull request whose required checks have already passed ("clean status"), so such a one is merged at once instead, at the same commit (the merge API's `sha`) and with the same message: the result then has `merged: true` and `auto_merge: false`.
-  The same goes for `github.pr.merge` (below) and for auto-merge going back on after a push, but not for a stack, whose top merged alone would merge only into the layer below.
+  The same goes for `github.pr.merge` (below) and for auto-merge going back on after a push, but not for a stack (`github.stack.create`, below).
   A draft isn't set to merge: `auto_merge` is always `false` for one, whatever the agent asked for or an edit says, and the UI doesn't offer it.
   A pull request whose `base` isn't the repository's default branch (`default_branch`, as it was when proposed) isn't set to merge when it opens, since it could merge into its base just after that merged, before GitHub moves it onto the default branch, and be lost with the deleted branch ([#531](https://github.com/bo0tzz/sloppod/issues/531)): its result has `auto_merge: false` and `auto_merge_waits: true`, and its `message` says so.
   The runtime checks it at each of GitHub's deliveries about it, and polls it every 30 seconds (every five minutes once its repository's deliveries arrive, see GitHub's webhook below); once GitHub has moved it onto the default branch, its old base is followed as an undecided proposal's is (below; after a squash or rebase the default branch is merged into its head), and if its change, by `fingerprint`, is still the one reviewed, auto-merge goes on at its head and the session is told (as information only, unless a merge was pushed to its branch).
@@ -621,7 +656,8 @@ Kinds:
   Either way `auto_merge_waits` becomes `false` and `auto_merge` says which; one merged, closed or set to merge by someone else meanwhile is left alone.
   Proposing such a pull request says this in the tool's reply, which points to `propose_stack` for changes that build on each other.
   It merges with the pull request's own title and description as the commit message (`commitHeadline` "<title> (#<n>)", `commitBody` its description without agents' credits), not GitHub's default, whose squash body lists every commit's author as a co-author, the App's bot among them; a rebase merge keeps the commits' messages.
-  Every path that turns auto-merge on does this: opening a pull request or a stack, and turning it back on after a push.
+  Every path that turns auto-merge on for a single pull request does this: opening one, and turning it back on after a push.
+  A stack gives no message, since the top's would be every layer's: GitHub's own is kept for each layer.
   Opening it records a fingerprint of the change it makes (`fingerprint`: the files and added and removed lines of its diff against `base`, like `git patch-id`; none when binary files change).
   Pushing to a head with auto-merge on turns it off but lets the push through.
   Once the push has landed, the PR's diff against its base is fingerprinted again: if it matches, as after a rebase or a merge of the base, auto-merge goes back on, pinned to the new head; if not, including a resolved conflict, it stays off and the runtime proposes the pull request to merge again at its new head (`github.pr.merge` with `reviewed_sha`, above), showing what changed since it was approved; one such proposal already waiting follows the head instead.
@@ -654,8 +690,13 @@ Kinds:
   What it found is remembered by the commits of base and head, so a proposal that waits isn't worked out again until one moves.
 - `github.stack.create`: pull requests that build on each other, e.g. branches managed with `gh stack`; payload `{repo, base, pull_requests: {head, base, head_sha, title, body, draft}[], auto_merge}`, proposed with an optional `review` like a pull request; bottom first, each based on the one below and the first on `base`.
   The detail adds `layers: {diff, commits}[]`, one per pull request.
-  Approving checks that every head is still at its `head_sha` before opening anything, opens them (reusing open ones), and links them as a stack on GitHub; the result is `{pull_requests: {url, number}[], stack, message}`, with `stack` null and the reason in `message` if linking failed.
-  With `auto_merge`, which the agent can ask for and the reviewer decides, sloppod turns on auto-merge for the top pull request at its proposed commit once the stack is linked, which merges the whole stack when its required checks pass; without a linked stack it stays off.
+  Approving checks that every head is still at its `head_sha` before opening anything, opens them (reusing open ones), and links them as a stack on GitHub; the result is `{pull_requests: {url, number}[], stack, auto_merge, message}`, with `stack` null and the reason in `message` if linking failed.
+  With `auto_merge`, which the agent can ask for and the reviewer decides, sloppod turns on auto-merge for the whole stack once it's linked: on the top pull request at its proposed commit, with `includeStack`, since GitHub refuses auto-merge on a stacked pull request alone ("Auto-merge is not supported for stacked pull requests").
+  It merges the whole stack when its required checks pass; without a linked stack it stays off.
+  It isn't turned on while a push to a layer may still be landing or once a layer has moved, and one let through or landed while it goes on turns it off again (`GitHubApp::enable_auto_merge_held`).
+  GitHub refuses it too when every layer can merge already ("Auto-merge is not needed because all requested pull requests are already mergeable"): such a stack isn't merged at once, as a single pull request is, since the only merge that takes a stack (`merge-async`) pins the top's head alone, and a layer below pushed to meanwhile would merge unreviewed; the `message` says it needs merging by hand.
+  `includeStack` covers whatever is below the top when GitHub acts, so the stack's pull requests are read again once it's on, and one added meanwhile turns it off again; one added after that read isn't caught.
+  A stack's auto-merge is turned off for the whole stack (`disablePullRequestAutoMerge` with `includeStack`), by the push guard and by the watch below.
   A stack with a draft in it isn't set to merge, the same way as a draft pull request.
   Until the stack has merged, the runtime checks that each layer is still at its proposed commit, at each of GitHub's deliveries about a layer and every 30 s (every five minutes once the repository's deliveries arrive), and if one has moved, by any route, it turns auto-merge off and tells the session.
   That narrows, but doesn't close, the window in which a moved layer could merge: its required checks would have to pass between two checks (a delivery lost or late), or while the runtime is down.
@@ -677,6 +718,8 @@ Kinds:
   For a session archived or being archived, which news doesn't wake, the runtime makes a highlight instead, for the owner, on the root of its tree (itself unless it's a sub-session), saying the state it's stuck in now, one at a time; a session archived after it was told gets one at the next check.
   The highlight is retracted once it doesn't say what the pull request is: not stuck any more, stuck in another state or at another head (which gets a new one), merged or closed, watched for another session now, its session resumed and told itself, or nothing watches the pull request any more.
 - `sloppod.work.plan`: plan changes to a work graph ([ADR 30](adr/0030-work-items.md)) from a session whose `work` grant of it is at `plan`; payload `{graph, graph_name, changes: {item, title, action, parent_id?, after?, description?}[], reason, added_unattended?}`, `action` one of `move` (reparent and rank, as `POST /work/items/{id}/move`), `drop`, `reopen` (a dropped item back to open) and `mark_unattended` (marks the item ready to run unattended, #542; `description` is the item's description as it was proposed, which the user approves, and the mark is refused if it has changed by the time it's carried out).
+  A pending mark whose item's description changed is withdrawn rather than left for the user to approve and see fail: at once when the item is edited (`update_work`'s `edit_item`, `PATCH /work/items/{id}`, or an undo through `POST /work/events/{id}/undo`), every minute in the pass that follows undecided proposals, and at approval, which then answers 409.
+  It's withdrawn under its row lock with `decided_by: "sloppod"` and why as its `reason`, and the session is told it's gone and to propose the mark again for the description as it is.
   One with `added_unattended: true` was filed by `update_work`'s `add_item` with `unattended: true`, from `track` or `plan`: it marks only the item just added, and is carried out while the session still holds `track`.
   Its target is the graph's id, so a standing approval for the session and graph approves them, except one with a `mark_unattended` change: that approves running an item without the user, so it always waits for them; the detail adds `current: {id, title, state, parent_id, rank}[]`, the items as they are now.
   Carried out change by change, recorded as the session's; one that fails stops the rest, and the error says which applied.
@@ -737,7 +780,7 @@ Kinds:
   It records the proposal (`tag_proposals`) in the same transaction, so carried out again after a restart it answers as before and changes nothing.
   The change is pushed as `_sloppod/session`.
   Rejecting changes nothing.
-- `sloppod.session.report`: a sub-session's report to its parent that its task is done ([ADR 27](adr/0027-sub-sessions.md)); payload `{parent, summary, title, repo?, base?, head?, head_sha?, review?}`, `title` the task's (the session's title unless the child gives one), the branch fields when its branch (the session branch, or the one named after it or granted it that the child gives as `head`) has commits on the parent's (or on the default branch, which it started from if the parent hadn't pushed), and `review` (`{verdict: "pass" | "changes" | "stalled", summary?, findings?}`) once its review is over; the detail is the diff, as for a pull request.
+- `sloppod.session.report`: a sub-session's report to its parent that its task is done ([ADR 27](adr/0027-sub-sessions.md)); payload `{parent, summary, title, repo?, base?, head?, head_sha?, review?}`, `title` the task's (the session's title unless the child gives one), the branch fields when its branch (the session branch, or the one named after it or granted it that the child gives as `head`) has commits on the parent's (or on the default branch, which it started from if the parent hadn't pushed), and `review` (`{verdict: "pass" | "changes" | "stalled", summary?, findings?, reason?}`, `reason` saying why one stalled) once its review is over; the detail is the diff, as for a pull request.
   Between review rounds the child can correct its title and summary with `request_review`'s `update: {title?, summary?}`.
   It isn't outward: once out of review (or straight away, unreviewed), the runtime approves it (`decided_by: "sloppod"`) and carries it out by telling the parent.
 - `sloppod.code_review`: a session's request for a review of a branch, without proposing anything (#254): work in progress, a spike, or a branch it'll split up later.
@@ -791,10 +834,11 @@ Without the login, a required review is skipped, and asking for one is an error.
 The runtime starts a review session (`kind: "review"`, running Codex, with read-only access to the repository and the commit under review checked out, detached, each time its pod starts), which ends each round by calling its `submit_review` tool.
 A pass moves the proposal to `pending`, where the user sees it and standing approvals can match it.
 Changes requested move it to `changes_requested` and the findings go to the agent, not the user; the agent meets them (pushing fixes, if the branch changes; an update or replies alone are enough on the same head) and calls `request_review` (with an `update` of the proposal's fields, e.g. a title and body that fit the change again or claim less, and replies to findings it disputes or thinks aren't worth fixing), which re-pins the proposal to its branch's new head and runs the next round in the same review session.
-After three rounds with changes requested, the proposal goes to `pending` anyway, with the open findings in its reviews.
-A reviewed proposal that waits for the user and then changes (its author pushed) is held from the user with `changes_requested` until its author calls `request_review`, which also takes a `pending` one that was reviewed (to change its title or description without pushing): that round reviews what changed, with its reviewer if that's still there, otherwise with a new one given the last round's findings, so the user and standing approvals only see a version that was reviewed and that its author said they meant.
-Past the cap each `request_review` is one round, after which it goes to `pending` again.
-During a round, `request_review` with only an `update` of a pull request or stack applies it at once and marks the round edited (`replies` wait for the next round): that round's verdict doesn't pass the proposal on but sends it back to its author with `changes_requested`, as when its branch moved during the round, and an update once the verdict is recorded is refused, and an unreviewed `pending` proposal isn't taken.
+From round 4 on, a round is given every earlier finding, marked fixed or still open, and looks only for regressions the fixes caused and for new p0s and p1s: `submit_review` refuses a new p2.
+After six rounds with changes requested, the proposal goes to `pending` anyway, with the open findings in its reviews.
+A reviewed proposal that waits for the user and then changes (its author pushed) is held from the user with `changes_requested` until its author calls `request_review`, which also takes a `pending` one that was reviewed (to change its title or description without pushing): that round reviews what changed, with its reviewer if that's still there, otherwise with a new one given the last round's findings, so the user and standing approvals only see a version that its author said they meant, and that was reviewed until the cap.
+Past the cap there's no further round: `request_review` (on one held, or on one `pending` after the cap, to change it again) sends the version its author means to `pending` as it is, unreviewed, with `review_skipped` set, which the proposal modal shows.
+During a round, `request_review` with only an `update` of a pull request or stack applies it at once and marks the round edited (`replies` wait for the next round): that round's verdict doesn't pass the proposal on but sends it back to its author with `changes_requested`, as when its branch moved during the round, and an update once the verdict is recorded is refused, and a `pending` proposal that was never reviewed isn't taken.
 Between rounds the review session is parked (ADR 5), and the next round wakes it on the new commit.
 It's deleted once the proposal passes, reaches that cap or is withdrawn, and when the author's session is deleted its proposals still in review are withdrawn.
 A sub-session's report is the exception: when its review passes, its reviewer is parked and kept, so a pull request or stack the parent proposes with `from_sub_session` (the sub-session's id) carries that review over (#247).
@@ -803,18 +847,23 @@ That works when the sub-session's latest executed report passed review, is of th
 A proposal that carried a review over keeps its reviewer when it ends (passed, withdrawn, rejected), so proposing the same work again carries it over again; a reviewer that's being deleted is never carried over.
 A kept reviewer no proposal is reviewing is deleted a day after its last proposal was decided.
 The runtime parks a review session only when its agent has no commands running; one left up with nothing to review (no proposal in review, idle for 12 minutes) is parked by a sweep once they are done (or anyway, ending them, once it has waited on them 15 minutes more), whatever happened to the park meant to follow its verdict, and a retired one whose pod is still up is removed.
-A round that stalls doesn't keep the proposal in review: a reviewer that ends its turn without calling `submit_review` is reminded once, and if it does so again, or the round takes over 30 minutes, the proposal goes to `pending` unreviewed (the author is told, and no standing approval matches it).
+A round that stalls doesn't keep the proposal in review: a reviewer that ends its turn without calling `submit_review` is reminded once, and if it does so again, or the round takes over 30 minutes, the proposal goes to `pending` unreviewed (no standing approval matches it).
+A reviewer turn that fails is asked to carry on up to three times a round, unless its error says the provider refused the reviewer's login, or it had none (`limits::is_credential_failure`: e.g. `Authentication required`, a `401`, a refresh token that was revoked), which trying again doesn't mend.
+Then the refused login is taken off the reviewer's `codex` grant, so it goes on with the owner's next ChatGPT login, and is told to carry on; with no other left, the round gives up at once.
+The reviewer is always Codex (a different model from the author's), so there's no other agent to fall back on.
+A round given up on says why: the proposal's `unreviewed` (above) and the notice its author gets name the cause (the round's time, no verdict after the reminder, turns that kept failing with their last error, or the refused login).
+The owner is told too, as a highlight on the author's root session: at once when the login was refused, since only they can mend that (said once until they've seen it), and otherwise when 3 of their review rounds in a row, counted back to the last that passed or asked for changes, have stalled (`review_stalls`), whatever the cause.
 `GET /api/v1/proposals/{id}/reviews` lists the rounds.
 
 **Rejecting with comments on lines** ([#52](https://github.com/bo0tzz/sloppod/issues/52), ADR 24): rejecting a pull request or stack that waits for the user (`pending`) can carry comments on lines of its diff to its agent, as well as a reason.
 `POST /api/v1/proposals/{id}/reject?seen=<version>` takes `{reason?, comments?: {path, side?, line, end_line?, body, suggestion?, head?}[]}`: `side` is `new` (the default) for lines of the change as proposed and `old` for removed lines, `line` to `end_line` the lines on that side, `suggestion` code to replace them with (empty to drop them), and `head` a stack's branch the diff is of.
 With comments, `seen` is required: the rejection applies only to the proposal at that `version`, since the lines are that version's (400 without it, 409 once it moved).
 Comments are 400 for any other kind, a merge proposal included, and when they don't check.
-The proposal is `rejected` as any other, and the agent is told the reason and each comment at its lines, numbered `c1`, `c2`, … (`- [c1] src/a.rs:3-5: …`, a suggestion as `Fix:`), as a review's findings are, and that it may change the work and propose it again, or leave it if the reason says the change isn't wanted.
+The proposal is `rejected` as any other, and the agent is told the reason and each comment at its lines, numbered `c1`, `c2`, … (`- [c1] src/a.rs:3-5: …`, a suggestion as `Fix:`), as a review's findings are, and that it may change the work and propose it again, leave it if the reason says the change isn't wanted, or ask the user about it first (`ask_user`).
 The comments are kept with the proposal in the same write as the rejection, as a request for changes already answered (its `note` the reason), so they can be read whatever becomes of the notice.
 Rejection was once separate from requesting changes, which held the proposal in `changes_requested` for its agent to answer with `request_review`; the two are one now, and `POST /api/v1/proposals/{id}/request-changes` is gone.
-A proposal still held for such a request when the runtime was upgraded is answered as before: its agent's `request_review` re-pins it to its branch's new head, reviews what changed if it was reviewed and its owner's ChatGPT login is still there, and otherwise sends it straight back to `pending`, keeping the replies with the request.
-`GET /api/v1/proposals/{id}/change-requests` lists a proposal's earlier requests and the comments a rejection carried, first to last.
+Answering such a request through `request_review` is gone too: a proposal still held for one is reviewed again at its next `request_review` like any other in `changes_requested`, and the request stays unanswered.
+`GET /api/v1/proposals/{id}/change-requests` lists a proposal's earlier requests, with their agents' replies, and the comments a rejection carried, first to last.
 The web UI's proposal modal has a **+** beside each line of a pull request's or stack's diff: a click comments on that line, and a drag across the buttons or a shift-click a range; a comment can carry a suggested change, starting from the lines' text.
 Comments are kept as drafts in the browser for the proposal at its `version`, so a push that moves the lines drops them, and **Reject**, which counts them, sends them with its reason.
 The modal shows the last review round's findings at their lines when that round reviewed the commit shown, and the user's earlier requests for changes, with the agent's replies, above the change.
@@ -880,7 +929,7 @@ The wait survives a runtime restart.
 GET  /api/v1/proposals?session={id}&status={status}  -> Proposal[]   400 for a status that isn't one
 GET  /api/v1/proposals/{id}                          -> ProposalDetail
 GET  /api/v1/proposals/{id}/reviews                  -> Review[]   its review rounds, first to last
-POST /api/v1/proposals/{id}/approve?seen=<version>   -> Proposal   body: {} or edits, per kind (below); 400 for edits that don't apply, 409 once decided, or when `seen` is given and the proposal isn't at that `version` any more; a pull request or stack (which follows its branch while it waits) needs `seen`, 400 without
+POST /api/v1/proposals/{id}/approve?seen=<version>   -> Proposal   body: {} or edits, per kind (below); 400 for edits that don't apply, 409 once decided, when `seen` is given and the proposal isn't at that `version` any more, or when it can't be carried out as approved any more and was withdrawn for that (a mark whose item's description changed); a pull request or stack (which follows its branch while it waits) needs `seen`, 400 without
 POST /api/v1/proposals/{id}/reject?seen=<version>    -> Proposal   body: {reason?: string, comments?}; 409 once decided; comments only on a pull request or stack, with `seen` (Rejecting with comments on lines, above)
 GET  /api/v1/proposals/{id}/change-requests          -> ChangeRequest[]   the user's requests for changes and rejections' comments, first to last
 ```
@@ -897,11 +946,13 @@ type Proposal = {
   reason?: string;                             // when rejected
   created_at: string;
   decided_at?: string;
-  decided_by?: string;                         // the user, "standing-approval:<id>", or "sloppod" for a kind that isn't outward, a proposal withdrawn for a conflict (#535), and one sent back by its review to a session that was archived since
+  decided_by?: string;                         // the user, "standing-approval:<id>", or "sloppod" for a kind that isn't outward, a proposal withdrawn for a conflict (#535) or because what it acts on changed under it, and one sent back by its review to a session that was archived since
   review_session_id?: string;                  // the session reviewing it, or that did
+  review_skipped?: boolean;                    // true when it waits for the user at a version no review covers (ADR 24): sent on after the last review round, or after a round that got no verdict; a round starting clears it
   version?: string;                            // a digest of `payload`; it changes as an undecided proposal follows its base or its branch. An approval that gives it as `seen` applies only to the proposal at that version (409 otherwise), and one of a pull request or stack has to give it (400 otherwise; `sloppodctl approve --seen`, with `sloppodctl proposals` listing versions), and every approval, given it or not, only to the payload it read (a rejection without comments keeps whatever payload the proposal has by then; one with comments on lines needs `seen` and applies only at it, see Rejecting with comments on lines): the web UI sends what it showed, and a standing approval what it matched
   summary?: string;                            // what it does, in a line: its kind's own summary, as notices give it; a UI shows it for kinds it doesn't render
   progress?: { note: string; at?: string; until?: string }; // while it's `approved` and being carried out: what that waits on, when it said so, and about when it gives up (RFC 3339); gone once it's carried out or fails
+  unreviewed?: string;                         // why it reached the user without the review it was to have (a round that stalled, a reviewer that couldn't run, a review that couldn't start, a review policy with no ChatGPT login to run it), e.g. "the round took over 30 minutes"; gone once a round starts again
 };
 
 type ChangeRequest = {
@@ -911,7 +962,7 @@ type ChangeRequest = {
   comments: { id: string; path: string; side: "old" | "new"; line: number; end_line?: number; body: string; suggestion?: string; head?: string }[];
   requested_by: string;
   created_at: string;
-  answered_at?: string;   // when its agent sent the proposal back with request_review
+  answered_at?: string;   // when its agent sent the proposal back with request_review (before #52's requests went), or when it was rejected
   replies?: string;       // what its agent replied, by comment id
 };
 
@@ -1109,9 +1160,12 @@ type WorkEvent = {
 
 **Costs** ([ADR 37](adr/0037-cost-estimates.md), [#565](https://github.com/bo0tzz/sloppod/issues/565)).
 A done item costs what the sessions ever linked to it spent, by Claude Code's cost counter in dollars at API prices: links removed since (an item handed back) included, each session split evenly between the items it was ever linked to, and with the sub-sessions under it that aren't linked to items of their own.
-What a session spent on an endpoint model is what the endpoint recorded for its own keys (LiteLLM's key info), not Claude Code's counter, which prices every model at Anthropic's rates: the counter's series stamped with an endpoint model (`sloppod.model` = `endpoint:…`) are left out, and the endpoints they name are kept with what was read.
+What a session spent on an endpoint model isn't Claude Code's counter, which prices a model it doesn't know at Opus's rates: the counter's series stamped with an endpoint model (`sloppod.model` = `endpoint:…`) are left out.
+It's the session's tokens on the model by type (Claude Code's `claude_code.token.usage`: `input`, `output`, `cacheRead`, `cacheCreation`) times the model's price per token of that type, as its endpoint publishes it (LiteLLM's model info, `GET /v1/model/info`: `input_cost_per_token`, `output_cost_per_token`, `cache_read_input_token_cost`, `cache_creation_input_token_cost`).
+A model with no cache prices of its own is charged its input price for cached tokens.
+The runtime reads each endpoint model's prices with a session's key every five minutes while a session is on it (with the spend, below) and keeps the latest.
 The runtime reads what each of those sessions spent from `telemetry.metricsQuery` once it has been parked or stopped for 10 minutes, and again after it's woken and goes quiet again, and keeps it; reading costs makes no query.
-A done item gets its cost once every one of its sessions is parked or stopped and has been read whole since it last acted: one that ran on Codex, or started before the metrics store's data does, or ran on more endpoints than it has keys of its own with spend recorded (a shared key, or an endpoint that isn't LiteLLM), leaves it without one.
+A done item gets its cost once every one of its sessions is parked or stopped and has been read whole since it last acted: one that ran on Codex, or started before the metrics store's data does, or used tokens of an endpoint model with no input or output price (an endpoint that isn't LiteLLM, or a model LiteLLM has no price for), leaves it without one, rather than counting them as free; it gets one once the model has a price.
 While one of them is woken again, the item keeps the cost it had when they were last all read whole, until it has been read again.
 An open or active item's estimate is the geometric mean of two: the graph's, the median cost of the costed items under its nearest ancestor with at least 3 of them, or else of all the graph's; and a model's, corrected.
 The model's is a judgement (ADR 26) on Sonnet, on the graph owner's account: it reads the item and up to 18 costed items with their costs (up to 10 under the same ancestor closest to it, in meaning by the deployment's embeddings endpoint where it has one and every candidate is embedded, or else by TF-IDF over title and description; and up to 8 others across the range of costs) and answers in dollars.
@@ -1262,6 +1316,8 @@ type AutopilotPace = {
   others: number | null;      // five-hour utilization per hour the account's other use takes, when the rate is by the run's sessions' spend
   target: number | null;      // how many sessions the window has room for, capped by the slots, once there's a rate
   need: number | null;        // five-hour utilization a session takes to see it through (Pacing), once known
+  per_dollar: number | null;  // the account's fit the pass went by (Pacing), once fitted: five-hour utilization per dollar its sessions spend
+  baseline: number | null;    // and per hour, what its use outside sloppod takes; both absent from a runtime before them
   last_window: boolean;       // the window running now is the run's last
   waiting: string | null;     // why it starts nothing now, when it doesn't: "nothing it may start is ready" when it had room and nothing to start (Nothing ready)
 };
@@ -1667,6 +1723,8 @@ type Dashboard = {
           digest: boolean }[];
   // Your sign-ins to MCP servers that have lapsed (ADR 21), each listed until you sign in again or delete it.
   sign_ins: { credential: string; definition: string; name: string; signed_out: { at: string; reason: string } }[];
+  // Your credentials whose provider refuses them (Credentials, above), oldest first, until they work again or get a new secret.
+  rejected: Credential[];
   run?: DashboardRun;         // with ?run=
 };
 
@@ -1693,7 +1751,7 @@ The web UI's home page has the shape of the other pages, the session list in the
 Below `md`, where there's no sidebar, the list follows the dashboard as "Other sessions", less the waiting and working sessions the dashboard has as cards (so its tag filter narrows only the rest); a run's view keeps the whole list, since its dashboard has only the run's sessions.
 The dashboard's sections:
 
-- **Needs you:** sessions waiting on the user (a question, a permission request, a highlight) as live cards; proposals to review in review order (oldest first, but a pull request whose base is another pending one's head after it; a stack's pull requests bottom-up), each with its review's verdict and its session's summary (below `sm`, only its title: its card, above, says the same), opening the review in place; and failed proposals.
+- **Needs you:** sessions waiting on the user (a question, a permission request, a highlight) as live cards; proposals to review in review order (oldest first, but a pull request whose base is another pending one's head after it; a stack's pull requests bottom-up), each with its review's verdict and its session's summary (below `sm`, only its title: its card, above, says the same), opening the review in place; failed proposals; lapsed sign-ins; and credentials their provider refuses (`rejected`), each linking to it in Settings to sign in again.
   Questions are answered in their session.
 - **Running:** working sessions as live cards (`doing`, `queued`, `plan`, `status`; their sub-sessions folded under them), and proposals in review.
 - **Since you were last here,** counting from `since`: how many proposals to review and questions to answer came since (each also marked new above), then unfinished items with their notes, failed sessions, and what's done (pull requests merged, proposals carried out, items done, and sessions whose agents declared them done since, with their `finished` summary), each with its session's summary.
@@ -1759,10 +1817,12 @@ UI → runtime:
 | `_session/steering` `{sessionId, prompt: ContentBlock[]}` | Delivers a message into the running turn. Before the agent is up it joins the queue like a prompt and returns `{outcome: "queued"}`. Otherwise it responds once the agent has it, and is echoed (with `_meta.sloppod.steering`) then; until then it's kept with the session's queue, so a runtime restart in between delivers it rather than losing it, and shown in `_sloppod/queue`'s `steering`. If it can't be delivered it errors and isn't echoed or kept, for the client to send again. |
 | `session/set_config_option` `{sessionId, configId, value}` | Changes one of the session's config options from the load response's `configOptions`, e.g. `model`. Responds `{configOptions}`. The session keeps its model across restarts. A change to or from an endpoint's model (#461) is recorded by the runtime as the session's `pending_model` and made before its next message, starting the agent again on a new pod (see "Endpoint models"); it responds `{}`. |
 
-Sessions always run in their agent's most autonomous mode, Claude Code's auto mode or Codex's full access: the sandbox and the session's grants bound what any tool call can reach.
+Sessions always run in their agent's most autonomous mode, Claude Code's `bypassPermissions` or Codex's full access: the sandbox and the session's grants bound what any tool call can reach.
 Mode isn't configurable.
-Claude Code's auto mode is told what the sandbox is (its `autoMode.environment` setting, from `auto_mode_environment` in `adapter.rs`): an unprivileged pod with default-deny egress, placeholder credentials, pushes only to the session's own branches, sloppod's tools as its own runtime, only names outside the pod as possible production targets, and `sloppod:` messages that aren't the user's approval.
-Its checks then judge a tool call against what the pod can reach, not against a developer's own machine.
+Claude Code starts in it (`permissions.defaultMode` in its `settings.json`), and a resumed session is switched to it with `session/set_mode`.
+Nothing inside the pod judges a tool call any more: until 2026-12, sessions ran in Claude Code's auto mode, whose classifier took about 5% of agents' time and sometimes refused what the grants allowed.
+Claude Code's hooks (below) and its disallowed tools still apply in this mode.
+Claude Code still asks about the few actions no mode approves by itself, such as `rm` of a critical path; those reach the user as permission requests.
 
 A few shell commands that go wrong without the agent noticing are refused before they run, with what to do instead (#339): blanket staging (`git add -A`, `--all`, `-u`, `.`, `:/`, and `git commit -a`/`--all`), which sweeps build output and scratch files into commits; reading one file from GitHub (`gh api` of `/repos/<owner>/<name>/contents/…`, `/readme` or `/git/blobs/…`, `gh browse` of a path, and `curl`/`wget` of `raw.githubusercontent.com` or of github.com's `…/raw/…` and `…/blob/…`), which the agent clones the repository for instead; `pkill`, whose pattern matches the tool's own wrapper shell and kills it; `pgrep -f` as a wait condition (in an `until`/`while` loop, a background task or a monitor), which always matches the watcher's shell and never ends; and detaching inside a background task (`nohup`, `setsid`, `disown`, `&` without `wait`), which ends the task at once with nothing watching the real work.
 For Claude Code that's a `PreToolUse` hook on `Bash` and `Monitor` in its `settings.json`, running `sloppod-supervisor guard`, which reads the call and exits 2 with the reason to refuse.
@@ -1872,7 +1932,7 @@ Only a session the user talks to has the tool: sub-sessions ([ADR 27](adr/0027-s
 
 An agent gives the user something to paste elsewhere — a command to run, a value for a form or a config file — with sloppod's `copy_to_clipboard {text, label?}` tool ([#53](https://github.com/bo0tzz/sloppod/issues/53)).
 A browser writes to the clipboard only on the user's own click, so the agent can't put it there itself: the UI shows the call as a card with the `label` (or "To copy"), the text (its first 8 lines, the rest behind "Show all"), and a Copy button that puts `text` on the clipboard exactly as given and then says it's copied, or that the browser refused.
-The runtime keeps nothing and sends no event: the card is the agent's tool call in the transcript, an ACP `tool_call` titled `copy_to_clipboard` (`mcp__sloppod__copy_to_clipboard` from Claude Code, `mcp.sloppod.copy_to_clipboard` from Codex) whose `rawInput` is `{text, label?}` (Codex: `rawInput.arguments`), drawn once the call has `status: "completed"`; a failed or running call shows as a tool call.
+The runtime keeps nothing and sends no event: the card is the agent's tool call in the transcript, an ACP `tool_call` of `copy_to_clipboard` (Claude Code names it `mcp__sloppod__copy_to_clipboard` in `_meta.claudeCode.toolName`, under the title `sloppod: copy_to_clipboard`; Codex titles it `mcp.sloppod.copy_to_clipboard`) whose `rawInput` is `{text, label?}` (Codex: `rawInput.arguments`), drawn once the call has `status: "completed"`; a failed or running call shows as a tool call.
 So it stays in the chat, through a reload, to copy again later.
 Nothing waits on it and the agent isn't told whether it was copied; its result says only `Shown to the user as a card with a Copy button (clip <id>)`.
 `text` is up to 20000 characters and mustn't be blank; `label` is a few words.
@@ -1945,6 +2005,61 @@ The new tab is opened at once on the click, cut off from the UI (`opener` cleare
 On a screen at least 900 px wide it's a column beside the chat, widened or narrowed by dragging its edge (or its arrow keys) within the room beside the chat (480 px left for the chat, and the docked sidebar's), its width kept in `localStorage`; on a narrower one it covers the chat.
 Only Firefox's PDF viewer runs in the sandboxed frame (Chromium's refuses any sandboxed frame, whatever its flags), so a PDF is framed only in Firefox with its viewer on; any other browser gets a button to open it in a new tab instead.
 An image in a tool's output (the agent's own Read tool reading a screenshot, say) stays inside the tool call, shown when the call is opened, like the rest of its output.
+
+### Published files
+
+A shown file can be published at a public link, for people with no sloppod login ([ADR 34](adr/0034-reaching-what-a-session-serves.md), its 2026-12-21 notes).
+Each publication is the owner's decision on exactly the bytes that go out.
+
+The agent proposes one with `propose_publish {shown}`, the shown id of a file it showed, or shows and proposes at once with `show_user {path, publish: true}` (a port can't be published).
+The runtime reads the file once, as `show_user` does (live while the pod is up, its copy while it's down; never one over 25 MB), and freezes it as a snapshot in the blob store (`published/<snapshot id>`).
+It then files a `sloppod.shown.publish` proposal for it, with the payload `{shown, snapshot, name, content_type, size, update}`; `update` says the file has a live link already.
+The kind's own tool (`propose_publish.prepared`) refuses every call, so only the runtime makes a payload that names a snapshot.
+A standing approval never approves one, and it isn't reviewed.
+The proposal's detail has `previous_snapshot`, the snapshot the file's live link serves now, or `null`, and `previous_content_type`, that snapshot's type.
+Approving it takes one edit, `expires_at` (RFC 3339, in the future), when the link ends; carrying it out publishes the snapshot it names, never a later read, and fails when the agent has retracted the file since, or its session was archived or deleted.
+Its result says it's published, and doesn't carry the link.
+
+A snapshot counts towards its owner's quota (`SLOPPOD_PUBLISH_QUOTA`, 500 MiB by default) until it's deleted, and a proposal or publication that would go past it is refused.
+The hourly `shown_copies` job also revokes expired publications and deletes the snapshots no live publication serves and no undecided proposal names.
+
+```
+GET    /api/v1/publications -> Publication[]  the owner's publications, live ones first, newest first
+DELETE /api/v1/publications/{id} -> 204  revokes it for good and deletes its snapshot
+POST   /api/v1/sessions/{id}/shown/{shown}/publish {expires_at?} -> Publication  the owner publishes a shown file as it is now, with no proposal
+GET    /api/v1/publications/snapshots/{id} -> the snapshot's bytes  for its owner, to review a proposal
+GET    /public/{token}/{name} -> the snapshot's bytes  without a user; HEAD too
+```
+
+```
+Publication: {id, session_id, shown_id, name: string, url: string, content_type: string, size: number, created_at: string, updated_at: string,
+ expires_at?: string, last_served_at?: string, revoked_at?: string}
+```
+
+`ShownFile` has `publication`, its live `Publication`, when it has one.
+Publishing a file that has a live link, by proposal or directly, keeps the link and replaces the snapshot behind it (`updated_at`), deleting the old one.
+After a revocation, or once the link has expired (even before the hourly job revokes it), publishing makes a new link.
+Retracting the file (`retract_shown`, whose answer then says its public link is revoked too), and deleting or archiving its session, revoke its publication.
+
+`url` is `<base>/public/<token>/<name>`: `<base>` is `SLOPPOD_PUBLISH_URL`, else `SLOPPOD_PUBLIC_URL`, else empty, a path on the UI's own origin.
+It's empty once revoked.
+The token is 32 random bytes, URL-safe base64; the runtime finds a publication by the token's SHA-256 and keeps the token sealed with the master key, to give the owner the link again.
+`name` is the file's own name, percent-encoded.
+
+`/public/{token}/{name}` is on the main `http` listener and needs no login (`docs/deploy.md` routes it past the authenticating proxy).
+An unknown, revoked, expired or misnamed link, or one whose file is retracted or whose session is archived or deleted, gets the same plain `404`.
+Raster images, SVG, HTML, PDF and JSON go with their own type, other text as `text/plain; charset=utf-8`, anything else as `application/octet-stream` with `attachment`.
+Every response carries `Content-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox` (no scripts), `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`, `X-Content-Type-Options: nosniff` and `Cache-Control: private, max-age=300`; the snapshot route the same, with `Cache-Control: no-store`.
+A request made on `SLOPPOD_PUBLISH_URL`'s host, when that isn't the UI's (`SLOPPOD_PUBLIC_URL`'s or one of `SLOPPOD_ALLOWED_ORIGINS`, compared by host name), gets `default-src 'none'; script-src 'unsafe-inline'; img-src data:; style-src 'unsafe-inline'; webrtc 'block'; sandbox allow-scripts` instead: the page's own inline scripts run, in an opaque origin (never `allow-same-origin`), with no fetches, XHR, WebSockets or beacons.
+Browsers don't enforce `webrtc 'block'` yet, so such a page can still send data over WebRTC, as a preview can (ADR 34).
+The snapshot route never runs scripts.
+When scripts don't run at the links, a publish proposal for HTML or SVG that seems to have a `<script>` element (a tag named `script`, found in the bytes, not by parsing) says so in its note, and `propose_publish` and `show_user {publish: true}` in their answer.
+Each client address (the last `X-Forwarded-For` entry, else the connection's) may make 120 requests a minute of each replica, and gets `429` past that.
+`last_served_at` is when the link was last served, to the minute.
+
+In the UI, a shown file's card has Publish, which asks first and publishes the file as it is now, and, once it's published, Copy public link and Publish again.
+A publish proposal's review shows the snapshot (a raster image inline, other types the pane shows in a frame with an empty `sandbox`, the rest as a download), beside what the link serves now when it updates one, and a first publication offers how long the link lasts.
+Settings lists the live publications, with when each was last opened, to copy or revoke.
 
 ### Waits
 

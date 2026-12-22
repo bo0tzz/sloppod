@@ -28,10 +28,15 @@ pub fn ui(dir: &Path, preview_domain: Option<&str>) -> Router {
         preview_domain,
     ))
     .expect("the policy is ASCII");
+    // Only page routes fall back to `index.html`. In a rolling deploy a page asks the replicas for its build's chunks,
+    // and one from the other build answered with `index.html` fails as a module and lands on SvelteKit's error page;
+    // a 404 fails as an import, which the page reloads for (`ui/src/app.html`).
+    let assets = ServeDir::new(dir.join("_app")).precompressed_gzip();
     let files = ServeDir::new(dir)
         .precompressed_gzip()
         .fallback(ServeFile::new(dir.join("index.html")));
     Router::new()
+        .nest_service("/_app", assets)
         .fallback_service(files)
         .layer(map_response(move |mut response: Response| {
             let policy = policy.clone();
@@ -118,6 +123,33 @@ mod tests {
             assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
             assert!(csp.contains("sha256-"), "{csp}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_missing_build_file_is_not_found_rather_than_the_page() {
+        let dir = std::env::temp_dir().join(format!("sloppod-ui-files-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("_app/immutable")).unwrap();
+        std::fs::write(dir.join("index.html"), "<p>page</p>").unwrap();
+        std::fs::write(dir.join("_app/immutable/here.js"), "export {}").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = ui(&dir, None);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let get = |path: &str| reqwest::get(format!("http://{addr}{path}"));
+
+        let missing = get("/_app/immutable/gone.js").await.unwrap();
+        assert_eq!(missing.status(), 404);
+        assert!(missing.headers().contains_key("content-security-policy"));
+        assert!(!missing.text().await.unwrap().contains("page"));
+
+        let present = get("/_app/immutable/here.js").await.unwrap();
+        assert_eq!(present.status(), 200);
+        assert_eq!(present.text().await.unwrap(), "export {}");
+
+        let route = get("/sessions/abc").await.unwrap();
+        assert_eq!(route.status(), 200);
+        assert_eq!(route.text().await.unwrap(), "<p>page</p>");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

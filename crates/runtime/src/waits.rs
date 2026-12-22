@@ -1059,7 +1059,8 @@ pub async fn park(state: &AppState) {
             return;
         }
     };
-    for session in sessions {
+    // Each replica parks the sessions it owns, which decide from their live state (ADR 38).
+    for session in state.hub.owned(sessions, |s| s.id).await {
         match lifecycle::park_quiet(state, &session, "waiting").await {
             Ok(true) => tracing::info!(session = %session.id, "parked a session for its waits"),
             Ok(false) => {}

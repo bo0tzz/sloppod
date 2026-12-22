@@ -1842,6 +1842,7 @@ async fn sessions_that_could_make_room_are_the_quiet_idle_ones(db: PgPool) {
     let recent = make(SessionKind::Work, Phase::Idle, 1).await;
     let working = make(SessionKind::Work, Phase::Working, 60).await;
     let parked = make(SessionKind::Work, Phase::Parked, 60).await;
+    let utility = make(SessionKind::Utility, Phase::Idle, 120).await;
 
     let found = db::room_candidates(&db, Utc::now() - Duration::minutes(5))
         .await
@@ -1857,7 +1858,7 @@ async fn sessions_that_could_make_room_are_the_quiet_idle_ones(db: PgPool) {
     assert_eq!(kept_of(quiet), Some(false));
     assert_eq!(kept_of(kept), Some(true));
     assert_eq!(kept_of(reviewing), Some(false));
-    for other in [recent, working, parked] {
+    for other in [recent, working, parked, utility] {
         assert_eq!(kept_of(other), None);
     }
 }
@@ -4029,75 +4030,6 @@ async fn an_update_during_a_round_replaces_only_what_it_read(db: PgPool) {
     assert!(!db::running_round_edited(&db, p).await.unwrap());
 }
 
-/// A user's request for changes (#52) holds a proposal only while it waits for them as they saw it, and is open until
-/// its author answers it while it's held.
-#[sqlx::test(migrator = "db::MIGRATOR")]
-async fn a_request_for_changes_holds_only_the_version_the_user_saw(db: PgPool) {
-    let s = session(&db, "dev").await;
-    let seen = json!({"head_sha": "a"});
-    let comments = json!([{"id": "c1", "path": "a.rs", "side": "new", "line": 1, "body": "x"}]);
-    let id = db::insert_proposal(&db, s, "github.pr.create", ProposalStatus::Pending, &seen)
-        .await
-        .unwrap()
-        .id;
-    // It moved since the user saw it.
-    let moved = json!({"head_sha": "b"});
-    assert!(
-        db::request_changes(&db, id, &moved, None, &comments, "dev")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(db::change_requests(&db, id).await.unwrap().is_empty());
-
-    let (row, request) = db::request_changes(&db, id, &seen, Some("tidy"), &comments, "dev")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.status, ProposalStatus::ChangesRequested);
-    assert_eq!(request.version, db::proposal_version(&seen));
-    assert_eq!(
-        (request.note.as_deref(), &request.comments),
-        (Some("tidy"), &comments)
-    );
-    // Not twice: it isn't pending any more.
-    assert!(
-        db::request_changes(&db, id, &seen, None, &comments, "dev")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let open = db::open_change_request(&db, id).await.unwrap().unwrap();
-    assert_eq!(open.id, request.id);
-
-    db::answer_change_request(&db, open.id, Some("c1: done"))
-        .await
-        .unwrap();
-    assert!(db::open_change_request(&db, id).await.unwrap().is_none());
-    let answered = db::change_requests(&db, id).await.unwrap();
-    assert_eq!(answered.len(), 1);
-    assert_eq!(answered[0].replies.as_deref(), Some("c1: done"));
-    assert!(answered[0].answered_at.is_some());
-
-    // One withdrawn while held leaves its request unanswered, but nothing waits on it.
-    let other = db::insert_proposal(&db, s, "github.pr.create", ProposalStatus::Pending, &seen)
-        .await
-        .unwrap()
-        .id;
-    db::request_changes(&db, other, &seen, Some("no"), &json!([]), "dev")
-        .await
-        .unwrap()
-        .unwrap();
-    db::withdraw_proposal(&db, other, s, None)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(db::open_change_request(&db, other).await.unwrap().is_none());
-}
-
-/// After a rollback, the previous release reads rows a newer one wrote (docs/deploy.md, "Rolling back"): a session of a
-/// kind, review policy or phase it doesn't know is left out of the lists, rather than failing them for every other
-/// session, or being read as a phase the runtime would act on (`starting` places its pod).
 /// A rejection with line comments holds only to the version the user saw, and keeps its comments with the proposal.
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_rejection_with_comments_keeps_them_and_holds_to_the_version_seen(db: PgPool) {
@@ -4131,7 +4063,6 @@ async fn a_rejection_with_comments_keeps_them_and_holds_to_the_version_seen(db: 
         (Some("no"), &comments)
     );
     assert!(kept[0].answered_at.is_some(), "nothing waits on it");
-    assert!(db::open_change_request(&db, id).await.unwrap().is_none());
     // Not twice: it isn't pending any more.
     assert!(
         db::reject_with_comments(&db, id, &seen, None, &comments, "dev")
@@ -4141,6 +4072,9 @@ async fn a_rejection_with_comments_keeps_them_and_holds_to_the_version_seen(db: 
     );
 }
 
+/// After a rollback, the previous release reads rows a newer one wrote (docs/deploy.md, "Rolling back"): a session of a
+/// kind, review policy or phase it doesn't know is left out of the lists, rather than failing them for every other
+/// session, or being read as a phase the runtime would act on (`starting` places its pod).
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn lists_skip_a_session_a_newer_release_wrote(db: PgPool) {
     let known = session(&db, "dev").await;
@@ -4346,4 +4280,296 @@ async fn session_storage_names_what_holds_each_parked_session_from_archiving(db:
             disk_used: 0,
         }]
     );
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_proposal_says_why_it_is_unreviewed_until_a_round_starts_again(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let unreviewed = |row: &db::ProposalRow| row.to_api().unreviewed;
+    // Filed unreviewed, it says why from the start.
+    let filed = db::insert_proposal_unreviewed(
+        &db,
+        s,
+        "github.pr.create",
+        ProposalStatus::Pending,
+        &json!({}),
+        Some("no ChatGPT login"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unreviewed(&filed).as_deref(), Some("no ChatGPT login"));
+
+    let p = db::insert_proposal(
+        &db,
+        s,
+        "github.pr.create",
+        ProposalStatus::InReview,
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unreviewed(&p), None);
+    // Handed over with its reason in one write, and only from review.
+    let handed = db::send_on_unreviewed(&db, p.id, "the round took over 30 minutes")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(handed.status, ProposalStatus::Pending);
+    assert_eq!(
+        unreviewed(&handed).as_deref(),
+        Some("the round took over 30 minutes")
+    );
+    assert!(
+        db::send_on_unreviewed(&db, p.id, "again")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    db::start_review_round(&db, p.id, "aaa", None)
+        .await
+        .unwrap();
+    let again = db::get_proposal(&db, p.id).await.unwrap().unwrap();
+    assert_eq!(again.unreviewed, None);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_streak_of_stalled_review_rounds_is_counted_back_to_the_last_verdict(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let elsewhere = session(&db, "someone").await;
+    let proposal = |session| {
+        let db = db.clone();
+        async move {
+            db::insert_proposal(
+                &db,
+                session,
+                "github.pr.create",
+                ProposalStatus::InReview,
+                &json!({}),
+            )
+            .await
+            .unwrap()
+            .id
+        }
+    };
+    let verdict = |session, verdict: &'static str| {
+        let db = db.clone();
+        let proposal = proposal(session);
+        async move {
+            let p = proposal.await;
+            db::start_review_round(&db, p, "aaa", None).await.unwrap();
+            db::finish_review_round(&db, p, verdict, "Fine.", &json!([]), &json!([]))
+                .await
+                .unwrap();
+        }
+    };
+    // The streak this stall makes, looking at no more than 4.
+    let stall = |owner: &'static str, session| {
+        let db = db.clone();
+        let proposal = proposal(session);
+        async move {
+            let p = proposal.await;
+            let streak =
+                db::record_review_stall(&db, p, 1, owner, "the round took over 30 minutes", 4)
+                    .await
+                    .unwrap()
+                    .expect("kept");
+            // Kept once a round.
+            assert_eq!(
+                db::record_review_stall(&db, p, 1, owner, "again", 4)
+                    .await
+                    .unwrap(),
+                None
+            );
+            streak
+        }
+    };
+
+    verdict(s, "pass").await;
+    assert_eq!(stall("dev", s).await, 1);
+    assert_eq!(stall("dev", s).await, 2);
+    // Another owner's rounds are theirs.
+    assert_eq!(stall("someone", elsewhere).await, 1);
+    verdict(elsewhere, "pass").await;
+    // A third and a fourth at once: each counts the streak it makes, so one of them is the third.
+    let (a, b) = tokio::join!(tokio::spawn(stall("dev", s)), tokio::spawn(stall("dev", s)));
+    let mut made = [a.unwrap(), b.unwrap()];
+    made.sort();
+    assert_eq!(made, [3, 4]);
+    // Counted only as far as asked.
+    assert_eq!(stall("dev", s).await, 4);
+
+    // A verdict breaks it.
+    verdict(s, "changes").await;
+    assert_eq!(stall("dev", s).await, 1);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_refused_login_comes_off_a_grant_unless_it_is_the_last(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let (a, b) = (Uuid::now_v7().to_string(), Uuid::now_v7().to_string());
+    let id = db::grant(
+        &db,
+        s,
+        &sloppod_contracts::Grant::new("codex", json!({"credentials": [a, b]})),
+        None,
+    )
+    .await
+    .unwrap();
+    let accounts = || async {
+        db::session_grant(&db, s, id).await.unwrap().unwrap().params["credentials"].clone()
+    };
+    assert_eq!(
+        db::drop_grant_credential(&db, s, "codex", &a)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    assert_eq!(accounts().await, json!([b]));
+    // One it doesn't name, or the last one left, stays.
+    assert_eq!(
+        db::drop_grant_credential(&db, s, "codex", &a)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        db::drop_grant_credential(&db, s, "codex", &b)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(accounts().await, json!([b]));
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_highlight_the_runtime_repeats_is_said_once_until_seen(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let text = "Reviews can't run.";
+    let first = db::insert_highlight_once(&db, s, text).await.unwrap();
+    assert!(first.is_some());
+    assert!(
+        db::insert_highlight_once(&db, s, text)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db::insert_highlight_once(&db, s, "Something else.")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Nor on another of the owner's sessions; another owner hears it themselves.
+    let mine = session(&db, "dev").await;
+    assert!(
+        db::insert_highlight_once(&db, mine, text)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let theirs = session(&db, "someone").await;
+    assert!(
+        db::insert_highlight_once(&db, theirs, text)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // One on a session deleted since doesn't count: the user can't see it there.
+    let gone = session(&db, "gone").await;
+    let shown = db::insert_highlight_once(&db, gone, text).await.unwrap();
+    assert!(shown.is_some());
+    db::mark_deleted(&db, gone).await.unwrap();
+    let active = session(&db, "gone").await;
+    assert!(
+        db::insert_highlight_once(&db, active, text)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    db::mark_highlight_seen(&db, s, first.unwrap().id)
+        .await
+        .unwrap();
+    assert!(
+        db::insert_highlight_once(&db, s, text)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_proposal_is_marked_unreviewed_only_with_the_move_that_sends_it_on(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let insert = |status| {
+        let db = db.clone();
+        async move {
+            db::insert_proposal(&db, s, "github.pr.create", status, &json!({"title": "a"}))
+                .await
+                .unwrap()
+                .id
+        }
+    };
+    let skipped = |id| {
+        let db = db.clone();
+        async move {
+            db::get_proposal(&db, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .review_skipped
+        }
+    };
+
+    // An author's request past the last round that's refused (nothing new) leaves the reviewed version unmarked.
+    let pending = insert(ProposalStatus::Pending).await;
+    let refused = db::follow_while_undecided_marking(&db, pending, true, |_row| async {
+        Err::<Option<(ProposalStatus, Value, ())>, _>(anyhow::anyhow!("nothing new"))
+    })
+    .await;
+    assert!(refused.is_err());
+    assert!(!skipped(pending).await);
+
+    // One that sends a new version on marks it in the same write.
+    let (row, _, ()) = db::follow_while_undecided_marking(&db, pending, true, |_row| async {
+        Ok(Some((ProposalStatus::Pending, json!({"title": "b"}), ())))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(row.review_skipped);
+
+    // Following without marking keeps the mark as it was, and a held one isn't marked.
+    let held = insert(ProposalStatus::ChangesRequested).await;
+    let (row, _, ()) = db::follow_while_undecided_marking(&db, held, true, |_row| async {
+        Ok(Some((
+            ProposalStatus::ChangesRequested,
+            json!({"title": "c"}),
+            (),
+        )))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!row.review_skipped);
+
+    // A stalled round sends it on marked, and only while it's in review.
+    let in_review = insert(ProposalStatus::InReview).await;
+    let row = db::send_on_unreviewed(&db, in_review, "the round took over 30 minutes")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (row.status, row.review_skipped),
+        (ProposalStatus::Pending, true)
+    );
+    assert!(
+        db::send_on_unreviewed(&db, in_review, "the round took over 30 minutes")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // A round starting clears it.
+    db::set_review_skipped(&db, in_review, false).await.unwrap();
+    assert!(!skipped(in_review).await);
 }

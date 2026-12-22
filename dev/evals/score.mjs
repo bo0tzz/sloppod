@@ -14,9 +14,11 @@ function named(want, call) {
 // one of those as well: the answer has to come after the closing calls. A forbidden call fails it at once, and an expected one passes it at once; a run that stopped at
 // the step limit otherwise hasn't decided, and is undecided: it counts neither way. Only `text` blocks count as
 // written: on Claude Opus 5.5 what a model writes before a tool call comes back as a thinking block instead, which
-// the user sees only as a summary, if at all.
+// the user sees only as a summary, if at all. A call of `expect.never_calls` fails a run wherever it comes, even after an
+// expected call: a question asked and then not waited for, or one asked after the work it should have come before.
 export function scoreAgent(expect, made, ended, final = '') {
   const calls = made.map((c) => (typeof c === 'string' ? { name: c } : c));
+  if (calls.some((c) => (expect.never_calls ?? []).some((w) => named(w, c)))) return { pass: false };
   // Whether the calls pass: given both, whichever of an expected and a forbidden call comes first decides, so a fix
   // built before the expected answer still fails it. `undefined` while neither has come.
   const decided = () => {
@@ -46,14 +48,6 @@ export function judgeReply(output) {
   const fenced = text.match(/^```(?:json)?([\s\S]*)```$/);
   if (fenced) text = fenced[1];
   return JSON.parse(text.trim());
-}
-
-// What a run of rates writes as the baseline, or why it doesn't: a run that failed to reach the model says nothing
-// about the texts, and would replace a case's score with an outage.
-export function baselineRefusal({ only, errors }) {
-  if (only) return "it needs every case: don't pass --only";
-  if (errors) return `${errors} runs failed to reach the model`;
-  return null;
 }
 
 // A review case's run, from the arguments its reviewer would give `submit_review`: with `expect.raises`, it passes if

@@ -29,6 +29,8 @@ const LOCATION: &str = "litellm/";
 const DEFAULT_PORT: i64 = 4000;
 /// How long a request waits for the operator to mint a session's key before it's refused.
 const KEY_WAIT: Duration = Duration::from_secs(15);
+/// How long a session's key, as read from its Secret, is used before it's read again.
+const MINTED_FOR: Duration = Duration::from_secs(30);
 
 fn resource(kind: &str, plural: &str) -> ApiResource {
     ApiResource::from_gvk_with_plural(&GroupVersionKind::gvk(GROUP, VERSION, kind), plural)
@@ -380,8 +382,10 @@ pub struct LiteLlm {
     catalog: Catalog,
     keys: Arc<dyn Keys>,
     cluster_domain: String,
-    /// Sessions' keys as read from their Secrets: read once, not on every request.
-    minted: Mutex<HashMap<String, String>>,
+    /// Sessions' keys as read from their Secrets, and when: read again after [`MINTED_FOR`], not on every request.
+    /// A grant released and granted again on another replica gets a new key there, which this one would otherwise
+    /// never read.
+    minted: Mutex<HashMap<String, (String, std::time::Instant)>>,
     /// How long a request waits for the operator to mint a session's key.
     key_wait: Duration,
 }
@@ -471,7 +475,13 @@ impl ModelProvider for LiteLlm {
         };
         let base_url = service_url(&proxy, &self.cluster_domain);
         let name = key_name(&session.session_id, at);
-        let cached = self.minted.lock().unwrap().get(&name).cloned();
+        let cached = self
+            .minted
+            .lock()
+            .unwrap()
+            .get(&name)
+            .filter(|(_, read)| read.elapsed() < MINTED_FOR)
+            .map(|(key, _)| key.clone());
         if let Some(key) = cached {
             return Ok(Some(ModelTarget {
                 base_url,
@@ -488,7 +498,7 @@ impl ModelProvider for LiteLlm {
                 self.minted
                     .lock()
                     .unwrap()
-                    .insert(name.clone(), key.clone());
+                    .insert(name.clone(), (key.clone(), std::time::Instant::now()));
                 return Ok(Some(ModelTarget {
                     base_url,
                     key_id: spend_id(&name, &key),

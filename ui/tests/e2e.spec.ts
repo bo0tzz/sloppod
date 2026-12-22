@@ -1263,6 +1263,23 @@ test('a proposal made with the user\'s own GitHub token says so', async ({ page 
   await expect(page.getByTestId('proposal-detail').getByTestId('proposal-acts-as')).toHaveText('Acts as bo0tzz');
 });
 
+test('a proposal that reached the user without its review says so, and why', async ({ page }) => {
+  // As the runtime reports a proposal whose reviewer couldn't run.
+  const why = 'the reviewer couldn\'t run: the ChatGPT login "main" was refused (Authentication required), and no other ChatGPT login was left to try';
+  await page.route('**/api/v1/proposals?*', async (route) => {
+    const response = await route.fetch();
+    const proposals: Proposal[] = await response.json();
+    await route.fulfill({ response, json: proposals.map((p) => ({ ...p, unreviewed: why })) });
+  });
+  await createSession(page, 'Propose a PR for sloppod');
+  await finishTurn(page);
+  await page.reload();
+
+  const card = page.getByTestId('proposal-card');
+  await expect(card.getByTestId('proposal-unreviewed-badge')).toHaveText('Unreviewed');
+  await expect(card.getByTestId('proposal-unreviewed')).toHaveText(`Not reviewed: ${why}`);
+});
+
 test('a proposal held off while it is carried out says why, and until when', async ({ page }) => {
   const id = await quietSession(page, 'a merge waiting on a push');
   const until = new Date(Date.now() + 15 * 60_000).toISOString();
@@ -1364,6 +1381,29 @@ test('shows the review a proposal went through on request', async ({ page }) => 
   await history.getByRole('link', { name: 'Open the review session' }).click();
   await expect(page.getByRole('heading', { level: 1 })).toContainText('Review:');
   await expect(page.getByRole('navigation', { name: 'Sessions' }).getByText('Review:')).toHaveCount(0);
+});
+
+test('a proposal no review covers says so above its review', async ({ page }) => {
+  const id = await createSession(page, 'Propose a reviewed PR past the review cap for sloppod');
+  const put = await page.request.put(`/api/v1/sessions/${id}/review`, { data: { review: 'required' } });
+  expect(put.status()).toBe(200);
+  await finishTurn(page);
+  await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByTestId('review-skipped')).toContainText('No review covers this version');
+  // The earlier rounds are still there, below it.
+  await expect(dialog.getByTestId('review-history')).toBeVisible();
+});
+
+test('a reviewed proposal has no warning that it went unreviewed', async ({ page }) => {
+  const id = await createSession(page, 'Propose a reviewed PR for sloppod');
+  const put = await page.request.put(`/api/v1/sessions/${id}/review`, { data: { review: 'required' } });
+  expect(put.status()).toBe(200);
+  await finishTurn(page);
+  await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByTestId('review-history')).toBeVisible();
+  await expect(dialog.getByTestId('review-skipped')).toHaveCount(0);
 });
 
 test('an open proposal follows a decision made elsewhere', async ({ page }) => {
@@ -1943,6 +1983,80 @@ test('the version says when the page is older than the runtime, and reloads on c
   } finally {
     await page.request.post('/_mock/build');
   }
+});
+
+/** A page's code, as SvelteKit builds it: files a rolling deploy's replica of another build lacks. Not the root layout
+ * and error page (0 and 1), which the error page itself needs. */
+const ROUTE_CODE = /\/_app\/immutable\/nodes\/([2-9]|\d{2,})\.[^/]*\.js$/;
+
+/** Whether SvelteKit's error page was drawn in any document of the page, from now, however briefly. */
+async function errorPage(page: Page) {
+  const error = { shown: false };
+  await page.exposeFunction('errorPageShown', () => (error.shown = true));
+  await page.addInitScript(() => {
+    new MutationObserver(() => {
+      const shown = document.body?.textContent?.includes('Internal Error');
+      if (shown) (window as unknown as { errorPageShown: () => void }).errorPageShown();
+    }).observe(document, { childList: true, subtree: true, characterData: true });
+  });
+  return error;
+}
+
+/** How many times the page has been loaded in full, from now: a reload before the first load finished counts too. */
+function pageLoads(page: Page) {
+  const loads = { count: 0 };
+  page.on('request', (request) => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) loads.count++;
+  });
+  return loads;
+}
+
+test('a page whose code a replica lacks reloads once rather than showing the error page', async ({ page }) => {
+  // The error page is never drawn, not even in the first document before it reloads.
+  const error = await errorPage(page);
+  const loads = pageLoads(page);
+  // The first load asks a replica of another build for the page's code (its preload and its import), which has none.
+  await page.route(ROUTE_CODE, (route) => (loads.count === 1 ? route.fulfill({ status: 404 }) : route.continue()));
+  await page.goto('/settings');
+  await expect(page.getByTestId('settings-group-defaults-heading')).toBeVisible();
+  await expect.poll(() => loads.count).toBe(2);
+  expect(error.shown).toBe(false);
+});
+
+test('a navigation to a page whose code a replica lacks loads that page in full, once', async ({ page }) => {
+  await page.goto('/settings');
+  await expect(page.getByTestId('settings-group-defaults-heading')).toBeVisible();
+  const loads = pageLoads(page);
+  await page.route(ROUTE_CODE, (route) => (loads.count === 0 ? route.fulfill({ status: 404 }) : route.continue()));
+  await page.evaluate(() => {
+    const link = Object.assign(document.createElement('a'), { href: '/work' });
+    document.body.append(link);
+    link.click();
+  });
+  await expect(page).toHaveTitle('Work · sloppod');
+  await expect.poll(() => loads.count).toBe(1);
+  await expect(page.getByText('Internal Error')).toBeHidden();
+});
+
+test("SvelteKit's own entry missing on a replica reloads once too", async ({ page }) => {
+  const loads = pageLoads(page);
+  // Every request for it from the first load, its preload as well as its import.
+  await page.route(/\/_app\/immutable\/entry\/app\.[^/]*\.js$/, (route) =>
+    loads.count === 1 ? route.fulfill({ status: 404 }) : route.continue(),
+  );
+  await page.goto('/settings');
+  await expect(page.getByTestId('settings-group-defaults-heading')).toBeVisible();
+  await expect.poll(() => loads.count).toBe(2);
+});
+
+test('code still missing after the reload shows the error rather than reloading again', async ({ page }) => {
+  const loads = pageLoads(page);
+  const error = await errorPage(page);
+  await page.route(ROUTE_CODE, (route) => route.fulfill({ status: 404 }));
+  await page.goto('/settings');
+  await expect(page.getByText('Internal Error')).toBeVisible();
+  await expect.poll(() => loads.count).toBe(2);
+  expect(error.shown).toBe(true);
 });
 
 test('a message written while reconnecting is sent once the connection is back', async ({ page }) => {
@@ -8370,6 +8484,41 @@ test('messages render highlighted code, maths and diagrams, in light and dark', 
   await expect.poll(() => diagramSvg(diagram)).not.toBe(light.diagram);
 });
 
+test('code blocks have a button that copies their code', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  const id = await createSession(page, 'Look at sloppod');
+  await finishTurn(page);
+  const text = `Run this:\n\n${FENCE}rust\nfn main() {\n    let a = 1 < 2 && "x" != "y";\n}\n${FENCE}\n\n${FENCE}\nplain & simple\n${FENCE}`;
+  await page.request.post(`/_mock/say?session=${id}&text=${encodeURIComponent(text)}`);
+  const markdown = agentMessages(page).last().locator('.markdown');
+  await expect(markdown.locator('code.hljs.language-rust')).toBeVisible();
+  const blocks = markdown.locator('.code-block');
+  await expect(blocks).toHaveCount(2);
+
+  // Out of the way until the block is hovered.
+  const first = blocks.first().getByRole('button', { name: 'Copy code' });
+  await page.mouse.move(0, 0);
+  await expect(first).toHaveCSS('opacity', '0');
+  await blocks.first().hover();
+  await expect(first).toHaveCSS('opacity', '1');
+  await first.click();
+  await expect(blocks.first().getByRole('button', { name: 'Copied' })).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('fn main() {\n    let a = 1 < 2 && "x" != "y";\n}');
+
+  await blocks.last().hover();
+  await blocks.last().getByRole('button', { name: 'Copy code' }).click();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('plain & simple');
+  // The copied text is the code alone, and the button adds none to the message.
+  await expect(markdown).not.toContainText('Copy');
+
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = () => Promise.reject(new DOMException('Denied', 'NotAllowedError'));
+  });
+  await blocks.last().getByRole('button', { name: 'Copy code' }).click();
+  await expect(blocks.last().getByRole('button', { name: "Couldn't copy" })).toBeVisible();
+  await expect(blocks.last().getByRole('button', { name: 'Copy code' })).toBeVisible({ timeout: 5000 });
+});
+
 test('code, maths and diagrams stay inert with hostile input', async ({ page }) => {
   const hostile = [
     `${FENCE}html\n<b>raw</b></code><script>window.pwned = 1</script><img src=x onerror="window.pwned = 2">\n${FENCE}`,
@@ -9876,6 +10025,8 @@ test('comments on lines of a pull request go to its agent with the rejection (#5
   await card.getByRole('button', { name: 'Review' }).click();
   const code = detail.getByTestId('diff').filter({ hasText: 'ui/src/lib/acp/connection.ts' });
   const composer = detail.getByTestId('comment-composer');
+  await expect(page.getByTestId('proposal-approve')).toHaveClass(/(^|\s)bg-success(\s|$)/);
+  await expect(page.getByTestId('proposal-reject')).toHaveClass(/border-danger/);
 
   // One line, from the button beside it.
   await code.getByRole('button', { name: 'Comment on line 1', exact: true }).click();
@@ -9927,6 +10078,12 @@ test('comments on lines of a pull request go to its agent with the rejection (#5
   await expect(detail.getByTestId('line-comment')).toHaveCount(3);
   await test_.getByTestId('line-comment').getByRole('button', { name: 'Delete' }).click();
   await expect(detail.getByTestId('line-comment')).toHaveCount(2);
+
+  // While there are comments, Reject is the prominent button; approving, which drops them, recedes but still works.
+  const approve = page.getByTestId('proposal-approve');
+  await expect(approve).toBeEnabled();
+  await expect(approve).toHaveClass(/border-success/);
+  await expect(page.getByTestId('proposal-reject')).toHaveClass(/(^|\s)bg-danger(\s|$)/);
 
   // Reject carries the comments with its reason.
   await page.getByRole('button', { name: 'Reject (2)…' }).click();
@@ -10200,4 +10357,169 @@ test('says when what Kubernetes access is offered could not be read, and reads i
   await expect(add.getByTestId('kube-offer-error')).toHaveCount(0);
   await add.getByRole('combobox', { name: 'Grant' }).click();
   await expect(page.getByRole('option', { name: 'kube', exact: true })).toBeVisible();
+});
+
+test('the agent proposes publishing a file: the review shows the frozen snapshot, and approving gives a public link', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const id = await createSession(page, 'Publish: out/report.html');
+  const card = page.getByTestId('proposal-card');
+  await expect(card).toHaveAttribute('data-kind', 'sloppod.shown.publish');
+  await expect(card.getByTestId('proposal-card-title')).toHaveText('Publish report.html at a public link');
+  await card.getByRole('button', { name: 'Review' }).click();
+  const detail = page.getByTestId('proposal-detail');
+  const snapshot = detail.getByTestId('proposal-publish-snapshot');
+  await expect(snapshot).toHaveAttribute('src', /\/api\/v1\/publications\/snapshots\/[0-9a-f-]+$/);
+  await expect(snapshot).toHaveAttribute('sandbox', '');
+  // Framed with no scripts: the page's own never runs.
+  const frame = page.frameLocator('[data-testid="proposal-publish-snapshot"]');
+  await expect(frame.locator('#served')).toHaveText('report.html');
+  await expect(frame.locator('#parent')).toHaveText('unknown');
+  // Its `<script>` won't run at the link either, and the owner hears so before approving.
+  await expect(detail.getByTestId('proposal-publish-scripts-off')).toContainText("which won't run at its public link");
+  await expect(detail.getByTestId('proposal-publish-previous')).toHaveCount(0);
+  await detail.getByTestId('proposal-publish-expiry').selectOption('7');
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(detail).toBeHidden();
+  await expect(page.getByTestId('system-notice')).toContainText('is published at a public link');
+
+  const list: { shown_id: string; url: string; expires_at?: string }[] = await (await page.request.get('/api/v1/publications')).json();
+  const shown: { id: string; publication?: { url: string } }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
+  const published = list.find((p) => p.shown_id === shown[0].id);
+  expect(published?.url).toMatch(/^\/public\/[0-9a-f]+\/report\.html$/);
+  expect(published?.expires_at).toBeTruthy();
+
+  // The card offers its link once its records are fetched again.
+  await page.reload();
+  const shownCard = page.getByTestId('shown-card');
+  await expect(shownCard.getByTestId('shown-copy-link')).toBeVisible();
+  await expect(shownCard.getByTestId('shown-publish')).toHaveText('Publish again');
+});
+
+test('the owner publishes a shown file from its card, and revokes it in Settings', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  const id = await createSession(page, 'Show: out/notes.txt');
+  const card = page.getByTestId('shown-card');
+  await expect(card.getByTestId('shown-copy-link')).toHaveCount(0);
+  await card.getByTestId('shown-publish').click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(card.getByTestId('shown-copy-link')).toBeVisible();
+  await card.getByTestId('shown-copy-link').click();
+  await expect(card.getByTestId('shown-copy-link')).toHaveText('Copied');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toMatch(/^http:\/\/[^/]+\/public\/[0-9a-f]+\/notes\.txt$/);
+
+  await page.goto('/settings#sessions');
+  const row = page.getByTestId('publication').filter({ hasText: 'notes.txt' });
+  await expect(row).toBeVisible();
+  await expect(row).toContainText('not opened yet');
+  await row.getByTestId('publication-revoke').click();
+  await expect(row).toHaveCount(0);
+  const shown: { publication?: unknown }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
+  expect(shown[0].publication).toBeUndefined();
+});
+
+test('a credential its provider refused needs the owner on the dashboard, and replacing its secret in Settings mends it', async ({ page }) => {
+  const added: { id: string } = await (
+    await page.request.post('/api/v1/credentials', { data: { kind: 'claude', name: 'refused-account', config: {}, secret: 'old-token' } })
+  ).json();
+  try {
+    await page.request.post('/_mock/reject', { data: { credential: added.id } });
+    await page.goto('/');
+    const refused = page.getByTestId('dashboard-refused').getByTestId('dashboard-refused-credential');
+    await expect(refused).toContainText('refused-account');
+    await expect(refused).toContainText('401 Unauthorized');
+    await refused.getByRole('link').click();
+    // Straight to signing in again: the row, with its form open.
+    await expect(page).toHaveURL(new RegExp(`/settings\\?replace=${added.id}#credential-${added.id}$`));
+    const row = page.locator(`#credential-${added.id}`);
+    await expect(row).toBeInViewport();
+    await expect(row.getByTestId('rejected-badge')).toBeVisible();
+    await expect(row.getByTestId('credential-rejected')).toContainText('Refused by its provider');
+    const form = row.getByTestId('replace-secret-form');
+    await form.locator('input').fill('new-token');
+    await form.getByRole('button', { name: 'Save' }).click();
+    await expect(form).toBeHidden();
+    await expect(row.getByTestId('rejected-badge')).toBeHidden();
+    await page.goto('/');
+    await expect(page.getByTestId('dashboard-refused')).toBeHidden();
+  } finally {
+    await page.request.delete(`/api/v1/credentials/${added.id}`);
+  }
+});
+
+/** The policies a published page is served with (ADR 34, 2026-12-22), read from the runtime's source so they can't
+ * drift from what this test checks. */
+async function publishedPolicies() {
+  const source = await readFile(new URL('../../crates/runtime/src/publications.rs', import.meta.url), 'utf8');
+  const policy = (name: string) => source.match(new RegExp(`pub const ${name}: &str =\\s*"([^"]+)";`))![1];
+  return { csp: policy('CSP'), scripted: policy('SCRIPTED_CSP') };
+}
+
+test("a published page's inline script runs on a publish host of its own, and can't reach the API", async ({ page, mockURL }) => {
+  const { csp, scripted } = await publishedPolicies();
+  const html = `<!doctype html><title>published</title><p id="out">no script</p><script>
+    const out = document.getElementById('out');
+    out.textContent = 'ran';
+    document.addEventListener('securitypolicyviolation', (e) => out.dataset.violated = e.effectiveDirective);
+    fetch(${JSON.stringify(`${mockURL}/api/v1/sessions`)}, { credentials: 'include' })
+      .then(() => out.dataset.fetched = 'reached', () => out.dataset.fetched = 'refused');
+  </script>`;
+  const requested: string[] = [];
+  page.on('request', (request) => requested.push(request.url()));
+  for (const [path, policy] of [['scripted', scripted], ['plain', csp]]) {
+    await page.route(`https://publish.example/public/token/${path}.html`, (route) =>
+      route.fulfill({ contentType: 'text/html', headers: { 'content-security-policy': policy }, body: html }),
+    );
+  }
+
+  await page.goto('https://publish.example/public/token/scripted.html');
+  const out = page.locator('#out');
+  await expect(out).toHaveText('ran');
+  await expect(out).toHaveAttribute('data-fetched', 'refused');
+  await expect(out).toHaveAttribute('data-violated', 'connect-src');
+  // Its origin is opaque: no cookies of its host, and nothing of its own to store.
+  expect(await page.evaluate(() => origin)).toBe('null');
+  expect(requested.filter((url) => url.includes('/api/'))).toEqual([]);
+
+  // Without the publish host of its own, the page shows with no script run.
+  await page.goto('https://publish.example/public/token/plain.html');
+  await expect(out).toHaveText('no script');
+});
+
+test('any credential takes a new secret in place, and a ChatGPT login for another account only once the owner confirms', async ({ page }) => {
+  const auth = (account: string) => JSON.stringify({ tokens: { access_token: 'a', refresh_token: 'r', account_id: account } });
+  const login: { id: string } = await (
+    await page.request.post('/api/v1/credentials', {
+      data: { kind: 'chatgpt', name: 'reviews', config: {}, secret: auth('acct-1') },
+    })
+  ).json();
+  const key: { id: string } = await (
+    await page.request.post('/api/v1/credentials', { data: { kind: 'memini', name: 'mem', config: { url: 'https://memini.example' }, secret: 'k1' } })
+  ).json();
+  try {
+    await page.goto('/settings');
+    const memini = page.locator(`#credential-${key.id}`);
+    await memini.getByRole('button', { name: /^Replace / }).click();
+    await memini.getByTestId('replace-secret-form').locator('input').fill('k2');
+    await memini.getByTestId('replace-secret-form').getByRole('button', { name: 'Save' }).click();
+    await expect(memini.getByTestId('replace-secret-form')).toBeHidden();
+
+    const row = page.locator(`#credential-${login.id}`);
+    await row.getByRole('button', { name: /^Replace / }).click();
+    const form = row.getByTestId('replace-secret-form');
+    await form.locator('textarea').fill(auth('acct-2'));
+    await form.getByRole('button', { name: 'Save' }).click();
+    const confirm = form.getByTestId('replace-other-account');
+    await expect(confirm).toContainText('another ChatGPT account (acct-2)');
+    // Confirming is for the login it was about: another one pasted since isn't offered it.
+    await form.locator('textarea').fill(auth('acct-3'));
+    await expect(confirm).toBeHidden();
+    await form.locator('textarea').fill(auth('acct-2'));
+    await confirm.getByRole('button', { name: 'Replace it anyway' }).click();
+    await expect(form).toBeHidden();
+    const stored: { config: { account_id: string } }[] = await (await page.request.get('/api/v1/credentials')).json();
+    expect(stored.some((c) => c.config.account_id === 'acct-2')).toBe(true);
+  } finally {
+    await page.request.delete(`/api/v1/credentials/${login.id}`);
+    await page.request.delete(`/api/v1/credentials/${key.id}`);
+  }
 });

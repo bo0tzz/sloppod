@@ -16,9 +16,9 @@ use sloppod_base::capabilities::{Part, holds};
 use tracing::Instrument;
 
 use super::pack;
-use crate::rebases::{Recheck, Rechecks};
+use crate::rebases::{Pusher, Rechecks};
 use sloppod_github::names::{granted_branch, is_own_branch, may_push};
-use sloppod_github::{GitHubApp, PushLog, acting_span};
+use sloppod_github::{GitHubApp, PushLog, RunRef, acting_span};
 
 /// GitHub: reads and session-branch pushes with the owner's GitHub App, through tokens scoped to the session's
 /// grants (ADR 11); all other writes go through proposals.
@@ -160,29 +160,28 @@ impl GitHubPolicy {
     /// every repository it listed when it was added is granted with that token, in full (not a sub-session's grant
     /// limited to reading and pushing), and it listed them all, read within [`credentials::REACH_TRUSTED_FOR`]: the
     /// hourly read keeps it so, and one whose reads keep failing stops counting as narrow, as it may have been widened
-    /// on GitHub since.
-    async fn reaches_only_grants(&self, session: &SessionContext, repo: &str) -> bool {
-        let Some(credential) = session.repo_credential(repo) else {
-            return false;
-        };
-        let Ok(Some(row)) = self
+    /// on GitHub since. If it does, the client acting with that token, built from the same row the reach was read from, so
+    /// a token given a new secret meanwhile isn't the one attached on the old one's reach.
+    async fn narrow_token(&self, session: &SessionContext, repo: &str) -> Option<Arc<GitHubApp>> {
+        let credential = session.repo_credential(repo)?;
+        let row = self
             .credentials
             .github_user(&session.owner, credential)
             .await
-        else {
-            return false;
-        };
-        let Some(reach) = row.config["repositories"].as_array() else {
-            return false;
-        };
-        row.config["more_repositories"].as_bool() == Some(false)
+            .ok()??;
+        let reach = row.config["repositories"].as_array()?;
+        let narrow = row.config["more_repositories"].as_bool() == Some(false)
             && credentials::reach_read_at(&row)
                 > chrono::Utc::now() - credentials::REACH_TRUSTED_FOR
             && reach.iter().all(|reached| {
                 reached.as_str().is_some_and(|r| {
                     session.repo_credential(r) == Some(credential) && !session.repo_limited(r)
                 })
-            })
+            });
+        if !narrow {
+            return None;
+        }
+        self.credentials.github_user_client(&row).await.ok()
     }
 
     async fn git(
@@ -292,19 +291,16 @@ impl GitHubPolicy {
                                     _ => None,
                                 };
                                 if let Some((session_id, pulls)) = reviewed {
-                                    let number = admission.number;
-                                    self.rechecks.send(Recheck {
+                                    let pusher = Pusher {
+                                        session: session_id,
                                         owner: session.owner.clone(),
                                         credential: session
                                             .repo_credential(repo)
                                             .map(str::to_owned),
-                                        session: session_id,
-                                        repo: repo.to_owned(),
-                                        branch: pushed.to_owned(),
-                                        pulls: admission.recheck(pulls).await.map_err(err)?,
                                         sha: new.clone(),
-                                        admission: number,
-                                    });
+                                    };
+                                    self.rechecks
+                                        .send(admission.recheck(pulls, pusher).await.map_err(err)?);
                                 } else {
                                     admission.forget().await.map_err(err)?;
                                     let mut affected = disabled.clone();
@@ -364,6 +360,59 @@ impl GitHubPolicy {
         }
     }
 
+    /// Re-running a workflow run's failed jobs, or one of its jobs, on a branch the session may push ([`may_push`]):
+    /// it only runs again what already ran there, so it needs no proposal, and a flaky check needs no empty commit,
+    /// which would turn auto-merge off. The run is looked up to see where it ran; a run from a fork's branch of the
+    /// same name isn't the session's.
+    async fn rerun(
+        &self,
+        session: &SessionContext,
+        request: &HttpRequest,
+        repo: &str,
+        run: RunRef,
+    ) -> Result<Decision> {
+        let refuse = |why: &str| {
+            Ok(Decision::deny(format!(
+                "sloppod: {why}, so this re-run was refused. Sessions may re-run failed jobs (`gh run rerun <id> \
+                 --failed`, or `--job <id>`) only on runs of branches they may push.\n"
+            )))
+        };
+        if session.writable_repo_for(repo).is_none() || !session.repo_covers(repo, operation::PUSH)
+        {
+            return refuse(&format!("this session can't push to {repo}"));
+        }
+        let app = match self.acting_as(session, repo).await {
+            Ok(Some(app)) => app,
+            Ok(None) => return refuse(&format!("{} has no GitHub App configured", session.owner)),
+            Err(refusal) => return Ok(refusal),
+        };
+        let lookup = tokio::time::timeout(READ_TOKEN_BUDGET, app.run_head(repo, run)).await;
+        let head = match lookup {
+            Ok(Ok(Some(head))) => head,
+            Ok(Ok(None)) => return refuse(&format!("{repo} has no such workflow run or job")),
+            Ok(Err(e)) => return refuse(&format!("sloppod couldn't look the run up ({e})")),
+            Err(_) => return refuse("looking the run up took too long"),
+        };
+        if !same_repo(&head.repo, repo) || may_push(session, repo, &head.branch).is_none() {
+            return refuse(&format!(
+                "the run is of `{}` in {}, not a branch this session may push",
+                head.branch, head.repo
+            ));
+        }
+        let Some(token) = app.rerun_token(repo).await.map_err(err)? else {
+            return refuse(&format!(
+                "the GitHub App on {repo} lacks the Actions: read & write permission (tell the user; they can add it \
+                 in the App's settings)"
+            ));
+        };
+        audit(session, &app, repo, request);
+        tracing::info!(session = %session.session_id, %repo, ?run, branch = %head.branch, "re-running a workflow run");
+        Ok(Decision::allow_with(
+            vec![("authorization".into(), format!("token {token}"))],
+            Vec::new(),
+        ))
+    }
+
     async fn api(&self, session: &SessionContext, request: &HttpRequest) -> Result<Decision> {
         let path = request.path_only();
         let read = match (request.method.as_str(), path) {
@@ -392,6 +441,9 @@ impl GitHubPolicy {
             }
             _ => false,
         };
+        if !read && let Some((repo, run)) = rerun(request) {
+            return self.rerun(session, request, &repo, run).await;
+        }
         if !read {
             return Ok(Decision::deny(proposal_hint(
                 &format!(
@@ -424,10 +476,15 @@ impl GitHubPolicy {
             named_repo(path).into_iter().collect()
         };
         let mut as_user = user_token_repo(session, &granted, &named);
+        let narrow = match as_user {
+            Some(repo) if graphql && !named.iter().any(|r| session.repo_limited(r)) => {
+                self.narrow_token(session, repo).await
+            }
+            _ => None,
+        };
         if let Some(repo) = as_user
             && graphql
-            && (named.iter().any(|r| session.repo_limited(r))
-                || !self.reaches_only_grants(session, repo).await)
+            && narrow.is_none()
         {
             tracing::info!(
                 session = %session.session_id,
@@ -438,7 +495,11 @@ impl GitHubPolicy {
             as_user = None;
         }
         if let Some(repo) = as_user {
-            return match self.acting_as(session, repo).await {
+            let acting = match narrow {
+                Some(client) => Ok(Some(client)),
+                None => self.acting_as(session, repo).await,
+            };
+            return match acting {
                 Ok(Some(client)) => {
                     let token = client.read_token(repo, &[]).await.map_err(err)?;
                     for repo in &named {
@@ -632,6 +693,22 @@ fn user_token_repo<'a>(
 }
 
 /// The repository an API path names, `/repos/<owner>/<name>/…`.
+/// The repository and run of a request to re-run a workflow run's failed jobs
+/// (`POST /repos/<owner>/<name>/actions/runs/<id>/rerun-failed-jobs`) or one job (`.../actions/jobs/<id>/rerun`).
+fn rerun(request: &HttpRequest) -> Option<(String, RunRef)> {
+    if request.method != "POST" {
+        return None;
+    }
+    let (repo, rest) = repo_path(request.path_only(), "/repos/")?;
+    let id = |id: &str| id.parse::<u64>().ok();
+    let run = match rest.split('/').collect::<Vec<_>>().as_slice() {
+        ["actions", "runs", run, "rerun-failed-jobs"] => RunRef::Run(id(run)?),
+        ["actions", "jobs", job, "rerun"] => RunRef::Job(id(job)?),
+        _ => return None,
+    };
+    Some((repo, run))
+}
+
 fn named_repo(path: &str) -> Option<String> {
     repo_path(path, "/repos/").map(|(repo, _)| repo)
 }
@@ -956,7 +1033,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let (rechecks, _) = Rechecks::new(db);
+        let (rechecks, _) = Rechecks::new(db, uuid::Uuid::now_v7());
         let policy = GitHubPolicy::new(
             Arc::new(credentials),
             Arc::new(sloppod_github::LocalPushes::default()),
@@ -1028,7 +1105,7 @@ mod tests {
                 .await;
             users.push(id.to_string());
         }
-        let (rechecks, _) = Rechecks::new(db);
+        let (rechecks, _) = Rechecks::new(db, uuid::Uuid::now_v7());
         let policy = GitHubPolicy::new(
             Arc::new(credentials),
             Arc::new(sloppod_github::LocalPushes::default()),
@@ -1448,6 +1525,121 @@ mod tests {
             }
         }
         assert!(landed.try_recv().is_err());
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_session_reruns_failed_jobs_only_on_branches_it_may_push(db: sqlx::PgPool) {
+        use serde_json::json;
+        use sloppod_contracts::{Grant, capability};
+        use std::collections::HashMap;
+
+        let run = |branch: &str, repo: &str| (branch.to_owned(), repo.to_owned());
+        let fake = sloppod_github::tests::Fake::default();
+        fake.actions
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *fake.runs.lock().unwrap() = HashMap::from([
+            (1, run("sloppod/s", "o/r")),
+            (2, run("sloppod/s-fix", "o/r")),
+            (3, run("renovate/x", "o/r")),
+            (4, run("main", "o/r")),
+            (5, run("sloppod/s", "fork/r")),
+            (6, run("renovate/y", "o/r")),
+        ]);
+        *fake.jobs.lock().unwrap() = HashMap::from([(10, 1), (40, 4)]);
+        let (policy, fake, _) = reads_policy(db, fake, &[]).await;
+        let mut session = reading(&[]);
+        session.grants.extend([
+            Grant::new(
+                capability::REPO,
+                json!({"repo": "o/r", "access": "rw", "branch": "sloppod/s"}),
+            ),
+            Grant::new(
+                capability::BRANCH,
+                json!({"repo": "o/r", "branch": "renovate/x", "force": false}),
+            ),
+        ]);
+        let rerun = |path: &str| api_request("POST", path, serde_json::Value::Null);
+        let refused = |decision: &Decision, why: &str| matches!(decision, Decision::Deny { message, .. } if message.contains(why));
+        let cases = [
+            // Its session branch, one named after it, a branch granted to it; by run and by job.
+            ("/repos/o/r/actions/runs/1/rerun-failed-jobs", None),
+            ("/repos/O/R/actions/runs/2/rerun-failed-jobs", None),
+            ("/repos/o/r/actions/runs/3/rerun-failed-jobs", None),
+            ("/repos/o/r/actions/jobs/10/rerun", None),
+            // Another branch, a fork's branch of the same name, one not granted, a run or job that isn't there.
+            (
+                "/repos/o/r/actions/runs/4/rerun-failed-jobs",
+                Some("`main` in o/r"),
+            ),
+            ("/repos/o/r/actions/jobs/40/rerun", Some("`main` in o/r")),
+            (
+                "/repos/o/r/actions/runs/5/rerun-failed-jobs",
+                Some("in fork/r"),
+            ),
+            (
+                "/repos/o/r/actions/runs/6/rerun-failed-jobs",
+                Some("`renovate/y`"),
+            ),
+            (
+                "/repos/o/r/actions/runs/7/rerun-failed-jobs",
+                Some("no such workflow run"),
+            ),
+            (
+                "/repos/o/r/actions/jobs/70/rerun",
+                Some("no such workflow run"),
+            ),
+            // A repository it can't push to, and re-running a whole run, which stays a write like any other.
+            (
+                "/repos/o/r2/actions/runs/1/rerun-failed-jobs",
+                Some("can't push to o/r2"),
+            ),
+            (
+                "/repos/o/r/actions/runs/1/rerun",
+                Some("direct GitHub writes are refused"),
+            ),
+        ];
+        for (path, why) in cases {
+            let decision = policy.decide(&session, &rerun(path)).await.unwrap();
+            match why {
+                None => {
+                    assert_eq!(token(decision).as_deref(), Some("token-1"), "{path}");
+                    assert_eq!(
+                        last_minted(&fake),
+                        json!({"repositories": ["r"], "permissions": {"actions": "write", "metadata": "read"}}),
+                        "{path}"
+                    );
+                }
+                Some(why) => assert!(refused(&decision, why), "{path}: {decision:?}"),
+            }
+        }
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn without_actions_write_on_the_app_a_rerun_is_refused(db: sqlx::PgPool) {
+        use serde_json::json;
+        use sloppod_contracts::{Grant, capability};
+
+        let fake = sloppod_github::tests::Fake::default();
+        fake.runs
+            .lock()
+            .unwrap()
+            .insert(1, ("sloppod/s".into(), "o/r".into()));
+        let (policy, _, _) = reads_policy(db, fake, &[]).await;
+        let mut session = reading(&[]);
+        session.grants.push(Grant::new(
+            capability::REPO,
+            json!({"repo": "o/r", "access": "rw", "branch": "sloppod/s"}),
+        ));
+        let rerun = api_request(
+            "POST",
+            "/repos/o/r/actions/runs/1/rerun-failed-jobs",
+            serde_json::Value::Null,
+        );
+        let decision = policy.decide(&session, &rerun).await.unwrap();
+        assert!(
+            matches!(&decision, Decision::Deny { message, .. } if message.contains("Actions: read & write")),
+            "{decision:?}"
+        );
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]

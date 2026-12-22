@@ -64,11 +64,69 @@ pub enum Next {
     Failed(String),
 }
 
+/// What a failed turn's error says when the model's provider refused the account it was sent with, or sloppod had none
+/// to send: a login that was signed out or revoked, a key that's wrong, a grant whose accounts were deleted. Trying the
+/// turn again doesn't mend it; another account, or the owner signing in again, does.
+const CREDENTIAL_FAILURES: &[&str] = &[
+    "authentication required",
+    "authentication_error",
+    "401 unauthorized",
+    "status 401",
+    "invalid api key",
+    "invalid x-api-key",
+    "invalid_grant",
+    "token_expired",
+    "refresh token has expired",
+    "refresh token was already used",
+    "refresh token was revoked",
+    "sign in again",
+    "log in again",
+    "chatgpt login was refused when refreshing it",
+    "no chatgpt login configured",
+    "has no codex access",
+    "codex grant names was deleted",
+];
+
+/// Whether a failed turn's error is the provider refusing its account, or sloppod having none to send
+/// ([`CREDENTIAL_FAILURES`]), rather than something passing that the turn might get past by trying again.
+pub fn is_credential_failure(error: &str) -> bool {
+    let error = error.to_lowercase();
+    CREDENTIAL_FAILURES.iter().any(|said| error.contains(said))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn tells_a_refused_account_from_a_passing_failure() {
+        for refused in [
+            // What codex-acp said for every review turn once the owner's ChatGPT login was signed out (Dec 2026).
+            "Internal error: Authentication required",
+            "unexpected status 401 Unauthorized: {\"detail\":\"Could not parse your authentication token\"}",
+            "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.",
+            "unexpected status 503 Service Unavailable: sloppod: the chatgpt.com policy failed: the ChatGPT login was refused when refreshing it (400 Bad Request); sign in again with `codex login` and replace the credential",
+            "unexpected status 403 Forbidden: sloppod: dev has no ChatGPT login configured; add one in sloppod's settings.",
+            "sloppod: the ChatGPT login this session's codex grant names was deleted; the user can switch the grant to another login in the session's grants list.",
+            "API Error: 401 {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}",
+        ] {
+            assert!(is_credential_failure(refused), "{refused}");
+        }
+        for passing in [
+            "Internal error: API Error: 529 Overloaded",
+            "unexpected status 503 Service Unavailable",
+            "stream disconnected before completion: error sending request",
+            "exceeded retry limit, last status: 500 Internal Server Error",
+            "Internal error: You've hit your limit · resets 3pm (UTC)",
+            // The token endpoint failing for a while leaves the login good.
+            "unexpected status 503 Service Unavailable: sloppod: the chatgpt.com policy failed: refreshing the ChatGPT login failed (503 Service Unavailable); try again later",
+            "unexpected status 503 Service Unavailable: sloppod: the chatgpt.com policy failed: refreshing the ChatGPT login failed (429 Too Many Requests); try again later",
+        ] {
+            assert!(!is_credential_failure(passing), "{passing}");
+        }
+    }
 
     fn error(message: &str, data: Option<Value>) -> RpcError {
         RpcError {

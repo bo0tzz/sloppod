@@ -71,9 +71,8 @@ export function idsIn(text: string): string[] {
  * The items a call of a work tool (`list_work`, `update_work`) is about: those its input names, and for `update_work`
  * the one its answer starts with, which for `add_item` is the new item.
  */
-export function toolWorkIds(title: string, rawInput: unknown, output: string): string[] {
-  const tool = /^mcp__sloppod__(list_work|update_work)$/.exec(title)?.[1];
-  if (!tool) return [];
+export function toolWorkIds(tool: string | undefined, rawInput: unknown, output: string): string[] {
+  if (tool !== 'list_work' && tool !== 'update_work') return [];
   const input = rawInput && typeof rawInput === 'object' ? (rawInput as Record<string, unknown>) : {};
   const ids = ['item', 'blocks', 'parent_id']
     .map((key) => input[key])

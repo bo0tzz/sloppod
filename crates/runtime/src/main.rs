@@ -2,6 +2,7 @@ mod acp;
 mod api;
 mod authz;
 mod blobs;
+mod closing;
 mod costs;
 #[cfg(test)]
 mod credentials_tests;
@@ -27,6 +28,7 @@ mod peers;
 #[cfg(test)]
 mod peers_tests;
 mod previews;
+mod publications;
 mod reconcile;
 mod replicas;
 mod secrets;
@@ -63,7 +65,8 @@ use sloppod_lifecycle::{
 use sloppod_observe::{config, events, traces};
 use sloppod_proposals::{proposals, reviews};
 use sloppod_provisions::{
-    adapter, checkouts, definitions, fetch, grants, limits, memory, quota, skills, sources, spend,
+    adapter, checkouts, definitions, fetch, grants, limits, memory, prices, quota, skills, sources,
+    spend,
 };
 use sloppod_session::session;
 use sloppod_state::{identity, users};
@@ -144,7 +147,7 @@ async fn main() -> anyhow::Result<()> {
     let pushes: Arc<dyn github::PushLog> = Arc::new(rebases::PushLog(db.clone()));
     // This process as one of the runtime's replicas (ADR 38), new each time it starts.
     let replica = uuid::Uuid::now_v7();
-    let (rechecks, pushes_to_recheck) = rebases::Rechecks::new(db.clone());
+    let (rechecks, pushes_to_recheck) = rebases::Rechecks::new(db.clone(), replica);
     let (board_pushes, pushes_to_board) = board::Pushes::new();
     policies.register(
         Part::Github,
@@ -176,13 +179,21 @@ async fn main() -> anyhow::Result<()> {
     );
     sloppod_base::kube_access::watch_levels(&kube_access, &kube);
     sloppod_base::kube_access::watch_namespaces(&kube_access, &kube);
-    let proposals = proposals::builtin(
+    let mut proposals = proposals::builtin(
         &db,
         &credentials,
         &pushes,
         crate::grants::reserved_hosts(policies.hosts(), &config.cluster_domain),
         kube_access.clone(),
     );
+    proposals.register(Arc::new(publications::Publish::new(
+        publications::Publications::new(
+            db.clone(),
+            blobs.clone(),
+            credentials.clone(),
+            config.publish_quota,
+        ),
+    )));
 
     let mut agents = adapter::Agents::default();
     agents.register(Arc::new(adapter::ClaudeCode));
@@ -377,6 +388,29 @@ async fn main() -> anyhow::Result<()> {
             next
         })
     }));
+    let failed = state.clone();
+    state.hub.set_turn_failed(Arc::new(move |id, error| {
+        // When it failed is taken as it's told: which account it's about is the one attached then.
+        let (state, at) = (failed.clone(), chrono::Utc::now());
+        Box::pin(async move { limits::turn_failed(&state, id, &error, at).await })
+    }));
+    let mut standing = state.credentials.standing();
+    let told = state.clone();
+    tokio::spawn(async move {
+        loop {
+            match standing.recv().await {
+                Ok(change) => told.events.emit_unattached(events::credential_standing(
+                    &change.owner,
+                    change.id,
+                    &change.kind,
+                    &change.name,
+                    change.rejected.as_ref().map(|r| r.reason.as_str()),
+                )),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
     limits::follow_quotas(&state);
     quota::announce_resets(&state);
     let settled = state.clone();
@@ -605,7 +639,19 @@ async fn main() -> anyhow::Result<()> {
         jobs::Job::ShownCopies,
         Duration::from_secs(3600),
         |state, _lease| async move {
-            match shown::Shown::of(&state).sweep().await {
+            let published = match publications::Publications::of(&state).sweep().await {
+                Ok(removed) => {
+                    if removed > 0 {
+                        tracing::info!(removed, "swept published files' snapshots nothing needs");
+                    }
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "sweeping published files' snapshots");
+                    false
+                }
+            };
+            let shown = match shown::Shown::of(&state).sweep().await {
                 Ok(removed) => {
                     if removed > 0 {
                         tracing::info!(removed, "swept shown files' copies whose record has gone");
@@ -616,7 +662,8 @@ async fn main() -> anyhow::Result<()> {
                     tracing::warn!(error = %e, "sweeping shown files' copies");
                     false
                 }
-            }
+            };
+            shown && published
         },
     );
 
@@ -680,7 +727,14 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
-    let authz = tokio::spawn(authz::serve(config.authz_listen, state.clone(), meters));
+    // The servers keep accepting until the replica has drained, then let their requests in flight finish.
+    let (close, closed) = closing::channel();
+    let mut authz = tokio::spawn(authz::serve(
+        config.authz_listen,
+        state.clone(),
+        meters,
+        closed.clone(),
+    ));
     // Calls on sessions another replica owns go there, and theirs on this one's come here (ADR 38).
     let peer_tls = peers::Tls::new(&state.ca)?;
     let peer_listener = tokio::net::TcpListener::bind(config.peer_listen).await?;
@@ -705,6 +759,7 @@ async fn main() -> anyhow::Result<()> {
             traces::requests::layer,
         ))
         .route(webhooks::PATH, post(webhooks::receive))
+        .merge(publications::routes(get(publications::serve)))
         .route(oauth::CLIENT_PATH, get(oauth::client_document))
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(ready))
@@ -750,7 +805,7 @@ async fn main() -> anyhow::Result<()> {
     // Only now may draining replicas hand it sessions (ADR 38, "Deploys"): their supervisors can link here.
     replicas::listening(&state.db, state.replica, &state.hub).await;
     // Preview hosts on a port of their own (ADR 34), only when there's a domain for them.
-    let previews = match &config.preview_domain {
+    let mut previews = match &config.preview_domain {
         Some(domain) => {
             let app = previews::Previews::new(
                 domain.clone(),
@@ -761,9 +816,9 @@ async fn main() -> anyhow::Result<()> {
             .router();
             let listener = tokio::net::TcpListener::bind(config.previews_listen).await?;
             tracing::info!(listen = %config.previews_listen, %domain, "serving previews");
-            futures::future::Either::Left(async move { axum::serve(listener, app).await })
+            tokio::spawn(closing::serve(listener, app, closed.clone()))
         }
-        None => futures::future::Either::Right(std::future::pending()),
+        None => tokio::spawn(async { Ok(()) }),
     };
     tracing::info!(
         listen = %config.listen,
@@ -772,22 +827,36 @@ async fn main() -> anyhow::Result<()> {
         peers = %config.peer_listen,
         "sloppod runtime up"
     );
-    let http = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    );
-    let sessions = axum::serve(
-        sessions_listener,
-        sessions.into_make_service_with_connect_info::<SocketAddr>(),
-    );
+    let mut http = tokio::spawn(closing::serve(listener, app, closed.clone()));
+    let mut sessions = tokio::spawn(closing::serve(sessions_listener, sessions, closed));
+    let previewing = config.preview_domain.is_some();
     let mut runs_stopped = true;
+    let mut close_by = tokio::time::Instant::now() + closing::CLOSE;
+    // A server that ends before the close has failed; the replica exits rather than serving without it.
     tokio::select! {
-        result = http => result?,
-        result = sessions => result?,
-        result = previews => result?,
-        result = authz => result??,
+        result = &mut http => anyhow::bail!("the HTTP server stopped: {:?}", result?),
+        result = &mut sessions => anyhow::bail!("the sessions' server stopped: {:?}", result?),
+        result = &mut previews, if previewing => anyhow::bail!("the previews' server stopped: {:?}", result?),
+        result = &mut authz => anyhow::bail!("the authorizer stopped: {:?}", result?),
         () = peer_link => {}
-        stopped = stopping(&state, embedding.clone()) => runs_stopped = stopped,
+        (stopped, signalled) = stopping(&state, embedding.clone()) => {
+            runs_stopped = stopped;
+            close_by = closing::close_by(signalled);
+        }
+    }
+    // Waited for within a bound, so the rest of the stop fits in the pod's grace period; what's still open then goes on
+    // until the process exits.
+    close.close();
+    if tokio::time::timeout_at(close_by, async {
+        let _ = tokio::join!(&mut http, &mut sessions, &mut previews, &mut authz);
+    })
+    .await
+    .is_err()
+    {
+        // Envoy's access log streams don't end by themselves, so this is the usual case with any open.
+        tracing::info!(
+            "connections still open after the servers closed; they go on until the replica exits"
+        );
     }
     // The heartbeat stops first, or it would write the row again after it was deleted.
     stop_embedding(&embedding).await;
@@ -897,20 +966,21 @@ async fn stop_embedding(embedding: &Embedding) {
 /// Waits for the runtime to be told to stop, then lets model answers in flight finish (#461): a deploy would otherwise
 /// cut every one of them. The agents try a cut answer again, but that costs the tokens already spent on it. New ones
 /// are refused meanwhile, and the agents try those again against the next runtime.
-async fn stopping(state: &AppState, embedding: Embedding) -> bool {
+async fn stopping(state: &AppState, embedding: Embedding) -> (bool, tokio::time::Instant) {
     let mut terminate = match tokio::signal::unix::signal(
         tokio::signal::unix::SignalKind::terminate(),
     ) {
         Ok(signal) => signal,
         Err(e) => {
             tracing::warn!(error = %e, "listening for SIGTERM; a stop won't wait for model answers");
-            return std::future::pending::<bool>().await;
+            return std::future::pending().await;
         }
     };
     tokio::select! {
         _ = terminate.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
+    let signalled = tokio::time::Instant::now();
     // The drain (ADR 38, "Deploys"), alongside, so a slow database doesn't eat into the time model answers have to
     // finish. Draining first, so the replica takes no job, row or session back, and fails its readiness; its job runs
     // and claimed work stop before their leases and claims go, so the next holder's don't overlap them.
@@ -923,10 +993,18 @@ async fn stopping(state: &AppState, embedding: Embedding) -> bool {
         let gauges = metrics::stop_reporting(Duration::from_secs(5)).await;
         // Embedding claims its rows without a worker's count, so it stops before its claims can go.
         stop_embedding(&embedding).await;
-        let (runs, claimed) = tokio::join!(
+        let (runs, claimed, pushes) = tokio::join!(
             jobs::RUNS.stop(Duration::from_secs(20)),
             sloppod_db::claims::stop(replica, Duration::from_secs(20)),
+            // The board's updates aren't resumed elsewhere, and a recheck resumed elsewhere starts over, so they're waited
+            // for alongside, though they hold no lease or claim.
+            rebases::settle(Duration::from_secs(20)),
         );
+        if !pushes {
+            tracing::warn!(
+                "rechecks or board updates after pushes didn't finish in time; they stop with the process, and another replica resumes the rechecks"
+            );
+        }
         // A run or a worker still going keeps its lease and claims until the process is gone, as does a claim of the
         // gauges' that didn't end, so nothing taken over overlaps it.
         let stopped = runs && claimed && gauges;
@@ -998,7 +1076,10 @@ async fn stopping(state: &AppState, embedding: Embedding) -> bool {
         );
     }
     // Before the replica deregisters, which frees its leases too.
-    handoff.await.unwrap_or(false)
+    let stopped = handoff.await.unwrap_or(false);
+    // The proxies in front may still send it requests until its endpoint's removal reaches them.
+    tokio::time::sleep_until(signalled + closing::LINGER).await;
+    (stopped, signalled)
 }
 
 /// How long nothing needs a session before the hub drops its live state (ADR 38).

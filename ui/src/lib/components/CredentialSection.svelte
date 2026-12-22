@@ -14,7 +14,7 @@
     toastManager,
   } from '@immich/ui';
   import { mdiPlus, mdiTrashCanOutline } from '@mdi/js';
-  import { api, type Credential, type GitHubUserConfig } from '#lib/api.ts';
+  import { api, ApiError, type Credential, type GitHubUserConfig } from '#lib/api.ts';
   import { absoluteTime } from '#lib/format.ts';
   import { opensForAdding } from '#lib/forms.ts';
   import { tokenExpiry, type CredentialKindSpec } from '#lib/presentation.ts';
@@ -118,6 +118,58 @@
     }
   }
 
+  /** Every kind takes a new secret in place but an MCP sign-in, which is renewed by signing in to its server again. */
+  const replaceable = $derived(spec.kind !== 'oauth');
+  let replacingFor = $state<string | null>(null);
+  let newSecret = $state('');
+  let replaceError = $state<string | null>(null);
+  let replacing = $state(false);
+  /**
+   * Why the runtime wants the owner to confirm a new secret (a ChatGPT login for another account), with the secret it was
+   * about: offered only while the field still holds that one.
+   */
+  let otherAccountFor = $state<{ why: string; secret: string } | null>(null);
+  const otherAccount = $derived(otherAccountFor && otherAccountFor.secret === newSecret.trim() ? otherAccountFor.why : null);
+
+  function closeReplace() {
+    replacingFor = null;
+    newSecret = '';
+    replaceError = null;
+    otherAccountFor = null;
+  }
+
+  /** Gives the credential a new secret in place, so the sessions and grants naming it keep it. */
+  async function replaceSecret(credential: Credential, otherAccountToo = false) {
+    const secret = newSecret.trim();
+    if (secret === '' || replacing) return;
+    replacing = true;
+    replaceError = null;
+    otherAccountFor = null;
+    try {
+      await api.replaceCredentialSecret(credential.id, secret, otherAccountToo);
+      toastManager.success(`Replaced ${credential.name}'s ${spec.secret.label.toLowerCase()}`);
+      closeReplace();
+      await onChanged();
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) otherAccountFor = { why: e.message, secret };
+      else replaceError = errorMessage(e);
+    } finally {
+      replacing = false;
+    }
+  }
+
+  /** The dashboard's link to a refused credential (`?replace={id}`) opens its form, once its row is here. */
+  let linkOpened = false;
+  $effect(() => {
+    if (linkOpened) return;
+    const wanted = new URLSearchParams(location.search).get('replace');
+    if (wanted && credentials.some((credential) => credential.id === wanted)) {
+      linkOpened = true;
+      closeReplace();
+      replacingFor = wanted;
+    }
+  });
+
   async function remove(credential: Credential) {
     const confirmed = await modalManager.showDialog({
       title: `Delete ${credential.name}?`,
@@ -144,14 +196,28 @@
   {#if credentials.length > 0}
     <ul class="border-light-200 divide-light-200 divide-y rounded-2xl border">
       {#each credentials as credential (credential.id)}
-        <li class="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3" data-testid="credential">
+        <li
+          class="flex scroll-mt-4 flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3"
+          id="credential-{credential.id}"
+          data-testid="credential"
+          data-rejected={credential.rejected ? 'true' : undefined}
+        >
           <div class="flex min-w-0 grow flex-col gap-0.5">
             <div class="flex items-center gap-2">
               <span class="truncate font-medium">{credential.name}</span>
               {#if credential.default}
                 <Badge size="tiny" shape="round" color="primary" data-testid="default-badge">Default</Badge>
               {/if}
+              {#if credential.rejected}
+                <Badge size="tiny" shape="round" color="danger" data-testid="rejected-badge">Refused</Badge>
+              {/if}
             </div>
+            {#if credential.rejected}
+              <span class="text-danger text-xs" data-testid="credential-rejected" title={absoluteTime(credential.rejected.at)}>
+                Refused by its provider since {absoluteTime(credential.rejected.at)}: {credential.rejected.reason}. Sign in again and replace its
+                {spec.secret.label.toLowerCase()}.
+              </span>
+            {/if}
             {#if spec.kind === 'github-user'}
               {@const token = credential.config as GitHubUserConfig}
               {@const expiry = tokenExpiry(token.expires_at)}
@@ -178,6 +244,21 @@
             {/if}
           </div>
           <div class="flex items-center gap-1">
+            {#if replaceable}
+              <Button
+                size="small"
+                shape="round"
+                variant={credential.rejected ? 'filled' : 'ghost'}
+                color={credential.rejected ? 'primary' : 'secondary'}
+                disabled={replacing}
+                onclick={() => {
+                  closeReplace();
+                  replacingFor = credential.id;
+                }}
+              >
+                Replace {spec.secret.label.toLowerCase()}
+              </Button>
+            {/if}
             {#if spec.kind === 'github-app'}
               <Button size="small" shape="round" variant="ghost" color="secondary" onclick={() => (webhookFor = credential.id)}>
                 {credential.config.webhook ? 'Change webhook secret' : 'Set webhook secret'}
@@ -210,6 +291,46 @@
               onclick={() => remove(credential)}
             />
           </div>
+          {#if replacingFor === credential.id}
+            <form
+              class="border-light-200 bg-light-50 flex w-full flex-col gap-3 rounded-2xl border p-4"
+              data-testid="replace-secret-form"
+              onsubmit={(event) => {
+                event.preventDefault();
+                replaceSecret(credential);
+              }}
+            >
+              <Field
+                label="New {spec.secret.label.toLowerCase()}"
+                description="Replaces {credential.name}'s in place: the sessions and grants that name it keep it. {spec.secret.description ?? ''}"
+              >
+                {#if spec.secret.multiline}
+                  <Textarea bind:value={newSecret} rows={6} class="font-mono text-xs" placeholder={spec.secret.placeholder} spellcheck="false" />
+                {:else}
+                  <PasswordInput bind:value={newSecret} autocomplete="off" />
+                {/if}
+              </Field>
+              {#if replaceError}
+                <Alert color="danger" size="small">{replaceError}</Alert>
+              {/if}
+              {#if otherAccount}
+                <div data-testid="replace-other-account">
+                  <Alert color="warning" size="small">
+                    <span class="flex flex-col items-start gap-2">
+                      <span>{otherAccount}.</span>
+                      <Button size="small" shape="round" color="warning" loading={replacing} onclick={() => replaceSecret(credential, true)}>
+                        Replace it anyway
+                      </Button>
+                    </span>
+                  </Alert>
+                </div>
+              {/if}
+              <div class="flex justify-end gap-2">
+                <Button variant="ghost" color="secondary" shape="round" onclick={closeReplace}>Cancel</Button>
+                <Button type="submit" shape="round" loading={replacing} disabled={newSecret.trim() === ''}>Save</Button>
+              </div>
+            </form>
+          {/if}
           {#if webhookFor === credential.id}
             <form
               class="border-light-200 bg-light-50 flex w-full flex-col gap-3 rounded-2xl border p-4"

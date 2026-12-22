@@ -46,6 +46,13 @@ pub async fn run(state: AppState) {
             _ = every.tick() => None,
             first = deliveries.first() => Some(deliveries.gather(first).await),
         };
+        // One replica reads GitHub for all of them (ADR 38); every one hears the deliveries, so the holder acts on them.
+        if sloppod_db::jobs::Lease::take(&state.db, state.replica, sloppod_db::jobs::Job::WorkPoll)
+            .await
+            .is_none()
+        {
+            continue;
+        }
         if hints.is_none() && reconciled.is_none_or(|at| at.elapsed() >= RECONCILE) {
             follow::reconcile(&state.db).await;
             reconciled = Some(Instant::now());

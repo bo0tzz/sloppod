@@ -11,7 +11,7 @@ use sloppod_contracts::{
 
 use super::{branch_detail, err, head_branch, target_repo};
 use crate::credentials::Credentials;
-use crate::github::{AutoMerge, GitHubApp, Held, PushLog, StackMerge};
+use crate::github::{AutoMerge, GitHubApp, Held, MergeTarget, PushLog, StackMerge};
 
 /// Why auto-merge isn't set with a pull request from `head`, if it isn't: the push guard keeps auto-merge to the
 /// reviewed change only for pushes through sloppod, and a branch granted to the session (ADR 2, 2026-12-09) takes
@@ -908,7 +908,7 @@ impl ProposalKind for Stack {
         if let (Some(true), Some(why)) = (payload["auto_merge"].as_bool(), &granted) {
             message.push_str(&format!(" It isn't set to merge: {why}."));
         } else if payload["auto_merge"].as_bool() == Some(true) {
-            // Auto-merge on the top pull request merges the whole stack, so only a linked stack gets it.
+            // Auto-merge on the top pull request covers the whole stack, so only a linked stack gets it.
             let pinned: Vec<(&str, &str)> = layers
                 .iter()
                 .map(|l| {
@@ -1170,7 +1170,9 @@ impl Ready {
                 &self.tip,
                 pushes,
                 self.since,
-                false,
+                MergeTarget::Pull {
+                    merge_if_clean: false,
+                },
             )
             .await;
         match held {

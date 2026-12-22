@@ -2,22 +2,26 @@
 //! installer do, and what comes of each tool. The installer never installs from a session's `mise.lock`: it locks the
 //! requested versions itself and refuses a tool whose entry in the session's lock disagrees with its own.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The backends whose tools the store takes: they lock a URL and checksum per platform from a source the session
 /// doesn't choose (packslip also the signer the project committed to, and only for projects on GitHub: see
-/// [`PACKSLIP`]), or (rust) a version rustup checks against its channel manifest. Others keep installing into the
-/// session's own volume: `gitlab:` and `forgejo:` (a release's links can point anywhere, and locking fetches them),
-/// `http:` and `s3:` (the session gives the source), `conda:` (its dependencies are locked outside the tool's entry),
-/// `vfox:` and asdf plugins (plugin code runs to install), and `npm:`, `pypi:`, `cargo:`, `go:` and the like (they lock
-/// only a version or a dependency graph).
-pub const BACKENDS: &[&str] = &["aqua", "github", "packslip", "core"];
+/// [`PACKSLIP`]), or (rust) a version rustup checks against its channel manifest. A `gitlab:` or `forgejo:` release's
+/// links can point to any host, which locking fetches, so the chart holds the installer's egress to public addresses.
+/// Others keep installing into the session's own volume: `http:` and `s3:` (the session gives the source), `conda:`
+/// (its dependencies are locked outside the tool's entry), `vfox:` and asdf plugins (plugin code runs to install), and
+/// `npm:`, `pypi:`, `cargo:`, `go:` and the like (they lock only a version or a dependency graph).
+pub const BACKENDS: &[&str] = &["aqua", "github", "gitlab", "forgejo", "packslip", "core"];
 
 /// The packslip projects the store takes: a packslip project names the host mise fetches its release list from, and
-/// on GitHub everything locking fetches is GitHub's.
+/// on GitHub everything locking fetches is GitHub's. The installer's egress policy would hold a project elsewhere to
+/// public addresses too; this stays as defence in depth, with [`download_out_of_reach`], which needs a forge whose
+/// release downloads it knows.
 pub const PACKSLIP: &str = "packslip:github.com/";
 
 /// Rust's backend: its lock entry is only a version, and the installer also adds the components and targets the
@@ -30,8 +34,9 @@ pub const INSTALL_COMMAND: &str = "install-tools";
 pub const JOB_ENV: &str = "SLOPPOD_INSTALL_JOB";
 /// What starts the installer's answer on its standard output: a line of this and the outcomes as a JSON list.
 pub const ANSWER_PREFIX: &str = "sloppod-tool-store-answer: ";
-/// Where in the store the installer keeps what isn't mise's: what each entry was installed from (`records`), and the
-/// rustup binary rustup's proxies are links to (`bin/rustup`).
+/// Where in the store the installer keeps what isn't mise's: what each entry was installed from (`records`), its own
+/// lock of each tool (`locks`), the components and targets it added to each rust toolchain (`rust`), and the rustup
+/// binary rustup's proxies are links to (`bin/rustup`).
 pub const OWN_DIR: &str = ".sloppod";
 /// Where in the store rust's toolchains are: the installer's `RUSTUP_HOME`.
 pub const RUSTUP_DIR: &str = ".rustup";
@@ -326,6 +331,150 @@ pub fn plain_version(version: &str) -> bool {
         && !version.contains(':')
 }
 
+/// How long the installer's own lock of a tool already in the store is trusted. Once it is older, the next request for
+/// the tool locks it upstream again, which is when an asset upstream replaced under the same version is found.
+pub const LOCK_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A backend as a file name, e.g. `github_3acli_2fcli`: anything but letters, digits, `.` and `-` as `_` and its
+/// code, so two backends never share one.
+pub fn file_name(backend: &str) -> String {
+    backend
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c.to_string()
+            } else {
+                format!("_{:02x}", c as u32)
+            }
+        })
+        .collect()
+}
+
+/// Where in the store at `store` the installer records what it installed `entry`'s backend and version from.
+pub fn record_path(store: &Path, entry: &LockEntry) -> PathBuf {
+    store
+        .join(OWN_DIR)
+        .join("records")
+        .join(file_name(&entry.backend))
+        .join(format!("{}.json", entry.version))
+}
+
+/// Where in the store the installer keeps its own lock of `entry`'s backend and version for `platform`: the lock with
+/// that tool's entry alone, and when it locked it (`{"locked_at": <unix seconds>, "lock": "<toml>"}`).
+pub fn kept_lock_path(store: &Path, entry: &LockEntry, platform: &str) -> PathBuf {
+    store
+        .join(OWN_DIR)
+        .join("locks")
+        .join(file_name(&entry.backend))
+        .join(&entry.version)
+        .join(format!("{platform}.json"))
+}
+
+/// Where in the store the installer records the components and targets it has added to a rust toolchain
+/// (`{"components": [...], "targets": [...]}`).
+pub fn rust_extras_path(store: &Path, version: &str) -> PathBuf {
+    store
+        .join(OWN_DIR)
+        .join("rust")
+        .join(format!("{version}.json"))
+}
+
+/// What the installer records of a store entry it installed: where from, and for a packslip who signed it, so one
+/// re-signed under the same version and download isn't served from the store unchecked. Other backends' records stay
+/// as they were.
+pub fn install_record(entry: &LockEntry) -> Value {
+    let mut record = serde_json::json!({"url": entry.url, "checksum": entry.checksum});
+    if let Some(signer) = &entry.signer {
+        record["signer"] = serde_json::json!(signer);
+    }
+    if let Some(id) = &entry.repository_id {
+        record["repository_id"] = serde_json::json!(id);
+    }
+    record
+}
+
+/// The one entry of a lock with a single tool's entry in it, as [`lock_entries`] reads it.
+pub fn single_entry(lock: &str, platform: &str) -> Option<LockEntry> {
+    lock_entries(lock, platform)
+        .ok()?
+        .into_values()
+        .flatten()
+        .next()?
+        .entry()
+}
+
+/// The installer's own lock of `wanted` kept in the store at `store`, as `mise.lock` text, when the store can serve
+/// `wanted` from it as it is: the lock is younger than [`LOCK_TTL`] at `now`, the store has the version recorded as
+/// installed from the download (and signer) it names, and the session's lock entry agrees with it. The installer goes
+/// by it rather than locking upstream again, and the runtime answers a request without starting the installer when
+/// every tool passes (ADR 12): a kept lock is the installer's own resolution, so the session's lock is still checked
+/// against the installer's, never trusted.
+pub fn kept_lock(
+    store: &Path,
+    wanted: &LockEntry,
+    platform: &str,
+    now: SystemTime,
+) -> Option<String> {
+    let found: Value =
+        serde_json::from_slice(&std::fs::read(kept_lock_path(store, wanted, platform)).ok()?)
+            .ok()?;
+    let locked_at = UNIX_EPOCH.checked_add(Duration::from_secs(found["locked_at"].as_u64()?))?;
+    if now.duration_since(locked_at).ok()? >= LOCK_TTL {
+        return None;
+    }
+    let lock = found["lock"].as_str()?;
+    let entry = single_entry(lock, platform)?;
+    if entry.backend != wanted.backend || entry.version != wanted.version {
+        return None;
+    }
+    if entry.backend != RUST && (entry.url.is_none() || entry.checksum.is_none()) {
+        return None;
+    }
+    if download_out_of_reach(&entry).is_some() {
+        return None;
+    }
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(record_path(store, &entry)).ok()?).ok()?;
+    if record != install_record(&entry) || !disagreements(&entry, wanted).is_empty() {
+        return None;
+    }
+    Some(lock.to_owned())
+}
+
+/// The components and targets the installer has recorded adding to the store's rust `version`; `None` where it has
+/// recorded none, as for a toolchain it hasn't finished (it writes the record last) or installed before it kept one.
+pub fn rust_extras(store: &Path, version: &str) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+    let found: Value =
+        serde_json::from_slice(&std::fs::read(rust_extras_path(store, version)).ok()?).ok()?;
+    let names = |key: &str| -> Option<BTreeSet<String>> {
+        found
+            .get(key)?
+            .as_array()?
+            .iter()
+            .map(|n| n.as_str().map(str::to_owned))
+            .collect()
+    };
+    Some((names("components")?, names("targets")?))
+}
+
+/// Which of `job`'s tools the store serves as it is, without the installer, by index: those [`kept_lock`] passes and,
+/// for rust, whose toolchain is recorded with every component and target the job asks for.
+pub fn served_from_store(store: &Path, job: &InstallJob, now: SystemTime) -> Vec<usize> {
+    job.tools
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| kept_lock(store, &w.entry, &job.platform, now).is_some())
+        .filter(|(_, w)| {
+            w.entry.backend != RUST
+                || rust_extras(store, &w.entry.version).is_some_and(|(components, targets)| {
+                    job.rust_components.iter().all(|c| components.contains(c))
+                        && job.rust_targets.iter().all(|t| targets.contains(t))
+                })
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,12 +650,12 @@ repository_ids = { repository = "474521466" }
         assert!(supported_backend("github:cli/cli"));
         assert!(supported_backend("core:node"));
         assert!(supported_backend("packslip:github.com/helmfile/helmfile"));
+        assert!(supported_backend("gitlab:gitlab-org/cli"));
+        assert!(supported_backend("forgejo:forgejo/forgejo"));
         for backend in [
             "npm:prettier",
             "cargo:ripgrep",
             "http:tool",
-            "gitlab:gitlab-org/cli",
-            "forgejo:forgejo/forgejo",
             "packslip:example.com/tool",
             "packslip:gitlab.com/group/tool",
             "s3:tool",

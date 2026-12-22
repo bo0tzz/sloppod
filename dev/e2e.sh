@@ -2,8 +2,8 @@
 # End-to-end tests on the kind cluster from up.sh + deploy.sh, against a scripted model (#477): no Claude account,
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on
 # it, and has the session go through what the mock scripts (after the chart's Helm test: egress through the canary):
-# answering, egress with and without a grant, a request the
-# authorizer decides (ext_authz, through the session's Envoy listener) and its access log, a proposal
+# answering, the guard hook refusing a command, egress with and without a grant, WebFetch with and without web:read,
+# a request the authorizer decides (ext_authz, through the session's Envoy listener) and its access log, a proposal
 # decided, a sub-session's report, an uploaded file read at its link, parking and waking, a port it serves opened
 # through its preview host (ADR 34; in Chromium too, by dev/e2e-browser.mjs: no service worker registers there), a file
 # it shows served live and from its copy once parked, waits (#72) for a time, for news, for a signed webhook delivery
@@ -18,7 +18,8 @@
 # endpoint credential `e2e-mock` for the user if they have none, and deletes the session and work graph it made. For the
 # waits it sets the runtime's `SLOPPOD_WAIT_MIN`, `SLOPPOD_WAIT_CHECK_EVERY_MIN`, `SLOPPOD_WAIT_CHECK_TIMEOUT`,
 # `SLOPPOD_WAIT_PARK_AFTER` and `SLOPPOD_WAIT_TICK` to seconds, gives the runtime's tool store claims to the run's own
-# (dev/e2e-tool-store.yaml), points `SLOPPOD_GITHUB_API` at the mock's fake GitHub, `SLOPPOD_GIT_BASE` at the mock's
+# (dev/e2e-tool-store.yaml) and unsets its read-only mount of the store (`SLOPPOD_TOOL_STORE_DIR`), points
+# `SLOPPOD_GITHUB_API` at the mock's fake GitHub, `SLOPPOD_GIT_BASE` at the mock's
 # repository and `SLOPPOD_EGRESS_PODS` at the mock's pod, and sets `SLOPPOD_PUBLIC_URL` and
 # `SLOPPOD_OAUTH_INSECURE_HTTP`, putting them back at the end. The run takes the deployment over while it lasts: it's
 # for the dev cluster up.sh and deploy.sh made, not one other sessions are using (a session placed meanwhile gets the
@@ -121,6 +122,7 @@ on_exit() {
   cleanup_mock_github
   [[ -n $forwarder ]] && { kill "$forwarder" 2>/dev/null || true; }
   [[ -n $previews_forwarder ]] && { kill "$previews_forwarder" 2>/dev/null || true; }
+  [[ -n ${installer_follower:-} ]] && { kill "$installer_follower" 2>/dev/null || true; }
   if ((status != 0)); then
     echo "== the runtime's replicas' logs" >&2
     k logs -l "$selector" --prefix --tail=300 --max-log-requests=5 >&2 || true
@@ -178,6 +180,7 @@ park_before=$(env_before SLOPPOD_WAIT_PARK_AFTER)
 tick_before=$(env_before SLOPPOD_WAIT_TICK)
 store_before=$(env_before SLOPPOD_TOOL_STORE_CLAIM)
 cache_before=$(env_before SLOPPOD_TOOL_STORE_CACHE_CLAIM)
+store_dir_before=$(env_before SLOPPOD_TOOL_STORE_DIR)
 git_base_before=$(env_before SLOPPOD_GIT_BASE)
 egress_pods_before=$(env_before SLOPPOD_EGRESS_PODS)
 replicas_before=$(k get deploy sloppod -o jsonpath='{.spec.replicas}')
@@ -188,6 +191,7 @@ restore_env() {
     "$(env_back SLOPPOD_WAIT_PARK_AFTER "$park_before")" "$(env_back SLOPPOD_WAIT_TICK "$tick_before")" \
     "$(env_back SLOPPOD_TOOL_STORE_CLAIM "$store_before")" \
     "$(env_back SLOPPOD_TOOL_STORE_CACHE_CLAIM "$cache_before")" \
+    "$(env_back SLOPPOD_TOOL_STORE_DIR "$store_dir_before")" \
     "$(env_back SLOPPOD_GIT_BASE "$git_base_before")" \
     "$(env_back SLOPPOD_EGRESS_PODS "$egress_pods_before")" \
     "SLOPPOD_WAIT_MIN=${min_before:-10m}" "SLOPPOD_WAIT_CHECK_EVERY_MIN=${every_before:-15m}" \
@@ -199,13 +203,16 @@ restore_env() {
 k scale deploy/sloppod --replicas=2 >/dev/null
 # A check's run times out after 2 seconds, and checks run every 5 seconds at the most often, which leaves room for one
 # run's wasm call before the next. The session on the fake repository reaches the mock's pod by its identity, on the
-# one port the mock listens on, and clones the repository from its Service.
+# one port the mock listens on, and clones the repository from its Service. The runtime's own read-only mount of the
+# store (`SLOPPOD_TOOL_STORE_DIR`) is the chart's store, not the run's, so it's taken away for the run: what the
+# runtime would answer from it without the installer has to come from the installer Job here.
 egress_pods='[{"namespace": "sloppod", "labels": {"app": "mock-model"}, "port": 8000}]'
 k set env deploy/sloppod SLOPPOD_GITHUB_API=http://mock-model:8000/github "SLOPPOD_GIT_BASE=$git_base" \
   "SLOPPOD_EGRESS_PODS=$egress_pods" SLOPPOD_WAIT_MIN=10s \
   SLOPPOD_WAIT_CHECK_EVERY_MIN=5s SLOPPOD_WAIT_CHECK_TIMEOUT=2s SLOPPOD_WAIT_PARK_AFTER=5s SLOPPOD_WAIT_TICK=2s \
   "SLOPPOD_PUBLIC_URL=$public" SLOPPOD_OAUTH_INSECURE_HTTP=true \
-  SLOPPOD_TOOL_STORE_CLAIM=sloppod-e2e-tool-store SLOPPOD_TOOL_STORE_CACHE_CLAIM=sloppod-e2e-tool-store-cache >/dev/null
+  SLOPPOD_TOOL_STORE_CLAIM=sloppod-e2e-tool-store SLOPPOD_TOOL_STORE_CACHE_CLAIM=sloppod-e2e-tool-store-cache \
+  SLOPPOD_TOOL_STORE_DIR- >/dev/null
 k rollout status deploy/sloppod --timeout 5m
 forward
 # The App the webhook and pull request steps act as, and where the installer's token comes from (the runtime mints it
@@ -272,15 +279,39 @@ for tool in sops age; do
 done
 sops --version
 age --version'
+# The installer's pods are gone once the runtime has read their answer, so their logs are followed from the start, for
+# a failure to show what the installer did.
+installer_log=$(mktemp)
+(
+  seen=" "
+  while :; do
+    for pod in $(k get pods -l app.kubernetes.io/component=sloppod-tool-installer -o name 2>/dev/null); do
+      [[ $seen == *" $pod "* ]] && continue
+      seen+="$pod "
+      k logs -f "$pod" --all-containers --prefix >>"$installer_log" 2>&1 &
+    done
+    sleep 1
+  done
+) &
+installer_follower=$!
+installer_diagnosis() {
+  kill "$installer_follower" 2>/dev/null || true
+  echo "-- the installer's logs" >&2
+  cat "$installer_log" >&2
+  echo "-- the run's store" >&2
+  docker exec "$name-control-plane" find /var/local/sloppod/e2e-tool-store -maxdepth 3 >&2 || true
+  echo "-- the session's tools_problem: $(get "sessions/$id2" | jq -r '.tools_problem // "none"')" >&2
+}
 id2=$(post sessions "$(jq -nc --arg p "$(script 'ready {prompts}')" --arg m "$model" --arg t "$token" \
   '{prompt: $p, title: "e2e tool store", model: $m,
     grants: [{capability: "repo", params: {repo: "e2e/repo"}, credential: $t}]}')" | jq -r .id)
 echo "$id2"
 # The session's first answer comes after its pod has started, which is after the installer answered: what it locks
 # installs before it, not in the background.
-until_ok "ctl log $id2 | grep -q 'ready 1'" 900 || fail "the session on the fake repository didn't answer"
+until_ok "ctl log $id2 | grep -q 'ready 1'" 900 || { installer_diagnosis; fail "the session on the fake repository didn't answer"; }
 out=$(timeout 600 "$ctlbin" prompt "$id2" "$(script 'tools {result}' "$(bash_tool "$tool_check")")" --allow)
 echo "$out" | tail -3
+kill "$installer_follower" 2>/dev/null || true
 # Both run from the store: mise resolves them to the session's view of it, which links into what the installer wrote
 # into it, and the store is read-only to the session. The versions come from the fixture itself, so a Renovate bump of
 # it needs no change here.
@@ -289,15 +320,55 @@ sops_version=$(locked sops)
 age_version=$(locked age)
 [[ -n $sops_version && -n $age_version ]] || fail "the fixture's mise.toml doesn't name sops and age"
 grep -q "from-store sops=.* real=/opt/sloppod/tool-store/sops/$sops_version/" <<<"$out" ||
-  fail "sops isn't the store's: $out"
+  { installer_diagnosis; fail "sops isn't the store's: $out"; }
 grep -q "from-store age=.* real=/opt/sloppod/tool-store/age/$age_version/" <<<"$out" ||
-  fail "age isn't the store's: $out"
-grep -q "sops $sops_version" <<<"$out" || fail "sops --version: $out"
-grep -q "v$age_version" <<<"$out" || fail "age --version: $out"
+  { installer_diagnosis; fail "age isn't the store's: $out"; }
+grep -q "sops $sops_version" <<<"$out" || { installer_diagnosis; fail "sops --version: $out"; }
+grep -q "v$age_version" <<<"$out" || { installer_diagnosis; fail "age --version: $out"; }
 # Nothing the repository locks was refused, or the session would be running without it (ADR 12).
 get "sessions/$id2" | jq -e '.tools_problem == null' >/dev/null ||
-  fail "the installer refused a tool: $(get "sessions/$id2" | jq -r .tools_problem)"
+  { installer_diagnosis; fail "the installer refused a tool: $(get "sessions/$id2" | jq -r .tools_problem)"; }
 ctl wait "$id2" --timeout 120
+
+step "the tool installer's pods reach public hosts and nothing in the cluster"
+# The chart's egress policy for the installer's pods (ADR 12), tried from a pod with their label and the session image:
+# the hosts tools come from answer, the runtime and the API server don't, and mise locks and installs glab (a
+# `gitlab:` tool, whose release links could point anywhere) as the installer would. Any HTTP answer counts as reached.
+runtime_ip=$(k get pods -l app.kubernetes.io/name=sloppod,app.kubernetes.io/component=runtime \
+  -o jsonpath='{.items[0].status.podIP}')
+installer_probe='reach() { if curl -ksS -o /dev/null --connect-timeout 5 --max-time 20 "$1"; then echo "reached $1"; else echo "unreached $1"; fi; }
+for url in https://github.com/ https://raw.githubusercontent.com/ https://nodejs.org/dist/index.json https://gitlab.com/ \
+  http://sloppod.sloppod.svc:8080/ "http://$RUNTIME_IP:8080/" https://kubernetes.default.svc/version; do reach "$url"; done
+export HOME=/tmp/home MISE_YES=1 MISE_USE_VERSIONS_HOST=0; mkdir -p "$HOME/p" && cd "$HOME/p" || exit 1
+printf "[tools]\n\"gitlab:gitlab-org/cli\" = \"1.138.0\"\n" >mise.toml && mise trust -q .
+mise lock --platform linux-x64 2>&1 | tail -5; cat mise.lock
+MISE_LOCKED=1 mise install 2>&1 | tail -5; mise exec -- glab --version'
+k delete pod e2e-installer --ignore-not-found --wait >/dev/null
+k run e2e-installer --image=ghcr.io/bo0tzz/sloppod-session:dev --image-pull-policy=Never --restart=Never \
+  --labels=app.kubernetes.io/component=sloppod-tool-installer --env="RUNTIME_IP=$runtime_ip" \
+  --command -- bash -c "$installer_probe" >/dev/null
+until_ok "k get pod e2e-installer -o jsonpath='{.status.phase}' | grep -Eq 'Succeeded|Failed'" 300 ||
+  fail "the installer's probe didn't finish"
+out=$(k logs e2e-installer)
+echo "$out"
+k delete pod e2e-installer --wait=false >/dev/null
+for url in https://github.com/ https://raw.githubusercontent.com/ https://nodejs.org/dist/index.json https://gitlab.com/; do
+  grep -qxF "reached $url" <<<"$out" || fail "the installer's policy kept it from $url"
+done
+for url in http://sloppod.sloppod.svc:8080/ "http://$runtime_ip:8080/" https://kubernetes.default.svc/version; do
+  grep -qxF "unreached $url" <<<"$out" || fail "the installer's pod reached $url in the cluster"
+done
+grep -q 'url = "https://' <<<"$out" && grep -q 'checksum = "sha256:' <<<"$out" ||
+  fail "glab didn't lock with a URL and checksum through the installer's policy"
+grep -q 'glab .*1\.138\.0' <<<"$out" || fail "glab didn't install through the installer's policy"
+
+# Claude Code runs without its permission checks (bypassPermissions), but sloppod's hook still refuses before a command
+# runs (ADR 17, 2026-12-21).
+step "the guard refuses a command"
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'guard {result}' "$(bash_tool 'pkill -f e2e-nothing-to-kill; echo ran-$((40 + 2))')")" --allow)
+echo "$out" | tail -3
+grep -q 'sloppod refused this command' <<<"$out" && ! grep -q 'ran-42' <<<"$out" ||
+  fail "the guard didn't refuse pkill"
 
 # The URL is put together in the shell: one in the message itself would be a link the user sent, which the session
 # may fetch without a grant (#507).
@@ -324,6 +395,33 @@ retrying=${curl_npm/curl /curl --retry 10 --retry-delay 3 --retry-all-errors }
 out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'egress {result}' "$(bash_tool "$retrying")")" --allow)
 echo "$out" | tail -3
 grep -q 'status=200' <<<"$out" || fail "egress was refused with the grant"
+
+step "WebFetch is refused without web:read and reads the page with it"
+# Claude Code's WebFetch, with its preflight to api.anthropic.com skipped (`skipWebFetchPreflight`), through the pod's
+# proxy. The URL's slashes are escaped in the script's JSON, so the message holds no link the user sent (#507). The
+# mock answers WebFetch's own call over the page with the page, so the result shows it was read.
+webfetch() {
+  local tools
+  tools=$(jq -nc '[["WebFetch", {url: "https://example.com/", prompt: "e2e-webfetch: what is this page?"}]]')
+  script 'webfetch {result}' "$tools" | sed 's#https://#https:\\/\\/#g'
+}
+ctl wait "$id" --timeout 120
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(webfetch)" --allow)
+echo "$out" | tail -3
+grep -q 'proxy refused the connection' <<<"$out" && ! grep -q 'Example Domain' <<<"$out" ||
+  fail "WebFetch wasn't refused by the proxy without web:read"
+ctl wait "$id" --timeout 120
+web=$(post "sessions/$id/grants" '{"capability": "web:read"}' | jq -r '.grants[] | select(.capability == "web:read") | .id')
+# The grant reaches the pod's proxy shortly after; WebFetch doesn't retry, so the turn does.
+for _ in 1 2 3 4 5; do
+  ctl wait "$id" --timeout 120
+  out=$(timeout 300 "$ctlbin" prompt "$id" "$(webfetch)" --allow)
+  grep -q "Example Domain" <<<"$out" && break
+  sleep 3
+done
+echo "$out" | tail -3
+grep -q "Example Domain" <<<"$out" || fail "WebFetch didn't read the page with web:read"
+curl -fsS -X DELETE "$api/sessions/$id/grants/$web" >/dev/null
 
 step "a policy's host is decided by the authorizer"
 # github.com, with the grant, goes through the listener (as npm, a direct host, did: below), so its refusal has to

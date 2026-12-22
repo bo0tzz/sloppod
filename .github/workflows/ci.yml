@@ -54,8 +54,8 @@ jobs:
           rust='crates/|Cargo\.(toml|lock)|rust-toolchain\.toml'
           scope rust "^($rust|dev/with-db\.sh|dev/pgvector\.sh|$common)"
           scope ui "^(ui/|$common)"
-          scope images "^($rust|ui/|charts/|Containerfile|\.dockerignore|\.github/workflows/publish\.yml|dev/|$common)"
-          scope e2e "^($rust|charts/|Containerfile|\.dockerignore|dev/|$common)"
+          scope images "^($rust|ui/|charts/|plugins/|Containerfile|\.dockerignore|\.github/workflows/publish\.yml|dev/|$common)"
+          scope e2e "^($rust|charts/|plugins/|Containerfile|\.dockerignore|dev/|$common)"
 
   # Only main writes the tool and cargo caches; pull requests restore main's. Entries a pull request saves are visible
   # only to it, and with 1.7 GB per pull request they pushed the repository past GitHub's 10 GB, which then evicted
@@ -92,6 +92,7 @@ jobs:
           cache_save: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/ui-deps
       - run: npm run check
+      - run: npm run test:unit
       # The sops sealer's browser half (ADR 36), tested natively against the real sops.
       - run: test -z "$(gofmt -l .)" && go vet ./... && go test ./...
         working-directory: ui/sealers/sops
@@ -241,16 +242,19 @@ jobs:
             --set session.priorityClassName=sessions)
           grep -q 'priorityClassName: "runtime-high"' <<< "$out"
           grep -A1 'name: SLOPPOD_SESSION_PRIORITY_CLASS' <<< "$out" | grep -q 'value: "sessions"'
-      # The tool installer's egress policy (ADR 12): with the store and network policies on, and only then.
-      - name: The chart holds the tool installer's egress with the store on
+      # The tool installer's egress policy (ADR 12): with the store on, and only then; and the runtime's always.
+      - name: The chart holds the runtime's ingress, and the tool installer's egress with the store on
         run: |
           base="--set database.existingSecret=db --set masterKey.existingSecret=key --set blobs.s3.bucket=b --set blobs.s3.existingSecret=s3"
           if helm template charts/sloppod $base | grep -q 'sloppod-tool-installer$'; then exit 1; fi
-          if helm template charts/sloppod $base --set toolStore.enabled=true --set networkPolicy.enabled=false \
-            | grep -q 'sloppod-tool-installer$'; then exit 1; fi
+          helm template charts/sloppod $base | grep -q 'name: release-name-sloppod-runtime$'
+          helm template charts/sloppod $base --set networkPolicy.enabled=false | grep -q 'name: release-name-sloppod-runtime$'
           out=$(helm template charts/sloppod $base --set toolStore.enabled=true)
           grep -A3 'endpointSelector:' <<< "$out" | grep -q 'app.kubernetes.io/component: sloppod-tool-installer'
           grep -q 'except: \[0.0.0.0/8, 10.0.0.0/8' <<< "$out"
+          # The runtime mounts the store read-only, to answer for what it serves without the installer.
+          grep -A2 'mountPath: /var/lib/sloppod/tool-store' <<< "$out" | grep -q 'readOnly: true'
+          grep -A1 'name: SLOPPOD_TOOL_STORE_DIR' <<< "$out" | grep -q 'value: /var/lib/sloppod/tool-store'
       # The dashboards' JSON and the rules' names are checked by the runtime's tests (#563); this renders them.
       - name: The chart renders its dashboards and alert rules
         run: |

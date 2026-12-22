@@ -1,11 +1,7 @@
-import type { ToolItem, TranscriptItem } from './acp/transcript.svelte.ts';
+import { sloppodTool, type ToolItem, type TranscriptItem } from './acp/transcript.svelte.ts';
 import type { Highlight } from './api.ts';
 
-/**
- * What agents call the tool: `mcp__sloppod__highlight` (Claude Code), `mcp.sloppod.highlight` (Codex), or `highlight`.
- */
-const isHighlightCall = (item: TranscriptItem): item is ToolItem =>
-  item.type === 'tool' && /^(mcp__sloppod__|mcp\.sloppod\.)?highlight$/.test(item.title);
+const isHighlightCall = (item: TranscriptItem): item is ToolItem => item.type === 'tool' && sloppodTool(item) === 'highlight';
 
 const RESULT_ID = /highlight ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/;
 

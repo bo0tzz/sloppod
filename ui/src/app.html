@@ -24,6 +24,35 @@
         query.addEventListener('change', apply);
       })();
     </script>
+    <script>
+      // In a rolling deploy this page's files come from replicas of both builds, and one may not have a file this
+      // build needs (the runtime answers 404). The failed import is fixed by loading the page again, once: a second
+      // failure within a minute is left to show. Inline, so it also covers SvelteKit's own entry failing to load;
+      // `hooks.client.ts` uses it for a route whose code fails to load.
+      (() => {
+        const KEY = 'sloppod.reloaded-for-missing-code';
+        let reloading = false;
+        const missingCode = {
+          failed: (error) =>
+            /dynamically imported module|Importing a module script failed|module script|Unable to preload CSS/i.test(
+              String(error?.message ?? error),
+            ),
+          reload: (url) => {
+            if (reloading) return true;
+            if (Date.now() - Number(sessionStorage.getItem(KEY) ?? 0) < 60000) return false;
+            sessionStorage.setItem(KEY, String(Date.now()));
+            reloading = true;
+            if (url) location.assign(url);
+            else location.reload();
+            return true;
+          },
+        };
+        window.missingCode = missingCode;
+        addEventListener('unhandledrejection', (event) => {
+          if (missingCode.failed(event.reason)) missingCode.reload();
+        });
+      })();
+    </script>
     %sveltekit.head%
   </head>
   <body data-sveltekit-preload-data="hover">

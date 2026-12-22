@@ -102,6 +102,11 @@
         {#if as}
           <Badge size="tiny" shape="round" color="warning" class="shrink-0 whitespace-nowrap" data-testid="proposal-acts-as">as {as}</Badge>
         {/if}
+        {#if proposal.unreviewed}
+          <Badge size="tiny" shape="round" color="danger" class="shrink-0 whitespace-nowrap" title={proposal.unreviewed} data-testid="proposal-unreviewed-badge">
+            Unreviewed
+          </Badge>
+        {/if}
       </div>
       <span class="truncate text-sm font-medium" {title} data-testid="proposal-card-title">{title}</span>
       {#if summary.detail && !inline}
@@ -129,6 +134,9 @@
   </div>
   {#if progress}
     <p class="text-muted text-xs" data-testid="proposal-progress">{progress.note}</p>
+  {/if}
+  {#if proposal.unreviewed}
+    <p class="text-warning text-xs" data-testid="proposal-unreviewed">Not reviewed: {proposal.unreviewed}</p>
   {/if}
   {#if proposal.status === 'failed' && proposal.error}
     <p class="text-danger text-xs" data-testid="proposal-error">{proposal.error}</p>

@@ -1799,3 +1799,63 @@ async fn two_passes_start_one_digest(db: PgPool) {
     assert_eq!(after.digest_error.as_deref(), Some("no"));
     assert!(!digest::take(&db, run.id, Uuid::now_v7()).await.unwrap());
 }
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_run_is_passed_over_once_a_minute_across_replicas(db: PgPool) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let run = new_run(&db, graph, false).await;
+    assert!(take_pass(&db, run.id, false).await.unwrap());
+    assert!(
+        !take_pass(&db, run.id, false).await.unwrap(),
+        "another replica's tick leaves it"
+    );
+    assert!(
+        take_pass(&db, run.id, true).await.unwrap(),
+        "the owner's start or wind-down passes it at once"
+    );
+    sqlx::query(
+        "update autopilot_runs set passed_at = now() - interval '55 seconds' where id = $1",
+    )
+    .bind(run.id)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(
+        take_pass(&db, run.id, false).await.unwrap(),
+        "a minute on, it's due"
+    );
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_runs_pace_is_read_back_by_any_replica_while_it_goes(db: PgPool) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let run = new_run(&db, graph, false).await;
+    assert_eq!(pace::last(&db, run.id).await.unwrap(), None);
+    let (pass, _, _) = pace::test_util::a_full_pass();
+    let mut kept = pass.decisions.last().unwrap().pace.clone();
+    pace::keep(&db, run.id, &kept).await.unwrap();
+    // What isn't shown isn't kept.
+    kept.waiting_for = None;
+    kept.spent = false;
+    let read = pace::last(&db, run.id).await.unwrap().unwrap();
+    assert_eq!(read, kept);
+    assert_eq!(read.rate_by, Some("spend"));
+    assert_eq!((read.per_dollar, read.baseline), (Some(0.01), Some(0.02)));
+    pace::load(&db).await.unwrap();
+    assert!(
+        pace::paces()
+            .iter()
+            .any(|(id, paced)| *id == run.id && paced.pace == kept)
+    );
+    sqlx::query("update autopilot_runs set stopped_at = now() where id = $1")
+        .bind(run.id)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(pace::last(&db, run.id).await.unwrap(), None);
+    pace::load(&db).await.unwrap();
+    assert!(
+        pace::paces().iter().all(|(id, _)| *id != run.id),
+        "a stopped run isn't reported"
+    );
+}

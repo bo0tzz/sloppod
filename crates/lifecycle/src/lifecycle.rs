@@ -242,6 +242,16 @@ async fn record_and_place(
     let row = db::get_session(&state.db, id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("session {id} vanished"))?;
+    // Said at the start, rather than found turn by turn.
+    for refused in sloppod_provisions::limits::refused_accounts(state, &row).await {
+        state
+            .hub
+            .record(
+                id,
+                json!({"sessionUpdate": "notice", "severity": "warning", "title": "An account was refused", "description": refused}),
+            )
+            .await;
+    }
     if let Err(e) = crate::board::session_started(&state.db, &state.hub, &row, new.work_item).await
     {
         tracing::warn!(session = %id, error = ?e, "posting a session on the board");
@@ -543,6 +553,12 @@ pub async fn place(state: &AppState, session: &db::SessionRow, why: &str) -> any
     if !apply_egress(state, session.id).await? {
         anyhow::bail!("session {id} stopped acting while it was being placed");
     }
+    // A utility session (ADR 26) only runs one-shot judgements, so it gets a pod of its own size.
+    let memory = if session.kind == sloppod_protocol::api::SessionKind::Utility {
+        state.config.utility_memory.clone()
+    } else {
+        state.config.session_memory.clone()
+    };
     // Its policy is back, so it isn't released any more (#455).
     db::set_released(&state.db, session.id, false).await?;
     // Running again, it can change its workspace, so the report taken as its pod last stopped no longer stands for it
@@ -569,16 +585,14 @@ pub async fn place(state: &AppState, session: &db::SessionRow, why: &str) -> any
             ]
             .into_iter()
             .chain(
-                state
-                    .config
-                    .session_memory
+                memory
                     .as_deref()
                     .and_then(crate::placement::build_jobs)
                     .map(|jobs| ("CARGO_BUILD_JOBS".into(), jobs.to_string())),
             )
             .collect(),
             cpu: state.config.session_cpu.clone(),
-            memory: state.config.session_memory.clone(),
+            memory,
             storage_size: storage_size(state, session, copy).await,
             storage_class: state.config.session_storage_class.clone(),
             clone_from: copy.map(|parent| parent.to_string()),
@@ -941,14 +955,16 @@ const ROLL_AFTER_NUDGE: chrono::Duration =
 const NUDGE_AFTER: chrono::Duration = chrono::Duration::hours(24);
 
 /// Whether a session that can't be given a new pod yet should be asked to find a quiet moment: its pod has run an
-/// older image for long enough. The notice only goes while no turn is running, so it interrupts none.
+/// older image for long enough, and its agent hasn't been asked to move off that image yet (`nudged`, what it was
+/// last asked to move off). The notice only goes while no turn is running, so it interrupts none.
 fn due_for_nudge(
     pod_made: Option<chrono::DateTime<chrono::Utc>>,
     running: Option<&str>,
     current: &str,
+    nudged: Option<&str>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
-    running.is_some_and(|image| image != current)
+    running.is_some_and(|image| image != current && nudged != Some(image))
         && pod_made.is_some_and(|made| now - made >= NUDGE_AFTER)
 }
 
@@ -959,7 +975,7 @@ const NUDGE: &str = "sloppod: a newer session image is out, and your pod has run
 
 /// Whether a session's pod is due to be replaced for the current session image: it runs another, and the session
 /// is quiet enough that the replacement interrupts nothing. `busy` is [`Hub::busy`](crate::session::Hub::busy).
-/// A session whose agent was asked to make room for this image is replaced as soon as it's quiet (#416), once its
+/// A session whose agent was asked to make room, while its pod runs the image it runs now, is replaced as soon as it's quiet (#416), once its
 /// supervisor has had time to report what the last turn left running: a busy one gets a notice every few minutes, so
 /// it's never quiet for long. Others have to have been quiet for a while, as their agent might be about to pick work
 /// up again.
@@ -970,7 +986,8 @@ fn due_for_image(
     busy: Option<bool>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
-    let nudged = session.image_nudged.as_deref() == Some(current);
+    // Asked to leave the image its pod runs, whichever image is current now: every merge publishes one.
+    let nudged = running.is_some() && session.image_nudged.as_deref() == running;
     let quiet_for = match busy {
         Some(true) => return false,
         Some(false) if nudged => ROLL_AFTER_NUDGE,
@@ -1193,13 +1210,14 @@ pub async fn roll_images(state: &AppState) {
                 pod.and_then(|pod| pod.made),
                 running.as_deref(),
                 current,
+                session.image_nudged.as_deref(),
                 now,
-            ) && session.image_nudged.as_deref() != Some(current.as_str())
+            ) && let Some(running) = running.as_deref()
                 && state
                     .hub
                     .notify_when_idle(session.id, None, NUDGE.to_owned())
                     .await
-                && let Err(e) = db::set_image_nudged(&state.db, session.id, current).await
+                && let Err(e) = db::set_image_nudged(&state.db, session.id, running).await
             {
                 tracing::warn!(session = %session.id, error = %e, "recording that a session was asked to make room for an image");
             }
@@ -2631,26 +2649,39 @@ mod tests {
     fn a_session_long_on_an_old_image_is_nudged_once() {
         let now = chrono::Utc::now();
         let day_ago = Some(now - chrono::Duration::hours(25));
-        assert!(due_for_nudge(
-            day_ago,
-            Some("session:old"),
-            "session:new",
-            now
-        ));
+        let due =
+            |made, running, current, nudged| due_for_nudge(made, running, current, nudged, now);
+        assert!(due(day_ago, Some("session:old"), "session:new", None));
         // Not before a day, not on the current image, not without a pod.
-        assert!(!due_for_nudge(
+        assert!(!due(
             Some(now - chrono::Duration::hours(2)),
             Some("session:old"),
             "session:new",
-            now
+            None
         ));
-        assert!(!due_for_nudge(
+        assert!(!due(day_ago, Some("session:new"), "session:new", None));
+        assert!(!due(day_ago, None, "session:new", None));
+        // Once asked to move off the image its pod runs, not again for every image published since: every merge to
+        // main is one, and one session was asked eight times while it waited on its user.
+        assert!(!due(
             day_ago,
-            Some("session:new"),
+            Some("session:old"),
             "session:new",
-            now
+            Some("session:old")
         ));
-        assert!(!due_for_nudge(day_ago, None, "session:new", now));
+        assert!(!due(
+            day_ago,
+            Some("session:old"),
+            "session:newer",
+            Some("session:old")
+        ));
+        // Asked while an earlier pod ran: this pod's image is another.
+        assert!(due(
+            day_ago,
+            Some("session:old"),
+            "session:new",
+            Some("session:older")
+        ));
     }
 
     #[test]
@@ -2729,14 +2760,22 @@ mod tests {
         let due = |row: &db::SessionRow, busy: Option<bool>| {
             due_for_image(row, Some("session:old"), "session:new", busy, now)
         };
-        // Asked for this image: quiet for a minute is enough.
-        assert!(due(&session(Some("session:new"), 1), Some(false)));
+        // Asked to move off the image its pod runs: quiet for a minute is enough.
+        assert!(due(&session(Some("session:old"), 1), Some(false)));
+        // However many images were published since it was asked: every merge to main is one.
+        assert!(due_for_image(
+            &session(Some("session:old"), 1),
+            Some("session:old"),
+            "session:newer",
+            Some(false),
+            now
+        ));
         // Not right after a turn, whose background commands the supervisor may not have counted yet (it reports
         // every 20 seconds), nor while anything is going on, nor when its commands aren't known.
-        assert!(!due(&session(Some("session:new"), 0), Some(false)));
-        assert!(!due(&session(Some("session:new"), 1), Some(true)));
-        assert!(!due(&session(Some("session:new"), 1), None));
-        // Never asked, or asked for an older image: it has to have been quiet a while.
+        assert!(!due(&session(Some("session:old"), 0), Some(false)));
+        assert!(!due(&session(Some("session:old"), 1), Some(true)));
+        assert!(!due(&session(Some("session:old"), 1), None));
+        // Never asked, or asked while an earlier pod ran another image: it has to have been quiet a while.
         assert!(!due(&session(None, 0), Some(false)));
         assert!(!due(&session(Some("session:older"), 0), Some(false)));
         assert!(due(&session(Some("session:older"), 20), Some(false)));

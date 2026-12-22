@@ -1,0 +1,307 @@
+//! Shown files published at public links (ADR 34, 2026-12-21): the snapshots their bytes are frozen in, and the
+//! publications that serve one. The snapshots' bytes are the runtime's `published`, in the blob store.
+
+use chrono::{DateTime, Utc};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct Snapshot {
+    pub id: Uuid,
+    pub owner: String,
+    pub session_id: Uuid,
+    pub shown_id: Uuid,
+    pub name: String,
+    pub content_type: String,
+    pub size: i64,
+    pub created_at: DateTime<Utc>,
+}
+
+const SNAPSHOT_COLUMNS: &str =
+    "id, owner, session_id, shown_id, name, content_type, size, created_at";
+
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct Publication {
+    pub id: Uuid,
+    pub owner: String,
+    pub session_id: Uuid,
+    pub shown_id: Uuid,
+    pub name: String,
+    pub token_hash: Vec<u8>,
+    pub sealed_token: Vec<u8>,
+    pub snapshot_id: Uuid,
+    pub content_type: String,
+    pub size: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub last_served_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+const COLUMNS: &str = "id, owner, session_id, shown_id, name, token_hash, sealed_token, snapshot_id, content_type, \
+    size, created_at, updated_at, expires_at, last_served_at, revoked_at";
+
+/// Records a snapshot whose bytes are about to be stored, if the owner's snapshots stay within `quota` bytes with it;
+/// whether it did. One owner's snapshots are recorded one at a time, so two at once can't both take the last room.
+pub async fn add_snapshot(db: &PgPool, snapshot: &Snapshot, quota: u64) -> sqlx::Result<bool> {
+    let mut tx = db.begin().await?;
+    sqlx::query(
+        "select pg_advisory_xact_lock(hashtextextended('sloppod.publication_quota:' || $1, 0))",
+    )
+    .bind(&snapshot.owner)
+    .execute(&mut *tx)
+    .await?;
+    let (held,): (Option<i64>,) =
+        sqlx::query_as("select sum(size)::bigint from publication_snapshots where owner = $1")
+            .bind(&snapshot.owner)
+            .fetch_one(&mut *tx)
+            .await?;
+    if held.unwrap_or(0).max(0) as u64 + snapshot.size.max(0) as u64 > quota {
+        return Ok(false);
+    }
+    sqlx::query(
+        "insert into publication_snapshots (id, owner, session_id, shown_id, name, content_type, size, created_at) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(snapshot.id)
+    .bind(&snapshot.owner)
+    .bind(snapshot.session_id)
+    .bind(snapshot.shown_id)
+    .bind(&snapshot.name)
+    .bind(&snapshot.content_type)
+    .bind(snapshot.size)
+    .bind(snapshot.created_at)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+pub async fn snapshot(db: &PgPool, id: Uuid) -> sqlx::Result<Option<Snapshot>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {SNAPSHOT_COLUMNS} from publication_snapshots where id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn delete_snapshot(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query("delete from publication_snapshots where id = $1")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The snapshots nothing needs any more: not the one a live publication serves, not one an undecided proposal would
+/// publish, and older than `grace` (a snapshot is recorded just before the proposal that names it).
+pub async fn unneeded_snapshots(db: &PgPool, grace: chrono::Duration) -> sqlx::Result<Vec<Uuid>> {
+    let rows: Vec<(Uuid,)> = sqlx::query_as(
+        "select s.id from publication_snapshots s \
+         where s.created_at < now() - $1 \
+           and not exists (select 1 from publications p where p.snapshot_id = s.id and p.revoked_at is null) \
+           and not exists (select 1 from proposals r where r.payload->>'snapshot' = s.id::text \
+                           and r.status in ('in_review', 'changes_requested', 'pending', 'approved'))",
+    )
+    .bind(grace)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
+/// Of `ids`, the snapshots that are recorded.
+pub async fn recorded_snapshots(db: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<Uuid>> {
+    let rows: Vec<(Uuid,)> =
+        sqlx::query_as("select id from publication_snapshots where id = any($1)")
+            .bind(ids)
+            .fetch_all(db)
+            .await?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
+/// What a new publication is made of.
+pub struct New<'a> {
+    pub id: Uuid,
+    pub token_hash: &'a [u8],
+    pub sealed_token: &'a [u8],
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// Publishes `snapshot` at the live link its shown file has, or at a new one; the publication, and whether it was
+/// already live. `None` once the shown file is retracted or its session archived or deleted: the row and the session's
+/// lock are held until the publication is in, so a retraction, archive or deletion meanwhile waits and revokes it.
+pub async fn publish(
+    db: &PgPool,
+    snapshot: &Snapshot,
+    new: New<'_>,
+) -> sqlx::Result<Option<(Publication, bool)>> {
+    let mut tx = db.begin().await?;
+    crate::db::lock_session_previews(&mut tx, snapshot.session_id).await?;
+    let session: Option<(Uuid,)> = sqlx::query_as(
+        "select id from sessions where id = $1 and deleted_at is null and archived_at is null",
+    )
+    .bind(snapshot.session_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if session.is_none() {
+        return Ok(None);
+    }
+    // A link past its expiry the sweep hasn't revoked yet ends here: publishing again makes a new link rather than
+    // bringing that one back. Expired by the clock now, after waiting for the locks, not when the transaction began.
+    sqlx::query(
+        "update publications set revoked_at = expires_at \
+         where shown_id = $1 and revoked_at is null and expires_at <= clock_timestamp()",
+    )
+    .bind(snapshot.shown_id)
+    .execute(&mut *tx)
+    .await?;
+    let shown: Option<(Uuid,)> = sqlx::query_as(
+        "select id from shown_files where id = $1 and retracted_at is null for share",
+    )
+    .bind(snapshot.shown_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if shown.is_none() {
+        return Ok(None);
+    }
+    let updated: Option<Publication> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "update publications set snapshot_id = $2, name = $3, content_type = $4, size = $5, updated_at = now(), \
+             expires_at = coalesce($6, expires_at) \
+         where shown_id = $1 and revoked_at is null returning {COLUMNS}"
+    )))
+    .bind(snapshot.shown_id)
+    .bind(snapshot.id)
+    .bind(&snapshot.name)
+    .bind(&snapshot.content_type)
+    .bind(snapshot.size)
+    .bind(new.expires_at)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(publication) = updated {
+        tx.commit().await?;
+        return Ok(Some((publication, true)));
+    }
+    let publication = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "insert into publications (id, owner, session_id, shown_id, name, token_hash, sealed_token, snapshot_id, \
+             content_type, size, expires_at) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning {COLUMNS}"
+    )))
+    .bind(new.id)
+    .bind(&snapshot.owner)
+    .bind(snapshot.session_id)
+    .bind(snapshot.shown_id)
+    .bind(&snapshot.name)
+    .bind(new.token_hash)
+    .bind(new.sealed_token)
+    .bind(snapshot.id)
+    .bind(&snapshot.content_type)
+    .bind(snapshot.size)
+    .bind(new.expires_at)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some((publication, false)))
+}
+
+/// The live publication of a shown file, if it has one.
+pub async fn live_of_shown(db: &PgPool, shown: Uuid) -> sqlx::Result<Option<Publication>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {COLUMNS} from publications where shown_id = $1 and revoked_at is null"
+    )))
+    .bind(shown)
+    .fetch_optional(db)
+    .await
+}
+
+/// The live publications of a session's shown files.
+pub async fn live_of_session(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<Publication>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {COLUMNS} from publications where session_id = $1 and revoked_at is null order by created_at, id"
+    )))
+    .bind(session)
+    .fetch_all(db)
+    .await
+}
+
+/// The publication a public link's token finds, while it's live and unexpired, and its shown file and session are
+/// still there: a release without publications that retracts, archives or deletes them leaves the row live.
+pub async fn by_token(db: &PgPool, token_hash: &[u8]) -> sqlx::Result<Option<Publication>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {COLUMNS} from publications p where token_hash = $1 and revoked_at is null \
+         and (expires_at is null or expires_at > now()) \
+         and exists (select 1 from sessions s where s.id = p.session_id \
+           and s.deleted_at is null and s.archived_at is null) \
+         and exists (select 1 from shown_files f where f.id = p.shown_id and f.retracted_at is null)"
+    )))
+    .bind(token_hash)
+    .fetch_optional(db)
+    .await
+}
+
+/// Notes a publication served, at most once a minute.
+pub async fn served(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "update publications set last_served_at = now() where id = $1 \
+         and (last_served_at is null or last_served_at < now() - interval '1 minute')",
+    )
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// The owner's publications, live ones first, newest first.
+pub async fn list(db: &PgPool, owner: &str) -> sqlx::Result<Vec<Publication>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {COLUMNS} from publications where owner = $1 \
+         order by revoked_at is not null, created_at desc, id"
+    )))
+    .bind(owner)
+    .fetch_all(db)
+    .await
+}
+
+pub async fn get(db: &PgPool, owner: &str, id: Uuid) -> sqlx::Result<Option<Publication>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {COLUMNS} from publications where owner = $1 and id = $2"
+    )))
+    .bind(owner)
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
+/// Revokes the publications `which` picks that are live; the ones it revoked.
+pub async fn revoke(db: &PgPool, which: Which) -> sqlx::Result<Vec<Publication>> {
+    let (filter, id) = match which {
+        Which::One(id) => ("id = $1", id),
+        Which::OfShown(id) => ("shown_id = $1", id),
+        Which::OfSession(id) => ("session_id = $1", id),
+    };
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "update publications set revoked_at = now() where {filter} and revoked_at is null returning {COLUMNS}"
+    )))
+    .bind(id)
+    .fetch_all(db)
+    .await
+}
+
+/// Revokes the publications whose expiry has passed; the ones it revoked.
+pub async fn revoke_expired(db: &PgPool) -> sqlx::Result<Vec<Publication>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "update publications set revoked_at = expires_at where expires_at <= now() and revoked_at is null \
+         returning {COLUMNS}"
+    )))
+    .fetch_all(db)
+    .await
+}
+
+/// Which publications to revoke.
+#[derive(Debug, Clone, Copy)]
+pub enum Which {
+    One(Uuid),
+    OfShown(Uuid),
+    OfSession(Uuid),
+}

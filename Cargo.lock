@@ -4138,6 +4138,7 @@ name = "sloppod-accounts"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "axum",
  "base64 0.23.1",
  "chrono",
  "reqwest",
@@ -4544,6 +4545,7 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "tonic",
  "tonic-prost",
+ "tower",
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
@@ -4622,6 +4624,7 @@ dependencies = [
  "reqwest",
  "rustix",
  "rustls",
+ "serde",
  "serde_json",
  "serde_norway",
  "sloppod-contracts",

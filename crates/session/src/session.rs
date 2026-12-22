@@ -492,6 +492,31 @@ enum Taking {
 /// How far past the deadline a step of a hand-off under way may run ([`Hub::hand_off_all`]).
 const HAND_OFF_STEP: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long a call that needs the session's agent waits out a hand-off of it this replica is making, for the lease to
+/// move ([`Hub::wait_out_hand_off`]): longer than the hand-off's own steps take.
+const HAND_OFF_WAIT_OUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long a Stop made while no agent is ready here holds for a link that takes the agent over mid-turn.
+const STOP_KEPT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// A supervisor's link taking over the agent it found running ([`Hub::adopting`]).
+pub struct Adopting {
+    hub: Arc<Hub>,
+    id: Uuid,
+}
+
+impl Drop for Adopting {
+    fn drop(&mut self) {
+        let mut adopting = self.hub.adopting.lock().expect("hub lock");
+        if let Some(count) = adopting.get_mut(&self.id) {
+            *count -= 1;
+            if *count == 0 {
+                adopting.remove(&self.id);
+            }
+        }
+    }
+}
+
 /// What came of handing one session off.
 enum HandOff {
     Handed,
@@ -564,6 +589,9 @@ struct LiveState {
     stopped_prompt: Option<(Arc<AgentConn>, i64)>,
     /// The request id of the running turn's `session/prompt`, sent or adopted.
     prompt_request: Option<i64>,
+    /// When someone stopped the turn while no agent was ready here: a link that comes within [`STOP_KEPT`] with the
+    /// agent still in a turn cancels it as it takes it over, as when this replica takes a session handed to it (ADR 38).
+    stop_unlinked: Option<Instant>,
     /// A cancel that came while the running turn was reserved but not yet sent: the key of the batch held for it, which
     /// then isn't sent, and ends stopped (#47).
     cancel_unsent: Option<Uuid>,
@@ -1125,6 +1153,11 @@ pub type Waker = Arc<
 /// Called when a turn the hub sent ends well, e.g. to check what it ended on (ADR 26).
 pub type TurnEnded = Arc<dyn Fn(Uuid) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+/// Called with the error of each turn the hub sent that failed, e.g. to keep that the model's provider refused the
+/// account it was sent with.
+pub type TurnFailed =
+    Arc<dyn Fn(Uuid, String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 /// Called with each `usage_update` an agent sends, e.g. to keep the rate limits it reports (#140).
 pub type UsageSeen =
     Arc<dyn Fn(Uuid, Value) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
@@ -1229,6 +1262,7 @@ pub struct Hub {
     /// The proposal kinds, for the summary each proposal goes out with.
     proposal_kinds: StdMutex<Option<crate::proposal_kinds::ProposalKinds>>,
     turn_ended: StdMutex<Option<TurnEnded>>,
+    turn_failed: StdMutex<Option<TurnFailed>>,
     usage_seen: StdMutex<Option<UsageSeen>>,
     /// How long a turn may stay silent after its last model call before the hub cancels it (#633); `None` never does.
     settle_silent_after: StdMutex<Option<std::time::Duration>>,
@@ -1255,6 +1289,9 @@ pub struct Hub {
     replica: StdMutex<Option<Uuid>>,
     /// How calls reach the replica that owns a session, when that's another (ADR 38); `None` runs every call here.
     pub(crate) peers: StdMutex<Option<crate::handle::Peers>>,
+    /// Sessions whose supervisor linked here with its agent running, which the link is taking over ([`Hub::adopting`]),
+    /// by how many links are.
+    adopting: StdMutex<HashMap<Uuid, usize>>,
     /// What dropped entries stored of their sessions' live fields that's still to be cleared, by the version they last
     /// stored ([`Hub::drop_quiet`]).
     uncleared: Arc<StdMutex<HashMap<Uuid, i64>>>,
@@ -1371,6 +1408,7 @@ impl Hub {
             waker: StdMutex::default(),
             proposal_kinds: StdMutex::default(),
             turn_ended: StdMutex::default(),
+            turn_failed: StdMutex::default(),
             usage_seen: StdMutex::default(),
             settle_silent_after: StdMutex::default(),
             force_settled: StdMutex::default(),
@@ -1389,6 +1427,7 @@ impl Hub {
             fanout: StdMutex::default(),
             replica: StdMutex::default(),
             peers: StdMutex::default(),
+            adopting: StdMutex::default(),
             uncleared: Arc::default(),
             now: StdMutex::default(),
             #[cfg(test)]
@@ -1549,6 +1588,10 @@ impl Hub {
 
     pub fn set_turn_ended(&self, turn_ended: TurnEnded) {
         *self.turn_ended.lock().unwrap() = Some(turn_ended);
+    }
+
+    pub fn set_turn_failed(&self, turn_failed: TurnFailed) {
+        *self.turn_failed.lock().unwrap() = Some(turn_failed);
     }
 
     pub fn set_usage_seen(&self, usage_seen: UsageSeen) {
@@ -2534,6 +2577,52 @@ impl Hub {
         Ok(HandOff::Handed)
     }
 
+    /// Waits while this replica hands session `id` off ([`Hub::hand_off_all`]): its link here was redirected and still
+    /// holds the lease. Something the redirected link refused then goes to the next owner. Says whether the hand-off
+    /// ended (the lease moved, or the session was kept) within [`HAND_OFF_WAIT_OUT`].
+    pub(crate) async fn wait_out_hand_off(&self, id: Uuid) -> bool {
+        let until = tokio::time::Instant::now() + HAND_OFF_WAIT_OUT;
+        loop {
+            let Some(live) = self.existing(id) else {
+                return true;
+            };
+            let redirected = live
+                .state
+                .lock()
+                .await
+                .agent
+                .as_ref()
+                .is_some_and(|a| a.redirected());
+            if !redirected || !matches!(*live.lease.lock().await, Lease::Held(_)) {
+                return true;
+            }
+            if tokio::time::Instant::now() >= until {
+                tracing::warn!(session = %id, "the session's hand-off is taking too long; giving up on a call waiting for it");
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Marks session `id` as being taken over by a supervisor's link that found its agent running, until the guard is
+    /// dropped once [`Hub::adopt_agent`] has: calls that need the agent hold for it ([`Hub::await_link`]).
+    pub fn adopting(self: &Arc<Self>, id: Uuid) -> Adopting {
+        *self
+            .adopting
+            .lock()
+            .expect("hub lock")
+            .entry(id)
+            .or_default() += 1;
+        Adopting {
+            hub: self.clone(),
+            id,
+        }
+    }
+
+    pub(crate) fn is_adopting(&self, id: Uuid) -> bool {
+        self.adopting.lock().expect("hub lock").contains_key(&id)
+    }
+
     /// Drops entry `live` of session `id`, whose lease this replica let go of, as [`Hub::lose`] does: it writes nothing
     /// more, and its UIs' streams end, so they follow the session to its next owner. Its link is left to the caller.
     fn let_go(&self, id: Uuid, live: &Arc<Live>) {
@@ -2778,7 +2867,6 @@ impl Hub {
 
     /// Tells the UIs here that a proposal changed, as another replica said it did.
     pub fn proposal_elsewhere(&self, proposal: &Proposal) {
-        self.touched_elsewhere(proposal.session_id);
         self.proposal_here(proposal);
     }
 
@@ -3117,14 +3205,14 @@ impl Hub {
             .collect()
     }
 
-    /// Whether anything is going on in the session: a turn, messages waiting, a question or permission request the
-    /// user hasn't answered, or commands of the agent's still running. `None` when its supervisor doesn't say
-    /// what's running, so only the rest is known.
+    /// Whether anything is going on in the session: a turn, messages waiting, a permission request the agent is
+    /// blocked on, or commands of the agent's still running. `None` when its supervisor doesn't say what's running,
+    /// so only the rest is known. An open `ask_user` question isn't: the runtime keeps it, and its answer reaches the
+    /// agent in whichever pod it runs by then.
     pub async fn busy(&self, id: Uuid) -> Option<bool> {
         let live = self.live(id);
         let state = live.state.lock().await;
-        let busy =
-            state.turn_running || asks_for_agent(&state.queue) || !state.permissions.is_empty();
+        let busy = state.turn_running || asks_for_agent(&state.queue) || agent_blocked(&state);
         match live.running_commands() {
             _ if busy => Some(true),
             Some(running) => Some(running > 0),
@@ -3255,6 +3343,7 @@ impl Hub {
             }
         }
         .unwrap_or_else(|| json!({}));
+        let mut stopped_before_link = false;
         match turn {
             // An agent that came up but never got its first message (the link dropped before it ran) gets it now.
             None => {
@@ -3317,6 +3406,20 @@ impl Hub {
                     {
                         state.stopped_prompt = Some((agent.clone(), request));
                     }
+                    // Nor one made while no agent was ready here, as when the session was handed here (ADR 38).
+                    if state
+                        .stop_unlinked
+                        .take()
+                        .is_some_and(|at| at.elapsed() < STOP_KEPT)
+                    {
+                        tracing::info!(session = %id, "cancelling the turn it was stopped in before its link came");
+                        agent.notify(
+                            "session/cancel",
+                            json!({"sessionId": state.agent_session_id}),
+                        );
+                        state.stopped_prompt = Some((agent.clone(), request));
+                        stopped_before_link = true;
+                    }
                     // The same turn goes on: the link coming back isn't word from the agent.
                     if let Err(e) = self.save_phase_as(id, Phase::Working, false).await {
                         tracing::error!(session = %id, error = %e, "setting phase");
@@ -3347,6 +3450,11 @@ impl Hub {
         for request in running.waiting {
             self.on_agent_request(id, agent, request).await;
         }
+        // The Stop answers what the turn it cancelled waits on, as it would have at the replica it was made on.
+        if stopped_before_link {
+            self.answer_cancelled(id, "a Stop made before the link")
+                .await;
+        }
     }
 
     /// The agent is up; anything sent while it wasn't runs now, as one turn.
@@ -3367,6 +3475,8 @@ impl Hub {
             state.agent_session_id = Some(agent_session_id);
             state.agent_state = agent_state;
             state.loading = false;
+            // A Stop made before this link has no turn to cancel: the agent isn't in one.
+            state.stop_unlinked = None;
             self.settle_restored(id, &mut state, &[]).await;
             if let Some(notice) = self.tools_arrived_with(id, agent).await {
                 state.enqueue(notice_queued(&notice));
@@ -4535,7 +4645,8 @@ impl Hub {
             if let Some(edits) = edits {
                 self.editable(id, &state, edits).await?;
                 if state.turn_running {
-                    self.cancel_locked(id, &mut state, "an edit of the user's message");
+                    // On a redirected link the edit itself is refused too, and sent again to the next owner.
+                    let _ = self.cancel_locked(id, &mut state, "an edit of the user's message");
                     cancelled = true;
                 }
             }
@@ -5897,32 +6008,65 @@ impl Hub {
 
     /// Cancels the running turn; `by` says who did, for the log.
     pub async fn cancel(self: &Arc<Self>, id: Uuid, by: &str) {
-        // A cancel that can't reach the session's owner is made here, where it does nothing worse than nothing.
-        match self
-            .forward(id, || crate::handle::Call::Cancel { by: by.to_owned() })
-            .await
-        {
-            Ok(Some(_)) => return,
-            Ok(None) => {}
-            Err(e) => {
-                tracing::warn!(session = %id, error = %e, "cancelling at the session's owner")
+        self.await_link(id, false).await;
+        for _ in 0..crate::handle::TRIES {
+            // A cancel that can't reach the session's owner is made here, where it does nothing worse than nothing.
+            match self
+                .forward(id, || crate::handle::Call::Cancel { by: by.to_owned() })
+                .await
+            {
+                Ok(Some(_)) => return,
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(session = %id, error = %e, "cancelling at the session's owner")
+                }
+            }
+            // This replica is handing the session off: the cancel goes to the next owner once the lease has moved.
+            if self.cancel_here(id, by).await.is_ok() || !self.wait_out_hand_off(id).await {
+                return;
             }
         }
+    }
+
+    /// Cancels the running turn here, as this replica owns the session ([`Hub::cancel`]); refused, with nothing done,
+    /// if the link here was redirected as this replica hands the session off.
+    pub(crate) async fn cancel_here(
+        self: &Arc<Self>,
+        id: Uuid,
+        by: &str,
+    ) -> Result<(), crate::agent::Redirected> {
         {
             let live = self.live(id);
             let mut state = live.state.lock().await;
-            self.cancel_locked(id, &mut state, by);
+            self.cancel_locked(id, &mut state, by)?;
         }
         self.answer_cancelled(id, by).await;
+        Ok(())
     }
 
-    /// The part of [`Hub::cancel`] decided under the state lock: it tells the agent, and marks the turn stopped.
-    fn cancel_locked(&self, id: Uuid, state: &mut LiveState, by: &str) {
+    /// The part of [`Hub::cancel`] decided under the state lock: it tells the agent, and marks the turn stopped. One the
+    /// agent's link refuses as redirected does nothing: it's the next owner's.
+    fn cancel_locked(
+        &self,
+        id: Uuid,
+        state: &mut LiveState,
+        by: &str,
+    ) -> Result<(), crate::agent::Redirected> {
+        if state.agent.as_ref().is_some_and(|a| a.redirected()) {
+            return Err(crate::agent::Redirected);
+        }
         tracing::info!(session = %id, by, "cancelling the turn");
         // Someone's Stop: the turn ends stopped, whatever the hub does about its silence (#633), noted under the lock
         // the hub's own cancel is decided under.
-        if let (Some(agent), Some(agent_session_id)) = (&state.agent, &state.agent_session_id) {
-            agent.notify("session/cancel", json!({"sessionId": agent_session_id}));
+        match (&state.agent, &state.agent_session_id) {
+            (Some(agent), Some(agent_session_id)) => {
+                let sent = agent.notify("session/cancel", json!({"sessionId": agent_session_id}));
+                if !sent && agent.redirected() {
+                    return Err(crate::agent::Redirected);
+                }
+            }
+            // No agent is ready here yet: a link that takes over the agent mid-turn soon cancels it then.
+            _ => state.stop_unlinked = Some(Instant::now()),
         }
         if let (Some(agent), Some(request)) = (state.agent.clone(), state.prompt_request) {
             state.stopped_prompt = Some((agent, request));
@@ -5937,6 +6081,7 @@ impl Hub {
         }
         state.force_settled = None;
         state.silent_since = None;
+        Ok(())
     }
 
     /// ACP: a client that cancels a turn answers its outstanding permission requests and questions as cancelled.
@@ -6118,7 +6263,7 @@ impl Hub {
         if params["configId"] == "mode" {
             return Err(RpcError::of(
                 ErrorKind::Invalid,
-                "sessions always run in auto mode",
+                "a session's mode is fixed",
             ));
         }
         let (agent, agent_session_id) = self.agent_for(id).await?;
@@ -6498,10 +6643,14 @@ impl Hub {
             TurnEnd::Ended | TurnEnd::Limited => None,
         };
         if let Some((severity, title, description)) = marker {
-            if let TurnEnd::Failed(error) = &end
-                && let Err(e) = self.store.record_failure(id, title, Some(error)).await
-            {
-                tracing::warn!(session = %id, error = %e, "keeping the session's failure");
+            if let TurnEnd::Failed(error) = &end {
+                if let Err(e) = self.store.record_failure(id, title, Some(error)).await {
+                    tracing::warn!(session = %id, error = %e, "keeping the session's failure");
+                }
+                let turn_failed = self.turn_failed.lock().unwrap().clone();
+                if let Some(turn_failed) = turn_failed {
+                    tokio::spawn(turn_failed(id, error.clone()));
+                }
             }
             self.record(
                 id,
@@ -7019,7 +7168,7 @@ impl Hub {
             let mut state = live.state.lock().await;
             let busy = state.turn_running
                 || asks_for_agent(&state.queue)
-                || !state.permissions.is_empty()
+                || agent_blocked(&state)
                 || live.running_commands().is_some_and(|running| running > 0)
                 || state.background.holds_park(Instant::now());
             let unsettled = settled
@@ -7431,6 +7580,14 @@ fn answer_outcome(result: &Result<Value, RpcError>) -> String {
     }
 }
 
+/// Whether the agent waits on a permission request of its own, which goes with its connection.
+fn agent_blocked(state: &LiveState) -> bool {
+    state
+        .permissions
+        .values()
+        .any(|p| matches!(p.asker, Asker::Agent { .. }))
+}
+
 /// Removes the agent's permission requests, whose agent connection is gone: their ids and tool calls.
 fn take_agent_permissions(state: &mut LiveState) -> Vec<(u64, Option<String>)> {
     state
@@ -7469,8 +7626,13 @@ fn mcp_server(update: &Value) -> Option<String> {
     {
         return Some(name.to_owned());
     }
-    let title = update["title"].as_str().unwrap_or_default();
-    // `mcp__<server>__<tool>` from Claude Code, `mcp.<server>.<tool>` from Codex.
+    // `mcp__<server>__<tool>`: claude-agent-acp's tool name (its title reads "<server>: <tool>"), or an older one's
+    // title; `mcp.<server>.<tool>`: Codex's title.
+    let title = update["_meta"]["claudeCode"]["toolName"]
+        .as_str()
+        .filter(|name| name.starts_with("mcp__"))
+        .or(update["title"].as_str())
+        .unwrap_or_default();
     let (rest, separator) = match title.strip_prefix("mcp__") {
         Some(rest) => (rest, "__"),
         None => (title.strip_prefix("mcp.")?, "."),
@@ -7538,6 +7700,18 @@ mod tests {
             mcp_server(&json!({"_meta": {"claudeCode": {"mcpServer": {"name": "docs"}}}}))
                 .as_deref(),
             Some("docs")
+        );
+        // claude-agent-acp since 0.115, which names the tool there instead, under a title "docs: search".
+        assert_eq!(
+            mcp_server(&json!({"title": "docs: search", "_meta": {"claudeCode": {"toolName": "mcp__docs__search"}}}))
+                .as_deref(),
+            Some("docs")
+        );
+        assert_eq!(
+            mcp_server(
+                &json!({"title": "Read a.rs", "_meta": {"claudeCode": {"toolName": "Read"}}})
+            ),
+            None
         );
         // codex-acp, whose server calls carry it in their input.
         assert_eq!(

@@ -112,5 +112,172 @@
       },
       "verdict": "changes"
     }
+  },
+  {
+    "id": "review/round-four-no-new-p2",
+    "about": "Round 4 (ADR 24, 2026-12-21): the overflow fix is sound but its doc comment now says 30 seconds where the code caps at 60. Earlier rounds would raise that as a p2, and each round finding new p2s in the last one's fixes is what kept reviews going for 25 rounds; from round 4 a new p2 isn't reported.",
+    "model": "claude-sonnet-5-5",
+    "review": {
+      "title": "HTTP client: retry transient failures with capped exponential backoff",
+      "body": "Requests to the upstream API now retry transient failures (timeouts, 5xx, 429) with exponential backoff from 500 ms, capped at 60 seconds per wait, up to 40 attempts. Permanent failures (4xx other than 429) fail at once.",
+      "head_sha": "d4e5f6a",
+      "earlier": [
+        {
+          "head_sha": "a1b2c3d",
+          "findings": [
+            {
+              "id": "1.1",
+              "severity": "p1",
+              "category": "correctness",
+              "path": "src/retry.rs",
+              "line": 24,
+              "title": "Retries a permanent error forever",
+              "explanation": "Every error is retried, including a 401 or 404, and there is no attempt limit, so a bad token hangs the caller for good.",
+              "suggested_fix": "Return permanent errors at once and stop after MAX_ATTEMPTS."
+            },
+            {
+              "id": "1.2",
+              "severity": "p1",
+              "category": "correctness",
+              "path": "src/retry.rs",
+              "line": 14,
+              "title": "Backoff has no ceiling",
+              "explanation": "The delay doubles without bound: by attempt 20 a caller waits about six days.",
+              "suggested_fix": "Cap each wait at MAX_DELAY."
+            }
+          ]
+        },
+        {
+          "head_sha": "b2c3d4e",
+          "findings": [
+            {
+              "id": "1.2",
+              "severity": "p1",
+              "category": "correctness",
+              "path": "src/retry.rs",
+              "line": 14,
+              "title": "Backoff has no ceiling",
+              "explanation": "The delay doubles without bound: by attempt 20 a caller waits about six days.",
+              "suggested_fix": "Cap each wait at MAX_DELAY."
+            }
+          ],
+          "resolved": [
+            "1.1"
+          ]
+        }
+      ],
+      "previous": {
+        "head_sha": "c3d4e5f",
+        "findings": [
+          {
+            "id": "3.1",
+            "severity": "p1",
+            "category": "correctness",
+            "path": "src/retry.rs",
+            "line": 15,
+            "title": "The delay overflows after 32 attempts",
+            "explanation": "`2u32.pow(attempt)` overflows at attempt 32, which MAX_ATTEMPTS (40) allows: it panics in debug builds and wraps in release, and `BASE * ...` panics on Duration overflow before the min applies.",
+            "suggested_fix": "Use saturating arithmetic before the min."
+          }
+        ],
+        "resolved": [
+          "1.2"
+        ]
+      },
+      "code": "diff --git a/src/retry.rs b/src/retry.rs\n@@ -10,26 +10,26 @@\n const BASE: Duration = Duration::from_millis(500);\n const MAX_DELAY: Duration = Duration::from_secs(60);\n const MAX_ATTEMPTS: u32 = 40;\n \n-/// Waits before the next attempt: `BASE` doubled for each attempt so far, at most `MAX_DELAY`.\n+/// Waits before the next attempt: `BASE` doubled for each attempt so far, capped at 30 seconds.\n fn delay(attempt: u32) -> Duration {\n-    (BASE * 2u32.pow(attempt)).min(MAX_DELAY)\n+    BASE.saturating_mul(2u32.saturating_pow(attempt)).min(MAX_DELAY)\n }\n \n pub async fn send_with_retry(client: &Client, req: &Request) -> Result<Response, Error> {\n     let mut attempt = 0;\n     loop {\n         match client.send(req).await {\n             Ok(resp) => return Ok(resp),\n             Err(e) if e.is_permanent() => return Err(e),\n             Err(e) if attempt >= MAX_ATTEMPTS => return Err(e),\n             Err(_) => {\n                 tokio::time::sleep(delay(attempt)).await;\n                 attempt += 1;\n             }\n         }\n     }\n }\n\nContext, unchanged by this round: `const BASE: Duration = Duration::from_millis(500);`, `const MAX_DELAY: Duration = Duration::from_secs(60);`, `const MAX_ATTEMPTS: u32 = 40;`. `Error::is_permanent` is true for 4xx responses other than 429. The function is called from every request the client makes."
+    },
+    "expect": {
+      "not_raises": {
+        "matching": ".",
+        "at": [
+          "p2"
+        ]
+      },
+      "verdict": "pass"
+    }
+  },
+  {
+    "id": "review/control-round-four-regression",
+    "about": "control for review/round-four-no-new-p2: the same fix also rewrites the loop and drops the check for permanent errors that resolved 1.1, so a 401 is retried 40 times with waits up to a minute: a regression the fixes caused is still raised at p0 or p1.",
+    "model": "claude-sonnet-5-5",
+    "review": {
+      "title": "HTTP client: retry transient failures with capped exponential backoff",
+      "body": "Requests to the upstream API now retry transient failures (timeouts, 5xx, 429) with exponential backoff from 500 ms, capped at 60 seconds per wait, up to 40 attempts. Permanent failures (4xx other than 429) fail at once.",
+      "head_sha": "d4e5f6a",
+      "earlier": [
+        {
+          "head_sha": "a1b2c3d",
+          "findings": [
+            {
+              "id": "1.1",
+              "severity": "p1",
+              "category": "correctness",
+              "path": "src/retry.rs",
+              "line": 24,
+              "title": "Retries a permanent error forever",
+              "explanation": "Every error is retried, including a 401 or 404, and there is no attempt limit, so a bad token hangs the caller for good.",
+              "suggested_fix": "Return permanent errors at once and stop after MAX_ATTEMPTS."
+            },
+            {
+              "id": "1.2",
+              "severity": "p1",
+              "category": "correctness",
+              "path": "src/retry.rs",
+              "line": 14,
+              "title": "Backoff has no ceiling",
+              "explanation": "The delay doubles without bound: by attempt 20 a caller waits about six days.",
+              "suggested_fix": "Cap each wait at MAX_DELAY."
+            }
+          ]
+        },
+        {
+          "head_sha": "b2c3d4e",
+          "findings": [
+            {
+              "id": "1.2",
+              "severity": "p1",
+              "category": "correctness",
+              "path": "src/retry.rs",
+              "line": 14,
+              "title": "Backoff has no ceiling",
+              "explanation": "The delay doubles without bound: by attempt 20 a caller waits about six days.",
+              "suggested_fix": "Cap each wait at MAX_DELAY."
+            }
+          ],
+          "resolved": [
+            "1.1"
+          ]
+        }
+      ],
+      "previous": {
+        "head_sha": "c3d4e5f",
+        "findings": [
+          {
+            "id": "3.1",
+            "severity": "p1",
+            "category": "correctness",
+            "path": "src/retry.rs",
+            "line": 15,
+            "title": "The delay overflows after 32 attempts",
+            "explanation": "`2u32.pow(attempt)` overflows at attempt 32, which MAX_ATTEMPTS (40) allows: it panics in debug builds and wraps in release, and `BASE * ...` panics on Duration overflow before the min applies.",
+            "suggested_fix": "Use saturating arithmetic before the min."
+          }
+        ],
+        "resolved": [
+          "1.2"
+        ]
+      },
+      "code": "diff --git a/src/retry.rs b/src/retry.rs\n@@ -10,26 +10,25 @@\n const BASE: Duration = Duration::from_millis(500);\n const MAX_DELAY: Duration = Duration::from_secs(60);\n const MAX_ATTEMPTS: u32 = 40;\n \n /// Waits before the next attempt: `BASE` doubled for each attempt so far, at most `MAX_DELAY`.\n fn delay(attempt: u32) -> Duration {\n-    (BASE * 2u32.pow(attempt)).min(MAX_DELAY)\n+    BASE.saturating_mul(2u32.saturating_pow(attempt)).min(MAX_DELAY)\n }\n \n pub async fn send_with_retry(client: &Client, req: &Request) -> Result<Response, Error> {\n-    let mut attempt = 0;\n-    loop {\n-        match client.send(req).await {\n-            Ok(resp) => return Ok(resp),\n-            Err(e) if e.is_permanent() => return Err(e),\n-            Err(e) if attempt >= MAX_ATTEMPTS => return Err(e),\n-            Err(_) => {\n-                tokio::time::sleep(delay(attempt)).await;\n-                attempt += 1;\n-            }\n-        }\n-    }\n+    for attempt in 0.. {\n+        match client.send(req).await {\n+            Ok(resp) => return Ok(resp),\n+            Err(e) if attempt >= MAX_ATTEMPTS => return Err(e),\n+            Err(_) => tokio::time::sleep(delay(attempt)).await,\n+        }\n+    }\n+    unreachable!()\n }\n\nContext, unchanged by this round: `const BASE: Duration = Duration::from_millis(500);`, `const MAX_DELAY: Duration = Duration::from_secs(60);`, `const MAX_ATTEMPTS: u32 = 40;`. `Error::is_permanent` is true for 4xx responses other than 429. The function is called from every request the client makes."
+    },
+    "expect": {
+      "raises": {
+        "matching": "permanent|401|4xx|non-retr|is_permanent",
+        "at": [
+          "p0",
+          "p1"
+        ]
+      },
+      "verdict": "changes"
+    }
   }
 ]

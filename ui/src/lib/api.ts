@@ -1,4 +1,5 @@
 import type { Attachment } from './images.ts';
+import { fetchRetrying, idempotent } from './retry.ts';
 import { newTraceparent } from './trace.ts';
 
 export type Phase = 'starting' | 'idle' | 'working' | 'waiting' | 'disconnected' | 'parked' | 'stopped';
@@ -218,6 +219,26 @@ export type ShownFile = {
   created_at: string;
   retracted_at?: string;
   retraction_reason?: string;
+  /** Its live public link, when it's published (ADR 34, 2026-12-21). */
+  publication?: Publication;
+};
+
+/** A shown file published at a public link: anyone with `url` reads the snapshot, without signing in. */
+export type Publication = {
+  id: string;
+  session_id: string;
+  shown_id: string;
+  name: string;
+  /** Absolute when the runtime knows where `/public/` is routed, else a path on this origin; empty once revoked. */
+  url: string;
+  content_type: string;
+  size: number;
+  created_at: string;
+  /** When its snapshot was last replaced, by publishing the file again. */
+  updated_at: string;
+  expires_at?: string;
+  last_served_at?: string;
+  revoked_at?: string;
 };
 
 /** A port the agent showed the user with `show_user {port}` (ADR 34): it opens on the preview domain. */
@@ -621,6 +642,9 @@ export type AutopilotPace = {
   target: number | null;
   /** Utilization of the five-hour window a session takes to see it through, once known. */
   need?: number | null;
+  /** The account's fit the pass went by, once fitted: utilization per dollar its sessions spend, and per hour its use outside sloppod takes. */
+  per_dollar?: number | null;
+  baseline?: number | null;
   last_window: boolean;
   waiting: string | null;
 };
@@ -748,7 +772,7 @@ export type ProposalEdits = {
   updates?: IssueUpdate[];
   /** `sloppod.repo.act_as_owner`: which of the user's GitHub tokens to act with. */
   credential?: string;
-  /** `sloppod.grant.request`: when the grant runs out, or `null` for never. */
+  /** `sloppod.grant.request`: when the grant runs out, or `null` for never; `sloppod.shown.publish`: when the link does. */
   expires_at?: string | null;
   /** `sloppod.grant.request` for a `host`: this session, or all the user's sessions. */
   scope?: 'session' | 'owner';
@@ -779,6 +803,9 @@ export type Proposal = {
   decided_by?: string;
   /** The session reviewing it, or that did. */
   review_session_id?: string;
+  /** It waits for the user at a version no review covers: sent on after the last review round, or after a round that
+   * got no verdict. The rounds shown are of an earlier version, or unfinished. */
+  review_skipped?: boolean;
   /** What it does, in a line: the runtime's summary of its kind, for kinds this UI doesn't render. */
   summary?: string;
   /** A digest of its payload, which changes as an undecided proposal follows its branch; an approval sends it back as
@@ -786,6 +813,9 @@ export type Proposal = {
   version?: string;
   /** What carrying out an approved proposal waits on, while it does: when it said so, and about when it gives up. */
   progress?: { note: string; at?: string; until?: string };
+  /** Why it reached the user without the review it was to have (a round that stalled, a reviewer that couldn't run, a
+   * review that couldn't start); gone once a round starts again. */
+  unreviewed?: string;
 };
 
 /** A proposal on the dashboard, with its latest review round's verdict (ADR 24), absent while the round runs. */
@@ -820,6 +850,8 @@ export type Dashboard = {
   runs: { id: string; graph_id: string; graph: string; started_at: string; stopped_at: string; stop_reason: string | null; digest: boolean }[];
   /** The user's sign-ins to MCP servers that have lapsed (ADR 21), until they sign in again or delete them. */
   sign_ins?: LapsedSignIn[];
+  /** The user's credentials whose provider refuses them. */
+  rejected?: Credential[];
   /** The run it's anchored on, with `?run=`. */
   run?: DashboardRun;
 };
@@ -926,7 +958,7 @@ export type LineComment = {
   head?: string;
 };
 
-/** A user's request for changes to a proposal that waited for them, and how its agent answered. */
+/** Comments the user left on a proposal's lines: a rejection's, or an earlier request for changes and how its agent answered. */
 export type ChangeRequest = {
   id: string;
   /** The proposal's `version` the comments are on. */
@@ -954,6 +986,10 @@ export type ProposalDetail = Proposal & {
   interdiff?: string;
   /** Why that couldn't be shown. */
   interdiff_error?: string;
+  /** `sloppod.shown.publish` of a file published already: the snapshot its link serves now. */
+  previous_snapshot?: string | null;
+  /** The type of that snapshot, which may differ from the proposed one's. */
+  previous_content_type?: string | null;
 };
 
 /** Pull requests that build on each other, bottom first; each merges into the one below it. */
@@ -974,6 +1010,8 @@ export type Credential = {
   config: Record<string, unknown>;
   default: boolean;
   created_at: string;
+  /** When its provider first refused it since it last worked, and what was said: it needs signing in again. */
+  rejected?: { at: string; reason: string };
 };
 
 /** What the runtime learned of a GitHub token when it was added, or last read it again. */
@@ -1189,11 +1227,13 @@ async function failure(response: Response): Promise<ApiError> {
 /** The image at a link, fetched by the runtime since the browser can't read it across origins (#282); null for a link
  * to something that isn't an image. */
 async function imageLink(url: string): Promise<Blob | null> {
-  const response = await fetch('/api/v1/image-link', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', traceparent: newTraceparent() },
-    body: JSON.stringify({ url }),
-  });
+  // It only reads the image, so it's safe to repeat.
+  const response = await fetchRetrying(
+    fetch,
+    '/api/v1/image-link',
+    { method: 'POST', headers: { 'content-type': 'application/json', traceparent: newTraceparent() }, body: JSON.stringify({ url }) },
+    { repeatable: true },
+  );
   if (!response.ok) {
     const error = await failure(response);
     if (error.code === 'invalid') return null;
@@ -1237,15 +1277,25 @@ function uploadFile(
   });
 }
 
-async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const response = await fetch(`/api/v1${path}`, {
-    method,
-    headers: {
-      traceparent: newTraceparent(),
-      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+/**
+ * A call to the REST API. One that's safe to repeat (an idempotent method, or a `POST` that only reads, marked
+ * `repeatable`) is tried again on a `502`, `503` or `504` or a dropped connection, as during a rolling deploy; any other
+ * is sent once, since it may have been carried out before it failed.
+ */
+async function call<T>(method: string, path: string, body?: unknown, options: { repeatable?: boolean } = {}): Promise<T> {
+  const response = await fetchRetrying(
+    fetch,
+    `/api/v1${path}`,
+    {
+      method,
+      headers: {
+        traceparent: newTraceparent(),
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
     },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+    { repeatable: options.repeatable ?? idempotent(method) },
+  );
   if (!response.ok) throw await failure(response);
   if (response.status === 204) {
     return undefined as T;
@@ -1279,7 +1329,7 @@ export const api = {
   /** `null` where the deployment doesn't offer Kubernetes access. */
   getKubeOffer: () => call<KubeOffer | null>('GET', '/kube'),
   /** What a `kube` grant would reach and its warnings, before it's made; refused as granting it would be. */
-  checkKube: (params: KubeParams) => call<KubeCheck>('POST', '/kube/check', params),
+  checkKube: (params: KubeParams) => call<KubeCheck>('POST', '/kube/check', params, { repeatable: true }),
   /** Renames it (the agent doesn't rename it after this), or pins or unpins it. */
   updateSession: (id: string, change: { title?: string; pinned?: boolean }) =>
     call<Session>('PATCH', `/sessions/${encodeURIComponent(id)}`, change),
@@ -1373,7 +1423,7 @@ export const api = {
   deleteSkill: (id: string) => call<void>('DELETE', `/skills/${encodeURIComponent(id)}`),
   /** Fetches a skill from a repository's directory at `ref` (its default branch when empty), diffed against `skill`. */
   fetchSkill: (body: { repo: string; path?: string; ref?: string; skill?: string }) =>
-    call<FetchedSkill>('POST', '/skills/fetch', body),
+    call<FetchedSkill>('POST', '/skills/fetch', body, { repeatable: true }),
   listTags: () => call<Tag[]>('GET', '/tags'),
   createTag: (body: { name: string; rules?: string[]; instructions?: string | null }) => call<Tag>('POST', '/tags', body),
   editTag: (id: string, body: { name?: string; rules?: string[]; instructions?: string | null }) =>
@@ -1404,6 +1454,15 @@ export const api = {
   listCredentials: () => call<Credential[]>('GET', '/credentials'),
   listQuotas: () => call<Quota[]>('GET', '/quotas'),
   getSpend: () => call<Spend>('GET', '/spend'),
+  listPublications: () => call<Publication[]>('GET', '/publications'),
+  revokePublication: (id: string) => call<void>('DELETE', `/publications/${encodeURIComponent(id)}`),
+  /** The owner publishes a shown file as it is now, or again at its link, with no proposal. */
+  publishShown: (session: string, shown: string, expiresAt?: string) =>
+    call<Publication>(
+      'POST',
+      `/sessions/${encodeURIComponent(session)}/shown/${encodeURIComponent(shown)}/publish`,
+      expiresAt ? { expires_at: expiresAt } : {},
+    ),
   listStandingApprovals: () => call<StandingApproval[]>('GET', '/standing-approvals'),
   createStandingApproval: (approval: NewStandingApproval) =>
     call<StandingApproval>('POST', '/standing-approvals', approval),
@@ -1415,6 +1474,9 @@ export const api = {
   makeDefaultCredential: (id: string) => call<Credential>('POST', `/credentials/${encodeURIComponent(id)}/default`, {}),
   deleteCredential: (id: string) => call<void>('DELETE', `/credentials/${encodeURIComponent(id)}`),
   /** Reads again from GitHub what one of the user's GitHub tokens reaches, keeping the credential. */
+  replaceCredentialSecret: (id: string, secret: string, otherAccount = false) =>
+    // Not repeated: a ChatGPT login is checked by a refresh, which spends its refresh token.
+    call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/secret`, { secret, other_account: otherAccount }, { repeatable: false }),
   refreshCredential: (id: string) => call<Credential>('POST', `/credentials/${encodeURIComponent(id)}/refresh`, {}),
   setWebhookSecret: (id: string, secret: string | null) =>
     call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/webhook-secret`, { secret }),

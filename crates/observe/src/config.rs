@@ -128,6 +128,11 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_TOOL_STORE_CACHE_CLAIM")]
     pub tool_store_cache_claim: Option<String>,
 
+    /// Where the runtime has the tool store mounted read-only, to answer for tools the store serves as they are without
+    /// starting the installer (ADR 12). Without it, every request with a tool for the store starts the installer.
+    #[arg(long, env = "SLOPPOD_TOOL_STORE_DIR")]
+    pub tool_store_dir: Option<std::path::PathBuf>,
+
     /// How full a session's workspace volume may get before the runtime grows it, as a fraction (#479).
     #[arg(
         long,
@@ -205,6 +210,23 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_PUBLIC_URL", value_parser = public_url)]
     pub public_url: Option<String>,
 
+    /// Where published files' public links point (ADR 34, 2026-12-21), `https`, when `/public/` is routed on another
+    /// host than `SLOPPOD_PUBLIC_URL`'s, e.g. on an external gateway. Unset, links are on `SLOPPOD_PUBLIC_URL`, or
+    /// without either, on the UI's own origin, which the UI fills in. On a host of its own, published pages run their
+    /// own inline scripts there (ADR 34, 2026-12-22).
+    #[arg(long, env = "SLOPPOD_PUBLISH_URL", value_parser = public_url)]
+    pub publish_url: Option<String>,
+
+    /// The most an owner's published files' snapshots may hold together, a Kubernetes quantity like `500Mi`: a proposal
+    /// to publish above it is refused.
+    #[arg(
+        long,
+        env = "SLOPPOD_PUBLISH_QUOTA",
+        default_value = "500Mi",
+        value_parser = quantity
+    )]
+    pub publish_quota: u64,
+
     /// What an authorization server's consent screen calls sloppod: the client ID metadata document's `client_name`.
     #[arg(long, env = "SLOPPOD_OAUTH_CLIENT_NAME", default_value = "sloppod")]
     pub oauth_client_name: String,
@@ -270,6 +292,10 @@ pub struct Config {
 
     #[arg(long, env = "SLOPPOD_SESSION_MEMORY", default_value = "4Gi")]
     pub session_memory: Option<String>,
+
+    /// The memory of an owner's utility session pod (ADR 26), which only runs one-shot `claude -p` judgements.
+    #[arg(long, env = "SLOPPOD_UTILITY_MEMORY", default_value = "1Gi")]
+    pub utility_memory: Option<String>,
 
     /// The PriorityClass every session pod runs at. It has to exist already.
     #[arg(long, env = "SLOPPOD_SESSION_PRIORITY_CLASS")]
