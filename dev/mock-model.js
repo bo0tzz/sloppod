@@ -207,7 +207,7 @@ function github(method, path, accept, authorization) {
   // only for the run's own token (`e2e-token` in dev/e2e.sh): a real token of the user's that the runtime refreshes
   // here while the run points it at this mock gets an error, which leaves what the runtime keeps of it as it was.
   if (method === "GET" && (route === "/user" || route === "/user/repos")) {
-    if ((authorization || "").replace(/^(Bearer|token) /i, "") !== E2E_USER_TOKEN) return { status: 503 };
+    if ((authorization || "").replace(/^(Bearer|token) /i, "") !== E2E_USER_TOKEN) return { httpStatus: 503 };
     if (route === "/user") return { login: "e2e" };
     return [{ full_name: GITHUB_REPO, private: true, permissions: { push: true } }];
   }
@@ -364,8 +364,8 @@ http
       }
       if (path.startsWith("/github/")) {
         const found = github(req.method, path, req.headers.accept || "", req.headers.authorization);
-        if (found?.status !== undefined) {
-          res.writeHead(found.status, { "content-type": "application/json" });
+        if (found?.httpStatus !== undefined) {
+          res.writeHead(found.httpStatus, { "content-type": "application/json" });
           return res.end(JSON.stringify({ message: "not the e2e token" }));
         }
         if (found?.diff !== undefined) {
