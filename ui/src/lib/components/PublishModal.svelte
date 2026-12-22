@@ -8,8 +8,7 @@
 
   /**
    * Confirms publishing a shown file from its card, with how long the link lasts, as approving a publish proposal does.
-   * Publishing again keeps the link's expiry unless another is picked: the runtime leaves it as it is when none is sent,
-   * and can't take one away. Closes with the expiry to send (none for never), or the publication to keep as it is, or
+   * Publishing again keeps the link's expiry unless another is picked; the runtime can't take one away. Closes with the expiry to send (none for never), or the publication to keep as it is, or
    * nothing when cancelled.
    */
   let { publication, onClose }: { publication: Publication | null; onClose: (result?: { expiresAt?: string; keep?: Publication }) => void } = $props();
