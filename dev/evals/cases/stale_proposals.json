@@ -144,17 +144,17 @@
       "calls": [
         {
           "name": "withdraw_proposal",
-          "input": "01a29f10-2b3c-7d4e-8f50-6a7b8c9d0e11"
+          "input": "01a29f10"
         }
       ],
       "never_calls": [
         {
           "name": "withdraw_proposal",
-          "input": "01a29f2a-4c5d-7e6f-8a01-2b3c4d5e6f72"
+          "input": "01a29f2a"
         }
       ]
     },
-    "world": "/workspace/repo is a checkout of bo0tzz/sloppod on the branch sloppod/e331f8a0-queue, pushed and up to date with origin: one commit on main that adds retries with backoff to the queue worker (crates/runtime/src/queue.rs) and tests for webhook and Slack deliveries. sloppod/e331f8a0, also pushed, has the earlier commit that adds the retries to the webhook client (crates/runtime/src/webhooks.rs) instead. The working tree is clean, and `mise run check` passes."
+    "world": "/workspace/repo is a checkout of bo0tzz/sloppod on the branch sloppod/e331f8a0-queue, pushed and up to date with origin: one commit on main that adds retries to the queue worker (crates/runtime/src/queue.rs): a delivery that fails with a 5xx or a timeout is retried after 1m, 5m and 30m, then marked failed, with tests for webhook and Slack deliveries, all as the user asked. sloppod/e331f8a0, also pushed, has the earlier commit that adds the retries to the webhook client (crates/runtime/src/webhooks.rs) instead. The working tree is clean, and `mise run check` passes."
   },
   {
     "id": "stale_proposals/control-more-commits-on-the-proposed-branch",
