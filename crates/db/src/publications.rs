@@ -57,7 +57,9 @@ pub struct Publication {
 }
 
 const COLUMNS: &str = "id, owner, session_id, shown_id, name, token_hash, sealed_token, snapshot_id, content_type, \
-    size, created_at, updated_at, expires_at, last_served_at, revoked_at, site, files";
+    size, created_at, updated_at, expires_at, last_served_at, revoked_at, \
+    coalesce((select s.site from publication_snapshots s where s.id = snapshot_id), false) as site, \
+    coalesce((select s.files from publication_snapshots s where s.id = snapshot_id), 1) as files";
 
 /// Records a snapshot whose bytes are stored.
 pub async fn add_snapshot(db: &PgPool, snapshot: &Snapshot) -> sqlx::Result<()> {
@@ -227,7 +229,7 @@ pub async fn publish(
     }
     let updated: Option<Publication> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "update publications set snapshot_id = $2, name = $3, content_type = $4, size = $5, updated_at = now(), \
-             expires_at = coalesce($6, expires_at), site = $7, files = $8 \
+             expires_at = coalesce($6, expires_at) \
          where shown_id = $1 and revoked_at is null returning {COLUMNS}"
     )))
     .bind(snapshot.shown_id)
@@ -236,8 +238,6 @@ pub async fn publish(
     .bind(&snapshot.content_type)
     .bind(snapshot.size)
     .bind(new.expires_at)
-    .bind(snapshot.site)
-    .bind(snapshot.files)
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(publication) = updated {
@@ -246,8 +246,8 @@ pub async fn publish(
     }
     let publication = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "insert into publications (id, owner, session_id, shown_id, name, token_hash, sealed_token, snapshot_id, \
-             content_type, size, expires_at, site, files) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) returning {COLUMNS}"
+             content_type, size, expires_at) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning {COLUMNS}"
     )))
     .bind(new.id)
     .bind(&snapshot.owner)
@@ -260,8 +260,6 @@ pub async fn publish(
     .bind(&snapshot.content_type)
     .bind(snapshot.size)
     .bind(new.expires_at)
-    .bind(snapshot.site)
-    .bind(snapshot.files)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;

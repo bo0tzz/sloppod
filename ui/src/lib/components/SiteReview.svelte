@@ -2,12 +2,13 @@
   import { Text } from '@immich/ui';
   import { api } from '#lib/api.ts';
   import { bytes } from '#lib/format.ts';
-  import { reviewPath, snapshotUrl } from '#lib/shown.ts';
+  import { reviewPath, snapshotFileUrl, snapshotUrl } from '#lib/shown.ts';
 
   /**
    * A site's snapshot under review (ADR 34, 2026-12-22): its entry page framed on the session's files host, away from
    * the UI's origin, with its assets, and every file it holds listed, each opening in the frame. Without a preview
-   * domain, only the entry page is framed, from the owner's snapshot route, where its assets don't load.
+   * domain, only the entry page is framed, from the owner's snapshot route, where its assets don't load. Each file can be
+   * downloaded too, as the frozen bytes it would publish: one that doesn't render opens nowhere else.
    */
   let {
     sessionId,
@@ -98,6 +99,12 @@
               <span class="min-w-0 grow truncate font-mono">{file.path}</span>
             {/if}
             <span class="text-muted">{bytes(file.size)}</span>
+            <a
+              href={snapshotFileUrl(snapshot, file.path)}
+              download={file.path.split('/').pop()}
+              class="text-primary"
+              data-testid="proposal-publish-file-download">Download</a
+            >
           </li>
         {/each}
       </ul>

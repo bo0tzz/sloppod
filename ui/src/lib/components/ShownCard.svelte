@@ -160,16 +160,19 @@
           {copied ? 'Copied' : 'Copy public link'}
         </button>
       {/if}
-      <button
-        type="button"
-        class="text-primary flex items-center gap-1 text-sm"
-        onclick={publish}
-        disabled={publishing}
-        data-testid="shown-publish"
-      >
-        {#if !publication}<Icon icon={mdiEarth} size="1.1em" aria-hidden />{/if}
-        {publication ? 'Publish again' : 'Publish'}
-      </button>
+      <!-- A site is published again only through a proposal, where every file it would serve is reviewed. -->
+      {#if !publication?.site}
+        <button
+          type="button"
+          class="text-primary flex items-center gap-1 text-sm"
+          onclick={publish}
+          disabled={publishing}
+          data-testid="shown-publish"
+        >
+          {#if !publication}<Icon icon={mdiEarth} size="1.1em" aria-hidden />{/if}
+          {publication ? 'Publish again' : 'Publish'}
+        </button>
+      {/if}
     </div>
     {#if publishError}
       <p class="text-danger text-sm" data-testid="shown-publish-error">{publishError}</p>

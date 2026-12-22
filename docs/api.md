@@ -83,6 +83,7 @@ POST   /api/v1/sessions/{id}/shown/{shown}/publish {expires_at?} -> Publication 
 GET    /api/v1/publications -> Publication[]  the owner's published files; see Published files
 DELETE /api/v1/publications/{id} -> 204  revokes a public link; see Published files
 GET    /api/v1/publications/snapshots/{id} -> the snapshot's bytes  a publish proposal's snapshot, for its owner; see Published files
+GET    /api/v1/publications/snapshots/{id}/files/{*path} -> the file's bytes  one of a publish proposal's snapshot's files, for its owner, as an attachment; see Published files
 POST   /api/v1/sessions/{id}/highlights/{highlight}/seen -> Highlight  the user marks it seen; that's all it does: no turn starts and the agent isn't told. Marking one seen again changes nothing
 POST   /api/v1/sessions/{id}/highlights/{highlight}/snooze -> Highlight  body: {until: string}; the user puts it off until then (#467), an RFC 3339 time: it stops counting in `waiting.highlights` until then, and the runtime brings it back at that time itself (below). 400 for a time that isn't one, 404 when it isn't the session's open highlight, or the agent has taken it back
 GET    /api/v1/sessions/{id}/waits -> Wait[]  the session's open waits (#72), the soonest timer first (see "Waits" below)
@@ -2033,8 +2034,9 @@ The hourly `shown_copies` job also revokes expired publications and deletes the 
 ```
 GET    /api/v1/publications -> Publication[]  the owner's publications, live ones first, newest first
 DELETE /api/v1/publications/{id} -> 204  revokes it for good and deletes its snapshot
-POST   /api/v1/sessions/{id}/shown/{shown}/publish {expires_at?, site?} -> Publication  the owner publishes a shown file (or its site) as it is now, with no proposal
+POST   /api/v1/sessions/{id}/shown/{shown}/publish {expires_at?} -> Publication  the owner publishes a shown file as it is now, with no proposal; 400 when it's published as a site
 GET    /api/v1/publications/snapshots/{id} -> the entry page's bytes  for its owner, to review a proposal
+GET    /api/v1/publications/snapshots/{id}/files/{*path} -> the file's bytes  for its owner, as an attachment
 GET    /public/{token}/{*path} -> the file's bytes  without a user; HEAD too
 GET    /public/{token}/ -> the index.html  a site's, without a user; HEAD too
 ```
@@ -2046,6 +2048,7 @@ Publication: {id, session_id, shown_id, name: string, url: string, content_type:
 
 `ShownFile` has `publication`, its live `Publication`, when it has one.
 Publishing a file that has a live link, by proposal or directly, keeps the link and replaces the snapshot behind it (`updated_at`), deleting the old one.
+`site` and `files` come from the snapshot the link serves.
 After a revocation, or once the link has expired (even before the hourly job revokes it), publishing makes a new link.
 Retracting the file (`retract_shown`, whose answer then says its public link is revoked too), and deleting or archiving its session, revoke its publication.
 
@@ -2056,7 +2059,7 @@ The token is 32 random bytes, URL-safe base64; the runtime finds a publication b
 `site` says it's a site, and `files` how many files it serves, the entry page among them.
 
 `/public/{token}/{*path}` is on the main `http` listener and needs no login (`docs/deploy.md` routes it past the authenticating proxy).
-`path` is the entry page's name, or for a site any file's path relative to its directory, so the page's relative links and assets resolve within the publication; a path that is empty or ends in `/` is the `index.html` there.
+`path` is the entry page's name, or for a site any file's path relative to its directory, so the page's relative links and assets resolve within the publication; for a site, a path that is empty or ends in `/` is the `index.html` there.
 It's matched exactly against the snapshot's paths, which have no dot segments.
 An unknown, revoked or expired link, a path the snapshot doesn't have (`..` among them), or a link whose file is retracted or whose session is archived or deleted, gets the same plain `404`.
 Raster images, SVG, HTML, CSS, PDF and JSON go with their own type, other text as `text/plain; charset=utf-8`, anything else as `application/octet-stream` with `attachment`.
@@ -2065,7 +2068,9 @@ A request made on `SLOPPOD_PUBLISH_URL`'s host, when that isn't the UI's (`SLOPP
 Browsers don't enforce `webrtc 'block'` yet, so such a page can still send data over WebRTC, as a preview can (ADR 34).
 A site's files carry `default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; sandbox` instead, so a page loads its images, stylesheets, fonts and media from its own origin and still runs no script.
 On a publish host of its own, a site's files carry `default-src 'none'; script-src 'unsafe-inline'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; webrtc 'block'; sandbox allow-scripts`: inline scripts only, as for a single page.
+A site's fonts go as `font/woff2`, `font/woff`, `font/ttf` or `font/otf`, with `Access-Control-Allow-Origin: *`: the sandboxed page's origin is opaque, and fonts load in CORS mode.
 The snapshot route carries `CSP`, the single file's policy, whatever the snapshot is, with `Cache-Control: no-store`.
+`/files/{*path}` under it serves any of the snapshot's files (the entry page by its name) as `application/octet-stream` with `attachment`, under the same policy.
 With previews on, a site's files are reviewed on the session's files host instead (Shown files above), at `/published/<snapshot id>/<path>`, for the owner and the session the snapshot is of, with `default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors <the UI's origin>` and `Cache-Control: no-store`; anything else there is the files host's plain `404`.
 Each request is answered from the snapshot the link serves when it comes, so a page loaded just before an update can get the next version's assets until it's reloaded.
 The snapshot route never runs scripts.
@@ -2073,10 +2078,11 @@ When scripts don't run at the links, a publish proposal for HTML or SVG (for a s
 Each client address (the last `X-Forwarded-For` entry, else the connection's) may make 120 requests a minute of each replica, and gets `429` past that.
 `last_served_at` is when the link was last served, to the minute.
 
-In the UI, a shown file's card has Publish, which asks first and publishes the file as it is now, and, once it's published, Copy public link and Publish again.
+In the UI, a shown file's card has Publish, which asks first and publishes the file as it is now, and, once it's published, Copy public link and Publish again (not for a site, which is published again only through a proposal).
 A publish proposal's review shows the snapshot (a raster image inline, other types the pane shows in a frame with an empty `sandbox`, the rest as a download), beside what the link serves now when it updates one, and a first publication offers how long the link lasts.
 For a site it mints a files host login (`{files: true, path: "/published/<snapshot>/<entry>"}`) and frames the entry page there with `sandbox="allow-same-origin"`, so its assets load, and lists every file with its size, each opening in that frame with a login of its own.
 Without a preview domain it frames only the entry page, from the snapshot route with an empty `sandbox`, and lists the files.
+Either way each listed file has a Download link, to `/files/{*path}`.
 Settings lists the live publications, with when each was last opened and how many files a site has, to copy or revoke.
 
 ### Waits

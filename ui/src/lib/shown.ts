@@ -69,3 +69,7 @@ export const snapshotUrl = (snapshot: string) => `/api/v1/publications/snapshots
 /** Where a file of a publication's snapshot is reviewed on the session's files host (ADR 34, 2026-12-22). */
 export const reviewPath = (snapshot: string, path: string) =>
   `/published/${encodeURIComponent(snapshot)}/${path.split('/').map(encodeURIComponent).join('/')}`;
+
+/** One of a snapshot's files, for its owner to download, whatever its type. */
+export const snapshotFileUrl = (snapshot: string, path: string) =>
+  `${snapshotUrl(snapshot)}/files/${path.split('/').map(encodeURIComponent).join('/')}`;

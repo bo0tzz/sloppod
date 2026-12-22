@@ -691,9 +691,10 @@ async fn site(s: &Setup) -> Uuid {
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_site_serves_its_files_at_their_paths(pool: PgPool) {
     let s = setup(pool, 1 << 20).await;
+    s.pods.write("site/fonts/a.woff2", b"wOF2font", 1);
     let shown = site(&s).await;
     let payload = s.payload_of(shown, true).await.unwrap();
-    assert_eq!(payload["files"], 3);
+    assert_eq!(payload["files"], 4);
     let detail = Publish::new(s.publications.clone())
         .detail(&s.context(), &payload)
         .await
@@ -704,14 +705,17 @@ async fn a_site_serves_its_files_at_their_paths(pool: PgPool) {
         .iter()
         .map(|f| f["path"].as_str().unwrap())
         .collect();
-    assert_eq!(listed, ["index.html", "img/logo.png", "style.css"]);
+    assert_eq!(
+        listed,
+        ["index.html", "fonts/a.woff2", "img/logo.png", "style.css"]
+    );
     s.approve(&payload).await;
     let publication = records::live_of_shown(&s.pool, shown)
         .await
         .unwrap()
         .unwrap();
     assert!(publication.site);
-    assert_eq!(publication.files, 3);
+    assert_eq!(publication.files, 4);
     let (token, name) = s.link_of(&publication);
     assert_eq!(name, "index.html");
 
@@ -731,6 +735,18 @@ async fn a_site_serves_its_files_at_their_paths(pool: PgPool) {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_TYPE], "image/png");
     assert_eq!(body, b"\x89PNG\r\n\x1a\nlogo");
+    // A font loads in CORS mode from the sandboxed page's opaque origin.
+    let (status, headers, body) = s.get(&token, "fonts/a.woff2").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "font/woff2");
+    assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    assert_eq!(body, b"wOF2font");
+    assert!(
+        !s.get(&token, "style.css")
+            .await
+            .1
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
 
     // Unknown paths, dot segments, dotfiles and what's outside the directory get the same plain 404 as no link.
     let missing = s.get(&new_token(), "index.html").await;
@@ -767,6 +783,41 @@ async fn a_site_serves_its_files_at_their_paths(pool: PgPool) {
         s.get(&single_token, "img/logo.png").await.0,
         StatusCode::NOT_FOUND
     );
+    // Nor is a single file named `index.html` served at its directory's path.
+    let index = s.show("page/index.html", b"<p>page</p>", 1).await;
+    let payload = s.payload(index).await;
+    s.approve(&payload).await;
+    let index = records::live_of_shown(&s.pool, index)
+        .await
+        .unwrap()
+        .unwrap();
+    let (index_token, _) = s.link_of(&index);
+    assert_eq!(s.get(&index_token, "index.html").await.0, StatusCode::OK);
+    assert_eq!(s.get(&index_token, "").await.0, StatusCode::NOT_FOUND);
+
+    // A release from before sites publishes the entry page again as a single file: the link reads what it serves now.
+    let older = records::Snapshot {
+        id: Uuid::now_v7(),
+        site: false,
+        files: 1,
+        ..records::snapshot(&s.pool, publication.snapshot_id)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    records::add_snapshot(&s.pool, &older).await.unwrap();
+    sqlx::query("update publications set snapshot_id = $1 where id = $2")
+        .bind(older.id)
+        .bind(publication.id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let now = records::live_of_shown(&s.pool, shown)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!now.site);
+    assert_eq!(now.files, 1);
 }
 
 /// Publishing a site again replaces the whole set behind its link, and keeps it a site; revoking removes all of it.

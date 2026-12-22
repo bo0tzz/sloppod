@@ -2893,6 +2893,17 @@ async function handleApi(req, res, url) {
       });
       return res.end(snapshot.bytes);
     }
+    if (parts.length >= 5 && parts[1] === 'snapshots' && parts[3] === 'files' && method === 'GET') {
+      const path = parts.slice(4).map(decodeURIComponent).join('/');
+      const file = snapshots.get(parts[2])?.files?.[path];
+      if (!file) return json(res, 404, { error: { code: 'not_found', message: 'no such file' } });
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-disposition': `attachment; filename="${path.split('/').pop()}"`,
+        'x-content-type-options': 'nosniff',
+      });
+      return res.end(file.bytes);
+    }
     if (parts.length === 2 && method === 'DELETE') {
       const publication = publications.get(parts[1]);
       if (!publication) return json(res, 404, { error: { code: 'not_found', message: 'no such publication' } });

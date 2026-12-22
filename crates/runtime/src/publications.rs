@@ -771,13 +771,10 @@ pub async fn revoke_api(
 pub struct PublishBody {
     #[serde(default)]
     expires_at: Option<String>,
-    /// As a site; left out, as it's published now.
-    #[serde(default)]
-    site: Option<bool>,
 }
 
 /// `POST /api/v1/sessions/{id}/shown/{shown}/publish`: the owner publishes a shown file as it is now, with no
-/// proposal; again, it updates what its link serves.
+/// proposal; again, it updates what its link serves. Never a site's: its files are reviewed in a proposal first.
 pub async fn publish_api(
     State(state): State<AppState>,
     User(user): User,
@@ -793,15 +790,17 @@ pub async fn publish_api(
         Some(at) => expiry(&Value::String(at)).map_err(|e| ApiError::invalid(e.0))?,
         None => None,
     };
-    let site = match body.site {
-        Some(site) => site,
-        None => records::live_of_shown(&state.db, shown)
-            .await?
-            .is_some_and(|p| p.site),
-    };
+    if records::live_of_shown(&state.db, shown)
+        .await?
+        .is_some_and(|p| p.site)
+    {
+        return Err(ApiError::invalid(
+            "a site is published again through a proposal, where each of its files is reviewed",
+        ));
+    }
     let publications = Publications::of(&state);
     let (snapshot, _) = publications
-        .freeze(&crate::shown::Shown::of(&state), &row, shown, site)
+        .freeze(&crate::shown::Shown::of(&state), &row, shown, false)
         .await
         .map_err(ApiError::invalid)?;
     let (publication, _) = publications
@@ -837,6 +836,33 @@ pub async fn snapshot_api(
     .ok_or_else(|| ApiError::not_found("no such snapshot"))?;
     // On the UI's host, like the owner's other routes: never with scripts.
     let mut response = respond(&name, &content_type, bytes.into(), CSP);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+/// `GET /api/v1/publications/snapshots/{id}/files/{*path}`: one of a snapshot's files, for its owner to download
+/// before it's published, always as an attachment: each file can be inspected, whether or not it renders in a frame.
+pub async fn snapshot_download_api(
+    State(state): State<AppState>,
+    User(user): User,
+    Path((id, path)): Path<(Uuid, String)>,
+) -> Result<Response, ApiError> {
+    let snapshot = records::snapshot(&state.db, id)
+        .await?
+        .filter(|s| s.owner == user)
+        .ok_or_else(|| ApiError::not_found("no such snapshot"))?;
+    let (name, _, bytes) = snapshot_file(
+        &state.db,
+        state.blobs.as_ref(),
+        &Served::of_snapshot(&snapshot),
+        &path,
+    )
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(|| ApiError::not_found("no such file"))?;
+    let mut response = respond(&name, "application/octet-stream", bytes.into(), CSP);
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -946,7 +972,7 @@ impl Publications {
 }
 
 /// The file at `path` in a snapshot: its entry page by its name, else one of a site's other files, matched exactly
-/// against the paths recorded; an empty path, or one ending in `/`, is the `index.html` there. Its name, type and
+/// against the paths recorded; for a site, an empty path, or one ending in `/`, is the `index.html` there. Its name, type and
 /// bytes, or `None` when it has no such file.
 async fn snapshot_file(
     db: &PgPool,
@@ -954,7 +980,7 @@ async fn snapshot_file(
     served: &Served<'_>,
     path: &str,
 ) -> anyhow::Result<Option<(String, String, Vec<u8>)>> {
-    let path = match path.is_empty() || path.ends_with('/') {
+    let path = match served.site && (path.is_empty() || path.ends_with('/')) {
         true => format!("{path}index.html"),
         false => path.to_owned(),
     };
@@ -981,10 +1007,14 @@ async fn snapshot_file(
         .map(|bytes| (name, content_type, bytes.to_vec())))
 }
 
-/// A published file's response: its type where a browser shows it, else an attachment, under `csp`.
+/// A published file's response: its type where a browser shows it or a page loads it (a font), else an attachment,
+/// under `csp`.
 fn respond(name: &str, content_type: &str, body: Body, csp: &str) -> Response {
     let (content_type, disposition) = match crate::shown::pane_type(content_type) {
         Some(ty) => (ty.to_owned(), "inline".to_owned()),
+        None if content_type.starts_with("font/") => {
+            (content_type.to_owned(), crate::shown::attachment(name))
+        }
         None => (
             "application/octet-stream".to_owned(),
             crate::shown::attachment(name),
@@ -1120,6 +1150,13 @@ impl Publications {
             header::CACHE_CONTROL,
             HeaderValue::from_static("private, max-age=300"),
         );
+        // A sandboxed page's origin is opaque, so its fonts, which load in CORS mode, are cross-origin to it.
+        if content_type.starts_with("font/") {
+            response.headers_mut().insert(
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                HeaderValue::from_static("*"),
+            );
+        }
         response
     }
 }

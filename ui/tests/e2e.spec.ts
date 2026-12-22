@@ -10477,6 +10477,12 @@ test('without previews a site under review frames only its page, fully sandboxed
     await expect(snapshot).toHaveAttribute('src', /^\/api\/v1\/publications\/snapshots\/[0-9a-f-]+$/);
     await expect(snapshot).toHaveAttribute('sandbox', '');
     await expect(page.getByTestId('proposal-publish-files').getByRole('button')).toHaveCount(0);
+    // Each file can still be inspected, as the frozen bytes it would publish.
+    const download = page.waitForEvent('download');
+    await page.getByTestId('proposal-publish-files').getByRole('listitem').nth(1).getByTestId('proposal-publish-file-download').click();
+    const file = await download;
+    expect(file.suggestedFilename()).toBe('style.css');
+    expect(await readFile((await file.path())!, 'utf8')).toBe('#styled { color: rgb(1, 2, 3) }');
   });
 });
 
