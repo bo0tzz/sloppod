@@ -10657,6 +10657,128 @@ test('the owner publishes a shown file from its card, which copies its link, and
   expect(shown[0].publication).toBeUndefined();
 });
 
+test("the session's side panel lists its live public links, from a card's publish at once, to open, copy and revoke", async ({ page }) => {
+  await stubClipboard(page);
+  await page.clock.install();
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const id = await createSession(page, 'Show: out/page.html');
+  const panel = await sessionDetails(page);
+  const section = panel.getByTestId('session-publications');
+  // Nothing published: no section.
+  await expect(panel.getByLabel('Work done')).toBeVisible();
+  await expect(section).toHaveCount(0);
+
+  const card = page.getByTestId('shown-card');
+  await card.getByTestId('shown-publish').click();
+  await page.getByTestId('publish-dialog').getByTestId('publish-expiry').selectOption('1');
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(card.getByTestId('published-link-status')).toBeVisible();
+  // Listed at once, with no reload, and marked as just published.
+  const row = section.getByTestId('session-publication');
+  await expect(row).toHaveCount(1);
+  await expect(row).toHaveAttribute('data-just', 'true');
+  await expect(row.getByTestId('session-publication-just')).toHaveText('just published');
+  await expect(row).toContainText('not opened yet');
+  await expect(row.getByTestId('session-publication-expiry')).toHaveText(/expires (in 24 hours|tomorrow)$/);
+
+  // Its name opens the file in the pane.
+  await row.getByTestId('session-publication-name').click();
+  await expect(page.getByTestId('pane-title')).toHaveText('page.html');
+
+  await row.getByTestId('session-publication-copy').click();
+  await expect(row.getByTestId('session-publication-copy')).toHaveText('Copied');
+  const copied = await copiedTexts(page);
+  expect(copied.at(-1)).toBe(await card.getByTestId('published-link-url').textContent());
+
+  // The mark goes after a few minutes; the link stays listed while it's live.
+  await page.clock.fastForward('06:00');
+  await expect(row).toHaveAttribute('data-just', 'false');
+  await expect(row.getByTestId('session-publication-just')).toHaveCount(0);
+
+  // Revoking asks first; cancelled, it stays.
+  await row.getByTestId('session-publication-revoke').click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
+  await expect(row).toHaveCount(1);
+  await row.getByTestId('session-publication-revoke').click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Revoke' }).click();
+  await expect(section).toHaveCount(0);
+  // The card no longer offers the ended link.
+  await expect(card.getByTestId('shown-publish')).toHaveText('Publish');
+  await expect(card.getByTestId('shown-copy-link')).toHaveCount(0);
+  const shown: { publication?: unknown }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
+  expect(shown[0].publication).toBeUndefined();
+
+  // Published again, it expires a day later and leaves the list with no reload.
+  await card.getByTestId('shown-publish').click();
+  await page.getByTestId('publish-dialog').getByTestId('publish-expiry').selectOption('1');
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(row).toHaveCount(1);
+  await page.clock.fastForward('25:00:00');
+  await expect(section).toHaveCount(0);
+});
+
+test("a link published from a card and revoked in Settings stays out of the session's side panel on coming back", async ({ page }) => {
+  await stubClipboard(page);
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const id = await createSession(page, 'Show: out/notes.txt');
+  const panel = await sessionDetails(page);
+  const card = page.getByTestId('shown-card');
+  await card.getByTestId('shown-publish').click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(panel.getByTestId('session-publication')).toHaveCount(1);
+
+  // Within the app, not a reload: what this tab published is still in memory.
+  await page.getByRole('link', { name: 'Settings' }).first().click();
+  await expect(page).toHaveURL(/\/settings$/);
+  const row = page.getByTestId('publication').filter({ hasText: 'notes.txt' });
+  await row.getByTestId('publication-revoke').click();
+  await expect(row).toHaveCount(0);
+  await page.goBack();
+  await expect(page).toHaveURL(new RegExp(`/sessions/${id}$`));
+  await expect(card.getByTestId('shown-publish')).toHaveText('Publish');
+  await expect((await sessionDetails(page)).getByTestId('session-publications')).toHaveCount(0);
+});
+
+test("approving a publish proposal lists its link in the session's side panel without a reload", async ({ page }) => {
+  await stubClipboard(page);
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await createSession(page, 'Publish: out/report.html');
+  const panel = await sessionDetails(page);
+  const section = panel.getByTestId('session-publications');
+  await expect(section).toHaveCount(0);
+  await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
+  const detail = page.getByTestId('proposal-detail');
+  await expect(detail.getByTestId('proposal-publish-snapshot')).toBeVisible();
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(detail.getByTestId('published-link-status')).toBeVisible();
+  const link = await detail.getByTestId('published-link-url').textContent();
+  await page.keyboard.press('Escape');
+  const row = section.getByTestId('session-publication');
+  await expect(row).toHaveCount(1);
+  await expect(row.getByTestId('session-publication-name')).toHaveText('report.html');
+  await expect(row).toHaveAttribute('data-just', 'true');
+  await row.getByTestId('session-publication-copy').click();
+  await expect.poll(async () => (await copiedTexts(page)).at(-1)).toBe(link);
+
+  // Loaded afresh, it's still listed, without the mark.
+  await page.reload();
+  await expect((await sessionDetails(page)).getByTestId('session-publication')).toHaveAttribute('data-just', 'false');
+});
+
+test('a publish approved here is marked in the side panel though its review was closed before it was carried out', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await createSession(page, 'Publish: out/report.html');
+  const panel = await sessionDetails(page);
+  await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
+  await expect(page.getByTestId('proposal-detail').getByTestId('proposal-publish-snapshot')).toBeVisible();
+  const release = await holdRequests(page, /\/proposals\/[^/]+\/approve$/);
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('proposal-detail')).toBeHidden();
+  release();
+  await expect(panel.getByTestId('session-publication')).toHaveAttribute('data-just', 'true');
+});
+
 test('publishing from a card picks how long the link lasts, and publishing again keeps it unless changed', async ({ page }) => {
   const id = await createSession(page, 'Show: out/notes.txt');
   const card = page.getByTestId('shown-card');
