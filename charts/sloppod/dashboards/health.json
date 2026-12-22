@@ -2348,6 +2348,374 @@
         "x": 16,
         "y": 75
       }
+    },
+    {
+      "type": "row",
+      "title": "Starts and turns",
+      "id": 41,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 91
+      },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Starts by end",
+      "description": "Sessions' starts (new) and wakes, by how they ended: turn as the first turn was sent, ready with nothing to run, failed, or parked, stopped or placed again before either.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "interval": "5m",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.start.kind, sloppod.start.end) (increase(sloppod.events{event.name=\"sloppod.session.start\", sloppod.session.owner=~\"$owner\"}[$__interval]))",
+          "refId": "A",
+          "legendFormat": "{{sloppod.start.kind}} {{sloppod.start.end}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "lineWidth": 1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "barAlignment": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "sum"
+          ],
+          "sortBy": "Total",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 42,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 92
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Failed starts by session",
+      "description": "Each session whose start or wake failed, by why it was started. One that fails again and again (a wake for news retried every few minutes) stands out here.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "interval": "5m",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.session.id, sloppod.wake.why) (increase(sloppod.events{event.name=\"sloppod.session.start\", sloppod.session.owner=~\"$owner\", sloppod.start.end=\"failed\"}[$__interval]))",
+          "refId": "A",
+          "legendFormat": "{{sloppod.session.id}} {{sloppod.wake.why}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "lineWidth": 1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "barAlignment": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "sum"
+          ],
+          "sortBy": "Total",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 43,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 92
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Turn ends",
+      "description": "Turns by how they ended: ended, cancelled, limited (a usage limit), failed, force_settled (cancelled after a silence), disconnected (the agent's link dropped under it) or unsent. The deploy markers show which disconnects a deploy explains.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "interval": "5m",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.turn.end) (increase(sloppod.events{event.name=\"sloppod.turn.ended\", sloppod.session.owner=~\"$owner\"}[$__interval]))",
+          "refId": "A",
+          "legendFormat": "{{sloppod.turn.end}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "lineWidth": 1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "barAlignment": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "sum"
+          ],
+          "sortBy": "Total",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 44,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 92
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Start to first turn, p90",
+      "description": "How long starts and wakes that reached their first turn took, from being asked for.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "interval": "15m",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "histogram_quantile(0.9, sum by (le, sloppod.start.kind) (increase(sloppod.event.duration_bucket{event.name=\"sloppod.session.start\", sloppod.start.end=\"turn\", sloppod.session.owner=~\"$owner\"}[$__interval])))",
+          "refId": "A",
+          "legendFormat": "{{sloppod.start.kind}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 45,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 100
+      }
+    },
+    {
+      "type": "table",
+      "title": "Start stages",
+      "description": "Where starts and wakes spent their time over the range, a stage at a time: the runtime's own stages (placing to turn_started) and the supervisor's parts of preparing the pod (clone, tools, …).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.start.kind, sloppod.start.by, sloppod.start.stage) (increase(sloppod.session.start.stage_count{sloppod.session.owner=~\"$owner\"}[$__range]))",
+          "refId": "A",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, sloppod.start.kind, sloppod.start.by, sloppod.start.stage) (increase(sloppod.session.start.stage_bucket{sloppod.session.owner=~\"$owner\"}[$__range])))",
+          "refId": "B",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "histogram_quantile(0.9, sum by (le, sloppod.start.kind, sloppod.start.by, sloppod.start.stage) (increase(sloppod.session.start.stage_bucket{sloppod.session.owner=~\"$owner\"}[$__range])))",
+          "refId": "C",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "sloppod.start.kind": "Kind",
+              "sloppod.start.by": "By",
+              "sloppod.start.stage": "Stage",
+              "Value #A": "Starts",
+              "Value #B": "p50",
+              "Value #C": "p90"
+            }
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
+              {
+                "field": "p90",
+                "desc": true
+              }
+            ]
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto"
+          },
+          "unit": "s",
+          "decimals": 1
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Starts"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "id": 46,
+      "gridPos": {
+        "h": 8,
+        "w": 16,
+        "x": 8,
+        "y": 100
+      }
     }
   ]
 }

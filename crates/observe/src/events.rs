@@ -1,8 +1,10 @@
 //! What only sloppod knows, as it happens (#487): turn-end judgements, proposals and their reviews, pull requests'
 //! checks and merges, sub-sessions' reports, and sessions parking, waking, restarting, waiting for room and growing
-//! their volumes, autopilot's pacing at each pass, and accounts' quota windows starting over and their limits starting
-//! and ending, accounts their providers came to refuse or take again, requests from sessions the authorizer refused, sessions' calls to sloppod's own tools, and the runtime starting. Each is an OTel log event to where the deployment collects
-//! logs, carrying the attributes of the session it's about (the same keys its agent's telemetry has), and a count in `sloppod.events` to where it collects
+//! their volumes, starting and waking and where that spent its time, turns ending, autopilot's pacing at each pass, and
+//! accounts' quota windows starting over and their limits starting and ending, accounts their providers came to refuse
+//! or take again, requests from sessions the authorizer refused, sessions' calls to sloppod's own tools, and the
+//! runtime starting. Each is an OTel log event to where the deployment collects logs, carrying the attributes of the
+//! session it's about (the same keys its agent's telemetry has), and a count in `sloppod.events` to where it collects
 //! metrics, by the event's name and its few-valued attributes. Postgres keeps proposals, reviews and transcripts
 //! already, so nothing here is stored twice.
 
@@ -44,6 +46,9 @@ pub struct Event {
     seconds: Option<f64>,
     /// The text whose version it says something about, named on it as a label.
     text: Option<Text>,
+    /// The stages of a session's start, each by who timed it and in seconds, recorded in
+    /// `sloppod.session.start.stage`.
+    stages: Vec<(String, &'static str, f64)>,
 }
 
 impl Event {
@@ -54,6 +59,7 @@ impl Event {
             details: Vec::new(),
             seconds: None,
             text: None,
+            stages: Vec::new(),
         }
     }
 
@@ -257,6 +263,36 @@ pub fn woken(why: &str, news: bool) -> Event {
         .label("sloppod.wake.news", news)
 }
 
+/// A session's start or wake ended, `took` after it was asked for: `kind` is `new` or `wake`, `why` what it was
+/// for (`started`, or why it was woken), `end` how it ended (`turn` as its first turn was sent, `ready` with nothing to
+/// run, `failed`, `parked` or `stopped` first, `placed_again` by another start), and `stages` where it spent its time:
+/// each stage's name, who timed it (`runtime`, `supervisor`) and its seconds. One that failed is counted by the
+/// session's id too, so a session that keeps failing to start can be told from many failing once.
+pub fn session_start(
+    session: Uuid,
+    kind: &'static str,
+    why: &str,
+    end: &'static str,
+    took: chrono::Duration,
+    stages: Vec<(String, &'static str, f64)>,
+) -> Event {
+    let mut event = Event::new("sloppod.session.start")
+        .label("sloppod.start.kind", kind)
+        .label("sloppod.wake.why", why.to_owned())
+        .label("sloppod.start.end", end)
+        .took(took);
+    if end == "failed" {
+        event = event.label("sloppod.session.id", session.to_string());
+    }
+    event.stages = stages;
+    event
+}
+
+/// A turn ended, `how`: `ended`, `cancelled`, `limited`, `failed`, `force_settled`, `disconnected` or `unsent`.
+pub fn turn_ended(how: &str) -> Event {
+    Event::new("sloppod.turn.ended").label("sloppod.turn.end", how.to_owned())
+}
+
 /// A session's wait (#72): `set`, how it ended (`time`, `event`, `check`, `check_failed`, `stopped`, `ended`, `archived`), or a
 /// run of its check (`check_ran`, `check_failed_run`).
 pub fn wait(what: &str) -> Event {
@@ -402,6 +438,7 @@ struct Sink {
     logger: Option<SdkLogger>,
     count: Option<Counter<u64>>,
     duration: Option<Histogram<f64>>,
+    stage: Option<Histogram<f64>>,
     /// Held so their export goes on.
     _providers: (Option<SdkLoggerProvider>, Option<SdkMeterProvider>),
 }
@@ -445,6 +482,16 @@ impl Events {
                         "How long what an event ends took: a proposal to its decision or merge, a sub-session to its report",
                     )
                     .with_unit("s")
+                    .build()
+            }),
+            stage: meter.as_ref().map(|meter| {
+                meter
+                    .f64_histogram("sloppod.session.start.stage")
+                    .with_description("How long each stage of a session's start or wake took")
+                    .with_unit("s")
+                    .with_boundaries(vec![
+                        0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0,
+                    ])
                     .build()
             }),
             _providers: (logs, meters),
@@ -512,6 +559,21 @@ impl Sink {
                 .map(|(key, value)| KeyValue::new(key.clone(), value.clone())),
         );
         labels.extend(event.labels);
+        if let Some(stage) = &self.stage {
+            for (name, by, seconds) in event.stages {
+                let mut stage_labels: Vec<KeyValue> = labels
+                    .iter()
+                    .filter(|kv| {
+                        COUNTED.contains(&kv.key.as_str())
+                            || kv.key.as_str() == "sloppod.start.kind"
+                    })
+                    .cloned()
+                    .collect();
+                stage_labels.push(KeyValue::new("sloppod.start.stage", name));
+                stage_labels.push(KeyValue::new("sloppod.start.by", by));
+                stage.record(seconds, &stage_labels);
+            }
+        }
         if let Some(count) = &self.count {
             count.add(1, &labels);
         }
@@ -736,6 +798,82 @@ mod tests {
         assert_eq!(durations, [(1, 1.5), (2, 3.0)]);
     }
 
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn starts_and_turn_ends_are_counted_without_traces(db: PgPool) {
+        let (session, _) = session_on_an_item(&db).await;
+        let metrics = InMemoryMetricExporter::default();
+        let meter_provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(metrics.clone()).build())
+            .build();
+        let events = Events::with(db, Arc::default(), None, Some(meter_provider.clone()));
+        let traces = crate::traces::Traces::default();
+        traces.count_in(events);
+
+        let requested = chrono::Utc::now() - chrono::Duration::seconds(3);
+        traces.start_requested(session, "user_spoke", requested);
+        traces.placing(session, "user_spoke");
+        traces.reached(session, crate::traces::StartStage::Placed);
+        traces.start_failed(session, "no room");
+        traces.turn(session).end("ended", None);
+
+        let wanted = |counted: &[(HashMap<String, String>, u64)]| {
+            let start = counted
+                .iter()
+                .find(|(a, _)| a["event.name"] == "sloppod.session.start")?;
+            let turn = counted
+                .iter()
+                .find(|(a, _)| a["event.name"] == "sloppod.turn.ended")?;
+            Some((start.0.clone(), turn.0.clone()))
+        };
+        let mut found = None;
+        for _ in 0..100 {
+            meter_provider.force_flush().unwrap();
+            found = wanted(&counted(&metrics));
+            if found.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (start, turn) = found.expect("the start and the turn are counted");
+        assert_eq!(start["sloppod.start.kind"], "wake");
+        assert_eq!(start["sloppod.wake.why"], "user_spoke");
+        assert_eq!(start["sloppod.start.end"], "failed");
+        // A failed start is counted by its session, so one that keeps failing can be alerted on.
+        assert_eq!(start["sloppod.session.id"], session.to_string());
+        assert_eq!(start["sloppod.session.owner"], "dev");
+        assert_eq!(turn["sloppod.turn.end"], "ended");
+
+        let mut stages = Vec::new();
+        for resource in metrics.get_finished_metrics().unwrap() {
+            for scope in resource.scope_metrics() {
+                for metric in scope
+                    .metrics()
+                    .filter(|m| m.name() == "sloppod.session.start.stage")
+                {
+                    let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data()
+                    else {
+                        panic!("sloppod.session.start.stage isn't a histogram");
+                    };
+                    for point in histogram.data_points() {
+                        let attributes: HashMap<String, String> = point
+                            .attributes()
+                            .map(|kv| (kv.key.to_string(), kv.value.to_string()))
+                            .collect();
+                        assert_eq!(attributes["sloppod.start.kind"], "wake");
+                        assert!(!attributes.contains_key("sloppod.session.id"));
+                        stages.push((attributes["sloppod.start.stage"].clone(), point.sum()));
+                    }
+                }
+            }
+        }
+        stages.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(stages.len(), 2, "{stages:?}");
+        assert_eq!(stages[0].0, "placed");
+        assert_eq!(stages[1].0, "placing");
+        // The start was asked for three seconds before its pod was placed.
+        assert!(stages[1].1 >= 3.0, "{stages:?}");
+    }
+
     #[test]
     fn a_runtime_start_carries_its_version_and_texts_and_a_denial_keeps_its_path_off_the_count() {
         let texts = Texts {
@@ -938,6 +1076,15 @@ pub mod test_util {
             fell_back("claude", id, id),
             egress_denied("example.com", "GET", "/x", 403, "no grant"),
             tool_called("set_status", "ok", std::time::Duration::from_millis(40)),
+            session_start(
+                session,
+                "wake",
+                "user_spoke",
+                "failed",
+                took,
+                vec![("placing".to_owned(), "runtime", 0.5)],
+            ),
+            turn_ended("ended"),
         ] {
             events.record(session, event).await;
         }
