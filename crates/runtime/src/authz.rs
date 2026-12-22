@@ -38,6 +38,7 @@ pub async fn serve(
     addr: SocketAddr,
     state: AppState,
     meters: Option<SdkMeterProvider>,
+    closed: crate::closing::Closed,
 ) -> anyhow::Result<()> {
     let telemetry = Telemetry::new(meters.as_ref(), state.replica);
     tonic::transport::Server::builder()
@@ -46,7 +47,8 @@ pub async fn serve(
             telemetry: telemetry.clone(),
         }))
         .add_service(AccessLogServiceServer::new(AccessLogs { telemetry }))
-        .serve(addr)
+        // Envoy's connections get a GOAWAY, and the checks in flight on them are answered.
+        .serve_with_shutdown(addr, closed.wait())
         .await?;
     Ok(())
 }

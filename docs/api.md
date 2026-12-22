@@ -421,12 +421,18 @@ An invalid credential (unknown kind, a private key that doesn't parse, a URL wit
 It's cleared once it works again: a ChatGPT login whose limits are read, a Claude account whose limits a session's agent reports, a GitHub token read again, or a new secret given to it.
 Each change is kept once in the database, so it's told once across replicas: as the `sloppod.credential.rejected` or `.accepted` event (docs/deploy.md), and a `warn` in the runtime's log.
 The dashboard lists the owner's refused credentials under Needs you (`rejected`, below), and Settings marks each, with a link from one to the other.
+The dashboard's link (`/settings?replace={id}#credential-{id}`) opens the credential's form for a new secret in Settings, and every credential there has a "Replace" action for one.
 A session that starts with a refused account on its grant says so in a warning notice (`An account was refused`), and `list_grants` says so for its accounts.
 The runtime's own checks (a ChatGPT refresh or usage read, a GitHub token's reach read) count only for the exact secret they sent: a credential given a new secret or refreshed since isn't marked or cleared by them.
 What a session's agent reports (a failed turn, a Claude usage report) is about the account attached to the session's requests as it came, with the secret it has then, since the runtime doesn't keep which secret each request carried; so one that comes within 5 minutes after the account was given a new secret (`config.replaced_at`) counts for neither, even when it was the new secret's, and the account's standing waits for the next report or check.
 The hourly GitHub token read keeps the standing it found in the same transaction as the reach, under its job's lease.
-A Claude account or ChatGPT login is signed in to again by giving it a new secret in place (`PUT /credentials/{id}/secret`), checked as one added would be, so the grants naming it keep it; a ChatGPT login's waits for a refresh going on with the old one.
-Other kinds get `400` and are replaced by adding another: a GitHub token's reach is read and trusted for the token it was read with (ADR 29), and an `oauth` sign-in is renewed by signing in to its server again.
+Any credential but an `oauth` sign-in is signed in to again by giving it a new secret in place (`PUT /credentials/{id}/secret`), so the grants naming it, its default and what's known of its limits stay with it.
+The new secret is checked as one added would be, with the credential's config (what's derived from the secret read again); a ChatGPT login's waits for a refresh going on with the old one.
+A GitHub token's reach is read again with the new token, which must be the same GitHub user's (`400` otherwise): the grants naming it chose to act as that user (ADR 29).
+The user is told by GitHub's number for them (`config.user_id`), which a rename keeps; a token added before that was kept is told by its login.
+A reach read with the old token that ends after the replacement isn't kept, each replica builds its client for a GitHub App or token again from the new secret, and a GraphQL read allowed on a token's reach carries the token that reach was read for, not one given since.
+A ChatGPT login is refreshed with ChatGPT's token endpoint before it's kept, so one already spent or revoked gets `400` (one ChatGPT can't be asked about is kept, for the next refresh to check), as does one whose refresh ChatGPT took but answered unreadably, leaving the credential as it was; one for another ChatGPT account than the credential's gets `409` unless the body says `other_account: true`, since what's known of its limits is the old account's.
+An `oauth` sign-in gets `400`: it's renewed by signing in to its server again.
 
 **Own capabilities** ([ADR 2](adr/0002-capabilities.md)): the user defines capabilities sloppod passes through without knowing what they are.
 So far that's an MCP server, e.g. their VictoriaLogs or VictoriaMetrics one.
@@ -526,7 +532,7 @@ GET    /api/v1/credentials                -> Credential[]
 POST   /api/v1/credentials                -> Credential   body: NewCredential
 POST   /api/v1/credentials/{id}/default   -> Credential   makes it the default for its kind
 POST   /api/v1/credentials/{id}/refresh   -> Credential   reads a github-user token's reach again from GitHub (above)
-PUT    /api/v1/credentials/{id}/secret    -> Credential   body: {secret: string}; gives a Claude account or ChatGPT login a new secret in place, clearing a refusal (above); 400 for one that doesn't check out, or another kind; 404 for one that isn't the user's
+PUT    /api/v1/credentials/{id}/secret    -> Credential   body: {secret: string, other_account?: boolean}; gives a credential a new secret in place, clearing a refusal (above); 400 for one that doesn't check out, another GitHub user's token or an oauth sign-in; 409 for a ChatGPT login of another account without other_account; 404 for one that isn't the user's
 PUT    /api/v1/credentials/{id}/webhook-secret -> Credential   body: {secret: string | null}; sets a GitHub App's webhook secret, or clears it with null; 400 for an empty one, 404 for one that isn't one of the user's GitHub Apps
 DELETE /api/v1/credentials/{id}           -> 204
 ```
@@ -711,6 +717,8 @@ Kinds:
   For a session archived or being archived, which news doesn't wake, the runtime makes a highlight instead, for the owner, on the root of its tree (itself unless it's a sub-session), saying the state it's stuck in now, one at a time; a session archived after it was told gets one at the next check.
   The highlight is retracted once it doesn't say what the pull request is: not stuck any more, stuck in another state or at another head (which gets a new one), merged or closed, watched for another session now, its session resumed and told itself, or nothing watches the pull request any more.
 - `sloppod.work.plan`: plan changes to a work graph ([ADR 30](adr/0030-work-items.md)) from a session whose `work` grant of it is at `plan`; payload `{graph, graph_name, changes: {item, title, action, parent_id?, after?, description?}[], reason, added_unattended?}`, `action` one of `move` (reparent and rank, as `POST /work/items/{id}/move`), `drop`, `reopen` (a dropped item back to open) and `mark_unattended` (marks the item ready to run unattended, #542; `description` is the item's description as it was proposed, which the user approves, and the mark is refused if it has changed by the time it's carried out).
+  A pending mark whose item's description changed is withdrawn rather than left for the user to approve and see fail: at once when the item is edited (`update_work`'s `edit_item`, `PATCH /work/items/{id}`, or an undo through `POST /work/events/{id}/undo`), every minute in the pass that follows undecided proposals, and at approval, which then answers 409.
+  It's withdrawn under its row lock with `decided_by: "sloppod"` and why as its `reason`, and the session is told it's gone and to propose the mark again for the description as it is.
   One with `added_unattended: true` was filed by `update_work`'s `add_item` with `unattended: true`, from `track` or `plan`: it marks only the item just added, and is carried out while the session still holds `track`.
   Its target is the graph's id, so a standing approval for the session and graph approves them, except one with a `mark_unattended` change: that approves running an item without the user, so it always waits for them; the detail adds `current: {id, title, state, parent_id, rank}[]`, the items as they are now.
   Carried out change by change, recorded as the session's; one that fails stops the rest, and the error says which applied.
@@ -920,7 +928,7 @@ The wait survives a runtime restart.
 GET  /api/v1/proposals?session={id}&status={status}  -> Proposal[]   400 for a status that isn't one
 GET  /api/v1/proposals/{id}                          -> ProposalDetail
 GET  /api/v1/proposals/{id}/reviews                  -> Review[]   its review rounds, first to last
-POST /api/v1/proposals/{id}/approve?seen=<version>   -> Proposal   body: {} or edits, per kind (below); 400 for edits that don't apply, 409 once decided, or when `seen` is given and the proposal isn't at that `version` any more; a pull request or stack (which follows its branch while it waits) needs `seen`, 400 without
+POST /api/v1/proposals/{id}/approve?seen=<version>   -> Proposal   body: {} or edits, per kind (below); 400 for edits that don't apply, 409 once decided, when `seen` is given and the proposal isn't at that `version` any more, or when it can't be carried out as approved any more and was withdrawn for that (a mark whose item's description changed); a pull request or stack (which follows its branch while it waits) needs `seen`, 400 without
 POST /api/v1/proposals/{id}/reject?seen=<version>    -> Proposal   body: {reason?: string, comments?}; 409 once decided; comments only on a pull request or stack, with `seen` (Rejecting with comments on lines, above)
 GET  /api/v1/proposals/{id}/change-requests          -> ChangeRequest[]   the user's requests for changes and rejections' comments, first to last
 ```
@@ -937,7 +945,7 @@ type Proposal = {
   reason?: string;                             // when rejected
   created_at: string;
   decided_at?: string;
-  decided_by?: string;                         // the user, "standing-approval:<id>", or "sloppod" for a kind that isn't outward, a proposal withdrawn for a conflict (#535), and one sent back by its review to a session that was archived since
+  decided_by?: string;                         // the user, "standing-approval:<id>", or "sloppod" for a kind that isn't outward, a proposal withdrawn for a conflict (#535) or because what it acts on changed under it, and one sent back by its review to a session that was archived since
   review_session_id?: string;                  // the session reviewing it, or that did
   review_skipped?: boolean;                    // true when it waits for the user at a version no review covers (ADR 24): sent on after the last review round, or after a round that got no verdict; a round starting clears it
   version?: string;                            // a digest of `payload`; it changes as an undecided proposal follows its base or its branch. An approval that gives it as `seen` applies only to the proposal at that version (409 otherwise), and one of a pull request or stack has to give it (400 otherwise; `sloppodctl approve --seen`, with `sloppodctl proposals` listing versions), and every approval, given it or not, only to the payload it read (a rejection without comments keeps whatever payload the proposal has by then; one with comments on lines needs `seen` and applies only at it, see Rejecting with comments on lines): the web UI sends what it showed, and a standing approval what it matched

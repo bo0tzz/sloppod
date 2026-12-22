@@ -154,7 +154,9 @@ pub fn routes() -> Router<AppState> {
 fn decide_error(e: DecideError) -> ApiError {
     match e {
         DecideError::Invalid(message) => bad_request(message),
-        DecideError::Decided | DecideError::Moved => ApiError::conflict(e.to_string()),
+        DecideError::Decided | DecideError::Moved | DecideError::Stale(_) => {
+            ApiError::conflict(e.to_string())
+        }
         DecideError::Failed(e) => e.into(),
     }
 }
@@ -1920,6 +1922,9 @@ async fn refresh_credential(
 #[derive(Deserialize)]
 struct NewSecret {
     secret: String,
+    /// Replace a ChatGPT login with one for another account, which is otherwise refused.
+    #[serde(default)]
+    other_account: bool,
 }
 
 /// Gives one of the user's credentials a new secret in place, e.g. signing in again to an account its provider
@@ -1932,7 +1937,7 @@ async fn replace_secret(
 ) -> ApiResult<impl IntoResponse> {
     match state
         .credentials
-        .replace_secret(&user, id, &body.secret)
+        .replace_secret(&user, id, &body.secret, body.other_account)
         .await?
     {
         Some(Ok(row)) => {
@@ -1942,7 +1947,10 @@ async fn replace_secret(
             }
             Ok(Json(row.to_api()))
         }
-        Some(Err(invalid)) => Err(bad_request(invalid.0)),
+        Some(Err(crate::credentials::NotReplaced::Invalid(invalid))) => Err(bad_request(invalid.0)),
+        Some(Err(crate::credentials::NotReplaced::OtherAccount(why))) => {
+            Err(ApiError::conflict(why))
+        }
         None => Err(not_found()),
     }
 }
