@@ -254,31 +254,42 @@ async fn a_failed_proposal_goes_once_its_session_settles_after_it_or_is_archived
     let gone = failed(archived).await;
     let awake = session(&db, "dev").await;
     let open = failed(awake).await;
-    for (s, ago) in [(settled_after, 1), (settled_before, 2 * 24 * 60)] {
-        sqlx::query(
-            "update sessions set settled_at = now() - make_interval(mins => $2) where id = $1",
-        )
-        .bind(s)
-        .bind(ago)
+    db::set_settled(&db, settled_after, true).await.unwrap();
+    db::set_settled(&db, settled_before, true).await.unwrap();
+    sqlx::query("update sessions set last_settled_at = now() - interval '2 days' where id = $1")
+        .bind(settled_before)
         .execute(&db)
         .await
         .unwrap();
-    }
     sqlx::query("update sessions set archived_at = now() where id = $1")
         .bind(archived)
         .execute(&db)
         .await
         .unwrap();
 
-    let shown: Vec<Uuid> = dashboard::proposals(&db, "dev", Utc::now(), None)
+    let shown = |db: PgPool| async move {
+        let mut ids: Vec<Uuid> = dashboard::proposals(&db, "dev", Utc::now(), None)
+            .await
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    let mut expected = vec![before, open];
+    expected.sort();
+    assert_eq!(shown(db.clone()).await, expected);
+    assert!(![after, gone].iter().any(|id| expected.contains(id)));
+
+    // Woken again later (which clears `settled_at`), it has still dealt with that failure.
+    db::set_phase(&db, settled_after, sloppod_protocol::api::Phase::Parked)
         .await
-        .unwrap()
-        .iter()
-        .map(|p| p.id)
-        .collect();
-    assert!(!shown.contains(&after) && !shown.contains(&gone));
-    assert_eq!(shown.len(), 2);
-    assert!(shown.contains(&before) && shown.contains(&open));
+        .unwrap();
+    db::set_phase(&db, settled_after, sloppod_protocol::api::Phase::Starting)
+        .await
+        .unwrap();
+    assert_eq!(shown(db.clone()).await, expected);
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]

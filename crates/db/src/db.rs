@@ -1576,7 +1576,8 @@ pub async fn idle_and_clear_since(
 /// parked.
 pub async fn set_settled(db: &PgPool, session: Uuid, settled: bool) -> sqlx::Result<()> {
     sqlx::query(
-        "update sessions set settled_at = case when $2 then now() else null end \
+        "update sessions set settled_at = case when $2 then now() else null end, \
+         last_settled_at = case when $2 then now() else last_settled_at end \
          where id = $1 and ($2 or phase <> 'parked')",
     )
     .bind(session)
