@@ -3,7 +3,7 @@
   import { mdiDownload, mdiEarth, mdiFileOutline, mdiImageOutline, mdiLanConnect, mdiOpenInApp } from '@mdi/js';
   import { api, type Publication, type Shown } from '#lib/api.ts';
   import { absoluteTime, bytes, clockTime } from '#lib/format.ts';
-  import { expiryText } from '#lib/publishing.ts';
+  import { clock, expiryText, isLive } from '#lib/publishing.svelte.ts';
   import { INLINE_TYPES, isPort, publicLink, shownUrl, type PaneTarget } from '#lib/shown.ts';
   import Dialog from './Dialog.svelte';
   import PublishModal from './PublishModal.svelte';
@@ -40,7 +40,14 @@
 
   /** What publishing from this card made, until the records are fetched again. */
   let publishedHere = $state<Publication | null>(null);
-  const publication = $derived(file?.publication ?? (publishedHere?.shown_id === file?.id ? publishedHere : null) ?? null);
+  /** The file's link, the newer of what's fetched and what this card published; one past its expiry has ended, though
+   * the sweep hasn't revoked it yet. */
+  const publication = $derived.by(() => {
+    const here = publishedHere?.shown_id === file?.id ? publishedHere : null;
+    const fetched = file?.publication ?? null;
+    const newest = here && (!fetched || here.updated_at >= fetched.updated_at) ? here : fetched;
+    return newest && isLive(newest, clock.now) ? newest : null;
+  });
   let publishing = $state(false);
   let publishError = $state<string | null>(null);
   let copied = $state(false);
@@ -49,6 +56,11 @@
     if (!file) return;
     const confirmed = await modalManager.show(PublishModal, { publication });
     if (!confirmed) return;
+    // Kept, the expiry is sent as it is, so a link that ended meanwhile is refused rather than made again for good.
+    if (confirmed.expiresAt && Date.parse(confirmed.expiresAt) <= Date.now()) {
+      publishError = 'Its link expired meanwhile: publish it again to pick how long a new one lasts.';
+      return;
+    }
     publishing = true;
     publishError = null;
     try {
@@ -168,7 +180,7 @@
       </button>
       {#if publication?.expires_at}
         <span class="text-muted text-sm" title={absoluteTime(publication.expires_at)} data-testid="shown-publication-expiry">
-          Its link {expiryText(publication.expires_at)}
+          Its link {expiryText(publication.expires_at, clock.now)}
         </span>
       {/if}
     </div>

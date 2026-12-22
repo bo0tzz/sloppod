@@ -40,7 +40,7 @@
   import { workHref, workTitle } from '#lib/work-refs.svelte.ts';
   import { absoluteTime, bytes } from '#lib/format.ts';
   import { INLINE_TYPES, snapshotUrl } from '#lib/shown.ts';
-  import { DEFAULT_PUBLISH_FOR, PUBLISH_FOR, publishExpiry, type PublishFor } from '#lib/publishing.ts';
+  import { DEFAULT_PUBLISH_FOR, PUBLISH_FOR, publishExpiry, type PublishFor } from '#lib/publishing.svelte.ts';
   import {
     actingAs,
     planChanges,

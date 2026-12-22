@@ -4,7 +4,7 @@
   import { api, type Publication } from '#lib/api.ts';
   import { absoluteTime, bytes } from '#lib/format.ts';
   import { sessions } from '#lib/sessions.svelte.ts';
-  import { endedText, expiryText, isLive } from '#lib/publishing.ts';
+  import { clock, endedText, expiryText, isLive } from '#lib/publishing.svelte.ts';
   import { publicLink } from '#lib/shown.ts';
 
   /** The files the user published at public links (ADR 34, 2026-12-21): live ones to copy or revoke, then the ones
@@ -16,8 +16,8 @@
 
   const sessionTitle = (id: string) => sessions.list.find((session) => session.id === id)?.title || 'a session';
   const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
-  const live = $derived(publications?.filter((p) => isLive(p)) ?? []);
-  const ended = $derived(publications?.filter((p) => !isLive(p)) ?? []);
+  const live = $derived(publications?.filter((p) => isLive(p, clock.now)) ?? []);
+  const ended = $derived(publications?.filter((p) => !isLive(p, clock.now)) ?? []);
 
   async function refresh() {
     try {
@@ -77,7 +77,7 @@
             </span>
             {#if publication.expires_at}
               <span class="text-muted" title={absoluteTime(publication.expires_at)} data-testid="publication-expiry"
-                >, {expiryText(publication.expires_at)}</span
+                >, {expiryText(publication.expires_at, clock.now)}</span
               >
             {/if}
           </span>
@@ -106,7 +106,7 @@
         <li class="text-muted px-3 py-2" data-testid="publication-ended">
           <span class="font-medium">{publication.name}</span>
           from <a class="underline" href="/sessions/{publication.session_id}">{sessionTitle(publication.session_id)}</a>,
-          <span title={at ? absoluteTime(at) : undefined} data-testid="publication-ended-at">{endedText(publication)}</span>
+          <span title={at ? absoluteTime(at) : undefined} data-testid="publication-ended-at">{endedText(publication, clock.now)}</span>
         </li>
       {/each}
     </ul>

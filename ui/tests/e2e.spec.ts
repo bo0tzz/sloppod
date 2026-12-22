@@ -10464,7 +10464,8 @@ test('publishing from a card picks how long the link lasts, and publishing again
   await expect(dialog.getByTestId('publish-expiry')).toHaveValue('never');
   await dialog.getByTestId('publish-expiry').selectOption('7');
   await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
-  await expect(card.getByTestId('shown-publication-expiry')).toHaveText('Its link expires next week');
+  // Just under seven days from now by the time it's shown.
+  await expect(card.getByTestId('shown-publication-expiry')).toHaveText(/^Its link expires (in 7 days|next week)$/);
   const first = await publication();
   const week = Date.parse(first!.expires_at!) - Date.now();
   expect(week).toBeGreaterThan(6.9 * 86_400_000);
@@ -10473,26 +10474,60 @@ test('publishing from a card picks how long the link lasts, and publishing again
   // Again, it keeps the expiry by default.
   await card.getByTestId('shown-publish').click();
   await expect(dialog.getByTestId('publish-expiry')).toHaveValue('keep');
-  await expect(dialog.getByTestId('publish-expiry').locator('option[value="keep"]')).toHaveText('as it is: expires next week');
+  await expect(dialog.getByTestId('publish-expiry').locator('option[value="keep"]')).toHaveText(/^as it is: expires (in 7 days|next week)$/);
   await expect(dialog.getByTestId('publish-expiry').locator('option[value="never"]')).toHaveCount(0);
+  const kept = page.waitForResponse((response) => response.url().endsWith('/publish') && response.request().method() === 'POST');
   await page.getByRole('dialog').getByRole('button', { name: 'Publish again' }).click();
-  await expect(dialog).toBeHidden();
-  await expect.poll(async () => (await publication())?.expires_at).toBe(first!.expires_at);
-  expect((await publication())?.id).toBe(first!.id);
+  const republished: { id: string; expires_at?: string; updated_at: string } = await (await kept).json();
+  expect(republished.id).toBe(first!.id);
+  expect(republished.expires_at).toBe(first!.expires_at);
 
   // Or changes it.
   await card.getByTestId('shown-publish').click();
   await dialog.getByTestId('publish-expiry').selectOption('1');
   await page.getByRole('dialog').getByRole('button', { name: 'Publish again' }).click();
-  await expect(card.getByTestId('shown-publication-expiry')).toHaveText('Its link expires tomorrow');
+  await expect(card.getByTestId('shown-publication-expiry')).toHaveText(/^Its link expires (in 24 hours|tomorrow)$/);
+
+  // Loaded from the records, the card takes its own publish's newer expiry over theirs.
+  await page.reload();
+  await expect(card.getByTestId('shown-publication-expiry')).toHaveText(/^Its link expires (in 24 hours|tomorrow)$/);
+  await card.getByTestId('shown-publish').click();
+  await dialog.getByTestId('publish-expiry').selectOption('30');
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish again' }).click();
+  await expect(card.getByTestId('shown-publication-expiry')).toHaveText(/^Its link expires (in 30 days|in 4 weeks|next month)$/);
 
   await page.goto('/settings#sessions');
-  const row = page.getByTestId('publication').filter({ hasText: 'notes.txt' });
-  await expect(row.getByTestId('publication-expiry')).toHaveText(', expires tomorrow');
+  const ofSession = { has: page.locator(`a[href="/sessions/${id}"]`) };
+  const row = page.getByTestId('publication').filter(ofSession);
+  await expect(row.getByTestId('publication-expiry')).toHaveText(/^, expires (in 30 days|in 4 weeks|next month)$/);
   await row.getByTestId('publication-revoke').click();
   await expect(row).toHaveCount(0);
   // An ended link stays listed, with when it ended.
-  await expect(page.getByTestId('publication-ended').filter({ hasText: 'notes.txt' })).toContainText('revoked just now');
+  await expect(page.getByTestId('publication-ended').filter(ofSession)).toContainText('revoked just now');
+});
+
+test('a link past its expiry has ended before the sweep revokes it: the card publishes anew, and Settings lists it as expired', async ({ page }) => {
+  const id = await createSession(page, 'Show: out/notes.txt');
+  const shown: { id: string }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
+  // The mock takes an expiry in the past, which the runtime refuses: a link that ran out and isn't swept yet.
+  const expired: { id: string } = await (
+    await page.request.post(`/api/v1/sessions/${id}/shown/${shown[0].id}/publish`, { data: { expires_at: new Date(Date.now() - 3_600_000).toISOString() } })
+  ).json();
+  await page.reload();
+  const card = page.getByTestId('shown-card');
+  await expect(card.getByTestId('shown-publish')).toHaveText('Publish');
+  await expect(card.getByTestId('shown-copy-link')).toHaveCount(0);
+  await card.getByTestId('shown-publish').click();
+  await expect(page.getByTestId('publish-dialog').getByTestId('publish-expiry')).toHaveValue('never');
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(card.getByTestId('shown-copy-link')).toBeVisible();
+  const list: { id: string; session_id: string; revoked_at?: string }[] = await (await page.request.get('/api/v1/publications')).json();
+  const fresh = list.find((p) => p.session_id === id && !p.revoked_at);
+  expect(fresh?.id).not.toBe(expired.id);
+
+  await page.goto('/settings#sessions');
+  await expect(page.getByTestId('publication-ended').filter({ has: page.locator(`a[href="/sessions/${id}"]`) })).toContainText('expired 1 hour ago');
+  await page.request.delete(`/api/v1/publications/${fresh!.id}`);
 });
 
 test('a credential its provider refused needs the owner on the dashboard, and replacing its secret in Settings mends it', async ({ page }) => {

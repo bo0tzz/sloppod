@@ -1,4 +1,19 @@
+import { createSubscriber } from 'svelte/reactivity';
 import { timeAgo } from './format.ts';
+
+const tick = createSubscriber((update) => {
+  const timer = setInterval(update, 30_000);
+  return () => clearInterval(timer);
+});
+
+/** The time now, read reactively: what reads it updates every 30 seconds while shown, so a link that expires moves
+ * to ended and its "expires in …" counts down. */
+export const clock = {
+  get now() {
+    tick();
+    return Date.now();
+  },
+};
 
 /** How long a public link lasts when it's published (ADR 34), by proposal or from a shown file's card: days, or never. */
 export const PUBLISH_FOR = [

@@ -3,24 +3,24 @@
   import { mdiEarth } from '@mdi/js';
   import type { Publication } from '#lib/api.ts';
   import { absoluteTime } from '#lib/format.ts';
-  import { DEFAULT_PUBLISH_FOR, PUBLISH_FOR, expiryText, publishExpiry, type PublishFor } from '#lib/publishing.ts';
+  import { DEFAULT_PUBLISH_FOR, PUBLISH_FOR, clock, expiryText, publishExpiry, type PublishFor } from '#lib/publishing.svelte.ts';
   import Dialog from './Dialog.svelte';
 
   /**
    * Confirms publishing a shown file from its card, with how long the link lasts, as approving a publish proposal does.
-   * Publishing again keeps the link's expiry unless another is picked: the runtime leaves it alone when none is sent,
-   * and can't take one away. Closes with the expiry to send (none for never, or to keep it), or nothing when cancelled.
+   * Publishing again keeps the link's expiry unless another is picked, by sending it as it is: the runtime can't take one
+   * away. Closes with the expiry to send (none for never), or nothing when cancelled.
    */
   let { publication, onClose }: { publication: Publication | null; onClose: (result?: { expiresAt?: string }) => void } = $props();
 
   const again = $derived(publication !== null);
-  const current = $derived(expiryText(publication?.expires_at));
+  const current = $derived(expiryText(publication?.expires_at, clock.now));
   // svelte-ignore state_referenced_locally
   let choice = $state<PublishFor | 'keep'>(publication ? 'keep' : DEFAULT_PUBLISH_FOR);
   const choices = $derived(PUBLISH_FOR.filter((c) => !again || c.value !== 'never'));
 
   function confirm() {
-    onClose({ expiresAt: choice === 'keep' ? undefined : publishExpiry(choice) });
+    onClose({ expiresAt: choice === 'keep' ? publication?.expires_at : publishExpiry(choice) });
   }
 </script>
 
