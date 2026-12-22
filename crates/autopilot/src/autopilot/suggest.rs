@@ -401,8 +401,8 @@ pub struct Suggestion {
     pub account: Uuid,
     pub graph_id: Uuid,
     pub graph_name: String,
-    /// When the account's weekly window resets.
-    pub weekly_reset: DateTime<Utc>,
+    /// When the account's weekly window resets; `None` only on a run until a held reset expires, when it isn't known.
+    pub weekly_reset: Option<DateTime<Utc>>,
     /// How much of the week is left, 0 to 1.
     pub left: f64,
     /// What the run ends by: the weekly reset, or a held reset's expiry.
@@ -485,25 +485,22 @@ pub async fn suggested(
         }
         let (week_used, weekly_reset) = pace::window(Some(&quota), "seven_day");
         let (five_hour_used, five_hour_resets_at) = pace::window(Some(&quota), "five_hour");
-        let Some(weekly_reset) = weekly_reset else {
-            continue;
-        };
+        // Unknown between a weekly reset and the next report; a held reset's expiry is still worth suggesting then.
+        let weekly_reset = weekly_reset.filter(|at| *at > now);
         let left = (1.0 - week_used).clamp(0.0, 1.0);
-        if weekly_reset <= now {
-            continue;
-        }
         // Until the weekly reset: the last boundary at or before it, so nothing of the next week is spent; none, and
         // there's no window to fill before it.
-        let weekly = if left <= 0.0 {
-            None
-        } else if weekly_reset > now + within {
-            recheck(weekly_reset - within);
-            None
-        } else {
-            pace::boundaries(now, five_hour_resets_at, weekly_reset)
+        let weekly = match weekly_reset {
+            Some(_) if left <= 0.0 => None,
+            None => None,
+            Some(reset) if reset > now + within => {
+                recheck(reset - within);
+                None
+            }
+            Some(reset) => pace::boundaries(now, five_hour_resets_at, reset)
                 .pop()
                 .filter(|ends_at| *ends_at >= now + SHORTEST)
-                .map(|ends_at| (SuggestedEnd::WeeklyReset, ends_at, 0))
+                .map(|ends_at| (SuggestedEnd::WeeklyReset, ends_at, 0)),
         };
         // Until a held reset expires: what's left of the week may be nothing, as a reset can refill it too.
         let expiry = pace::expiries_offered(now, &pace::held(Some(&quota), now))
@@ -534,17 +531,19 @@ pub async fn suggested(
             Some(query) => account_rates(db, query, owner, quota.credential_id, now).await?,
             None => None,
         };
-        // None past the weekly reset, where the week cap would be the wrong week's.
-        let caps = rates.filter(|_| ends_at <= weekly_reset).map(|rates| {
-            project(
-                now,
-                (five_hour_used, five_hour_resets_at),
-                left,
-                ends_at,
-                (i64::from(slots), ready),
-                &rates,
-            )
-        });
+        // None past the weekly reset, where the week cap would be the wrong week's, or when that isn't known.
+        let caps = rates
+            .filter(|_| weekly_reset.is_some_and(|reset| ends_at <= reset))
+            .map(|rates| {
+                project(
+                    now,
+                    (five_hour_used, five_hour_resets_at),
+                    left,
+                    ends_at,
+                    (i64::from(slots), ready),
+                    &rates,
+                )
+            });
         recheck(ends_at - SHORTEST);
         let boundaries = pace::boundaries(now, five_hour_resets_at, ends_at);
         // A reset's expiry falls inside a window, which the run goes into as well.

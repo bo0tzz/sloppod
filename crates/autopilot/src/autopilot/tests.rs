@@ -1091,7 +1091,7 @@ async fn a_run_is_suggested_when_the_weekly_reset_is_near_and_enough_is_left(db:
     let s = &suggested[0];
     assert_eq!((s.account, s.graph_id), (account, graph));
     assert!((s.left - 0.45).abs() < 1e-9);
-    assert_eq!(s.weekly_reset.timestamp(), reset.timestamp());
+    assert_eq!(s.weekly_reset.unwrap().timestamp(), reset.timestamp());
     // The last boundary before the reset: two hours, then two more windows.
     let resets_at = crate::quota::for_credential(&db, account, now)
         .await
@@ -1952,4 +1952,27 @@ async fn a_run_is_suggested_until_a_held_reset_expires(db: PgPool) {
     let s = suggested.iter().find(|s| s.account == soon).unwrap();
     assert_eq!(s.until, suggest::SuggestedEnd::WeeklyReset);
     assert_eq!(s.resets_expiring, 0);
+
+    // With the weekly reset passed and not reported again yet, a held reset expiring is still suggested, without an
+    // estimate for want of the week it would spend.
+    let unknown = account_with_quota(
+        &db,
+        0.3,
+        now + Duration::hours(2),
+        0.5,
+        now - Duration::hours(1),
+    )
+    .await;
+    hold_reset(&db, unknown, now + Duration::hours(8)).await;
+    let third = work::create_graph(&db, "dev", "i").await.unwrap().id;
+    item(&db, third, "to run", true).await;
+    hand_over_to(&db, third, unknown, 2).await;
+    let suggested = suggest::suggested(&db, "dev", now, None)
+        .await
+        .unwrap()
+        .suggestions;
+    let s = suggested.iter().find(|s| s.account == unknown).unwrap();
+    assert_eq!(s.until, suggest::SuggestedEnd::ResetExpiry);
+    assert_eq!(s.weekly_reset, None);
+    assert_eq!(s.caps, None);
 }

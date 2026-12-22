@@ -29,7 +29,7 @@
   const orNone = (value: number | null, show: (value: number) => string) => (value === null ? '—' : show(value));
 
   const figures = $derived([
-    { label: 'Resets', testid: 'autopilot-suggestion-resets', value: clockTime(suggestion.weekly_reset), help: undefined },
+    { label: 'Resets', testid: 'autopilot-suggestion-resets', value: suggestion.weekly_reset ? clockTime(suggestion.weekly_reset) : '—', help: undefined },
     {
       label: 'Run until',
       testid: 'autopilot-suggestion-ends',

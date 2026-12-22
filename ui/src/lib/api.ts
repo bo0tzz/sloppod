@@ -692,7 +692,8 @@ export type AutopilotSuggestion = {
   account: string;
   graph_id: string;
   graph_name: string;
-  weekly_reset: string;
+  /** Null only on a run until a held reset expires, when the weekly reset isn't known. */
+  weekly_reset: string | null;
   /** How much of the week is left, 0 to 1. */
   left: number;
   /** What the run ends by: the weekly reset, or a held reset expiring. */

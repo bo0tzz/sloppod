@@ -216,14 +216,18 @@ pub fn snap(
     first + Duration::seconds(windows * WINDOW.num_seconds())
 }
 
-/// Where a run picked to end at `ends_at` ends: as [`snap`] has it, or at a held reset's expiry after that and at or
-/// before `ends_at` (or within [`SNAP_SLACK`] after it), since the room a reset gives lasts until then.
+/// Where a run picked to end at `ends_at` ends: at a held reset's expiry picked exactly; otherwise as [`snap`] has it,
+/// or at a held reset's expiry after that and at or before `ends_at` (or within [`SNAP_SLACK`] after it), since the
+/// room a reset gives lasts until then.
 pub fn snap_held(
     now: DateTime<Utc>,
     resets_at: Option<DateTime<Utc>>,
     held: &[Held],
     ends_at: DateTime<Utc>,
 ) -> DateTime<Utc> {
+    if held.iter().any(|h| h.expires_at == ends_at) {
+        return ends_at;
+    }
     let snapped = snap(now, resets_at, ends_at);
     let latest = ends_at.checked_add_signed(SNAP_SLACK).unwrap_or(ends_at);
     held.iter()
@@ -587,6 +591,8 @@ pub struct Measure {
     /// The resets of its limits the account holds ([`held`]): those that refill the window and expire before it
     /// ends are room in it ([`reset_room`]).
     pub held: Vec<Held>,
+    /// How many resets the account holds in all, listed or not and expiring or not, for the owner's reminder.
+    pub resets_held: u32,
     pub basis: Basis,
 }
 
@@ -674,10 +680,9 @@ pub fn decide(
     let waiting = if taken >= slots {
         Some(("slots_full", "every slot is taken".to_owned()))
     } else if measure.limited {
-        let held: u32 = measure.held.iter().map(|h| h.count).sum();
         Some((
             "limited",
-            match held {
+            match measure.resets_held {
                 0 => "the account is at its usage limit".to_owned(),
                 1 => "the account is at its usage limit; it holds a reset, which only you can use"
                     .to_owned(),
@@ -1403,6 +1408,10 @@ pub async fn measure(
     let quota = crate::quota::for_credential(&state.db, run.account, now).await?;
     let (used, resets_at) = window(quota.as_ref(), "five_hour");
     let held = held(quota.as_ref(), now);
+    let resets_held = quota
+        .as_ref()
+        .and_then(|q| q.banked_resets.as_ref())
+        .map_or(0, |banked| banked.count);
     let query = Query { http: &HTTP, base };
     let mut basis = Basis::default();
     let by_spend = match by_spend(&state.db, &query, run, now, &mut basis).await {
@@ -1467,6 +1476,7 @@ pub async fn measure(
         others,
         need,
         held,
+        resets_held,
         basis,
     })))
 }
@@ -1945,6 +1955,7 @@ pub mod test_util {
             // Half an hour at the rate.
             need: rate.map(|rate| rate / 2.0),
             held: Vec::new(),
+            resets_held: 0,
             basis: Basis::default(),
         }
     }
@@ -2064,6 +2075,7 @@ mod tests {
         let limited = Measure {
             limited: true,
             held: vec![held_reset(60, 1, true), held_reset(900, 2, false)],
+            resets_held: 3,
             ..measure(Some(0.01))
         };
         assert_eq!(
@@ -2092,6 +2104,16 @@ mod tests {
         assert_eq!(snap(at(500)), at(400));
         assert_eq!(snap(at(700)), at(640));
         assert_eq!(snap(at(330)), at(40));
+        // One picked exactly is kept: just before a boundary, or with another a moment after it.
+        let held = [
+            held_reset(338, 1, true),
+            held_reset(400, 1, true),
+            held_reset(403, 1, true),
+        ];
+        let snap = |ends_at| snap_held(at(0), Some(at(40)), &held, ends_at);
+        assert_eq!(snap(at(338)), at(338));
+        assert_eq!(snap(at(400)), at(400));
+        assert_eq!(snap(at(403)), at(403));
     }
 
     #[test]
@@ -2490,6 +2512,7 @@ mod tests {
             others: Some(others),
             need: None,
             held: Vec::new(),
+            resets_held: 0,
             basis: Basis::default(),
         };
         let pace = decide(&measure(projected), 2, 0, None, now + WINDOW * 2);
@@ -2522,6 +2545,7 @@ mod tests {
             others: Some(0.144),
             need: Some(0.016),
             held: Vec::new(),
+            resets_held: 0,
             basis: Basis::default(),
         };
         let at = now - Duration::minutes(15);
@@ -2562,6 +2586,7 @@ mod tests {
             others: Some(0.364),
             need: None,
             held: Vec::new(),
+            resets_held: 0,
             basis: Basis::default(),
         };
         let pace = decide(&measure(Some(0.066)), 2, 0, None, now + WINDOW * 2);

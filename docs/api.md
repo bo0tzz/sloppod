@@ -1342,12 +1342,12 @@ type AutopilotSettings = {
 
 type AutopilotWindows = {     // for the settings' account when it's a Claude account; null on an endpoint
   boundaries: string[];       // the ends a run can pick: when each five-hour window from now resets, more than 21 minutes away, at most 12
-  weekly_reset: string   reset_expiries: {           // when the resets of its limits the account holds (`Quota.banked_resets`, those listed with an expiry) expire, offered as ends too: more than 21 minutes and at most a week away, the soonest first
+  weekly_reset: string | null; // when its weekly window resets; the windows after it spend the next week's
+  reset_expiries: {           // when the resets of its limits the account holds (`Quota.banked_resets`, those listed with an expiry) expire, offered as ends too: more than 21 minutes and at most a week away, the soonest first
     at: string;
     count: number;            // how many expire then
     caps: AutopilotSuggestion["caps"];  // as a boundary's; null without a projection or past the weekly reset
   }[];
-| null; // when its weekly window resets; the windows after it spend the next week's
   metrics_query: boolean;     // whether the deployment has the query API a run on it needs
   projection: {               // how much of the week a run ending at each boundary could use, estimated as a suggestion's is (Suggesting a run) for this graph; null without the query API or when the account's past week doesn't say
     left: number;             // how much of the week is left, 0 to 1
@@ -1427,11 +1427,13 @@ type AutopilotSuggestion = {
   account: string;            // the Claude account
   graph_id: string;           // the graph a run would go on, and its name
   graph_name: string;
-  weekly_reset: string;       // when the account's week resets
+  weekly_reset: string | null; // when the account's week resets; null only on a run until a reset expires, when it isn't known
   left: number;               // how much of the week is left, 0 to 1
-  ends_at: string;            // where the run would end: the last window boundary before the reset
-  windows: number;            // how many five-hour windows it runs into
-  estimate: number | null;    // how much of the week they could use, from the account's past week: the least of `caps`; null when that doesn't say
+  until: "weekly_reset" | "reset_expiry";  // what the run ends by: the weekly reset, or a reset the account holds expiring
+  ends_at: string;            // where the run would end: the last window boundary before the weekly reset, or when the held reset expires (which may fall inside a window)
+  resets_expiring: number;    // how many of the account's resets expire at `ends_at`; 0 until the weekly reset
+  windows: number;            // how many five-hour windows it runs into, the one an expiry falls in included
+  estimate: number | null;    // how much of the week they could use, from the account's past week: the least of `caps`; null when that doesn't say, or when the run ends past the weekly reset or that isn't known
   caps: {                     // what the estimate is the least of, in week; null with it
     windows: number;          //   what the run's windows could use
     week: number;             //   what's left of the week less the account's other use until `ends_at`
