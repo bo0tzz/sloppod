@@ -1721,18 +1721,36 @@ async fn a_session_asks_for_a_capability_it_lacks_and_gets_it_once_approved(db: 
         .collect();
     assert_eq!(held.len(), 1);
 
-    // Held already, it's refused when asked for, and when a second request is approved.
+    // Held already, it's refused when asked for.
     let held = refused(
         ask(json!({"capability": "packages", "reason": "r"}))
             .await
             .unwrap_err(),
     );
     assert!(held.contains("already has packages"), "{held}");
+    // Granted between asking and approval, a second request is carried out with nothing to do: the session has what it
+    // asked for, and nothing is granted twice.
+    let second = kind
+        .execute(&context().await, Uuid::now_v7(), &payload)
+        .await
+        .unwrap();
+    assert_eq!(second["grants_changed"], false, "{second}");
+    // The session may have parked waiting on it: it's woken for the outcome.
+    assert_eq!(second["wakes"], true, "{second}");
     assert!(
-        kind.execute(&context().await, Uuid::now_v7(), &payload)
-            .await
-            .is_err()
+        second["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Nothing changed: the session already has packages"),
+        "{second}"
     );
+    let held: Vec<_> = context()
+        .await
+        .grants
+        .into_iter()
+        .filter(|g| g.capability == "packages")
+        .collect();
+    assert_eq!(held.len(), 1);
 
     // A work graph at a level: held at that level or higher is refused, a lower one is raised in place.
     let graph = crate::work::create_graph(&db, "dev", "plans")
@@ -2559,12 +2577,13 @@ async fn a_namespace_is_granted_as_approved_and_its_quota_changed_in_place(db: P
     let held = live().await;
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].params["quota"]["memory"], "1Gi");
-    // Carried out a second time, a first grant finds one held and makes no other.
-    assert!(
-        kind.execute(&context().await, Uuid::now_v7(), &first)
-            .await
-            .is_err()
-    );
+    // Carried out a second time, a first grant finds one held with that quota, makes no other and changes nothing.
+    let again = kind
+        .execute(&context().await, Uuid::now_v7(), &first)
+        .await
+        .unwrap();
+    assert_eq!(again["grants_changed"], false, "{again}");
+    assert_eq!(live().await.len(), 1);
 
     // More memory changes the same row in place, named by its id.
     let more = ask(json!({"memory": "2Gi"})).await.unwrap();
@@ -2582,6 +2601,7 @@ async fn a_namespace_is_granted_as_approved_and_its_quota_changed_in_place(db: P
 
     // A change asked against a grant revoked and given again since doesn't move the new one.
     let less = ask(json!({"memory": "1Gi"})).await.unwrap();
+    let other = ask(json!({"memory": "1536Mi"})).await.unwrap();
     sqlx::query("delete from session_grants where id = $1")
         .bind(held[0].id)
         .execute(&db)
@@ -2592,9 +2612,15 @@ async fn a_namespace_is_granted_as_approved_and_its_quota_changed_in_place(db: P
         .unwrap();
     let regranted = live().await;
     assert!(
-        kind.execute(&context().await, Uuid::now_v7(), &less)
+        kind.execute(&context().await, Uuid::now_v7(), &other)
             .await
             .is_err()
     );
+    // One asking for the quota the new grant has changes nothing: the session has what it asked for.
+    let same = kind
+        .execute(&context().await, Uuid::now_v7(), &less)
+        .await
+        .unwrap();
+    assert_eq!(same["grants_changed"], false, "{same}");
     assert_eq!(live().await[0].id, regranted[0].id);
 }

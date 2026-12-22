@@ -5,6 +5,7 @@
   import {
     api,
     type Autopilot,
+    type AutopilotResetExpiry,
     type AutopilotRun,
     type AutopilotRunSession,
     type AutopilotSuggestionCaps,
@@ -168,6 +169,31 @@
     const by = new Date(morning()).getTime();
     windowsPicked = Math.max(1, bounds.findLastIndex((b) => Date.parse(b) <= by) + 1);
   });
+  /** Or a held reset's expiry, picked by when it is; null for a boundary. */
+  let expiryPicked = $state<string | null>(null);
+  $effect(() => {
+    const expiries = autopilot?.windows?.reset_expiries ?? [];
+    if (expiryPicked !== null && !expiries.some((e) => e.at === expiryPicked)) expiryPicked = null;
+  });
+
+  /** The ends offered, soonest first: the boundaries, as how many windows, and the held resets' expiries. */
+  function endOptions(windows: AutopilotWindows): { value: string; label: string; at: number }[] {
+    const bounds = windows.boundaries.map((at, index) => ({ value: String(index + 1), label: boundaryLabel(at, index, windows), at: Date.parse(at) }));
+    const expiries = (windows.reset_expiries ?? []).map((e) => ({ value: `reset:${e.at}`, label: expiryLabel(e), at: Date.parse(e.at) }));
+    return [...bounds, ...expiries].sort((a, b) => a.at - b.at);
+  }
+
+  /** A held reset's expiry as offered: lost unless used by then, which only the owner does. */
+  function expiryLabel(expiry: AutopilotResetExpiry): string {
+    const resets = expiry.count === 1 ? 'your reset expires' : `${expiry.count} of your resets expire`;
+    return `Until ${resets} on ${clockTime(expiry.at)}${expiry.caps ? ` ~${weekShare(estimate(expiry.caps))} of the week` : ''}`;
+  }
+
+  /** The picked end's caps, a boundary's or an expiry's. */
+  function pickedCaps(windows: AutopilotWindows): AutopilotSuggestionCaps | null {
+    if (expiryPicked !== null) return windows.reset_expiries?.find((e) => e.at === expiryPicked)?.caps ?? null;
+    return windows.projection?.caps[(windowsPicked ?? 1) - 1] ?? null;
+  }
 
   /** A boundary as offered: when, how many windows, whether it spends the next week's, and how much of the week it could use. */
   function boundaryLabel(at: string, index: number, windows: AutopilotWindows): string {
@@ -212,7 +238,9 @@
 
   function start(event: SubmitEvent) {
     event.preventDefault();
-    const ends_at = autopilot?.windows ? autopilot.windows.boundaries[(windowsPicked ?? 1) - 1] : new Date(endsAt).toISOString();
+    const ends_at = autopilot?.windows
+      ? (expiryPicked ?? autopilot.windows.boundaries[(windowsPicked ?? 1) - 1])
+      : new Date(endsAt).toISOString();
     void act("Couldn't start the run", () => api.startAutopilotRun(graphId, { ends_at }));
   }
 
@@ -410,20 +438,20 @@
         <div class="grid items-start gap-3 sm:grid-cols-2">
           {#if windows}
             <div>
-              <Field label="Until" description="The end of a five-hour window: a run fills the account's windows until then.">
+              <Field label="Until" description="The end of a five-hour window, or when a reset the account holds expires: a run fills the account's windows until then. It never uses a reset: that stays yours to do.">
                 <Select
-                  options={windows.boundaries.map((at, index) => ({
-                    value: String(index + 1),
-                    label: boundaryLabel(at, index, windows),
-                  }))}
-                  value={String(windowsPicked ?? 1)}
-                  onChange={(value) => (windowsPicked = Number(value))}
+                  options={endOptions(windows).map(({ value, label }) => ({ value, label }))}
+                  value={expiryPicked === null ? String(windowsPicked ?? 1) : `reset:${expiryPicked}`}
+                  onChange={(value) => {
+                    if (value.startsWith('reset:')) expiryPicked = value.slice('reset:'.length);
+                    else [expiryPicked, windowsPicked] = [null, Number(value)];
+                  }}
                   />
               </Field>
             </div>
             {#if windows.projection}
               {@const projection = windows.projection}
-              {@const caps = projection.caps[(windowsPicked ?? 1) - 1] ?? null}
+              {@const caps = pickedCaps(windows)}
               <div class="flex flex-col gap-1.5 text-sm" data-testid="autopilot-projection">
                 <dl class="grid grid-cols-[auto_1fr] items-baseline gap-x-3 gap-y-0.5">
                   <dt class="text-muted">Week left</dt>

@@ -654,10 +654,20 @@ export type AutopilotWindows = {
   boundaries: string[];
   /** Windows after it spend the next week's quota. */
   weekly_reset: string | null;
+  /** When the resets of its limits the account holds expire, offered as ends too: a reset that runs out unused is lost. */
+  reset_expiries?: AutopilotResetExpiry[];
   /** Whether the deployment has the metrics query API a run on this account needs. */
   metrics_query: boolean;
   /** How much of the week a run ending at each boundary could use, as a suggestion's estimate; null when the account's past week doesn't say. */
   projection?: AutopilotProjection | null;
+};
+/** A held reset's expiry, offered as an end. */
+export type AutopilotResetExpiry = {
+  at: string;
+  /** How many of the account's resets expire then. */
+  count: number;
+  /** What a run ending then could use, as a boundary's; null without a projection or past the weekly reset. */
+  caps: AutopilotSuggestionCaps | null;
 };
 /** A run's estimate at each boundary, with what its caps go by, as a suggestion carries them. */
 export type AutopilotProjection = {
@@ -677,16 +687,21 @@ export type Autopilot = {
   run: AutopilotRun | null;
   runs: AutopilotRun[];
 };
-/** A run the runtime suggests before an account's weekly reset, so quota that would lapse is spent (ADR 32). */
+/** A run the runtime suggests before an account's weekly reset or a reset it holds expiring, so quota that would lapse is spent (ADR 32). */
 export type AutopilotSuggestion = {
   account: string;
   graph_id: string;
   graph_name: string;
-  weekly_reset: string;
+  /** Null only on a run until a held reset expires, when the weekly reset isn't known. */
+  weekly_reset: string | null;
   /** How much of the week is left, 0 to 1. */
   left: number;
-  /** The last five-hour boundary before the reset. */
+  /** What the run ends by: the weekly reset, or a held reset expiring. */
+  until?: 'weekly_reset' | 'reset_expiry';
+  /** The last five-hour boundary before the weekly reset, or when a held reset expires. */
   ends_at: string;
+  /** How many of the account's resets expire at `ends_at`; 0 for a run until the weekly reset. */
+  resets_expiring?: number;
   windows: number;
   /** How much of the week those windows could use, from the account's past week: the least of `caps`; null when that doesn't say. */
   estimate: number | null;

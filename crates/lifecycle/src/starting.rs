@@ -486,6 +486,7 @@ mod tests {
         capability::GITHUB,
         capability::PACKAGES,
         capability::SUBSESSIONS,
+        capability::WEB_READ,
         capability::CODEX,
     ];
 
@@ -634,7 +635,10 @@ mod tests {
         // Nothing named: everything on by default, never fewer (codex is chosen, never suggested).
         let plain = matched("What's a monad?", None, &repos(), OFFERED);
         assert_eq!(plain["repo"], Value::Null);
-        assert_eq!(plain["capabilities"], json!(["github", "packages"]));
+        assert_eq!(
+            plain["capabilities"],
+            json!(["github", "packages", "web:read"])
+        );
         assert_eq!(plain["offered"], json!(OFFERED));
 
         // A repository the message names is added, as GitHub spells it; the defaults stay.
@@ -646,7 +650,10 @@ mod tests {
         );
         assert_eq!(named["repo"], "bo0tzz/sloppod");
         assert_eq!(named["repo_from"], "message");
-        assert_eq!(named["capabilities"], json!(["github", "packages"]));
+        assert_eq!(
+            named["capabilities"],
+            json!(["github", "packages", "web:read"])
+        );
 
         // One the GitHub App doesn't reach isn't.
         assert_eq!(
@@ -821,7 +828,7 @@ mod tests {
         };
         assert_eq!(
             capabilities(grants(OFFERED, None, None, id).unwrap()),
-            ["model", "docs", "github", "packages"],
+            ["model", "docs", "github", "packages", "web:read"],
             "codex and sub-sessions only when chosen"
         );
         let codex = ["codex".to_owned()];
