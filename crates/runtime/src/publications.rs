@@ -241,15 +241,28 @@ pub enum By {
 /// What `publication` being published at `link` tells its session's agent.
 fn published_notice(link: &str, publication: &Publication, updated: bool, by: By) -> String {
     let name = &publication.name;
-    match (by, updated) {
-        (By::Proposal, false) => format!("sloppod: {name} is published at {link}"),
+    let id = publication.id;
+    let told = match (by, updated) {
+        (By::Proposal, false) => {
+            format!("sloppod: {name} is published at {link} (publication {id})")
+        }
         (By::Proposal, true) => format!(
-            "sloppod: {name} is published again: {link} now serves the file as it was proposed"
+            "sloppod: {name} is published again: {link} (publication {id}) now serves the file as it was proposed"
         ),
-        (By::Owner, false) => format!("sloppod: the user published {name} at {link}"),
+        (By::Owner, false) => {
+            format!("sloppod: the user published {name} at {link} (publication {id})")
+        }
         (By::Owner, true) => format!(
-            "sloppod: the user published {name} again: {link} now serves the file as it is now"
+            "sloppod: the user published {name} again: {link} (publication {id}) now serves the file as it is now"
         ),
+    };
+    // With no public URL configured, the link is a path on sloppod's own host, which means nothing pasted elsewhere.
+    match link.starts_with('/') {
+        true => format!(
+            "{told}. That's a path on sloppod's own host, which sloppod doesn't know the address of: the user copies the \
+             whole link from the file's card"
+        ),
+        false => told,
     }
 }
 
@@ -260,8 +273,8 @@ fn revoked_notice(publication: &Publication, expired: bool) -> String {
         false => "was revoked",
     };
     format!(
-        "sloppod: {}'s public link {what}; it serves nothing now, so don't offer it again",
-        publication.name
+        "sloppod: {}'s public link (publication {}) {what}; it serves nothing now, so don't offer it again",
+        publication.name, publication.id
     )
 }
 
@@ -826,7 +839,7 @@ impl ProposalKind for Publish {
             .map_err(Error::new)?;
         // `publish` gave the agent the link in a notice of its own, so the proposal's result doesn't hold it too.
         let message = format!(
-            "{} is published (publication {}); its link is in the notice before this one.",
+            "{} is published (publication {}); sloppod tells you its link in a notice of its own.",
             publication.name, publication.id
         );
         Ok(json!({"message": message, "publication": publication.id}))

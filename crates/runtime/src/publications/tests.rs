@@ -1351,14 +1351,17 @@ async fn the_agent_hears_of_its_links(pool: PgPool) {
         done["message"]
             .as_str()
             .unwrap()
-            .contains("link is in the notice before this one"),
+            .contains("tells you its link in a notice"),
         "{done}"
     );
     assert_eq!(
         s.told.take(),
         [(
             s.session.id,
-            format!("sloppod: report.html is published at {url}")
+            format!(
+                "sloppod: report.html is published at {url} (publication {})",
+                publication.id
+            )
         )]
     );
 
@@ -1370,7 +1373,8 @@ async fn the_agent_hears_of_its_links(pool: PgPool) {
         [(
             s.session.id,
             format!(
-                "sloppod: the user published report.html again: {url} now serves the file as it is now"
+                "sloppod: the user published report.html again: {url} (publication {}) now serves the file as it is now",
+                publication.id
             )
         )]
     );
@@ -1383,8 +1387,11 @@ async fn the_agent_hears_of_its_links(pool: PgPool) {
         s.told.take(),
         [(
             s.session.id,
-            "sloppod: report.html's public link was revoked; it serves nothing now, so don't offer it again"
-                .to_owned()
+            format!(
+                "sloppod: report.html's public link (publication {}) was revoked; it serves nothing now, so don't \
+                 offer it again",
+                publication.id
+            )
         )]
     );
     // Revoking it again tells nothing more.
@@ -1403,7 +1410,8 @@ async fn the_agent_hears_of_its_links(pool: PgPool) {
         [(
             s.session.id,
             format!(
-                "sloppod: the user published report.html at {BASE}/public/{new_token}/report.html"
+                "sloppod: the user published report.html at {BASE}/public/{new_token}/report.html (publication {})",
+                again.id
             )
         )]
     );
@@ -1417,8 +1425,58 @@ async fn the_agent_hears_of_its_links(pool: PgPool) {
         s.told.take(),
         [(
             s.session.id,
-            "sloppod: report.html's public link expired; it serves nothing now, so don't offer it again"
-                .to_owned()
+            format!(
+                "sloppod: report.html's public link (publication {}) expired; it serves nothing now, so don't \
+                 offer it again",
+                again.id
+            )
         )]
     );
+}
+
+/// With no public URL configured, the link is a path on sloppod's own host, and the notice says so rather than hand the
+/// agent something that points nowhere once pasted elsewhere.
+#[test]
+fn a_link_without_a_base_is_told_as_a_path() {
+    let now = Utc::now();
+    let publication = Publication {
+        id: Uuid::now_v7(),
+        owner: "dev".into(),
+        session_id: Uuid::now_v7(),
+        shown_id: Uuid::now_v7(),
+        name: "index.html".into(),
+        token_hash: Vec::new(),
+        sealed_token: Vec::new(),
+        snapshot_id: Uuid::now_v7(),
+        content_type: "text/html".into(),
+        size: 1,
+        created_at: now,
+        updated_at: now,
+        expires_at: None,
+        last_served_at: None,
+        revoked_at: None,
+        site: false,
+        files: 1,
+    };
+    let path = "/public/t/index.html";
+    let told = published_notice(&path, &publication, false, By::Proposal);
+    assert!(
+        told.starts_with(&format!(
+            "sloppod: index.html is published at {path} (publication {})",
+            publication.id
+        )),
+        "{told}"
+    );
+    assert!(told.contains("a path on sloppod's own host"), "{told}");
+    assert!(
+        told.contains("copies the whole link from the file's card"),
+        "{told}"
+    );
+    let full = published_notice(
+        "https://pub.example/public/t/index.html",
+        &publication,
+        false,
+        By::Proposal,
+    );
+    assert!(!full.contains("a path"), "{full}");
 }
