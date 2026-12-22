@@ -1034,6 +1034,7 @@ async fn account_with_quota(
         status: QuotaStatus::Allowed,
     };
     let report = Observation {
+        banked: None,
         observed_at: Utc::now(),
         limited: false,
         resets_at: None,

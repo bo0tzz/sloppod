@@ -200,6 +200,7 @@ async fn a_failed_turn_s_limit_never_hides_a_reported_reset(db: PgPool) {
     let failed_at = Utc::now();
     // Claude Code reported the limit, with a reset hours away, just before the turn failed on it.
     let report = Observation {
+        banked: None,
         observed_at: failed_at - Duration::seconds(1),
         limited: true,
         resets_at: Some(failed_at + Duration::hours(5)),
@@ -242,6 +243,7 @@ async fn a_quota_keeps_the_windows_a_report_leaves_out(db: PgPool) {
     };
     let first = Utc::now() - Duration::minutes(10);
     let both = Observation {
+        banked: None,
         observed_at: first,
         limited: false,
         resets_at: None,
@@ -254,6 +256,7 @@ async fn a_quota_keeps_the_windows_a_report_leaves_out(db: PgPool) {
     assert_eq!(quota::store(&db, claude, &both).await.unwrap(), None);
     let reset_at = Utc::now() + Duration::hours(1);
     let refused = Observation {
+        banked: None,
         observed_at: first + Duration::minutes(5),
         limited: true,
         resets_at: Some(reset_at),
@@ -266,6 +269,7 @@ async fn a_quota_keeps_the_windows_a_report_leaves_out(db: PgPool) {
     );
     // A report from between the two that arrives late changes nothing they both had.
     let late = Observation {
+        banked: None,
         observed_at: first + Duration::minutes(1),
         limited: false,
         resets_at: None,
@@ -301,6 +305,7 @@ async fn a_quota_keeps_the_windows_a_report_leaves_out(db: PgPool) {
     assert!(!later.limited);
     // A newer report that says it isn't limited ends it.
     let lifted = Observation {
+        banked: None,
         observed_at: first + Duration::minutes(6),
         limited: false,
         resets_at: None,
@@ -1367,6 +1372,7 @@ async fn every_reported_quota_is_listed_with_its_owner(db: PgPool) {
     let theirs = credential(&db, "someone", "chatgpt").await;
     credential(&db, "dev", "chatgpt").await;
     let report = Observation {
+        banked: None,
         observed_at: Utc::now(),
         limited: false,
         resets_at: None,

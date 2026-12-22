@@ -122,6 +122,7 @@ pub fn routes() -> Router<AppState> {
         .route("/credentials/{id}/default", post(default_credential))
         .route("/credentials/{id}/webhook-secret", put(set_webhook_secret))
         .route("/credentials/{id}/refresh", post(refresh_credential))
+        .route("/credentials/{id}/resets/use", post(use_reset))
         .route("/credentials/{id}/secret", put(replace_secret))
         .route("/quotas", get(list_quotas))
         .route("/spend", get(get_spend))
@@ -1978,6 +1979,35 @@ async fn refresh_credential(
         Some(Ok(row)) => Ok(Json(row.to_api())),
         Some(Err(invalid)) => Err(bad_request(invalid.0)),
         None => Err(not_found()),
+    }
+}
+
+/// Uses one of the resets of its limits one of the user's ChatGPT logins holds, as they confirmed in the UI. Only the
+/// login's owner may: nothing gives an agent or autopilot this, since a used reset can't be got back.
+async fn use_reset(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(id): Path<Uuid>,
+    Json(body): Json<sloppod_protocol::api::UseReset>,
+) -> ApiResult<impl IntoResponse> {
+    let Some(login) = state.credentials.get(&user, id).await? else {
+        return Err(not_found());
+    };
+    match quota::use_reset(&state, &login, &body).await {
+        Ok(used) => Ok(Json(used)),
+        Err(e @ (quota::NotUsed::NotChatGpt | quota::NotUsed::Invalid(_))) => {
+            Err(bad_request(e.to_string()))
+        }
+        // ChatGPT said no before any try went unanswered: none was used.
+        Err(quota::NotUsed::Provider(sloppod_accounts::resets::UseFailed::Rejected(why))) => {
+            Err(ApiError::conflict(why))
+        }
+        Err(quota::NotUsed::Provider(sloppod_accounts::resets::UseFailed::Uncertain(why))) => {
+            Err(ApiError::upstream(format!(
+                "{why}; whether a reset was used isn't known, so try again: the same request uses at most one"
+            )))
+        }
+        Err(quota::NotUsed::Other(e)) => Err(e.into()),
     }
 }
 

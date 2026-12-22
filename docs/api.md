@@ -40,7 +40,7 @@ An answer that doesn't come from the runtime (a proxy in front of it, say) may n
 
 During a rolling deploy (ADR 38) a call can fail for a moment: the replica it reached forwards a call on a session to the replica that owns it, and while the session moves that answers `503` (`unavailable`), "can't be reached; try again" or "the link ... dropped; the call may not have been made".
 A replica that's stopping answers `503` with `retry-after`, and the gateway in front may answer `502`, `503` or `504`, or drop the connection.
-A client tries a call again on `503`, `504`, a `502` that isn't the runtime's own `upstream`, or a network error before the answer's headers, but only a call that's safe to repeat: `GET`, `HEAD`, `PUT` (except `PUT /credentials/{id}/secret`, which checks a ChatGPT login by spending its refresh token), and a `POST` that only reads (`/kube/check`, `/skills/fetch`, `/image-link`).
+A client tries a call again on `503`, `504`, a `502` that isn't the runtime's own `upstream`, or a network error before the answer's headers, but only a call that's safe to repeat: `GET`, `HEAD`, `PUT` (except `PUT /credentials/{id}/secret`, which checks a ChatGPT login by spending its refresh token), a `POST` that only reads (`/kube/check`, `/skills/fetch`, `/image-link`), and `POST /credentials/{id}/resets/use`, whose `redeem_request_id` makes it use at most one reset however often it is sent.
 Any other `POST`, every `PATCH` and every `DELETE` is sent once, since it may have been carried out before it failed (a `DELETE` repeated after it went through answers `404`); its error goes to the user.
 The web UI waits 250 ms, then 1 s, then 2 s (three more tries), or what `retry-after` says when that's at most 10 s; an error after the last try, or a longer `retry-after`, is shown.
 The web UI repeats nothing over `/acp` by itself: a `session/load` that fails is tried again with the connection's own backoff, as on a reconnect, and a call cut off by the socket closing fails, since the runtime may have received it.
@@ -549,6 +549,7 @@ GET    /api/v1/credentials                -> Credential[]
 POST   /api/v1/credentials                -> Credential   body: NewCredential
 POST   /api/v1/credentials/{id}/default   -> Credential   makes it the default for its kind
 POST   /api/v1/credentials/{id}/refresh   -> Credential   reads a github-user token's reach again from GitHub (above)
+POST   /api/v1/credentials/{id}/resets/use -> UsedReset   body: UseReset; uses one of the resets of its limits a ChatGPT login holds (Quotas, "Using a reset"); 400 for a credential that isn't a ChatGPT login, 404 for one that isn't the user's, 409 `conflict` when ChatGPT refused the login or the request and none was used, 502 `upstream` when whether one was used isn't known
 PUT    /api/v1/credentials/{id}/secret    -> Credential   body: {secret: string, other_account?: boolean}; gives a credential a new secret in place, clearing a refusal (above); 400 for one that doesn't check out, another GitHub user's token or an oauth sign-in; 409 for a ChatGPT login of another account without other_account; 404 for one that isn't the user's
 PUT    /api/v1/credentials/{id}/webhook-secret -> Credential   body: {secret: string | null}; sets a GitHub App's webhook secret, or clears it with null; 400 for an empty one, 404 for one that isn't one of the user's GitHub Apps
 DELETE /api/v1/credentials/{id}           -> 204
@@ -613,6 +614,7 @@ type Quota = {
   resets_at: string | null;
   windows: QuotaWindow[];
   observed_at: string;     // when the last report came
+  banked_resets: BankedResets | null;  // the resets of its limits it holds (below); null when it holds none
 };
 
 type QuotaWindow = {
@@ -625,6 +627,55 @@ type QuotaWindow = {
   runs_out_at: string | null;  // when that pace runs it out, if before its reset
 };
 ```
+
+```ts
+type BankedResets = {
+  count: number;           // how many it holds
+  resets: BankedReset[];   // those the provider listed: may be fewer than count, or none
+  observed_at: string;     // when they were last read: listed, or only counted where they weren't listed
+};
+
+type BankedReset = {
+  id: string;
+  kind: string;            // the provider's kind of reset, e.g. "codex_rate_limits"
+  label: string | null;    // what the provider calls it, e.g. "Full reset (Weekly + 5 hr)"
+  count: number;           // how many uses it holds
+  expires_at: string | null;
+  clears: string[] | null; // the windows it refills, where known
+  usable_now: boolean | null;          // where the provider says
+  use_requires_limit: boolean | null;  // whether it can be used only once a limit is reached, where the provider says
+};
+```
+
+**Banked resets**: an account may hold resets of its limits, to use when it chooses: a ChatGPT login's reset credits.
+ChatGPT's usage report counts them (`rate_limit_reset_credits.available_count`), and only when it counts some does the runtime list them (`/wham/rate-limit-reset-credits`, as the Codex CLI does), keeping that list for an hour from when it was read while the count stays the same.
+A list whose own count differs from the usage report's (a reset granted or used between the two reads) is left out until the next read.
+A `codex_rate_limits` reset refills every window of the login.
+Neither is documented, so a report without the count, or with one this doesn't recognise, counts none, and a list that can't be read or isn't as expected leaves `resets` empty; neither changes the limits themselves.
+A reset whose `expires_at` has passed is dropped, and the count with it.
+The web UI shows "N resets · first expires <date>" with the account's limits, in the sidebar, on the home page and in Settings.
+
+```ts
+type UseReset = {
+  redeem_request_id: string;  // made once when the owner confirms, and sent again on every retry
+  credit_id?: string;         // the reset to use; ChatGPT chooses when absent; a retry sends the same as the first try
+};
+
+type UsedReset = {
+  outcome: 'reset' | 'already_redeemed' | 'nothing_to_reset' | 'no_credit';
+  windows_reset: number;      // how many windows it refilled, as ChatGPT says
+  quota: Quota | null;        // the login's quota, read again just after; null if that read stored nothing
+};
+```
+
+**Using a reset**: the login's owner uses one of its resets themselves, from the web UI (`POST /credentials/{id}/resets/use`); nothing lets an agent or autopilot use one, since a used reset can't be got back.
+The runtime sends ChatGPT's `/wham/rate-limit-reset-credits/consume` (as the Codex CLI does) the request's `redeem_request_id` and `credit_id`, as given: it never chooses one itself, so a retry sends what the first try did. The web UI names the first to expire.
+It tries again, with the same id, up to three times while ChatGPT doesn't answer, and answers `502` if none of them gets an answer, or a refusal comes after a try went unanswered (`409` when ChatGPT refused before any did, which used none); a client trying again after a `502` sends the same request, so however many tries get through, ChatGPT uses one reset, and answers the later ones `already_redeemed`, which is as good as `reset`.
+`nothing_to_reset` means ChatGPT's limits on using one don't allow it now, and none was used: a reset can be used only while one of the login's windows has less than 80% left, or any of it used in the reset's last 48 hours.
+`no_credit` means the login holds no such reset any more.
+Whatever ChatGPT answers, the runtime reads the login's usage again at once: a limit the reset ended ends then, so the login is attached again and the sessions waiting on it carry on, as for any report that a limit ended.
+Each use is recorded (`sloppod.quota.reset_used`, docs/deploy.md).
+The web UI offers "Use a reset" by the resets in Settings, says which it uses, what it refills and when it expires, and asks to confirm; it offers only a reset ChatGPT listed, and while none is listed, or the limits as last read don't allow one, it says so instead.
 
 **Spend** ([#461](https://github.com/bo0tzz/sloppod/issues/461)): what sessions on endpoint models have spent, as the endpoints say.
 An endpoint like LiteLLM prices every call and keeps each key's spend and budget, which the key itself reads (`GET /key/info`), so the runtime reads it every five minutes, for each key a session not stopped or purged uses, the way it reads a ChatGPT login's limits, and once more before a key goes (the session stops or is purged, or moves off the endpoint), and keeps each key's latest.
@@ -1714,7 +1765,8 @@ type Dashboard = {
   // The owner's work sessions' proposals (not deleted sessions'), oldest first: every one still to be decided
   // (`in_review`, `changes_requested`, `pending`), each `failed` in the last 7 days that its session hasn't followed
   // with another proposal and whose pull request (a merge's `repo` and `number`) hasn't since been seen merged or
-  // closed, and each `executed` since `since` (by `decided_at`). `review` is its latest review round
+  // closed, whose session hasn't settled since (the failure woke it, so settling again means it dealt with it) and
+  // isn't archived, and each `executed` since `since` (by `decided_at`). `review` is its latest review round
   // (ADR 24), when it has one: `verdict` is absent while the round runs.
   proposals: (Proposal & { review?: { round: number; verdict?: "pass" | "changes"; summary?: string } })[];
   // `ask_user` questions not yet answered, oldest first: the question texts.
@@ -2078,6 +2130,9 @@ Each client address (the last `X-Forwarded-For` entry, else the connection's) ma
 In the UI, a shown file's card has Publish, which asks first and publishes the file as it is now, and, once it's published, Copy public link and Publish again.
 A publish proposal's review shows the snapshot (a raster image inline, other types the pane shows in a frame with an empty `sandbox`, the rest as a download), beside what the link serves now when it updates one, and a first publication offers how long the link lasts.
 Settings lists the live publications, with when each was last opened, to copy or revoke.
+Publishing, from the card or by approving a proposal, puts the public link on the clipboard and says so next to the link, or, if the browser refuses, says that and offers a Copy button; the review stays on the link it published rather than moving on.
+The UI fetches that link with `GET /publications`, since the proposal's result names only the publication.
+Settings → Published files has "Copy the link when I publish", on by default and kept per browser.
 
 ### Waits
 

@@ -794,6 +794,8 @@ export type Proposal = {
     failed?: { title: string; error: string }[];
     /** `sloppod.repo.act_as_owner`: whose token it ended up acting with. */
     login?: string;
+    /** `sloppod.shown.publish`: the publication it made; its link isn't here, since results are kept in the clear. */
+    publication?: string;
   };
   error?: string;
   reason?: string;
@@ -1126,6 +1128,38 @@ export type Quota = {
   resets_at: string | null;
   windows: QuotaWindow[];
   observed_at: string;
+  /** The resets of its limits it holds to use when it chooses; absent or `null` when it holds none. */
+  banked_resets?: BankedResets | null;
+};
+
+/** Resets of an account's limits it holds (a ChatGPT login's reset credits): `resets` lists them where the provider said. */
+export type BankedResets = {
+  count: number;
+  resets: BankedReset[];
+  observed_at: string;
+};
+
+export type BankedReset = {
+  id: string;
+  /** The provider's kind, e.g. `codex_rate_limits`. */
+  kind: string;
+  label: string | null;
+  count: number;
+  expires_at: string | null;
+  /** The windows it refills, where known. */
+  clears: string[] | null;
+  usable_now: boolean | null;
+  use_requires_limit: boolean | null;
+};
+
+/** What ChatGPT said of using a reset: `already_redeemed` is an earlier try's having got through. */
+export type ResetOutcome = 'reset' | 'already_redeemed' | 'nothing_to_reset' | 'no_credit';
+
+export type UsedReset = {
+  outcome: ResetOutcome;
+  windows_reset: number;
+  /** The login's quota, read again just after. */
+  quota: Quota | null;
 };
 
 /** What sessions on endpoint models have spent, as the endpoints last said (#461). */
@@ -1484,6 +1518,9 @@ export const api = {
     // Not repeated: a ChatGPT login is checked by a refresh, which spends its refresh token.
     call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/secret`, { secret, other_account: otherAccount }, { repeatable: false }),
   refreshCredential: (id: string) => call<Credential>('POST', `/credentials/${encodeURIComponent(id)}/refresh`, {}),
+  /** Uses one of a ChatGPT login's resets; `redeemRequestId` is made once per confirm and sent again on every retry, so it's safe to repeat. */
+  useReset: (id: string, redeemRequestId: string, creditId?: string) =>
+    call<UsedReset>('POST', `/credentials/${encodeURIComponent(id)}/resets/use`, { redeem_request_id: redeemRequestId, credit_id: creditId }, { repeatable: true }),
   setWebhookSecret: (id: string, secret: string | null) =>
     call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/webhook-secret`, { secret }),
   setRead: (session: string, seq: number) =>
