@@ -2114,7 +2114,7 @@ The proposal's detail has `previous_snapshot`, the snapshot the file's live link
 `size` is the whole set's, and `files` how many it has.
 Approving it takes one edit, `expires_at` (RFC 3339, in the future), when the link ends; carrying it out publishes the snapshot it names, never a later read, and fails when the agent has retracted the file since, or its session was archived or deleted.
 Approving a site also takes `reviewed_files`, how many files its review listed (the UI sends it once it has the detail's `files`); approving is refused (`400`, the proposal stays pending) unless that is the payload's `files`, and carrying it out checks it against the snapshot again, so a UI from before sites, which shows only the entry page, can't approve one.
-Its result says it's published, and doesn't carry the link: the agent gets that in a `sloppod:` notice just before, `<name> is published at <link> (publication <id>)` (ADR 34, its later 2026-12-22 note).
+Its result says it's published, and doesn't carry the link: the agent gets that in a `sloppod:` notice of its own, `<name> is published at <link> (publication <id>)`, told without a receipt, so one lost while the session moves between replicas isn't sent again (ADR 34, its later 2026-12-22 note).
 With no `<base>` (below) the link is a path, and the notice says so: the agent can't know sloppod's address, so the user copies the whole link from the card.
 
 A snapshot counts towards its owner's quota (`SLOPPOD_PUBLISH_QUOTA`, 500 MiB by default) until it's deleted, and a proposal or publication that would go past it is refused.
