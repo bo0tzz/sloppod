@@ -1232,7 +1232,8 @@ after=$(ctl log "$id" | grep -c 'the runtime restarted' || true)
 
 step "clean up"
 curl -fsS -X DELETE "$api/sessions/$id" >/dev/null
-curl -fsS -X DELETE "$api/sessions/$id2" >/dev/null && id2=
+curl -fsS -X DELETE "$api/sessions/$id2" >/dev/null
+id2=
 curl -fsS -X DELETE "$api/work/graphs/$graph" >/dev/null
 # The credentials go before the run says it passed: an App left behind would make the next run take it for the user's
 # own and skip the webhook and pull request steps, so a run that can't delete it fails; a token left behind keeps
