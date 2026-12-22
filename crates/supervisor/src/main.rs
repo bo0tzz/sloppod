@@ -1740,11 +1740,14 @@ fn local_install_env(env: &[(String, String)], enabled: &str) -> Vec<(String, St
 }
 
 /// `env` for installing the repository's tools: only locked versions, verified against the lockfile's checksums and
-/// provenance (ADR 12). Only for that install: the agent may still add tools and lock them.
+/// provenance (ADR 12). Only for that install: the agent may still add tools and lock them. Quiet, so a failure's
+/// error, which the session keeps and tells the agent of when it differs from the last start's, has no progress lines
+/// with timings that differ on every start.
 fn locked_install_env(env: &[(String, String)]) -> Vec<(String, String)> {
     let mut env = env.to_vec();
     env.push(("MISE_LOCKED".into(), "1".into()));
     env.push(("MISE_LOCKED_VERIFY_PROVENANCE".into(), "1".into()));
+    env.push(("MISE_QUIET".into(), "1".into()));
     env
 }
 
@@ -2310,6 +2313,13 @@ fn parse_df(output: &str) -> Option<(u64, u64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_sessions_own_installs_are_quiet() {
+        // mise's progress lines carry timings, which made every pod start tell the agent of the same failure anew.
+        let env = super::locked_install_env(&[]);
+        assert!(env.contains(&("MISE_QUIET".into(), "1".into())));
+    }
+
     #[test]
     fn a_sync_goes_in_bounded_pieces_and_an_empty_file_still_syncs() {
         let big = vec![b'x'; SYNC_CHUNK * 2 + 1];
@@ -3483,6 +3493,8 @@ mod local_tools_tests {
             let output = std::process::Command::new("mise")
                 .args(["install", "--dry-run"])
                 .envs(local_install_env(&env, &enabled))
+                // A dry run says what it would install only in the progress output that quiet hides.
+                .env("MISE_QUIET", "0")
                 .current_dir(&repo)
                 .stdin(Stdio::null())
                 .output()

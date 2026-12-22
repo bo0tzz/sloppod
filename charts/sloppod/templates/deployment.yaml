@@ -132,6 +132,14 @@ spec:
             - name: SLOPPOD_SESSION_MEMORY
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.session.memoryFloor }}
+            - name: SLOPPOD_SESSION_MEMORY_FLOOR
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.session.memoryStep }}
+            - name: SLOPPOD_SESSION_MEMORY_STEP
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.session.priorityClassName }}
             - name: SLOPPOD_SESSION_PRIORITY_CLASS
               value: {{ . | quote }}
