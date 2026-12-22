@@ -1390,3 +1390,21 @@ fn the_request_root_is_its_forwarded_scheme_and_host() {
     );
     assert_eq!(root(&[("host", "a@b")]), None);
 }
+
+/// An explicit port that's HTTP's default is kept when the request was made over HTTPS.
+#[test]
+fn the_request_root_keeps_a_port_that_isnt_its_scheme_s_default() {
+    let uri: Uri = "/public/t/index.html".parse().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("host", HeaderValue::from_static("pub.example:80"));
+    headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+    assert_eq!(
+        request_root(&headers, &uri).as_deref(),
+        Some("https://pub.example:80")
+    );
+    headers.insert("host", HeaderValue::from_static("pub.example:443"));
+    assert_eq!(
+        request_root(&headers, &uri).as_deref(),
+        Some("https://pub.example")
+    );
+}

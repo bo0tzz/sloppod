@@ -803,7 +803,7 @@ fn show_user_tool() -> Value {
                 "path": {"type": "string", "description": "The file: absolute under /workspace, or relative to your working directory"},
                 "port": {"type": "integer", "description": "Instead of `path`: a port your server listens on"},
                 "title": {"type": "string", "description": "A few words the card shows instead of the name"},
-                "publish": {"type": "boolean", "description": "Also propose publishing the file at a public link, as `propose_publish` (whose description says what a published page's head needs); only when the user wants it shared"},
+                "publish": {"type": "boolean", "description": "Also propose publishing the file at a public link, as a single file (a page with a preview image needs `propose_publish {site: true}`, whose description says what its head needs); only when the user wants it shared"},
             },
         },
     })

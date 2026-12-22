@@ -16,9 +16,10 @@ const URL_PROPERTIES: &[&str] = &[
 ];
 
 /// `html` with the relative URLs of its head's OpenGraph and Twitter `<meta>` tags resolved against `page`, the URL
-/// it's served at. Absolute values, anything else in the page and bytes after its head stay as they are; `None` when
-/// nothing changes.
-pub fn absolute(html: &[u8], page: &Url) -> Option<Vec<u8>> {
+/// it's served at, where they resolve to a URL under `within`, its publication's link. Absolute values, relative ones
+/// that resolve elsewhere, anything else in the page and bytes after its head stay as they are; `None` when nothing
+/// changes.
+pub fn absolute(html: &[u8], page: &Url, within: &str) -> Option<Vec<u8>> {
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut i = 0;
     while let Some(at) = find(html, i, b"<") {
@@ -45,7 +46,7 @@ pub fn absolute(html: &[u8], page: &Url) -> Option<Vec<u8>> {
         }
         let (attributes, end) = attributes(html, name_end);
         if name.eq_ignore_ascii_case(b"meta")
-            && let Some(edit) = meta(html, &attributes, page)
+            && let Some(edit) = meta(html, &attributes, page, within)
         {
             edits.push(edit);
         }
@@ -53,8 +54,7 @@ pub fn absolute(html: &[u8], page: &Url) -> Option<Vec<u8>> {
         // A script's, style's or title's text isn't markup: skip it whole.
         for raw in [&b"script"[..], b"style", b"title", b"textarea"] {
             if name.eq_ignore_ascii_case(raw) {
-                let close = [b"</", raw].concat();
-                i = find_ignore_case(html, i, &close).unwrap_or(html.len());
+                i = end_tag(html, i, raw);
             }
         }
     }
@@ -148,7 +148,12 @@ fn attributes(html: &[u8], mut i: usize) -> (Vec<Attribute<'_>>, usize) {
 
 /// A `<meta>` tag's edit: its `content`'s span and the absolute URL for it, when it's one of [`URL_PROPERTIES`] with a
 /// relative URL.
-fn meta(html: &[u8], attributes: &[Attribute], page: &Url) -> Option<(usize, usize, String)> {
+fn meta(
+    html: &[u8],
+    attributes: &[Attribute],
+    page: &Url,
+    within: &str,
+) -> Option<(usize, usize, String)> {
     let attribute = |name: &str| {
         attributes
             .iter()
@@ -175,7 +180,10 @@ fn meta(html: &[u8], attributes: &[Attribute], page: &Url) -> Option<(usize, usi
     {
         return None;
     }
-    let resolved = page.join(value).ok()?;
+    let resolved = page
+        .join(value)
+        .ok()
+        .filter(|u| u.as_str().starts_with(within))?;
     let (start, end) = content.value?;
     Some((start, end, resolved.to_string()))
 }
@@ -185,6 +193,19 @@ fn find(html: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
         .windows(needle.len())
         .position(|w| w == needle)
         .map(|p| p + from)
+}
+
+/// Where the raw text from `from` ends: at its element's end tag, `</name` followed by whitespace, `/` or `>`.
+fn end_tag(html: &[u8], mut from: usize, name: &[u8]) -> usize {
+    let close = [b"</", name].concat();
+    while let Some(at) = find_ignore_case(html, from, &close) {
+        match html.get(at + close.len()) {
+            None => return html.len(),
+            Some(b) if b.is_ascii_whitespace() || matches!(b, b'/' | b'>') => return at,
+            Some(_) => from = at + 1,
+        }
+    }
+    html.len()
 }
 
 fn find_ignore_case(html: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
@@ -244,12 +265,14 @@ fn escape(value: &str) -> String {
 mod tests {
     use super::*;
 
+    const LINK: &str = "https://pub.example/public/tok/";
+
     fn page() -> Url {
         Url::parse("https://pub.example/public/tok/docs/index.html").unwrap()
     }
 
     fn rewrite(html: &str) -> String {
-        String::from_utf8(absolute(html.as_bytes(), &page()).unwrap_or_else(|| html.into()))
+        String::from_utf8(absolute(html.as_bytes(), &page(), LINK).unwrap_or_else(|| html.into()))
             .unwrap()
     }
 
@@ -269,9 +292,9 @@ mod tests {
         );
         assert!(out.contains(r#"<meta property="og:image" content="https://pub.example/public/tok/docs/preview.png">"#), "{out}");
         assert!(out.contains(r#"<META NAME='twitter:image' CONTENT="https://pub.example/public/tok/img/a%20b.png">"#), "{out}");
-        // A path from the root resolves on the host, as a browser would: the agent writes relative paths.
+        // One that resolves outside the publication, as from its host's root, points at nothing of it: it stays.
         assert!(
-            out.contains(r#"content="https://pub.example/x.png" property=og:image:secure_url"#),
+            out.contains(r#"<meta content=/x.png property=og:image:secure_url />"#),
             "{out}"
         );
         assert!(
@@ -288,18 +311,19 @@ mod tests {
 
     #[test]
     fn absolute_values_and_other_markup_stay() {
-        let pages: [&[u8]; 7] = [
+        let pages: [&[u8]; 8] = [
             br#"<head><meta property="og:image" content="https://cdn.example/a.png"></head>"#,
             br#"<head><meta property="og:image" content="data:image/png;base64,AA"></head>"#,
             br#"<head><meta property="og:image" content=""></head>"#,
             br#"<head><!-- <meta property="og:image" content="a.png"> --></head>"#,
             br#"<head><script>"<meta property='og:image' content='a.png'>"</script></head>"#,
             br#"<head><meta property="og:image"></head>"#,
+            br#"<head><meta property="og:image" content="../../../x.png"></head>"#,
             b"<head><meta property=\"og:image\" content=\"\xff.png\"></head>",
         ];
         for html in pages {
             assert_eq!(
-                absolute(html, &page()),
+                absolute(html, &page(), LINK),
                 None,
                 "{}",
                 String::from_utf8_lossy(html)
@@ -331,6 +355,18 @@ mod tests {
             r#"<head><title>Using <body> and <meta property="og:image" content="x.png"></title><meta property="og:image" content="p.png"></head>"#,
         );
         assert!(out.contains(r#"content="x.png""#), "{out}");
+        assert!(
+            out.contains(r#"content="https://pub.example/public/tok/docs/p.png""#),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn raw_text_ends_only_at_its_own_end_tag() {
+        let out = rewrite(
+            r#"<head><script>let t = "</script-template><body><meta property='og:image' content='s.png'>";</script><meta property="og:image" content="p.png"></head>"#,
+        );
+        assert!(out.contains("content='s.png'"), "{out}");
         assert!(
             out.contains(r#"content="https://pub.example/public/tok/docs/p.png""#),
             "{out}"

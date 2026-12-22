@@ -70,11 +70,16 @@ pub fn site_policy(assets: Option<&str>, scripts: bool) -> String {
 /// The origin a request was made on, as a CSP source to put a path under: its `Host`, with its port, and `http`, which
 /// matches `https` too. `None` when the host isn't a plain host name or address.
 pub fn request_origin(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    origin_as("http", headers, uri)
+}
+
+/// The request's host and port as an origin with `scheme`, whose default port is the one left out.
+fn origin_as(scheme: &str, headers: &HeaderMap, uri: &Uri) -> Option<String> {
     let authority = headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .or_else(|| uri.authority().map(|a| a.as_str()))?;
-    let url = url::Url::parse(&format!("http://{authority}")).ok()?;
+    let url = url::Url::parse(&format!("{scheme}://{authority}")).ok()?;
     if url.path() != "/"
         || !url.username().is_empty()
         || url.password().is_some()
@@ -84,7 +89,7 @@ pub fn request_origin(headers: &HeaderMap, uri: &Uri) -> Option<String> {
     }
     let host = url.host_str()?.to_ascii_lowercase();
     let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
-    Some(format!("http://{host}{port}"))
+    Some(format!("{scheme}://{host}{port}"))
 }
 /// Why a site's approval is refused without the count of files its review listed.
 const SITE_REVIEW: &str = "a site is approved from a review that lists every one of its files; reload the proposal and approve it again";
@@ -147,16 +152,15 @@ fn publish_host<S: AsRef<str>>(publish: &str, ui: impl IntoIterator<Item = S>) -
 /// The scheme and host a request was made on, as the gateway passed them on (`X-Forwarded-Proto`, else `http`): where
 /// a page's preview URLs point when links have no URL of their own.
 pub fn request_root(headers: &HeaderMap, uri: &Uri) -> Option<String> {
-    let origin = request_origin(headers, uri)?;
     let scheme = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split(',').next())
         .map(str::trim);
-    Some(match scheme {
-        Some(s) if s.eq_ignore_ascii_case("https") => origin.replacen("http://", "https://", 1),
-        _ => origin,
-    })
+    match scheme {
+        Some(s) if s.eq_ignore_ascii_case("https") => origin_as("https", headers, uri),
+        _ => request_origin(headers, uri),
+    }
 }
 
 /// The host a request was made on, lowercase, without its port.
@@ -829,7 +833,7 @@ fn proposed(proposal: Uuid, update: bool, site_files: Option<i32>, scripts_off: 
 pub fn tool() -> Value {
     json!({
         "name": TOOL,
-        "description": "Propose publishing a file you showed with `show_user` at a public link anyone can open without a sloppod login, for the user to share; `show_user {path, publish: true}` shows and proposes at once. The file is frozen now, and approving publishes exactly those bytes. Proposing a published file again updates what its link serves. `site: true` adds every file under its directory (no dotfiles), so its relative links work. Only when the user wants it shared: anyone with the link reads it. Before proposing an HTML page, give its head `<title>` and `<meta property=…>` tags so the link unfurls in chat apps: `og:title`, `og:description`, `og:type` (`website`), `og:image` as a relative path to a preview image (PNG or JPEG, about 1200×630) beside it in the same site, and `<meta name=\"twitter:card\" content=\"summary_large_image\">`; the link makes the image's URL absolute when served.",
+        "description": "Propose publishing a file you showed with `show_user` at a public link anyone can open without a sloppod login, for the user to share; `show_user {path, publish: true}` shows and proposes at once. The file is frozen now, and approving publishes exactly those bytes. Proposing a published file again updates what its link serves. `site: true` adds every file under its directory (no dotfiles), so its relative links work. Only when the user wants it shared: anyone with the link reads it. Before proposing an HTML page, give its head `<title>` and `<meta property=…>` tags so the link unfurls in chat apps: `og:title`, `og:description`, `og:type` (`website`), `og:image` as a relative path to a preview image (PNG or JPEG, about 1200×630) beside it, published with `site: true` so the image goes out with the page, and `<meta name=\"twitter:card\" content=\"summary_large_image\">`; the link makes the image's URL absolute when served.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1329,7 +1333,7 @@ impl Publications {
         let bytes = match content_type.as_str() {
             "text/html" => self
                 .page_url(root, token, path)
-                .and_then(|page| unfurl::absolute(&bytes, &page))
+                .and_then(|(page, link)| unfurl::absolute(&bytes, &page, &link))
                 .unwrap_or(bytes),
             _ => bytes,
         };
@@ -1348,8 +1352,9 @@ impl Publications {
         response
     }
 
-    /// The absolute URL a page was requested at: `/public/<token>/<path>` on the links' URL, else on `root`.
-    fn page_url(&self, root: Option<&str>, token: &str, path: &str) -> Option<url::Url> {
+    /// The absolute URL a page was requested at, `/public/<token>/<path>` on the links' URL, else on `root`, and its
+    /// publication's link, `/public/<token>/`, as URLs serialize it.
+    fn page_url(&self, root: Option<&str>, token: &str, path: &str) -> Option<(url::Url, String)> {
         let base = self.links.as_deref().or(root)?.trim_end_matches('/');
         let path = path
             .split('/')
@@ -1357,8 +1362,9 @@ impl Publications {
             .collect::<Vec<_>>()
             .join("/");
         let token = percent_encoding::utf8_percent_encode(token, SEGMENT);
-        let url = url::Url::parse(&format!("{base}{PREFIX}/{token}/{path}")).ok()?;
-        matches!(url.scheme(), "http" | "https").then_some(url)
+        let link = url::Url::parse(&format!("{base}{PREFIX}/{token}/")).ok()?;
+        let url = link.join(&path).ok()?;
+        matches!(url.scheme(), "http" | "https").then(|| (url, link.to_string()))
     }
 }
 
