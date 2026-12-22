@@ -53,6 +53,59 @@ pub struct Authz {
     pub port: u16,
 }
 
+/// A pod sessions reach besides the runtime's, for an end-to-end test whose fake host is one of the deployment's pods:
+/// its namespace, labels and port. They're reached by identity (`toEndpoints`), not by a host: Cilium's DNS-based rules
+/// don't select Cilium's own endpoints, and a Service's address is translated to an endpoint's, on the endpoint's
+/// port, before a session's egress policy sees the connection.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pod {
+    pub namespace: String,
+    /// The pod's own labels; without one the rule would be its namespace's, so [`Pod::refusal`] refuses that.
+    pub labels: BTreeMap<String, String>,
+    pub port: u16,
+}
+
+impl Pod {
+    /// Why the pod isn't one to reach, if it isn't: labels that name none would reach every pod of its namespace,
+    /// and port 0 is any port to Cilium, not none.
+    pub fn refusal(&self) -> Option<String> {
+        if self.labels.is_empty() {
+            return Some(format!(
+                "a pod with no labels: every pod in {} would be reached",
+                self.namespace
+            ));
+        }
+        if self.port == 0 {
+            return Some("a pod on port 0, which is any port".to_owned());
+        }
+        // The rule sets it from `namespace`, which would leave such a pod with no labels of its own.
+        if self.labels.contains_key(NAMESPACE_LABEL) {
+            return Some(format!(
+                "a pod labelled {NAMESPACE_LABEL}, which is its namespace"
+            ));
+        }
+        None
+    }
+}
+
+/// Cilium's label for a pod's namespace.
+const NAMESPACE_LABEL: &str = "k8s:io.kubernetes.pod.namespace";
+
+/// The rule that lets a session reach `pod`, on its port.
+fn pod_rule(pod: &Pod) -> Value {
+    let mut labels: serde_json::Map<String, Value> = pod
+        .labels
+        .iter()
+        .map(|(name, value)| (name.clone(), json!(value)))
+        .collect();
+    labels.insert(NAMESPACE_LABEL.to_owned(), json!(pod.namespace));
+    json!({
+        "toEndpoints": [{"matchLabels": labels}],
+        "toPorts": [{"ports": [{"port": pod.port.to_string(), "protocol": "TCP"}]}],
+    })
+}
+
 pub struct Cilium {
     client: kube::Client,
     namespace: String,
@@ -60,6 +113,7 @@ pub struct Cilium {
     envoy_configs: Api<DynamicObject>,
     runtime_labels: Vec<(String, String)>,
     runtime_port: u16,
+    pods: Vec<Pod>,
     cluster_domain: String,
     ca: Arc<Ca>,
     /// The cluster's CA, which each kube listener's upstream checks the API server against: set at startup, on
@@ -90,6 +144,7 @@ impl Cilium {
         namespace: &str,
         runtime_labels: Vec<(String, String)>,
         runtime_port: u16,
+        pods: Vec<Pod>,
         cluster_domain: &str,
         ca: Arc<Ca>,
     ) -> Self {
@@ -105,6 +160,7 @@ impl Cilium {
             envoy_configs: api(client, namespace, "CiliumEnvoyConfig", "ciliumenvoyconfigs"),
             runtime_labels,
             runtime_port,
+            pods,
             cluster_domain: cluster_domain.to_owned(),
             ca,
             kube_ca: Default::default(),
@@ -871,6 +927,10 @@ impl Enforcer for Cilium {
         }
         let mut rules = vec![runtime_rule(&self.runtime_labels, self.runtime_port)];
         rules.extend(egress_rules(egress, &self.cluster_domain));
+        // Pods the deployment lets sessions reach besides the runtime's (an end-to-end test's fake host).
+        for pod in &self.pods {
+            rules.push(pod_rule(pod));
+        }
         let applied = self
             .patch_policy(id, session_policy(id, &egress.pod_labels, "egress", rules))
             .await?;
@@ -1339,6 +1399,59 @@ mod tests {
         assert_eq!(
             fqdn_selector("productionresultssa*.blob.core.windows.net"),
             json!({"matchPattern": "productionresultssa*.blob.core.windows.net"})
+        );
+    }
+
+    #[test]
+    fn a_reachable_pod_is_selected_by_identity_on_its_port() {
+        let pod = Pod {
+            namespace: "slop".into(),
+            labels: BTreeMap::from([("app".into(), "mock".into())]),
+            port: 8000,
+        };
+        assert_eq!(
+            pod_rule(&pod),
+            json!({
+                "toEndpoints": [{"matchLabels": {
+                    "app": "mock",
+                    "k8s:io.kubernetes.pod.namespace": "slop",
+                }}],
+                "toPorts": [{"ports": [{"port": "8000", "protocol": "TCP"}]}],
+            })
+        );
+        // Read the way the runtime's setting gives it.
+        let read: Pod = serde_json::from_str(
+            r#"{"namespace": "slop", "labels": {"app": "mock"}, "port": 8000}"#,
+        )
+        .unwrap();
+        assert_eq!(read, pod);
+    }
+
+    #[test]
+    fn a_pod_that_names_nothing_is_refused() {
+        let named = |labels: &str, port: u16| -> Pod {
+            serde_json::from_str(&format!(
+                r#"{{"namespace": "slop", "labels": {labels}, "port": {port}}}"#
+            ))
+            .unwrap()
+        };
+        assert_eq!(named(r#"{"app": "mock"}"#, 8000).refusal(), None);
+        // An empty map would select every pod of the namespace, and port 0 is every port.
+        assert!(named("{}", 8000).refusal().is_some());
+        assert!(named(r#"{"app": "mock"}"#, 0).refusal().is_some());
+        // The namespace's own label names no pod in it.
+        assert!(
+            named(r#"{"k8s:io.kubernetes.pod.namespace": "slop"}"#, 8000)
+                .refusal()
+                .is_some()
+        );
+        // A label map that isn't there, or a field that isn't one, doesn't read at all.
+        assert!(serde_json::from_str::<Pod>(r#"{"namespace": "slop", "port": 8000}"#).is_err());
+        assert!(
+            serde_json::from_str::<Pod>(
+                r#"{"namespace": "slop", "label": {"app": "mock"}, "port": 8000}"#
+            )
+            .is_err()
         );
     }
 

@@ -305,6 +305,9 @@ jobs:
         env:
           SLOPPODCTL: ${{ runner.temp }}/cli/sloppodctl
           SLOPPOD_E2E_BROWSER: 1
+          # The fake repository's tools: the installer's Job is minted a token through the mock, which hands out this
+          # one, so mise's calls to the real GitHub are authenticated instead of on the anonymous rate limit.
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           while [ ! -f "$SLOPPOD_SYSTEM_LIBRARIES.status" ]; do sleep 1; done
           [ "$(cat "$SLOPPOD_SYSTEM_LIBRARIES.status")" = 0 ] || { cat "$SLOPPOD_SYSTEM_LIBRARIES.log"; exit 1; }
