@@ -1174,6 +1174,10 @@
           snoozed={snoozedItems}
           snoozedCount={snoozedHighlights.length}
           workDone={view.workDone}
+          shown={view.shown}
+          shownAsOf={view.shownAsOf}
+          onOpenShown={openShown}
+          onShownChanged={() => void view.refreshShown()}
           session={session ?? null}
           onSessionChange={(updated) => view.setSession(updated)}
           plan={latestPlan}

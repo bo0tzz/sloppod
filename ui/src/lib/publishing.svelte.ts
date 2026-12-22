@@ -1,4 +1,5 @@
-import { createSubscriber } from 'svelte/reactivity';
+import { SvelteMap, SvelteSet, createSubscriber } from 'svelte/reactivity';
+import type { Publication } from './api.ts';
 import { timeAgo } from './format.ts';
 
 const tick = createSubscriber((update) => {
@@ -51,3 +52,34 @@ export function endedText(publication: { revoked_at?: string; expires_at?: strin
   if (expired) return expiryText(publication.expires_at, now)!;
   return publication.revoked_at ? `revoked ${timeAgo(publication.revoked_at, now)}` : '';
 }
+
+/** How long a publication made in this tab is marked "just published" in its session's side panel. */
+export const JUST_PUBLISHED_MS = 5 * 60_000;
+
+/**
+ * What this tab published and revoked, by publication id, for the views that show it before their records are fetched
+ * again: a shown file's card, and its session's side panel, which marks one published here for a while.
+ */
+class PublishedHere {
+  /** When each was published here, with what publishing returned, if it did (an approved proposal names only its id). */
+  published = new SvelteMap<string, { at: number; publication?: Publication }>();
+  revoked = new SvelteSet<string>();
+  /** Publish proposals approved here: what one publishes is marked once it's carried out, wherever this tab hears of it. */
+  approved = new SvelteSet<string>();
+
+  publish(id: string, publication?: Publication, at = Date.now()) {
+    this.published.set(id, { at, publication });
+  }
+
+  revoke(id: string) {
+    this.revoked.add(id);
+  }
+
+  /** Whether it was published here within the last few minutes. */
+  isJust(id: string, now = Date.now()): boolean {
+    const at = this.published.get(id)?.at;
+    return at !== undefined && now - at < JUST_PUBLISHED_MS;
+  }
+}
+
+export const publishedHere = new PublishedHere();

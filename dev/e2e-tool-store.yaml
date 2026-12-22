@@ -1,0 +1,59 @@
+# The tool store and cache a run of dev/e2e.sh uses, apart from the dev cluster's own (dev/tool-store.yaml): the run
+# installs into them for real and starts from empty, which mustn't be what the user's other sessions are using. e2e.sh
+# makes the directories as deploy.sh makes the cluster's (owned by the session pods' user) and points the runtime's
+# claims here for the run, putting its own back after.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: sloppod-e2e-tool-store
+spec:
+  capacity:
+    storage: 5Gi
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: dev-tool-store
+  claimRef:
+    namespace: sloppod
+    name: sloppod-e2e-tool-store
+  hostPath:
+    path: /var/local/sloppod/e2e-tool-store
+    type: Directory
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: sloppod-e2e-tool-store-cache
+spec:
+  capacity:
+    storage: 5Gi
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: dev-tool-store
+  claimRef:
+    namespace: sloppod
+    name: sloppod-e2e-tool-store-cache
+  hostPath:
+    path: /var/local/sloppod/e2e-tool-store-cache
+    type: Directory
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sloppod-e2e-tool-store
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: dev-tool-store
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sloppod-e2e-tool-store-cache
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: dev-tool-store
+  resources:
+    requests:
+      storage: 5Gi

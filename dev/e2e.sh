@@ -10,16 +10,25 @@
 # it shows served live and from its copy once parked, waits (#72) for a time, for news, for a signed webhook delivery
 # and for a check (dev/checks), a pull request the user rejects with comments on lines of its diff, which its session is
 # told (#52), signing in to OAuth-only MCP servers (dev/mock-oauth.js: discovery, CIMD, dynamic
-# registration and a client given by hand, a refresh and a revoked refresh token), and a runtime restart in the middle
+# registration and a client given by hand, a refresh and a revoked refresh token), a session on a fake repository whose
+# tools the runtime's installer Job installs into the tool store for real (dev/e2e-repo, which the mock serves as a git
+# host, into a store of the run's own), and a runtime restart in the middle
 # of a turn. It runs the runtime as two replicas (ADR 38), putting the count back at the end: a session reached through
 # the replica that doesn't own it, a proposal and a wait's notice done once, and the owner killed mid-turn. CI runs it
 # on pull requests. It adds an
 # endpoint credential `e2e-mock` for the user if they have none, and deletes the session and work graph it made. For the
 # waits it sets the runtime's `SLOPPOD_WAIT_MIN`, `SLOPPOD_WAIT_CHECK_EVERY_MIN`, `SLOPPOD_WAIT_CHECK_TIMEOUT`,
-# `SLOPPOD_WAIT_PARK_AFTER` and `SLOPPOD_WAIT_TICK` to seconds and points
-# `SLOPPOD_GITHUB_API` at the mock's fake GitHub, and sets `SLOPPOD_PUBLIC_URL` and `SLOPPOD_OAUTH_INSECURE_HTTP`, putting them
-# back at the end; the webhook and pull request steps add a GitHub App
-# `e2e-app`, and are skipped for a user who has an App of their own.
+# `SLOPPOD_WAIT_PARK_AFTER` and `SLOPPOD_WAIT_TICK` to seconds, gives the runtime's tool store claims to the run's own
+# (dev/e2e-tool-store.yaml) and unsets its read-only mount of the store (`SLOPPOD_TOOL_STORE_DIR`), points
+# `SLOPPOD_GITHUB_API` at the mock's fake GitHub, `SLOPPOD_GIT_BASE` at the mock's
+# repository and `SLOPPOD_EGRESS_PODS` at the mock's pod, and sets `SLOPPOD_PUBLIC_URL` and
+# `SLOPPOD_OAUTH_INSECURE_HTTP`, putting them back at the end. The run takes the deployment over while it lasts: it's
+# for the dev cluster up.sh and deploy.sh made, not one other sessions are using (a session placed meanwhile gets the
+# run's settings too). The session on the fake repository is granted its repository with a `github-user` token of the
+# fake GitHub's (`e2e-token`); the installer's own token comes from the owner's App, which the mock mints from
+# `GITHUB_TOKEN` when CI gave the run one, and the run makes `e2e-app` (the fake GitHub's one installation, on
+# `e2e/repo`) before the tools then. The webhook and pull request steps run as `e2e-app`, and are skipped for a user who
+# has an App of their own.
 set -euo pipefail
 
 name=${SLOPPOD_KIND_NAME:-sloppod}
@@ -27,6 +36,9 @@ ctx=kind-$name
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
 port=${SLOPPOD_E2E_PORT:-18081}
+# The fake repository as a session clones it: the mock's Service. A session reaches the mock's pod by its identity
+# (`SLOPPOD_EGRESS_PODS` below): a host's DNS rules don't select Cilium's own endpoints.
+git_base=http://mock-model.sloppod.svc:8000
 export SLOPPOD_URL=http://localhost:$port
 api=$SLOPPOD_URL/api/v1
 k() { kubectl --context "$ctx" -n sloppod "$@"; }
@@ -43,7 +55,7 @@ script() {
     '"e2e:" + ({tools: $tools, say: $say, hold: $hold} | tojson) + ":e2e"'
 }
 # Asks the mock `held` (how many answers it holds) or `release`s them.
-mock() { k exec deploy/mock-model -- curl -fsS -X "$([[ $1 == release || $1 == push ]] && echo POST || echo GET)" "localhost:8000/e2e/$1"; }
+mock() { k exec deploy/mock-model -- curl -fsS -X "$([[ $1 == release || $1 == push || $1 == mint-* ]] && echo POST || echo GET)" "localhost:8000/e2e/$1"; }
 bash_tool() { jq -nc --arg c "$1" '[["Bash", {command: $c, description: "e2e"}]]'; }
 # Polls `$1` (a command) until it succeeds, for up to `$2` seconds.
 until_ok() {
@@ -52,6 +64,18 @@ until_ok() {
     ((SECONDS < deadline)) || return 1
     sleep 3
   done
+}
+
+# The run's own tool store (dev/e2e-tool-store.yaml), emptied first, dotfiles and all: a store serves every session
+# that mounts it, so a run's real installs mustn't land in the dev cluster's, and a rerun mustn't find them there (or,
+# worse, the installer's records of them without the binaries, which it would serve as `InStore`) and skip the install
+# that is the run's point. deploy.sh makes the cluster's directories the same way; these are the run's alone.
+e2e_store() {
+  docker exec "$name-control-plane" sh -c 'mkdir -p /var/local/sloppod/e2e-tool-store \
+    /var/local/sloppod/e2e-tool-store-cache && chown 1000:1000 /var/local/sloppod/e2e-tool-store \
+    /var/local/sloppod/e2e-tool-store-cache && find /var/local/sloppod/e2e-tool-store \
+    /var/local/sloppod/e2e-tool-store-cache -mindepth 1 -delete'
+  k apply -f "$here/e2e-tool-store.yaml" >/dev/null
 }
 
 forwarder=
@@ -67,13 +91,50 @@ forward() {
   until_ok 'kill -0 $forwarder && get me' 60 || fail "the runtime isn't answering through ${1:-svc/sloppod}"
 }
 restore_env() { :; }
+# Credentials this run made are its own to take away, while the runtime's port is still forwarded: an App left
+# behind would look like the user's own to the next run, which would then skip the webhook and pull request steps,
+# and a user token left behind keeps reaching e2e/repo once the runtime reads real GitHub again. One the run reused
+# is the user's, and stays.
+app_created=
+cleanup_app() {
+  [[ -n ${app_created:-} ]] || return 0
+  curl -fsS -X DELETE "$api/credentials/$app_created" >/dev/null 2>&1
+}
+token_created=
+cleanup_token() {
+  [[ -n ${token_created:-} ]] || return 0
+  curl -fsS -X DELETE "$api/credentials/$token_created" >/dev/null 2>&1
+}
+# The real token the run gave the mock, and the App key it checks the minting against, go with it: nothing of either
+# should outlive the run in a cluster that keeps its objects.
+mock_github=0
+cleanup_mock_github() {
+  [[ $mock_github == 1 ]] || return 0
+  k set env deploy/mock-model MOCK_GITHUB_TOKEN- MOCK_GITHUB_APP_PUBKEY- >/dev/null 2>&1 || true
+  k delete secret e2e-mock-github --ignore-not-found >/dev/null 2>&1 || true
+  # The pods that had the token in their environment are gone once the rollout without it has finished.
+  k rollout status deploy/mock-model --timeout 3m >/dev/null 2>&1 || true
+}
+# The session on the fake repository is deleted on a failure too: its pod mounts the run's store, which the next run
+# empties.
+id2=
+cleanup_repo_session() {
+  [[ -n $id2 ]] || return 0
+  curl -fsS -X DELETE "$api/sessions/$id2" >/dev/null 2>&1
+}
 selector=app.kubernetes.io/name=sloppod,app.kubernetes.io/component=runtime
 previews_forwarder=
 # On a failure, every replica's log is printed before restore_env rolls the runtime and they go.
 on_exit() {
   local status=$?
+  cleanup_repo_session || echo "the session $id2 on the fake repository could not be deleted: it stays" >&2
+  cleanup_app || echo "the e2e-app credential $app_created could not be deleted: it stays" >&2
+  cleanup_token || echo "the e2e-token credential $token_created could not be deleted: it stays" >&2
+  cleanup_mock_github
   [[ -n $forwarder ]] && { kill "$forwarder" 2>/dev/null || true; }
   [[ -n $previews_forwarder ]] && { kill "$previews_forwarder" 2>/dev/null || true; }
+  [[ -n ${installer_follower:-} ]] && { kill "$installer_follower" 2>/dev/null || true; }
+  [[ -n ${installer_log:-} ]] && rm -f "$installer_log"
   if ((status != 0)); then
     echo "== the runtime's replicas' logs" >&2
     k logs -l "$selector" --prefix --tail=300 --max-log-requests=5 >&2 || true
@@ -87,10 +148,34 @@ step "the Helm test: egress through the canary's listener reaches the authorizer
 helm test sloppod --kube-context "$ctx" -n sloppod --logs --timeout 5m
 
 step "the scripted model"
-script_changed=$(k create configmap mock-model --from-file="$here/mock-model.js" --dry-run=client -o yaml | k apply -f -)
+# The mock serves the fake repository too, from dev/e2e-repo beside its script: one commit of that directory's
+# `mise.toml` and `mise.lock`, which a session's clone of it gets.
+script_changed=$(k create configmap mock-model \
+  --from-file="$here/mock-model.js" --from-file="$here/e2e-repo/mise.toml" --from-file="$here/e2e-repo/mise.lock" \
+  --dry-run=client -o yaml | k apply -f -)
 k apply -f "$here/mock-model.yaml" >/dev/null
+# The token the mock mints for the installer's Job, whose mise calls go to the real GitHub, and the App key it checks
+# the mint's caller against: CI's own token, in a Secret the run deletes (below), with the App e2e-app's public key.
+# The mock's port is one every session of this cluster may reach, so a real token must not lie open there: only the
+# runtime, which signs with the App's key, gets one. A run given no GITHUB_TOKEN hands out a placeholder GitHub refuses
+# instead, and leaves the App unmade until after the repository's tools are installed (below).
+app_key=
+if [[ -n ${GITHUB_TOKEN:-} ]]; then
+  app_key=$(openssl genrsa -traditional 2048 2>/dev/null)
+  mock_github=1
+  k create secret generic e2e-mock-github --from-literal=MOCK_GITHUB_TOKEN="$GITHUB_TOKEN" \
+    --from-literal=MOCK_GITHUB_APP_PUBKEY="$(printf '%s' "$app_key" | openssl rsa -pubout 2>/dev/null)" \
+    --dry-run=client -o yaml | k apply -f - >/dev/null
+  k set env deploy/mock-model --from=secret/e2e-mock-github >/dev/null
+else
+  k set env deploy/mock-model MOCK_GITHUB_TOKEN- MOCK_GITHUB_APP_PUBKEY- >/dev/null 2>&1 || true
+  k delete secret e2e-mock-github --ignore-not-found >/dev/null 2>&1 || true
+fi
 [[ $script_changed == *configured* ]] && k rollout restart deploy/mock-model >/dev/null
 k rollout status deploy/mock-model --timeout 3m
+# As a run cut short in the tool store's step may have left it.
+mock mint-on >/dev/null
+e2e_store
 oauth_changed=$(k create configmap mock-oauth --from-file="$here/mock-oauth.js" --dry-run=client -o yaml | k apply -f -)
 k apply -f "$here/mock-oauth.yaml" >/dev/null
 [[ $oauth_changed == *configured* ]] && k rollout restart deploy/mock-oauth >/dev/null
@@ -107,12 +192,22 @@ every_before=$(env_before SLOPPOD_WAIT_CHECK_EVERY_MIN)
 timeout_before=$(env_before SLOPPOD_WAIT_CHECK_TIMEOUT)
 park_before=$(env_before SLOPPOD_WAIT_PARK_AFTER)
 tick_before=$(env_before SLOPPOD_WAIT_TICK)
+store_before=$(env_before SLOPPOD_TOOL_STORE_CLAIM)
+cache_before=$(env_before SLOPPOD_TOOL_STORE_CACHE_CLAIM)
+store_dir_before=$(env_before SLOPPOD_TOOL_STORE_DIR)
+git_base_before=$(env_before SLOPPOD_GIT_BASE)
+egress_pods_before=$(env_before SLOPPOD_EGRESS_PODS)
 replicas_before=$(k get deploy sloppod -o jsonpath='{.spec.replicas}')
 # `NAME=value` to put it back, `NAME-` to remove one that wasn't set.
 env_back() { if [[ -n $2 ]]; then echo "$1=$2"; else echo "$1-"; fi; }
 restore_env() {
   k set env deploy/sloppod SLOPPOD_GITHUB_API- SLOPPOD_PUBLIC_URL- SLOPPOD_OAUTH_INSECURE_HTTP- \
     "$(env_back SLOPPOD_WAIT_PARK_AFTER "$park_before")" "$(env_back SLOPPOD_WAIT_TICK "$tick_before")" \
+    "$(env_back SLOPPOD_TOOL_STORE_CLAIM "$store_before")" \
+    "$(env_back SLOPPOD_TOOL_STORE_CACHE_CLAIM "$cache_before")" \
+    "$(env_back SLOPPOD_TOOL_STORE_DIR "$store_dir_before")" \
+    "$(env_back SLOPPOD_GIT_BASE "$git_base_before")" \
+    "$(env_back SLOPPOD_EGRESS_PODS "$egress_pods_before")" \
     "SLOPPOD_WAIT_MIN=${min_before:-10m}" "SLOPPOD_WAIT_CHECK_EVERY_MIN=${every_before:-15m}" \
     "SLOPPOD_WAIT_CHECK_TIMEOUT=${timeout_before:-10s}" >/dev/null 2>&1 || true
   k scale deploy/sloppod "--replicas=${replicas_before:-1}" >/dev/null 2>&1 || true
@@ -121,12 +216,39 @@ restore_env() {
 # session's owner is and isn't.
 k scale deploy/sloppod --replicas=2 >/dev/null
 # A check's run times out after 2 seconds, and checks run every 5 seconds at the most often, which leaves room for one
-# run's wasm call before the next.
-k set env deploy/sloppod SLOPPOD_GITHUB_API=http://mock-model:8000/github SLOPPOD_WAIT_MIN=10s \
+# run's wasm call before the next. The session on the fake repository reaches the mock's pod by its identity, on the
+# one port the mock listens on, and clones the repository from its Service. The runtime's own read-only mount of the
+# store (`SLOPPOD_TOOL_STORE_DIR`) is the chart's store, not the run's, so it's taken away for the run: what the
+# runtime would answer from it without the installer has to come from the installer Job here.
+egress_pods='[{"namespace": "sloppod", "labels": {"app": "mock-model"}, "port": 8000}]'
+k set env deploy/sloppod SLOPPOD_GITHUB_API=http://mock-model:8000/github "SLOPPOD_GIT_BASE=$git_base" \
+  "SLOPPOD_EGRESS_PODS=$egress_pods" SLOPPOD_WAIT_MIN=10s \
   SLOPPOD_WAIT_CHECK_EVERY_MIN=5s SLOPPOD_WAIT_CHECK_TIMEOUT=2s SLOPPOD_WAIT_PARK_AFTER=5s SLOPPOD_WAIT_TICK=2s \
-  "SLOPPOD_PUBLIC_URL=$public" SLOPPOD_OAUTH_INSECURE_HTTP=true >/dev/null
+  "SLOPPOD_PUBLIC_URL=$public" SLOPPOD_OAUTH_INSECURE_HTTP=true \
+  SLOPPOD_TOOL_STORE_CLAIM=sloppod-e2e-tool-store SLOPPOD_TOOL_STORE_CACHE_CLAIM=sloppod-e2e-tool-store-cache \
+  SLOPPOD_TOOL_STORE_DIR- >/dev/null
 k rollout status deploy/sloppod --timeout 5m
 forward
+# The App the webhook and pull request steps act as, and where the installer's token comes from (the runtime mints it
+# from the owner's default App, not from the grant below). It's made here when the run has a real token for the mock to
+# mint — CI's own — so the installer's mise calls to the real GitHub are authenticated; a run without one leaves it for
+# the webhook step, and the installer then runs unauthenticated rather than with a token GitHub refuses. A user who has
+# an App of their own keeps it.
+app=
+if [[ -n $app_key ]] && get credentials | jq -e '[.[] | select(.kind == "github-app")] | length == 0' >/dev/null; then
+  # The key the mock checks the runtime's minting against, made with the Secret above.
+  app=$(post credentials "$(jq -nc --arg key "$app_key" '{kind: "github-app", name: "e2e-app", config: {app_id: "1"}, secret: $key}')" | jq -r .id)
+  app_created=$app
+fi
+# The token the session on the fake repository is granted its repository by: one of the user's (`github-user`), which
+# the fake GitHub serves through `/user` and `/user/repos`. A fine-grained token's shape (`github_pat_`) is checked
+# before the fake GitHub is asked anything. A grant made as the App would do as well in CI, where the mock mints a real
+# token; this keeps the grant's own path out of the App's.
+token=$(get credentials | jq -r '[.[] | select(.kind == "github-user" and .name == "e2e-token")][0].id // empty')
+if [[ -z $token ]]; then
+  token=$(post credentials '{"kind": "github-user", "name": "e2e-token", "secret": "github_pat_e2e_user_token"}' | jq -r .id)
+  token_created=$token
+fi
 credential=$(get credentials | jq -r '[.[] | select(.kind == "endpoint" and .name == "e2e-mock")][0].id // empty')
 if [[ -z $credential ]]; then
   credential=$(post credentials "$(jq -nc '{kind: "endpoint", name: "e2e-mock", secret: "e2e",
@@ -184,6 +306,88 @@ grep -q 'shared=/workspace/home/.local/share/sloppod/tool-store' <<<"$out" && gr
   fail "mise isn't pointed at the view of the tool store"
 grep -Eq 'mount=ro(,|$)' <<<"$out" || fail "the tool store isn't mounted read-only"
 ctl wait "$id" --timeout 120
+
+step "a session on the fake repository gets its tools installed into the store"
+# This is the one step that has a real install run in the runtime's installer Job, from GitHub, into the store: the
+# fake repository (dev/e2e-repo) is served by the mock, and the session is granted it under the fake GitHub's name
+# (`e2e/repo`), so its grant, its clone URL and the runtime's GitHub calls all name the same one. The mock's pod is
+# one sessions reach (`SLOPPOD_EGRESS_PODS`, set above): a session reaches only what its grants, its user's hosts and
+# the deployment name, and the clone happens as its pod starts, so that has to be in place before the session is made.
+tool_check='set -e
+for tool in sops age; do
+  where=$(mise which $tool)
+  echo "from-store $tool=$where real=$(readlink -f "$where")"
+done
+sops --version
+age --version'
+# The installer's pods are gone once the runtime has read their answer, so their logs are followed from the start, for
+# a failure to show what the installer did.
+installer_log=$(mktemp)
+(
+  seen=" "
+  while :; do
+    for pod in $(k get pods -l app.kubernetes.io/component=sloppod-tool-installer -o name 2>/dev/null); do
+      [[ $seen == *" $pod "* ]] && continue
+      # A container still being created has no log to follow yet: it's tried again on the next poll.
+      k get "$pod" -o jsonpath='{.status.containerStatuses[*].state}' 2>/dev/null | grep -Eq 'running|terminated' ||
+        continue
+      seen+="$pod "
+      k logs -f "$pod" --all-containers --prefix >>"$installer_log" 2>&1 &
+    done
+    sleep 1
+  done
+) &
+installer_follower=$!
+# Without a real token to hand out, the installer runs without one: a placeholder from the user's own App, which the
+# runtime would otherwise mint from, is one GitHub refuses.
+[[ -n $app_key ]] || mock mint-off >/dev/null
+installer_diagnosis() {
+  kill "$installer_follower" 2>/dev/null || true
+  echo "-- the installer's logs" >&2
+  cat "$installer_log" >&2
+  echo "-- the run's store" >&2
+  docker exec "$name-control-plane" find /var/local/sloppod/e2e-tool-store -maxdepth 3 >&2 || true
+  echo "-- the session's tools_problem: $(get "sessions/$id2" | jq -r '.tools_problem // "none"')" >&2
+}
+id2=$(post sessions "$(jq -nc --arg p "$(script 'ready {prompts}')" --arg m "$model" --arg t "$token" \
+  '{prompt: $p, title: "e2e tool store", model: $m,
+    grants: [{capability: "repo", params: {repo: "e2e/repo"}, credential: $t}]}')" | jq -r .id)
+echo "$id2"
+# The session's first answer comes after its pod has started, which is after the installer answered: what it locks
+# installs before it, not in the background.
+until_ok "ctl log $id2 | grep -q 'ready 1'" 900 || { installer_diagnosis; fail "the session on the fake repository didn't answer"; }
+out=$(timeout 600 "$ctlbin" prompt "$id2" "$(script 'tools {result}' "$(bash_tool "$tool_check")")" --allow) ||
+  { installer_diagnosis; fail "the session on the fake repository didn't run the tools: $out"; }
+echo "$out" | tail -3
+kill "$installer_follower" 2>/dev/null || true
+# Both run from the store: mise resolves them to the session's view of it, which links into what the installer wrote
+# into it, and the store is read-only to the session. The versions come from the fixture itself, so a Renovate bump of
+# it needs no change here. The fixture names them short (`sops`, `age`), and the installer installs them under their
+# backends (`aqua-getsops-sops`): the view links the one to the other.
+locked() { sed -n "s/^$1 = \"\(.*\)\"$/\1/p" "$here/e2e-repo/mise.toml"; }
+sops_version=$(locked sops)
+age_version=$(locked age)
+[[ -n $sops_version && -n $age_version ]] || fail "the fixture's mise.toml doesn't name sops and age"
+grep -q "from-store sops=.* real=/opt/sloppod/tool-store/aqua-getsops-sops/$sops_version/" <<<"$out" ||
+  { installer_diagnosis; fail "sops isn't the store's: $out"; }
+grep -q "from-store age=.* real=/opt/sloppod/tool-store/aqua-filo-sottile-age/$age_version/" <<<"$out" ||
+  { installer_diagnosis; fail "age isn't the store's: $out"; }
+grep -q "sops $sops_version" <<<"$out" || { installer_diagnosis; fail "sops --version: $out"; }
+grep -q "v$age_version" <<<"$out" || { installer_diagnosis; fail "age --version: $out"; }
+# With a real token to hand out, the installer's Job got it: minting it fell back to none only without one.
+if [[ -n $app ]]; then
+  runtime_logs=$(k logs -l "$selector" --prefix --tail=-1 --max-log-requests=5) ||
+    fail "reading the runtime's logs for the installer's token"
+  if grep -q "minting the tool installer's GitHub token" <<<"$runtime_logs"; then
+    installer_diagnosis
+    fail "the installer ran without the GitHub token the mock had to hand out"
+  fi
+fi
+# Nothing the repository locks was refused, or the session would be running without it (ADR 12).
+get "sessions/$id2" | jq -e '.tools_problem == null' >/dev/null ||
+  { installer_diagnosis; fail "the installer refused a tool: $(get "sessions/$id2" | jq -r .tools_problem)"; }
+ctl wait "$id2" --timeout 120
+mock mint-on >/dev/null
 
 step "the tool installer's pods reach public hosts and nothing in the cluster"
 # The chart's egress policy for the installer's pods (ADR 12), tried from a pod with their label and the session image:
@@ -722,12 +926,17 @@ echo "$out" | tail -3
 [[ $(open_waits) == 0 ]] || fail "stop_waiting left the wait open"
 
 step "an event wait fires at a signed webhook delivery its filter matches, and not at one it doesn't"
-if get credentials | jq -e '[.[] | select(.kind == "github-app")] | length > 0' >/dev/null; then
+if [[ -z $app ]] && get credentials | jq -e '[.[] | select(.kind == "github-app")] | length > 0' >/dev/null; then
   # Its webhook secret would have to change; the waits' own tests cover this.
   echo "skipped: the user has a GitHub App of their own"
 else
-  key=$(openssl genrsa -traditional 2048 2>/dev/null)
-  app=$(post credentials "$(jq -nc --arg key "$key" '{kind: "github-app", name: "e2e-app", config: {app_id: "1"}, secret: $key}')" | jq -r .id)
+  # The App the webhook and pull request steps run as, if the run didn't make one before the fake repository's tools
+  # were installed: the fake GitHub's one installation, on e2e/repo.
+  if [[ -z $app ]]; then
+    key=$(openssl genrsa -traditional 2048 2>/dev/null)
+    app=$(post credentials "$(jq -nc --arg key "$key" '{kind: "github-app", name: "e2e-app", config: {app_id: "1"}, secret: $key}')" | jq -r .id)
+    app_created=$app
+  fi
   webhook_secret=e2e-webhook-secret
   curl -fsS -X PUT -H 'content-type: application/json' -d "{\"secret\": \"$webhook_secret\"}" "$api/credentials/$app/webhook-secret" >/dev/null
   post "sessions/$id/repos" '{"repo": "e2e/repo"}' >/dev/null
@@ -797,6 +1006,7 @@ else
   told=$(ctl log "$id" | grep -c 'your proposal (issue "e2e filed once" on e2e/repo) was approved' || true)
   [[ $told == 1 ]] || fail "the proposal's outcome was told $told times"
   curl -fsS -X DELETE "$api/credentials/$app" >/dev/null
+  app_created=
 fi
 step "a check's first run says how it went: refused a host no grant reaches, and timed out"
 # dev/checks' modules, written into the workspace as the agent would build them: not /tmp, which a pod that parked
@@ -1066,5 +1276,15 @@ after=$(ctl log "$id" | grep -c 'the runtime restarted' || true)
 
 step "clean up"
 curl -fsS -X DELETE "$api/sessions/$id" >/dev/null
+curl -fsS -X DELETE "$api/sessions/$id2" >/dev/null
+id2=
 curl -fsS -X DELETE "$api/work/graphs/$graph" >/dev/null
+# The credentials go before the run says it passed: an App left behind would make the next run take it for the user's
+# own and skip the webhook and pull request steps, so a run that can't delete it fails; a token left behind keeps
+# reaching `e2e/repo` once the runtime reads real GitHub again, which the run says but doesn't fail for. The trap takes
+# both away on an early stop, and says so if it can't.
+cleanup_app || fail "the e2e-app credential $app_created could not be deleted: it stays"
+app_created=
+cleanup_token || echo "the e2e-token credential $token_created could not be deleted: it stays" >&2
+token_created=
 echo PASS
