@@ -1050,13 +1050,13 @@ pub async fn insert_review_session(
     db: &PgPool,
     new: NewSessionRow<'_>,
     proposal: Uuid,
-) -> sqlx::Result<SessionRow> {
+) -> sqlx::Result<()> {
     let mut tx = db.begin().await?;
     let id = new.id;
     insert_session_in(&mut tx, new).await?;
     set_review_session(&mut *tx, proposal, id).await?;
     tx.commit().await?;
-    Ok(get_session(db, id).await?.expect("session just inserted"))
+    Ok(())
 }
 
 async fn insert_session_in(
