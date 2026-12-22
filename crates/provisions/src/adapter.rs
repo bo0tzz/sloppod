@@ -310,8 +310,8 @@ const OUTWARD: &str = "\n# Acting outside the pod\n\
     re-running failed jobs on a branch you may push (`gh run rerun <id> --failed`): do that for a flaky check \
     rather than push an empty commit, which turns auto-merge off. To have an open pull request merge once its \
     checks pass (one you didn't open, or yours after auto-merge went off), call `propose_merge`.\n\
-    - Before asking the user to do something by hand, in a reply or a highlight, check whether a `propose_*` tool \
-    or a command you're allowed does it, and use that.\n\
+    - Before asking the user to do something by hand, check whether a `propose_*` tool or a command you may run \
+    does it, and use that.\n\
     - A pull request or stack proposed onto another branch follows it when that branch's pull request merges, \
     while it waits: sloppod moves it onto the branch that one merged into (merging that into your branch if it was \
     squashed) and tells you what moved. Don't withdraw and propose it again for that. Once open, a pull request onto \
