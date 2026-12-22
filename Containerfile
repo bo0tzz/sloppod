@@ -65,7 +65,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && git clone --depth 1 --branch ${MEMINI_VERSION} https://github.com/eleboucher/memini /memini
 
 FROM node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS session
-ARG MISE_VERSION=2026.12.4
+ARG MISE_VERSION=v2026.12.4
 ARG MISE_SHA256=afd33f0ecd6682a1760541af388d3b3edb005b7b225193af87221cba0bc45128
 ARG ADAPTER_VERSION=0.115.1
 ARG CODEX_ADAPTER_VERSION=2.13.0
@@ -79,14 +79,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 libfontconfig1 libfreetype6 fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
 RUN curl -fsSL -o /usr/local/bin/mise \
-        https://github.com/jdx/mise/releases/download/v${MISE_VERSION}/mise-v${MISE_VERSION}-linux-x64 \
+        https://github.com/jdx/mise/releases/download/${MISE_VERSION}/mise-${MISE_VERSION}-linux-x64 \
     && echo "${MISE_SHA256}  /usr/local/bin/mise" | sha256sum -c - \
     && chmod +x /usr/local/bin/mise
-ARG GH_STACK_VERSION=0.3.0
+ARG GH_STACK_VERSION=v0.3.0
 ARG GH_STACK_SHA256=957e822cfa7e435cd84a297cd96c419b58e51e3ac58be249762c24bd9e45099b
 # gh stack (github/gh-stack), for stacked pull requests; the supervisor links it as a gh extension.
 RUN curl -fsSL -o /usr/local/bin/gh-stack \
-        https://github.com/github/gh-stack/releases/download/v${GH_STACK_VERSION}/linux-amd64 \
+        https://github.com/github/gh-stack/releases/download/${GH_STACK_VERSION}/linux-amd64 \
     && echo "${GH_STACK_SHA256}  /usr/local/bin/gh-stack" | sha256sum -c - \
     && chmod +x /usr/local/bin/gh-stack
 RUN npm install -g @agentclientprotocol/claude-agent-acp@${ADAPTER_VERSION} \

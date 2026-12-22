@@ -100,29 +100,27 @@
     },
     {
       "customType": "regex",
-      "description": "mise binary in the session image. Its MISE_SHA256 is NOT updated by Renovate (see packageRules)",
+      "description": "mise binary in the session image, with its MISE_SHA256 as the digest: github-release-attachments finds it in the release's SHASUMS256.txt and reads the new version's from there. The version is the full tag (v...), since the datasource looks the release up by it",
       "managerFilePatterns": [
         "/(^|/)Containerfile$/"
       ],
       "matchStrings": [
-        "ARG MISE_VERSION=(?<currentValue>\\S+)"
+        "ARG MISE_VERSION=(?<currentValue>\\S+)\\nARG MISE_SHA256=(?<currentDigest>[a-f0-9]{64})"
       ],
       "depNameTemplate": "jdx/mise",
-      "datasourceTemplate": "github-releases",
-      "extractVersionTemplate": "^v(?<version>.+)$"
+      "datasourceTemplate": "github-release-attachments"
     },
     {
       "customType": "regex",
-      "description": "gh-stack binary in the session image. Its GH_STACK_SHA256 is NOT updated by Renovate (see packageRules)",
+      "description": "gh-stack binary in the session image, with its GH_STACK_SHA256 as the digest: github-release-attachments hashes the release's assets to find the one pinned, then hashes the new release's of the same name. The version is the full tag (v...), since the datasource looks the release up by it",
       "managerFilePatterns": [
         "/(^|/)Containerfile$/"
       ],
       "matchStrings": [
-        "ARG GH_STACK_VERSION=(?<currentValue>\\S+)"
+        "ARG GH_STACK_VERSION=(?<currentValue>\\S+)\\nARG GH_STACK_SHA256=(?<currentDigest>[a-f0-9]{64})"
       ],
       "depNameTemplate": "github/gh-stack",
-      "datasourceTemplate": "github-releases",
-      "extractVersionTemplate": "^v(?<version>.+)$"
+      "datasourceTemplate": "github-release-attachments"
     },
     {
       "customType": "regex",
@@ -336,20 +334,6 @@
       ],
       "prConcurrentLimit": 0,
       "automerge": false
-    },
-    {
-      "description": "Renovate cannot compute release-asset sha256s; the PR needs the checksum updated by hand",
-      "matchPackageNames": [
-        "jdx/mise",
-        "github/gh-stack"
-      ],
-      "matchManagers": [
-        "custom.regex"
-      ],
-      "automerge": false,
-      "prBodyNotes": [
-        "**Update the matching `*_SHA256` ARG in `Containerfile` before merging**, or the session image build fails on main. For mise: `gh release download v{{{newVersion}}} -R jdx/mise -p SHASUMS256.txt -O - | grep 'linux-x64$'`. For gh-stack: `curl -fsSL https://github.com/github/gh-stack/releases/download/v{{{newVersion}}}/linux-amd64 | sha256sum`."
-      ]
     },
     {
       "description": "Dev-cluster pins (kind, helm, kubectl, kopium, Cilium, agent-sandbox, postgres, pgvector): weekly; images runs dev/up.sh and dev/e2e.sh with them, check builds pgvector",
