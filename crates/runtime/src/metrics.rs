@@ -697,6 +697,37 @@ pub(crate) mod tests {
         );
     }
 
+    /// Every dashboard panel prices endpoint tokens at the prices kept now, as work items' costs do, so a timeline
+    /// and the total over its range agree, tokens from before a model's first price included.
+    #[test]
+    fn the_dashboards_price_endpoint_tokens_at_one_time() {
+        for (name, dashboard) in [
+            (
+                "spend",
+                include_str!("../../../charts/sloppod/dashboards/spend.json"),
+            ),
+            (
+                "work",
+                include_str!("../../../charts/sloppod/dashboards/work.json"),
+            ),
+        ] {
+            let queries: Vec<&str> = dashboard
+                .lines()
+                .filter(|line| line.trim_start().starts_with("\"expr\""))
+                .collect();
+            let count = |what: &str| {
+                queries
+                    .iter()
+                    .map(|q| q.matches(what).count())
+                    .sum::<usize>()
+            };
+            let uses = count("sloppod.endpoint.price");
+            let fixed = count("last_over_time(sloppod.endpoint.price[1d] @ now())");
+            assert!(uses > 0, "{name}");
+            assert_eq!(uses, fixed, "{name}");
+        }
+    }
+
     #[test]
     fn the_gauges_are_reported_only_while_the_job_is_confirmed_and_not_once_stopping() {
         let mut holding = Holding::default();

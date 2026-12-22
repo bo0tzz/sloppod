@@ -643,6 +643,13 @@ impl MoveTo {
             .switch_provider(
                 session,
                 || async {
+                    // The model it leaves is priced while its key still reaches it, if no poll priced it yet: once
+                    // it's quiet enough to move, and not for long.
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        crate::spend::price_missing(state, &old_context, Some(&old_model)),
+                    )
+                    .await;
                     db::set_model_and_endpoint(&state.db, session, &model, new_grant.as_ref())
                         .await?;
                     state.providers.provision(&moved_context).await?;
@@ -667,6 +674,13 @@ impl MoveTo {
             .await?;
         if !moved {
             return Ok(false);
+        }
+        // And the one it's on now, on its first use, as placing a session does.
+        {
+            let state = state.clone();
+            tokio::spawn(async move {
+                crate::spend::price_missing(&state, &moved_context, Some(&model)).await;
+            });
         }
         // What the old grant had made is no longer needed, unless the new one is on the same endpoint: what its key
         // spent since the last read is read first, and a release that fails is left to the sweep.
