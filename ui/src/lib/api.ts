@@ -988,6 +988,8 @@ export type ProposalDetail = Proposal & {
   interdiff_error?: string;
   /** `sloppod.shown.publish` of a file published already: the snapshot its link serves now. */
   previous_snapshot?: string | null;
+  /** The type of that snapshot, which may differ from the proposed one's. */
+  previous_content_type?: string | null;
 };
 
 /** Pull requests that build on each other, bottom first; each merges into the one below it. */

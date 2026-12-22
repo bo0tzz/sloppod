@@ -2016,7 +2016,7 @@ The runtime reads the file once, as `show_user` does (live while the pod is up, 
 It then files a `sloppod.shown.publish` proposal for it, with the payload `{shown, snapshot, name, content_type, size, update}`; `update` says the file has a live link already.
 The kind's own tool (`propose_publish.prepared`) refuses every call, so only the runtime makes a payload that names a snapshot.
 A standing approval never approves one, and it isn't reviewed.
-The proposal's detail has `previous_snapshot`, the snapshot the file's live link serves now, or `null`.
+The proposal's detail has `previous_snapshot`, the snapshot the file's live link serves now, or `null`, and `previous_content_type`, that snapshot's type.
 Approving it takes one edit, `expires_at` (RFC 3339, in the future), when the link ends; carrying it out publishes the snapshot it names, never a later read, and fails when the agent has retracted the file since, or its session was archived or deleted.
 Its result says it's published, and doesn't carry the link.
 

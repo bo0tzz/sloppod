@@ -3421,7 +3421,7 @@ async function handleApi(req, res, url) {
       if (proposal.kind === 'sloppod.skill.save') return json(res, 200, { ...proposal, ...proposedSkillDetail(proposal.payload) });
       if (proposal.kind === 'sloppod.shown.publish') {
         const live = [...publications.values()].find((p) => p.shown_id === proposal.payload.shown && !p.revoked_at);
-        return json(res, 200, { ...proposal, previous_snapshot: live?.snapshot ?? null });
+        return json(res, 200, { ...proposal, previous_snapshot: live?.snapshot ?? null, previous_content_type: (live && snapshots.get(live.snapshot)?.type) ?? null });
       }
       if (proposal.kind !== 'sloppod.repo.act_as_owner') return json(res, 200, proposal);
       // As the runtime's detail: the tokens the user can pick from.
