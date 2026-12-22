@@ -192,6 +192,9 @@ function isAppJwt(authorization) {
   }
 }
 
+/// The `github-user` token dev/e2e.sh grants the session on the fake repository by.
+const E2E_USER_TOKEN = "github_pat_e2e_user_token";
+
 function github(method, path, accept, authorization) {
   const route = path.slice("/github".length);
   const installation = { id: 1, permissions: { metadata: "read", contents: "write", pull_requests: "write", issues: "write" } };
@@ -199,9 +202,12 @@ function github(method, path, accept, authorization) {
     return { slug: "e2e", events: ["pull_request", "issues", "issue_comment", "release", "workflow_run"] };
   }
   if (method === "GET" && route === "/app/installations") return [installation];
-  // A `github-user` token is inspected with these: whose it is, and what it reaches. Only `e2e/repo`, writable.
-  if (method === "GET" && route === "/user") return { login: "e2e" };
-  if (method === "GET" && route === "/user/repos") {
+  // A `github-user` token is inspected with these: whose it is, and what it reaches. Only `e2e/repo`, writable, and
+  // only for the run's own token (`e2e-token` in dev/e2e.sh): a real token of the user's that the runtime refreshes
+  // here while the run points it at this mock gets an error, which leaves what the runtime keeps of it as it was.
+  if (method === "GET" && (route === "/user" || route === "/user/repos")) {
+    if ((authorization || "").replace(/^(Bearer|token) /i, "") !== E2E_USER_TOKEN) return { status: 503 };
+    if (route === "/user") return { login: "e2e" };
     return [{ full_name: GITHUB_REPO, private: true, permissions: { push: true } }];
   }
   if (method === "POST" && route === "/app/installations/1/access_tokens") {
@@ -349,6 +355,10 @@ http
       }
       if (path.startsWith("/github/")) {
         const found = github(req.method, path, req.headers.accept || "", req.headers.authorization);
+        if (found?.status !== undefined) {
+          res.writeHead(found.status, { "content-type": "application/json" });
+          return res.end(JSON.stringify({ message: "not the e2e token" }));
+        }
         if (found?.diff !== undefined) {
           res.writeHead(200, { "content-type": "text/plain" });
           return res.end(found.diff);

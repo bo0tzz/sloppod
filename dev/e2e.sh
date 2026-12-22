@@ -287,6 +287,9 @@ installer_log=$(mktemp)
   while :; do
     for pod in $(k get pods -l app.kubernetes.io/component=sloppod-tool-installer -o name 2>/dev/null); do
       [[ $seen == *" $pod "* ]] && continue
+      # A container still being created has no log to follow yet: it's tried again on the next poll.
+      k get "$pod" -o jsonpath='{.status.containerStatuses[*].state}' 2>/dev/null | grep -Eq 'running|terminated' ||
+        continue
       seen+="$pod "
       k logs -f "$pod" --all-containers --prefix >>"$installer_log" 2>&1 &
     done
@@ -309,7 +312,8 @@ echo "$id2"
 # The session's first answer comes after its pod has started, which is after the installer answered: what it locks
 # installs before it, not in the background.
 until_ok "ctl log $id2 | grep -q 'ready 1'" 900 || { installer_diagnosis; fail "the session on the fake repository didn't answer"; }
-out=$(timeout 600 "$ctlbin" prompt "$id2" "$(script 'tools {result}' "$(bash_tool "$tool_check")")" --allow)
+out=$(timeout 600 "$ctlbin" prompt "$id2" "$(script 'tools {result}' "$(bash_tool "$tool_check")")" --allow) ||
+  { installer_diagnosis; fail "the session on the fake repository didn't run the tools: $out"; }
 echo "$out" | tail -3
 kill "$installer_follower" 2>/dev/null || true
 # Both run from the store: mise resolves them to the session's view of it, which links into what the installer wrote
