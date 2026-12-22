@@ -1142,8 +1142,8 @@ pub enum WakeFor {
     /// News it has to act on about its own work (`Queued::own_work`): woken as for [`WakeFor::News`], and also when
     /// it's held after its autopilot run (ADR 32's note of 2026-12-10).
     OwnWork,
-    /// Its wait for its usage limit ended, with work it was doing when it hit the limit: woken as for a message, and
-    /// told apart only in what the wake is logged as.
+    /// Its wait for a usage limit ended: at the reset, at a timed probe of a limit with no known reset, or moved to now
+    /// (a steer, a quota report). Woken as for a message, told apart only in what the wake is logged as.
     LimitReset,
 }
 
