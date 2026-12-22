@@ -2,10 +2,12 @@
   import { Icon, ModalBody, modalManager } from '@immich/ui';
   import { mdiDownload, mdiEarth, mdiFileOutline, mdiImageOutline, mdiLanConnect, mdiOpenInApp } from '@mdi/js';
   import { api, type Publication, type Shown } from '#lib/api.ts';
-  import { bytes, clockTime } from '#lib/format.ts';
+  import { absoluteTime, bytes, clockTime } from '#lib/format.ts';
+  import { clock, expiryText, isLive } from '#lib/publishing.svelte.ts';
   import { INLINE_TYPES, isPort, publicLink, shownUrl, type PaneTarget } from '#lib/shown.ts';
   import { Copier, publishCopy, startCopy, type CopyState } from '#lib/copy.svelte.ts';
   import Dialog from './Dialog.svelte';
+  import PublishModal from './PublishModal.svelte';
   import PublishedLink from './PublishedLink.svelte';
 
   /**
@@ -14,8 +16,8 @@
    * downloaded, and with previews on (`onOpen`), open in the pane beside the chat. A port is a card that opens it there.
    * While the session isn't running, or the file is gone from its workspace, what's served of it is the copy kept from the
    * last read, so the card says when that was. A retracted one stays, muted, with the agent's reason, and offers nothing to open.
-   * The owner can publish a file at a public link from here, as it is now, which copies the link unless they turned that
-   * off in Settings, and copy the link of one that's published.
+   * The owner can publish a file at a public link from here, as it is now and for as long as they pick, which copies the
+   * link unless they turned that off in Settings, and copy the link of one that's published.
    */
   let { shown, copy = false, onOpen }: { shown: Shown; copy?: boolean; onOpen?: (target: PaneTarget) => void } = $props();
 
@@ -40,8 +42,16 @@
 
   /** What publishing from this card made, until the records are fetched again. */
   let publishedHere = $state<Publication | null>(null);
-  // What this card just published is newer than what it was loaded with, which may have expired or been revoked since.
-  const publication = $derived((publishedHere?.shown_id === file?.id ? publishedHere : null) ?? file?.publication ?? null);
+  /** A link this card found ended when it read the records again, though what it was given still shows it. */
+  let endedHere = $state<string | null>(null);
+  /** The file's link, the newer of what's fetched and what this card published; one past its expiry has ended, though
+   * the sweep hasn't revoked it yet. */
+  const publication = $derived.by(() => {
+    const here = publishedHere?.shown_id === file?.id ? publishedHere : null;
+    const fetched = file?.publication ?? null;
+    const newest = here && (!fetched || here.updated_at >= fetched.updated_at) ? here : fetched;
+    return newest && newest.id !== endedHere && isLive(newest, clock.now) ? newest : null;
+  });
   let publishing = $state(false);
   let publishError = $state<string | null>(null);
   const linkCopier = new Copier();
@@ -50,22 +60,38 @@
 
   async function publish() {
     if (!file) return;
-    const again = publication !== null;
-    const confirmed = await modalManager.showDialog({
-      title: again ? 'Publish it again?' : 'Publish at a public link?',
-      prompt: again
-        ? 'Its public link will serve the file as it is now.'
-        : 'Anyone with the link can open the file as it is now, without signing in, until you revoke it in Settings.',
-      confirmText: again ? 'Publish again' : 'Publish',
-    });
-    if (confirmed !== true) return;
+    const confirmed = await modalManager.show(PublishModal, { publication });
+    if (!confirmed) return;
     publishing = true;
     publishError = null;
     justPublished = null;
     // Started now, in what's left of the click on Publish, for browsers that count that strictly.
     const copy = publishCopy.enabled ? startCopy() : null;
     try {
-      publishedHere = await api.publishShown(file.session_id, file.id);
+      let expiresAt = confirmed.expiresAt;
+      // Kept, the link's expiry is read again and sent as it is: this card's record may be stale (revoked, or its expiry
+      // changed, in another tab). One that ended isn't made again. One that ends after the read either has the runtime
+      // refuse its expiry as past, or is made again with that same expiry, already past: never with none.
+      if (confirmed.keep) {
+        const now = (await api.listShown(file.session_id)).find((item) => item.id === file.id);
+        const live = now && !isPort(now) ? now.publication : undefined;
+        if (!live || live.id !== confirmed.keep.id || !isLive(live)) {
+          copy?.give(null);
+          endedHere = confirmed.keep.id;
+          if (live && isLive(live)) publishedHere = live;
+          publishError = 'Its link ended meanwhile: publish it again to pick how long a new one lasts.';
+          return;
+        }
+        // Its expiry changed since the card loaded (another tab, an approved proposal): the owner confirms the new one.
+        if (live.expires_at !== confirmed.keep.expires_at) {
+          copy?.give(null);
+          publishedHere = live;
+          publishError = `Its link's expiry changed meanwhile: it ${expiryText(live.expires_at, Date.now()) ?? "doesn't expire"} now. Publish again to keep that, or pick another.`;
+          return;
+        }
+        expiresAt = live.expires_at;
+      }
+      publishedHere = await api.publishShown(file.session_id, file.id, expiresAt);
       if (!publishedHere.url) {
         copy?.give(null);
         publishError = "Published, but its link couldn't be loaded: find it in Settings, under Published files.";
@@ -175,8 +201,9 @@
           {linkCopier.state === 'copied' ? 'Copied' : linkCopier.state === 'failed' ? "Couldn't copy: the browser refused" : 'Copy public link'}
         </button>
       {/if}
-      <!-- A site is published again only through a proposal, where every file it would serve is reviewed. -->
-      {#if !publication?.site || (publication.expires_at && Date.parse(publication.expires_at) <= Date.now())}
+      <!-- A site is published again only through a proposal, where every file it would serve is reviewed. One past its
+           expiry has ended, so it's published anew. -->
+      {#if !publication?.site}
         <button
           type="button"
           class="text-primary flex items-center gap-1 text-sm"
@@ -187,6 +214,11 @@
           {#if !publication}<Icon icon={mdiEarth} size="1.1em" aria-hidden />{/if}
           {publication ? 'Publish again' : 'Publish'}
         </button>
+      {/if}
+      {#if publication?.expires_at}
+        <span class="text-muted text-sm" title={absoluteTime(publication.expires_at)} data-testid="shown-publication-expiry">
+          Its link {expiryText(publication.expires_at, clock.now)}
+        </span>
       {/if}
     </div>
     {#if justPublished && justPublished.id === publication?.id}

@@ -42,6 +42,7 @@
   import { workHref, workTitle } from '#lib/work-refs.svelte.ts';
   import { absoluteTime, bytes } from '#lib/format.ts';
   import { INLINE_TYPES, publicLink, snapshotUrl } from '#lib/shown.ts';
+  import { DEFAULT_PUBLISH_FOR, PUBLISH_FOR, publishExpiry, type PublishFor } from '#lib/publishing.svelte.ts';
   import SiteReview from './SiteReview.svelte';
   import {
     actingAs,
@@ -165,7 +166,7 @@
       : null,
   );
   /** For publishing: how long the link lasts, in days, or never. */
-  let publishFor = $state<'never' | '1' | '7' | '30'>('never');
+  let publishFor = $state<PublishFor>(DEFAULT_PUBLISH_FOR);
   /** What approving a publish here made: its link, and whether that went to the clipboard by itself. The modal stays on
    * it to say so, rather than moving on. */
   let published = $state<{ proposal: string; id: string; link: string | null; copied: CopyState; missing: 'unloaded' | 'revoked' | 'unknown' | null } | null>(null);
@@ -294,7 +295,8 @@
     if (issueUpdates) edits.updates = updateDrafts.filter((draft) => draft.make).map(({ make: _make, ...update }) => update);
     if (pr && autoMerge !== (pr.auto_merge === true)) edits.auto_merge = autoMerge;
     if (stack && autoMerge !== (stack.auto_merge === true)) edits.auto_merge = autoMerge;
-    if (publishing && publishFor !== 'never') edits.expires_at = new Date(Date.now() + Number(publishFor) * 86_400_000).toISOString();
+    const expiresAt = publishing ? publishExpiry(publishFor) : undefined;
+    if (expiresAt) edits.expires_at = expiresAt;
     if (publishing?.site && detail.files) edits.reviewed_files = detail.files.length;
     // The link exists only once it's carried out, but the clipboard write starts now, in the click, for browsers that
     // count that strictly.
@@ -779,10 +781,9 @@
               <label class="flex items-center gap-2 text-sm">
                 The link lasts
                 <select class="bg-light-100 rounded-lg px-2 py-1" bind:value={publishFor} data-testid="proposal-publish-expiry">
-                  <option value="never">until you revoke it</option>
-                  <option value="1">a day</option>
-                  <option value="7">a week</option>
-                  <option value="30">30 days</option>
+                  {#each PUBLISH_FOR as choice (choice.value)}
+                    <option value={choice.value}>{choice.label}</option>
+                  {/each}
                 </select>
               </label>
             {/if}
