@@ -140,6 +140,7 @@ pub fn start(state: &AppState, provider: Option<SdkMeterProvider>) {
     let held = HOLDING.clone();
     register(&provider.meter("sloppod"), readings.clone(), held.clone());
     register_replica(&provider.meter("sloppod"), state);
+    register_pod_memory(&provider.meter("sloppod"), state);
     register_egress(
         &provider.meter("sloppod"),
         state.replica,
@@ -644,6 +645,83 @@ fn register_replica(meter: &Meter, state: &AppState) {
     );
 }
 
+
+/// The gauges of each session pod's memory (ADR 39), as its last reading on a link to this replica said, by
+/// `sloppod.session.id`. A session's series come from the replica that owns it, which is where its pod links.
+fn register_pod_memory(meter: &Meter, state: &AppState) {
+    use sloppod_protocol::link::Memory;
+    type Values = Box<dyn Fn(&Memory) -> Vec<(Option<KeyValue>, f64)> + Send + Sync>;
+    let gauge = |name: &'static str, description: &'static str, unit: &'static str, values: Values| {
+        let state = state.clone();
+        meter
+            .f64_observable_gauge(name)
+            .with_description(description)
+            .with_unit(unit)
+            .with_callback(move |observer| {
+                for (session, memory) in state.pod_memory.standing(std::time::Instant::now()) {
+                    let id = KeyValue::new("sloppod.session.id", session.to_string());
+                    for (attribute, value) in values(&memory) {
+                        let attributes: Vec<KeyValue> =
+                            std::iter::once(id.clone()).chain(attribute).collect();
+                        observer.observe(value, &attributes);
+                    }
+                }
+            })
+            .build()
+    };
+    let one = |read: fn(&Memory) -> u64| -> Values { Box::new(move |m| vec![(None, read(m) as f64)]) };
+    gauge(
+        "sloppod.session.memory.limit",
+        "A session pod's memory limit (memory.max) as it is now; none while it has no limit",
+        "By",
+        Box::new(|m| m.limit.map(|l| (None, l as f64)).into_iter().collect()),
+    );
+    gauge(
+        "sloppod.session.memory.current",
+        "A session pod's memory (memory.current), page cache included",
+        "By",
+        one(|m| m.current),
+    );
+    gauge(
+        "sloppod.session.memory.used",
+        "A session pod's memory the kernel can't reclaim: memory.current less page cache, tmpfs counted back in",
+        "By",
+        one(Memory::used),
+    );
+    gauge(
+        "sloppod.session.memory.stat",
+        "A session pod's memory by memory.stat's anon, file, shmem and kernel",
+        "By",
+        Box::new(|m| {
+            [("anon", m.anon), ("file", m.file), ("shmem", m.shmem), ("kernel", m.kernel)]
+                .into_iter()
+                .map(|(kind, v)| (Some(KeyValue::new("sloppod.memory.stat", kind)), v as f64))
+                .collect()
+        }),
+    );
+    gauge(
+        "sloppod.session.memory.pressure",
+        "A session pod's memory pressure, memory.pressure's some and full avg10, where the kernel has PSI",
+        "%",
+        Box::new(|m| {
+            [("some", m.pressure_some), ("full", m.pressure_full)]
+                .into_iter()
+                .filter_map(|(kind, v)| Some((Some(KeyValue::new("sloppod.memory.pressure", kind)), v?)))
+                .collect()
+        }),
+    );
+    gauge(
+        "sloppod.session.memory.events",
+        "A session pod's memory.events counts since its container started: max (reclaim at the limit), oom, oom_kill",
+        "{event}",
+        Box::new(|m| {
+            [("max", m.events_max), ("oom", m.events_oom), ("oom_kill", m.events_oom_kill)]
+                .into_iter()
+                .map(|(kind, v)| (Some(KeyValue::new("sloppod.memory.event", kind)), v as f64))
+                .collect()
+        }),
+    );
+}
 #[cfg(test)]
 pub(crate) mod tests {
     use chrono::Duration;

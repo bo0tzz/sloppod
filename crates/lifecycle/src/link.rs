@@ -484,6 +484,7 @@ async fn launch_for(
         skills,
         git_identities,
         kube: crate::kube::config_for(state, session.id).await,
+        memory_thresholds: None,
     };
     Ok((launch, agent, identities_owed))
 }
@@ -627,6 +628,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
         uploads,
         redirect,
         streams_to,
+        memory: _,
     }) = hello(&mut stream).await
     else {
         tracing::warn!(session = %session_id, "supervisor connected without a hello");
@@ -772,6 +774,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             let _ = tx.send(ToSupervisor::Attach {
                 runtime_build: state.config.build.clone(),
                 address: state.config.own_url(),
+                memory_thresholds: None,
             });
             state.traces.found_running(session_id);
             agent.started_as(&running.ready);
@@ -1071,6 +1074,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                     report,
                 ));
             }
+            FromSupervisor::Memory(reading) => keep_memory(&state, session_id, reading),
             FromSupervisor::RunResult { id, output, error } => {
                 agent.run_result(id, output, error);
             }
@@ -2157,5 +2161,18 @@ mod tests {
                 .contains("no problem")
         );
         assert_eq!(tools_news(None, None), None);
+    }
+}
+
+/// Keeps a pod's memory reading for the replica's gauges (ADR 39), and records the `oom`s and `oom_kill`s new in it.
+fn keep_memory(state: &AppState, id: Uuid, reading: sloppod_protocol::link::Memory) {
+    let new = state
+        .pod_memory
+        .keep(id, reading, std::time::Instant::now());
+    for (kind, count) in [("oom", new.oom), ("oom_kill", new.oom_kill)] {
+        if count > 0 {
+            tracing::warn!(session = %id, kind, count, "the session's pod ran out of memory");
+            state.events.emit(id, crate::events::out_of_memory(kind, count));
+        }
     }
 }

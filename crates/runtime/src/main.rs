@@ -320,6 +320,7 @@ async fn main() -> anyhow::Result<()> {
         replica,
         fanout: sloppod_state::fanout::Fanout::new(outbox.clone()),
         connections: Default::default(),
+        pod_memory: Default::default(),
         blobs,
         dialbacks: Default::default(),
         kube_access,
