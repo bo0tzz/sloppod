@@ -9658,7 +9658,7 @@ test("a held reset's expiry is an end to run until, in the picker and as a sugge
     await page.goto('/settings');
     const suggested = page.getByTestId('quota').getByTestId('autopilot-suggestion');
     await expect(suggested.getByTestId('autopilot-suggestion-title')).toHaveText('Autopilot run until your reset expires');
-    await expect(suggested.getByText('Run until')).toHaveAttribute('title', /2 resets the account holds expire: lost unless you use it by then/);
+    await expect(suggested.getByText('Run until', { exact: true })).toHaveAttribute('title', /2 resets the account holds expire: lost unless you use it by then/);
     // Put off, it stays off until that expiry, not the weekly reset.
     await suggested.getByRole('button', { name: 'Not now' }).click();
     await expect(suggested).toHaveCount(0);
