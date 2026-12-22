@@ -465,13 +465,20 @@ namespace_grant=$(post "sessions/$id/grants" '{"capability": "namespace", "param
   jq -r '.grants[] | select(.capability == "namespace") | .id')
 [[ -n $namespace_grant ]] || fail "the namespace grant wasn't made"
 until_ok "kns get resourcequota sloppod -o jsonpath='{.spec.hard.pods}' | grep -qx 4" 60 || fail "the namespace or its quota wasn't made"
-[[ $(kubectl --context "$ctx" get ns "$ns" -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}') == baseline ]] ||
-  fail "the namespace doesn't enforce PodSecurity baseline"
+[[ $(kubectl --context "$ctx" get ns "$ns" -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}') == restricted ]] ||
+  fail "the namespace doesn't enforce PodSecurity restricted"
 kns get limitrange sloppod -o name >/dev/null || fail "the namespace has no LimitRange"
 kns get ciliumnetworkpolicy sloppod -o name >/dev/null || fail "the namespace has no network policy"
 ns_uid=$(kubectl --context "$ctx" get ns "$ns" -o jsonpath='{.metadata.uid}')
-# Plain `kubectl run`, with no resources set: the LimitRange gives it defaults, so the quota takes it.
-pg_run="~/kubectl -n $ns run pg --image=postgres:18 --env=POSTGRES_PASSWORD=e2e --port=5432 --expose --request-timeout=10s 2>&1; echo \" exit=\$?\""
+# PodSecurity `restricted`: a plain `kubectl run`, as root with no securityContext, is refused.
+session_until "~/kubectl -n $ns run root --image=postgres:18 --request-timeout=10s 2>&1; echo \" exit=\$?\"" 'exit=[0-9]' 1
+grep -q 'violate.*PodSecurity "restricted' <<<"$out" || fail "a pod short of PodSecurity restricted wasn't refused"
+# Postgres as its own user, hardened as `restricted` asks, with no resources set: the LimitRange gives it defaults, so
+# the quota takes it.
+hardened='"securityContext":{"runAsNonRoot":true,"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"seccompProfile":{"type":"RuntimeDefault"}}'
+pg_pod="{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"pg\",\"labels\":{\"app\":\"pg\"}},\"spec\":{\"securityContext\":{\"runAsUser\":999,\"runAsGroup\":999,\"fsGroup\":999},\"containers\":[{\"name\":\"pg\",\"image\":\"postgres:18\",\"env\":[{\"name\":\"POSTGRES_PASSWORD\",\"value\":\"e2e\"}],\"ports\":[{\"containerPort\":5432}],\"volumeMounts\":[{\"name\":\"data\",\"mountPath\":\"/var/lib/postgresql\"}],$hardened}],\"volumes\":[{\"name\":\"data\",\"emptyDir\":{}}]}}"
+pg_service='{"apiVersion":"v1","kind":"Service","metadata":{"name":"pg"},"spec":{"selector":{"app":"pg"},"ports":[{"port":5432}]}}'
+pg_run="printf '%s' '{\"apiVersion\":\"v1\",\"kind\":\"List\",\"items\":[$pg_pod,$pg_service]}' | ~/kubectl -n $ns create -f - --request-timeout=10s 2>&1; echo \" exit=\$?\""
 session_until "$pg_run" 'pod/pg created|exit=0' 10 || fail "the session couldn't run Postgres in its namespace"
 until_ok "kns wait pod/pg --for=condition=Ready --timeout=5s >/dev/null 2>&1" 300 || { kns describe pod pg | tail -20; fail "Postgres didn't start"; }
 # From the session's pod, by its Service's name: Postgres answers a startup message with a message of its protocol, an
@@ -481,7 +488,7 @@ session_until "$pg_reach" 'postgres-answered' 10 || fail "the session couldn't r
 
 step "the quota refuses a pod past it, and an approved request raises it in place"
 # Postgres has the LimitRange's 512Mi limit; another pod limited to 1Gi goes past the 1Gi quota.
-big="printf '%s' '{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"big\"},\"spec\":{\"containers\":[{\"name\":\"c\",\"image\":\"ghcr.io/bo0tzz/sloppod-session:dev\",\"imagePullPolicy\":\"Never\",\"command\":[\"sleep\",\"3600\"],\"resources\":{\"limits\":{\"memory\":\"1Gi\"}}}]}}' | ~/kubectl -n $ns create -f - --request-timeout=10s 2>&1; echo \" exit=\$?\""
+big="printf '%s' '{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"big\"},\"spec\":{\"containers\":[{\"name\":\"c\",\"image\":\"ghcr.io/bo0tzz/sloppod-session:dev\",\"imagePullPolicy\":\"Never\",\"command\":[\"sleep\",\"3600\"],\"securityContext\":{\"runAsNonRoot\":true,\"runAsUser\":1000,\"allowPrivilegeEscalation\":false,\"capabilities\":{\"drop\":[\"ALL\"]},\"seccompProfile\":{\"type\":\"RuntimeDefault\"}},\"resources\":{\"limits\":{\"memory\":\"1Gi\"}}}]}}' | ~/kubectl -n $ns create -f - --request-timeout=10s 2>&1; echo \" exit=\$?\""
 session_until "$big" 'exit=[0-9]' 1
 grep -q 'exceeded quota' <<<"$out" || fail "a pod past the quota wasn't refused by it"
 tools=$(jq -nc '[["request_grant", {capability: "namespace", params: {quota: {memory: "2Gi"}}, reason: "e2e: room for a second pod"}]]')
@@ -516,8 +523,10 @@ probe="const net = require('net'); const tries = [['postgres', 'pg', 5432], ['ru
 Promise.all(tries.map(([name, host, port]) => new Promise((done) => { const s = net.connect(port, host, () => { s.destroy(); done(name + '=reached'); }); s.on('error', () => done(name + '=no')); setTimeout(() => { s.destroy(); done(name + '=no'); }, 4000); })))
   .then((r) => require('dns').lookup('example.com', (e) => { console.log(r.join(' '), e ? 'dns=no' : 'dns=reached'); process.exit(); }));"
 kns delete pod e2e-probe --ignore-not-found --wait >/dev/null
-kns run e2e-probe --image=ghcr.io/bo0tzz/sloppod-session:dev --image-pull-policy=Never --restart=Never \
-  --command -- node -e "$probe" >/dev/null
+jq -n --arg probe "$probe" '{apiVersion: "v1", kind: "Pod", metadata: {name: "e2e-probe"}, spec: {restartPolicy: "Never",
+  securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: "RuntimeDefault"}},
+  containers: [{name: "probe", image: "ghcr.io/bo0tzz/sloppod-session:dev", imagePullPolicy: "Never", command: ["node", "-e", $probe],
+    securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}}]}}' | kns create -f - >/dev/null
 until_ok "kns get pod e2e-probe -o jsonpath='{.status.phase}' | grep -qx Succeeded" 120 || { kns logs e2e-probe; fail "the probe didn't finish"; }
 probed=$(kns logs e2e-probe)
 echo "$probed"

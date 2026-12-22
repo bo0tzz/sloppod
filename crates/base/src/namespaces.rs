@@ -257,12 +257,15 @@ pub fn describe(params: &Value) -> String {
          claims and the like, through kubectl (`~/.kube/config`, whose namespace it is) with no token in the pod; at \
          most {quota} in all, and containers that set no resources get small defaults. Its pods reach only each other \
          and cluster DNS; this session reaches them by their Services' names. No NetworkPolicy, Ingress, or Service \
-         other than ClusterIP. Ask for more or less with `request_grant` (`namespace`, {{\"quota\": {{...}}}}); \
+         other than ClusterIP. Pods must meet PodSecurity `restricted`, so plain `kubectl run` is refused: give each \
+         container a securityContext with `runAsNonRoot` and a non-root `runAsUser`, `allowPrivilegeEscalation: false`, \
+         `capabilities: {{drop: [ALL]}}` and `seccompProfile: {{type: RuntimeDefault}}` (images that must start as root \
+         won't run). Ask for more or less with `request_grant` (`namespace`, {{\"quota\": {{...}}}}); \
          parking keeps it, and it goes when the grant does."
     )
 }
 
-/// The namespace itself (ADR 13): labelled with its session, PodSecurity `baseline` enforced and warned.
+/// The namespace itself (ADR 13): labelled with its session, PodSecurity `restricted` enforced and warned (ADR 13, 2026-12-22).
 pub fn namespace_object(session: &str) -> Value {
     json!({
         "apiVersion": "v1",
@@ -271,8 +274,8 @@ pub fn namespace_object(session: &str) -> Value {
             "name": name(session),
             "labels": {
                 SESSION_LABEL: session,
-                "pod-security.kubernetes.io/enforce": "baseline",
-                "pod-security.kubernetes.io/warn": "baseline",
+                "pod-security.kubernetes.io/enforce": "restricted",
+                "pod-security.kubernetes.io/warn": "restricted",
             },
         },
     })
@@ -385,7 +388,7 @@ mod tests {
         let ns = namespace_object("abc");
         assert_eq!(
             ns["metadata"]["labels"]["pod-security.kubernetes.io/enforce"],
-            "baseline"
+            "restricted"
         );
         assert_eq!(ns["metadata"]["labels"][SESSION_LABEL], "abc");
     }
