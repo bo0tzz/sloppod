@@ -12,10 +12,10 @@
       .sort((a, b) => Date.parse(a) - Date.parse(b))[0],
   );
   const date = (iso: string) => new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  const count = $derived(`${banked.count} ${banked.count === 1 ? 'reset' : 'resets'}`);
   const labels = $derived([...new Set(banked.resets.map((reset) => reset.label).filter((label) => label))].join(', '));
 </script>
 
 <div class="text-muted" data-testid="banked-resets" title={labels || undefined}>
-  {banked.count}
-  {banked.count === 1 ? 'reset' : 'resets'}{#if first}<span title={absoluteTime(first)}> · first expires {date(first)}</span>{/if}
+  {#if first}<span title={absoluteTime(first)}>{`${count} · first expires ${date(first)}`}</span>{:else}{count}{/if}
 </div>
