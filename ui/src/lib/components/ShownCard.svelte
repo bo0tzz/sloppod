@@ -2,9 +2,11 @@
   import { Icon, ModalBody, modalManager } from '@immich/ui';
   import { mdiDownload, mdiEarth, mdiFileOutline, mdiImageOutline, mdiLanConnect, mdiOpenInApp } from '@mdi/js';
   import { api, type Publication, type Shown } from '#lib/api.ts';
-  import { bytes, clockTime } from '#lib/format.ts';
+  import { absoluteTime, bytes, clockTime } from '#lib/format.ts';
+  import { expiryText } from '#lib/publishing.ts';
   import { INLINE_TYPES, isPort, publicLink, shownUrl, type PaneTarget } from '#lib/shown.ts';
   import Dialog from './Dialog.svelte';
+  import PublishModal from './PublishModal.svelte';
 
   /**
    * A file or port the agent showed with `show_user` (ADR 34). A raster image shows inline, from the runtime's route
@@ -12,7 +14,8 @@
    * downloaded, and with previews on (`onOpen`), open in the pane beside the chat. A port is a card that opens it there.
    * While the session isn't running, or the file is gone from its workspace, what's served of it is the copy kept from the
    * last read, so the card says when that was. A retracted one stays, muted, with the agent's reason, and offers nothing to open.
-   * The owner can publish a file at a public link from here, as it is now, and copy the link of one that's published.
+   * The owner can publish a file at a public link from here, as it is now and for as long as they pick, and copy the link
+   * of one that's published.
    */
   let { shown, copy = false, onOpen }: { shown: Shown; copy?: boolean; onOpen?: (target: PaneTarget) => void } = $props();
 
@@ -44,19 +47,12 @@
 
   async function publish() {
     if (!file) return;
-    const again = publication !== null;
-    const confirmed = await modalManager.showDialog({
-      title: again ? 'Publish it again?' : 'Publish at a public link?',
-      prompt: again
-        ? 'Its public link will serve the file as it is now.'
-        : 'Anyone with the link can open the file as it is now, without signing in, until you revoke it in Settings.',
-      confirmText: again ? 'Publish again' : 'Publish',
-    });
-    if (confirmed !== true) return;
+    const confirmed = await modalManager.show(PublishModal, { publication });
+    if (!confirmed) return;
     publishing = true;
     publishError = null;
     try {
-      publishedHere = await api.publishShown(file.session_id, file.id);
+      publishedHere = await api.publishShown(file.session_id, file.id, confirmed.expiresAt);
     } catch (error) {
       publishError = error instanceof Error ? error.message : String(error);
     } finally {
@@ -170,6 +166,11 @@
         {#if !publication}<Icon icon={mdiEarth} size="1.1em" aria-hidden />{/if}
         {publication ? 'Publish again' : 'Publish'}
       </button>
+      {#if publication?.expires_at}
+        <span class="text-muted text-sm" title={absoluteTime(publication.expires_at)} data-testid="shown-publication-expiry">
+          Its link {expiryText(publication.expires_at)}
+        </span>
+      {/if}
     </div>
     {#if publishError}
       <p class="text-danger text-sm" data-testid="shown-publish-error">{publishError}</p>

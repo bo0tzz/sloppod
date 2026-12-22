@@ -1,0 +1,38 @@
+import { timeAgo } from './format.ts';
+
+/** How long a public link lasts when it's published (ADR 34), by proposal or from a shown file's card: days, or never. */
+export const PUBLISH_FOR = [
+  { value: 'never', label: 'until you revoke it' },
+  { value: '1', label: 'a day' },
+  { value: '7', label: 'a week' },
+  { value: '30', label: '30 days' },
+] as const;
+
+export type PublishFor = (typeof PUBLISH_FOR)[number]['value'];
+
+export const DEFAULT_PUBLISH_FOR: PublishFor = 'never';
+
+/** The `expires_at` a choice sends: none for never. */
+export function publishExpiry(choice: PublishFor, now = Date.now()): string | undefined {
+  return choice === 'never' ? undefined : new Date(now + Number(choice) * 86_400_000).toISOString();
+}
+
+/** A publication's expiry from now: "expires in 3 days", "expired 2 hours ago", or none. */
+export function expiryText(expiresAt: string | undefined, now = Date.now()): string | null {
+  if (!expiresAt) return null;
+  return `${Date.parse(expiresAt) > now ? 'expires' : 'expired'} ${timeAgo(expiresAt, now)}`;
+}
+
+/** Whether a publication's link still serves: not revoked, nor past its expiry (which the hourly sweep revokes later). */
+export const isLive = (publication: { revoked_at?: string; expires_at?: string }, now = Date.now()) =>
+  !publication.revoked_at && !(publication.expires_at && Date.parse(publication.expires_at) <= now);
+
+/** Why a publication no longer serves, and since when: the sweep revokes an expired one at its expiry. */
+export function endedText(publication: { revoked_at?: string; expires_at?: string }, now = Date.now()): string {
+  const expired =
+    publication.expires_at &&
+    Date.parse(publication.expires_at) <= now &&
+    (!publication.revoked_at || Date.parse(publication.revoked_at) >= Date.parse(publication.expires_at));
+  if (expired) return expiryText(publication.expires_at, now)!;
+  return publication.revoked_at ? `revoked ${timeAgo(publication.revoked_at, now)}` : '';
+}

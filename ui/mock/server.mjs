@@ -79,7 +79,8 @@ function freezeShown(file) {
 /** Publishes a snapshot of a shown file: at its live link, or a new one. */
 function publishSnapshot(file, snapshot, expiresAt) {
   const live = [...publications.values()].find((p) => p.shown_id === file.id && !p.revoked_at);
-  if (live) return Object.assign(live, { snapshot, updated_at: now() });
+  // Again, it keeps the link's expiry unless one is given, as the runtime does.
+  if (live) return Object.assign(live, { snapshot, updated_at: now() }, expiresAt ? { expires_at: expiresAt } : {});
   const id = randomUUID();
   const publication = {
     id,

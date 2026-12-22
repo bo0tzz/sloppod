@@ -40,6 +40,7 @@
   import { workHref, workTitle } from '#lib/work-refs.svelte.ts';
   import { absoluteTime, bytes } from '#lib/format.ts';
   import { INLINE_TYPES, snapshotUrl } from '#lib/shown.ts';
+  import { DEFAULT_PUBLISH_FOR, PUBLISH_FOR, publishExpiry, type PublishFor } from '#lib/publishing.ts';
   import {
     actingAs,
     planChanges,
@@ -152,7 +153,7 @@
       : null,
   );
   /** For publishing: how long the link lasts, in days, or never. */
-  let publishFor = $state<'never' | '1' | '7' | '30'>('never');
+  let publishFor = $state<PublishFor>(DEFAULT_PUBLISH_FOR);
   // The titles of the items a plan's moves point at, from the graph as it is now.
   let planTitles = $state(new Map<string, string>());
   $effect(() => {
@@ -278,7 +279,8 @@
     if (issueUpdates) edits.updates = updateDrafts.filter((draft) => draft.make).map(({ make: _make, ...update }) => update);
     if (pr && autoMerge !== (pr.auto_merge === true)) edits.auto_merge = autoMerge;
     if (stack && autoMerge !== (stack.auto_merge === true)) edits.auto_merge = autoMerge;
-    if (publishing && publishFor !== 'never') edits.expires_at = new Date(Date.now() + Number(publishFor) * 86_400_000).toISOString();
+    const expiresAt = publishing ? publishExpiry(publishFor) : undefined;
+    if (expiresAt) edits.expires_at = expiresAt;
     try {
       applyResult(await api.approveProposal(detail.id, edits, detail.version));
       editing = false;
@@ -636,10 +638,9 @@
               <label class="flex items-center gap-2 text-sm">
                 The link lasts
                 <select class="bg-light-100 rounded-lg px-2 py-1" bind:value={publishFor} data-testid="proposal-publish-expiry">
-                  <option value="never">until you revoke it</option>
-                  <option value="1">a day</option>
-                  <option value="7">a week</option>
-                  <option value="30">30 days</option>
+                  {#each PUBLISH_FOR as choice (choice.value)}
+                    <option value={choice.value}>{choice.label}</option>
+                  {/each}
                 </select>
               </label>
             {/if}

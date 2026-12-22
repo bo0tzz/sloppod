@@ -2,11 +2,13 @@
   import { Alert, Button, Heading, LoadingSpinner, Text } from '@immich/ui';
   import { onMount } from 'svelte';
   import { api, type Publication } from '#lib/api.ts';
-  import { bytes } from '#lib/format.ts';
+  import { absoluteTime, bytes } from '#lib/format.ts';
   import { sessions } from '#lib/sessions.svelte.ts';
+  import { endedText, expiryText, isLive } from '#lib/publishing.ts';
   import { publicLink } from '#lib/shown.ts';
 
-  /** The files the user published at public links (ADR 34, 2026-12-21): live ones to copy or revoke, revoked ones after. */
+  /** The files the user published at public links (ADR 34, 2026-12-21): live ones to copy or revoke, then the ones
+   * revoked or expired, so a link that ended doesn't vanish without a trace. */
   let publications = $state<Publication[] | null>(null);
   let loadError = $state<string | null>(null);
   let actionError = $state<string | null>(null);
@@ -14,7 +16,8 @@
 
   const sessionTitle = (id: string) => sessions.list.find((session) => session.id === id)?.title || 'a session';
   const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
-  const live = $derived(publications?.filter((p) => !p.revoked_at) ?? []);
+  const live = $derived(publications?.filter((p) => isLive(p)) ?? []);
+  const ended = $derived(publications?.filter((p) => !isLive(p)) ?? []);
 
   async function refresh() {
     try {
@@ -71,8 +74,12 @@
             from <a class="underline" href="/sessions/{publication.session_id}">{sessionTitle(publication.session_id)}</a>
             <span class="text-muted">
               {#if publication.last_served_at}, last opened {new Date(publication.last_served_at).toLocaleString()}{:else}, not opened yet{/if}
-              {#if publication.expires_at}, until {new Date(publication.expires_at).toLocaleString()}{/if}
             </span>
+            {#if publication.expires_at}
+              <span class="text-muted" title={absoluteTime(publication.expires_at)} data-testid="publication-expiry"
+                >, {expiryText(publication.expires_at)}</span
+              >
+            {/if}
           </span>
           <Button size="small" shape="round" variant="ghost" onclick={() => copy(publication)} data-testid="publication-copy">
             {copied === publication.id ? 'Copied' : 'Copy link'}
@@ -87,6 +94,19 @@
           >
             Revoke
           </Button>
+        </li>
+      {/each}
+    </ul>
+  {/if}
+  {#if ended.length > 0}
+    <Heading tag="h3" size="tiny">Ended</Heading>
+    <ul class="border-light-200 divide-light-200 divide-y rounded-xl border text-sm">
+      {#each ended as publication (publication.id)}
+        {@const at = publication.revoked_at ?? publication.expires_at}
+        <li class="text-muted px-3 py-2" data-testid="publication-ended">
+          <span class="font-medium">{publication.name}</span>
+          from <a class="underline" href="/sessions/{publication.session_id}">{sessionTitle(publication.session_id)}</a>,
+          <span title={at ? absoluteTime(at) : undefined} data-testid="publication-ended-at">{endedText(publication)}</span>
         </li>
       {/each}
     </ul>
