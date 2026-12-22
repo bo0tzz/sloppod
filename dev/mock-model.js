@@ -225,7 +225,7 @@ function github(method, path, accept, authorization) {
     };
   }
   if (method === "GET" && route === "/installation/repositories") {
-    return { total_count: 1, repositories: [{ full_name: GITHUB_REPO, private: true }] };
+    return { total_count: 1, repositories: [{ name: GITHUB_REPO.split("/")[1], full_name: GITHUB_REPO, private: true }] };
   }
   const repo = `/repos/${GITHUB_REPO}`;
   if (method === "POST" && route === `${repo}/issues`) {

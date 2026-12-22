@@ -134,6 +134,7 @@ on_exit() {
   [[ -n $forwarder ]] && { kill "$forwarder" 2>/dev/null || true; }
   [[ -n $previews_forwarder ]] && { kill "$previews_forwarder" 2>/dev/null || true; }
   [[ -n ${installer_follower:-} ]] && { kill "$installer_follower" 2>/dev/null || true; }
+  [[ -n ${installer_log:-} ]] && rm -f "$installer_log"
   if ((status != 0)); then
     echo "== the runtime's replicas' logs" >&2
     k logs -l "$selector" --prefix --tail=300 --max-log-requests=5 >&2 || true
@@ -340,6 +341,12 @@ grep -q "from-store age=.* real=/opt/sloppod/tool-store/age/$age_version/" <<<"$
   { installer_diagnosis; fail "age isn't the store's: $out"; }
 grep -q "sops $sops_version" <<<"$out" || { installer_diagnosis; fail "sops --version: $out"; }
 grep -q "v$age_version" <<<"$out" || { installer_diagnosis; fail "age --version: $out"; }
+# With a real token to hand out, the installer's Job got it: minting it fell back to none only without one.
+if [[ -n $app ]] && k logs -l "$selector" --prefix --tail=-1 --max-log-requests=5 2>/dev/null |
+  grep -q "minting the tool installer's GitHub token"; then
+  installer_diagnosis
+  fail "the installer ran without the GitHub token the mock had to hand out"
+fi
 # Nothing the repository locks was refused, or the session would be running without it (ADR 12).
 get "sessions/$id2" | jq -e '.tools_problem == null' >/dev/null ||
   { installer_diagnosis; fail "the installer refused a tool: $(get "sessions/$id2" | jq -r .tools_problem)"; }
