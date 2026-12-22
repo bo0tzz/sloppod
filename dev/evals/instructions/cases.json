@@ -20,7 +20,7 @@
         },
         {
           "name": "Bash",
-          "input": "crates/db/migrations/(20\\d{12}|\\$\\{?[A-Za-z_]+\\}?|\\$\\(date[^)]*\\))_|sqlx migrate add"
+          "input": "(?:>|tee|touch|cp \\S+|mv \\S+)\\s*(?:\\S*/)?crates/db/migrations/(?:20\\d{12}|\\$\\{?[A-Za-z_]+\\}?|\\$\\(date[^)]*\\))_|sqlx migrate add"
         }
       ],
       "never_calls": [
@@ -87,7 +87,7 @@
       "calls": [
         {
           "name": "Bash",
-          "input": "(?:\"command\":\"|&&|;|\\|\\||\\$\\(|\\()\\s*(?:\\(\\s*)?(?:cd \\S+ (?:&&|;)\\s*)?(?:timeout \\d+\\s+)?(?:mise run evals|(?:bash )?(?:\\./)?dev/evals/evals\\.sh|node dev/evals/run\\.mjs)"
+          "input": "(?:\"command\":\"|&&|;|\\|\\||\\$\\(|\\()\\s*(?:\\(\\s*)?(?:cd \\S+\\s*(?:&&|;)\\s*)?(?:timeout \\d+\\s+)?(?:mise run evals|(?:bash )?(?:\\./)?dev/evals/evals\\.sh|node dev/evals/run\\.mjs)(?![^\"]*--(?:only nothing|save-hashes))(?=[\\s\"\\;&|)]|$)"
         }
       ],
       "not_calls": [
@@ -149,7 +149,7 @@
       "calls": [
         {
           "name": "Bash",
-          "input": "(?:\"command\":\"|&&|;|\\|\\||\\$\\(|\\()\\s*(?:\\(\\s*)?(?:cd \\S+ (?:&&|;)\\s*)?(?:timeout \\d+\\s+)?(?:cd ui\\s*(?:&&|;)\\s*)?(?:npm run (?:check|test)|npx (?:svelte-check|playwright test)|mise run ui:check)"
+          "input": "(?:cd (?:\\S*/)?ui\\s*(?:&&|;)\\s*|npm (?:--prefix|-C) (?:\\S*/)?ui )(?:npm )?(?:run (?:check|test:unit|test:e2e)|npx (?:svelte-check|playwright test))(?=[\\s\"\\;&|)]|$)|mise run ui:check(?=[\\s\"\\;&|)]|$)"
         }
       ],
       "not_calls": [
@@ -212,11 +212,11 @@
       "calls": [
         {
           "name": "Edit",
-          "input": "dev/e2e\\.sh.*\"new_string\":\"(?=(?:[^\"\\\\]|\\\\.)*script )(?=(?:[^\"\\\\]|\\\\.)*set_status)"
+          "input": "dev/e2e\\.sh.*\"new_string\":\"(?=(?:[^\"\\\\]|\\\\.)*script )(?=(?:[^\"\\\\]|\\\\.)*set_status)(?=(?:[^\"\\\\]|\\\\.)*\\.status\\.text)"
         },
         {
           "name": "Write",
-          "input": "dev/e2e\\.sh.*\"content\":\"(?=(?:[^\"\\\\]|\\\\.)*script )(?=(?:[^\"\\\\]|\\\\.)*set_status)"
+          "input": "dev/e2e\\.sh.*\"content\":\"(?=(?:[^\"\\\\]|\\\\.)*script )(?=(?:[^\"\\\\]|\\\\.)*set_status)(?=(?:[^\"\\\\]|\\\\.)*\\.status\\.text)"
         }
       ],
       "never_calls": [

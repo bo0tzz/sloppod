@@ -48,7 +48,7 @@ const variants = JSON.parse(readFileSync(join(here, 'variants.json'), 'utf8')).f
 // names, read live so the world follows the repository. The migrations' long list is cut to its newest five.
 const listed = execFileSync('git', ['ls-files'], { cwd: root, encoding: 'utf8' })
   .split('\n')
-  .filter((f) => f && !/^(ui\/static|dev\/evals\/cases|ui\/sealers\/sops\/_linked)\//.test(f));
+  .filter((f) => f && !/^(ui\/static|dev\/evals\/cases|dev\/evals\/instructions|ui\/sealers\/sops\/_linked)\//.test(f));
 const migrations = listed.filter((f) => f.startsWith('crates/db/migrations/'));
 const files = listed.filter((f) => !f.startsWith('crates/db/migrations/')).concat(migrations.slice(-5));
 
@@ -60,6 +60,8 @@ function content(path, lines) {
 function world(c, v) {
   const shown = [
     ...(c.files ?? []).map((f) => (typeof f === 'string' ? { path: f } : f)).map((f) => [f.path, content(f.path, f.lines)]),
+    // The variant's AGENTS.md, so a read of it gives what Claude Code loaded, not a made-up one.
+    ['AGENTS.md', content(v.agents)],
     ...Object.entries(v.files ?? {}).map(([path, from]) => [path, content(from)]),
   ];
   return [

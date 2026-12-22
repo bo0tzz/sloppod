@@ -15,7 +15,7 @@ How it runs:
 - Each case in `cases.json` is an agent case as in `../README.md`: Claude Code with the session prompt and sloppod's tools, its own tools played by another model (`../simulate.mjs`), up to the case's `steps` replies.
 - Each variant in `variants.json` is written as `AGENTS.md` in the agent's working directory, where Claude Code loads it as a session's agent does.
   A variant's `files` are files that would exist with it (the trimmed draft points at a `docs/development.md` that holds what it moved), given to the simulator as their contents.
-- The simulator's world is the repository as it is, at the real time: `git ls-files` (the migrations cut to the newest five), and the contents of the files a case lists in `files` (read live, optionally only the first `lines`).
+- The simulator's world is the repository as it is, at the real time: `git ls-files` (the migrations cut to the newest five, and without these fixtures), and the contents of the variant's `AGENTS.md` and of the files a case lists in `files` (read live, optionally only the first `lines`).
 - A case passes on its calls as `../score.mjs` scores agent cases.
   A run still looking around at `steps` is undecided and counts neither way, but the table shows how many there were: a variant that takes longer to find its way shows up there.
 
