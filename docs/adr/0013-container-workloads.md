@@ -61,7 +61,7 @@ The session reaches the API server for it through its kube listener ([ADR 11](00
   Chart values give the quota a grant gets when it names none (`namespace.quota.default`) and the most it may ask for of each (`namespace.quota.max`); a request above the maximum is refused, naming it.
   The approval shows the amounts, and the grants list shows them while it's live.
   A grant within the default quota may be covered by a standing approval or `auto`, as ADR 2's note allows for writes in the session's own namespace; one above it is approved one at a time, so a person sees every amount past what the operator chose as ordinary.
-- **A LimitRange gives every container defaults** (`namespace.limitRange`: a default request and limit of CPU, memory and ephemeral storage), so a pod that sets none, such as a plain `kubectl run postgres --image=postgres`, isn't refused by the quota for lacking them.
+- **A LimitRange gives every container defaults** (`namespace.limitRange`: a default request and limit of CPU, memory and ephemeral storage), so a pod that sets none (one that meets PodSecurity `restricted` below, such as Postgres run as its own user with the securityContext it asks for) isn't refused by the quota for lacking them.
   A pod that sets its own is held to the quota as it is.
 - **More or less through a proposal, in place.** The session asks with `request_grant` (`namespace`, `{quota}`) while it holds one, and that's a raise of the grant it holds, as a `branch` grant is raised to force-push (ADR 2, 2026-12-09) or a `work` grant to a higher level: the same row, approved like a new grant, with its new quota shown beside the one it has.
   Lowering counts the same, so a session that's done with a big database can give the room back.
