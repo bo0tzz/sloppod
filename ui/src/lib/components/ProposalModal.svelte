@@ -42,7 +42,7 @@
   import { workHref, workTitle } from '#lib/work-refs.svelte.ts';
   import { absoluteTime, bytes } from '#lib/format.ts';
   import { INLINE_TYPES, publicLink, snapshotUrl } from '#lib/shown.ts';
-  import { DEFAULT_PUBLISH_FOR, PUBLISH_FOR, publishExpiry, type PublishFor } from '#lib/publishing.svelte.ts';
+  import { DEFAULT_PUBLISH_FOR, PUBLISH_FOR, publishExpiry, publishedHere, type PublishFor } from '#lib/publishing.svelte.ts';
   import SiteReview from './SiteReview.svelte';
   import {
     actingAs,
@@ -373,6 +373,8 @@
 
   /** Fetches the link of what approving `proposal` published, and copies it if `copy` waits for it. */
   async function lookUpLink(proposal: string, id: string, copy: PendingCopy | null) {
+    // Approved in this tab: its session's side panel marks it as just published.
+    publishedHere.publish(id);
     published = { proposal, id, link: null, copied: 'idle', missing: null };
     lookupCopy = copy;
     const list = await api.listPublications().catch(() => null);

@@ -20,6 +20,7 @@
     snoozedCount,
     workDone,
     shown,
+    shownAsOf,
     onOpenShown,
     onShownChanged,
     session,
@@ -44,6 +45,7 @@
     workDone: WorkDone[];
     /** The files and ports shown in the session, for its live public links. */
     shown: Shown[];
+    shownAsOf: number;
     onOpenShown?: (target: PaneTarget) => void;
     onShownChanged: () => void;
     session: Session | null;
@@ -111,7 +113,7 @@
     <SessionWaits {session} />
     <SessionActivity {session} {plan} {running} {queue} />
   {/if}
-  <SessionPublications {shown} onOpen={onOpenShown} onChanged={onShownChanged} />
+  <SessionPublications {shown} {shownAsOf} onOpen={onOpenShown} onChanged={onShownChanged} />
   <section class="flex flex-col gap-2 border-t pt-3" aria-label="Work done">
     <h2 class="text-sm font-semibold">Work done</h2>
     <WorkDoneList items={workDone} />

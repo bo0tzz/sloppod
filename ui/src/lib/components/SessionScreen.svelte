@@ -1068,6 +1068,7 @@
                   onSnooze={(highlight, until) => view.snoozeHighlight(highlight, until)}
                   secretRequests={view.secretRequests}
                   shown={view.shown}
+          shownAsOf={view.shownAsOf}
                   {copies}
                   onOpenShown={openShown}
                   onSeal={(request, sealed) => view.sealSecretRequest(request, sealed)}

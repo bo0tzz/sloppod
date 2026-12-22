@@ -10717,6 +10717,28 @@ test("the session's side panel lists its live public links, from a card's publis
   await expect(section).toHaveCount(0);
 });
 
+test("a link published from a card and revoked in Settings stays out of the session's side panel on coming back", async ({ page }) => {
+  await stubClipboard(page);
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const id = await createSession(page, 'Show: out/notes.txt');
+  const panel = await sessionDetails(page);
+  const card = page.getByTestId('shown-card');
+  await card.getByTestId('shown-publish').click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(panel.getByTestId('session-publication')).toHaveCount(1);
+
+  // Within the app, not a reload: what this tab published is still in memory.
+  await page.getByRole('link', { name: 'Settings' }).first().click();
+  await expect(page).toHaveURL(/\/settings$/);
+  const row = page.getByTestId('publication').filter({ hasText: 'notes.txt' });
+  await row.getByTestId('publication-revoke').click();
+  await expect(row).toHaveCount(0);
+  await page.goBack();
+  await expect(page).toHaveURL(new RegExp(`/sessions/${id}$`));
+  await expect(card.getByTestId('shown-publish')).toHaveText('Publish');
+  await expect((await sessionDetails(page)).getByTestId('session-publications')).toHaveCount(0);
+});
+
 test("approving a publish proposal lists its link in the session's side panel without a reload", async ({ page }) => {
   await stubClipboard(page);
   await page.setViewportSize({ width: 1400, height: 900 });

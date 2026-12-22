@@ -26,7 +26,6 @@ import {
 } from './api.ts';
 import { loadUnconfirmed, saveAnswer, saveUnconfirmed, type Outgoing } from './drafts.ts';
 import { fileLink } from './files.ts';
-import { publishedHere } from './publishing.svelte.ts';
 import { sessions } from './sessions.svelte.ts';
 import { newTraceparent } from './trace.ts';
 
@@ -170,6 +169,8 @@ export class SessionView {
   secretRequests = $state<SecretRequest[]>([]);
   /** The files the agent showed (ADR 34), retracted ones included. */
   shown = $state<Shown[]>([]);
+  /** When the request for `shown` was sent: what was published here since is newer than they are. */
+  shownAsOf = $state(0);
   /** Shown-list requests started, and the latest one whose answer was taken: an older answer that comes back later is
    * dropped, or it could bring back a card retracted since. */
   #shownAsked = 0;
@@ -321,6 +322,7 @@ export class SessionView {
     clearTimeout(this.#loadRetry);
     const refresh = ++this.#refreshes;
     const shownAsk = ++this.#shownAsked;
+    const shownSent = Date.now();
     try {
       const [session, proposals, highlights, secretRequests, shown] = await Promise.all([
         api.getSession(this.id),
@@ -336,7 +338,7 @@ export class SessionView {
       this.#listing = false;
       for (const highlight of highlights) this.upsertHighlight(highlight);
       for (const request of secretRequests) this.upsertSecretRequest(request);
-      this.#takeShown(shownAsk, shown);
+      this.#takeShown(shownAsk, shown, shownSent);
       // After the proposals, so what it lists is at least as new as they are. A log beside the chat: not worth failing
       // the load for.
       await this.#fetchWorkDone().catch(() => {});
@@ -635,17 +637,19 @@ export class SessionView {
   /** Fetches the shown files again, as a `show_user` or `retract_shown` call completes. Missing one is shown as its tool call until the next refresh, so a failure is let go. */
   async refreshShown() {
     const ask = ++this.#shownAsked;
+    const sent = Date.now();
     try {
-      this.#takeShown(ask, await api.listShown(this.id));
+      this.#takeShown(ask, await api.listShown(this.id), sent);
     } catch {
       // Fetched again with the next refresh.
     }
   }
 
-  #takeShown(ask: number, shown: Shown[]) {
+  #takeShown(ask: number, shown: Shown[], sent: number) {
     if (ask < this.#shownTaken) return;
     this.#shownTaken = ask;
     this.shown = shown;
+    this.shownAsOf = sent;
   }
 
   /** Adds a highlight or updates it; once seen or retracted, a copy that says it's open (a slow fetch's) doesn't reopen it. */
@@ -704,11 +708,8 @@ export class SessionView {
     // Carried out: the item it acted on belongs in the work done.
     if (proposal.status === 'executed' && before !== 'executed' && !this.#listing) {
       this.#fetchWorkDone().catch(() => {});
-      // Published: the side panel lists it, marked as just published, once the shown records carry it.
-      if (proposal.kind === 'sloppod.shown.publish' && proposal.result?.publication) {
-        publishedHere.publish(proposal.result.publication);
-        void this.refreshShown();
-      }
+      // Published: the side panel lists it once the shown records carry it.
+      if (proposal.kind === 'sloppod.shown.publish') void this.refreshShown();
     }
   }
 

@@ -14,10 +14,13 @@
    */
   let {
     shown,
+    shownAsOf,
     onOpen,
     onChanged,
   }: {
     shown: Shown[];
+    /** When `shown` was asked for: a publish here before then is in it, or was revoked since. */
+    shownAsOf: number;
     /** Opens a file in the pane, on a deployment with previews. */
     onOpen?: (target: PaneTarget) => void;
     /** A link was revoked here: the records are fetched again. */
@@ -32,8 +35,9 @@
     const rows: { file: ShownFile; publication: Publication }[] = [];
     for (const file of files) {
       let publication = file.publication;
-      for (const { publication: here } of publishedHere.published.values()) {
-        if (here?.shown_id === file.id && (!publication || here.updated_at > publication.updated_at)) publication = here;
+      for (const { at, publication: here } of publishedHere.published.values()) {
+        if (at <= shownAsOf || here?.shown_id !== file.id) continue;
+        if (!publication || here.updated_at > publication.updated_at) publication = here;
       }
       if (publication && !publishedHere.revoked.has(publication.id) && isLive(publication, clock.now)) rows.push({ file, publication });
     }
@@ -101,16 +105,20 @@
               >
             {/if}
           </span>
-          <div class="flex gap-1">
-            <Button
-              size="tiny"
-              shape="round"
-              variant="ghost"
-              onclick={() => void copier.copy(publicLink(publication), publication.id)}
-              data-testid="session-publication-copy"
-            >
-              {copier.of(publication.id) === 'copied' ? 'Copied' : copier.of(publication.id) === 'failed' ? "Couldn't copy" : 'Copy link'}
-            </Button>
+          <div class="flex items-center gap-1">
+            {#if publication.url}
+              <Button
+                size="tiny"
+                shape="round"
+                variant="ghost"
+                onclick={() => void copier.copy(publicLink(publication), publication.id)}
+                data-testid="session-publication-copy"
+              >
+                {copier.of(publication.id) === 'copied' ? 'Copied' : copier.of(publication.id) === 'failed' ? "Couldn't copy" : 'Copy link'}
+              </Button>
+            {:else}
+              <span class="text-muted text-xs" data-testid="session-publication-no-link">Its link couldn't be loaded</span>
+            {/if}
             <Button
               size="tiny"
               shape="round"
