@@ -103,7 +103,10 @@ fn session_pod(pods: &[std::sync::Arc<Pod>], session: Uuid) -> Option<SessionPod
                 .find(|c| c.name == "session")
                 .and_then(|c| c.resources.as_ref()?.limits.as_ref()?.get("memory"))
                 .map(|quantity| quantity.0.clone());
+            let memory = memory_of(pod);
             Some(SessionPod {
+                name: pod.metadata.name.clone().unwrap_or_default(),
+                node: pod.spec.as_ref().and_then(|s| s.node_name.clone()),
                 image,
                 made,
                 scheduled: condition("PodScheduled"),
@@ -111,8 +114,49 @@ fn session_pod(pods: &[std::sync::Arc<Pod>], session: Uuid) -> Option<SessionPod
                 container_started,
                 container_ended,
                 memory_limit,
+                memory,
             })
         })
+}
+
+/// The session container's memory as its pod has it (ADR 39): what the spec asks for, what the kubelet has applied,
+/// and how a resize between them stands.
+fn memory_of(pod: &Pod) -> PodMemory {
+    let bytes = |quantity: Option<&k8s_openapi::apimachinery::pkg::api::resource::Quantity>| {
+        sloppod_contracts::storage_bytes(&quantity?.0)
+    };
+    let desired = pod
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.containers.iter().find(|c| c.name == "session"))
+        .and_then(|c| bytes(c.resources.as_ref()?.limits.as_ref()?.get("memory")));
+    let status = pod.status.as_ref();
+    let allocated = status
+        .and_then(|s| s.container_statuses.as_ref())
+        .and_then(|statuses| statuses.iter().find(|c| c.name == "session"))
+        .and_then(|c| bytes(c.resources.as_ref()?.limits.as_ref()?.get("memory")));
+    let resize = status
+        .and_then(|s| s.conditions.as_ref())
+        .and_then(|conditions| {
+            conditions.iter().find_map(|c| {
+                if c.status != "True" {
+                    return None;
+                }
+                let message = c.message.clone().unwrap_or_default();
+                match (c.type_.as_str(), c.reason.as_deref()) {
+                    ("PodResizePending", Some("Infeasible")) => Some(Resize::Infeasible(message)),
+                    ("PodResizePending", _) => Some(Resize::Deferred(message)),
+                    ("PodResizeInProgress", Some("Error")) => Some(Resize::Error(message)),
+                    ("PodResizeInProgress", _) => Some(Resize::InProgress),
+                    _ => None,
+                }
+            })
+        });
+    PodMemory {
+        desired,
+        allocated,
+        resize,
+    }
 }
 
 /// A Kubernetes time, which is to the second.
@@ -123,7 +167,12 @@ fn time(
 }
 
 /// What's known of a session's live pod.
+#[derive(Debug, Clone, Default)]
 pub struct SessionPod {
+    /// Its name in the cluster.
+    pub name: String,
+    /// The node it's bound to, once it is.
+    pub node: Option<String>,
     pub image: String,
     pub made: Option<chrono::DateTime<chrono::Utc>>,
     /// When the scheduler bound it to a node.
@@ -137,6 +186,41 @@ pub struct SessionPod {
     pub container_ended: Option<ContainerEnd>,
     /// Its container's memory limit, as the pod spec has it (`4Gi`).
     pub memory_limit: Option<String>,
+    /// Its container's memory, in bytes, and how a resize of it stands (ADR 39).
+    pub memory: PodMemory,
+}
+
+/// A session container's memory as its pod has it (ADR 39), in bytes. Request and limit are kept equal, so the limit
+/// stands for both.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PodMemory {
+    /// What the pod's spec asks for: what the last resize asked.
+    pub desired: Option<u64>,
+    /// What the kubelet has applied (`status.containerStatuses[].resources`).
+    pub allocated: Option<u64>,
+    /// A resize the kubelet hasn't finished, as its conditions say.
+    pub resize: Option<Resize>,
+}
+
+impl PodMemory {
+    /// Whether a resize is outstanding: asked and not yet applied, or a condition about one standing.
+    pub fn resizing(&self) -> bool {
+        self.resize.is_some() || (self.desired.is_some() && self.desired != self.allocated)
+    }
+}
+
+/// How the kubelet says a pod's resize stands, from its `PodResizePending` and `PodResizeInProgress` conditions, with
+/// the kubelet's message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resize {
+    /// Accepted and being applied.
+    InProgress,
+    /// Applying it failed; the kubelet tries again.
+    Error(String),
+    /// The node has no room now; the kubelet tries again by itself.
+    Deferred(String),
+    /// The node can never fit it.
+    Infeasible(String),
 }
 
 /// How a pod's container ended, as the kubelet says.
@@ -489,5 +573,57 @@ mod tests {
         assert!(any_with_ip(&[pod(a, "Failed", IP)], IP));
         assert!(any_with_ip(&[deleting(pod(a, "Running", IP))], IP));
         assert!(!any_with_ip(&[pod(a, "Running", "10.0.0.2")], IP));
+    }
+
+    #[test]
+    fn reads_a_pod_s_memory_and_how_its_resize_stands() {
+        let pod = |status: serde_json::Value| -> Pod {
+            serde_json::from_value(serde_json::json!({
+                "metadata": {"name": "p"},
+                "spec": {"containers": [{
+                    "name": "session",
+                    "resources": {"limits": {"memory": "2Gi"}, "requests": {"memory": "2Gi"}},
+                }]},
+                "status": status,
+            }))
+            .unwrap()
+        };
+        let applied = |memory: &str| {
+            serde_json::json!([{
+                "name": "session", "image": "i", "imageID": "", "ready": true, "restartCount": 0,
+                "resources": {"limits": {"memory": memory}},
+            }])
+        };
+        let done = memory_of(&pod(
+            serde_json::json!({"containerStatuses": applied("2Gi")}),
+        ));
+        assert_eq!(done.desired, Some(2 << 30));
+        assert_eq!(done.allocated, Some(2 << 30));
+        assert!(!done.resizing());
+        let asked = memory_of(&pod(
+            serde_json::json!({"containerStatuses": applied("1Gi")}),
+        ));
+        assert!(asked.resizing());
+        assert_eq!(asked.resize, None);
+        for (kind, reason, expected) in [
+            ("PodResizePending", "Deferred", Resize::Deferred("m".into())),
+            (
+                "PodResizePending",
+                "Infeasible",
+                Resize::Infeasible("m".into()),
+            ),
+            ("PodResizeInProgress", "Error", Resize::Error("m".into())),
+        ] {
+            let pending = memory_of(&pod(serde_json::json!({
+                "containerStatuses": applied("1Gi"),
+                "conditions": [{"type": kind, "status": "True", "reason": reason, "message": "m"}],
+            })));
+            assert_eq!(pending.resize, Some(expected));
+        }
+        let in_progress = memory_of(&pod(serde_json::json!({
+            "containerStatuses": applied("1Gi"),
+            "conditions": [{"type": "PodResizeInProgress", "status": "True"}],
+        })));
+        assert_eq!(in_progress.resize, Some(Resize::InProgress));
     }
 }

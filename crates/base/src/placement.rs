@@ -6,7 +6,8 @@ use kube::api::{
 };
 use serde_json::json;
 use sloppod_contracts::{
-    Error, InstallerToken, Manifest, PlacementBackend, PlacementSpec, Result, Unschedulable, Volume,
+    Error, InstallerToken, Manifest, PlacementBackend, PlacementSpec, ResizeAsked, Result,
+    Unschedulable, Volume,
 };
 use sloppod_protocol::tool_store;
 
@@ -276,6 +277,22 @@ fn keep_claim_templates(sandbox: &mut serde_json::Value, existing: &serde_json::
     }
 }
 
+/// The patch of a pod's `resize` subresource that sets its session container's memory request and limit together to
+/// `bytes` (ADR 39), which keeps them equal.
+fn resize_patch(bytes: u64) -> serde_json::Value {
+    let memory = sloppod_contracts::quantity(bytes);
+    json!({"spec": {"containers": [{
+        "name": "session",
+        "resources": {"requests": {"memory": memory}, "limits": {"memory": memory}},
+    }]}})
+}
+
+/// Whether the API server refused a resize as more than the pod's node has allocatable (ADR 39): a 403 that leaves the
+/// pod as it was, with no condition to say so.
+fn too_big(code: u16, message: &str) -> bool {
+    code == 403 && message.contains("allocatable")
+}
+
 /// Whether a Sandbox is set to run its pod: not suspended (`Running` is the default), and not being deleted.
 fn runs(sandbox: &DynamicObject) -> bool {
     sandbox.metadata.deletion_timestamp.is_none()
@@ -491,6 +508,31 @@ impl PlacementBackend for AgentSandbox {
             .await
             .map(|_| ())
             .map_err(err)
+    }
+
+    async fn resize_memory(&self, session_id: &str, bytes: u64) -> Result<ResizeAsked> {
+        let session = session_id.parse().map_err(err)?;
+        let pod = self
+            .index
+            .session_pod(session)
+            .ok_or_else(|| Error::new("the session has no live pod to resize"))?;
+        let patch = resize_patch(bytes);
+        match self
+            .pods
+            .patch_subresource(
+                "resize",
+                &pod.name,
+                &PatchParams::default(),
+                &Patch::Strategic(&patch),
+            )
+            .await
+        {
+            Ok(_) => Ok(ResizeAsked::Asked),
+            Err(kube::Error::Api(e)) if too_big(e.code, &e.message) => {
+                Ok(ResizeAsked::TooBig(e.message))
+            }
+            Err(e) => Err(err(e)),
+        }
     }
 
     fn unschedulable(&self) -> Vec<Unschedulable> {

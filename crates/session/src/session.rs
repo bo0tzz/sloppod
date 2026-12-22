@@ -3238,6 +3238,14 @@ impl Hub {
         }
     }
 
+    /// How long ago the session's last turn ended, if one has while this replica held it: what tells a session idle
+    /// since a short turn from one idle all along, when both are only sampled now and then.
+    pub async fn since_last_turn(&self, id: Uuid) -> Option<std::time::Duration> {
+        let live = self.live(id);
+        let at = live.state.lock().await.last_turn_at?;
+        (self.now() - at).to_std().ok()
+    }
+
     /// How many of the agent's commands are running, if its supervisor says.
     /// How many questions the agent asked with its `ask_user` tool wait for the user's answer.
     pub async fn open_questions(&self, id: Uuid) -> usize {

@@ -333,6 +333,17 @@ pub fn out_of_memory(kind: &'static str, count: u64) -> Event {
         .detail("sloppod.memory.count", count as i64)
 }
 
+/// A resize of a session pod's memory (ADR 39), from and to in bytes: `direction` is `grow`, `shrink` or `withdraw`
+/// (a growth the node couldn't fit given up as the session went idle); `outcome` is `asked`, `done`, `deferred`,
+/// `infeasible`, `error` (the kubelet failed to apply it, and tries again) or `refused` (the cluster refused the ask).
+pub fn memory_resized(direction: &'static str, outcome: &'static str, from: u64, to: u64) -> Event {
+    Event::new("sloppod.session.memory_resized")
+        .label("sloppod.memory.direction", direction)
+        .label("sloppod.memory.outcome", outcome)
+        .detail("sloppod.memory.from", from as i64)
+        .detail("sloppod.memory.to", to as i64)
+}
+
 /// A session's workspace volume grown, in bytes.
 pub fn volume_grown(from: u64, to: u64) -> Event {
     Event::new("sloppod.session.volume_grown")
