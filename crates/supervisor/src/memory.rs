@@ -1,7 +1,7 @@
 //! The pod's memory, read from its cgroup v2 files and reported to the runtime (ADR 39). The runtime decides what to
 //! do about it; this only reads and says when a reading is worth sending.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 use sloppod_protocol::link::{MEMORY_CHANGE, MEMORY_REPORT_EVERY, Memory, MemoryThresholds};
@@ -12,29 +12,21 @@ pub const CGROUP: &str = "/sys/fs/cgroup";
 /// This run of the supervisor, which is its container's entrypoint: a new one is a new container, with new counts.
 static CONTAINER: std::sync::LazyLock<uuid::Uuid> = std::sync::LazyLock::new(uuid::Uuid::new_v4);
 
-/// Reads the cgroup at `dir`; `None` where it isn't cgroup v2 or has no memory controller.
+/// Reads the cgroup at `dir`; `None` where it isn't cgroup v2, has no memory controller, or a file a reading needs
+/// couldn't be read: a reading with zeros for what wasn't read would look like a change.
 pub async fn read(dir: &Path) -> Option<Memory> {
-    let file = |name: &str| -> PathBuf { dir.join(name) };
-    let current = tokio::fs::read_to_string(file("memory.current"))
-        .await
-        .ok()?;
+    let file = async |name: &str| tokio::fs::read_to_string(dir.join(name)).await.ok();
     let mut memory = Memory {
-        current: current.trim().parse().ok()?,
+        current: file("memory.current").await?.trim().parse().ok()?,
+        limit: parse_max(&file("memory.max").await?),
         container: Some(*CONTAINER),
         ..Default::default()
     };
-    if let Ok(max) = tokio::fs::read_to_string(file("memory.max")).await {
-        memory.limit = parse_max(&max);
-    }
-    if let Ok(stat) = tokio::fs::read_to_string(file("memory.stat")).await {
-        parse_stat(&stat, &mut memory);
-    }
+    parse_stat(&file("memory.stat").await?, &mut memory);
+    parse_events(&file("memory.events").await?, &mut memory);
     // Missing, or unreadable, where the kernel has PSI off.
-    if let Ok(pressure) = tokio::fs::read_to_string(file("memory.pressure")).await {
+    if let Some(pressure) = file("memory.pressure").await {
         (memory.pressure_some, memory.pressure_full) = parse_pressure(&pressure);
-    }
-    if let Ok(events) = tokio::fs::read_to_string(file("memory.events")).await {
-        parse_events(&events, &mut memory);
     }
     Some(memory)
 }
@@ -144,6 +136,7 @@ pub fn interval() -> tokio::time::Interval {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::time::Duration;
 
     use super::*;
@@ -201,6 +194,8 @@ mod tests {
         let dir = scratch();
         std::fs::write(dir.as_path().join("memory.current"), "1024\n").unwrap();
         std::fs::write(dir.as_path().join("memory.max"), "max\n").unwrap();
+        std::fs::write(dir.as_path().join("memory.stat"), "anon 0\n").unwrap();
+        std::fs::write(dir.as_path().join("memory.events"), "oom 0\n").unwrap();
         let memory = read(dir.as_path()).await.unwrap();
         assert_eq!(memory.limit, None);
         assert_eq!(memory.current, 1024);
@@ -210,6 +205,11 @@ mod tests {
     #[tokio::test]
     async fn reads_nothing_without_cgroup_v2() {
         let dir = scratch();
+        assert_eq!(read(dir.as_path()).await, None);
+        // Nor with a file it needs missing, whose zeros would look like a change.
+        std::fs::write(dir.as_path().join("memory.current"), "1024\n").unwrap();
+        std::fs::write(dir.as_path().join("memory.max"), "max\n").unwrap();
+        std::fs::write(dir.as_path().join("memory.stat"), "anon 0\n").unwrap();
         assert_eq!(read(dir.as_path()).await, None);
     }
 

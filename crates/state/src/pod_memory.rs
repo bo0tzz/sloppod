@@ -12,9 +12,6 @@ use uuid::Uuid;
 /// this is from a pod that's gone quiet.
 pub const STALE: Duration = MEMORY_REPORT_EVERY.saturating_mul(3);
 
-/// How long a reading is kept at all: as what a later one's `oom` counts are compared with, across a pod's links.
-const KEEP: Duration = Duration::from_secs(3600);
-
 /// What a pod's reading says is new since the one before it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct New {
@@ -25,8 +22,9 @@ pub struct New {
 #[derive(Debug, Default)]
 struct Readings {
     latest: HashMap<Uuid, (Memory, Instant)>,
-    /// How many links each session has to this replica now: only a linked session's reading stands, so one handed
-    /// to another replica (ADR 38) is reported from there alone.
+    /// How many links each session has to this replica now. A session's reading is kept only while it has one, so one
+    /// handed to another replica (ADR 38) is reported from there alone, and one that comes back starts afresh rather
+    /// than from counts the other replica has since reported.
     links: HashMap<Uuid, usize>,
 }
 
@@ -46,6 +44,7 @@ impl Drop for Linked<'_> {
             *n -= 1;
             if *n == 0 {
                 readings.links.remove(&self.session);
+                readings.latest.remove(&self.session);
             }
         }
     }
@@ -62,14 +61,11 @@ impl PodMemory {
     }
 
     /// Keeps `reading` as the session's latest, and says what's new in it. Counts are compared with the last reading
-    /// of the same container; a new container's are all new. The first reading this replica has of a session is taken
-    /// as known already: its pod's counts reach back to the container's start, which another replica, or this one
-    /// before, may have heard of.
+    /// of the same container; a new container's are all new. The first reading on a link is taken as known already:
+    /// its pod's counts reach back to the container's start, which another replica, or an earlier link, may have
+    /// reported.
     pub fn keep(&self, session: Uuid, reading: Memory, now: Instant) -> New {
         let mut readings = self.0.lock().unwrap();
-        readings
-            .latest
-            .retain(|_, (_, at)| now.saturating_duration_since(*at) < KEEP);
         let new = match readings.latest.get(&session) {
             None => New::default(),
             Some((last, _)) if last.container != reading.container => New {
@@ -142,7 +138,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_linked_session_s_recent_reading_stands() {
+    fn only_a_recent_reading_on_a_live_link_stands() {
         let memory = PodMemory::default();
         let (a, b, c, now) = (
             Uuid::new_v4(),
@@ -160,21 +156,37 @@ mod tests {
         // Handed over: its last reading here stands no more.
         drop(linked_b);
         assert!(memory.standing(later).is_empty());
-        // Kept, though not standing, so a later reading's counts are compared with it.
-        assert_eq!(memory.keep(a, ooms(c, 1, 0), later), New::default());
-        assert_eq!(memory.standing(later).len(), 1);
+        // A stale reading still counts what's new on the same link.
+        assert_eq!(
+            memory.keep(a, ooms(c, 2, 0), later),
+            New {
+                oom: 1,
+                oom_kill: 0
+            }
+        );
         drop(linked_a);
-        let much_later = later + KEEP;
-        memory.keep(b, Memory::default(), much_later);
-        assert_eq!(memory.keep(a, ooms(c, 5, 0), much_later), New::default());
+    }
+
+    #[test]
+    fn a_session_linked_again_starts_afresh() {
+        let memory = PodMemory::default();
+        let (id, c, now) = (Uuid::new_v4(), Uuid::new_v4(), Instant::now());
+        let linked = memory.link(id);
+        memory.keep(id, ooms(c, 1, 0), now);
+        drop(linked);
+        // Another replica held it meanwhile and reported the second OOM; this one doesn't count it again, nor show
+        // the old reading before the new link's first.
+        let _linked = memory.link(id);
+        assert!(memory.standing(now).is_empty());
+        assert_eq!(memory.keep(id, ooms(c, 2, 0), now), New::default());
     }
 
     #[test]
     fn a_link_counts_until_its_last_goes() {
         let memory = PodMemory::default();
         let (id, now) = (Uuid::new_v4(), Instant::now());
-        memory.keep(id, Memory::default(), now);
         let (first, second) = (memory.link(id), memory.link(id));
+        memory.keep(id, Memory::default(), now);
         drop(first);
         assert_eq!(memory.standing(now).len(), 1);
         drop(second);
