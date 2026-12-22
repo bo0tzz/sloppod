@@ -171,6 +171,7 @@ let pushes = 0;
 /// Issues filed, which `GET /e2e/issues` says, so a proposal carried out twice shows.
 let filed = 0;
 const MAIN_SHA = "a".repeat(40);
+let mintPlaceholder = true;
 const branchSha = (branch) => (branch === "main" ? MAIN_SHA : `${"b".repeat(32)}${String(pushes).padStart(8, "0")}`);
 const sha = (ref) => (/^[0-9a-f]{40}$/.test(ref) ? ref : branchSha(ref));
 
@@ -217,8 +218,11 @@ function github(method, path, accept, authorization) {
     // GitHub refuses. With a real one to hand out, only the runtime's own minting gets it: the mock's port is one
     // every session of this cluster may reach (`SLOPPOD_EGRESS_PODS` names its pod), and a token lying open there would
     // be any agent's to take. The runtime signs its JWT with the App's key, which no session has.
+    // Without a real one, `POST /e2e/mint-off` refuses the placeholder until `/e2e/mint-on`: while the installer's Job
+    // runs for a user whose own App the runtime mints from, so its calls go to GitHub without a token, not a refused one.
     const token = process.env.MOCK_GITHUB_TOKEN;
     if (token && !isAppJwt(authorization)) return null;
+    if (!token && !mintPlaceholder) return null;
     return {
       token: token || "e2e-installation-token",
       expires_at: new Date(Date.now() + 3600_000).toISOString(),
@@ -343,6 +347,11 @@ http
         res.writeHead(200, { "content-type": "application/json" });
         const live = held.filter((h) => !h.gone);
         return res.end(JSON.stringify({ held: live.length, ids: live.map((h) => h.id) }));
+      }
+      if ((path === "/e2e/mint-on" || path === "/e2e/mint-off") && req.method === "POST") {
+        mintPlaceholder = path === "/e2e/mint-on";
+        res.writeHead(200, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ mint: mintPlaceholder }));
       }
       if (path === "/e2e/issues") {
         res.writeHead(200, { "content-type": "application/json" });

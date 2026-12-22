@@ -101,8 +101,12 @@ pub fn aliases(request: &InstallRequest) -> Vec<(PathBuf, PathBuf)> {
     else {
         return Vec::new();
     };
+    // Only the tools the repository's config names: a lock entry left over from one it dropped isn't one of its tools.
+    let config: toml::Table = toml::from_str(&request.mise_toml).unwrap_or_default();
+    let named = config.get("tools").and_then(|t| t.as_table());
     let mut aliases: Vec<(PathBuf, PathBuf)> = entries
         .iter()
+        .filter(|(tool, _)| named.is_some_and(|t| t.contains_key(tool.as_str())))
         .flat_map(|(tool, entries)| {
             entries
                 .iter()
@@ -832,7 +836,9 @@ mod tests {
     #[test]
     fn a_tool_named_short_is_found_under_its_backends_directory() {
         let request = InstallRequest {
-            mise_toml: String::new(),
+            mise_toml:
+                "[tools]\nsops = \"3.13.3\"\n\"github:cli/cli\" = \"2.62.0\"\nnode = \"24.1.0\"\n"
+                    .into(),
             mise_lock: r#"
 [[tools.sops]]
 version = "3.13.3"
@@ -846,12 +852,16 @@ backend = "github:cli/cli"
 [[tools.node]]
 version = "24.1.0"
 backend = "core:node"
+[[tools.age]]
+version = "1.4.0"
+backend = "aqua:FiloSottile/age"
 "#
             .into(),
             platform: "linux-x64".into(),
             rust_toolchain: None,
         };
         let aliases = aliases(&request);
+        // age is only in the lock, left over from a tool the config no longer names.
         assert_eq!(
             aliases,
             [(PathBuf::from("sops"), PathBuf::from("aqua-getsops-sops"))]

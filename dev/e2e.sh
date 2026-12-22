@@ -55,7 +55,7 @@ script() {
     '"e2e:" + ({tools: $tools, say: $say, hold: $hold} | tojson) + ":e2e"'
 }
 # Asks the mock `held` (how many answers it holds) or `release`s them.
-mock() { k exec deploy/mock-model -- curl -fsS -X "$([[ $1 == release || $1 == push ]] && echo POST || echo GET)" "localhost:8000/e2e/$1"; }
+mock() { k exec deploy/mock-model -- curl -fsS -X "$([[ $1 == release || $1 == push || $1 == mint-* ]] && echo POST || echo GET)" "localhost:8000/e2e/$1"; }
 bash_tool() { jq -nc --arg c "$1" '[["Bash", {command: $c, description: "e2e"}]]'; }
 # Polls `$1` (a command) until it succeeds, for up to `$2` seconds.
 until_ok() {
@@ -173,6 +173,8 @@ else
 fi
 [[ $script_changed == *configured* ]] && k rollout restart deploy/mock-model >/dev/null
 k rollout status deploy/mock-model --timeout 3m
+# As a run cut short in the tool store's step may have left it.
+mock mint-on >/dev/null
 e2e_store
 oauth_changed=$(k create configmap mock-oauth --from-file="$here/mock-oauth.js" --dry-run=client -o yaml | k apply -f -)
 k apply -f "$here/mock-oauth.yaml" >/dev/null
@@ -336,6 +338,9 @@ installer_log=$(mktemp)
   done
 ) &
 installer_follower=$!
+# Without a real token to hand out, the installer runs without one: a placeholder from the user's own App, which the
+# runtime would otherwise mint from, is one GitHub refuses.
+[[ -n $app_key ]] || mock mint-off >/dev/null
 installer_diagnosis() {
   kill "$installer_follower" 2>/dev/null || true
   echo "-- the installer's logs" >&2
@@ -370,15 +375,19 @@ grep -q "from-store age=.* real=/opt/sloppod/tool-store/aqua-filo-sottile-age/$a
 grep -q "sops $sops_version" <<<"$out" || { installer_diagnosis; fail "sops --version: $out"; }
 grep -q "v$age_version" <<<"$out" || { installer_diagnosis; fail "age --version: $out"; }
 # With a real token to hand out, the installer's Job got it: minting it fell back to none only without one.
-if [[ -n $app ]] && k logs -l "$selector" --prefix --tail=-1 --max-log-requests=5 2>/dev/null |
-  grep -q "minting the tool installer's GitHub token"; then
-  installer_diagnosis
-  fail "the installer ran without the GitHub token the mock had to hand out"
+if [[ -n $app ]]; then
+  runtime_logs=$(k logs -l "$selector" --prefix --tail=-1 --max-log-requests=5) ||
+    fail "reading the runtime's logs for the installer's token"
+  if grep -q "minting the tool installer's GitHub token" <<<"$runtime_logs"; then
+    installer_diagnosis
+    fail "the installer ran without the GitHub token the mock had to hand out"
+  fi
 fi
 # Nothing the repository locks was refused, or the session would be running without it (ADR 12).
 get "sessions/$id2" | jq -e '.tools_problem == null' >/dev/null ||
   { installer_diagnosis; fail "the installer refused a tool: $(get "sessions/$id2" | jq -r .tools_problem)"; }
 ctl wait "$id2" --timeout 120
+mock mint-on >/dev/null
 
 step "the tool installer's pods reach public hosts and nothing in the cluster"
 # The chart's egress policy for the installer's pods (ADR 12), tried from a pod with their label and the session image:
