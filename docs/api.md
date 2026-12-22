@@ -2037,7 +2037,10 @@ The token is 32 random bytes, URL-safe base64; the runtime finds a publication b
 `/public/{token}/{name}` is on the main `http` listener and needs no login (`docs/deploy.md` routes it past the authenticating proxy).
 An unknown, revoked, expired or misnamed link, or one whose file is retracted or whose session is archived or deleted, gets the same plain `404`.
 Raster images, SVG, HTML, PDF and JSON go with their own type, other text as `text/plain; charset=utf-8`, anything else as `application/octet-stream` with `attachment`.
-Every response carries `Content-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox`, `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`, `X-Content-Type-Options: nosniff` and `Cache-Control: private, max-age=300`; the snapshot route the same, with `Cache-Control: no-store`.
+Every response carries `Content-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox` (no scripts), `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`, `X-Content-Type-Options: nosniff` and `Cache-Control: private, max-age=300`; the snapshot route the same, with `Cache-Control: no-store`.
+A request made on `SLOPPOD_PUBLISH_URL`'s host, when that isn't the UI's (`SLOPPOD_PUBLIC_URL`'s or one of `SLOPPOD_ALLOWED_ORIGINS`, compared by host name), gets `default-src 'none'; script-src 'unsafe-inline'; img-src data:; style-src 'unsafe-inline'; sandbox allow-scripts` instead: the page's own inline scripts run, in an opaque origin (never `allow-same-origin`), and it still makes no requests.
+The snapshot route never runs scripts.
+When scripts don't run at the links, a publish proposal for HTML or SVG with a `<script>` element says so in its note, and `propose_publish` and `show_user {publish: true}` in their answer.
 Each client address (the last `X-Forwarded-For` entry, else the connection's) may make 120 requests a minute of each replica, and gets `429` past that.
 `last_served_at` is when the link was last served, to the minute.
 

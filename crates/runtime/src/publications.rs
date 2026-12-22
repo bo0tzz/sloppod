@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -43,9 +43,12 @@ pub const TOOL: &str = "propose_publish";
 pub const KIND_TOOL: &str = "propose_publish.prepared";
 /// The path public links are under, on the main `http` listener.
 pub const PREFIX: &str = "/public";
-/// The policy a published file is served with: no scripts, no requests, an opaque origin; images inline and inline
-/// styles only, for display.
+/// The policy a published file is served with on the UI's host: no scripts, no requests, an opaque origin; images
+/// inline and inline styles only, for display.
 pub const CSP: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox";
+/// The policy on a publish host of its own (ADR 34, 2026-12-22): the page's own inline scripts run, still in an opaque
+/// origin and still with no requests.
+pub const SCRIPTED_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; img-src data:; style-src 'unsafe-inline'; sandbox allow-scripts";
 /// How long a snapshot nothing names yet is kept: it's recorded just before the proposal that names it.
 const SNAPSHOT_GRACE: chrono::Duration = chrono::Duration::hours(1);
 /// Requests a client address may make of public links in a window, on each replica.
@@ -70,6 +73,45 @@ fn base(config: &crate::config::Config) -> &str {
         .or(config.public_url.as_deref())
         .unwrap_or("")
         .trim_end_matches('/')
+}
+
+/// A URL's host name, lowercase, without its port: cookies don't keep ports apart, so neither does this.
+fn host_name(url: &str) -> Option<String> {
+    url::Url::parse(url)
+        .ok()?
+        .host_str()
+        .map(str::to_ascii_lowercase)
+}
+
+/// The host published pages run their scripts on: `SLOPPOD_PUBLISH_URL`'s, when it isn't the UI's (`SLOPPOD_PUBLIC_URL`'s
+/// or an allowed origin's). None: scripts stay off, so a page can't put a fake login prompt on the UI's host.
+pub fn scripts_host(config: &crate::config::Config) -> Option<String> {
+    publish_host(
+        config.publish_url.as_deref()?,
+        config.public_url.iter().chain(&config.allowed_origins),
+    )
+}
+
+/// `publish`'s host, unless it's one of the `ui` URLs'.
+fn publish_host<S: AsRef<str>>(publish: &str, ui: impl IntoIterator<Item = S>) -> Option<String> {
+    let publish = host_name(publish)?;
+    let mut ui = ui.into_iter().filter_map(|u| host_name(u.as_ref()));
+    (!ui.any(|h| h == publish)).then_some(publish)
+}
+
+/// The host a request was made on, lowercase, without its port.
+fn request_host(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    let authority = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .or_else(|| uri.authority().map(|a| a.as_str()))?;
+    host_name(&format!("http://{authority}"))
+}
+
+/// Whether HTML or SVG holds a `<script>` element, which the policy on the UI's host doesn't run.
+fn has_script(content_type: &str, bytes: &[u8]) -> bool {
+    matches!(content_type, "text/html" | "image/svg+xml")
+        && bytes.windows(7).any(|w| w.eq_ignore_ascii_case(b"<script"))
 }
 
 /// A publication's link, from its sealed token.
@@ -127,6 +169,7 @@ pub struct Publications {
     blobs: Arc<dyn BlobStore>,
     credentials: Arc<Credentials>,
     quota: u64,
+    scripts_host: Option<String>,
 }
 
 impl Publications {
@@ -141,7 +184,14 @@ impl Publications {
             blobs,
             credentials,
             quota,
+            scripts_host: None,
         }
+    }
+
+    /// Runs published pages' scripts when they're requested on `host` ([`scripts_host`]).
+    pub fn with_scripts_on(mut self, host: Option<String>) -> Self {
+        self.scripts_host = host;
+        self
     }
 
     pub fn of(state: &AppState) -> Self {
@@ -151,15 +201,21 @@ impl Publications {
             state.credentials.clone(),
             state.config.publish_quota,
         )
+        .with_scripts_on(scripts_host(&state.config))
     }
 
-    /// Freezes a session's shown file as a snapshot, within its owner's quota.
+    /// Whether published pages run their scripts at their links.
+    pub fn scripts_on(&self) -> bool {
+        self.scripts_host.is_some()
+    }
+
+    /// Freezes a session's shown file as a snapshot, within its owner's quota; with whether it holds a `<script>`.
     pub async fn freeze(
         &self,
         shown: &crate::shown::Shown,
         session: &db::SessionRow,
         id: Uuid,
-    ) -> Result<Snapshot, String> {
+    ) -> Result<(Snapshot, bool), String> {
         let (record, content_type, bytes) = shown.frozen(session.id, id).await?;
         let held = records::snapshots_size(&self.db, &session.owner)
             .await
@@ -182,10 +238,11 @@ impl Publications {
                 .next()
                 .unwrap_or(&record.path)
                 .to_owned(),
-            content_type,
             size: bytes.len() as i64,
             created_at: Utc::now(),
+            content_type,
         };
+        let scripted = has_script(&snapshot.content_type, &bytes);
         // Recorded before it's stored, so the sweep never takes a stored snapshot for one nothing recorded.
         records::add_snapshot(&self.db, &snapshot)
             .await
@@ -199,7 +256,7 @@ impl Publications {
             let _ = records::delete_snapshot(&self.db, snapshot.id).await;
             return Err("sloppod couldn't store it; try again".into());
         }
-        Ok(snapshot)
+        Ok((snapshot, scripted))
     }
 
     /// Publishes a snapshot: at its shown file's live link, or a new one. Fails once the file is retracted.
@@ -417,10 +474,15 @@ impl ProposalKind for Publish {
     }
 
     fn proposed_note(&self, payload: &Value) -> Option<String> {
-        Some(match payload["update"].as_bool() {
+        let mut note: String = match payload["update"].as_bool() {
             Some(true) => "Once approved, its public link serves the file as it is now.".into(),
             _ => "The file is frozen as it is now: approving it publishes these bytes, not a later version.".into(),
-        })
+        };
+        if payload["scripts_off"].as_bool() == Some(true) {
+            note.push(' ');
+            note.push_str(SCRIPTS_OFF);
+        }
+        Some(note)
     }
 
     async fn detail(
@@ -497,6 +559,10 @@ impl ProposalKind for Publish {
     }
 }
 
+/// Said of a page with a `<script>` when published pages run none.
+const SCRIPTS_OFF: &str = "It has a `<script>`, which won't run at its public link: published pages run no scripts on \
+                           sloppod's own host, only on a publish host of its own (`SLOPPOD_PUBLISH_URL`).";
+
 /// `propose_publish {shown}` and `show_user {path, publish: true}`: freezes the file and proposes publishing it.
 pub async fn propose(
     state: &AppState,
@@ -505,12 +571,13 @@ pub async fn propose(
     trace_parent: Option<String>,
 ) -> Result<String, String> {
     let publications = Publications::of(state);
-    let snapshot = publications
+    let (snapshot, scripted) = publications
         .freeze(&crate::shown::Shown::of(state), row, shown)
         .await?;
     let live = records::live_of_shown(&state.db, shown)
         .await
         .map_err(internal)?;
+    let scripts_off = scripted && !publications.scripts_on();
     let payload = json!({
         "shown": shown,
         "snapshot": snapshot.id,
@@ -518,20 +585,28 @@ pub async fn propose(
         "content_type": snapshot.content_type,
         "size": snapshot.size,
         "update": live.is_some(),
+        "scripts_off": scripts_off,
     });
     let proposal =
         crate::proposals::propose_prepared(state, row.id, KIND, payload, trace_parent).await?;
-    let what = if live.is_some() {
-        "to publish it again at its public link"
-    } else {
-        "to publish it at a public link"
+    Ok(proposed(proposal.id, live.is_some(), scripts_off))
+}
+
+/// What `propose` tells the agent of the proposal it made.
+fn proposed(proposal: Uuid, update: bool, scripts_off: bool) -> String {
+    let what = match update {
+        true => "to publish it again at its public link",
+        false => "to publish it at a public link",
     };
-    Ok(format!(
-        "Proposal {} created {what}, waiting for the user. The file is frozen as it is now: approving it publishes \
-         these bytes, not a later version, so change the file and propose again if it has to differ. Check its status \
-         with get_proposal.",
-        proposal.id
-    ))
+    let warning = match scripts_off {
+        true => format!(" {SCRIPTS_OFF}"),
+        false => String::new(),
+    };
+    format!(
+        "Proposal {proposal} created {what}, waiting for the user. The file is frozen as it is now: approving it \
+         publishes these bytes, not a later version, so change the file and propose again if it has to differ.{warning} \
+         Check its status with get_proposal."
+    )
 }
 
 /// The tool's definition, as the MCP server lists it.
@@ -602,7 +677,7 @@ pub async fn publish_api(
         None => None,
     };
     let publications = Publications::of(&state);
-    let snapshot = publications
+    let (snapshot, _) = publications
         .freeze(&crate::shown::Shown::of(&state), &row, shown)
         .await
         .map_err(ApiError::invalid)?;
@@ -633,15 +708,16 @@ pub async fn snapshot_api(
         .await
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::not_found("no such snapshot"))?;
-    let mut response = respond(&snapshot.name, &snapshot.content_type, bytes.into());
+    // On the UI's host, like the owner's other routes: never with scripts.
+    let mut response = respond(&snapshot.name, &snapshot.content_type, bytes.into(), CSP);
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
 }
 
-/// A published file's response: its type where a browser shows it, else an attachment, under [`CSP`].
-fn respond(name: &str, content_type: &str, body: Body) -> Response {
+/// A published file's response: its type where a browser shows it, else an attachment, under `policy`.
+fn respond(name: &str, content_type: &str, body: Body, policy: &'static str) -> Response {
     let (content_type, disposition) = match crate::shown::pane_type(content_type) {
         Some(ty) => (ty.to_owned(), "inline".to_owned()),
         None => (
@@ -660,7 +736,7 @@ fn respond(name: &str, content_type: &str, body: Body) -> Response {
     );
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(CSP),
+        HeaderValue::from_static(policy),
     );
     headers.insert(
         header::REFERRER_POLICY,
@@ -717,17 +793,22 @@ pub async fn serve(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    uri: Uri,
     Path((token, name)): Path<(String, String)>,
 ) -> Response {
     if !within_rate(&client(&headers, peer)) {
         return (StatusCode::TOO_MANY_REQUESTS, "too many requests").into_response();
     }
-    Publications::of(&state).serve(&token, &name).await
+    let host = request_host(&headers, &uri);
+    Publications::of(&state)
+        .serve(&token, &name, host.as_deref())
+        .await
 }
 
 impl Publications {
-    /// A public link's response.
-    pub async fn serve(&self, token: &str, name: &str) -> Response {
+    /// A public link's response to a request made on `host`: with the page's scripts on a publish host of its own,
+    /// without them anywhere else, such as the UI's host, which may route the same path.
+    pub async fn serve(&self, token: &str, name: &str, host: Option<&str>) -> Response {
         let publication = match records::by_token(&self.db, &token_hash(token)).await {
             Ok(Some(p)) if p.name == name => p,
             Ok(_) => return not_found(),
@@ -751,7 +832,16 @@ impl Publications {
         if let Err(e) = records::served(&self.db, publication.id).await {
             tracing::warn!(publication = %publication.id, error = %e, "noting a publication served");
         }
-        let mut response = respond(&publication.name, &publication.content_type, bytes.into());
+        let policy = match (&self.scripts_host, host) {
+            (Some(scripts), Some(host)) if scripts == host => SCRIPTED_CSP,
+            _ => CSP,
+        };
+        let mut response = respond(
+            &publication.name,
+            &publication.content_type,
+            bytes.into(),
+            policy,
+        );
         response.headers_mut().insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("private, max-age=300"),
