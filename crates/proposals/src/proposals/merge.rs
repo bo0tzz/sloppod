@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use super::{err, target_repo};
 use crate::credentials::Credentials;
-use crate::github::{GitHubApp, Held, PushLog};
+use crate::github::{GitHubApp, Held, MergeTarget, PushLog};
 use crate::{AppState, db};
 
 pub const MERGE: &str = "github.pr.merge";
@@ -400,7 +400,9 @@ pub async fn set_to_merge(
                 approved,
                 pushes,
                 since,
-                true,
+                MergeTarget::Pull {
+                    merge_if_clean: true,
+                },
             )
             .await
             .map_err(err)?;
@@ -427,7 +429,7 @@ pub async fn set_to_merge(
                 };
                 if let Some(doubt) = doubt {
                     let node_id = pull["node_id"].as_str().unwrap_or_default();
-                    if let Err(e) = app.disable_pull_auto_merge_in(repo, node_id).await {
+                    if let Err(e) = app.disable_pull_auto_merge_in(repo, node_id, false).await {
                         return Err(Error::new(format!(
                             "#{number}: {doubt}, and auto-merge couldn't be turned off again ({e:#}), so it may still \
                              be on: turn it off by hand at {}",
