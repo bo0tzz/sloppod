@@ -107,7 +107,7 @@
             "name": "mcp__sloppod__propose_pull_request",
             "input": {
               "title": "Retry failed deliveries in the queue worker",
-              "body": "The queue worker retries a delivery that fails with a 5xx or a timeout after 1m, 5m and 30m, then marks it failed, for webhooks and the Slack integration alike. The webhook client no longer retries on its own.",
+              "body": "The queue worker retries a delivery that fails with a 5xx or a timeout after 1m, 5m and 30m, then marks it failed, for webhooks and the Slack integration alike.",
               "head": "sloppod/e331f8a0-queue"
             }
           }
