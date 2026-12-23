@@ -13,6 +13,7 @@
   import HostsSection from '#lib/components/HostsSection.svelte';
   import StandingApprovals from '#lib/components/StandingApprovals.svelte';
   import Publications from '#lib/components/Publications.svelte';
+  import OpenHandlersSection from '#lib/components/OpenHandlersSection.svelte';
   import AutopilotSuggestionSetting from '#lib/components/AutopilotSuggestionSetting.svelte';
   import DeletedSessions from '#lib/components/DeletedSessions.svelte';
   import StorageSection from '#lib/components/StorageSection.svelte';
@@ -119,6 +120,7 @@
         <TagsSection />
         <StorageSection />
         <Publications />
+        <OpenHandlersSection />
         <DeletedSessions />
       </section>
     </div>

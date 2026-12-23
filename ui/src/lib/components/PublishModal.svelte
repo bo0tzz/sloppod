@@ -3,25 +3,50 @@
   import { mdiEarth } from '@mdi/js';
   import type { Publication } from '#lib/api.ts';
   import { absoluteTime } from '#lib/format.ts';
-  import { DEFAULT_PUBLISH_FOR, PUBLISH_FOR, clock, expiryText, publishExpiry, type PublishFor } from '#lib/publishing.svelte.ts';
+  import {
+    DEFAULT_PUBLISH_FOR,
+    PUBLISH_FOR,
+    PUBLISH_VIEWS,
+    clock,
+    expiryText,
+    publishExpiry,
+    publishViews,
+    type PublishFor,
+    type PublishViews,
+  } from '#lib/publishing.svelte.ts';
   import Dialog from './Dialog.svelte';
 
   /**
    * Confirms publishing a shown file from its card, with how long the link lasts, as approving a publish proposal does.
-   * Publishing again keeps the link's expiry unless another is picked; the runtime can't take one away. Closes with the expiry to send (none for never), or the publication to keep as it is, or
-   * nothing when cancelled.
+   * Publishing again keeps the link's expiry unless another is picked; the runtime can't take one away. A link can also
+   * be limited to a number of views, after which it's revoked. Closes with the expiry and view limit to send (none for
+   * never and for any number), or the publication to keep as it is, or nothing when cancelled.
    */
-  let { publication, onClose }: { publication: Publication | null; onClose: (result?: { expiresAt?: string; keep?: Publication }) => void } = $props();
+  let {
+    publication,
+    onClose,
+  }: {
+    publication: Publication | null;
+    onClose: (result?: { expiresAt?: string; views?: number; keep?: Publication }) => void;
+  } = $props();
 
   const again = $derived(publication !== null);
   const current = $derived(expiryText(publication?.expires_at, clock.now));
   // svelte-ignore state_referenced_locally
   let choice = $state<PublishFor | 'keep'>(publication ? 'keep' : DEFAULT_PUBLISH_FOR);
   const choices = $derived(PUBLISH_FOR.filter((c) => !again || c.value !== 'never'));
+  // svelte-ignore state_referenced_locally
+  let views = $state<PublishViews | 'keep'>(publication ? 'keep' : 'any');
+  /** A view limit can't be taken away from a live link, only set again. */
+  const viewChoices = $derived(PUBLISH_VIEWS.filter((c) => !again || c.value !== 'any'));
+  const currentViews = $derived(
+    publication?.views_left === undefined ? 'any number of times' : publication.views_left === 1 ? '1 more time' : `${publication.views_left} more times`,
+  );
 
   function confirm() {
-    if (choice === 'keep') onClose({ keep: publication! });
-    else onClose({ expiresAt: publishExpiry(choice) });
+    const limit = views === 'keep' ? undefined : publishViews(views);
+    if (choice === 'keep') onClose({ keep: publication!, views: limit });
+    else onClose({ expiresAt: publishExpiry(choice), views: limit });
   }
 </script>
 
@@ -46,6 +71,23 @@
           {/each}
         </select>
       </label>
+      <label class="flex items-center gap-2 text-sm">
+        It opens
+        <select class="bg-light-100 rounded-lg px-2 py-1" bind:value={views} data-testid="publish-views">
+          {#if again}
+            <option value="keep">as it does: {currentViews}</option>
+          {/if}
+          {#each viewChoices as c (c.value)}
+            <option value={c.value}>{c.label}</option>
+          {/each}
+        </select>
+      </label>
+      {#if views !== 'any' && views !== 'keep'}
+        <Text size="small" color="muted" data-testid="publish-views-warning">
+          Each time the link is fetched counts, including by the link previews of chat apps such as Slack and by mail
+          scanners: a link limited to one view pasted into a chat may be used up before anyone clicks it.
+        </Text>
+      {/if}
     </div>
   </ModalBody>
   <ModalFooter>

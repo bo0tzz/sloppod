@@ -1,11 +1,13 @@
 <script lang="ts">
   import { Icon, ModalBody, modalManager } from '@immich/ui';
-  import { mdiDownload, mdiEarth, mdiFileOutline, mdiImageOutline, mdiLanConnect, mdiOpenInApp } from '@mdi/js';
-  import { api, ApiError, type Publication, type Shown } from '#lib/api.ts';
+  import { mdiDownload, mdiEarth, mdiFileOutline, mdiImageOutline, mdiLanConnect, mdiOpenInApp, mdiOpenInNew } from '@mdi/js';
+  import { api, ApiError, type OpenHandler, type Publication, type Shown } from '#lib/api.ts';
   import { absoluteTime, bytes, clockTime } from '#lib/format.ts';
   import { clock, expiryText, isLive, publishedHere as published } from '#lib/publishing.svelte.ts';
   import { INLINE_TYPES, isPort, publicLink, shownUrl, type PaneTarget } from '#lib/shown.ts';
   import { Copier, publishCopy, startCopy, type CopyState } from '#lib/copy.svelte.ts';
+  import { openHandlers } from '#lib/handlers.svelte.ts';
+  import { accepts, handlerUrl } from '#lib/open-handlers.ts';
   import Dialog from './Dialog.svelte';
   import PublishModal from './PublishModal.svelte';
   import PublishedLink from './PublishedLink.svelte';
@@ -17,7 +19,9 @@
    * While the session isn't running, or the file is gone from its workspace, what's served of it is the copy kept from the
    * last read, so the card says when that was. A retracted one stays, muted, with the agent's reason, and offers nothing to open.
    * The owner can publish a file at a public link from here, as it is now and for as long as they pick, which copies the
-   * link unless they turned that off in Settings, and copy the link of one that's published.
+   * link unless they turned that off in Settings, and copy the link of one that's published. A file an "Open in …"
+   * handler takes opens in its app from here: that publishes it as it is now at a link of its own, for the app's one
+   * fetch, and leaves its public link as it is.
    */
   let { shown, copy = false, onOpen }: { shown: Shown; copy?: boolean; onOpen?: (target: PaneTarget) => void } = $props();
 
@@ -101,8 +105,8 @@
       }
       try {
         publishedHere = confirmed.keep
-          ? await api.republishShown(session, shownId, confirmed.keep.id)
-          : await api.publishShown(session, shownId, confirmed.expiresAt);
+          ? await api.republishShown(session, shownId, confirmed.keep.id, confirmed.views)
+          : await api.publishShown(session, shownId, confirmed.expiresAt, confirmed.views);
       } catch (error) {
         if (confirmed.keep && error instanceof ApiError && error.status === 409) {
           ended(confirmed.keep, await liveLink(session, shownId).catch(() => undefined));
@@ -127,8 +131,76 @@
     }
   }
 
+  $effect(() => {
+    if (file && !retracted) void openHandlers.load();
+  });
+  const handlers = $derived(file && !retracted ? openHandlers.list.filter((h) => accepts(h, file)) : []);
+  let openingIn = $state<string | null>(null);
+  /** The handler last opened from here, whose hint stays under the buttons: the browser can't tell whether its app is installed. */
+  let openedIn = $state<{ handler: OpenHandler; url: string } | null>(null);
+  let openError = $state<string | null>(null);
+
+  async function openIn(handler: OpenHandler) {
+    if (!file) return;
+    openingIn = handler.id;
+    openError = null;
+    openedIn = null;
+    // A web app opens in a tab of its own, which has to be opened in the click itself; an app's own scheme is handed
+    // to the app from this tab, which stays.
+    const web = handler.template.toLowerCase().startsWith('https:');
+    const tab = web ? window.open('', '_blank') : null;
+    try {
+      const publication = await api.openShown(file.session_id, file.id, handler.id);
+      if (!publication.url) throw new Error("its link couldn't be loaded");
+      const url = handlerUrl(handler.template, publicLink(publication));
+      if (tab) {
+        tab.opener = null;
+        tab.location.href = url;
+      } else if (web) {
+        window.open(url, '_blank', 'noopener');
+      } else {
+        window.location.href = url;
+      }
+      openedIn = { handler, url };
+    } catch (error) {
+      tab?.close();
+      openError = `Couldn't open it in ${handler.name}: ${error instanceof Error ? error.message : String(error)}`;
+    } finally {
+      openingIn = null;
+    }
+  }
+
+  /**
+   * Whether a link may be copied. A limited one may have used its last view since this card read it, which nothing
+   * tells the card, so it's read again first: one that ended is dropped, and one that can't be read stays, to try again.
+   */
+  async function stillLive(shown: Publication): Promise<boolean> {
+    publishError = null;
+    if (shown.views_left === undefined || !file) return true;
+    let live: Publication | undefined;
+    try {
+      live = await liveLink(file.session_id, file.id);
+    } catch (error) {
+      publishError = `Couldn't check that its link still works: ${error instanceof Error ? error.message : String(error)}`;
+      return false;
+    }
+    if (live?.id === shown.id && isLive(live)) return true;
+    endedHere = shown.id;
+    justPublished = null;
+    if (live && isLive(live)) publishedHere = live;
+    publishError = 'Its link was used up or ended meanwhile: publish it again for a new one.';
+    return false;
+  }
+
+  /** The link once `stillLive` says it may be copied, else a rejection, which copies nothing. */
+  const checked = (shown: Publication, link: string) =>
+    stillLive(shown).then((live) => (live ? link : Promise.reject(new Error('its link ended'))));
+
   function copyLink() {
-    if (publication?.url) void linkCopier.copy(publicLink(publication));
+    const shown = publication;
+    if (!shown?.url) return;
+    // The write starts in the click, with the link to come, for browsers that count that strictly.
+    linkCopier.copy(checked(shown, publicLink(shown))).catch(() => undefined);
   }
 
   function openImage() {
@@ -234,17 +306,52 @@
           {publication ? 'Publish again' : 'Publish'}
         </button>
       {/if}
+      {#each handlers as handler (handler.id)}
+        <button
+          type="button"
+          class="text-primary flex items-center gap-1 text-sm"
+          onclick={() => openIn(handler)}
+          disabled={openingIn !== null}
+          title={handler.hint}
+          data-testid="shown-open-in"
+        >
+          <Icon icon={mdiOpenInNew} size="1.1em" aria-hidden />
+          Open in {handler.name}
+        </button>
+      {/each}
       {#if publication?.expires_at}
         <span class="text-muted text-sm" title={absoluteTime(publication.expires_at)} data-testid="shown-publication-expiry">
           Its link {expiryText(publication.expires_at, clock.now)}
         </span>
       {/if}
+      {#if publication?.views_left !== undefined}
+        <span class="text-muted text-sm" data-testid="shown-publication-views">
+          {publication.views_left === 1 ? '1 view' : `${publication.views_left} views`} left
+        </span>
+      {/if}
     </div>
     {#if justPublished && justPublished.id === publication?.id}
-      <PublishedLink link={justPublished.link} copied={justPublished.copied} />
+      <PublishedLink link={justPublished.link} copied={justPublished.copied} check={(link) => (publication ? checked(publication, link) : Promise.reject(new Error('its link ended')))} />
     {/if}
     {#if publishError}
       <p class="text-danger text-sm" data-testid="shown-publish-error">{publishError}</p>
+    {/if}
+    {#if openedIn}
+      <p class="text-muted text-sm" data-testid="shown-opened-in">
+        Sent to {openedIn.handler.name} with a link that works {openedIn.handler.views === 1 ? 'once' : `${openedIn.handler.views} times`}, for the
+        next few minutes.{openedIn.handler.hint ? ` ${openedIn.handler.hint}` : ''}
+        <!-- The app may not have opened (not installed, or the browser asked first): the link is still unused then. -->
+        <a
+          class="text-primary underline"
+          href={openedIn.url}
+          target={openedIn.url.toLowerCase().startsWith('https:') ? '_blank' : undefined}
+          rel="noopener noreferrer"
+          data-testid="shown-open-again">Nothing opened? Try again</a
+        >
+      </p>
+    {/if}
+    {#if openError}
+      <p class="text-danger text-sm" data-testid="shown-open-error">{openError}</p>
     {/if}
   {/if}
 </div>

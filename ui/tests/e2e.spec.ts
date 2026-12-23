@@ -11288,3 +11288,105 @@ test("a ChatGPT login's reset is used only once its owner confirms, and a retry 
     await page.request.delete(`/api/v1/credentials/${login.id}`);
   }
 });
+
+test("a shown model opens in a slicer from its card at a link of its own, which leaves the file's public link alone", async ({ page }) => {
+  const id = await createSession(page, 'Show: out/part.3mf');
+  const card = page.getByTestId('shown-card');
+  await expect(card.getByTestId('shown-open-in')).toHaveText(['Open in OrcaSlicer']);
+  // Its public link, published first, is what the card keeps offering.
+  await card.getByTestId('shown-publish').click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(card.getByTestId('shown-publish')).toHaveText('Publish again');
+  // A view limit is set on it with its expiry kept, at the same link.
+  await card.getByTestId('shown-publish').click();
+  await page.getByTestId('publish-dialog').getByTestId('publish-views').selectOption('5');
+  await expect(page.getByTestId('publish-views-warning')).toBeVisible();
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish again', exact: true }).click();
+  await expect(card.getByTestId('shown-publication-views')).toHaveText('5 views left');
+  const before: { publication?: { id: string } }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
+
+  // The app's own scheme goes to the operating system; the page stays.
+  await card.getByTestId('shown-open-in').first().click();
+  await expect(card.getByTestId('shown-opened-in')).toContainText('Sent to OrcaSlicer with a link that works once');
+  await expect(card.getByTestId('shown-opened-in')).toContainText('set in its preferences');
+  const list: { id: string; handler?: string; views_left?: number; expires_at?: string; url: string }[] = await (
+    await page.request.get('/api/v1/publications')
+  ).json();
+  const opened = list.find((p) => p.handler === 'OrcaSlicer');
+  expect(opened?.views_left).toBe(1);
+  expect(Date.parse(opened!.expires_at!)).toBeLessThan(Date.now() + 15 * 60_000);
+  const after: { publication?: { id: string } }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
+  expect(after[0].publication?.id).toBe(before[0].publication?.id);
+  expect(opened?.id).not.toBe(before[0].publication?.id);
+  // The URL handed to the app is OrcaSlicer's, with the new link in it; the card keeps it to try again.
+  const sent = `orcaslicer://open?file=${encodeURIComponent(new URL(opened!.url, page.url()).href)}`;
+  await expect(card.getByTestId('shown-open-again')).toHaveAttribute('href', sent);
+
+  // Settings lists it apart from the shared links.
+  await page.goto('/settings');
+  // The mock runtime is shared with other tests, which publish files of their own.
+  await expect(page.getByTestId('publication').filter({ hasText: 'part.3mf' })).toHaveCount(1);
+  await expect(page.getByTestId('publication-opened').filter({ hasText: 'part.3mf' })).toContainText('part.3mf in OrcaSlicer');
+});
+
+test("an app the owner adds in Settings opens a matching shown file in a new tab, with the file's link in its URL", async ({ page }) => {
+  await page.goto('/settings');
+  const section = page.getByTestId('open-handlers');
+  await expect(section.getByTestId('open-handler')).toHaveCount(1);
+  const form = section.getByTestId('open-handler-form');
+  await form.getByLabel('App name').fill('Viewer');
+  await form.getByLabel('File extensions or types').fill('txt, .md');
+  await form.getByLabel('URL that opens a file').fill('https://viewer.example/open#{url}');
+  await form.getByRole('button', { name: 'Add app' }).click();
+  await expect(section.getByTestId('open-handler')).toHaveCount(2);
+  await expect(section.getByTestId('open-handler').last()).toContainText('Viewer for txt, md');
+
+  await page.context().route('https://viewer.example/**', (route) => route.fulfill({ contentType: 'text/html', body: '<p>viewer</p>' }));
+  await createSession(page, 'Show: out/notes.txt, out/part.3mf');
+  const notes = page.getByTestId('shown-card').filter({ hasText: 'notes.txt' });
+  await expect(notes.getByTestId('shown-open-in')).toHaveText(['Open in Viewer']);
+  await expect(page.getByTestId('shown-card').filter({ hasText: 'part.3mf' }).getByTestId('shown-open-in')).toHaveCount(1);
+  const popup = page.waitForEvent('popup');
+  await notes.getByTestId('shown-open-in').click();
+  const tab = await popup;
+  await tab.waitForURL(/^https:\/\/viewer\.example\/open#/);
+  const link = decodeURIComponent(new URL(tab.url()).hash.slice(1));
+  expect(link).toMatch(/^http:\/\/[^/]+\/public\/[0-9a-f]+\/notes\.txt$/);
+  await expect(notes.getByTestId('shown-opened-in')).toContainText('Sent to Viewer');
+
+  // Removed, it's gone from the cards too once they load the list again.
+  await page.goto('/settings');
+  await section.getByRole('button', { name: 'Remove Viewer' }).click();
+  await expect(section.getByTestId('open-handler')).toHaveCount(1);
+});
+
+test("a limited link that ended since the card read it isn't copied: the card says so and offers Publish", async ({ page }) => {
+  const id = await createSession(page, 'Show: out/once.txt');
+  const card = page.getByTestId('shown-card');
+  await card.getByTestId('shown-publish').click();
+  await page.getByTestId('publish-dialog').getByTestId('publish-views').selectOption('1');
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(card.getByTestId('shown-publication-views')).toHaveText('1 view left');
+  // Its last view revokes it at the runtime, which the card doesn't hear of; the mock serves no links, so a revoke
+  // stands in. The card that just published it checks before copying it again.
+  const live = async () =>
+    ((await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json()) as { publication?: { id: string } }[])[0].publication!.id;
+  await page.request.delete(`/api/v1/publications/${await live()}`);
+  await card.getByTestId('published-link-copy').click();
+  await expect(card.getByTestId('shown-publish-error')).toContainText('used up or ended');
+  await expect(card.getByTestId('published-link')).toHaveCount(0);
+  await expect(card.getByTestId('shown-publish')).toHaveText('Publish');
+
+  // Published again and read afresh, the card's own Copy public link checks the same way.
+  await card.getByTestId('shown-publish').click();
+  await page.getByTestId('publish-dialog').getByTestId('publish-views').selectOption('1');
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(card.getByTestId('shown-publication-views')).toHaveText('1 view left');
+  await page.reload();
+  await expect(card.getByTestId('shown-copy-link')).toBeVisible();
+  await page.request.delete(`/api/v1/publications/${await live()}`);
+  await card.getByTestId('shown-copy-link').click();
+  await expect(card.getByTestId('shown-publish-error')).toContainText('used up or ended');
+  await expect(card.getByTestId('shown-copy-link')).toHaveCount(0);
+  await expect(card.getByTestId('shown-publish')).toHaveText('Publish');
+});

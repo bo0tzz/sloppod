@@ -5,9 +5,14 @@
 
   /**
    * What publishing just made: its public link, and whether it went to the clipboard by itself. A refused copy says so
-   * and offers a button, which the browser lets write since it's a click of its own.
+   * and offers a button, which the browser lets write since it's a click of its own. `check`, when given, resolves to
+   * the link once it may still be copied, or rejects, which copies nothing; the write starts in the click either way.
    */
-  let { link, copied }: { link: string; copied: CopyState } = $props();
+  let { link, copied, check }: { link: string; copied: CopyState; check?: (link: string) => Promise<string> } = $props();
+
+  function copy() {
+    button.copy(check ? check(link) : link).catch(() => undefined);
+  }
   // A copy by hand stays said, rather than going back to the refusal it mended.
   const button = new Copier(null);
   const outcome = $derived(button.state !== 'idle' ? button.state : copied);
@@ -30,7 +35,7 @@
       shape="round"
       variant="ghost"
       leadingIcon={outcome === 'copied' ? mdiCheck : mdiContentCopy}
-      onclick={() => button.copy(link)}
+      onclick={copy}
       data-testid="published-link-copy">{outcome === 'copied' ? 'Copy again' : 'Copy'}</Button
     >
   </div>

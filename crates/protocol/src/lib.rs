@@ -719,10 +719,34 @@ pub mod api {
         /// How many files it serves, the entry page among them.
         #[serde(default = "one")]
         pub files: u32,
+        /// How many more times the link answers with the file before it's revoked; none: no limit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub views_left: Option<u32>,
+        /// The app it was published to open in, by the handler's name: not the file's link, but one of its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub handler: Option<String>,
     }
 
     fn one() -> u32 {
         1
+    }
+
+    /// An app a shown file opens in from its card (ADR 34, 2026-12-23): one of the runtime's, or one its owner added.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct OpenHandler {
+        /// A built-in one's name in lowercase (`orcaslicer`), else the id of the owner's.
+        pub id: String,
+        pub name: String,
+        /// File extensions, lowercase without the dot, or media types (`model/3mf`, `image/*`).
+        pub accepts: Vec<String>,
+        /// A URL with `{url}` where the file's link goes, URL-encoded.
+        pub template: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub hint: Option<String>,
+        /// How many requests its link answers.
+        pub views: u32,
+        #[serde(default)]
+        pub builtin: bool,
     }
 
     /// A port the agent showed the user with `show_user {port}` (ADR 34): the UI opens it on the preview domain, with a

@@ -77,16 +77,18 @@ function freezeShown(file) {
 }
 
 /** Publishes a snapshot of a shown file: at its live link, or a new one. */
-function publishSnapshot(file, snapshot, expiresAt, keep) {
+function publishSnapshot(file, snapshot, expiresAt, keep, views) {
   // A link past its expiry ends here, as the runtime ends it: publishing again makes a new link.
   for (const p of publications.values()) {
     if (p.shown_id === file.id && !p.revoked_at && p.expires_at && Date.parse(p.expires_at) <= Date.now()) p.revoked_at = p.expires_at;
   }
-  const live = [...publications.values()].find((p) => p.shown_id === file.id && !p.revoked_at);
+  const live = [...publications.values()].find((p) => p.shown_id === file.id && !p.revoked_at && !p.handler);
   // Kept, only at that link while it's live, with the expiry it has: none when it ended.
-  if (keep) return live?.id === keep ? Object.assign(live, { snapshot, updated_at: now() }) : null;
+  if (keep) return live?.id === keep ? Object.assign(live, { snapshot, updated_at: now() }, views ? { views_left: views } : {}) : null;
   // Again, it keeps the link's expiry unless one is given, as the runtime does.
-  if (live) return Object.assign(live, { snapshot, updated_at: now() }, expiresAt ? { expires_at: expiresAt } : {});
+  if (live) {
+    return Object.assign(live, { snapshot, updated_at: now() }, expiresAt ? { expires_at: expiresAt } : {}, views ? { views_left: views } : {});
+  }
   const id = randomUUID();
   const publication = {
     id,
@@ -99,7 +101,44 @@ function publishSnapshot(file, snapshot, expiresAt, keep) {
     created_at: now(),
     updated_at: now(),
     ...(expiresAt ? { expires_at: expiresAt } : {}),
+    ...(views ? { views_left: views } : {}),
     snapshot,
+  };
+  publications.set(id, publication);
+  return publication;
+}
+
+/** The "Open in …" handlers (ADR 34, 2026-12-23): the runtime's, then the owner's, added in Settings. */
+const BUILTIN_HANDLERS = [
+  {
+    id: 'orcaslicer',
+    name: 'OrcaSlicer',
+    accepts: ['3mf', 'stl', 'step', 'stp', 'obj'],
+    template: 'orcaslicer://open?file={url}',
+    hint: 'Needs OrcaSlicer installed, with a download folder set in its preferences.',
+    views: 1,
+    builtin: true,
+  },
+];
+const ownerHandlers = [];
+
+/** Publishes a shown file to open in a handler's app: always at a new link, apart from the file's own. */
+function openShown(file, handler) {
+  const id = randomUUID();
+  const publication = {
+    id,
+    session_id: file.session_id,
+    shown_id: file.id,
+    name: file.name,
+    url: `/public/${randomUUID().replaceAll('-', '')}/${encodeURIComponent(file.name)}`,
+    content_type: file.content_type,
+    size: file.size,
+    created_at: now(),
+    updated_at: now(),
+    expires_at: new Date(Date.now() + 10 * 60_000).toISOString(),
+    views_left: handler.views,
+    handler: handler.name,
+    snapshot: freezeShown(file),
   };
   publications.set(id, publication);
   return publication;
@@ -107,7 +146,7 @@ function publishSnapshot(file, snapshot, expiresAt, keep) {
 
 const publicPublication = ({ snapshot: _snapshot, ...publication }) => publication;
 const withPublication = (shown) => {
-  const live = [...publications.values()].find((p) => p.shown_id === shown.id && !p.revoked_at);
+  const live = [...publications.values()].find((p) => p.shown_id === shown.id && !p.revoked_at && !p.handler);
   return live ? { ...shown, publication: publicPublication(live) } : shown;
 };
 /** Set by `/_mock/previews?off=1`: the deployment has no preview domain, so ports and the pane don't open. */
@@ -2914,6 +2953,32 @@ async function handleApi(req, res, url) {
   }
   if (parts[0] === 'spend' && parts.length === 1 && method === 'GET') return json(res, 200, spend);
   if (parts[0] === 'standing-approvals') return handleStandingApprovals(req, res, parts);
+  if (parts[0] === 'handlers') {
+    if (parts.length === 1 && method === 'GET') return json(res, 200, [...BUILTIN_HANDLERS, ...ownerHandlers]);
+    if (parts.length === 1 && method === 'POST') {
+      const body = await readBody(req);
+      if (!String(body.template ?? '').includes('{url}')) {
+        return json(res, 400, { error: { code: 'invalid', message: "the URL needs `{url}` where the file's link goes" } });
+      }
+      const handler = {
+        id: randomUUID(),
+        name: String(body.name).trim(),
+        accepts: body.accepts.map((a) => String(a).replace(/^\./, '').toLowerCase()),
+        template: String(body.template).trim(),
+        ...(body.hint ? { hint: body.hint } : {}),
+        views: body.views ?? 1,
+      };
+      ownerHandlers.push(handler);
+      return json(res, 201, handler);
+    }
+    if (parts.length === 2 && method === 'DELETE') {
+      const at = ownerHandlers.findIndex((h) => h.id === parts[1]);
+      if (at < 0) return json(res, 404, { error: { code: 'not_found', message: 'no such handler' } });
+      ownerHandlers.splice(at, 1);
+      res.writeHead(204);
+      return res.end();
+    }
+  }
   if (parts[0] === 'publications') {
     if (parts.length === 1 && method === 'GET') {
       const list = [...publications.values()].sort((a, b) => b.created_at.localeCompare(a.created_at));
@@ -3205,12 +3270,21 @@ async function handleApi(req, res, url) {
       if (file.retracted_at) return json(res, 400, { error: { code: 'invalid', message: "it's retracted" } });
       // With a publication, again only at that link while it's live.
       const keep = parts[5];
-      const body = keep ? {} : await readBody(req);
-      const published = publishSnapshot(file, freezeShown(file), body.expires_at, keep);
+      const body = await readBody(req);
+      const published = publishSnapshot(file, freezeShown(file), keep ? undefined : body.expires_at, keep, body.views);
       if (!published) {
         return json(res, 409, { error: { code: 'conflict', message: "its link ended meanwhile, so it isn't published: publish it again to pick how long a new one lasts" } });
       }
       return json(res, 200, publicPublication(published));
+    }
+    if (parts.length === 5 && parts[2] === 'shown' && parts[4] === 'open' && method === 'POST') {
+      const file = shownFiles.get(parts[3]);
+      if (!file || file.session_id !== session.data.id) return json(res, 400, { error: { code: 'invalid', message: 'no such shown file in this session' } });
+      if (file.retracted_at) return json(res, 400, { error: { code: 'invalid', message: "it's retracted" } });
+      const body = await readBody(req);
+      const handler = [...BUILTIN_HANDLERS, ...ownerHandlers].find((h) => h.id === body.handler);
+      if (!handler) return json(res, 404, { error: { code: 'not_found', message: 'no such handler' } });
+      return json(res, 200, publicPublication(openShown(file, handler)));
     }
     if (parts.length === 3 && parts[2] === 'previews' && method === 'POST') {
       if (previewsOff) return json(res, 409, { error: { code: 'conflict', message: 'previews are off: the deployment has no preview domain' } });
