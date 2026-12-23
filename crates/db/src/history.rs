@@ -323,9 +323,7 @@ pub async fn ends_at_limit(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
         .iter()
         .filter_map(piece)
         .find(|p| p.role != "notice")
-        .is_some_and(|p| {
-            p.role == "agent" && sloppod_base::limit_text::is_limit_message(&p.text)
-        }))
+        .is_some_and(|p| p.role == "agent" && sloppod_base::limit_text::is_limit_message(&p.text)))
 }
 
 /// Adds the event just stored as `seq` to the session's search index, `session_text`, given the event before it.
@@ -4002,13 +4000,23 @@ pub(crate) mod db_tests {
         assert!(ends_at_limit(&db, me.id).await.unwrap());
 
         // Carried on past it, it didn't end there.
-        db::append_event(&db, me.id, &json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "Run it"}))
-            .await
-            .unwrap();
+        db::append_event(
+            &db,
+            me.id,
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "Run it"}),
+        )
+        .await
+        .unwrap();
         assert!(!ends_at_limit(&db, me.id).await.unwrap());
 
         let other = make(&db, "alice", "other", None, vec![]).await;
-        say(&db, &other, "agent", &format!("Claude Code says \"{LIMIT}\"")).await;
+        say(
+            &db,
+            &other,
+            "agent",
+            &format!("Claude Code says \"{LIMIT}\""),
+        )
+        .await;
         assert!(!ends_at_limit(&db, other.id).await.unwrap());
     }
 }
