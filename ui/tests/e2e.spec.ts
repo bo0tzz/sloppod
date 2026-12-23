@@ -9258,6 +9258,73 @@ test('starting a session for an item shows its estimate, as the graph does', asy
   await expect(page.getByTestId('new-work-item-cost')).toHaveCount(0);
 });
 
+test("autopilot's settings give its sessions a repository acting as one of the user's GitHub tokens", async ({ page }) => {
+  const token = (await (
+    await page.request.post('/api/v1/credentials', {
+      data: { kind: 'github-user', name: 'mine', secret: 'github_pat_x', config: {} },
+    })
+  ).json()) as { id: string };
+  try {
+    const name = await workGraph(page, ['Overnight']);
+    const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+    // Grants set through the API that the form doesn't list as repositories are kept as they are.
+    const work = { capability: 'work', params: { graph, level: 'read' } };
+    await page.request.put(`/api/v1/work/graphs/${graph}/autopilot/settings`, {
+      data: { account: null, slots: 2, grants: [work, { capability: 'packages' }] },
+    });
+    const saved = async () => (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).settings.grants;
+    await page.reload();
+    await page.getByRole('tab', { name: 'Autopilot' }).click();
+    const autopilot = page.getByTestId('autopilot');
+    const settings = autopilot.getByTestId('autopilot-settings');
+    const unsaved = autopilot.getByTestId('autopilot-unsaved');
+    await expect(settings.getByTestId('autopilot-repo')).toHaveCount(0);
+
+    // Added acting as the token, it's offered what the token reaches.
+    await settings.getByRole('button', { name: 'Add repository' }).click();
+    const row = settings.getByTestId('autopilot-repo');
+    await row.getByRole('combobox', { name: 'Act as' }).click();
+    await page.getByRole('option', { name: 'bo0tzz (mine)' }).click();
+    await row.getByRole('combobox', { name: 'Repository' }).click();
+    await expect(page.getByTestId('repo-options').getByRole('option')).toHaveText(['bo0tzz/dotfiles', 'bo0tzz/sloppod (read-only)']);
+    await page.getByRole('option', { name: 'bo0tzz/dotfiles' }).click();
+    await expect(unsaved).toBeVisible();
+    await settings.getByRole('button', { name: 'Save settings' }).click();
+    await expect(unsaved).toHaveCount(0);
+    expect(await saved()).toEqual([
+      { capability: 'repo', params: { repo: 'bo0tzz/dotfiles' }, credential: token.id },
+      work,
+      { capability: 'packages' },
+    ]);
+
+    // As saved, it shows again after a reload.
+    await page.reload();
+    await page.getByRole('tab', { name: 'Autopilot' }).click();
+    await expect(row.getByRole('combobox', { name: 'Act as' })).toContainText('bo0tzz (mine)');
+    await expect(row.getByRole('combobox', { name: 'Repository' })).toHaveValue('bo0tzz/dotfiles');
+    await expect(unsaved).toHaveCount(0);
+
+    // Changed to the App, which doesn't reach it, it's picked again from what the App reaches.
+    await row.getByRole('combobox', { name: 'Act as' }).click();
+    await page.getByRole('option', { name: 'The GitHub App' }).click();
+    await expect(row.getByRole('combobox', { name: 'Repository' })).toHaveValue('');
+    await row.getByRole('combobox', { name: 'Repository' }).click();
+    await page.getByRole('option', { name: 'bo0tzz/sloppod' }).click();
+    await settings.getByRole('button', { name: 'Save settings' }).click();
+    await expect(unsaved).toHaveCount(0);
+    expect(await saved()).toEqual([{ capability: 'repo', params: { repo: 'bo0tzz/sloppod' } }, work, { capability: 'packages' }]);
+
+    // Removed, the other grants stay.
+    await row.getByRole('button', { name: 'Remove repository' }).click();
+    await expect(unsaved).toBeVisible();
+    await settings.getByRole('button', { name: 'Save settings' }).click();
+    await expect(unsaved).toHaveCount(0);
+    expect(await saved()).toEqual([work, { capability: 'packages' }]);
+  } finally {
+    await page.request.delete(`/api/v1/credentials/${token.id}`);
+  }
+});
+
 test('a run stopped to wrap up starts nothing more and ends 20 minutes on', async ({ page }) => {
   const name = await workGraph(page, ['Overnight']);
   const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
