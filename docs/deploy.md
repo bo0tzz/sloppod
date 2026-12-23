@@ -980,6 +980,7 @@ Those that end something that took a while also record it in `sloppod.event.dura
 | --- | --- |
 | `sloppod.turn_end.judged`: a work session's turn-end judgement ([ADR 26](adr/0026-runtime-inference.md)) | `sloppod.judgement.verdict` (`ok`, `nothing_running`, or `failed` when the judgement failed), `.nudged` (whether a notice went out) |
 | `sloppod.turn_end.answered`: the turn that answered such a notice | `sloppod.judgement.answer`: `started` if it left commands running, else `nothing_started` |
+| `sloppod.turn_end.proposals_reminded`: a work session reminded at a turn's end to check that its proposals waiting for a decision still stand (docs/api.md, "Proposals that may be stale") | `sloppod.reminder.because` (`pushed`, `proposed`), `.proposals` (how many it named) |
 | `sloppod.proposal.made` | `sloppod.proposal.kind`, `.reviewed`, `.id` |
 | `sloppod.proposal.reviewed`: a review round's verdict | `sloppod.review.verdict` (`pass`, `changes`, or `stalled` for a round given up on), `.round`, `.findings.p0`, `.p1`, `.p2` |
 | `sloppod.proposal.decided` (took: from the proposal) | `sloppod.proposal.decision` (`approved`, `rejected`), `.decided_by` (`user`, `standing_approval`, or `sloppod` for what isn't outward) |

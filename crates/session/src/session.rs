@@ -606,6 +606,8 @@ struct LiveState {
     last_turn: Option<TurnEnd>,
     /// When the last of them ended.
     last_turn_at: Option<DateTime<Utc>>,
+    /// When the one before it ended: the last turn began after then, as nothing of the agent's runs between turns.
+    turn_before_at: Option<DateTime<Utc>>,
     /// The session hit its usage limit: nothing starts a turn by itself until then, when it carries on (#251).
     limited_until: Option<DateTime<Utc>>,
     /// A turn of the agent's own stopped at the usage limit, and what follows (waiting, or another account) is being
@@ -5119,6 +5121,14 @@ impl Hub {
         (state.turns_ended, state.turn_running)
     }
 
+    /// How many of the session's turns have ended, and when the one before the last ended, read together: the last
+    /// turn began after then. None until this replica has seen two turns end.
+    pub async fn last_turn_after(&self, id: Uuid) -> (u64, Option<DateTime<Utc>>) {
+        let live = self.live(id);
+        let state = live.state.lock().await;
+        (state.turns_ended, state.turn_before_at)
+    }
+
     /// Sends a notice as a new turn, but only while the session is idle: the agent up, no turn running, and, if
     /// given, `turns_ended` turns ended, as the sender last saw it. Checked and the turn reserved under one lock,
     /// so nothing can start in between; says whether it was sent.
@@ -6606,7 +6616,7 @@ impl Hub {
             if !stale {
                 state.turns_ended += 1;
                 state.last_turn = Some(end.clone());
-                state.last_turn_at = Some(now);
+                state.turn_before_at = state.last_turn_at.replace(now);
             }
             let until = match end {
                 TurnEnd::Limited => match next {
