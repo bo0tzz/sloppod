@@ -9015,7 +9015,8 @@ test("a work item's repository only a token reaches starts with the token its gr
     await page.goto(`/new?item=${item.id}`);
     const card = page.getByTestId('starting-card');
     const row = card.getByTestId('starting-repo');
-    await expect(row.getByRole('combobox', { name: 'Repository' })).toHaveValue('bo0tzz/aur-operator');
+    // The token reaches more than it lists, so the repository it doesn't list is in its own field.
+    await expect(row.getByTestId('starting-unlisted-repo')).toHaveValue('bo0tzz/aur-operator');
     await expect(row.getByRole('combobox', { name: 'Act as' })).toContainText('bo0tzz (wide)');
     await expect(card.getByTestId('starting-source')).toHaveText('Added bo0tzz/aur-operator, from the work item');
     const created = page.waitForRequest((request) => request.url().endsWith('/api/v1/sessions') && request.method() === 'POST');
