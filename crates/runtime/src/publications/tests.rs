@@ -911,11 +911,10 @@ async fn a_site_serves_its_files_at_their_paths(pool: PgPool) {
     assert_eq!(headers[header::CONTENT_TYPE], "font/woff2");
     assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
     assert_eq!(body, b"wOF2font");
-    assert!(
-        !s.get(&token, "style.css")
-            .await
-            .1
-            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    // Every public file may be read by any origin (ADR 34, 2026-12-23): a web app a link is opened in fetches it.
+    assert_eq!(
+        s.get(&token, "style.css").await.1[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        "*"
     );
 
     // Unknown paths, dot segments, dotfiles and what's outside the directory get the same plain 404 as no link.
