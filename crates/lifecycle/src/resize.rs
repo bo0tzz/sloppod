@@ -398,8 +398,10 @@ pub async fn on_reading(
     for event in step.events {
         state.events.emit(session_id, event);
     }
+    // Only that a growth the agent was told couldn't fit went through: one that ended its turn to move for it carries on
+    // from this notice.
     for notice in step.notices {
-        state.hub.notify_info(session_id, notice).await;
+        state.hub.notify(session_id, notice).await;
     }
     tell_cannot_fit(&state, session_id, step.cannot_fit).await;
     // A growth the agent is moving for isn't given up: the move takes it at the session's first quiet moment.
