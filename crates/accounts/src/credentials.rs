@@ -2105,7 +2105,7 @@ mod tests {
         // Work's report arrives; before it's handled, Work's turn fails and the session falls back to Personal, on
         // another replica.
         let received = Utc::now();
-        crate::quota::mark_limited(&db, work.id, Utc::now())
+        crate::quota::mark_limited(&db, work.id, None, Utc::now())
             .await
             .unwrap();
         // Several requests make the switch at once, as concurrent model requests do.
@@ -2152,7 +2152,7 @@ mod tests {
         };
         let name = |row: Option<CredentialRow>| row.map(|r| r.name);
         owner.attach(&session, CLAUDE).await.unwrap();
-        crate::quota::mark_limited(&db, work.id, Utc::now())
+        crate::quota::mark_limited(&db, work.id, None, Utc::now())
             .await
             .unwrap();
         authorizer.attach(&session, CLAUDE).await.unwrap();

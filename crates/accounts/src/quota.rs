@@ -945,11 +945,25 @@ pub async fn is_limited_for(
         .is_some_and(|quota| limit_for(&quota, model).is_some()))
 }
 
+/// Until when a credential whose turn failed on its usage limit at `now` is kept as limited: the reset the failure
+/// named, or [`PROBE_AFTER`] from now when it named none still to come.
+pub fn limited_until(reset: Option<DateTime<Utc>>, now: DateTime<Utc>) -> DateTime<Utc> {
+    reset
+        .filter(|reset| *reset > now)
+        .unwrap_or(now + PROBE_AFTER)
+}
+
 /// A turn failed on a credential's usage limit (#252): unless its quota already says it's limited, it's kept as
-/// limited until [`PROBE_AFTER`] from now. That's the runtime's guess, not a report: it doesn't move when the quota
-/// was last reported, so a report that came before the failure but is stored after it still replaces it, with the
-/// reset it knows. Checked and written under the row's lock, like reports. Says whether it changed.
-pub async fn mark_limited(db: &PgPool, credential: Uuid, now: DateTime<Utc>) -> sqlx::Result<bool> {
+/// limited until [`limited_until`]; a reported limit with no reset takes the reset the failure names. That's not a
+/// report of the quota: it doesn't move when the quota was last reported, so a report that came before the failure
+/// but is stored after it still replaces it, with the reset it knows. Checked and written under the row's lock, like
+/// reports. Says whether it changed.
+pub async fn mark_limited(
+    db: &PgPool,
+    credential: Uuid,
+    reset: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> sqlx::Result<bool> {
     let mut tx = db.begin().await?;
     sqlx::query(
         "insert into credential_quotas (credential_id, limited, windows, observed_at) \
@@ -965,18 +979,20 @@ pub async fn mark_limited(db: &PgPool, credential: Uuid, now: DateTime<Utc>) -> 
     .bind(credential)
     .fetch_one(&mut *tx)
     .await?;
-    if current.limited_at(now) {
+    let names_reset = reset.is_some_and(|reset| reset > now);
+    if current.limited_at(now) && (current.resets_at.is_some() || !names_reset) {
         return Ok(false);
     }
+    let until = limited_until(reset, now);
     sqlx::query(
         "update credential_quotas set limited = true, resets_at = $2 where credential_id = $1",
     )
     .bind(credential)
-    .bind(now + PROBE_AFTER)
+    .bind(until)
     .execute(&mut *tx)
     .await?;
     let locked = locked_now(&mut tx).await?;
-    keep_reset(&mut tx, credential, LIMIT, now + PROBE_AFTER, locked).await?;
+    keep_reset(&mut tx, credential, LIMIT, until, locked).await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -1597,7 +1613,7 @@ mod tests {
     async fn a_limit_lifted_before_its_end_has_no_reset_to_announce(db: PgPool) {
         let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
         let credential = sloppod_db::test_util::credential(&db, "dev", CLAUDE).await;
-        assert!(mark_limited(&db, credential, now).await.unwrap());
+        assert!(mark_limited(&db, credential, None, now).await.unwrap());
         let ends = now + PROBE_AFTER;
         assert_eq!(next_reset_due(&db, now).await.unwrap(), Some(ends));
         let mut lifted = report(now + Duration::seconds(1), now + Duration::hours(5));
@@ -1609,6 +1625,64 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_failed_turn_that_names_its_reset_is_limited_until_then(db: PgPool) {
+        let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
+        let credential = sloppod_db::test_util::credential(&db, "dev", CLAUDE).await;
+        let reset = now + Duration::hours(3);
+        assert!(
+            mark_limited(&db, credential, Some(reset), now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(next_reset_due(&db, now).await.unwrap(), Some(reset));
+        let quota = for_credential(&db, credential, now).await.unwrap().unwrap();
+        assert!(quota.limited);
+        assert_eq!(
+            quota.resets_at.as_deref().and_then(|r| r.parse().ok()),
+            Some(reset)
+        );
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_failed_turn_names_the_reset_a_limited_report_without_one_left_out(db: PgPool) {
+        let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
+        let credential = sloppod_db::test_util::credential(&db, "dev", CLAUDE).await;
+        let mut limited = report(now, now + Duration::hours(5));
+        limited.limited = true;
+        limited.windows.clear();
+        store(&db, credential, &limited).await.unwrap();
+        let reset = now + Duration::minutes(5);
+        assert!(
+            mark_limited(&db, credential, Some(reset), now)
+                .await
+                .unwrap()
+        );
+        let quota = for_credential(&db, credential, now).await.unwrap().unwrap();
+        assert_eq!(
+            quota.resets_at.as_deref().and_then(|r| r.parse().ok()),
+            Some(reset)
+        );
+        assert!(!mark_limited(&db, credential, None, now).await.unwrap());
+        let known = now + Duration::hours(2);
+        assert!(
+            !mark_limited(&db, credential, Some(known), now)
+                .await
+                .unwrap()
+        );
+    }
+    #[test]
+    fn a_failed_turn_without_a_reset_to_come_is_limited_for_a_while() {
+        let now = Utc::now();
+        assert_eq!(limited_until(None, now), now + PROBE_AFTER);
+        assert_eq!(
+            limited_until(Some(now - Duration::minutes(1)), now),
+            now + PROBE_AFTER
+        );
+        let reset = now + Duration::hours(3);
+        assert_eq!(limited_until(Some(reset), now), reset);
     }
     fn weekly(at_: &str, utilization: f64, resets: &str) -> Observation {
         Observation {

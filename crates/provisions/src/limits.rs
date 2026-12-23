@@ -10,7 +10,7 @@ use sqlx::PgPool;
 
 use crate::credentials::{Account, CHATGPT, CredentialRow, Credentials};
 use crate::events::Events;
-use crate::quota::{self, PROBE_AFTER};
+use crate::quota;
 use crate::{AppState, db};
 pub use sloppod_session::limits::{Next, wait_until};
 
@@ -128,7 +128,7 @@ pub enum Lasts {
 }
 
 /// Until the earliest reset among a session's accounts, when none can serve its model ([`quota::limit_for`]). A limit
-/// whose reset isn't known counts as resetting when it's tried again ([`PROBE_AFTER`] after it was reported).
+/// whose reset isn't known counts as resetting when it's tried again ([`quota::PROBE_AFTER`] after it was reported).
 pub async fn lasts(
     credentials: &Credentials,
     db: &PgPool,
@@ -216,6 +216,7 @@ pub async fn fall_back(
     events: &Events,
     session: &SessionContext,
     kind: &str,
+    reset: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> sqlx::Result<(Option<CredentialRow>, Option<CredentialRow>)> {
     let Some(used) = credentials.used(session, kind).await? else {
@@ -223,7 +224,7 @@ pub async fn fall_back(
     };
     let model = credentials.session_model(&session.session_id).await?;
     if !quota::is_limited_for(db, used.id, model.as_deref(), now).await?
-        && quota::mark_limited(db, used.id, now).await?
+        && quota::mark_limited(db, used.id, reset, now).await?
     {
         events.emit_unattached(crate::events::quota_limited(
             &used.owner,
@@ -232,7 +233,7 @@ pub async fn fall_back(
             &used.name,
             true,
             "failed_turn",
-            Some(now + PROBE_AFTER),
+            Some(quota::limited_until(reset, now)),
         ));
     }
     let next = match credentials.account(session, kind).await? {
@@ -247,11 +248,12 @@ pub async fn fall_back(
     Ok((Some(used), next))
 }
 
-/// A session's turn hit its usage limit (#251, #252). The account it used is kept as limited, and if another account
-/// on its grant isn't, the session carries on with that one at once: the authorizer attaches it from the next
+/// A session's turn hit its usage limit (#251, #252). The account it used is kept as limited, until `reset` when the
+/// turn's error named it, and if another account on its grant isn't,
+/// the session carries on with that one at once: the authorizer attaches it from the next
 /// request. Otherwise it waits for the earliest reset, and a review round it works on stops running out of time from
 /// now, kept at once so a restart doesn't lose the wait.
-pub async fn hit(state: &AppState, session: Uuid) -> Next {
+pub async fn hit(state: &AppState, session: Uuid, reset: Option<DateTime<Utc>>) -> Next {
     let now = Utc::now();
     if let Ok(Some(row)) = db::get_session(&state.db, session).await
         && crate::endpoint::EndpointModel::parse(row.model.as_deref().unwrap_or_default()).is_some()
@@ -261,7 +263,7 @@ pub async fn hit(state: &AppState, session: Uuid) -> Next {
         );
     }
     let Some((kind, context)) = of_session(state, session).await else {
-        return wait(state, session, None).await;
+        return wait(state, session, reset).await;
     };
     match fall_back(
         &state.credentials,
@@ -269,6 +271,7 @@ pub async fn hit(state: &AppState, session: Uuid) -> Next {
         &state.events,
         &context,
         &kind,
+        reset,
         now,
     )
     .await
@@ -286,11 +289,11 @@ pub async fn hit(state: &AppState, session: Uuid) -> Next {
         Ok((None, _)) => {}
         Err(e) => tracing::warn!(%session, error = %e, "finding an account to fall back to"),
     }
-    let reset = match lasts(&state.credentials, &state.db, &kind, &context, now).await {
-        Some(Lasts::Until(reset)) => Some(reset),
-        _ => None,
+    let until = match lasts(&state.credentials, &state.db, &kind, &context, now).await {
+        Some(Lasts::Until(until)) => Some(until),
+        _ => reset,
     };
-    wait(state, session, reset).await
+    wait(state, session, until).await
 }
 
 async fn wait(state: &AppState, session: Uuid, reset: Option<DateTime<Utc>>) -> Next {
