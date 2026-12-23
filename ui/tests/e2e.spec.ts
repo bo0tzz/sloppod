@@ -7039,7 +7039,7 @@ test('the page keeps one socket for the list, the meters and the open session, a
     await box.press('Enter');
     await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
     await finishTurn(page);
-    await page.getByRole('link', { name: 'Settings' }).first().click();
+    await page.getByRole('link', { name: 'Settings', exact: true }).first().click();
     await expect(page).toHaveURL(/\/settings$/);
     await row.click();
     await expect(page).toHaveURL(new RegExp(id));
@@ -7568,7 +7568,7 @@ test.describe('in UTC', () => {
     await page.keyboard.press('Escape');
 
     // Another timezone in Settings, and back to the session without a reload.
-    await page.getByRole('link', { name: 'Settings' }).first().click();
+    await page.getByRole('link', { name: 'Settings', exact: true }).first().click();
     const setting = page.getByTestId('timezone-setting').getByRole('combobox', { name: 'Timezone' });
     await setTimezone(page, 'Asia/Tokyo');
     await expect.poll(async () => (await (await page.request.get('/api/v1/settings')).json()).timezone).toBe('Asia/Tokyo');
@@ -10957,7 +10957,7 @@ test("a link published from a card and revoked in Settings stays out of the sess
   await expect(panel.getByTestId('session-publication')).toHaveCount(1);
 
   // Within the app, not a reload: what this tab published is still in memory.
-  await page.getByRole('link', { name: 'Settings' }).first().click();
+  await page.getByRole('link', { name: 'Settings', exact: true }).first().click();
   await expect(page).toHaveURL(/\/settings$/);
   const row = page.getByTestId('publication').filter({ hasText: 'notes.txt' });
   await row.getByTestId('publication-revoke').click();
