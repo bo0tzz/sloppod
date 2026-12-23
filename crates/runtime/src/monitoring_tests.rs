@@ -107,6 +107,7 @@ async fn the_charts_dashboards_and_alerts_query_what_is_emitted(db: PgPool) {
         digest: None,
         digest_at: None,
         digest_error: None,
+        auto_approve: true,
     };
     traces.write(crate::autopilot::run_span(&run, &[]));
     traces.write(crate::session::question_span(now, now, "accept"));

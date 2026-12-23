@@ -9246,6 +9246,29 @@ test('a run stopped to wrap up starts nothing more and ends 20 minutes on', asyn
   await expect(run).toHaveCount(0);
 });
 
+test("turning off a run's approval hides the paths it leaves out and saves", async ({ page }) => {
+  const name = await workGraph(page, ['Reviewed by hand']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  await page.reload();
+  await page.getByRole('tab', { name: 'Autopilot' }).click();
+  const autopilot = page.getByTestId('autopilot');
+  const approve = autopilot.getByRole('checkbox', { name: "Approve the run's pull requests" });
+  await expect(approve).toBeChecked();
+  await expect(autopilot.getByTestId('autopilot-excluded')).toBeVisible();
+  await approve.click();
+  await expect(autopilot.getByTestId('autopilot-excluded')).toHaveCount(0);
+  await expect(autopilot.getByTestId('autopilot-unsaved')).toBeVisible();
+  await autopilot.getByRole('button', { name: 'Save settings' }).click();
+  await expect(autopilot.getByTestId('autopilot-unsaved')).toHaveCount(0);
+  const saved = (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).settings;
+  expect(saved.auto_approve).toBe(false);
+  // The paths stay as they were, for when it's turned on again.
+  expect(saved.excluded_paths).toEqual(['docs/adr/']);
+  await page.reload();
+  await page.getByRole('tab', { name: 'Autopilot' }).click();
+  await expect(approve).not.toBeChecked();
+});
+
 test('the graph page follows the run as the runtime changes it, and keeps grants set through the API', async ({ page }) => {
   await page.clock.install();
   const name = await workGraph(page, ['Later']);
@@ -10804,11 +10827,10 @@ test('publishing from a card picks how long the link lasts, and publishing again
   await expect(dialog.getByTestId('publish-expiry')).toHaveValue('keep');
   await expect(dialog.getByTestId('publish-expiry').locator('option[value="keep"]')).toHaveText(/^as it is: expires (in 7 days|next week)$/);
   await expect(dialog.getByTestId('publish-expiry').locator('option[value="never"]')).toHaveCount(0);
-  const kept = page.waitForResponse((response) => response.url().endsWith('/publish') && response.request().method() === 'POST');
+  const kept = page.waitForResponse((response) => response.url().endsWith(`/publish/${first!.id}`) && response.request().method() === 'POST');
   await page.getByRole('dialog').getByRole('button', { name: 'Publish again' }).click();
+  // It publishes again at the link it read, which keeps the expiry that link has.
   const keptResponse = await kept;
-  // It sends the expiry it read again, not none.
-  expect(keptResponse.request().postDataJSON().expires_at).toBe(first!.expires_at);
   const republished: { id: string; expires_at?: string; updated_at: string } = await keptResponse.json();
   expect(republished.id).toBe(first!.id);
   expect(republished.expires_at).toBe(first!.expires_at);
@@ -10818,7 +10840,7 @@ test('publishing from a card picks how long the link lasts, and publishing again
   await page.request.post(`/api/v1/sessions/${id}/shown/${(await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json())[0].id}/publish`, { data: { expires_at: later } });
   let posts = 0;
   page.on('request', (request) => {
-    if (request.url().endsWith('/publish') && request.method() === 'POST') posts++;
+    if (/\/publish(\/[^/]+)?$/.test(request.url()) && request.method() === 'POST') posts++;
   });
   await card.getByTestId('shown-publish').click();
   await page.getByRole('dialog').getByRole('button', { name: 'Publish again' }).click();
@@ -10891,6 +10913,33 @@ test('a link past its expiry has ended before the sweep revokes it: the card pub
   await expect(
     page.getByTestId('publication-ended').filter({ has: page.locator(`a[href="/sessions/${id}"]`) }).filter({ hasText: 'expired' }),
   ).toContainText('expired 1 hour ago');
+});
+
+test('a link revoked after the card read it, while it publishes again keeping its expiry, stays ended: no new link', async ({ page }) => {
+  const id = await createSession(page, 'Show: out/notes.txt');
+  const card = page.getByTestId('shown-card');
+  await card.getByTestId('shown-publish').click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(card.getByTestId('published-link-url')).toBeVisible();
+  const live = async () =>
+    ((await (await page.request.get('/api/v1/publications')).json()) as { id: string; session_id: string; revoked_at?: string }[]).filter(
+      (p) => p.session_id === id && !p.revoked_at,
+    );
+  const [first] = await live();
+
+  // The card has read the link again and sent its publish; another tab revokes the link before the runtime has it.
+  const republish = new RegExp(`/shown/[^/]+/publish/${first.id}$`);
+  const releasePublish = await holdRequests(page, republish);
+  const sent = page.waitForRequest(republish);
+  await card.getByTestId('shown-publish').click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish again' }).click();
+  await sent;
+  await page.request.delete(`/api/v1/publications/${first.id}`);
+  releasePublish();
+  await expect(card.getByTestId('shown-publish-error')).toContainText('Its link ended meanwhile');
+  await expect(card.getByTestId('published-link-url')).toHaveCount(0);
+  await expect(card.getByTestId('shown-publish')).toHaveText('Publish');
+  expect(await live()).toHaveLength(0);
 });
 
 test("publishing when the browser refuses the clipboard says so, and offers the link to copy by hand", async ({ page }) => {

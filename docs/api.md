@@ -81,6 +81,7 @@ GET    /api/v1/sessions/{id}/highlights -> Highlight[]  what the agent highlight
 GET    /api/v1/sessions/{id}/shown -> (ShownFile | ShownPort)[]  the files and ports the agent showed with `show_user` (ADR 34), oldest first, retracted ones included; see Shown files
 GET    /api/v1/sessions/{id}/shown/{shown}[?download] -> the file's bytes  a shown PNG, JPEG, GIF or WebP inline, or any shown file with `?download`; see Shown files
 POST   /api/v1/sessions/{id}/shown/{shown}/publish {expires_at?} -> Publication  the owner publishes a shown file at a public link; see Published files
+POST   /api/v1/sessions/{id}/shown/{shown}/publish/{publication} -> Publication  the owner publishes it again only at that live link, keeping its expiry; see Published files
 GET    /api/v1/publications -> Publication[]  the owner's published files; see Published files
 DELETE /api/v1/publications/{id} -> 204  revokes a public link; see Published files
 GET    /api/v1/publications/snapshots/{id} -> the snapshot's bytes  a publish proposal's snapshot, for its owner; see Published files
@@ -966,6 +967,16 @@ The web UI lists archived sessions under **Archived**, folded, and shows an arch
 When a turn ends with work there (changes not committed, commits on no remote, a local branch not checked out with commits on no remote, or a stash) and the session is still idle, the agent is told at once, while the prompt cache is still warm, to push what's worth keeping, naming each checkout and what's in it.
 Each state is raised once: a session keeping changes local on purpose is asked again only when a checkout moves to another commit, its counts change, or the branches it names change.
 
+**Proposals that may be stale**: a proposal waiting for a decision is what the user acts on, so the session prompt tells agents to withdraw or update one as soon as later work makes it wrong or unwanted; more commits on its branch need neither, since it follows its branch.
+As a backstop, when a work session's turn ends with nothing running and the turn-end judgement sent no notice, and turns since the last such check did work, the agent is reminded to check that each of its proposals waiting for a decision (`pending` or `changes_requested`) made before that work still stands; one made in the turn that just ended isn't named, as it's fresh in the agent's mind. The work is a push to a branch of the session's (its session branch, one named after it, or one the board has posted for it) or another proposal.
+A turn whose check was skipped (while work went on elsewhere for the session, such as a replacement in review) is counted at the next check.
+The turns count from when the hub saw the turn before the first of them end, so a replica that hasn't yet seen two of the session's turns end sends none.
+A push counts by its branch, not by who made it, and from when the runtime let it through, not from when it landed: a sub-session's push to a branch named after its parent's counts for the parent too, as does a push GitHub then refused, and each may cost one reminder that wasn't needed.
+The reminder lists the proposals with their ids, and says that commits pushed to a proposal's branch are followed by it and need neither a withdrawal nor an update.
+Each proposal is named once for a push and once for another proposal at most, so a reminder after a routine push leaves one for a replacement; that's kept in the memory of the replica that owns the session, so it may be named again after a restart or a handover.
+A turn that did neither, such as one that only answered a question, isn't reminded, nor a session that called `finish_session`.
+It's counted as the `sloppod.turn_end.proposals_reminded` event.
+
 **News wakes a parked session** ([#539](https://github.com/bo0tzz/sloppod/issues/539)), so parking a session as soon as its pull request is up closes it out: it comes back only when there's something to do.
 Each notice either asks the agent to act or is information only.
 One that asks to act wakes a parked session (in the background; a deleted session isn't woken, nor a sub-session whose tree runs as many as ADR 27 allows, and one waiting for its usage limit is woken when that ends): a pull request's checks failing, a conflict with its base, new reviews or comments, a pull request closed without being merged or needing merging by hand, a proposal rejected, sent back by review, or failing when carried out, a question answered, a message or report from another session, a review round for a reviewer.
@@ -1341,7 +1352,7 @@ Its sessions wrap up before its end.
 ```
 GET  /api/v1/work/graphs/{id}/autopilot            -> {settings: AutopilotSettings, windows: AutopilotWindows | null, run: AutopilotRun | null, runs: AutopilotRun[]}
                                                       the run going, and the last 20 that stopped, newest first
-PUT  /api/v1/work/graphs/{id}/autopilot/settings   -> AutopilotSettings   body: {account, slots, model?, grants?, excluded_paths?, digest?}; 400 if they don't fit
+PUT  /api/v1/work/graphs/{id}/autopilot/settings   -> AutopilotSettings   body: {account, slots, model?, grants?, excluded_paths?, auto_approve?, digest?}; 400 if they don't fit
 GET  /api/v1/work/graphs/{id}/autopilot/needs/{item} -> {items: WorkItem[]}  what a run aimed at the item would work through: the item and
                                                       what it needs, not done or dropped, each after what it waits on, otherwise in frontier order (only those marked
                                                       `unattended` are started); empty for a done or dropped item; 404 if the graph isn't yours
@@ -1365,6 +1376,7 @@ type AutopilotSettings = {
   model: string | null;       // the agent's default when null; on an endpoint, one of its models (`endpoint:<id>:<model>`)
   grants: StartingGrant[];    // what each session starts with beyond its item's, as `grants` on creating a session
   excluded_paths: string[];   // what its standing approvals leave out; ["docs/adr/"] until set
+  auto_approve: boolean;      // whether its runs' sessions get a standing approval of their pull requests and stacks (Starting sessions); true until set
   digest: boolean;            // whether its runs end with a session that writes their digest (The digest); true until set
 };
 
@@ -1414,6 +1426,7 @@ type AutopilotRun = {
   stop_reason: "ended" | "spent" | "stopped" | "done" | "dropped" | "stuck" | null;   // at its time, early as its last window has nothing to start (Pacing), by you, its target done or dropped, or stuck for 12 hours (Nothing ready)
   released: boolean;          // stopped with "finish": its sessions were let go rather than held
   stop_requested_at: string | null;  // stopped with "wrap_up": it's draining, and ends at `ends_at`, 20 minutes on
+  auto_approve: boolean;      // the settings' `auto_approve` when it started: changing the settings doesn't change a run going
   pace?: AutopilotPace | null; // the run going on a Claude account: how it paced itself at its last pass
   waiting_on: {               // what it waited on when its last pass with a free slot found nothing it may start (Nothing ready): [] for a run until a time;
     item_id: string;          // null once it starts or wakes something, or its slots are full. Kept once it stops
@@ -1482,6 +1495,12 @@ A held session that wrapped its item up isn't woken: it has handed the item back
 It starts it as clicking a ready item does: claimed through `work_item` before its pod is placed, with the repository of the issues and pull requests the item (or the nearest ancestor that links any, or the graph) links, the built-ins on by default, the settings' `grants`, and `work` at `track` on the graph.
 Its review is `required`, its model grant names only the run's account (an endpoint's session has only the endpoint's grant), and its first message is the item's title, description and links, and says nobody is there to answer; for a wrapped-up item it also gives the earlier session's id, its note, and the branch to carry on from on its own (fetched from `origin`).
 It gets a standing approval for its `github.pr.create` and `github.stack.create` proposals, with `auto_merge: true` and the settings' `excluded_paths`, so a reviewed change merges once its checks pass.
+With `auto_approve` off it gets none: its pull requests and stacks are reviewed and then wait for you like any other session's, and an item blocked by one doesn't come onto the frontier until you merge it; its first message says so.
+A run takes `auto_approve` from the settings when it starts, and keeps it while it goes.
+While a session is held to a run with it off, none of its standing approvals of pull requests and stacks applies, yours included: approve them by hand.
+A held session a later run wakes follows that run's: held to one with it off, its approvals from an earlier run don't apply; woken by one with it on, they apply again, and one that never had any (an earlier run with it off started it) gets one once it's woken.
+One you revoked isn't made again.
+A standing approval leaves out the settings' `excluded_paths` as they were when it was made: changing them doesn't change an approval a session already has.
 
 **Aimed runs.**
 A run started with `target` starts and wakes only for what that item needs (`autopilot/needs`): the item, and over and over what blocks it or an item it's part of, and its parts.
@@ -2123,6 +2142,7 @@ The hourly `shown_copies` job also revokes expired publications and deletes the 
 GET    /api/v1/publications -> Publication[]  the owner's publications, live ones first, newest first
 DELETE /api/v1/publications/{id} -> 204  revokes it for good and deletes its snapshot
 POST   /api/v1/sessions/{id}/shown/{shown}/publish {expires_at?} -> Publication  the owner publishes a shown file as it is now, with no proposal; 400 when it's published as a site
+POST   /api/v1/sessions/{id}/shown/{shown}/publish/{publication} -> Publication  the same, again only at that link, with the expiry it has then; 409 once it isn't the file's live link, 400 when it's a site
 GET    /api/v1/publications/snapshots/{id} -> the entry page's bytes  for its owner, to review a proposal
 GET    /api/v1/publications/snapshots/{id}/files/{*path} -> the file's bytes  for its owner, as an attachment
 GET    /public/{token}/{*path} -> the file's bytes  without a user; HEAD too
@@ -2137,6 +2157,9 @@ Publication: {id, session_id, shown_id, name: string, url: string, content_type:
 `ShownFile` has `publication`, its live `Publication`, when it has one.
 Publishing a file that has a live link, by proposal or directly, keeps the link and replaces the snapshot behind it (`updated_at`), deleting the old one.
 It keeps the link's expiry too, unless `expires_at` gives a new one; there's no taking an expiry away.
+Publishing at `/publish/{publication}` updates only that link, while it's still the file's live one, with the expiry it has as it's updated: its row is locked and checked in the transaction that updates it, so once it's revoked, expired or replaced, the answer is 409 and no link is made or extended.
+It's a route of its own so that a release without it refuses it rather than taking it for publishing anew.
+The UI's "Publish again" with the expiry kept sends it, so another tab's revocation or new expiry between the card's read and the write wins.
 A publication is a site (`site`, with `files`) only while it serves the site snapshot this release recorded when it published it (`site_snapshot`), so an older release that publishes the entry page again, or approves a site's proposal, leaves the link serving the entry page alone.
 After a revocation, or once the link has expired (even before the hourly job revokes it), publishing makes a new link.
 Retracting the file (`retract_shown`, whose answer then says its public link is revoked too), and deleting or archiving its session, revoke its publication.
