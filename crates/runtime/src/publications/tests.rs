@@ -1898,6 +1898,61 @@ async fn a_view_limit_revokes_the_link_at_its_last_view(pool: PgPool) {
     );
     assert_eq!(s.get(&token, &name).await.0, StatusCode::NOT_FOUND);
     assert_eq!(s.head(&token, &name).await, StatusCode::NOT_FOUND);
+    // The agent heard it published, then that its link ended at the last view.
+    let told = s.told.take();
+    assert_eq!(
+        told.last().map(|(_, text)| text.as_str()),
+        Some(
+            format!(
+                "sloppod: part.3mf's public link (publication {}) was revoked; it serves nothing now, so don't offer \
+                 it again",
+                publication.id
+            )
+            .as_str()
+        )
+    );
+}
+
+/// A view is taken only of the snapshot a request read: once the link was published again, it's read again.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_view_is_taken_of_the_snapshot_read(pool: PgPool) {
+    let s = setup(pool, 1 << 20).await;
+    let shown = s.show("a.txt", b"first", 1).await;
+    let freeze = || async {
+        s.publications
+            .freeze(&s.shown, &s.session, shown, false)
+            .await
+            .unwrap()
+            .0
+    };
+    let limited = Opening {
+        views: Some(1),
+        handler: None,
+    };
+    let first = freeze().await;
+    let (publication, _) = s
+        .publications
+        .publish_as(&first, Expiry::At(None), true, limited)
+        .await
+        .unwrap();
+    s.pods.write("a.txt", b"second", 2);
+    let (again, _) = s
+        .publications
+        .publish_as(&freeze().await, Expiry::At(None), true, limited)
+        .await
+        .unwrap();
+    assert_eq!(
+        records::take_view(&s.pool, publication.id, first.id)
+            .await
+            .unwrap(),
+        records::View::None
+    );
+    assert_eq!(
+        records::take_view(&s.pool, publication.id, again.snapshot_id)
+            .await
+            .unwrap(),
+        records::View::Last(again.snapshot_id)
+    );
 }
 
 /// Opening a file in an app publishes it at a link of its own each time, leaving the file's link, its snapshot and its
@@ -1961,6 +2016,15 @@ async fn opening_in_an_app_leaves_the_files_link_alone(pool: PgPool) {
     let (token, name) = s.link_of(&first);
     assert_eq!(s.get(&token, &name).await.2, b"second");
     assert_eq!(s.get(&token, &name).await.0, StatusCode::NOT_FOUND);
+
+    // The agent hears nothing of links made to open the file in an app.
+    assert!(
+        s.told
+            .take()
+            .iter()
+            .all(|(_, text)| !text.contains(&first.id.to_string())
+                && !text.contains(&second.id.to_string()))
+    );
 
     // Publishing the file again moves only its own link.
     s.pods.write("part.3mf", b"third", 3);

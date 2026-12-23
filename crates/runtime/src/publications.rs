@@ -586,8 +586,8 @@ impl Publications {
         )
         .await
         .map_err(internal)?;
-        let (publication, updated) = match published {
-            records::Published::Done(publication, updated) => (*publication, updated),
+        let (publication, updated, ended) = match published {
+            records::Published::Done(publication, updated, ended) => (*publication, updated, ended),
             records::Published::Gone => {
                 return Err(
                     "the file was retracted, or its session archived or deleted, since, so it isn't published".into(),
@@ -602,12 +602,9 @@ impl Publications {
                 return Err(LINK_ENDED.into());
             }
         };
-        // A link past its expiry that the sweep hadn't revoked yet ended in the same transaction, which made a new one:
-        // the agent hears of that here, since the sweep won't find it.
-        if let Some(ended) = previous
-            .as_ref()
-            .filter(|p| p.id != publication.id && p.expires_at.is_some_and(|at| at <= Utc::now()))
-        {
+        // Links past their expiry that the sweep hadn't revoked yet ended in the same transaction: the agent hears of
+        // those here, since the sweep won't find them.
+        for ended in &ended {
             self.tell_revoked(ended, true).await;
         }
         let by = match direct {
@@ -1557,50 +1554,61 @@ impl Publications {
         root: Option<&str>,
         head: bool,
     ) -> Response {
-        let publication = match records::by_token(&self.db, &token_hash(token)).await {
-            Ok(Some(p)) => p,
-            Ok(None) => return not_found_response(),
-            Err(e) => {
-                tracing::warn!(error = %e, "finding a publication");
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        // A limited link's view is taken only of the snapshot read: publishing again meanwhile reads the new one.
+        let mut attempts = 0;
+        let (publication, name, content_type, bytes) = loop {
+            attempts += 1;
+            let publication = match records::by_token(&self.db, &token_hash(token)).await {
+                Ok(Some(p)) => p,
+                Ok(None) => return not_found_response(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "finding a publication");
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+            };
+            let served = Served {
+                snapshot: publication.snapshot_id,
+                name: &publication.name,
+                content_type: &publication.content_type,
+                site: publication.site,
+            };
+            let (name, content_type, bytes) = match snapshot_file(
+                &self.db,
+                self.blobs.as_ref(),
+                &served,
+                path,
+            )
+            .await
+            {
+                Ok(Some(file)) => file,
+                Ok(None) => return not_found_response(),
+                Err(e) => {
+                    tracing::warn!(publication = %publication.id, error = %e, "reading a publication's snapshot");
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+            };
+            if publication.views_left.is_none() || head {
+                break (publication, name, content_type, bytes);
             }
-        };
-        let served = Served {
-            snapshot: publication.snapshot_id,
-            name: &publication.name,
-            content_type: &publication.content_type,
-            site: publication.site,
-        };
-        let (name, content_type, bytes) = match snapshot_file(
-            &self.db,
-            self.blobs.as_ref(),
-            &served,
-            path,
-        )
-        .await
-        {
-            Ok(Some(file)) => file,
-            Ok(None) => return not_found_response(),
-            Err(e) => {
-                tracing::warn!(publication = %publication.id, error = %e, "reading a publication's snapshot");
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-        };
-        let limited = publication.views_left.is_some();
-        if limited && !head {
-            match records::take_view(&self.db, publication.id).await {
+            match records::take_view(&self.db, publication.id, publication.snapshot_id).await {
                 // Revoked as its last view was taken; the bytes are read, so its snapshot can go. If this replica stops
                 // first, the sweep deletes it, as it does every snapshot nothing serves.
-                Ok(records::View::Last(snapshot)) => self.drop_snapshot(snapshot).await,
-                Ok(records::View::Taken) => {}
-                // Another request took the last view meanwhile.
+                Ok(records::View::Last(snapshot)) => {
+                    self.drop_snapshot(snapshot).await;
+                    self.tell_revoked(&publication, false).await;
+                    break (publication, name, content_type, bytes);
+                }
+                Ok(records::View::Taken) => break (publication, name, content_type, bytes),
+                // Another request took the last view, or the link was published again or ended meanwhile: read it again.
+                Ok(records::View::None) if attempts < 3 => continue,
                 Ok(records::View::None) => return not_found_response(),
                 Err(e) => {
                     tracing::warn!(publication = %publication.id, error = %e, "counting a publication's view");
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
             }
-        }
+        };
+        let limited = publication.views_left.is_some();
         if let Err(e) = records::served(&self.db, publication.id).await {
             tracing::warn!(publication = %publication.id, error = %e, "noting a publication served");
         }

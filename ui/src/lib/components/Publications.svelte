@@ -22,8 +22,12 @@
   const links = $derived(publications?.filter((p) => !p.handler) ?? []);
   const live = $derived(links.filter((p) => isLive(p, clock.now)));
   const ended = $derived(links.filter((p) => !isLive(p, clock.now)));
-  /** The latest few opened in apps: a link the app hasn't fetched yet is still live, for minutes. */
-  const opened = $derived(publications?.filter((p) => p.handler).slice(0, OPENED_SHOWN) ?? []);
+  /** Opened in apps: every one still live (the app hasn't fetched it yet), to revoke, then the latest few that ended. */
+  const opened = $derived.by(() => {
+    const all = publications?.filter((p) => p.handler) ?? [];
+    const live = all.filter((p) => isLive(p, clock.now));
+    return [...live, ...all.filter((p) => !isLive(p, clock.now)).slice(0, OPENED_SHOWN)];
+  });
 
   async function refresh() {
     try {

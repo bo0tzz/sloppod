@@ -214,8 +214,8 @@ pub struct New<'a> {
 
 /// What publishing came to.
 pub enum Published {
-    /// The publication, and whether it was already live.
-    Done(Box<Publication>, bool),
+    /// The publication, whether it was already live, and the links past their expiry it revoked.
+    Done(Box<Publication>, bool, Vec<Publication>),
     /// The shown file is retracted, or its session archived or deleted.
     Gone,
     /// The link is a live site, and `not_over_site` was set.
@@ -241,12 +241,12 @@ pub async fn publish(db: &PgPool, snapshot: &Snapshot, new: New<'_>) -> sqlx::Re
     }
     // A link past its expiry the sweep hasn't revoked yet ends here: publishing again makes a new link rather than
     // bringing that one back. Expired by the clock now, after waiting for the locks, not when the transaction began.
-    sqlx::query(
+    let ended: Vec<Publication> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "update publications set revoked_at = expires_at \
-         where shown_id = $1 and revoked_at is null and expires_at <= clock_timestamp()",
-    )
+         where shown_id = $1 and revoked_at is null and expires_at <= clock_timestamp() returning {COLUMNS}"
+    )))
     .bind(snapshot.shown_id)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
     let shown: Option<(Uuid,)> = sqlx::query_as(
         "select id from shown_files where id = $1 and retracted_at is null for share",
@@ -260,7 +260,7 @@ pub async fn publish(db: &PgPool, snapshot: &Snapshot, new: New<'_>) -> sqlx::Re
     if let Some(handler) = new.handler {
         let publication = insert(&mut tx, snapshot, &new, Some(handler)).await?;
         tx.commit().await?;
-        return Ok(Published::Done(Box::new(publication), false));
+        return Ok(Published::Done(Box::new(publication), false, ended));
     }
     // Before the site check: a kept link that a site replaced has ended, whatever replaced it.
     if let Some(keep) = new.keep {
@@ -307,14 +307,14 @@ pub async fn publish(db: &PgPool, snapshot: &Snapshot, new: New<'_>) -> sqlx::Re
     .await?;
     if let Some(publication) = updated {
         tx.commit().await?;
-        return Ok(Published::Done(Box::new(publication), true));
+        return Ok(Published::Done(Box::new(publication), true, ended));
     }
     if new.keep.is_some() {
         return Ok(Published::Ended);
     }
     let publication = insert(&mut tx, snapshot, &new, None).await?;
     tx.commit().await?;
-    Ok(Published::Done(Box::new(publication), false))
+    Ok(Published::Done(Box::new(publication), false, ended))
 }
 
 async fn insert(
@@ -401,19 +401,21 @@ pub enum View {
     Taken,
     /// This was the last: the link is revoked in the same statement, and its snapshot is for the caller to delete.
     Last(Uuid),
-    /// It had none left, or ended meanwhile, so the request isn't answered with the file.
+    /// It had none left, ended, or serves another snapshot now, so the request isn't answered with what it read.
     None,
 }
 
-/// Counts a view of a publication with a view limit, revoking it at its last.
-pub async fn take_view(db: &PgPool, id: Uuid) -> sqlx::Result<View> {
+/// Counts a view of a publication with a view limit, revoking it at its last: only while it still serves `snapshot`,
+/// the one the request read.
+pub async fn take_view(db: &PgPool, id: Uuid, snapshot: Uuid) -> sqlx::Result<View> {
     let left: Option<(i32, Uuid)> = sqlx::query_as(
         "update publications set views_left = views_left - 1, \
              revoked_at = case when views_left = 1 then now() else revoked_at end \
-         where id = $1 and revoked_at is null and views_left > 0 \
+         where id = $1 and snapshot_id = $2 and revoked_at is null and views_left > 0 \
            and (expires_at is null or expires_at > now()) returning views_left, snapshot_id",
     )
     .bind(id)
+    .bind(snapshot)
     .fetch_optional(db)
     .await?;
     Ok(match left {
