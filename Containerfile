@@ -28,7 +28,7 @@ FROM scratch AS cli
 COPY --from=build /out/sloppodctl /sloppodctl
 
 # The sealers' browser halves (ADR 36): sops compiled to WebAssembly, served with the UI.
-FROM golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS sealers
+FROM golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS sealers
 WORKDIR /src
 COPY ui/sealers ui/sealers
 RUN ui/sealers/sops/build.sh /out
