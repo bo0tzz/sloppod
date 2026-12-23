@@ -143,6 +143,15 @@ pub fn answered(started: bool) -> Event {
         )
 }
 
+/// A work session reminded at a turn's end to check that its undecided proposals still stand, after the turn pushed or
+/// proposed something else (`because`: `pushed`, `proposed`).
+pub fn proposals_reminded(because: &'static str, proposals: usize) -> Event {
+    Event::new("sloppod.turn_end.proposals_reminded")
+        .about(Text::Judge)
+        .label("sloppod.reminder.because", because)
+        .detail("sloppod.reminder.proposals", proposals as i64)
+}
+
 /// A proposal made, and whether it goes to review first.
 pub fn proposal_made(id: Uuid, kind: &str, reviewed: bool) -> Event {
     Event::new("sloppod.proposal.made")
