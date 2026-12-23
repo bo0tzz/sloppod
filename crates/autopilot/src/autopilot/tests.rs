@@ -1206,6 +1206,7 @@ async fn account_with_quota(
         utilization: Some(utilization),
         resets_at: Some(resets_at),
         status: QuotaStatus::Allowed,
+        refused: false,
     };
     let report = Observation {
         banked: None,
