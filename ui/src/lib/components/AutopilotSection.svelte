@@ -21,6 +21,9 @@
   import AutopilotPace from './AutopilotPace.svelte';
   import AutopilotWindow from './AutopilotWindow.svelte';
   import ModelField from './ModelField.svelte';
+  import RepoGrantRows from './RepoGrantRows.svelte';
+  import type { RepoRow, TokenChoice } from './StartingCard.svelte';
+  import { refreshedToken, tokenChoice, withToken } from '#lib/repos.ts';
   import PhaseBadge from './PhaseBadge.svelte';
 
   /**
@@ -54,7 +57,14 @@
   let slots = $state('2');
   let model = $state('');
   let extra = $state('');
-  /** Extra grants with parameters (a repository, a graph, a token), set through the API: kept as they are. */
+  /** The repositories each session gets, each acting as the GitHub App or one of the user's tokens. */
+  let repoRows = $state<RepoRow[]>([]);
+  let nextRow = 0;
+  /** The user's GitHub tokens, and what the App reaches (none if that can't be listed). */
+  let tokens = $state<TokenChoice[]>([]);
+  let appRepos = $state<string[]>([]);
+  let appReposError = $state<string | null>(null);
+  /** Other grants with parameters (a graph, an offered server), set through the API: kept as they are. */
   let structured = $state<StartingGrant[]>([]);
   let excluded = $state('');
   let autoApprove = $state(true);
@@ -79,7 +89,14 @@
       .filter(plain)
       .map((g) => g.capability)
       .join(', ');
-    structured = s.grants.filter((g) => !plain(g));
+    const repoGrant = (g: StartingGrant) => g.capability === 'repo' && !!g.params?.repo;
+    repoRows = s.grants.filter(repoGrant).map((g) => ({
+      id: nextRow++,
+      repo: g.params?.repo ?? '',
+      credential: g.credential ?? null,
+      named: g.params?.branches === 'named',
+    }));
+    structured = s.grants.filter((g) => !plain(g) && !repoGrant(g));
     excluded = s.excluded_paths.join(', ');
     autoApprove = s.auto_approve ?? true;
     digest = s.digest ?? true;
@@ -88,12 +105,48 @@
 
   /** The form as fill() left it, compared as typed rather than parsed, since a saved path may hold a space. */
   let savedForm = $state<string | null>(null);
-  const formState = () => JSON.stringify([account, slots, model, extra, excluded, autoApprove, digest]);
+  const formState = () =>
+    JSON.stringify([account, slots, model, extra, excluded, autoApprove, digest, repoRows.map((r) => [r.repo, r.credential, !!r.named])]);
+
+  /** A row's grant: its repository, acting as its token if it has one, and naming its own branches if it did. */
+  const repoGrant = (row: RepoRow): StartingGrant => ({
+    capability: 'repo',
+    params: row.named ? { repo: row.repo, branches: 'named' } : { repo: row.repo },
+    ...(row.credential ? { credential: row.credential } : {}),
+  });
+
+  /** The repositories the graph's issues and pull requests are in, the most linked first: offered first. */
+  const graphRepos = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const item of items)
+      for (const repo of new Set(
+        item.links.filter((l) => l.kind === 'issue' || l.kind === 'pull_request').map((l) => l.target.split('#')[0]),
+      ))
+        counts.set(repo, (counts.get(repo) ?? 0) + 1);
+    return [...counts].sort((a, b) => b[1] - a[1]).map(([repo]) => repo);
+  });
+
+  function changeRow(id: number, change: Partial<RepoRow>) {
+    repoRows = repoRows.map((row) => (row.id === id ? { ...row, ...change } : row));
+  }
+
 
   async function load() {
     try {
       const [loaded, credentials, settings] = await Promise.all([api.getAutopilot(graphId), api.listCredentials(), api.getSettings()]);
       accounts = credentials.filter((c) => c.kind === 'claude' || c.kind === 'endpoint');
+      tokens = credentials.filter((c) => c.kind === 'github-user').map(tokenChoice);
+      // Without the App's list, a repository can still be given to a token.
+      api.listRepos().then(
+        (listed) => {
+          appRepos = listed;
+          appReposError = null;
+        },
+        (e) => {
+          appRepos = [];
+          appReposError = e instanceof Error ? e.message : String(e);
+        },
+      );
       models = settings.models;
       fill(loaded);
       error = null;
@@ -226,12 +279,20 @@
 
   function save(event: SubmitEvent) {
     event.preventDefault();
+    if (repoRows.some((row) => !row.repo)) {
+      toastManager.danger({ title: "Couldn't save the settings", description: 'Choose a repository for each row, or remove it.' });
+      return;
+    }
     void act("Couldn't save the settings", () =>
       api.saveAutopilotSettings(graphId, {
         account: account || null,
         slots: Number(slots),
         model: model.trim() || null,
-        grants: [...structured, ...list(extra).map((capability) => ({ capability }))],
+        grants: [
+          ...repoRows.map(repoGrant),
+          ...structured,
+          ...list(extra).map((capability) => ({ capability })),
+        ],
         excluded_paths: list(excluded, /,/),
         auto_approve: autoApprove,
         digest,
@@ -539,6 +600,31 @@
         </div>
         <div>
           <ModelField label="Model" bind:value={model} {models} unset="Agent default" />
+        </div>
+        <div class="flex flex-col gap-1 sm:col-span-2" data-testid="autopilot-repositories">
+          <Text size="small" class="font-medium">Repositories</Text>
+          <Text size="small" color="muted">Each session gets these beyond its item's, acting as the GitHub App or one of your GitHub tokens.</Text>
+            <RepoGrantRows
+              rows={repoRows}
+              {tokens}
+              repos={appRepos}
+              preferred={graphRepos}
+              testid="autopilot"
+              onAdd={() => (repoRows = [...repoRows, { id: nextRow++, repo: '', credential: null }])}
+              onRemove={(id) => (repoRows = repoRows.filter((row) => row.id !== id))}
+              onRepo={(id, repo) => changeRow(id, { repo })}
+              onIdentity={(id, credential) => {
+                // The row keeps its repository: saving refuses one the identity doesn't reach, rather than drop it.
+                changeRow(id, { credential });
+                // It may reach repositories now that it didn't when it was last read.
+                if (credential) void refreshedToken(credential).then((fresh) => (tokens = withToken(tokens, fresh)));
+              }}
+            />
+            {#if appReposError}
+              <Text size="small" color="danger" data-testid="autopilot-app-repos-error">
+                Couldn't list the GitHub App's repositories ({appReposError}). Reload the page to try again; your tokens' repositories are still offered.
+              </Text>
+            {/if}
         </div>
         <div>
           <Field label="Also grant" description="Capabilities each session starts with beyond its item's, by name.">

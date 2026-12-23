@@ -12,10 +12,8 @@
 </script>
 
 <script lang="ts">
-  import { Button, Checkbox, Field, IconButton, Input, LoadingSpinner, Select, Text } from '@immich/ui';
-  import { mdiClose, mdiPlus } from '@mdi/js';
-  import RepoPicker, { type RepoOption } from './RepoPicker.svelte';
-  import { offeredRepositories } from '#lib/repos.ts';
+  import { Checkbox, Field, Input, LoadingSpinner, Text } from '@immich/ui';
+  import RepoGrantRows from './RepoGrantRows.svelte';
   import { capabilityDescriptions } from '#lib/presentation.ts';
 
   let {
@@ -69,23 +67,6 @@
     onGraph?: (id: string, on: boolean) => void;
   } = $props();
 
-  const APP = 'app';
-  const identities = $derived([
-    { value: APP, label: 'The GitHub App' },
-    ...tokens.map((token) => ({ value: token.id, label: token.label })),
-  ]);
-  const tokenOf = (row: RepoRow) => tokens.find((token) => token.id === row.credential);
-  /** What a row can choose from: what its identity reaches, less what the other rows already have, the token's
-   * writable repositories first and the rest marked (#352). */
-  function choices(row: RepoRow): RepoOption[] {
-    const taken = new Set(rows.filter((other) => other.id !== row.id).map((other) => other.repo));
-    const token = tokenOf(row);
-    return offeredRepositories(
-      (token?.repositories ?? repos).filter((name) => !taken.has(name)),
-      token?.writable,
-    );
-  }
-  const listed = (row: RepoRow) => (tokenOf(row)?.repositories ?? repos).includes(row.repo);
 </script>
 
 <div class="bg-subtle flex w-full flex-col gap-3 rounded-2xl p-4 text-left" data-testid="starting-card">
@@ -103,75 +84,16 @@
     <Input value={title} placeholder="Named by the agent once it knows the task" autocomplete="off" oninput={(event) => onTitle(event.currentTarget.value)} />
   </Field>
 
-  <div class="flex flex-col gap-2" data-testid="starting-repos">
-    {#each rows as row (row.id)}
-      {@const token = tokenOf(row)}
-      <div class="flex flex-wrap items-end gap-2" data-testid="starting-repo">
-        {#if tokens.length > 0}
-          <div class="w-44">
-            <Field label="Act as">
-              <Select
-                options={identities}
-                value={row.credential ?? APP}
-                onChange={(value) => onIdentity(row.id, value === APP ? null : value)}
-              />
-            </Field>
-          </div>
-        {/if}
-        <div class="min-w-48 grow">
-          <RepoPicker
-            label="Repository"
-            options={choices(row)}
-            value={listed(row) ? row.repo : undefined}
-            onChange={(value) => onRepo(row.id, value)}
-          />
-        </div>
-        {#if token?.more}
-          <div class="min-w-40 grow">
-            <Field label="Or another">
-              <Input
-                value={listed(row) ? '' : row.repo}
-                placeholder="owner/name"
-                autocomplete="off"
-                data-testid="starting-unlisted-repo"
-                oninput={(event) => onRepo(row.id, event.currentTarget.value.trim())}
-              />
-            </Field>
-          </div>
-        {/if}
-        <IconButton
-          icon={mdiClose}
-          aria-label="Remove repository"
-          variant="ghost"
-          color="secondary"
-          shape="round"
-          size="small"
-          onclick={() => onRemoveRepo(row.id)}
-        />
-      </div>
-      {#if token}
-        <Text color="muted" size="tiny">What the session pushes there is attributed to that person.</Text>
-      {/if}
-      {#if row.repo}
-        <label
-          class="flex items-center gap-2 text-xs"
-          data-testid="starting-repo-named"
-          title="For a repository where no sloppod/* branch may appear: the session asks for each branch it pushes, and you approve each one."
-        >
-          <Checkbox
-            size="tiny"
-            checked={row.named ?? false}
-            aria-label="Name branches on {row.repo}"
-            onCheckedChange={(on) => onNamed(row.id, on)}
-          />
-          The session names its own branches here, each approved by you (no <span class="font-mono">sloppod/*</span>)
-        </label>
-      {/if}
-    {/each}
-    <div>
-      <Button size="tiny" shape="round" variant="ghost" leadingIcon={mdiPlus} onclick={onAddRepo}>Add repository</Button>
-    </div>
-  </div>
+  <RepoGrantRows
+    {rows}
+    {tokens}
+    {repos}
+    onAdd={onAddRepo}
+    onRemove={onRemoveRepo}
+    {onRepo}
+    {onIdentity}
+    {onNamed}
+  />
 
   {#if offered.length > 0 || own.length > 0 || graphs.length > 0}
     <div class="flex flex-col gap-1">
