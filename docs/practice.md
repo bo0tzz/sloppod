@@ -139,8 +139,9 @@ Research and design (studying another project, reading a paper, working out an i
 - "The user doesn't want to take this action right now.
   STOP…" as a tool result is Claude Code's cancel text, not a rejection: something cancelled the running tool call.
   On 2026-10-28 that was usually a notice steered into the call ([#259](https://github.com/bo0tzz/sloppod/issues/259), fixed by #264, which makes notices wait).
-  But a user's own steer still interrupts a tool call on purpose, and Esc or Stop cancel the turn.
-  So before calling it the bug, check what came in at that moment: a steered message from the user, or a cancel in the runtime's log (cancels and permission answers are logged with who sent them).
+  A user's own steer interrupted a tool call on purpose before claude-agent-acp 0.118; since then it waits for the next tool boundary and cancels nothing.
+  Esc or Stop still cancel the turn.
+  So before calling it the bug, check what came in at that moment: a steered message from the user (on an older adapter), or a cancel in the runtime's log (cancels and permission answers are logged with who sent them).
   If it was the user, treat it as their instruction.
 - Sessions can push workflow files once the push token asks for `workflows: write` (in progress).
 - **After a cluster roll** (node drains, upgrades): look for proposals stuck at `approved`, whose outcome couldn't be recorded (#326), and for pull requests whose head push guard turned auto-merge off.
