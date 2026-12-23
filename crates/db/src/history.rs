@@ -305,6 +305,29 @@ pub async fn previous_event(
     .await
 }
 
+/// How far back [`ends_at_limit`] looks for what the session last said or did.
+const LIMIT_LOOKBACK: i64 = 100;
+
+/// Whether the last thing the session's agent said or did, past notices, is Claude Code's message that the account is
+/// at its usage limit: its last turn ended there, whether or not the hub took it for a limit. Its own (`agent`), the
+/// user's and tool calls count; within the last [`LIMIT_LOOKBACK`] events.
+pub async fn ends_at_limit(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
+    let events: Vec<Value> = sqlx::query_scalar(
+        "select payload from session_events where session_id = $1 order by seq desc limit $2",
+    )
+    .bind(session)
+    .bind(LIMIT_LOOKBACK)
+    .fetch_all(db)
+    .await?;
+    Ok(events
+        .iter()
+        .filter_map(piece)
+        .find(|p| p.role != "notice")
+        .is_some_and(|p| {
+            p.role == "agent" && sloppod_base::limit_text::is_limit_message(&p.text)
+        }))
+}
+
 /// Adds the event just stored as `seq` to the session's search index, `session_text`, given the event before it.
 /// Chunks of one message are separate events, and a message is a row, so a search finds phrases that span chunks and a
 /// hit's `seq` is where the message starts. A message's row is written once, when it ends: at the next event that
@@ -3953,5 +3976,39 @@ pub(crate) mod db_tests {
         assert_eq!(snippet.split_whitespace().count(), 31);
         let snippet = centred(&body, "w3 w4");
         assert!(snippet.starts_with("w0 w1 w2 **w3 w4** w5"), "{snippet}");
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn a_session_ends_at_its_limit_when_the_last_thing_said_or_done_is_the_limit_message(
+        db: PgPool,
+    ) {
+        const LIMIT: &str = "You've hit your 5-hour limit · resets 2:30pm (UTC)";
+        let me = make(&db, "alice", "me", None, vec![]).await;
+        assert!(!ends_at_limit(&db, me.id).await.unwrap());
+        say(&db, &me, "agent", "Done with the first part.").await;
+        assert!(!ends_at_limit(&db, me.id).await.unwrap());
+
+        say(&db, &me, "agent", LIMIT).await;
+        db::append_event(&db, me.id, &json!({"sessionUpdate": "usage_update"}))
+            .await
+            .unwrap();
+        db::append_event(
+            &db,
+            me.id,
+            &json!({"sessionUpdate": "notice", "title": "Wrap up"}),
+        )
+        .await
+        .unwrap();
+        assert!(ends_at_limit(&db, me.id).await.unwrap());
+
+        // Carried on past it, it didn't end there.
+        db::append_event(&db, me.id, &json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "Run it"}))
+            .await
+            .unwrap();
+        assert!(!ends_at_limit(&db, me.id).await.unwrap());
+
+        let other = make(&db, "alice", "other", None, vec![]).await;
+        say(&db, &other, "agent", &format!("Claude Code says \"{LIMIT}\"")).await;
+        assert!(!ends_at_limit(&db, other.id).await.unwrap());
     }
 }
