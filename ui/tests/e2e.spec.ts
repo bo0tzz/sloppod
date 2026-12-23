@@ -11324,8 +11324,9 @@ test("a shown model opens in a slicer from its card at a link of its own, which 
 
   // Settings lists it apart from the shared links.
   await page.goto('/settings');
-  await expect(page.getByTestId('publication')).toHaveCount(1);
-  await expect(page.getByTestId('publication-opened')).toContainText('part.3mf in OrcaSlicer');
+  // The mock runtime is shared with other tests, which publish files of their own.
+  await expect(page.getByTestId('publication').filter({ hasText: 'part.3mf' })).toHaveCount(1);
+  await expect(page.getByTestId('publication-opened').filter({ hasText: 'part.3mf' })).toContainText('part.3mf in OrcaSlicer');
 });
 
 test("an app the owner adds in Settings opens a matching shown file in a new tab, with the file's link in its URL", async ({ page }) => {
