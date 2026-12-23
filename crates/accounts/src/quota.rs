@@ -108,6 +108,9 @@ struct Kept {
     /// When it started over before its reset, while its `resets_at` stays what it was then: see [`started`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     started_at: Option<DateTime<Utc>>,
+    /// When a report last said whether its model runs (`window.refused`), which a report that doesn't say leaves be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused_at: Option<DateTime<Utc>>,
 }
 
 /// How long a window lasts, from its name: Claude's (`five_hour`, `seven_day` and the weekly ones named after it, such
@@ -258,12 +261,13 @@ pub fn from_claude(info: &Value, observed_at: DateTime<Utc>) -> Option<Observati
     if let Some(name) = limiting
         && (info["utilization"].is_number() || status == QuotaStatus::Rejected)
     {
-        windows.entry(name.to_owned()).or_insert(Window {
+        let window = windows.entry(name.to_owned()).or_insert(Window {
             utilization: info["utilization"].as_f64(),
-            resets_at: epoch(&info["resetsAt"]),
+            resets_at: None,
             status,
             refused: None,
         });
+        window.resets_at = window.resets_at.or_else(|| epoch(&info["resetsAt"]));
     }
     let shared_reset = windows
         .iter()
@@ -467,7 +471,7 @@ pub fn from_codex_resets(list: &Value, windows: &[String]) -> Result<Vec<BankedR
 }
 
 /// What's kept of a credential's quota.
-#[derive(Debug, PartialEq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 struct State {
     limited: bool,
     resets_at: Option<DateTime<Utc>>,
@@ -508,30 +512,45 @@ fn merge(mut state: State, observation: &Observation) -> (State, Vec<String>) {
         state.observed_at = at;
     }
     for (name, window) in &observation.windows {
-        if state
-            .windows
-            .get(name)
-            .is_none_or(|kept| at >= kept.observed_at)
-        {
-            let kept = state.windows.get(name);
+        let kept = state.windows.get(name);
+        let said = window.refused.map(|refused| (refused, at));
+        let carried = kept
+            .filter(|kept| kept.window.resets_at == window.resets_at)
+            .and_then(|kept| {
+                Some((
+                    kept.window.refused?,
+                    kept.refused_at.unwrap_or(kept.observed_at),
+                ))
+            });
+        let refusal = match (said, carried) {
+            (Some(said), Some(carried)) => Some(if said.1 >= carried.1 { said } else { carried }),
+            (said, carried) => said.or(carried),
+        };
+        if kept.is_none_or(|kept| at >= kept.observed_at) {
             let (started_at, early) = started(name, kept, window, at);
             if early {
                 started_over.push(name.clone());
             }
-            let mut window = window.clone();
-            if window.refused.is_none() && !early {
-                window.refused = kept
-                    .filter(|kept| kept.window.resets_at == window.resets_at)
-                    .and_then(|kept| kept.window.refused);
-            }
+            let refusal = if early { said } else { refusal };
             state.windows.insert(
                 name.clone(),
                 Kept {
-                    window,
+                    window: Window {
+                        refused: refusal.map(|(refused, _)| refused),
+                        ..window.clone()
+                    },
                     observed_at: at,
                     started_at,
+                    refused_at: refusal.map(|(_, at)| at),
                 },
             );
+        } else if let Some(kept) = state.windows.get_mut(name)
+            && kept.window.resets_at == window.resets_at
+            && said.is_some()
+            && refusal == said
+        {
+            kept.window.refused = said.map(|(refused, _)| refused);
+            kept.refused_at = Some(at);
         }
     }
     if let Some(banked) = &observation.banked
@@ -659,7 +678,8 @@ impl QuotaRow {
                     let w = kept.window;
                     // Like a limit, a refusal whose reset isn't known lifts when it's tried again.
                     let refused = w.refused == Some(true)
-                        && (w.resets_at.is_some() || kept.observed_at + PROBE_AFTER > now);
+                        && (w.resets_at.is_some()
+                            || kept.refused_at.unwrap_or(kept.observed_at) + PROBE_AFTER > now);
                     if over(w.resets_at) {
                         QuotaWindow {
                             window,
@@ -1291,6 +1311,18 @@ mod tests {
         // A Fable request let through, on usage credits: it runs.
         let state = merge(state, &report("allowed", "seven_day_overage_included", 2)).0;
         assert_eq!(refused(&state), Some(false));
+        // Stored in either order, the Sonnet report's newer utilization and the Fable refusal both stand.
+        let (fable, sonnet) = (
+            report("rejected", "seven_day_overage_included", 3),
+            report("allowed", "seven_day", 4),
+        );
+        for (first, second) in [(&fable, &sonnet), (&sonnet, &fable)] {
+            let state = merge(merge(state.clone(), first).0, second).0;
+            assert_eq!(refused(&state), Some(true));
+            let kept = &state.windows["seven_day_overage_included"];
+            assert_eq!(kept.observed_at, sonnet.observed_at);
+            assert_eq!(kept.refused_at, Some(fable.observed_at));
+        }
     }
 
     #[test]
@@ -1314,6 +1346,7 @@ mod tests {
                         },
                         observed_at: at("2026-10-28T12:00:00Z"),
                         started_at: None,
+                        refused_at: None,
                     },
                 ),
                 (
@@ -1327,6 +1360,7 @@ mod tests {
                         },
                         observed_at: at("2026-10-28T12:00:00Z"),
                         started_at: None,
+                        refused_at: None,
                     },
                 ),
             ])),

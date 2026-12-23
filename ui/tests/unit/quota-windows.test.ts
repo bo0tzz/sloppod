@@ -21,10 +21,10 @@ test('a window it does not know reads as its name, a weekly one as a week of its
   assert.match(windowHelp('seven_day_overage_included')!, /other models keep working/);
 });
 
-test('windows sort shortest first, the account-wide week before one model’s, usage credits last', () => {
-  const names = ['overage', 'seven_day_overage_included', 'seven_day', 'five_hour', '1_day'];
+test('windows sort shortest first, the account-wide week before one model’s, a name it doesn’t know, usage credits last', () => {
+  const names = ['overage', 'seven_day_overage_included', 'some_new_limit', 'seven_day', 'five_hour', '1_day'];
   assert.deepEqual(
     names.sort((a, b) => windowLength(a) - windowLength(b) || 0),
-    ['five_hour', '1_day', 'seven_day', 'seven_day_overage_included', 'overage'],
+    ['five_hour', '1_day', 'seven_day', 'seven_day_overage_included', 'some_new_limit', 'overage'],
   );
 });

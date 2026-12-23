@@ -318,3 +318,45 @@ async fn a_spent_window_of_one_model_moves_only_that_models_sessions(db: PgPool)
     crate::quota::store(&db, personal.id, &later).await.unwrap();
     assert_eq!(chosen(&fable_session).await, "Personal");
 }
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_failed_turn_names_the_reset_a_limit_was_reported_without(db: PgPool) {
+    let credentials = credentials(db.clone()).await;
+    let work = add(&credentials, "dev", claude("Work")).await;
+    let session = SessionContext {
+        session_id: "s".into(),
+        owner: "dev".into(),
+        grants: vec![Grant::new(
+            "model",
+            json!({"credentials": [work.id.to_string()]}),
+        )],
+        role: SessionRole::Work,
+    };
+    let now = Utc::now();
+    let unknown = crate::quota::Observation {
+        banked: None,
+        observed_at: now,
+        limited: true,
+        resets_at: None,
+        windows: Default::default(),
+    };
+    crate::quota::store(&db, work.id, &unknown).await.unwrap();
+    let reset = now + chrono::Duration::hours(2);
+    crate::limits::fall_back(
+        &credentials,
+        &db,
+        &Default::default(),
+        &session,
+        CLAUDE,
+        Some(reset),
+        now,
+    )
+    .await
+    .unwrap();
+    let quota = crate::quota::for_credential(&db, work.id, now)
+        .await
+        .unwrap()
+        .unwrap();
+    let kept: chrono::DateTime<Utc> = quota.resets_at.unwrap().parse().unwrap();
+    assert_eq!(kept.timestamp(), reset.timestamp());
+}

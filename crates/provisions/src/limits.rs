@@ -223,9 +223,10 @@ pub async fn fall_back(
         return Ok((None, None));
     };
     let model = credentials.session_model(&session.session_id).await?;
-    if !quota::is_limited_for(db, used.id, model.as_deref(), now).await?
-        && quota::mark_limited(db, used.id, reset, now).await?
-    {
+    let model_refused = quota::for_credential(db, used.id, now)
+        .await?
+        .is_some_and(|q| !q.limited && quota::limit_for(&q, model.as_deref()).is_some());
+    if !model_refused && quota::mark_limited(db, used.id, reset, now).await? {
         events.emit_unattached(crate::events::quota_limited(
             &used.owner,
             used.id,

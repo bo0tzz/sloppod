@@ -43,11 +43,12 @@ export function windowHelp(window: string): string | undefined {
 }
 
 /** A window's length in seconds, for putting the shortest first: an account-wide window before the narrower ones of
- * the same length, and usage credits and names it doesn't know last. */
+ * the same length, then names it doesn't know, and usage credits last. */
 export function windowLength(window: string): number {
+  if (window === 'overage') return Infinity;
   if (window === 'five_hour') return 5 * 3600;
   if (window === 'seven_day') return 7 * 86400;
   if (window.startsWith('seven_day_')) return 7 * 86400 + 1;
   const [, n, unit] = /^(\d+)_(minute|hour|day)$/.exec(window) ?? [];
-  return n ? Number(n) * units[unit] : Infinity;
+  return n ? Number(n) * units[unit] : Number.MAX_VALUE;
 }
