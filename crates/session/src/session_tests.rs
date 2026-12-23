@@ -9320,6 +9320,46 @@ fn open_tools_are_those_the_log_leaves_running() {
         json!({"sessionUpdate": "tool_call", "toolCallId": "d", "status": "in_progress"}),
         json!({"sessionUpdate": "tool_call_update", "toolCallId": "d", "content": []}),
         json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hi"}}),
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "e", "status": "in_progress"}),
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "f", "title": "no status"}),
     ];
-    assert_eq!(crate::session::open_tools(log.iter()), ["a", "d"]);
+    assert_eq!(crate::session::open_tools(log.iter()), ["a", "d", "e"]);
+}
+
+/// A Stop that comes once the new pod's link is up, while its agent is still starting, holds too.
+#[tokio::test]
+async fn a_turn_stopped_while_its_new_agent_starts_ends_stopped() {
+    let mut h = Harness::ready().await;
+    let _turn = h.prompt("Work");
+    h.next().await;
+    h.drop_link().await;
+    let (tx, to_agent) = mpsc::unbounded_channel();
+    h.agent = Arc::new(AgentConn::new(tx));
+    h.to_agent = to_agent;
+    h.hub.attach_agent(h.id, h.agent.clone()).await;
+    h.hub.cancel(h.id, "a test").await;
+
+    h.agent_ready().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.agent_sent_nothing();
+    assert_eq!(h.hub.turns_ended(h.id).await, (1, Some(TurnEnd::Cancelled)));
+    assert_eq!(h.phase().await, "idle");
+}
+
+/// The new pod's link can replace the old one before the old one's end is heard: the turn is cut off all the same.
+#[tokio::test]
+async fn a_turn_whose_link_is_replaced_before_it_ends_carries_on_in_the_new_agent() {
+    let turn = json!({"jsonrpc": "2.0", "id": 7, "method": "session/prompt", "params": {"sessionId": "agent-session"}});
+    let mut h = Harness::adopted(vec![turn], Vec::new()).await;
+    let old = h.agent.clone();
+    let (tx, to_agent) = mpsc::unbounded_channel();
+    h.agent = Arc::new(AgentConn::new(tx));
+    h.to_agent = to_agent;
+    h.hub.attach_agent(h.id, h.agent.clone()).await;
+    h.hub.detach_agent(h.id, &old).await;
+
+    h.agent_ready().await;
+    let request = h.next().await;
+    assert_eq!(prompt_text(&request), [crate::session::CUT_OFF_NOTICE]);
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
 }

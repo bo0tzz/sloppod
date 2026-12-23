@@ -182,15 +182,16 @@ pub(crate) fn open_tools<'a>(updates: impl IntoIterator<Item = &'a Value>) -> Ve
         ) else {
             continue;
         };
-        let ended = matches!(update["status"].as_str(), Some("completed" | "failed"));
-        match kind {
-            "tool_call" if !ended => {
-                if !open.iter().any(|t| t == tool) {
-                    open.push(tool.to_owned());
-                }
-            }
-            "tool_call" | "tool_call_update" if ended => open.retain(|t| t != tool),
-            _ => {}
+        // A call opens with no status; an update with an active one stands for a call that started before the stretch.
+        let status = match (kind, update["status"].as_str()) {
+            ("tool_call", status) => status.unwrap_or("pending"),
+            ("tool_call_update", Some(status)) => status,
+            _ => continue,
+        };
+        if matches!(status, "completed" | "failed") {
+            open.retain(|t| t != tool);
+        } else if !open.iter().any(|t| t == tool) {
+            open.push(tool.to_owned());
         }
     }
     open
@@ -720,8 +721,19 @@ impl LiveState {
     }
 
     /// The agent's link went: the turns sent on it wait, held, for the next link to say whether the agent has them,
-    /// as after a restart. (A steer's sender puts it back itself when its answer is dropped.)
-    fn link_lost(&mut self) {
+    /// as after a restart, and a turn sent on it is noted as cut off, for a new agent to end ([`Hub::agent_ready`]), unless
+    /// the next link finds the agent still running. (A steer's sender puts it back itself when its answer is dropped.)
+    fn link_lost(&mut self, agent: &Arc<AgentConn>) {
+        // The owner's restart in the turn tells the next agent itself.
+        if let Some(request) = self.prompt_request
+            && self.restart_notice.is_none()
+        {
+            let stopped = self
+                .stopped_prompt
+                .as_ref()
+                .is_some_and(|(a, r)| Arc::ptr_eq(a, agent) && *r == request);
+            self.cut_off = Some((request, stopped));
+        }
         // A silent prompt's silence goes on under the next link (#633), unless background tasks of the agent's own
         // run: the next link can't tell when they end, as their tracking starts afresh with it.
         let quiet = self.background.in_process(Instant::now()) == 0;
@@ -3132,7 +3144,7 @@ impl Hub {
             let mut state = live.state.lock().await;
             if let Some(old) = state.agent.replace(agent) {
                 old.close();
-                state.link_lost();
+                state.link_lost(&old);
             }
             state.agent_session_id = None;
             state.turn_running = false;
@@ -3427,6 +3439,7 @@ impl Hub {
                     running.ready.agent_session_id,
                     agent_state,
                     pending,
+                    false,
                 )
                 .await
             }
@@ -3534,48 +3547,17 @@ impl Hub {
         agent_state: Value,
         pending: Option<Vec<Value>>,
     ) {
-        let cut_off = {
-            let live = self.live(id);
-            let mut state = live.state.lock().await;
-            if !state.runs_on(agent) {
-                return;
-            }
-            state.cut_off.take()
-        };
+        if !self.live(id).state.lock().await.runs_on(agent) {
+            return;
+        }
         // Whatever the last agent had running went with it.
         self.close_open_tools(id).await;
-        match cut_off {
-            // It ends as its Stop would have ended it, had the agent answered that: what it carried isn't sent again.
-            Some((request, true)) => {
-                {
-                    let live = self.live(id);
-                    let mut state = live.state.lock().await;
-                    let before = state.in_flight.len();
-                    state
-                        .in_flight
-                        .retain(|h| !(h.restored && h.request == Some(request)));
-                    if state.in_flight.len() != before {
-                        self.save_queue(id, &state).await;
-                    }
-                }
-                self.turn_finished(id, agent, TurnEnd::Cancelled).await
-            }
-            Some((_, false)) => {
-                tracing::info!(session = %id, "a new agent carries on with the turn its link went in");
-                let notice = json!({"type": "text", "text": CUT_OFF_NOTICE});
-                self.record_notice(id, &notice, None, None).await;
-                let live = self.live(id);
-                let mut state = live.state.lock().await;
-                state.enqueue(notice_queued(CUT_OFF_NOTICE));
-                self.save_queue(id, &state).await;
-            }
-            None => {}
-        }
-        self.ready(id, agent, agent_session_id, agent_state, pending)
+        self.ready(id, agent, agent_session_id, agent_state, pending, true)
             .await
     }
 
     /// Fails the tool calls the session's log shows running: none runs any more, as the agent that ran them is gone.
+    /// Only the log's last [`OPEN_TOOLS_LOOKBACK`] events are looked at.
     async fn close_open_tools(&self, id: Uuid) {
         let events = match self
             .store
@@ -3597,7 +3579,8 @@ impl Hub {
         }
     }
 
-    /// The agent is up; anything sent while it wasn't runs now, as one turn.
+    /// The agent is up; anything sent while it wasn't runs now, as one turn. `fresh`: it was started afresh, so a turn
+    /// the last one's link went in ends here, decided under the lock that makes it ready, so a Stop before then holds.
     async fn ready(
         self: &Arc<Self>,
         id: Uuid,
@@ -3605,8 +3588,9 @@ impl Hub {
         agent_session_id: String,
         agent_state: Value,
         pending: Option<Vec<Value>>,
+        fresh: bool,
     ) {
-        let queued = {
+        let (queued, held, cut_off) = {
             let live = self.live(id);
             let mut state = live.state.lock().await;
             if !state.runs_on(agent) {
@@ -3617,6 +3601,26 @@ impl Hub {
             state.loading = false;
             // A Stop made before this link has no turn to cancel: the agent isn't in one.
             state.stop_unlinked = None;
+            let cut_off = if fresh { state.cut_off.take() } else { None };
+            match cut_off {
+                // It ends as its Stop would have ended it, had the agent answered that: what it carried isn't sent
+                // again.
+                Some((request, true)) => {
+                    let before = state.in_flight.len();
+                    state
+                        .in_flight
+                        .retain(|h| !(h.restored && h.request == Some(request)));
+                    if state.in_flight.len() != before {
+                        self.save_queue(id, &state).await;
+                    }
+                }
+                Some((_, false)) => {
+                    tracing::info!(session = %id, "a new agent carries on with the turn its link went in");
+                    state.enqueue(notice_queued(CUT_OFF_NOTICE));
+                    self.save_queue(id, &state).await;
+                }
+                None => {}
+            }
             self.settle_restored(id, &mut state, &[]).await;
             if let Some(notice) = self.tools_arrived_with(id, agent).await {
                 state.enqueue(notice_queued(&notice));
@@ -3635,9 +3639,16 @@ impl Hub {
             } else {
                 self.set_phase(id, Phase::Idle).await;
             }
-            (queued, held)
+            (queued, held, cut_off)
         };
-        let (queued, held) = queued;
+        match cut_off {
+            Some((_, true)) => self.turn_finished(id, agent, TurnEnd::Cancelled).await,
+            Some((_, false)) => {
+                let notice = json!({"type": "text", "text": CUT_OFF_NOTICE});
+                self.record_notice(id, &notice, None, None).await;
+            }
+            None => {}
+        }
         if pending.is_none() && queued.is_empty() {
             self.traces().start_ended(id, "ready");
             return;
@@ -4251,17 +4262,7 @@ impl Hub {
                 return;
             }
             state.agent = None;
-            state.link_lost();
-            // The owner's restart in the turn tells the next agent itself.
-            if let Some(request) = state.prompt_request
-                && state.restart_notice.is_none()
-            {
-                let stopped = state
-                    .stopped_prompt
-                    .as_ref()
-                    .is_some_and(|(a, r)| Arc::ptr_eq(a, agent) && *r == request);
-                state.cut_off = Some((request, stopped));
-            }
+            state.link_lost(agent);
             state.agent_session_id = None;
             state.turn_running = false;
             *live.commands.lock().expect("hub lock") = None;
