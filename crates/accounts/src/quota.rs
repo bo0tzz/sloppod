@@ -858,9 +858,10 @@ pub fn limited_until(reset: Option<DateTime<Utc>>, now: DateTime<Utc>) -> DateTi
 }
 
 /// A turn failed on a credential's usage limit (#252): unless its quota already says it's limited, it's kept as
-/// limited until [`limited_until`]. That's not a report of the quota: it doesn't move when the quota was last
-/// reported, so a report that came before the failure but is stored after it still replaces it, with the reset it
-/// knows. Checked and written under the row's lock, like reports. Says whether it changed.
+/// limited until [`limited_until`]; a reported limit with no reset takes the reset the failure names. That's not a
+/// report of the quota: it doesn't move when the quota was last reported, so a report that came before the failure
+/// but is stored after it still replaces it, with the reset it knows. Checked and written under the row's lock, like
+/// reports. Says whether it changed.
 pub async fn mark_limited(
     db: &PgPool,
     credential: Uuid,
@@ -882,7 +883,8 @@ pub async fn mark_limited(
     .bind(credential)
     .fetch_one(&mut *tx)
     .await?;
-    if current.limited_at(now) {
+    let names_reset = reset.is_some_and(|reset| reset > now);
+    if current.limited_at(now) && (current.resets_at.is_some() || !names_reset) {
         return Ok(false);
     }
     let until = limited_until(reset, now);
@@ -1415,6 +1417,33 @@ mod tests {
         );
     }
 
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_failed_turn_names_the_reset_a_limited_report_without_one_left_out(db: PgPool) {
+        let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
+        let credential = sloppod_db::test_util::credential(&db, "dev", CLAUDE).await;
+        let mut limited = report(now, now + Duration::hours(5));
+        limited.limited = true;
+        limited.windows.clear();
+        store(&db, credential, &limited).await.unwrap();
+        let reset = now + Duration::minutes(5);
+        assert!(
+            mark_limited(&db, credential, Some(reset), now)
+                .await
+                .unwrap()
+        );
+        let quota = for_credential(&db, credential, now).await.unwrap().unwrap();
+        assert_eq!(
+            quota.resets_at.as_deref().and_then(|r| r.parse().ok()),
+            Some(reset)
+        );
+        assert!(!mark_limited(&db, credential, None, now).await.unwrap());
+        let known = now + Duration::hours(2);
+        assert!(
+            !mark_limited(&db, credential, Some(known), now)
+                .await
+                .unwrap()
+        );
+    }
     #[test]
     fn a_failed_turn_without_a_reset_to_come_is_limited_for_a_while() {
         let now = Utc::now();
