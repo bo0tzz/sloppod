@@ -9246,6 +9246,29 @@ test('a run stopped to wrap up starts nothing more and ends 20 minutes on', asyn
   await expect(run).toHaveCount(0);
 });
 
+test("turning off a run's approval hides the paths it leaves out and saves", async ({ page }) => {
+  const name = await workGraph(page, ['Reviewed by hand']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  await page.reload();
+  await page.getByRole('tab', { name: 'Autopilot' }).click();
+  const autopilot = page.getByTestId('autopilot');
+  const approve = autopilot.getByRole('checkbox', { name: "Approve the run's pull requests" });
+  await expect(approve).toBeChecked();
+  await expect(autopilot.getByTestId('autopilot-excluded')).toBeVisible();
+  await approve.click();
+  await expect(autopilot.getByTestId('autopilot-excluded')).toHaveCount(0);
+  await expect(autopilot.getByTestId('autopilot-unsaved')).toBeVisible();
+  await autopilot.getByRole('button', { name: 'Save settings' }).click();
+  await expect(autopilot.getByTestId('autopilot-unsaved')).toHaveCount(0);
+  const saved = (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).settings;
+  expect(saved.auto_approve).toBe(false);
+  // The paths stay as they were, for when it's turned on again.
+  expect(saved.excluded_paths).toEqual(['docs/adr/']);
+  await page.reload();
+  await page.getByRole('tab', { name: 'Autopilot' }).click();
+  await expect(approve).not.toBeChecked();
+});
+
 test('the graph page follows the run as the runtime changes it, and keeps grants set through the API', async ({ page }) => {
   await page.clock.install();
   const name = await workGraph(page, ['Later']);

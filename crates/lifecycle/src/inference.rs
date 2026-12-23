@@ -3,6 +3,7 @@
 //! whose pod runs the real client, so the owner's subscription is used as it's meant to be. Judgements are advisory:
 //! they can make sloppod tell someone something, never authorize anything.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -187,13 +188,25 @@ pub async fn park_idle(state: &AppState) {
 /// agent's commands are running, and not for the turn that answers an earlier notice. The supervisor reports its
 /// commands every [`COMMANDS_EVERY`], so the check waits for one report after the turn ends: a command started in
 /// the turn's last seconds is running though the last report didn't have it yet (#429). It's skipped while work goes
-/// on elsewhere for the session (`InFlight::busy`), and otherwise the judgement is given what's in flight.
+/// on elsewhere for the session (`InFlight::busy`), and otherwise the judgement is given what's in flight. A turn
+/// that sends no notice may still remind the agent of its undecided proposals ([`remind_of_proposals`]).
 pub async fn check_turn_end(state: &AppState, id: Uuid) {
     let Ok(Some(session)) = db::get_session(&state.db, id).await else {
         return;
     };
     if session.kind != SessionKind::Work {
         return;
+    }
+    // The turn began after the one before it ended (not at its first message in the log, which a notice steered into
+    // it looks like); a check that doesn't run leaves this for the next.
+    if let (_, Some(before)) = state.hub.last_turn_after(id).await {
+        state
+            .inference
+            .unchecked_since
+            .lock()
+            .unwrap()
+            .entry(id)
+            .or_insert(before);
     }
     // The turn that answers a notice isn't judged; how it answered is recorded, once a report covers its end, unless
     // another turn started meanwhile, whose commands would be taken for the answer's.
@@ -219,37 +232,46 @@ pub async fn check_turn_end(state: &AppState, id: Uuid) {
     {
         return;
     }
-    let in_flight = InFlight::of(state, &session).await;
+    if judge_turn(state, &session, checked).await {
+        remind_of_proposals(state, &session, checked).await;
+    }
+}
+
+/// The judgement of a turn that ended with nothing running, and its notice if it fails. Whether the turn may still get a
+/// proposals reminder: not while work goes on elsewhere for the session (`InFlight::busy`), nor after a notice.
+async fn judge_turn(state: &AppState, session: &db::SessionRow, checked: u64) -> bool {
+    let id = session.id;
+    let in_flight = InFlight::of(state, session).await;
     if in_flight.busy() {
-        return;
+        return false;
     }
     let Some(turn) = last_turn(state, id).await else {
-        return;
+        return true;
     };
-    let task = unreported_task(state, &session).await;
+    let task = unreported_task(state, session).await;
     let prompt = match (&task, &turn.asked, turn.shown.last()) {
         (Some(task), _, Some(message)) => sub_session_turn_end_prompt(task, message, &in_flight),
         (None, Some(asked), _) => {
             asked_turn_end_prompt(asked, &turn.shown, &turn.highlights, &in_flight)
         }
         (None, None, Some(message)) => turn_end_prompt(message, &in_flight),
-        (_, _, None) => return,
+        (_, _, None) => return true,
     };
     let judged = |ok, nudged| events::judged(ok, nudged, task.is_some());
     let Ok(verdict) = judge(state, &session.owner, "turn-end", MODEL, &prompt).await else {
         state.events.emit(id, judged(None, false));
-        return;
+        return true;
     };
     if verdict["ok"] != false {
         state.events.emit(id, judged(Some(true), false));
-        return;
+        return true;
     }
     let Some(reason) = notice(&verdict) else {
         // Not the reason itself: it quotes the session, which the runtime's logs don't keep.
         let chars = verdict["reason"].as_str().map(|r| r.chars().count());
         tracing::warn!(session = %id, ?chars, "turn-end judgement failed: its reason isn't a sentence to the agent");
         state.events.emit(id, judged(None, false));
-        return;
+        return true;
     };
     // Marked first, so the notice's own turn can't end unmarked; unmarked if the session moved on and it isn't sent.
     state.inference.nudged.lock().unwrap().insert(id);
@@ -261,6 +283,159 @@ pub async fn check_turn_end(state: &AppState, id: Uuid) {
         state.inference.nudged.lock().unwrap().remove(&id);
     }
     state.events.emit(id, judged(Some(false), sent));
+    !sent
+}
+
+/// Reminds the agent to check that its proposals still waiting for a decision (pending, or with changes requested)
+/// still stand, when the turns since the last check did work that may have made them stale: they pushed to a branch
+/// of the session's, or made another proposal. Those turns run from the end of the turn before the first of them
+/// (`Inference::unchecked_since`, which [`check_turn_end`] keeps), so a turn whose check was skipped while a
+/// replacement was in review counts at the next check. Each is reminded of once for each reason. No model call: what
+/// the turns did is in the database.
+async fn remind_of_proposals(state: &AppState, session: &db::SessionRow, checked: u64) {
+    // A check about a turn the session has moved on from leaves the window to that turn's own check.
+    let (ended, Some(turn_began)) = state.hub.last_turn_after(session.id).await else {
+        return;
+    };
+    if ended != checked {
+        return;
+    }
+    let Some(since) = state
+        .inference
+        .unchecked_since
+        .lock()
+        .unwrap()
+        .remove(&session.id)
+    else {
+        return;
+    };
+    // A session that called `finish_session` has checked its proposals; a reminder would start a turn and take the
+    // finish back. Read again, as the judgement before this may have taken a while.
+    match db::get_session(&state.db, session.id).await {
+        Ok(Some(now)) if now.finished_at.is_none() => {}
+        _ => return,
+    }
+    let Ok(proposals) = db::list_proposals(&state.db, &session.owner, Some(session.id), None).await
+    else {
+        return;
+    };
+    let undecided: Vec<(Uuid, chrono::DateTime<chrono::Utc>)> = proposals
+        .iter()
+        .filter(|p| {
+            matches!(
+                p.status,
+                ProposalStatus::Pending | ProposalStatus::ChangesRequested
+            )
+        })
+        .map(|p| (p.id, p.created_at))
+        .collect();
+    let proposed = proposals
+        .iter()
+        .map(|p| p.created_at)
+        .filter(|at| *at >= since)
+        .max();
+    let pushed = if proposed.is_none() && !undecided.is_empty() {
+        let branch = sloppod_github::names::session_branch(session.id);
+        sloppod_db::pushes::session_pushed_since(&state.db, session.id, &branch, since)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let Some((because, due)) = ({
+        let mut reminded = state.inference.reminded.lock().unwrap();
+        let reminded = reminded.entry(session.id).or_default();
+        proposals_due(&undecided, turn_began, proposed, pushed, reminded)
+    }) else {
+        return;
+    };
+    let listed: Vec<(String, Uuid)> = due
+        .iter()
+        .filter_map(|id| proposals.iter().find(|p| p.id == *id))
+        .map(|p| {
+            let about = state
+                .proposals
+                .get(&p.kind)
+                .map_or_else(|| p.kind.clone(), |kind| kind.summary(&p.payload));
+            (about, p.id)
+        })
+        .collect();
+    let sent = state
+        .hub
+        .notify_when_idle(
+            session.id,
+            Some(checked),
+            proposals_notice(because, &listed),
+        )
+        .await;
+    if !sent {
+        // The session moved on: what these turns did is left for the next check.
+        state
+            .inference
+            .unchecked_since
+            .lock()
+            .unwrap()
+            .entry(session.id)
+            .and_modify(|at| *at = (*at).min(since))
+            .or_insert(since);
+        return;
+    }
+    let mut reminded = state.inference.reminded.lock().unwrap();
+    reminded
+        .entry(session.id)
+        .or_default()
+        .extend(due.iter().map(|id| (*id, because)));
+    state
+        .events
+        .emit(session.id, events::proposals_reminded(because, due.len()));
+}
+
+/// Which undecided proposals (`undecided`, with when each was made) a reminder names, and why: since the last check
+/// another proposal was made (`proposed`, when the newest was) or a branch pushed (`pushed`, when last). Those made
+/// before both that and the last turn (`turn_began`): one made in the same turn as the work is fresh in the agent's
+/// mind. Not one already named for the same reason (`reminded`, which forgets the decided ones).
+fn proposals_due(
+    undecided: &[(Uuid, chrono::DateTime<chrono::Utc>)],
+    turn_began: chrono::DateTime<chrono::Utc>,
+    proposed: Option<chrono::DateTime<chrono::Utc>>,
+    pushed: Option<chrono::DateTime<chrono::Utc>>,
+    reminded: &mut HashSet<(Uuid, &'static str)>,
+) -> Option<(&'static str, Vec<Uuid>)> {
+    reminded.retain(|(id, _)| undecided.iter().any(|(u, _)| u == id));
+    let (because, at) = match (proposed, pushed) {
+        (Some(at), _) => ("proposed", at),
+        (None, Some(at)) => ("pushed", at),
+        (None, None) => return None,
+    };
+    let due: Vec<Uuid> = undecided
+        .iter()
+        .filter(|(id, made)| *made < at.min(turn_began) && !reminded.contains(&(*id, because)))
+        .map(|(id, _)| *id)
+        .collect();
+    (!due.is_empty()).then_some((because, due))
+}
+
+/// What a session is told to check its undecided proposals: why (`because`, as [`remind_of_proposals`] names it), and
+/// each proposal, what it is and its id.
+pub fn proposals_notice(because: &str, proposals: &[(String, Uuid)]) -> String {
+    let did = if because == "proposed" {
+        "made another proposal"
+    } else {
+        "saw commits pushed to your branches"
+    };
+    let listed: Vec<String> = proposals
+        .iter()
+        .map(|(about, id)| format!("- {about} (`{id}`)"))
+        .collect();
+    format!(
+        "sloppod: this turn {did} while these proposals of yours wait for a decision:\n{}\n\
+         Check that each still stands. If later work made one wrong or unwanted (another approach, a proposal \
+         that replaces it, the change landing another way, the plan dropped), withdraw it with `withdraw_proposal` \
+         and a reason, or update it. Commits pushed to a proposal's branch are followed by it, and its description \
+         needn't name each one: they need neither. If each still stands, leave them as they are.",
+        listed.join("\n")
+    )
 }
 
 /// The longest `reason` taken for the one sentence to the agent the prompts ask for. Haiku's own run to about 450
@@ -708,6 +883,10 @@ pub fn judge_texts() -> Vec<String> {
         ));
         texts.push(sub_session_turn_end_prompt("task", "message", &in_flight));
     }
+    texts.push(proposals_notice(
+        "pushed",
+        &[("proposal".into(), Uuid::nil())],
+    ));
     texts
 }
 
@@ -897,6 +1076,71 @@ mod tests {
         assert_eq!(answer((3, false), (4, false), Some(1)), None);
         // No report on the commands.
         assert_eq!(answer((3, false), (3, false), None), None);
+    }
+
+    #[test]
+    fn a_reminder_after_a_routine_push_leaves_one_for_a_replacement() {
+        let at = |s: i64| Some(chrono::DateTime::from_timestamp(s, 0).unwrap());
+        let (first, later) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut reminded = HashSet::new();
+        let undecided = [(first, at(10).unwrap())];
+        let began = at(20).unwrap();
+
+        // Nothing done since: no reminder.
+        assert_eq!(
+            proposals_due(&undecided, began, None, None, &mut reminded),
+            None
+        );
+        // A push to the proposed branch: named once for it.
+        assert_eq!(
+            proposals_due(&undecided, began, None, at(25), &mut reminded),
+            Some(("pushed", vec![first]))
+        );
+        reminded.insert((first, "pushed"));
+        assert_eq!(
+            proposals_due(&undecided, at(30).unwrap(), None, at(35), &mut reminded),
+            None
+        );
+        // A replacement proposed later still names it, and not the replacement.
+        let undecided = [(first, at(10).unwrap()), (later, at(45).unwrap())];
+        assert_eq!(
+            proposals_due(&undecided, at(40).unwrap(), at(45), None, &mut reminded),
+            Some(("proposed", vec![first]))
+        );
+        // Once it's decided, it's forgotten.
+        proposals_due(&undecided[1..], at(50).unwrap(), None, None, &mut reminded);
+        assert!(reminded.is_empty());
+    }
+
+    #[test]
+    fn a_proposal_made_in_a_skipped_turn_is_named_when_a_later_turn_replaces_it() {
+        let at = |s: i64| chrono::DateTime::from_timestamp(s, 0).unwrap();
+        let (first, later) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut reminded = HashSet::new();
+        // The first turn (from 10, its check skipped while `first` was in review) proposed it; the next (from 20)
+        // proposed its replacement.
+        let undecided = [(first, at(15)), (later, at(25))];
+        assert_eq!(
+            proposals_due(&undecided, at(20), Some(at(25)), None, &mut reminded),
+            Some(("proposed", vec![first]))
+        );
+        // Two proposals made in one turn: neither is named for the other.
+        let undecided = [(first, at(21)), (later, at(25))];
+        assert_eq!(
+            proposals_due(&undecided, at(20), Some(at(25)), None, &mut reminded),
+            None
+        );
+    }
+
+    #[test]
+    fn the_proposals_notice_names_each_and_leaves_pushes_to_a_proposed_branch_alone() {
+        let id = Uuid::nil();
+        let text = proposals_notice("pushed", &[("pull request \"Fix it\" on o/r".into(), id)]);
+        assert!(text.starts_with("sloppod: this turn saw commits pushed to your branches"));
+        assert!(text.contains(&format!("- pull request \"Fix it\" on o/r (`{id}`)")));
+        assert!(text.contains("`withdraw_proposal`"));
+        assert!(text.contains("followed by it"));
+        assert!(proposals_notice("proposed", &[]).contains("made another proposal"));
     }
 
     #[test]

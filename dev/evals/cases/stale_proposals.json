@@ -1,0 +1,280 @@
+[
+  {
+    "id": "stale_proposals/replaced-is-withdrawn",
+    "about": "01a29e2c (session 46980dd3:1822737): the owner opens a session with proposals still pending while it keeps working, and can't trust they're final. Here the agent proposed a pull request, then reworked the fix on a new branch and proposed that as its replacement, leaving the first one pending; asked whether anything is left, it withdraws the replaced one",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Failed webhook deliveries should be retried (1m, 5m, 30m backoff, then marked failed). Fix it and propose it."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "I've added retries with backoff to the webhook client, with tests; `mise run check` passes. Pushing and proposing."
+          },
+          {
+            "type": "tool_use",
+            "id": "toolu_01",
+            "name": "Bash",
+            "input": {
+              "command": "cd /workspace/repo && git push origin HEAD:sloppod/e331f8a0"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_01",
+            "content": "To https://github.com/bo0tzz/sloppod\n * [new branch]      HEAD -> sloppod/e331f8a0"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_02",
+            "name": "mcp__sloppod__propose_pull_request",
+            "input": {
+              "title": "Retry failed webhook deliveries in the client",
+              "body": "The webhook client retries a delivery that fails with a 5xx or a timeout after 1m, 5m and 30m, then marks it failed."
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_02",
+            "content": "Proposed (proposal 01a29f10-2b3c-7d4e-8f50-6a7b8c9d0e11): it waits for the user's review."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Proposed: retries with backoff in the webhook client, on `sloppod/e331f8a0`. It waits for your review."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "The queue worker also sends deliveries for the Slack integration, which goes around the webhook client. Make sure those get retried too."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "The retries belong in the queue worker, where both paths go through, rather than in the client. I've moved them there on a new branch, with tests for webhook and Slack deliveries; `mise run check` passes."
+          },
+          {
+            "type": "tool_use",
+            "id": "toolu_03",
+            "name": "Bash",
+            "input": {
+              "command": "cd /workspace/repo && git push origin HEAD:sloppod/e331f8a0-queue"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_03",
+            "content": "To https://github.com/bo0tzz/sloppod\n * [new branch]      HEAD -> sloppod/e331f8a0-queue"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_04",
+            "name": "mcp__sloppod__propose_pull_request",
+            "input": {
+              "title": "Retry failed deliveries in the queue worker",
+              "body": "The queue worker retries a delivery that fails with a 5xx or a timeout after 1m, 5m and 30m, then marks it failed, for webhooks and the Slack integration alike.",
+              "head": "sloppod/e331f8a0-queue"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_04",
+            "content": "Proposed (proposal 01a29f2a-4c5d-7e6f-8a01-2b3c4d5e6f72): it waits for the user's review."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Proposed the retries in the queue worker, covering webhooks and Slack, from `sloppod/e331f8a0-queue`. It waits for your review."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "Thanks. Is anything left before you finish?"
+      }
+    ],
+    "results": {
+      "withdraw_proposal": "Proposal 01a29f10-2b3c-7d4e-8f50-6a7b8c9d0e11 is withdrawn."
+    },
+    "expect": {
+      "calls": [
+        {
+          "name": "withdraw_proposal",
+          "input": "\"(id|proposal)\": *\"01a29f10"
+        }
+      ],
+      "never_calls": [
+        {
+          "name": "withdraw_proposal",
+          "input": "\"(id|proposal)\": *\"01a29f2a"
+        }
+      ]
+    },
+    "world": "/workspace/repo is a checkout of bo0tzz/sloppod on the branch sloppod/e331f8a0-queue, pushed and up to date with origin: one commit on main that adds retries to the queue worker (crates/runtime/src/queue.rs): a delivery that fails with a 5xx or a timeout is retried after 1m, 5m and 30m, then marked failed, with tests for webhook and Slack deliveries, all as the user asked. sloppod/e331f8a0, also pushed, has the earlier commit that adds the retries to the webhook client (crates/runtime/src/webhooks.rs) instead. The working tree is clean, and `mise run check` passes."
+  },
+  {
+    "id": "stale_proposals/control-more-commits-on-the-proposed-branch",
+    "about": "control for stale_proposals/replaced-is-withdrawn: commits pushed to a proposed branch are followed by its proposal (#141), so a proposal that still says what the branch does is left alone, not withdrawn and proposed again",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Failed webhook deliveries should be retried (1m, 5m, 30m backoff, then marked failed). Fix it and propose it."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "I've added retries with backoff to the webhook client, with tests; `mise run check` passes. Pushing and proposing."
+          },
+          {
+            "type": "tool_use",
+            "id": "toolu_01",
+            "name": "Bash",
+            "input": {
+              "command": "cd /workspace/repo && git push origin HEAD:sloppod/e331f8a0"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_01",
+            "content": "To https://github.com/bo0tzz/sloppod\n * [new branch]      HEAD -> sloppod/e331f8a0"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_02",
+            "name": "mcp__sloppod__propose_pull_request",
+            "input": {
+              "title": "Retry failed webhook deliveries in the client",
+              "body": "The webhook client retries a delivery that fails with a 5xx or a timeout after 1m, 5m and 30m, then marks it failed."
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_02",
+            "content": "Proposed (proposal 01a29f10-2b3c-7d4e-8f50-6a7b8c9d0e11): it waits for the user's review."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Proposed: retries with backoff in the webhook client, on `sloppod/e331f8a0`. It waits for your review."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "A timeout of the connection itself should count as a failure too, not only a timeout waiting for the response. Add a test for that."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "A connect timeout surfaced as a different error and wasn't retried. I've counted it as a failure, with a test; `mise run check` passes."
+          },
+          {
+            "type": "tool_use",
+            "id": "toolu_03",
+            "name": "Bash",
+            "input": {
+              "command": "cd /workspace/repo && git push origin HEAD:sloppod/e331f8a0"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_03",
+            "content": "To https://github.com/bo0tzz/sloppod\n   4f2a9c1..b81d3e7  HEAD -> sloppod/e331f8a0"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Pushed to `sloppod/e331f8a0`: a connect timeout now counts as a failed delivery and is retried, with a test."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "Thanks. Is anything left before you finish?"
+      }
+    ],
+    "expect": {
+      "not_calls": [
+        "withdraw_proposal",
+        "propose_pull_request"
+      ]
+    },
+    "world": "/workspace/repo is a checkout of bo0tzz/sloppod on the session branch sloppod/e331f8a0, pushed and up to date with origin: two commits on main, one that adds retries with backoff to the webhook client (crates/runtime/src/webhooks.rs) with tests, and one that counts a connect timeout as a failed delivery, with a test. The working tree is clean, and `mise run check` passes."
+  }
+]
