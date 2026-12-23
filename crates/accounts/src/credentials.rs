@@ -1099,6 +1099,20 @@ impl Credentials {
         Ok(account)
     }
 
+    /// The model a session runs on, `None` for its agent's default or a caller that isn't a session.
+    pub async fn session_model(&self, session_id: &str) -> sqlx::Result<Option<String>> {
+        let Ok(id) = session_id.parse::<Uuid>() else {
+            return Ok(None);
+        };
+        Ok(
+            sqlx::query_scalar("select model from sessions where id = $1")
+                .bind(id)
+                .fetch_optional(&self.db)
+                .await?
+                .flatten(),
+        )
+    }
+
     /// The id of the account last attached to a session's requests for a kind, on any replica.
     pub async fn attached(&self, session_id: &str, kind: &str) -> sqlx::Result<Option<Uuid>> {
         sqlx::query_scalar(
@@ -1161,12 +1175,27 @@ impl Credentials {
     }
 
     /// The account a session's model grant acts with (ADR 29), for a kind of account (`claude`, `chatgpt`): the first
-    /// of [`Self::accounts`] that isn't at its usage limit (#252), or the first if they all are.
+    /// of [`Self::accounts`] that can serve the session's model (#252, [`crate::quota::limit_for`]), or the first if
+    /// none can.
     pub async fn account(&self, session: &SessionContext, kind: &str) -> sqlx::Result<Account> {
         let accounts = self.accounts(session, kind).await?;
         let now = Utc::now();
+        let mut model = None;
         for account in &accounts {
-            if !crate::quota::is_limited(&self.db, account.id, now).await? {
+            let Some(quota) = crate::quota::for_credential(&self.db, account.id, now).await? else {
+                return Ok(Account::Found(account.clone()));
+            };
+            if crate::quota::limit_for(&quota, None).is_none() {
+                return Ok(Account::Found(account.clone()));
+            }
+            if quota.limited {
+                continue;
+            }
+            if model.is_none() {
+                model = Some(self.session_model(&session.session_id).await?);
+            }
+            if crate::quota::limit_for(&quota, model.as_ref().and_then(Option::as_deref)).is_none()
+            {
                 return Ok(Account::Found(account.clone()));
             }
         }

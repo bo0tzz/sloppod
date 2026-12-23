@@ -1236,7 +1236,7 @@ export type SpentKey = {
 export type QuotaStatus = 'allowed' | 'warning' | 'rejected';
 
 export type QuotaWindow = {
-  /** `five_hour` and `seven_day` for the session and weekly limits. */
+  /** `five_hour` and `seven_day` for the session and weekly limits; `seven_day_<model>` (`seven_day_overage_included` for Fable) for one model's weekly limit; `overage` for usage credits. */
   window: string;
   utilization: number | null;
   resets_at: string | null;

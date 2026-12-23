@@ -217,3 +217,94 @@ async fn the_owner_gives_a_model_grant_only_their_own_accounts_of_its_kind(db: P
     .unwrap_err();
     assert!(refused.contains("model selector"), "{refused}");
 }
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_spent_window_of_one_model_moves_only_that_models_sessions(db: PgPool) {
+    let credentials = credentials(db.clone()).await;
+    let work = add(&credentials, "dev", claude("Work")).await;
+    let personal = add(&credentials, "dev", claude("Personal")).await;
+    let now = Utc::now();
+    let fable_resets = now + chrono::Duration::days(3);
+    let spent = crate::quota::Observation {
+        banked: None,
+        observed_at: now,
+        limited: false,
+        resets_at: None,
+        windows: [(
+            "seven_day_overage_included".to_owned(),
+            crate::quota::Window {
+                utilization: Some(1.0),
+                resets_at: Some(fable_resets),
+                status: sloppod_protocol::api::QuotaStatus::Rejected,
+            },
+        )]
+        .into(),
+    };
+    crate::quota::store(&db, work.id, &spent).await.unwrap();
+    crate::quota::store(&db, personal.id, &spent).await.unwrap();
+    let session_on = async |model: &str, accounts: &[&CredentialRow]| {
+        let id = sloppod_db::test_util::session(&db, "dev").await;
+        sqlx::query("update sessions set model = $2 where id = $1")
+            .bind(id)
+            .bind(model)
+            .execute(&db)
+            .await
+            .unwrap();
+        let ids: Vec<String> = accounts.iter().map(|a| a.id.to_string()).collect();
+        SessionContext {
+            session_id: id.to_string(),
+            owner: "dev".into(),
+            grants: vec![Grant::new("model", json!({"credentials": ids}))],
+            role: SessionRole::Work,
+        }
+    };
+    let sonnet = session_on("sonnet", &[&work, &personal]).await;
+    let fable = session_on("claude-fable-5-2", &[&work]).await;
+    let chosen = async |session: &SessionContext| match credentials
+        .account(session, CLAUDE)
+        .await
+        .unwrap()
+    {
+        Account::Found(row) => row.name,
+        _ => unreachable!(),
+    };
+    assert_eq!(chosen(&sonnet).await, "Work");
+
+    // A Fable session's turn refused on Fable's allowance waits for it, without keeping the account limited.
+    credentials.attach(&fable, CLAUDE).await.unwrap();
+    let (used, next) =
+        crate::limits::fall_back(&credentials, &db, &Default::default(), &fable, CLAUDE, now)
+            .await
+            .unwrap();
+    assert_eq!(used.map(|r| r.name).as_deref(), Some("Work"));
+    assert!(next.is_none());
+    assert!(!crate::quota::is_limited(&db, work.id, now).await.unwrap());
+    let lasts = crate::limits::lasts(&credentials, &db, CLAUDE, &fable, now).await;
+    let Some(crate::limits::Lasts::Until(until)) = lasts else {
+        panic!("{lasts:?}");
+    };
+    assert_eq!(until.timestamp(), fable_resets.timestamp());
+    assert_eq!(
+        crate::limits::lasts(&credentials, &db, CLAUDE, &sonnet, now).await,
+        Some(crate::limits::Lasts::Not)
+    );
+    assert_eq!(chosen(&sonnet).await, "Work");
+
+    // With Fable's allowance left on Personal, a Fable session moves there.
+    let fresh = crate::quota::Observation {
+        observed_at: now + chrono::Duration::seconds(1),
+        windows: [(
+            "seven_day_overage_included".to_owned(),
+            crate::quota::Window {
+                utilization: Some(0.2),
+                resets_at: Some(fable_resets),
+                status: sloppod_protocol::api::QuotaStatus::Allowed,
+            },
+        )]
+        .into(),
+        ..spent
+    };
+    crate::quota::store(&db, personal.id, &fresh).await.unwrap();
+    let fable_on_both = session_on("fable", &[&work, &personal]).await;
+    assert_eq!(chosen(&fable_on_both).await, "Personal");
+}

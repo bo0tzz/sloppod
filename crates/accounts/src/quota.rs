@@ -257,18 +257,71 @@ pub fn from_claude(info: &Value, observed_at: DateTime<Utc>) -> Option<Observati
             status,
         });
     }
-    let limited = status == QuotaStatus::Rejected;
+    let account_wide_reset = windows
+        .iter()
+        .filter(|(name, w)| window_model(name).is_none() && w.status == QuotaStatus::Rejected)
+        .map(|(_, w)| w.resets_at)
+        .max();
+    let (limited, resets_at) = match info["rateLimitType"].as_str().and_then(window_model) {
+        _ if status != QuotaStatus::Rejected => (false, None),
+        Some(_) => (account_wide_reset.is_some(), account_wide_reset.flatten()),
+        None => (true, epoch(&info["resetsAt"])),
+    };
     Some(Observation {
         banked: None,
         observed_at,
         limited,
-        resets_at: if limited {
-            epoch(&info["resetsAt"])
-        } else {
-            None
-        },
+        resets_at,
         windows,
     })
+}
+
+/// Claude's weekly windows that count one model's use alone, and that model: when one runs out, the model's requests
+/// are refused (Fable's with `model_requires_usage_credits`) while other models' still run, so it doesn't limit the
+/// account.
+const MODEL_WINDOWS: [(&str, &str); 3] = [
+    ("seven_day_opus", "opus"),
+    ("seven_day_sonnet", "sonnet"),
+    ("seven_day_overage_included", "fable"),
+];
+
+/// The model a window counts the use of alone, if it's one of [`MODEL_WINDOWS`].
+pub fn window_model(window: &str) -> Option<&'static str> {
+    MODEL_WINDOWS
+        .iter()
+        .find(|(name, _)| *name == window)
+        .map(|(_, model)| *model)
+}
+
+/// A credential can't serve a session's model now; until when, if known.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limit {
+    pub resets_at: Option<DateTime<Utc>>,
+}
+
+/// Whether a credential, as its quota stands, can't serve `model` now: it's limited, or a window counting that model
+/// alone has run out. A session on the agent's default model (`None`) counts every model's window, since the default
+/// may be any of them.
+pub fn limit_for(quota: &Quota, model: Option<&str>) -> Option<Limit> {
+    let parse = |at: Option<&str>| at.and_then(|at| at.parse().ok());
+    if quota.limited {
+        return Some(Limit {
+            resets_at: parse(quota.resets_at.as_deref()),
+        });
+    }
+    let model = model.map(str::to_ascii_lowercase);
+    quota
+        .windows
+        .iter()
+        .filter(|w| w.status == QuotaStatus::Rejected)
+        .filter(|w| {
+            window_model(&w.window)
+                .is_some_and(|counted| model.as_deref().is_none_or(|m| m.contains(counted)))
+        })
+        .map(|w| Limit {
+            resets_at: parse(w.resets_at.as_deref()),
+        })
+        .max_by_key(|limit| limit.resets_at)
 }
 
 /// A window's name from its length: the session and weekly limits by the names Claude's have.
@@ -849,6 +902,18 @@ pub async fn is_limited(db: &PgPool, credential: Uuid, now: DateTime<Utc>) -> sq
         .is_some_and(|quota| quota.limited))
 }
 
+/// Whether a credential can't serve `model` now, as far as its quota says ([`limit_for`]).
+pub async fn is_limited_for(
+    db: &PgPool,
+    credential: Uuid,
+    model: Option<&str>,
+    now: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    Ok(for_credential(db, credential, now)
+        .await?
+        .is_some_and(|quota| limit_for(&quota, model).is_some()))
+}
+
 /// A turn failed on a credential's usage limit (#252): unless its quota already says it's limited, it's kept as
 /// limited until [`PROBE_AFTER`] from now. That's the runtime's guess, not a report: it doesn't move when the quota
 /// was last reported, so a report that came before the failure but is stored after it still replaces it, with the
@@ -926,6 +991,81 @@ mod tests {
                 resets_at: DateTime::from_timestamp(1_793_620_000, 0),
                 status: QuotaStatus::Warning,
             }
+        );
+    }
+
+    #[test]
+    fn a_spent_window_of_one_model_does_not_limit_the_account() {
+        let fable = |five_hour: &str| {
+            json!({
+                "status": "rejected",
+                "resetsAt": 1_793_620_000,
+                "rateLimitType": "seven_day_overage_included",
+                "utilization": 1.0,
+                "unifiedWindows": {
+                    "five_hour": {"utilization": 0.3, "resetsAt": 1_793_190_000, "status": five_hour},
+                    "seven_day": {"utilization": 0.7, "resetsAt": 1_793_620_000, "status": "allowed"},
+                    "seven_day_overage_included": {"utilization": 1.0, "resetsAt": 1_793_620_000, "status": "rejected"},
+                },
+            })
+        };
+        let observation = from_claude(&fable("allowed"), Utc::now()).unwrap();
+        assert!(!observation.limited);
+        assert_eq!(observation.resets_at, None);
+        assert_eq!(
+            observation.windows["seven_day_overage_included"].status,
+            QuotaStatus::Rejected
+        );
+        // Unless a window of the whole account ran out too: then it's limited until that one resets.
+        let observation = from_claude(&fable("rejected"), Utc::now()).unwrap();
+        assert!(observation.limited);
+        assert_eq!(
+            observation.resets_at,
+            DateTime::from_timestamp(1_793_190_000, 0)
+        );
+    }
+
+    #[test]
+    fn a_model_is_refused_by_its_own_window_and_the_default_by_any() {
+        let window = |name: &str, status| QuotaWindow {
+            window: name.into(),
+            utilization: Some(1.0),
+            resets_at: Some("2026-12-30T10:00:00Z".into()),
+            status,
+            started_at: None,
+            projected: None,
+            runs_out_at: None,
+        };
+        let mut quota = Quota {
+            credential_id: Uuid::nil(),
+            kind: CLAUDE.into(),
+            name: "work".into(),
+            limited: false,
+            resets_at: None,
+            windows: vec![
+                window("seven_day", QuotaStatus::Allowed),
+                window("seven_day_overage_included", QuotaStatus::Rejected),
+            ],
+            observed_at: "2026-12-23T10:00:00Z".into(),
+            banked_resets: None,
+        };
+        let fable_reset = Some(Limit {
+            resets_at: Some(at("2026-12-30T10:00:00Z")),
+        });
+        assert_eq!(limit_for(&quota, Some("claude-fable-5-2")), fable_reset);
+        assert_eq!(limit_for(&quota, Some("fable")), fable_reset);
+        assert_eq!(limit_for(&quota, None), fable_reset);
+        assert_eq!(limit_for(&quota, Some("sonnet")), None);
+        assert_eq!(limit_for(&quota, Some("claude-opus-5-5")), None);
+        quota.windows[1].status = QuotaStatus::Warning;
+        assert_eq!(limit_for(&quota, None), None);
+        quota.limited = true;
+        quota.resets_at = Some("2026-12-23T15:00:00Z".into());
+        assert_eq!(
+            limit_for(&quota, Some("sonnet")),
+            Some(Limit {
+                resets_at: Some(at("2026-12-23T15:00:00Z"))
+            })
         );
     }
 
