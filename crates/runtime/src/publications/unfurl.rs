@@ -229,7 +229,7 @@ fn decode(value: &str) -> Option<String> {
             continue;
         };
         let entity = &rest[1..end];
-        let decoded = match entity {
+        let c = match entity {
             "amp" => Some('&'),
             "quot" => Some('"'),
             "apos" => Some('\''),
@@ -241,14 +241,9 @@ fn decode(value: &str) -> Option<String> {
                 .and_then(|h| u32::from_str_radix(h, 16).ok())
                 .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
                 .and_then(char::from_u32),
-        };
-        match decoded {
-            Some(c) => {
-                out.push(c);
-                rest = &rest[end + 1..];
-            }
-            None => return None,
-        }
+        }?;
+        out.push(c);
+        rest = &rest[end + 1..];
     }
     out.push_str(rest);
     Some(out)
