@@ -11,7 +11,7 @@ use sloppod_db::db;
 use sloppod_lifecycle::{endpoint, lifecycle, starting, telemetry};
 use sloppod_observe::{events, traces};
 use sloppod_proposals::proposals;
-use sloppod_provisions::{definitions, quota};
+use sloppod_provisions::{definitions, limits, quota};
 use sloppod_session::session;
 use sloppod_state::{AppState, users};
 use sloppod_work as work;

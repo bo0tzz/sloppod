@@ -6909,6 +6909,35 @@ impl Hub {
         self.resume_at(id, until);
     }
 
+    /// Has a session whose turn ended at its usage limit unnoticed wait for it until `until`, as if the turn had failed
+    /// on it: e.g. one its autopilot run would otherwise park as idle with nothing to wake it (ADR 32). One already
+    /// waiting or working a limit out, in a turn, or stopped is left alone.
+    pub async fn wait_for_limit(self: &Arc<Self>, id: Uuid, until: DateTime<Utc>) {
+        match self
+            .forward(id, || crate::handle::Call::WaitForLimit { until })
+            .await
+        {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "starting a wait for a usage limit at the session's owner");
+                return;
+            }
+        }
+        {
+            let live = self.live(id);
+            let mut state = live.state.lock().await;
+            if state.held_for_limit() || state.turn_running || state.stopped {
+                return;
+            }
+            state.limit_notice = None;
+            state.limited_until = Some(until);
+            self.save_limit(id, Some(until)).await;
+        }
+        tracing::info!(session = %id, %until, "the session ended at its usage limit unnoticed; it carries on then");
+        self.resume_at(id, until);
+    }
+
     /// Drops a session's wait for its usage limit, so the reset doesn't carry it on: e.g. one held after its autopilot
     /// run (ADR 32). What was queued stays queued for its next wake.
     pub async fn drop_limit(self: &Arc<Self>, id: Uuid) {

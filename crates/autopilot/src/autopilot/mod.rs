@@ -30,7 +30,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::credentials::{CredentialRow, ENDPOINT};
-use crate::{AppState, db, lifecycle};
+use crate::{AppState, db, lifecycle, limits};
 use sloppod_base::locks::{Held, LOCKS, Locks};
 pub use sloppod_db::autopilot::RunStart;
 #[cfg(test)]
@@ -1373,6 +1373,21 @@ async fn park_idle(state: &AppState, run: &Run) {
         let Ok(Some(session)) = db::get_session(&state.db, id).await else {
             continue;
         };
+        // Parked as idle, a session whose turn ended at its usage limit unnoticed would never wake to finish its item.
+        match limits::missed(state, &session).await {
+            Ok(Some(until)) => {
+                tracing::info!(session = %id, run = %run.id, %until, "an idle autopilot session ended at its usage limit");
+                state.hub.wait_for_limit(id, until).await;
+                if until <= Utc::now() {
+                    continue;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "not parking an idle autopilot session whose transcript can't be read");
+                continue;
+            }
+        }
         match lifecycle::park_quiet(state, &session, "autopilot_idle").await {
             Ok(true) => {
                 tracing::info!(session = %id, run = %run.id, "parked an idle autopilot session")

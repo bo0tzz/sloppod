@@ -1550,6 +1550,7 @@ Without the query API, or while it fails, it starts and wakes nothing.
 
 **Slots and parking.**
 A run's session that has been idle for 5 minutes, with nothing queued and none of its commands running, is parked, whatever it waits for, and gives up its slot.
+One whose transcript ends in Claude Code's usage-limit message though it isn't waiting for its limit (one the runtime missed) is first given the wait it would have had: until just after its accounts' earliest reset, or at once if one of them isn't limited any more, so the reset wakes it to carry on rather than leaving it parked with its item unfinished.
 Parked under a run, during it or held after it, its work-graph link stays `open`, so its item stays claimed.
 Its pull requests landing settles it (`settled_at`), parked as it is, which finishes its link and lets it go from the run.
 
