@@ -385,10 +385,10 @@ async fn main() -> anyhow::Result<()> {
         })
     }));
     let limited = state.clone();
-    state.hub.set_limit_hit(Arc::new(move |id| {
+    state.hub.set_limit_hit(Arc::new(move |id, reset| {
         let state = limited.clone();
         Box::pin(async move {
-            let next = limits::hit(&state, id).await;
+            let next = limits::hit(&state, id, reset).await;
             if let limits::Next::Wait(reset) = next
                 && let Err(e) = autopilot::digest::limited(&state.db, id, limits::wait_until(reset, chrono::Utc::now())).await
             {
