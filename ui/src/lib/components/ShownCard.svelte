@@ -192,9 +192,15 @@
     return false;
   }
 
-  async function copyLink() {
+  /** The link once `stillLive` says it may be copied, else a rejection, which copies nothing. */
+  const checked = (shown: Publication, link: string) =>
+    stillLive(shown).then((live) => (live ? link : Promise.reject(new Error('its link ended'))));
+
+  function copyLink() {
     const shown = publication;
-    if (shown?.url && (await stillLive(shown))) void linkCopier.copy(publicLink(shown));
+    if (!shown?.url) return;
+    // The write starts in the click, with the link to come, for browsers that count that strictly.
+    linkCopier.copy(checked(shown, publicLink(shown))).catch(() => undefined);
   }
 
   function openImage() {
@@ -325,7 +331,7 @@
       {/if}
     </div>
     {#if justPublished && justPublished.id === publication?.id}
-      <PublishedLink link={justPublished.link} copied={justPublished.copied} check={() => (publication ? stillLive(publication) : Promise.resolve(false))} />
+      <PublishedLink link={justPublished.link} copied={justPublished.copied} check={(link) => (publication ? checked(publication, link) : Promise.reject(new Error('its link ended')))} />
     {/if}
     {#if publishError}
       <p class="text-danger text-sm" data-testid="shown-publish-error">{publishError}</p>

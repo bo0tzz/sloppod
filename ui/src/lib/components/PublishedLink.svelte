@@ -5,13 +5,13 @@
 
   /**
    * What publishing just made: its public link, and whether it went to the clipboard by itself. A refused copy says so
-   * and offers a button, which the browser lets write since it's a click of its own. `check`, when given, says first
-   * whether the link may still be copied.
+   * and offers a button, which the browser lets write since it's a click of its own. `check`, when given, resolves to
+   * the link once it may still be copied, or rejects, which copies nothing; the write starts in the click either way.
    */
-  let { link, copied, check }: { link: string; copied: CopyState; check?: () => Promise<boolean> } = $props();
+  let { link, copied, check }: { link: string; copied: CopyState; check?: (link: string) => Promise<string> } = $props();
 
-  async function copy() {
-    if (!check || (await check())) void button.copy(link);
+  function copy() {
+    button.copy(check ? check(link) : link).catch(() => undefined);
   }
   // A copy by hand stays said, rather than going back to the refusal it mended.
   const button = new Copier(null);
