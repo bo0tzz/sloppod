@@ -122,5 +122,18 @@ jobs:
           fi
           echo "$GITHUB_TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
           helm package charts/sloppod --version "$version" --app-version "$app_version" -d dist
-          helm push "dist/sloppod-${version}.tgz" oci://ghcr.io/bo0tzz/charts
+          # GHCR can answer helm push's tag step with a 404 for the manifest it has just accepted (a read-after-write
+          # race, seen since 2026-12-21). The upload is there by then, so a retry only has to tag it. Other errors fail at once.
+          for attempt in 1 2 3 4; do
+            if out=$(helm push "dist/sloppod-${version}.tgz" oci://ghcr.io/bo0tzz/charts 2>&1); then
+              echo "$out"
+              break
+            fi
+            echo "$out" >&2
+            if [ "$attempt" = 4 ] || ! grep -q 'failed to perform "Tag" on destination: .*: not found' <<< "$out"; then
+              exit 1
+            fi
+            echo "GHCR didn't find the manifest it was just pushed; trying again in $((attempt * 5))s" >&2
+            sleep $((attempt * 5))
+          done
           echo "Published chart sloppod ${version} (images ${app_version})" >> "$GITHUB_STEP_SUMMARY"
