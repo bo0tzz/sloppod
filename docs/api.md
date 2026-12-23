@@ -1152,13 +1152,16 @@ And the runtime sweeps each graph's repositories (those its items link issues or
 Pull requests, and issues with a label the deployment skips (`work.skipLabels`, `docs/deploy.md`), are left alone, as is an issue an approved `propose_issues` is still placing; a repository two of the owner's graphs cover files into the first.
 The list of graphs gives each one's `inbox_id` and `inbox_waiting` (how many of its parts are open or active) once it has an Inbox that isn't dropped; the home page shows the count.
 The owner can also set a link's `status` here.
+Deleting a graph can't be undone, and is refused while an autopilot run goes on it: stopping the run first decides what becomes of its sessions.
+A run that has stopped goes with the graph, and the sessions it still held are let go.
+Sessions keep their `work` grants of a deleted graph, but their work tools answer that the graph is gone.
 
 ```
 GET    /api/v1/work/graphs                     -> WorkGraph[]
 POST   /api/v1/work/graphs                     -> WorkGraph (201)  body: {name}; 409 if you have one by that name
 GET    /api/v1/work/graphs/{id}                -> WorkGraph & {items: WorkItem[]}   items by rank
-PATCH  /api/v1/work/graphs/{id}                -> WorkGraph        body: {name}
-DELETE /api/v1/work/graphs/{id}                -> 204              with its items and history
+PATCH  /api/v1/work/graphs/{id}                -> WorkGraph        body: {name}; 409 if you have another by that name
+DELETE /api/v1/work/graphs/{id}                -> 204              with its items, links, history and autopilot; 409 while an autopilot run goes on it
 GET    /api/v1/work/graphs/{id}/frontier       -> WorkItem[]       what's ready to start, in order (below)
 GET    /api/v1/work/graphs/{id}/costs          -> WorkCosts        what its items cost and are likely to cost (Costs, below)
 GET    /api/v1/work/graphs/{id}/history        -> WorkEvent[]      oldest first
