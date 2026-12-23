@@ -118,6 +118,10 @@ pub enum Call {
     },
     /// [`Hub::drop_limit`].
     DropLimit,
+    /// [`Hub::wait_for_limit`].
+    WaitForLimit {
+        until: chrono::DateTime<chrono::Utc>,
+    },
 }
 
 fn judgement() -> bool {
@@ -682,6 +686,10 @@ impl Hub {
                 }
                 Call::DropLimit => {
                     self.drop_limit(id).await;
+                    Value::Null
+                }
+                Call::WaitForLimit { until } => {
+                    self.wait_for_limit(id, until).await;
                     Value::Null
                 }
                 Call::Stop => {

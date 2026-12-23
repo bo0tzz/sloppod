@@ -168,6 +168,33 @@ async fn wait_for(
     }
 }
 
+/// When a session whose last turn ended at its usage limit, though it isn't waiting for it, is to carry on: its
+/// transcript ends in the agent's limit message ([`sloppod_db::history::ends_at_limit`]), which the hub missed, so nothing
+/// would wake it. Now if one of its accounts isn't limited any more, else after the earliest reset of theirs. `None`
+/// for a session that didn't end there, is waiting already, or is on an endpoint's model, whose limits aren't its
+/// owner's accounts' (#461). An error when its transcript can't be read.
+pub async fn missed(
+    state: &AppState,
+    session: &db::SessionRow,
+) -> sqlx::Result<Option<DateTime<Utc>>> {
+    if session.limited_until.is_some()
+        || crate::endpoint::EndpointModel::parse(session.model.as_deref().unwrap_or_default())
+            .is_some()
+        || !sloppod_db::history::ends_at_limit(&state.db, session.id).await?
+    {
+        return Ok(None);
+    }
+    let now = Utc::now();
+    let Some((kind, context)) = of_session(state, session.id).await else {
+        return Ok(Some(wait_until(None, now)));
+    };
+    Ok(Some(
+        wait_for(state, &kind, &context, now)
+            .await
+            .unwrap_or_else(|| wait_until(None, now)),
+    ))
+}
+
 /// The notice a session that moved to another account carries on with.
 fn fallback_notice(kind: &str, from: &CredentialRow, to: &CredentialRow) -> String {
     format!(
