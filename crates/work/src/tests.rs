@@ -87,12 +87,49 @@ async fn graphs_are_their_owners_own(db: PgPool) {
         .await,
         Err(WorkError::NotFound)
     ));
-    assert!(!delete_graph(&db, "eve", graph.id).await.unwrap());
+    assert!(matches!(
+        delete_graph(&db, "eve", graph.id).await,
+        Err(WorkError::NotFound)
+    ));
 
     let renamed = rename_graph(&db, DEV, graph.id, "work").await.unwrap();
     assert_eq!(renamed.name, "work");
-    assert!(delete_graph(&db, "dev", graph.id).await.unwrap());
+    delete_graph(&db, "dev", graph.id).await.unwrap();
     assert!(super::item(&db, "dev", item.id).await.unwrap().is_none());
+}
+
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn a_graph_is_not_deleted_under_a_running_autopilot(db: PgPool) {
+    let graph = create_graph(&db, "dev", "g").await.unwrap().id;
+    let run = Uuid::now_v7();
+    sqlx::query(
+        "insert into autopilot_runs (id, graph_id, owner, account, ends_at) \
+         values ($1, $2, 'dev', $3, now() + interval '1 hour')",
+    )
+    .bind(run)
+    .bind(graph)
+    .bind(Uuid::now_v7())
+    .execute(&db)
+    .await
+    .unwrap();
+    let Err(WorkError::Conflict(message)) = delete_graph(&db, "dev", graph).await else {
+        panic!("deleted under a running autopilot");
+    };
+    assert!(message.contains("stop it"), "{message}");
+    assert!(super::graph(&db, "dev", graph).await.unwrap().is_some());
+
+    // A run that has stopped goes with the graph.
+    sqlx::query("update autopilot_runs set stopped_at = now() where id = $1")
+        .bind(run)
+        .execute(&db)
+        .await
+        .unwrap();
+    delete_graph(&db, "dev", graph).await.unwrap();
+    let left: i64 = sqlx::query_scalar("select count(*) from autopilot_runs")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
 }
 
 #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]

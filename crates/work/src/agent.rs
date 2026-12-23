@@ -140,6 +140,9 @@ pub(crate) fn uuid_arg(arguments: &Value, key: &str) -> std::result::Result<Uuid
         .ok_or_else(|| format!("give `{key}`, an id"))
 }
 
+/// What a session's tools answer once the owner has deleted the graph its grant names.
+pub(crate) const GONE: &str = "that work graph is gone: its owner deleted it";
+
 pub(crate) fn work_error(e: WorkError) -> String {
     match e {
         WorkError::NotFound => "no such item or link in this graph".into(),
@@ -290,6 +293,10 @@ pub async fn call(
     if level < Level::Track {
         return Err("this session's work grant of that graph is read only".into());
     }
+    super::graph(db, owner, graph)
+        .await
+        .map_err(failure_message)?
+        .ok_or(GONE)?;
     let actor = Actor {
         user: owner,
         session: session.session_id.parse().ok(),
@@ -483,7 +490,7 @@ pub async fn add_unattended(
     let name = super::graph(db, owner, graph)
         .await
         .map_err(failure_message)?
-        .ok_or("that graph is gone")?
+        .ok_or(GONE)?
         .name;
     let actor = Actor {
         user: owner,
@@ -571,14 +578,14 @@ async fn list(
     let all = super::graph_items(db, owner, graph)
         .await
         .map_err(failure_message)?
-        .ok_or("that graph is gone")?;
+        .ok_or(GONE)?;
     let window = sloppod_base::paging::Window::of(arguments, LIST_PAGE, LIST_MAX);
     match arguments["view"].as_str().unwrap_or("graph") {
         "frontier" => {
             let ready = super::frontier(db, owner, graph)
                 .await
                 .map_err(failure_message)?
-                .ok_or("that graph is gone")?;
+                .ok_or(GONE)?;
             Ok(window.page(&text::frontier(&ready, &all), "Nothing is ready to start."))
         }
         "item" => {
@@ -913,7 +920,7 @@ impl ProposalKind for WorkPlan {
         let name = super::graph(&self.db, &session.owner, graph)
             .await
             .map_err(|e| Error::new(e.to_string()))?
-            .ok_or_else(|| Error::new("that graph is gone"))?
+            .ok_or_else(|| Error::new(GONE))?
             .name;
         let asked = arguments["changes"].as_array().cloned().unwrap_or_default();
         if asked.is_empty() {
@@ -1803,5 +1810,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(parts, 2);
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_grant_of_a_deleted_graph_says_so(db: PgPool) {
+        let graph = super::super::create_graph(&db, "dev", "g")
+            .await
+            .unwrap()
+            .id;
+        let tracker = granted_at(&db, graph, "track").await;
+        let item = update(&db, &tracker, json!({"action": "add_item", "title": "fix"}))
+            .await
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        super::super::delete_graph(&db, "dev", graph).await.unwrap();
+
+        for view in ["graph", "frontier", "item"] {
+            let answer = call(&db, &tracker, LIST, &json!({"view": view, "item": item})).await;
+            assert_eq!(answer.unwrap_err(), GONE, "{view}");
+        }
+        for arguments in [
+            json!({"action": "add_item", "title": "more"}),
+            json!({"action": "set_state", "item": item, "state": "done"}),
+        ] {
+            assert_eq!(update(&db, &tracker, arguments).await.unwrap_err(), GONE);
+        }
     }
 }

@@ -293,12 +293,24 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
         if (method === 'GET') return [200, { ...graph, items: graphItems(id).sort((a, b) => a.rank - b.rank).map(view) }];
         if (method === 'PATCH') {
           const name = String((await readBody(req)).name ?? '').trim();
-          if (!name) throw [400, "a graph's name is 1 to 100 characters"];
+          if (!name || name.length > 100) throw [400, "a graph's name is 1 to 100 characters"];
+          if (workGraphs.some((g) => g.id !== id && g.name === name)) throw [409, `you have a graph called ${name} already`];
           record(id, null, actor, 'rename', { name: graph.name }, { name });
           graph.name = name;
           return [200, graph];
         }
         if (method === 'DELETE') {
+          if (autopilotRuns.some((r) => r.graph_id === id && !r.stopped_at)) {
+            throw [409, 'an autopilot run is going on this graph: stop it before deleting the graph'];
+          }
+          // Its items, edges, links, history and autopilot go with it, as the database's cascades take them.
+          const gone = new Set(graphItems(id).map((item) => item.id));
+          for (const item of gone) items.delete(item);
+          edges = edges.filter(([from, to]) => !gone.has(from) && !gone.has(to));
+          for (const [linkId, link] of links) if (gone.has(link.item_id)) links.delete(linkId);
+          events.splice(0, events.length, ...events.filter((e) => e.graph_id !== id));
+          autopilotRuns.splice(0, autopilotRuns.length, ...autopilotRuns.filter((r) => r.graph_id !== id));
+          autopilotSettings.delete(id);
           workGraphs.splice(workGraphs.indexOf(graph), 1);
           return [204];
         }

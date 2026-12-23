@@ -7968,6 +7968,50 @@ test('the home page says how many swept issues wait in a graph’s Inbox, and op
   await expect(page.getByTestId('work-item-detail')).toContainText('Flaky test');
 });
 
+test('a work graph is renamed from its page, and a name taken already is refused', async ({ page }) => {
+  const taken = await workGraph(page, []);
+  const name = await workGraph(page, ['Design']);
+  await page.getByRole('button', { name: 'Rename graph' }).click();
+  const dialog = page.getByTestId('rename-work-graph');
+  const field = dialog.getByRole('textbox', { name: 'Name' });
+  await expect(field).toHaveValue(name);
+  await field.fill(taken);
+  await page.getByRole('button', { name: 'Rename', exact: true }).click();
+  await expect(dialog.getByRole('alert')).toContainText(`you have a graph called ${taken} already`);
+  await expect(page.getByTestId('session-title')).toHaveText(name);
+
+  await field.fill(`${name}-renamed`);
+  await page.getByRole('button', { name: 'Rename', exact: true }).click();
+  await expect(page.getByRole('dialog')).toBeHidden();
+  await expect(page.getByTestId('session-title')).toHaveText(`${name}-renamed`);
+  await page.goto('/work');
+  await expect(page.getByTestId('work-graphs').getByRole('link', { name: `${name}-renamed` })).toBeVisible();
+});
+
+test('a work graph is deleted from its page once its name is typed', async ({ page }) => {
+  const name = await workGraph(page, ['Design', 'Build']);
+  await page.getByRole('button', { name: 'Delete graph' }).click();
+  const dialog = page.getByTestId('delete-work-graph');
+  await expect(dialog).toContainText(`This deletes ${name} with its 2 items`);
+  const remove = page.getByRole('button', { name: 'Delete', exact: true });
+  await expect(remove).toBeDisabled();
+  const field = dialog.getByRole('textbox', { name: "Type the graph's name to confirm" });
+  await field.fill(`${name}x`);
+  await expect(remove).toBeDisabled();
+
+  // Cancelling keeps it.
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  await expect(page.getByRole('dialog')).toBeHidden();
+  await expect(page.getByTestId('work-tree').getByRole('button', { name: 'Design', exact: true })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Delete graph' }).click();
+  await field.fill(name);
+  await remove.click();
+  await expect(page).toHaveURL(/\/work$/);
+  await expect(page.getByTestId('work-graphs')).toBeVisible();
+  await expect(page.getByTestId('work-graphs').getByRole('link', { name, exact: true })).toHaveCount(0);
+});
+
 test('work graphs are a click away in the sidebar', async ({ page }) => {
   await page.goto('/settings');
   await page.getByTestId('sidebar').getByRole('link', { name: 'Work', exact: true }).click();

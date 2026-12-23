@@ -1,11 +1,14 @@
 <script lang="ts">
-  import { Alert, Button, Checkbox, Field, Heading, Input, LoadingSpinner, Select, Text } from '@immich/ui';
+  import { Alert, Button, Checkbox, Field, Heading, IconButton, Input, LoadingSpinner, modalManager, Select, Text } from '@immich/ui';
+  import { mdiDeleteOutline, mdiPencilOutline } from '@mdi/js';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import { api, type AutopilotRun, type WorkCosts, type WorkGraph, type WorkItem } from '#lib/api.ts';
   import { clockTime } from '#lib/format.ts';
   import AutopilotSection from '#lib/components/AutopilotSection.svelte';
   import ChatHeader from '#lib/components/ChatHeader.svelte';
+  import DeleteWorkGraphModal from '#lib/components/DeleteWorkGraphModal.svelte';
+  import RenameWorkGraphModal from '#lib/components/RenameWorkGraphModal.svelte';
   import WorkItemModal from '#lib/components/WorkItemModal.svelte';
   import WorkItemRow from '#lib/components/WorkItemRow.svelte';
   import { readStored, writeStored } from '#lib/storage.ts';
@@ -126,6 +129,17 @@
     void act(() => api.moveWorkItem(moving.id, { after: at === 0 ? null : without[at - 1].id }));
   }
 
+  async function rename() {
+    if (!graph) return;
+    const renamed = await modalManager.show(RenameWorkGraphModal, { graph });
+    if (renamed && graph) graph = { ...graph, name: renamed.name };
+  }
+
+  async function remove() {
+    if (!graph) return;
+    if (await modalManager.show(DeleteWorkGraphModal, { graph, items: graph.items.length })) await goto('/work');
+  }
+
   const views = [
     { id: 'items', label: 'Items', href: '?' },
     { id: 'autopilot', label: 'Autopilot', href: '?view=autopilot' },
@@ -137,7 +151,14 @@
 </svelte:head>
 
 <div class="flex h-full min-h-0 flex-col">
-  <ChatHeader title={graph?.name ?? 'Work graph'} subtitle="Work graph" mono={false} />
+  <ChatHeader title={graph?.name ?? 'Work graph'} subtitle="Work graph" mono={false}>
+    {#snippet actions()}
+      {#if graph}
+        <IconButton icon={mdiPencilOutline} aria-label="Rename graph" variant="ghost" shape="round" color="secondary" onclick={() => void rename()} />
+        <IconButton icon={mdiDeleteOutline} aria-label="Delete graph" variant="ghost" shape="round" color="danger" onclick={() => void remove()} />
+      {/if}
+    {/snippet}
+  </ChatHeader>
   <div class="min-h-0 grow overflow-y-auto">
     <div class="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 py-4">
       <div class="flex gap-1 border-b border-light-200" role="tablist" aria-label="Graph views">
