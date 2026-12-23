@@ -60,14 +60,14 @@ FROM runtime-headless AS runtime
 COPY --from=ui /ui/build /usr/share/sloppod/ui
 
 FROM debian:trixie-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747 AS memini
-ARG MEMINI_VERSION=v0.7.42
+ARG MEMINI_VERSION=v0.7.47
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git \
     && git clone --depth 1 --branch ${MEMINI_VERSION} https://github.com/eleboucher/memini /memini
 
 FROM node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS session
 ARG MISE_VERSION=2026.12.4
 ARG MISE_SHA256=afd33f0ecd6682a1760541af388d3b3edb005b7b225193af87221cba0bc45128
-ARG ADAPTER_VERSION=0.115.1
+ARG ADAPTER_VERSION=0.118.1
 ARG CODEX_ADAPTER_VERSION=2.13.0
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl git gh jq less procps ripgrep tini unzip xz-utils zstd \

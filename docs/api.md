@@ -2117,7 +2117,7 @@ An image in a tool's output (the agent's own Read tool reading a screenshot, say
 ### Published files
 
 A shown file can be published at a public link, for people with no sloppod login ([ADR 34](adr/0034-reaching-what-a-session-serves.md), its 2026-12-21 notes).
-Each publication is the owner's decision on exactly the bytes that go out.
+Each publication is the owner's decision on exactly the bytes that go out: the approved snapshot is served as it is, except that an HTML page's relative preview URLs are made absolute under its link (below).
 
 The agent proposes one with `propose_publish {shown}`, the shown id of a file it showed, or shows and proposes at once with `show_user {path, publish: true}` (a port can't be published).
 `propose_publish {shown, site: true}` publishes a small site (ADR 34, its 2026-12-22 note): the shown file, its entry page, together with every regular file under its directory, recursively, without following symlinks and leaving out anything whose name starts with `.`.
@@ -2184,6 +2184,10 @@ A site's files carry `default-src 'none'; img-src <link> data:; style-src <link>
 On a publish host of its own, a site's files carry `default-src 'none'; script-src 'unsafe-inline'; img-src <link> data:; style-src <link> 'unsafe-inline'; font-src <link>; media-src <link>; webrtc 'block'; sandbox allow-scripts`: inline scripts only, as for a single page.
 A request whose `Host` isn't a plain host name or address gets the single file's policy instead.
 A site's fonts go as `font/woff2`, `font/woff`, `font/ttf` or `font/otf`, with `Access-Control-Allow-Origin: *`: the sandboxed page's origin is opaque, and fonts load in CORS mode.
+An HTML file is served with the relative URLs of its head's `<meta>` tags whose `property` or `name` is `og:image`, `og:image:url`, `og:image:secure_url`, `og:url`, `twitter:image` or `twitter:image:src` made absolute, so a link preview (Slack, Discord and the like) finds the page's preview image in its own publication (ADR 34, its 2026-12-22 note on previews).
+Each is resolved against the URL the page was requested at, `<base>/public/<token>/<path>`, as a browser would resolve it there: `<base>` is `SLOPPOD_PUBLISH_URL`, else `SLOPPOD_PUBLIC_URL`, else the request's own scheme (`X-Forwarded-Proto`, else `http`) and `Host`.
+The resolved value replaces the `content` attribute's, double-quoted, when it's under the publication's link, `<base>/public/<token>/`; one that resolves elsewhere (`/preview.png`, from the host's root), an absolute value (`https:`, `data:`), a tag after the head (from `<body` or `</head>` on), in a comment or inside a script, style, title or textarea, and anything else in the page stay as they are.
+The snapshot keeps the bytes as approved: only the response differs.
 The snapshot route carries `CSP`, the single file's policy, whatever the snapshot is, with `Cache-Control: no-store`.
 `/files/{*path}` under it serves any of the snapshot's files (the entry page by its name) as `application/octet-stream` with `attachment`, under the same policy.
 With previews on, a site's files are reviewed on the session's files host instead (Shown files above), at `/published/<snapshot id>/<path>`, for the owner and the session the snapshot is of, with `default-src 'none'; img-src <snapshot> data:; style-src <snapshot> 'unsafe-inline'; font-src <snapshot>; media-src <snapshot>; form-action 'none'; base-uri 'none'; frame-ancestors <the UI's origin>`, where `<snapshot>` is `http://<the files host>/published/<snapshot id>/`, and `Cache-Control: no-store`; anything else there is the files host's plain `404`.

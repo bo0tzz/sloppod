@@ -196,10 +196,8 @@ async fn main() -> anyhow::Result<()> {
             credentials.clone(),
             config.publish_quota,
         )
-        .with_notices(
-            publications::base(&config),
-            Arc::new(publications::HubNotices(hub.clone())),
-        ),
+        .with_links(publications::base(&config))
+        .with_notices(Arc::new(publications::HubNotices(hub.clone()))),
     )));
 
     let mut agents = adapter::Agents::default();
