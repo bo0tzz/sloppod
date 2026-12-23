@@ -14,11 +14,16 @@
   let loadError = $state<string | null>(null);
   let actionError = $state<string | null>(null);
   const copier = new Copier();
+  const OPENED_SHOWN = 10;
 
   const sessionTitle = (id: string) => sessions.list.find((session) => session.id === id)?.title || 'a session';
   const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
-  const live = $derived(publications?.filter((p) => isLive(p, clock.now)) ?? []);
-  const ended = $derived(publications?.filter((p) => !isLive(p, clock.now)) ?? []);
+  /** A file opened in an app from its card is published at a link of its own, which isn't a share: listed apart. */
+  const links = $derived(publications?.filter((p) => !p.handler) ?? []);
+  const live = $derived(links.filter((p) => isLive(p, clock.now)));
+  const ended = $derived(links.filter((p) => !isLive(p, clock.now)));
+  /** The latest few opened in apps: a link the app hasn't fetched yet is still live, for minutes. */
+  const opened = $derived(publications?.filter((p) => p.handler).slice(0, OPENED_SHOWN) ?? []);
 
   async function refresh() {
     try {
@@ -86,6 +91,11 @@
             <span class="text-muted">
               {#if publication.last_served_at}, last opened {new Date(publication.last_served_at).toLocaleString()}{:else}, not opened yet{/if}
             </span>
+            {#if publication.views_left !== undefined}
+              <span class="text-muted" data-testid="publication-views"
+                >, {publication.views_left === 1 ? '1 view' : `${publication.views_left} views`} left</span
+              >
+            {/if}
             {#if publication.expires_at}
               <span class="text-muted" title={absoluteTime(publication.expires_at)} data-testid="publication-expiry"
                 >, {expiryText(publication.expires_at, clock.now)}</span
@@ -121,6 +131,40 @@
             <span title={at ? absoluteTime(at) : undefined} data-testid="publication-ended-at">{endedText(publication, clock.now)}</span>
           </span>
           <!-- Expired by this browser's clock, not yet revoked: the runtime's clock may not be there yet. -->
+          {#if !publication.revoked_at}
+            <Button
+              size="small"
+              shape="round"
+              color="danger"
+              variant="outline"
+              onclick={() => revoke(publication.id)}
+              data-testid="publication-revoke"
+            >
+              Revoke
+            </Button>
+          {/if}
+        </li>
+      {/each}
+    </ul>
+  {/if}
+  {#if opened.length > 0}
+    <Heading tag="h3" size="tiny">Opened in apps</Heading>
+    <Text color="muted" size="small">
+      Each time you open a file in an app from its card, it's published at a link of its own for the app to fetch, which
+      ends once it's fetched or after a few minutes.
+    </Text>
+    <ul class="border-light-200 divide-light-200 divide-y rounded-xl border text-sm">
+      {#each opened as publication (publication.id)}
+        {@const waiting = isLive(publication, clock.now)}
+        <li class="text-muted flex items-center gap-3 px-3 py-2" data-testid="publication-opened">
+          <span class="min-w-0 grow">
+            <span class="font-medium">{publication.name}</span>
+            in {publication.handler}, from
+            <a class="underline" href="/sessions/{publication.session_id}">{sessionTitle(publication.session_id)}</a>,
+            <span title={absoluteTime(publication.created_at)}
+              >{waiting ? `waiting for the app, ${expiryText(publication.expires_at, clock.now)}` : endedText(publication, clock.now)}</span
+            >
+          </span>
           {#if !publication.revoked_at}
             <Button
               size="small"

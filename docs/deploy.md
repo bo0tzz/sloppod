@@ -317,6 +317,10 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   A release before it reads a transcript file's row as the whole file, while from this release on the row holds only the tail not yet moved onto the bucket.
   Rolled back past it, a resumed session would get only that tail, and the older runtime's resync would replace the row without resetting `sealed`, so a roll forward again would read the bucket's segments and the whole file after them.
   Before such a rollback, the files need to be put back together in Postgres; nothing does that yet.
+- **View limits and "Open in …" publications** (`20261223095318_open_handlers`, ADR 34's 2026-12-23 note).
+  A release before it ignores `publications.views_left`, so a link with a view limit serves without one until the newer release is back.
+  It also takes the first live publication of a shown file for the file's link, so while a file has a live publication made to open it in an app (each lasts 10 minutes at most), that one can show on the file's card, and publishing the file again can move it too.
+  Revoking, retracting and the expiry sweep end them as usual.
 - **Waits on a deploy or on a pull request's checks** (`20261213141734_wait_deployed`, `20261213143707_wait_pulls`).
   What they wait for is in columns a release before them doesn't read, so there such a wait is only its timer and its events: it ends when its time is up or one of its events comes, not when the build has the commit or the checks finish.
   Rolled forward again, the open ones carry on as they were; how a wait ended is free text, read as it is.

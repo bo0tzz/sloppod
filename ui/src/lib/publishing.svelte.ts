@@ -28,6 +28,20 @@ export type PublishFor = (typeof PUBLISH_FOR)[number]['value'];
 
 export const DEFAULT_PUBLISH_FOR: PublishFor = 'never';
 
+/** How many times a link can be opened before it's revoked, when it's published from a shown file's card. */
+export const PUBLISH_VIEWS = [
+  { value: 'any', label: 'any number of times' },
+  { value: '1', label: 'once' },
+  { value: '5', label: '5 times' },
+  { value: '25', label: '25 times' },
+  { value: '100', label: '100 times' },
+] as const;
+
+export type PublishViews = (typeof PUBLISH_VIEWS)[number]['value'];
+
+/** The `views` a choice sends: none for any number. */
+export const publishViews = (choice: PublishViews): number | undefined => (choice === 'any' ? undefined : Number(choice));
+
 /** The `expires_at` a choice sends: none for never. */
 export function publishExpiry(choice: PublishFor, now = Date.now()): string | undefined {
   return choice === 'never' ? undefined : new Date(now + Number(choice) * 86_400_000).toISOString();
@@ -44,13 +58,19 @@ export const isLive = (publication: { revoked_at?: string; expires_at?: string }
   !publication.revoked_at && !(publication.expires_at && Date.parse(publication.expires_at) <= now);
 
 /** Why a publication no longer serves, and since when: the sweep revokes an expired one at its expiry. */
-export function endedText(publication: { revoked_at?: string; expires_at?: string }, now = Date.now()): string {
+export function endedText(
+  publication: { revoked_at?: string; expires_at?: string; views_left?: number },
+  now = Date.now(),
+): string {
   const expired =
     publication.expires_at &&
     Date.parse(publication.expires_at) <= now &&
     (!publication.revoked_at || Date.parse(publication.revoked_at) >= Date.parse(publication.expires_at));
   if (expired) return expiryText(publication.expires_at, now)!;
-  return publication.revoked_at ? `revoked ${timeAgo(publication.revoked_at, now)}` : '';
+  if (!publication.revoked_at) return '';
+  // Its last view revoked it.
+  if (publication.views_left === 0) return `used up ${timeAgo(publication.revoked_at, now)}`;
+  return `revoked ${timeAgo(publication.revoked_at, now)}`;
 }
 
 /** How long a publication made in this tab is marked "just published" in its session's side panel. */

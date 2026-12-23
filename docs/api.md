@@ -2141,8 +2141,12 @@ The hourly `shown_copies` job also revokes expired publications and deletes the 
 ```
 GET    /api/v1/publications -> Publication[]  the owner's publications, live ones first, newest first
 DELETE /api/v1/publications/{id} -> 204  revokes it for good and deletes its snapshot
-POST   /api/v1/sessions/{id}/shown/{shown}/publish {expires_at?} -> Publication  the owner publishes a shown file as it is now, with no proposal; 400 when it's published as a site
-POST   /api/v1/sessions/{id}/shown/{shown}/publish/{publication} -> Publication  the same, again only at that link, with the expiry it has then; 409 once it isn't the file's live link, 400 when it's a site
+POST   /api/v1/sessions/{id}/shown/{shown}/publish {expires_at?, views?} -> Publication  the owner publishes a shown file as it is now, with no proposal; 400 when it's published as a site
+POST   /api/v1/sessions/{id}/shown/{shown}/publish/{publication} -> Publication  the same, again only at that link, with the expiry and view limit it has then; 409 once it isn't the file's live link, 400 when it's a site
+POST   /api/v1/sessions/{id}/shown/{shown}/open {handler} -> Publication  publishes it as it is now to open in a handler's app, at a link of its own
+GET    /api/v1/handlers -> OpenHandler[]  the built-in handlers, then the owner's
+POST   /api/v1/handlers {name, accepts, template, hint?, views?} -> 201 OpenHandler  adds one of the owner's
+DELETE /api/v1/handlers/{id} -> 204  removes one of the owner's; 400 for a built-in one
 GET    /api/v1/publications/snapshots/{id} -> the entry page's bytes  for its owner, to review a proposal
 GET    /api/v1/publications/snapshots/{id}/files/{*path} -> the file's bytes  for its owner, as an attachment
 GET    /public/{token}/{*path} -> the file's bytes  without a user; HEAD too
@@ -2151,10 +2155,11 @@ GET    /public/{token}/ -> the index.html  a site's, without a user; HEAD too
 
 ```
 Publication: {id, session_id, shown_id, name: string, url: string, content_type: string, size: number, created_at: string, updated_at: string,
- expires_at?: string, last_served_at?: string, revoked_at?: string, site: boolean, files: number}
+ expires_at?: string, last_served_at?: string, revoked_at?: string, site: boolean, files: number, views_left?: number, handler?: string}
+OpenHandler: {id: string, name: string, accepts: string[], template: string, hint?: string, views: number, builtin: boolean}
 ```
 
-`ShownFile` has `publication`, its live `Publication`, when it has one.
+`ShownFile` has `publication`, its live link, when it has one: never a publication made to open it in an app (below).
 Publishing a file that has a live link, by proposal or directly, keeps the link and replaces the snapshot behind it (`updated_at`), deleting the old one.
 It keeps the link's expiry too, unless `expires_at` gives a new one; there's no taking an expiry away.
 Publishing at `/publish/{publication}` updates only that link, while it's still the file's live one, with the expiry it has as it's updated: its row is locked and checked in the transaction that updates it, so once it's revoked, expired or replaced, the answer is 409 and no link is made or extended.
@@ -2170,18 +2175,37 @@ The token is 32 random bytes, URL-safe base64; the runtime finds a publication b
 `name` is the file's own name, percent-encoded.
 `site` says it's a site, and `files` how many files it serves, the entry page among them.
 
+A publication can have a view limit (ADR 34, its 2026-12-23 note): `views` on publishing from the card, 1 to 10000, sets `views_left`.
+Each `GET` of the link answered with a file takes one view, a ranged one too (the runtime answers it with the whole file); a `HEAD` takes none.
+The request that takes the last one is still answered, and revokes the link and deletes its snapshot, so the next gets the plain `404`; of two requests for the last view, one gets it and the other the `404`.
+For a site, each of its files served takes a view.
+Publishing the file again without `views` keeps the limit it has (`/publish/{publication}` always does); with `views`, the count starts again from that.
+A chat app's link preview and a mail scanner fetch the link too, and take a view each.
+
+**Open in apps.** A shown file's card offers "Open in …" for each handler that takes it: an app that opens a file from a URL (ADR 34, its 2026-12-23 note).
+A handler is a `name`, the file extensions (lowercase, without the dot) or media types (`model/3mf`, or `image/*` for any image) it `accepts`, a URL `template` with `{url}` where the file's link goes, a `hint` shown under the buttons, and how many `views` its link answers.
+The runtime ships two, `orcaslicer` (`orcaslicer://open?file={url}`) and `bambustudio` (`bambustudio://open?file={url}`), for `3mf`, `stl`, `step`, `stp` and `obj`, each with 1 view: both fetch the file with one plain `GET`, again only to retry one that failed.
+The owner adds their own with `POST /handlers`: a name of 1 to 60 characters, 1 to 32 extensions or types, a hint of at most 200 characters and 1 to 10 views (1 by default).
+The template is an app's own scheme or an `https` URL naming its host and a path before `{url}`, at most 2048 characters with no spaces; `javascript:`, `data:`, `vbscript:`, `file:`, `blob:`, `about:`, `filesystem:`, `view-source:`, `http:`, `ws:` and `wss:` are refused.
+`POST /sessions/{id}/shown/{shown}/open {handler}`, with a built-in handler's id or one of the owner's, freezes the file as it is now, as the card's Publish does, and publishes it at a new link with the handler's `views` as its limit, expiring in 10 minutes, and `handler` set to the handler's name.
+It makes a new publication each time, apart from the file's own link, which it doesn't touch: publishing the file again doesn't move it, and it isn't the file's `publication`.
+It counts towards the quota until it's revoked, by its last view, its expiry, or the file's retraction.
+The UI puts the link, made absolute and URL-encoded, into the template: it sends this tab to an app's own scheme, which the browser hands to the app, and opens an `https` one in a new tab, opened in the click and cut off from the UI.
+The browser can't tell whether the app is installed, so the card says it sent the file, with the handler's hint (OrcaSlicer's says to set its download folder).
+Settings lists the latest ten apart from the shared links, under "Opened in apps", and has an "Open in apps" section to add and remove the owner's handlers.
+
 `/public/{token}/{*path}` is on the main `http` listener and needs no login (`docs/deploy.md` routes it past the authenticating proxy).
 `path` is the entry page's name, or for a site any file's path relative to its directory, so the page's relative links and assets resolve within the publication; for a site, a path that is empty or ends in `/` is the `index.html` there.
 It's matched exactly against the snapshot's paths, which have no dot segments.
 An unknown, revoked or expired link, a path the snapshot doesn't have (`..` among them), or a link whose file is retracted or whose session is archived or deleted, gets the same plain `404`.
 Raster images, SVG, HTML, CSS, PDF and JSON go with their own type, other text as `text/plain; charset=utf-8`, anything else as `application/octet-stream` with `attachment`.
-Every response carries `Content-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox` (no scripts), `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`, `X-Content-Type-Options: nosniff` and `Cache-Control: private, max-age=300`; the snapshot route the same, with `Cache-Control: no-store`.
+Every response carries `Content-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox` (no scripts), `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`, `X-Content-Type-Options: nosniff`, `Access-Control-Allow-Origin: *` (so a web app the link is opened in can fetch it; no credential goes with it) and `Cache-Control: private, max-age=300`, or `no-store` for a link with a view limit; the snapshot route the same, with `Cache-Control: no-store` and without `Access-Control-Allow-Origin`.
 A request made on `SLOPPOD_PUBLISH_URL`'s host, when that isn't the UI's (`SLOPPOD_PUBLIC_URL`'s or one of `SLOPPOD_ALLOWED_ORIGINS`, compared by host name), gets `default-src 'none'; script-src 'unsafe-inline'; img-src data:; style-src 'unsafe-inline'; webrtc 'block'; sandbox allow-scripts` instead: the page's own inline scripts run, in an opaque origin (never `allow-same-origin`), with no fetches, XHR, WebSockets or beacons.
 Browsers don't enforce `webrtc 'block'` yet, so such a page can still send data over WebRTC, as a preview can (ADR 34).
 A site's files carry `default-src 'none'; img-src <link> data:; style-src <link> 'unsafe-inline'; font-src <link>; media-src <link>; sandbox` instead, where `<link>` is `http://<the request's Host>/public/<token>/`, so a page loads its images, stylesheets, fonts and media from its own link, nothing else on the host, and still runs no script.
 On a publish host of its own, a site's files carry `default-src 'none'; script-src 'unsafe-inline'; img-src <link> data:; style-src <link> 'unsafe-inline'; font-src <link>; media-src <link>; webrtc 'block'; sandbox allow-scripts`: inline scripts only, as for a single page.
 A request whose `Host` isn't a plain host name or address gets the single file's policy instead.
-A site's fonts go as `font/woff2`, `font/woff`, `font/ttf` or `font/otf`, with `Access-Control-Allow-Origin: *`: the sandboxed page's origin is opaque, and fonts load in CORS mode.
+A site's fonts go as `font/woff2`, `font/woff`, `font/ttf` or `font/otf`; the sandboxed page's origin is opaque, and fonts load in CORS mode, which `Access-Control-Allow-Origin: *` lets them.
 An HTML file is served with the relative URLs of its head's `<meta>` tags whose `property` or `name` is `og:image`, `og:image:url`, `og:image:secure_url`, `og:url`, `twitter:image` or `twitter:image:src` made absolute, so a link preview (Slack, Discord and the like) finds the page's preview image in its own publication (ADR 34, its 2026-12-22 note on previews).
 Each is resolved against the URL the page was requested at, `<base>/public/<token>/<path>`, as a browser would resolve it there: `<base>` is `SLOPPOD_PUBLISH_URL`, else `SLOPPOD_PUBLIC_URL`, else the request's own scheme (`X-Forwarded-Proto`, else `http`) and `Host`.
 The resolved value replaces the `content` attribute's, double-quoted, when it's under the publication's link, `<base>/public/<token>/`; one that resolves elsewhere (`/preview.png`, from the host's root), an absolute value (`https:`, `data:`), a tag after the head (from `<body` or `</head>` on), in a comment or inside a script, style, title or textarea, and anything else in the page stay as they are.
@@ -2200,7 +2224,8 @@ A publish proposal's review shows the snapshot (a raster image inline, other typ
 For a site it mints a files host login (`{files: true, path: "/published/<snapshot>/<entry>"}`) and frames the entry page there with `sandbox="allow-same-origin"`, so its assets load, and lists every file with its size, each that the frame can show (a type the pane shows) opening in that frame with a login of its own.
 Without a preview domain it frames only the entry page, from the snapshot route with an empty `sandbox`, and lists the files.
 Either way each listed file has a Download link, to `/files/{*path}`.
-Settings lists the live publications, with when each was last opened and how many files a site has, to copy or revoke.
+Settings lists the live publications, with when each was last opened, how many files a site has and how many views a limited one has left, to copy or revoke.
+The card's Publish asks how many times the link opens (any number, once, 5, 25 or 100), and warns that link previews and mail scanners take views; publishing again offers keeping the limit as it is.
 A session's side panel has a Published section while the session has a live publication: newest first, from the `publication` of its shown files, each to open in the pane, copy or revoke (after a confirm), with when it was last opened and its expiry.
 One published in that tab, from a card or by approving a proposal, is listed at once and marked "just published" for five minutes; a revoked or expired one leaves the list.
 Publishing, from the card or by approving a proposal, puts the public link on the clipboard and says so next to the link, or, if the browser refuses, says that and offers a Copy button; the review stays on the link it published rather than moving on.

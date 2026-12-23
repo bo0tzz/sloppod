@@ -243,7 +243,28 @@ export type Publication = {
   site?: boolean;
   /** How many files it serves, the entry page among them. */
   files?: number;
+  /** How many more times the link answers with the file before it's revoked; none: no limit. */
+  views_left?: number;
+  /** The app it was published to open in, by the handler's name: not the file's link, but one of its own. */
+  handler?: string;
 };
+
+/** An app a shown file opens in from its card (ADR 34, 2026-12-23): one of the runtime's, or one its owner added. */
+export type OpenHandler = {
+  /** A built-in one's lowercase name (`orcaslicer`), else the id of the owner's. */
+  id: string;
+  name: string;
+  /** File extensions, lowercase without the dot, or media types (`model/3mf`, `image/*`). */
+  accepts: string[];
+  /** A URL with `{url}` where the file's link goes, URL-encoded. */
+  template: string;
+  hint?: string;
+  /** How many requests its link answers. */
+  views: number;
+  builtin?: boolean;
+};
+
+export type NewOpenHandler = { name: string; accepts: string[]; template: string; hint?: string; views?: number };
 
 /** A port the agent showed the user with `show_user {port}` (ADR 34): it opens on the preview domain. */
 export type ShownPort = {
@@ -1529,12 +1550,17 @@ export const api = {
   listPublications: () => call<Publication[]>('GET', '/publications'),
   revokePublication: (id: string) => call<void>('DELETE', `/publications/${encodeURIComponent(id)}`),
   /** The owner publishes a shown file as it is now, or again at its link, with no proposal. */
-  publishShown: (session: string, shown: string, expiresAt?: string) =>
-    call<Publication>(
-      'POST',
-      `/sessions/${encodeURIComponent(session)}/shown/${encodeURIComponent(shown)}/publish`,
-      expiresAt ? { expires_at: expiresAt } : {},
-    ),
+  publishShown: (session: string, shown: string, expiresAt?: string, views?: number) =>
+    call<Publication>('POST', `/sessions/${encodeURIComponent(session)}/shown/${encodeURIComponent(shown)}/publish`, {
+      ...(expiresAt ? { expires_at: expiresAt } : {}),
+      ...(views ? { views } : {}),
+    }),
+  /** Publishes it as it is now at a link of its own, for a handler's app to fetch: it leaves the file's link as it is. */
+  openShown: (session: string, shown: string, handler: string) =>
+    call<Publication>('POST', `/sessions/${encodeURIComponent(session)}/shown/${encodeURIComponent(shown)}/open`, { handler }),
+  listHandlers: () => call<OpenHandler[]>('GET', '/handlers'),
+  addHandler: (handler: NewOpenHandler) => call<OpenHandler>('POST', '/handlers', handler),
+  removeHandler: (id: string) => call<void>('DELETE', `/handlers/${encodeURIComponent(id)}`),
   /** Publishes it again only at that link while it's live, with the expiry it has then: a 409 once it ended. */
   republishShown: (session: string, shown: string, publication: string) =>
     call<Publication>(

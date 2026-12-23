@@ -18,6 +18,7 @@ pub mod jobs;
 pub mod kube;
 pub mod memory_moves;
 pub mod notices;
+pub mod open_handlers;
 pub mod outbox;
 pub mod owners;
 pub mod previews;

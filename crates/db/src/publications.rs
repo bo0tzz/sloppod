@@ -54,10 +54,14 @@ pub struct Publication {
     pub revoked_at: Option<DateTime<Utc>>,
     pub site: bool,
     pub files: i32,
+    /// How many more GETs it answers with a file before it's revoked; none: no limit.
+    pub views_left: Option<i32>,
+    /// The app it was published to open in ("Open in …"): not the file's link, but a publication of its own each time.
+    pub handler: Option<String>,
 }
 
 const COLUMNS: &str = "id, owner, session_id, shown_id, name, token_hash, sealed_token, snapshot_id, content_type, \
-    size, created_at, updated_at, expires_at, last_served_at, revoked_at, \
+    size, created_at, updated_at, expires_at, last_served_at, revoked_at, views_left, handler, \
     coalesce(site_snapshot = snapshot_id, false) as site, \
     case when site_snapshot = snapshot_id \
       then coalesce((select s.files from publication_snapshots s where s.id = snapshot_id), 1) else 1 end as files";
@@ -201,6 +205,11 @@ pub struct New<'a> {
     /// Publishes again only at this publication while it's still the live one, keeping the expiry it has then
     /// (`expires_at` is ignored); never makes a new link.
     pub keep: Option<Uuid>,
+    /// A view limit: set on a new link, and on the live one it publishes again at unless that's `keep`; none leaves
+    /// a live link's as it is and gives a new one none.
+    pub views: Option<i32>,
+    /// Publishes it to open in this app: always a new publication, apart from the file's link, which it doesn't touch.
+    pub handler: Option<&'a str>,
 }
 
 /// What publishing came to.
@@ -248,10 +257,15 @@ pub async fn publish(db: &PgPool, snapshot: &Snapshot, new: New<'_>) -> sqlx::Re
     if shown.is_none() {
         return Ok(Published::Gone);
     }
+    if let Some(handler) = new.handler {
+        let publication = insert(&mut tx, snapshot, &new, Some(handler)).await?;
+        tx.commit().await?;
+        return Ok(Published::Done(Box::new(publication), false));
+    }
     // Before the site check: a kept link that a site replaced has ended, whatever replaced it.
     if let Some(keep) = new.keep {
         let live: Option<(Uuid,)> = sqlx::query_as(
-            "select id from publications where id = $1 and shown_id = $2 and revoked_at is null \
+            "select id from publications where id = $1 and shown_id = $2 and revoked_at is null and handler is null \
                and (expires_at is null or expires_at > clock_timestamp()) for update",
         )
         .bind(keep)
@@ -265,7 +279,7 @@ pub async fn publish(db: &PgPool, snapshot: &Snapshot, new: New<'_>) -> sqlx::Re
     if new.not_over_site {
         let (site,): (bool,) = sqlx::query_as(
             "select exists (select 1 from publications where shown_id = $1 and revoked_at is null \
-               and site_snapshot = snapshot_id)",
+               and handler is null and site_snapshot = snapshot_id)",
         )
         .bind(snapshot.shown_id)
         .fetch_one(&mut *tx)
@@ -276,8 +290,9 @@ pub async fn publish(db: &PgPool, snapshot: &Snapshot, new: New<'_>) -> sqlx::Re
     }
     let updated: Option<Publication> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "update publications set snapshot_id = $2, name = $3, content_type = $4, size = $5, updated_at = now(), \
-             expires_at = coalesce($6, expires_at), site_snapshot = $7 \
-         where shown_id = $1 and revoked_at is null and ($8::uuid is null or id = $8) returning {COLUMNS}"
+             expires_at = coalesce($6, expires_at), site_snapshot = $7, views_left = coalesce($9, views_left) \
+         where shown_id = $1 and revoked_at is null and handler is null and ($8::uuid is null or id = $8) \
+         returning {COLUMNS}"
     )))
     .bind(snapshot.shown_id)
     .bind(snapshot.id)
@@ -287,6 +302,7 @@ pub async fn publish(db: &PgPool, snapshot: &Snapshot, new: New<'_>) -> sqlx::Re
     .bind(new.expires_at.filter(|_| new.keep.is_none()))
     .bind(snapshot.site.then_some(snapshot.id))
     .bind(new.keep)
+    .bind(new.views.filter(|_| new.keep.is_none()))
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(publication) = updated {
@@ -296,10 +312,21 @@ pub async fn publish(db: &PgPool, snapshot: &Snapshot, new: New<'_>) -> sqlx::Re
     if new.keep.is_some() {
         return Ok(Published::Ended);
     }
-    let publication = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let publication = insert(&mut tx, snapshot, &new, None).await?;
+    tx.commit().await?;
+    Ok(Published::Done(Box::new(publication), false))
+}
+
+async fn insert(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    snapshot: &Snapshot,
+    new: &New<'_>,
+    handler: Option<&str>,
+) -> sqlx::Result<Publication> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "insert into publications (id, owner, session_id, shown_id, name, token_hash, sealed_token, snapshot_id, \
-             content_type, size, expires_at, site_snapshot) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) returning {COLUMNS}"
+             content_type, size, expires_at, site_snapshot, views_left, handler) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) returning {COLUMNS}"
     )))
     .bind(new.id)
     .bind(&snapshot.owner)
@@ -313,26 +340,27 @@ pub async fn publish(db: &PgPool, snapshot: &Snapshot, new: New<'_>) -> sqlx::Re
     .bind(snapshot.size)
     .bind(new.expires_at)
     .bind(snapshot.site.then_some(snapshot.id))
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(Published::Done(Box::new(publication), false))
+    .bind(new.views)
+    .bind(handler)
+    .fetch_one(&mut **tx)
+    .await
 }
 
-/// The live publication of a shown file, if it has one.
+/// The live link of a shown file, if it has one: not a publication it was opened in an app with.
 pub async fn live_of_shown(db: &PgPool, shown: Uuid) -> sqlx::Result<Option<Publication>> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "select {COLUMNS} from publications where shown_id = $1 and revoked_at is null"
+        "select {COLUMNS} from publications where shown_id = $1 and revoked_at is null and handler is null"
     )))
     .bind(shown)
     .fetch_optional(db)
     .await
 }
 
-/// The live publications of a session's shown files.
+/// The live links of a session's shown files: not publications they were opened in apps with.
 pub async fn live_of_session(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<Publication>> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "select {COLUMNS} from publications where session_id = $1 and revoked_at is null order by created_at, id"
+        "select {COLUMNS} from publications where session_id = $1 and revoked_at is null and handler is null \
+         order by created_at, id"
     )))
     .bind(session)
     .fetch_all(db)
@@ -344,7 +372,7 @@ pub async fn live_of_session(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<Pub
 pub async fn by_token(db: &PgPool, token_hash: &[u8]) -> sqlx::Result<Option<Publication>> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select {COLUMNS} from publications p where token_hash = $1 and revoked_at is null \
-         and (expires_at is null or expires_at > now()) \
+         and (expires_at is null or expires_at > now()) and (views_left is null or views_left > 0) \
          and exists (select 1 from sessions s where s.id = p.session_id \
            and s.deleted_at is null and s.archived_at is null) \
          and exists (select 1 from shown_files f where f.id = p.shown_id and f.retracted_at is null)"
@@ -364,6 +392,20 @@ pub async fn served(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// Counts a view of a publication with a view limit: how many it has left after this one, or `None` when it had none
+/// left or ended meanwhile, so the request isn't answered with the file.
+pub async fn take_view(db: &PgPool, id: Uuid) -> sqlx::Result<Option<i32>> {
+    let left: Option<(i32,)> = sqlx::query_as(
+        "update publications set views_left = views_left - 1 \
+         where id = $1 and revoked_at is null and views_left > 0 \
+           and (expires_at is null or expires_at > now()) returning views_left",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    Ok(left.map(|(n,)| n))
 }
 
 /// The owner's publications, live ones first, newest first.

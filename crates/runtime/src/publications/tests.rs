@@ -191,6 +191,7 @@ impl Setup {
                 Some("sloppod.example"),
                 Some("http://sloppod.example"),
                 Some("https://sloppod.example"),
+                false,
             )
             .await;
         let status = response.status();
@@ -1150,7 +1151,7 @@ async fn policy(
 ) -> String {
     let origin = host.map(|h| format!("http://{h}"));
     let response = publications
-        .serve(token, name, host, origin.as_deref(), None)
+        .serve(token, name, host, origin.as_deref(), None, false)
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     response.headers()[header::CONTENT_SECURITY_POLICY]
@@ -1479,6 +1480,7 @@ async fn a_page_s_preview_image_is_at_an_absolute_url_under_its_link(pool: PgPoo
             Some("sloppod.example"),
             None,
             Some("http://sloppod.example"),
+            false,
         )
         .await;
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -1583,4 +1585,207 @@ async fn a_kept_link_a_site_replaced_has_ended(pool: PgPool) {
             .unwrap()
             .site
     );
+}
+
+impl Setup {
+    /// A HEAD of a public link, as `serve` answers it.
+    async fn head(&self, token: &str, name: &str) -> StatusCode {
+        self.publications
+            .serve(token, name, Some("sloppod.example"), None, None, true)
+            .await
+            .status()
+    }
+}
+
+/// A view limit counts each GET answered with the file, not a HEAD; the last view revokes the link and deletes its
+/// snapshot, and then the link is a plain 404. Every answer may be read by any origin, for web apps that open a URL.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_view_limit_revokes_the_link_at_its_last_view(pool: PgPool) {
+    let s = setup(pool, 1 << 20).await;
+    let shown = s.show("part.3mf", b"model", 1).await;
+    let (snapshot, _) = s
+        .publications
+        .freeze(&s.shown, &s.session, shown, false)
+        .await
+        .unwrap();
+    let (publication, _) = s
+        .publications
+        .publish_as(
+            &snapshot,
+            Expiry::At(None),
+            true,
+            Opening {
+                views: Some(2),
+                handler: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(publication.views_left, Some(2));
+    let (token, name) = s.link_of(&publication);
+
+    assert_eq!(s.head(&token, &name).await, StatusCode::OK);
+    let (status, headers, body) = s.get(&token, &name).await;
+    assert_eq!((status, body.as_slice()), (StatusCode::OK, &b"model"[..]));
+    assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        records::get(&s.pool, "dev", publication.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .views_left,
+        Some(1)
+    );
+
+    let (status, _, body) = s.get(&token, &name).await;
+    assert_eq!((status, body.as_slice()), (StatusCode::OK, &b"model"[..]));
+    let ended = records::get(&s.pool, "dev", publication.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ended.revoked_at.is_some());
+    assert_eq!(ended.views_left, Some(0));
+    assert!(
+        records::snapshot(&s.pool, snapshot.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        s.blobs
+            .get(&BlobKey::published(snapshot.id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(s.get(&token, &name).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(s.head(&token, &name).await, StatusCode::NOT_FOUND);
+}
+
+/// Opening a file in an app publishes it at a link of its own each time, leaving the file's link, its snapshot and its
+/// place on the card as they were; publishing the file again doesn't touch the app's link either.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn opening_in_an_app_leaves_the_files_link_alone(pool: PgPool) {
+    let s = setup(pool, 1 << 20).await;
+    let shown = s.show("part.3mf", b"first", 1).await;
+    let freeze = || async {
+        s.publications
+            .freeze(&s.shown, &s.session, shown, false)
+            .await
+            .unwrap()
+            .0
+    };
+    let (link, _) = s
+        .publications
+        .publish(&freeze().await, Expiry::At(None), true)
+        .await
+        .unwrap();
+    let publications = &s.publications;
+    let open = |snapshot: Snapshot| async move {
+        publications
+            .publish_as(
+                &snapshot,
+                Expiry::At(Some(Utc::now() + handlers::OPEN_FOR)),
+                true,
+                Opening {
+                    views: Some(1),
+                    handler: Some("OrcaSlicer"),
+                },
+            )
+            .await
+            .unwrap()
+    };
+    s.pods.write("part.3mf", b"second", 2);
+    let (first, updated) = open(freeze().await).await;
+    assert!(!updated);
+    let (second, _) = open(freeze().await).await;
+    assert_ne!(first.id, link.id);
+    assert_ne!(first.id, second.id);
+    assert_eq!(first.handler.as_deref(), Some("OrcaSlicer"));
+
+    // The file's link is still the one the card shows, serving what it did.
+    let live = records::live_of_shown(&s.pool, shown)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((live.id, live.snapshot_id), (link.id, link.snapshot_id));
+    let on_card = records::live_of_session(&s.pool, s.session.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        on_card.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![link.id]
+    );
+    let (token, name) = s.link_of(&link);
+    assert_eq!(s.get(&token, &name).await.2, b"first");
+
+    // The app's link serves the file as it was opened, once.
+    let (token, name) = s.link_of(&first);
+    assert_eq!(s.get(&token, &name).await.2, b"second");
+    assert_eq!(s.get(&token, &name).await.0, StatusCode::NOT_FOUND);
+
+    // Publishing the file again moves only its own link.
+    s.pods.write("part.3mf", b"third", 3);
+    let (again, updated) = s
+        .publications
+        .publish(&freeze().await, Expiry::At(None), true)
+        .await
+        .unwrap();
+    assert!(updated);
+    assert_eq!(again.id, link.id);
+    let (token, name) = s.link_of(&second);
+    assert_eq!(s.get(&token, &name).await.2, b"second");
+
+    // Retracting the file revokes all of them.
+    s.publications.revoke(Which::OfShown(shown)).await.unwrap();
+    assert!(
+        records::list(&s.pool, "dev")
+            .await
+            .unwrap()
+            .iter()
+            .all(|p| p.revoked_at.is_some())
+    );
+}
+
+/// Publishing the file's link again with a view limit sets it; without one keeps the limit it has.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn publishing_again_keeps_a_view_limit_unless_given_one(pool: PgPool) {
+    let s = setup(pool, 1 << 20).await;
+    let shown = s.show("a.txt", b"first", 1).await;
+    let freeze = || async {
+        s.publications
+            .freeze(&s.shown, &s.session, shown, false)
+            .await
+            .unwrap()
+            .0
+    };
+    let limited = |n| Opening {
+        views: Some(n),
+        handler: None,
+    };
+    let (first, _) = s
+        .publications
+        .publish_as(&freeze().await, Expiry::At(None), true, limited(5))
+        .await
+        .unwrap();
+    assert_eq!(first.views_left, Some(5));
+    let (again, _) = s
+        .publications
+        .publish(&freeze().await, Expiry::At(None), true)
+        .await
+        .unwrap();
+    assert_eq!((again.id, again.views_left), (first.id, Some(5)));
+    let (kept, _) = s
+        .publications
+        .publish_as(&freeze().await, Expiry::Keep(first.id), true, limited(9))
+        .await
+        .unwrap();
+    assert_eq!(kept.views_left, Some(5));
+    let (set, _) = s
+        .publications
+        .publish_as(&freeze().await, Expiry::At(None), true, limited(2))
+        .await
+        .unwrap();
+    assert_eq!(set.views_left, Some(2));
 }

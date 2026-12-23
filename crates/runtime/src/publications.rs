@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::MethodRouter;
 use axum::{Json, Router};
@@ -233,6 +233,8 @@ pub fn to_api(
         revoked_at: publication.revoked_at.map(|t| t.to_rfc3339()),
         site: publication.site,
         files: publication.files.max(1) as u32,
+        views_left: publication.views_left.map(|n| n.max(0) as u32),
+        handler: publication.handler.clone(),
     }
 }
 
@@ -243,6 +245,13 @@ pub enum Expiry {
     At(Option<DateTime<Utc>>),
     /// Publishing again only at this publication, while it's live, keeping the expiry it has then.
     Keep(Uuid),
+}
+
+/// What a publication is for besides being the file's link: a view limit, and the app it's opened in.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Opening<'a> {
+    pub views: Option<i32>,
+    pub handler: Option<&'a str>,
 }
 
 /// Publications: their snapshots, links and revocations.
@@ -405,6 +414,18 @@ impl Publications {
         expiry: Expiry,
         direct: bool,
     ) -> Result<(Publication, bool), String> {
+        self.publish_as(snapshot, expiry, direct, Opening::default())
+            .await
+    }
+
+    /// [`Self::publish`] with a view limit, or to open in an app: that's always a new link, apart from the file's.
+    pub async fn publish_as(
+        &self,
+        snapshot: &Snapshot,
+        expiry: Expiry,
+        direct: bool,
+        opening: Opening<'_>,
+    ) -> Result<(Publication, bool), String> {
         let shown = sloppod_db::shown::get(&self.db, snapshot.session_id, snapshot.shown_id)
             .await
             .map_err(internal)?
@@ -448,6 +469,8 @@ impl Publications {
                     Expiry::At(_) => None,
                     Expiry::Keep(id) => Some(id),
                 },
+                views: opening.views,
+                handler: opening.handler,
             },
         )
         .await
@@ -902,6 +925,24 @@ pub async fn revoke_api(
 pub struct PublishBody {
     #[serde(default)]
     expires_at: Option<String>,
+    /// A view limit: how many GETs the link answers with the file before it's revoked. Publishing again without one
+    /// keeps the link's.
+    #[serde(default)]
+    views: Option<u32>,
+}
+
+/// The most views a link's limit can be set to; beyond that, it may as well have none.
+pub const MAX_VIEWS: u32 = 10_000;
+
+/// A view limit as the API takes it.
+pub fn views(views: Option<u32>) -> Result<Option<i32>, ApiError> {
+    match views {
+        None => Ok(None),
+        Some(n) if (1..=MAX_VIEWS).contains(&n) => Ok(Some(n as i32)),
+        Some(_) => Err(ApiError::invalid(format!(
+            "`views` is how many times the link is opened, 1 to {MAX_VIEWS}"
+        ))),
+    }
 }
 
 /// `POST /api/v1/sessions/{id}/shown/{shown}/publish`: the owner publishes a shown file as it is now, with no
@@ -917,42 +958,58 @@ pub async fn publish_api(
         Some(at) => expiry(&Value::String(at)).map_err(|e| ApiError::invalid(e.0))?,
         None => None,
     };
-    publish_shown(&state, &user, id, shown, Expiry::At(expires_at)).await
+    let opening = Opening {
+        views: views(body.views)?,
+        handler: None,
+    };
+    publish_shown(&state, &user, id, shown, Expiry::At(expires_at), opening).await
 }
 
 /// `POST /api/v1/sessions/{id}/shown/{shown}/publish/{publication}`: the same, again only at that link while it's the
-/// file's live one, with the expiry it has then; 409 [`LINK_ENDED`] once it isn't. A route of its own, so a release
-/// without it refuses it rather than publishing at a new link.
+/// file's live one, with the expiry and view limit it has then; 409 [`LINK_ENDED`] once it isn't. A route of its own,
+/// so a release without it refuses it rather than publishing at a new link.
 pub async fn republish_api(
     State(state): State<AppState>,
     User(user): User,
     Path((id, shown, publication)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<Json<api::Publication>, ApiError> {
-    publish_shown(&state, &user, id, shown, Expiry::Keep(publication)).await
+    publish_shown(
+        &state,
+        &user,
+        id,
+        shown,
+        Expiry::Keep(publication),
+        Opening::default(),
+    )
+    .await
 }
 
-async fn publish_shown(
+pub(crate) async fn publish_shown(
     state: &AppState,
     user: &str,
     id: Uuid,
     shown: Uuid,
     expiry_of: Expiry,
+    opening: Opening<'_>,
 ) -> Result<Json<api::Publication>, ApiError> {
     let row = db::owned_session(&state.db, id, user)
         .await?
         .filter(|s| s.deleted_at.is_none())
         .ok_or_else(|| ApiError::not_found("no such session"))?;
-    let live = records::live_of_shown(&state.db, shown)
-        .await?
-        .filter(|p| p.expires_at.is_none_or(|at| at > chrono::Utc::now()));
-    // Checked again as it publishes; here so an ended link doesn't cost a snapshot.
-    if let Expiry::Keep(id) = expiry_of
-        && live.as_ref().is_none_or(|p| p.id != id)
-    {
-        return Err(ApiError::conflict(LINK_ENDED));
-    }
-    if live.as_ref().is_some_and(|p| p.site) {
-        return Err(ApiError::invalid(SITE_BY_PROPOSAL));
+    // Opening it in an app leaves the file's link as it is, whatever that is.
+    if opening.handler.is_none() {
+        let live = records::live_of_shown(&state.db, shown)
+            .await?
+            .filter(|p| p.expires_at.is_none_or(|at| at > chrono::Utc::now()));
+        // Checked again as it publishes; here so an ended link doesn't cost a snapshot.
+        if let Expiry::Keep(id) = expiry_of
+            && live.as_ref().is_none_or(|p| p.id != id)
+        {
+            return Err(ApiError::conflict(LINK_ENDED));
+        }
+        if live.as_ref().is_some_and(|p| p.site) {
+            return Err(ApiError::invalid(SITE_BY_PROPOSAL));
+        }
     }
     let publications = Publications::of(state);
     let (snapshot, _) = publications
@@ -960,7 +1017,7 @@ async fn publish_shown(
         .await
         .map_err(ApiError::invalid)?;
     let (publication, _) = publications
-        .publish(&snapshot, expiry_of, true)
+        .publish_as(&snapshot, expiry_of, true, opening)
         .await
         .map_err(|e| match e == LINK_ENDED {
             true => ApiError::conflict(e),
@@ -1304,6 +1361,7 @@ fn not_found_response() -> Response {
 pub async fn serve(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    method: Method,
     headers: HeaderMap,
     uri: Uri,
     Path(params): Path<HashMap<String, String>>,
@@ -1322,6 +1380,7 @@ pub async fn serve(
             host.as_deref(),
             request_origin(&headers, &uri).as_deref(),
             request_root(&headers, &uri).as_deref(),
+            method == Method::HEAD,
         )
         .await
 }
@@ -1331,6 +1390,11 @@ impl Publications {
     /// a publish host of its own, without them anywhere else, such as the UI's host, which may route the same path. An
     /// HTML page's relative preview URLs are made absolute under its link, on the links' own URL or else on `root`
     /// ([`request_root`]).
+    /// A public link's response to a request made on `host`, at `origin` ([`request_origin`]): with the page's scripts on
+    /// a publish host of its own, without them anywhere else, such as the UI's host, which may route the same path. An
+    /// HTML page's relative preview URLs are made absolute under its link, on the links' own URL or else on `root`
+    /// ([`request_root`]). A `GET` answered with a file uses up one of a view limit's views (a `HEAD` doesn't), and the
+    /// last one revokes the link.
     pub async fn serve(
         &self,
         token: &str,
@@ -1338,6 +1402,7 @@ impl Publications {
         host: Option<&str>,
         origin: Option<&str>,
         root: Option<&str>,
+        head: bool,
     ) -> Response {
         let publication = match records::by_token(&self.db, &token_hash(token)).await {
             Ok(Some(p)) => p,
@@ -1368,6 +1433,24 @@ impl Publications {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
         };
+        let limited = publication.views_left.is_some();
+        if limited && !head {
+            match records::take_view(&self.db, publication.id).await {
+                Ok(Some(0)) => {
+                    // The bytes are read, so the snapshot can go with the link.
+                    if let Err(e) = self.revoke(Which::One(publication.id)).await {
+                        tracing::warn!(publication = %publication.id, error = %e, "revoking a used-up publication");
+                    }
+                }
+                Ok(Some(_)) => {}
+                // Another request took the last view meanwhile.
+                Ok(None) => return not_found_response(),
+                Err(e) => {
+                    tracing::warn!(publication = %publication.id, error = %e, "counting a publication's view");
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+            }
+        }
         if let Err(e) = records::served(&self.db, publication.id).await {
             tracing::warn!(publication = %publication.id, error = %e, "noting a publication served");
         }
@@ -1391,17 +1474,20 @@ impl Publications {
             _ => bytes,
         };
         let mut response = respond(&name, &content_type, bytes.into(), &policy);
+        // A limited link's views are counted here, so a cache in between mustn't answer for it.
         response.headers_mut().insert(
             header::CACHE_CONTROL,
-            HeaderValue::from_static("private, max-age=300"),
+            HeaderValue::from_static(match limited {
+                true => "no-store",
+                false => "private, max-age=300",
+            }),
         );
-        // A sandboxed page's origin is opaque, so its fonts, which load in CORS mode, are cross-origin to it.
-        if content_type.starts_with("font/") {
-            response.headers_mut().insert(
-                header::ACCESS_CONTROL_ALLOW_ORIGIN,
-                HeaderValue::from_static("*"),
-            );
-        }
+        // The link is public, and no credential goes with a request for it, so any page may read it: a web app that
+        // opens files from a URL, and a sandboxed page's fonts, which load in CORS mode from its opaque origin.
+        response.headers_mut().insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
         response
     }
 
@@ -1421,6 +1507,7 @@ impl Publications {
     }
 }
 
+pub mod handlers;
 mod unfurl;
 
 #[cfg(test)]
