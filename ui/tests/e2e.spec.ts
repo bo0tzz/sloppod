@@ -5679,6 +5679,36 @@ test('parks a session and wakes it by sending a message', async ({ page }) => {
   await expect(parked.getByTestId('session-row').filter({ hasText: 'Park me' })).toHaveCount(0);
 });
 
+test('a reply read just as the session parks stays read, whichever of the two the page hears of first', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const id = await createSession(page, 'Read me as you park me in sloppod');
+  await finishTurn(page);
+  // The read report goes out only once parking is answered, and that answer reaches the page only after the read's
+  // push: it was sent before the read moved, with the same `updated_at`.
+  let parkAnswered!: () => void;
+  const parking = new Promise<void>((resolve) => (parkAnswered = resolve));
+  await page.route(`**/api/v1/sessions/${id}/read`, async (route) => {
+    await parking;
+    await route.continue();
+  });
+  await rejectProposal(page, id);
+  let parked!: () => void;
+  const answered = new Promise<void>((resolve) => (parked = resolve));
+  await page.route(`**/api/v1/sessions/${id}/park`, async (route) => {
+    const response = await route.fetch();
+    parkAnswered();
+    await readReply(page, id);
+    await page.waitForTimeout(300);
+    await route.fulfill({ response });
+    parked();
+  });
+  await page.getByRole('button', { name: 'Session actions' }).click();
+  await page.getByRole('menuitem', { name: 'Park' }).click();
+  await answered;
+  await expect(page.getByTestId('parked-sessions').getByTestId('session-row').filter({ hasText: 'Read me as you park me' })).toBeVisible();
+  await expect(page.getByTestId('session-list').getByTestId('session-row').filter({ hasText: 'Read me as you park me' })).toHaveCount(0);
+});
+
 test('an archived session is read-only, listed apart, and resumed from its menu or the banner', async ({ page }) => {
   await page.setViewportSize({ width: 1400, height: 900 });
   const id = await createSession(page, 'Archive me in sloppod');
