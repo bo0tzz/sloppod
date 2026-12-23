@@ -92,6 +92,10 @@ pub struct Window {
     pub utilization: Option<f64>,
     pub resets_at: Option<DateTime<Utc>>,
     pub status: QuotaStatus,
+    /// The report said this window, one of [`MODEL_WINDOWS`], refuses its model's requests: see
+    /// [`QuotaWindow::refused`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
 }
 
 /// A window as kept, with when it was reported.
@@ -245,26 +249,34 @@ pub fn from_claude(info: &Value, observed_at: DateTime<Utc>) -> Option<Observati
                     .as_str()
                     .and_then(claude_status)
                     .unwrap_or_else(|| status_of(utilization)),
+                refused: false,
             },
         );
     }
-    if let (Some(name), Some(utilization)) =
-        (info["rateLimitType"].as_str(), info["utilization"].as_f64())
+    let limiting = info["rateLimitType"].as_str();
+    if let Some(name) = limiting
+        && (info["utilization"].is_number() || status == QuotaStatus::Rejected)
     {
         windows.entry(name.to_owned()).or_insert(Window {
-            utilization: Some(utilization),
+            utilization: info["utilization"].as_f64(),
             resets_at: epoch(&info["resetsAt"]),
             status,
+            refused: false,
         });
     }
-    let account_wide_reset = windows
+    let shared_reset = windows
         .iter()
-        .filter(|(name, w)| window_model(name).is_none() && w.status == QuotaStatus::Rejected)
+        .filter(|(name, w)| is_shared(name) && w.status == QuotaStatus::Rejected)
         .map(|(_, w)| w.resets_at)
         .max();
-    let (limited, resets_at) = match info["rateLimitType"].as_str().and_then(window_model) {
+    let (limited, resets_at) = match limiting.filter(|name| window_model(name).is_some()) {
         _ if status != QuotaStatus::Rejected => (false, None),
-        Some(_) => (account_wide_reset.is_some(), account_wide_reset.flatten()),
+        Some(name) => {
+            if let Some(window) = windows.get_mut(name) {
+                window.refused = true;
+            }
+            (shared_reset.is_some(), shared_reset.flatten())
+        }
         None => (true, epoch(&info["resetsAt"])),
     };
     Some(Observation {
@@ -274,6 +286,12 @@ pub fn from_claude(info: &Value, observed_at: DateTime<Utc>) -> Option<Observati
         resets_at,
         windows,
     })
+}
+
+/// Whether a window counts the account's included use of every model: not one model's, nor the usage credits
+/// (`overage`) spent past them.
+fn is_shared(window: &str) -> bool {
+    window != "overage" && window_model(window).is_none()
 }
 
 /// Claude's weekly windows that count one model's use alone, and that model: when one runs out, the model's requests
@@ -313,7 +331,7 @@ pub fn limit_for(quota: &Quota, model: Option<&str>) -> Option<Limit> {
     quota
         .windows
         .iter()
-        .filter(|w| w.status == QuotaStatus::Rejected)
+        .filter(|w| w.refused)
         .filter(|w| {
             window_model(&w.window)
                 .is_some_and(|counted| model.as_deref().is_none_or(|m| m.contains(counted)))
@@ -376,6 +394,7 @@ pub fn from_codex(usage: &Value, now: DateTime<Utc>) -> Result<Option<Observatio
                 utilization: Some(utilization),
                 resets_at: Some(resets_at),
                 status: status_of(Some(utilization)),
+                refused: false,
             },
         );
     }
@@ -630,7 +649,11 @@ impl QuotaRow {
                 .0
                 .into_iter()
                 .map(|(window, kept)| {
-                    let w = kept.window;
+                    let mut w = kept.window;
+                    // Like a limit, a refusal whose reset isn't known reads as resetting when it's tried again.
+                    if w.refused && w.resets_at.is_none() {
+                        w.resets_at = Some(kept.observed_at + PROBE_AFTER);
+                    }
                     if over(w.resets_at) {
                         QuotaWindow {
                             window,
@@ -640,6 +663,7 @@ impl QuotaRow {
                             started_at: w.resets_at.map(|at| at.to_rfc3339()),
                             projected: None,
                             runs_out_at: None,
+                            refused: false,
                         }
                     } else {
                         let started_at = kept
@@ -663,6 +687,7 @@ impl QuotaRow {
                             runs_out_at: projection
                                 .and_then(|p| p.runs_out_at)
                                 .map(|at| at.to_rfc3339()),
+                            refused: w.refused,
                         }
                     }
                 })
@@ -990,15 +1015,16 @@ mod tests {
                 utilization: Some(0.62),
                 resets_at: DateTime::from_timestamp(1_793_620_000, 0),
                 status: QuotaStatus::Warning,
+                refused: false,
             }
         );
     }
 
     #[test]
     fn a_spent_window_of_one_model_does_not_limit_the_account() {
-        let fable = |five_hour: &str| {
+        let fable = |status: &str, five_hour: &str, overage: &str| {
             json!({
-                "status": "rejected",
+                "status": status,
                 "resetsAt": 1_793_620_000,
                 "rateLimitType": "seven_day_overage_included",
                 "utilization": 1.0,
@@ -1006,35 +1032,53 @@ mod tests {
                     "five_hour": {"utilization": 0.3, "resetsAt": 1_793_190_000, "status": five_hour},
                     "seven_day": {"utilization": 0.7, "resetsAt": 1_793_620_000, "status": "allowed"},
                     "seven_day_overage_included": {"utilization": 1.0, "resetsAt": 1_793_620_000, "status": "rejected"},
+                    "overage": {"utilization": 1.0, "status": overage},
                 },
             })
         };
-        let observation = from_claude(&fable("allowed"), Utc::now()).unwrap();
+        // Fable's allowance and the usage credits spent, the shared windows not: only Fable is refused.
+        let observation =
+            from_claude(&fable("rejected", "allowed", "rejected"), Utc::now()).unwrap();
         assert!(!observation.limited);
         assert_eq!(observation.resets_at, None);
-        assert_eq!(
-            observation.windows["seven_day_overage_included"].status,
-            QuotaStatus::Rejected
-        );
-        // Unless a window of the whole account ran out too: then it's limited until that one resets.
-        let observation = from_claude(&fable("rejected"), Utc::now()).unwrap();
+        let spent = &observation.windows["seven_day_overage_included"];
+        assert_eq!(spent.status, QuotaStatus::Rejected);
+        assert!(spent.refused);
+        // Usage credits left: Fable runs on them, so it isn't refused, though its window shows spent.
+        let observation = from_claude(&fable("allowed", "allowed", "allowed"), Utc::now()).unwrap();
+        assert!(!observation.limited);
+        let spent = &observation.windows["seven_day_overage_included"];
+        assert_eq!(spent.status, QuotaStatus::Rejected);
+        assert!(!spent.refused);
+        // A shared window spent too: the account is limited until that one resets.
+        let observation =
+            from_claude(&fable("rejected", "rejected", "rejected"), Utc::now()).unwrap();
         assert!(observation.limited);
         assert_eq!(
             observation.resets_at,
             DateTime::from_timestamp(1_793_190_000, 0)
         );
+        // A report of the refusal alone, without utilization, still keeps it and its reset.
+        let bare = json!({"status": "rejected", "resetsAt": 1_793_620_000, "rateLimitType": "seven_day_overage_included"});
+        let observation = from_claude(&bare, Utc::now()).unwrap();
+        assert!(!observation.limited);
+        let spent = &observation.windows["seven_day_overage_included"];
+        assert!(spent.refused);
+        assert_eq!(spent.utilization, None);
+        assert_eq!(spent.resets_at, DateTime::from_timestamp(1_793_620_000, 0));
     }
 
     #[test]
     fn a_model_is_refused_by_its_own_window_and_the_default_by_any() {
-        let window = |name: &str, status| QuotaWindow {
+        let window = |name: &str, refused| QuotaWindow {
             window: name.into(),
             utilization: Some(1.0),
             resets_at: Some("2026-12-30T10:00:00Z".into()),
-            status,
+            status: QuotaStatus::Rejected,
             started_at: None,
             projected: None,
             runs_out_at: None,
+            refused,
         };
         let mut quota = Quota {
             credential_id: Uuid::nil(),
@@ -1043,8 +1087,8 @@ mod tests {
             limited: false,
             resets_at: None,
             windows: vec![
-                window("seven_day", QuotaStatus::Allowed),
-                window("seven_day_overage_included", QuotaStatus::Rejected),
+                window("overage", false),
+                window("seven_day_overage_included", true),
             ],
             observed_at: "2026-12-23T10:00:00Z".into(),
             banked_resets: None,
@@ -1057,7 +1101,7 @@ mod tests {
         assert_eq!(limit_for(&quota, None), fable_reset);
         assert_eq!(limit_for(&quota, Some("sonnet")), None);
         assert_eq!(limit_for(&quota, Some("claude-opus-5-5")), None);
-        quota.windows[1].status = QuotaStatus::Warning;
+        quota.windows[1].refused = false;
         assert_eq!(limit_for(&quota, None), None);
         quota.limited = true;
         quota.resets_at = Some("2026-12-23T15:00:00Z".into());
@@ -1111,6 +1155,7 @@ mod tests {
                 utilization: Some(0.415),
                 resets_at: DateTime::from_timestamp(1_793_620_000, 0),
                 status: QuotaStatus::Allowed,
+                refused: false,
             }
         );
         assert_eq!(window_name(7_200), "2_hour");
@@ -1162,6 +1207,7 @@ mod tests {
                             utilization: Some(*utilization),
                             resets_at: None,
                             status: status_of(Some(*utilization)),
+                            refused: false,
                         },
                     )
                 })
@@ -1210,6 +1256,7 @@ mod tests {
                             utilization: Some(1.0),
                             resets_at: Some(at("2026-10-28T13:00:00Z")),
                             status: QuotaStatus::Rejected,
+                            refused: false,
                         },
                         observed_at: at("2026-10-28T12:00:00Z"),
                         started_at: None,
@@ -1222,6 +1269,7 @@ mod tests {
                             utilization: Some(0.7),
                             resets_at: Some(at("2026-11-01T00:00:00Z")),
                             status: QuotaStatus::Allowed,
+                            refused: false,
                         },
                         observed_at: at("2026-10-28T12:00:00Z"),
                         started_at: None,
@@ -1247,6 +1295,7 @@ mod tests {
                 started_at: Some("2026-10-28T13:00:00+00:00".into()),
                 projected: None,
                 runs_out_at: None,
+                refused: false,
             }
         );
         assert_eq!(after.windows[1].utilization, Some(0.7));
@@ -1264,6 +1313,7 @@ mod tests {
                     utilization: Some(0.5),
                     resets_at: Some(window_resets),
                     status: QuotaStatus::Allowed,
+                    refused: false,
                 },
             )]
             .into(),
@@ -1471,6 +1521,7 @@ mod tests {
                 utilization: Some(0.2),
                 resets_at: Some(passed),
                 status: QuotaStatus::Allowed,
+                refused: false,
             },
         );
         store(&db, credential, &before).await.unwrap();
@@ -1533,6 +1584,7 @@ mod tests {
                     utilization: Some(utilization),
                     resets_at: Some(at(resets)),
                     status: QuotaStatus::Allowed,
+                    refused: false,
                 },
             )]
             .into(),
