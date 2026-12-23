@@ -115,11 +115,10 @@ async fn delete_graph(
     User(user): User,
     Path(id): Path<Uuid>,
 ) -> ApiResult<impl IntoResponse> {
-    if super::delete_graph(&state.db, &user, id).await? {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(not_found())
-    }
+    super::delete_graph(&state.db, &user, id)
+        .await
+        .map_err(work_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn frontier(

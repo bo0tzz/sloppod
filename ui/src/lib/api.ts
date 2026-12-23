@@ -1437,6 +1437,9 @@ export const api = {
   listWorkGraphs: () => call<WorkGraph[]>('GET', '/work/graphs'),
   createWorkGraph: (name: string) => call<WorkGraph>('POST', '/work/graphs', { name }),
   getWorkGraph: (id: string) => call<WorkGraph & { items: WorkItem[] }>('GET', `/work/graphs/${encodeURIComponent(id)}`),
+  renameWorkGraph: (id: string, name: string) => call<WorkGraph>('PATCH', `/work/graphs/${encodeURIComponent(id)}`, { name }),
+  /** Deletes the graph with its items and history, for good; refused (409) while an autopilot run goes on it. */
+  deleteWorkGraph: (id: string) => call<void>('DELETE', `/work/graphs/${encodeURIComponent(id)}`),
   workFrontier: (id: string) => call<WorkItem[]>('GET', `/work/graphs/${encodeURIComponent(id)}/frontier`),
   workCosts: (id: string) => call<WorkCosts>('GET', `/work/graphs/${encodeURIComponent(id)}/costs`),
   getWorkItem: (id: string) => call<WorkItem>('GET', `/work/items/${encodeURIComponent(id)}`),

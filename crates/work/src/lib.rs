@@ -326,17 +326,29 @@ pub async fn create_graph(db: &PgPool, owner: &str, name: &str) -> WorkResult<Wo
     }
 }
 
-/// Deletes a graph with everything in it, its history included.
-pub async fn delete_graph(db: &PgPool, owner: &str, id: Uuid) -> sqlx::Result<bool> {
-    Ok(
-        sqlx::query("delete from work_graphs where id = $1 and owner = $2")
-            .bind(id)
-            .bind(owner)
-            .execute(db)
-            .await?
-            .rows_affected()
-            > 0,
+/// Deletes a graph with everything in it, its history included. Refused while an autopilot run on it goes: stopping
+/// the run first decides what becomes of its sessions.
+pub async fn delete_graph(db: &PgPool, owner: &str, id: Uuid) -> WorkResult<()> {
+    let mut tx = db.begin().await?;
+    // Locked first, so a run starting meanwhile either shows below or waits and then finds the graph gone.
+    lock_graph(&mut tx, owner, id).await?;
+    let running: bool = sqlx::query_scalar(
+        "select exists (select 1 from autopilot_runs where graph_id = $1 and stopped_at is null)",
     )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if running {
+        return conflict(
+            "an autopilot run is going on this graph: stop it before deleting the graph",
+        );
+    }
+    sqlx::query("delete from work_graphs where id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn rename_graph(
