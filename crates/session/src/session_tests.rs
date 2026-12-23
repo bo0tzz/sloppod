@@ -4428,14 +4428,15 @@ async fn a_session_parked_while_it_waits_for_its_limit_is_woken_at_the_reset() {
 
 /// The safety net for a limit the hub missed: an autopilot session that would be parked as idle is given the wait,
 /// and parked, the reset still wakes it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_session_given_a_missed_limit_s_wait_is_woken_at_the_reset() {
     let mut h = Harness::ready().await;
     let turn = h.prompt("Work");
     let request = h.next().await;
     h.respond(&request, json!({"stopReason": "end_turn"})).await;
     turn.await.unwrap().unwrap();
-    let until = chrono::Utc::now() + chrono::Duration::hours(1);
+    let until =
+        START.parse::<chrono::DateTime<chrono::Utc>>().unwrap() + chrono::Duration::hours(1);
 
     h.hub.wait_for_limit(h.id, until).await;
     assert_eq!(h.hub.limited_until(h.id).await, Some(until));
@@ -4453,7 +4454,8 @@ async fn a_session_given_a_missed_limit_s_wait_is_woken_at_the_reset() {
     .unwrap();
     let mut woken = wakes(&h.hub);
 
-    h.hub.resume_after_limit(h.id, until).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    tokio::time::advance(Duration::from_secs(60 * 60 + 60)).await;
     assert_eq!(woken.recv().await, Some((h.id, WakeFor::LimitReset)));
     assert!(kept_texts(&h).await[0].contains("usage limit"));
     assert_eq!(h.hub.limited_until(h.id).await, None);

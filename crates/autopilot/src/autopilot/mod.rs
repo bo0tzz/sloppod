@@ -1374,10 +1374,17 @@ async fn park_idle(state: &AppState, run: &Run) {
             continue;
         };
         // Parked as idle, a session whose turn ended at its usage limit unnoticed would never wake to finish its item.
-        if let Some(until) = limits::missed(state, &session).await {
-            tracing::info!(session = %id, run = %run.id, %until, "an idle autopilot session ended at its usage limit");
-            state.hub.wait_for_limit(id, until).await;
-            if until <= Utc::now() {
+        match limits::missed(state, &session).await {
+            Ok(Some(until)) => {
+                tracing::info!(session = %id, run = %run.id, %until, "an idle autopilot session ended at its usage limit");
+                state.hub.wait_for_limit(id, until).await;
+                if until <= Utc::now() {
+                    continue;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "not parking an idle autopilot session whose transcript can't be read");
                 continue;
             }
         }
