@@ -708,12 +708,19 @@ async fn steering_a_message_while_the_agent_is_down_leaves_it_queued() {
     // The agent that comes back gets it.
     h.replace_agent().await;
     let request = h.next().await;
-    assert_eq!(prompt_text(&request), ["First", "Steered"]);
+    assert_eq!(
+        prompt_text(&request),
+        ["First", "Steered", crate::session::CUT_OFF_NOTICE]
+    );
     h.respond(&request, json!({"stopReason": "end_turn"})).await;
     second.await.unwrap().unwrap();
     assert_eq!(
         h.user_messages(),
-        [("First".to_owned(), false), ("Steered".to_owned(), false)]
+        [
+            ("First".to_owned(), false),
+            (crate::session::CUT_OFF_NOTICE.to_owned(), false),
+            ("Steered".to_owned(), false)
+        ]
     );
 }
 
@@ -730,7 +737,10 @@ async fn the_uis_hear_the_queue_empty_when_an_agent_coming_up_runs_it() {
 
     h.replace_agent().await;
     let request = h.next().await;
-    assert_eq!(prompt_text(&request), ["First", "Queued"]);
+    assert_eq!(
+        prompt_text(&request),
+        ["First", "Queued", crate::session::CUT_OFF_NOTICE]
+    );
     let mut told = None;
     while let Ok(event) = events.try_recv() {
         if let UiEvent::Notification { message, .. } = event
@@ -9158,4 +9168,198 @@ async fn a_stop_made_before_a_turn_is_taken_over_answers_its_permission_requests
             answered = true;
         }
     }
+}
+
+impl Harness {
+    /// The session's pod is recreated: the link drops, and a new one launches an agent afresh, which comes up.
+    async fn fresh_agent(&mut self) {
+        self.drop_link().await;
+        let (tx, to_agent) = mpsc::unbounded_channel();
+        self.agent = Arc::new(AgentConn::new(tx));
+        self.to_agent = to_agent;
+        self.hub.attach_agent(self.id, self.agent.clone()).await;
+        self.agent_ready().await;
+    }
+
+    /// The tool call ids the log has marked failed.
+    fn failed_tools(&self) -> Vec<String> {
+        self.store
+            .updates(self.id)
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "tool_call_update" && u["status"] == "failed")
+            .map(|u| u["toolCallId"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    /// The titles of the turn-end markers logged so far.
+    fn markers(&self) -> Vec<String> {
+        self.store
+            .updates(self.id)
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "notice")
+            .map(|u| u["title"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+}
+
+/// The 2026-12-23 roll: a turn adopted from the replica that shut down was running a tool call when the session's pod
+/// was recreated. The new agent carries on with it, told why, rather than the session sitting idle with the tool call
+/// shown running.
+#[tokio::test]
+async fn an_adopted_turn_whose_pod_is_recreated_carries_on_in_the_new_agent() {
+    let turn = json!({"jsonrpc": "2.0", "id": 7, "method": "session/prompt", "params": {"sessionId": "agent-session"}});
+    let mut h = Harness::adopted(vec![turn], Vec::new()).await;
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        tool_update("tool_call", "in_progress"),
+    )
+    .await;
+
+    h.fresh_agent().await;
+    let request = h.next().await;
+    assert_eq!(request["method"], "session/prompt");
+    assert_eq!(prompt_text(&request), [crate::session::CUT_OFF_NOTICE]);
+    assert_eq!(h.failed_tools(), ["t1"]);
+    assert_eq!(h.phase().await, "working");
+    assert!(
+        h.store
+            .updates(h.id)
+            .iter()
+            .any(|u| u["content"]["text"] == crate::session::CUT_OFF_NOTICE),
+        "the user sees why it carries on"
+    );
+
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(h.phase().await, "idle");
+}
+
+#[tokio::test]
+async fn a_turn_stopped_before_its_pod_is_recreated_ends_stopped() {
+    let mut h = Harness::ready().await;
+    let _turn = h.prompt("Work");
+    h.next().await;
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        tool_update("tool_call", "in_progress"),
+    )
+    .await;
+    h.hub.cancel(h.id, "a test").await;
+    assert_eq!(h.next().await["method"], "session/cancel");
+
+    // The pod goes before the agent answers the cancel.
+    h.fresh_agent().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.agent_sent_nothing();
+    assert_eq!(h.hub.turns_ended(h.id).await, (1, Some(TurnEnd::Cancelled)));
+    assert_eq!(h.markers(), ["Stopped"]);
+    assert_eq!(h.failed_tools(), ["t1"]);
+    assert_eq!(h.phase().await, "idle");
+}
+
+#[tokio::test]
+async fn a_turn_stopped_while_its_agent_was_gone_ends_stopped() {
+    let mut h = Harness::ready().await;
+    let _turn = h.prompt("Work");
+    h.next().await;
+    h.drop_link().await;
+    h.hub.cancel(h.id, "a test").await;
+
+    let (tx, to_agent) = mpsc::unbounded_channel();
+    h.agent = Arc::new(AgentConn::new(tx));
+    h.to_agent = to_agent;
+    h.hub.attach_agent(h.id, h.agent.clone()).await;
+    h.agent_ready().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.agent_sent_nothing();
+    assert_eq!(h.hub.turns_ended(h.id).await, (1, Some(TurnEnd::Cancelled)));
+    assert_eq!(h.phase().await, "idle");
+}
+
+/// The control: an agent that outlived its link still has its turn, and isn't told it lost it.
+#[tokio::test]
+async fn a_turn_whose_agent_outlives_its_link_isnt_cut_off() {
+    let mut h = Harness::ready().await;
+    let _turn = h.prompt("Work");
+    let turn = h.next().await;
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        tool_update("tool_call", "in_progress"),
+    )
+    .await;
+    h.drop_link().await;
+    h.relink(vec![turn.clone()]).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.agent_sent_nothing();
+    assert!(h.failed_tools().is_empty());
+    assert_eq!(h.phase().await, "working");
+
+    // Its link goes again once the turn has ended: a later fresh agent has nothing to carry on.
+    h.respond(&turn, json!({"stopReason": "end_turn"})).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.fresh_agent().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.agent_sent_nothing();
+    assert_eq!(h.phase().await, "idle");
+}
+
+#[test]
+fn open_tools_are_those_the_log_leaves_running() {
+    let log = [
+        json!({"sessionUpdate": "tool_call", "toolCallId": "a", "status": "pending"}),
+        json!({"sessionUpdate": "tool_call", "toolCallId": "b"}),
+        json!({"sessionUpdate": "tool_call", "toolCallId": "c", "status": "completed"}),
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "a", "status": "in_progress"}),
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "b", "status": "failed"}),
+        json!({"sessionUpdate": "tool_call", "toolCallId": "d", "status": "in_progress"}),
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "d", "content": []}),
+        json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hi"}}),
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "e", "status": "in_progress"}),
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "f", "title": "no status"}),
+    ];
+    assert_eq!(crate::session::open_tools(log.iter()), ["a", "d", "e"]);
+}
+
+/// A Stop that comes once the new pod's link is up, while its agent is still starting, holds too.
+#[tokio::test]
+async fn a_turn_stopped_while_its_new_agent_starts_ends_stopped() {
+    let mut h = Harness::ready().await;
+    let _turn = h.prompt("Work");
+    h.next().await;
+    h.drop_link().await;
+    let (tx, to_agent) = mpsc::unbounded_channel();
+    h.agent = Arc::new(AgentConn::new(tx));
+    h.to_agent = to_agent;
+    h.hub.attach_agent(h.id, h.agent.clone()).await;
+    h.hub.cancel(h.id, "a test").await;
+
+    h.agent_ready().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.agent_sent_nothing();
+    assert_eq!(h.hub.turns_ended(h.id).await, (1, Some(TurnEnd::Cancelled)));
+    assert_eq!(h.phase().await, "idle");
+}
+
+/// The new pod's link can replace the old one before the old one's end is heard: the turn is cut off all the same.
+#[tokio::test]
+async fn a_turn_whose_link_is_replaced_before_it_ends_carries_on_in_the_new_agent() {
+    let turn = json!({"jsonrpc": "2.0", "id": 7, "method": "session/prompt", "params": {"sessionId": "agent-session"}});
+    let mut h = Harness::adopted(vec![turn], Vec::new()).await;
+    let old = h.agent.clone();
+    let (tx, to_agent) = mpsc::unbounded_channel();
+    h.agent = Arc::new(AgentConn::new(tx));
+    h.to_agent = to_agent;
+    h.hub.attach_agent(h.id, h.agent.clone()).await;
+    h.hub.detach_agent(h.id, &old).await;
+
+    h.agent_ready().await;
+    let request = h.next().await;
+    assert_eq!(prompt_text(&request), [crate::session::CUT_OFF_NOTICE]);
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
 }

@@ -164,6 +164,39 @@ fn agent_blocks(q: &Queued) -> Vec<Value> {
         .collect()
 }
 
+/// What an agent started afresh is told when the last one's link went in its turn, which nobody stopped: it carries on.
+pub const CUT_OFF_NOTICE: &str = "sloppod: your agent was started again while you worked (its pod or its link went), \
+ending your turn: the running tool call, your background tasks and any question you awaited are gone; your files in \
+/workspace are intact. Check what finished, then carry on.";
+
+/// How far back in a session's log [`Hub::close_open_tools`] looks for tool calls left running.
+const OPEN_TOOLS_LOOKBACK: i64 = 2000;
+
+/// The tool calls `updates`, a stretch of a session's log, leaves running, by id, in the order they started.
+pub(crate) fn open_tools<'a>(updates: impl IntoIterator<Item = &'a Value>) -> Vec<String> {
+    let mut open: Vec<String> = Vec::new();
+    for update in updates {
+        let (Some(kind), Some(tool)) = (
+            update["sessionUpdate"].as_str(),
+            update["toolCallId"].as_str(),
+        ) else {
+            continue;
+        };
+        // A call opens with no status; an update with an active one stands for a call that started before the stretch.
+        let status = match (kind, update["status"].as_str()) {
+            ("tool_call", status) => status.unwrap_or("pending"),
+            ("tool_call_update", Some(status)) => status,
+            _ => continue,
+        };
+        if matches!(status, "completed" | "failed") {
+            open.retain(|t| t != tool);
+        } else if !open.iter().any(|t| t == tool) {
+            open.push(tool.to_owned());
+        }
+    }
+    open
+}
+
 /// A notice, as a prompt of its own.
 fn notice_queued(text: &str) -> Queued {
     Queued {
@@ -629,6 +662,10 @@ struct LiveState {
     /// The notice is the owner's restart, which the supervisor refuses if a command of the agent runs by then
     /// (`RestartRefused`).
     restart_asked: bool,
+    /// The agent's link went in a turn sent on it, and no link has taken the agent over since: `Some((request, stopped))`, where
+    /// `stopped` says someone stopped the turn. An agent started afresh ends that turn, and carries on with it unless
+    /// it was stopped ([`Hub::agent_ready`]).
+    cut_off: Option<(i64, bool)>,
     /// The session was stopped: nothing queued for it runs any more.
     stopped: bool,
     /// The last `seq` given to a queued prompt.
@@ -684,8 +721,19 @@ impl LiveState {
     }
 
     /// The agent's link went: the turns sent on it wait, held, for the next link to say whether the agent has them,
-    /// as after a restart. (A steer's sender puts it back itself when its answer is dropped.)
-    fn link_lost(&mut self) {
+    /// as after a restart, and a turn sent on it is noted as cut off, for a new agent to end ([`Hub::agent_ready`]), unless
+    /// the next link finds the agent still running. (A steer's sender puts it back itself when its answer is dropped.)
+    fn link_lost(&mut self, agent: &Arc<AgentConn>) {
+        // The owner's restart in the turn tells the next agent itself.
+        if let Some(request) = self.prompt_request
+            && self.restart_notice.is_none()
+        {
+            let stopped = self
+                .stopped_prompt
+                .as_ref()
+                .is_some_and(|(a, r)| Arc::ptr_eq(a, agent) && *r == request);
+            self.cut_off = Some((request, stopped));
+        }
         // A silent prompt's silence goes on under the next link (#633), unless background tasks of the agent's own
         // run: the next link can't tell when they end, as their tracking starts afresh with it.
         let quiet = self.background.in_process(Instant::now()) == 0;
@@ -786,6 +834,7 @@ fn unneeded(live: &Arc<Live>) -> bool {
         && state.permissions.is_empty()
         && state.limited_until.is_none()
         && state.restart_notice.is_none()
+        && state.cut_off.is_none()
 }
 
 impl Live {
@@ -3095,7 +3144,7 @@ impl Hub {
             let mut state = live.state.lock().await;
             if let Some(old) = state.agent.replace(agent) {
                 old.close();
-                state.link_lost();
+                state.link_lost(&old);
             }
             state.agent_session_id = None;
             state.turn_running = false;
@@ -3339,6 +3388,8 @@ impl Hub {
         {
             let live = self.live(id);
             let mut state = live.state.lock().await;
+            // The agent outlived its link: it says itself how what it was doing went.
+            state.cut_off = None;
             self.settle_restored(id, &mut state, &open).await;
         }
         self.broadcast_queue(id).await;
@@ -3382,12 +3433,13 @@ impl Hub {
                         None
                     }
                 };
-                self.agent_ready(
+                self.ready(
                     id,
                     agent,
                     running.ready.agent_session_id,
                     agent_state,
                     pending,
+                    false,
                 )
                 .await
             }
@@ -3485,7 +3537,8 @@ impl Hub {
         }
     }
 
-    /// The agent is up; anything sent while it wasn't runs now, as one turn.
+    /// A newly started agent is up: what the last one left unfinished is ended, and anything sent while no agent was
+    /// up runs now, as one turn.
     pub async fn agent_ready(
         self: &Arc<Self>,
         id: Uuid,
@@ -3494,7 +3547,50 @@ impl Hub {
         agent_state: Value,
         pending: Option<Vec<Value>>,
     ) {
-        let queued = {
+        if !self.live(id).state.lock().await.runs_on(agent) {
+            return;
+        }
+        // Whatever the last agent had running went with it.
+        self.close_open_tools(id).await;
+        self.ready(id, agent, agent_session_id, agent_state, pending, true)
+            .await
+    }
+
+    /// Fails the tool calls the session's log shows running: none runs any more, as the agent that ran them is gone.
+    /// Only the log's last [`OPEN_TOOLS_LOOKBACK`] events are looked at.
+    async fn close_open_tools(&self, id: Uuid) {
+        let events = match self
+            .store
+            .events_before(id, i64::MAX, OPEN_TOOLS_LOOKBACK)
+            .await
+        {
+            Ok(events) => events,
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "reading the tool calls left running");
+                return;
+            }
+        };
+        for tool in open_tools(events.iter().map(|(_, _, update)| update)) {
+            self.record(
+                id,
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": tool, "status": "failed"}),
+            )
+            .await;
+        }
+    }
+
+    /// The agent is up; anything sent while it wasn't runs now, as one turn. `fresh`: it was started afresh, so a turn
+    /// the last one's link went in ends here, decided under the lock that makes it ready, so a Stop before then holds.
+    async fn ready(
+        self: &Arc<Self>,
+        id: Uuid,
+        agent: &Arc<AgentConn>,
+        agent_session_id: String,
+        agent_state: Value,
+        pending: Option<Vec<Value>>,
+        fresh: bool,
+    ) {
+        let (queued, held, cut_off) = {
             let live = self.live(id);
             let mut state = live.state.lock().await;
             if !state.runs_on(agent) {
@@ -3505,6 +3601,26 @@ impl Hub {
             state.loading = false;
             // A Stop made before this link has no turn to cancel: the agent isn't in one.
             state.stop_unlinked = None;
+            let cut_off = if fresh { state.cut_off.take() } else { None };
+            match cut_off {
+                // It ends as its Stop would have ended it, had the agent answered that: what it carried isn't sent
+                // again.
+                Some((request, true)) => {
+                    let before = state.in_flight.len();
+                    state
+                        .in_flight
+                        .retain(|h| !(h.restored && h.request == Some(request)));
+                    if state.in_flight.len() != before {
+                        self.save_queue(id, &state).await;
+                    }
+                }
+                Some((_, false)) => {
+                    tracing::info!(session = %id, "a new agent carries on with the turn its link went in");
+                    state.enqueue(notice_queued(CUT_OFF_NOTICE));
+                    self.save_queue(id, &state).await;
+                }
+                None => {}
+            }
             self.settle_restored(id, &mut state, &[]).await;
             if let Some(notice) = self.tools_arrived_with(id, agent).await {
                 state.enqueue(notice_queued(&notice));
@@ -3523,9 +3639,16 @@ impl Hub {
             } else {
                 self.set_phase(id, Phase::Idle).await;
             }
-            (queued, held)
+            (queued, held, cut_off)
         };
-        let (queued, held) = queued;
+        match cut_off {
+            Some((_, true)) => self.turn_finished(id, agent, TurnEnd::Cancelled).await,
+            Some((_, false)) => {
+                let notice = json!({"type": "text", "text": CUT_OFF_NOTICE});
+                self.record_notice(id, &notice, None, None).await;
+            }
+            None => {}
+        }
         if pending.is_none() && queued.is_empty() {
             self.traces().start_ended(id, "ready");
             return;
@@ -4139,7 +4262,7 @@ impl Hub {
                 return;
             }
             state.agent = None;
-            state.link_lost();
+            state.link_lost(agent);
             state.agent_session_id = None;
             state.turn_running = false;
             *live.commands.lock().expect("hub lock") = None;
@@ -6101,8 +6224,14 @@ impl Hub {
                     return Err(crate::agent::Redirected);
                 }
             }
-            // No agent is ready here yet: a link that takes over the agent mid-turn soon cancels it then.
-            _ => state.stop_unlinked = Some(Instant::now()),
+            // No agent is ready here yet: a link that takes over the agent mid-turn soon cancels it then, and an agent
+            // started afresh doesn't carry on with a turn its link went in.
+            _ => {
+                state.stop_unlinked = Some(Instant::now());
+                if let Some((_, stopped)) = state.cut_off.as_mut() {
+                    *stopped = true;
+                }
+            }
         }
         if let (Some(agent), Some(request)) = (state.agent.clone(), state.prompt_request) {
             state.stopped_prompt = Some((agent, request));
