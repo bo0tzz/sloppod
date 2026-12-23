@@ -1205,13 +1205,7 @@ async fn suggest_session(
                 .await?
                 .unwrap_or_default();
             let settings = crate::autopilot::settings(&state.db, &user, item.graph_id).await?;
-            let tokens: Vec<String> = state
-                .credentials
-                .github_users(&user)
-                .await?
-                .into_iter()
-                .map(|t| t.id.to_string())
-                .collect();
+            let tokens = state.credentials.github_users(&user).await?;
             Some(crate::starting::ForItem {
                 text: crate::starting::with_item(&item, &graph),
                 by_token: crate::starting::by_token(

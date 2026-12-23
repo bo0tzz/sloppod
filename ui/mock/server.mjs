@@ -3120,7 +3120,7 @@ async function handleApi(req, res, url) {
         const linked = item.links.filter((l) => l.kind === 'issue' || l.kind === 'pull_request').map((l) => l.target.split('#')[0]);
         // As `starting::by_token`: the graph's autopilot settings' grants of its repositories with a token.
         const byToken = autopilotGrants(item.graph_id).filter(
-          (g) => g.capability === 'repo' && credentials.some((c) => c.id === g.credential && c.kind === 'github-user') && linked.some((repo) => repo.toLowerCase() === String(g.params?.repo).toLowerCase()),
+          (g) => g.capability === 'repo' && credentials.some((c) => c.id === g.credential && c.kind === 'github-user' && tokenReaches(c, g.params?.repo)) && linked.some((repo) => repo.toLowerCase() === String(g.params?.repo).toLowerCase()),
         );
         const text = [`The work item: ${item.title}`, item.description, ...linked.map((repo) => `Repository: ${repo}`)].join('\n');
         fromItem = deriveRepo(text) ?? deriveRepo(text, byToken.map((g) => g.params.repo));

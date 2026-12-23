@@ -112,21 +112,26 @@ pub struct ForItem {
     pub by_token: Vec<StartingGrant>,
 }
 
-/// Those of a graph's autopilot settings' `grants` that grant one of `repos` with one of the owner's `tokens` (their
-/// ids; a deleted one is left out): the owner chose that credential for the graph's work, so a session started for
-/// one of its items may use it (ADR 29, 2026-12-23).
+/// Those of a graph's autopilot settings' `grants` that grant one of `repos` with one of the owner's `tokens` that
+/// still reaches it, as last read: the owner chose that credential for the graph's work, so a session started for one
+/// of its items may use it (ADR 29, 2026-12-23). One whose token is deleted or no longer reaches it is left out.
 pub fn by_token(
     grants: Vec<StartingGrant>,
     repos: &[&str],
-    tokens: &[String],
+    tokens: &[CredentialRow],
 ) -> Vec<StartingGrant> {
     grants
         .into_iter()
         .filter(|g| {
+            let Some(granted) = g.params["repo"].as_str().map(str::trim) else {
+                return false;
+            };
             g.capability.trim() == capability::REPO
-                && g.credential.as_ref().is_some_and(|c| tokens.contains(c))
-                && g.params["repo"].as_str().is_some_and(|granted| {
-                    find_repo(repos.iter().copied(), granted.trim()).is_some()
+                && find_repo(repos.iter().copied(), granted).is_some()
+                && g.credential.as_ref().is_some_and(|c| {
+                    tokens
+                        .iter()
+                        .any(|t| t.id.to_string() == *c && token_reaches(t, granted).is_some())
                 })
         })
         .collect()
@@ -702,6 +707,7 @@ mod tests {
     #[test]
     fn a_work_items_repository_only_a_token_reaches_comes_with_the_token_its_graphs_autopilot_grants_it_with()
      {
+        let tok = Uuid::from_u128(7).to_string();
         let grant = |repo: &str, credential: Option<&str>, params: Value| StartingGrant {
             capability: capability::REPO.into(),
             params: {
@@ -714,10 +720,10 @@ mod tests {
         let settings = vec![
             grant(
                 "bo0tzz/aur-operator",
-                Some("tok"),
+                Some(tok.as_str()),
                 json!({"branches": "named"}),
             ),
-            grant("bo0tzz/other", Some("tok"), json!({})),
+            grant("bo0tzz/other", Some(tok.as_str()), json!({})),
             grant("bo0tzz/dotfiles", None, json!({})),
             StartingGrant {
                 capability: capability::WEB_READ.into(),
@@ -727,11 +733,26 @@ mod tests {
         ];
         let linked = item(1, None, vec![link("issue", "BO0TZZ/aur-operator#1")]);
         let wanted = item_repos(&linked, &[]);
+        let reaching = token(7, "bo0tzz", &["bo0tzz/aur-operator", "bo0tzz/other"]);
         assert!(
-            by_token(settings.clone(), &wanted, &["deleted".into()]).is_empty(),
+            by_token(
+                settings.clone(),
+                &wanted,
+                &[token(8, "bo0tzz", &["bo0tzz/aur-operator"])]
+            )
+            .is_empty(),
             "not with a token the owner no longer has"
         );
-        let by_token = by_token(settings, &wanted, &["tok".into()]);
+        assert!(
+            by_token(
+                settings.clone(),
+                &wanted,
+                &[token(7, "bo0tzz", &["bo0tzz/other"])]
+            )
+            .is_empty(),
+            "not with a token that no longer reaches it, so the App's match stands"
+        );
+        let by_token = by_token(settings, &wanted, &[reaching]);
         assert_eq!(
             by_token.len(),
             1,
@@ -745,13 +766,13 @@ mod tests {
         let suggested = matched("Go.", Some(&about), &repos(), OFFERED);
         assert_eq!(suggested["repo"], "bo0tzz/aur-operator");
         assert_eq!(suggested["repo_from"], "work_item");
-        assert_eq!(suggested["credential"], "tok");
+        assert_eq!(suggested["credential"], tok.as_str());
         assert_eq!(suggested["branches"], "named");
 
         // The App's listing failing doesn't hold it up, since the token reaches it.
         assert_eq!(
             matched("Go.", Some(&about), &[], OFFERED)["credential"],
-            "tok"
+            tok.as_str()
         );
 
         // A repository the message names is the user's, through the App, not the graph's token.
@@ -785,7 +806,7 @@ mod tests {
             text: with_item(&linked, &[]),
             by_token: vec![grant(
                 "bo0tzz/aur-operator",
-                Some("tok"),
+                Some(tok.as_str()),
                 json!({"branches": "session"}),
             )],
         };

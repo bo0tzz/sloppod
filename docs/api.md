@@ -203,7 +203,7 @@ type StartingSet = {
   branches?: "named";    // that grant's branches, when it has them
   capabilities: string[]; // all those on by default (not "subsessions" or "codex")
   offered: string[];     // the built-ins the user can choose from
-  repos_error?: string;  // why there's no repository: listing the GitHub App's repositories failed (it's left out otherwise); the UI says so, and a first send stops once
+  repos_error?: string;  // listing the GitHub App's repositories failed (it's left out otherwise); `repo` can still be one a token reaches (above). With no `repo` and the repositories left as suggested, the UI says so and a first send stops once
 };
 
 type Session = {
