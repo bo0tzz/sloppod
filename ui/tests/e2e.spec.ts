@@ -11359,3 +11359,21 @@ test("an app the owner adds in Settings opens a matching shown file in a new tab
   await section.getByRole('button', { name: 'Remove Viewer' }).click();
   await expect(section.getByTestId('open-handler')).toHaveCount(1);
 });
+
+test("a limited link that ended since the card read it isn't copied: the card says so and offers Publish", async ({ page }) => {
+  const id = await createSession(page, 'Show: out/once.txt');
+  const card = page.getByTestId('shown-card');
+  await card.getByTestId('shown-publish').click();
+  await page.getByTestId('publish-dialog').getByTestId('publish-views').selectOption('1');
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(card.getByTestId('shown-publication-views')).toHaveText('1 view left');
+  await page.reload();
+  await expect(card.getByTestId('shown-copy-link')).toBeVisible();
+  // Its last view revokes it at the runtime, which the card doesn't hear of; the mock serves no links, so a revoke stands in.
+  const shown: { publication?: { id: string } }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
+  await page.request.delete(`/api/v1/publications/${shown[0].publication!.id}`);
+  await card.getByTestId('shown-copy-link').click();
+  await expect(card.getByTestId('shown-publish-error')).toContainText('used up or ended');
+  await expect(card.getByTestId('shown-copy-link')).toHaveCount(0);
+  await expect(card.getByTestId('shown-publish')).toHaveText('Publish');
+});

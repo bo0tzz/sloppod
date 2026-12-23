@@ -170,8 +170,21 @@
     }
   }
 
-  function copyLink() {
-    if (publication?.url) void linkCopier.copy(publicLink(publication));
+  async function copyLink() {
+    const shown = publication;
+    if (!shown?.url || !file) return;
+    // A limited link may have used its last view since this card read it, which nothing tells the card: it reads the
+    // link again first, rather than copy a dead one.
+    if (shown.views_left !== undefined) {
+      const live = await liveLink(file.session_id, file.id).catch(() => undefined);
+      if (live?.id !== shown.id || !isLive(live)) {
+        endedHere = shown.id;
+        if (live && isLive(live)) publishedHere = live;
+        publishError = 'Its link was used up or ended meanwhile: publish it again for a new one.';
+        return;
+      }
+    }
+    void linkCopier.copy(publicLink(shown));
   }
 
   function openImage() {
