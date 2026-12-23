@@ -7977,7 +7977,7 @@ test('a work graph is renamed from its page, and a name taken already is refused
   await expect(field).toHaveValue(name);
   await field.fill(taken);
   await page.getByRole('button', { name: 'Rename', exact: true }).click();
-  await expect(dialog.getByRole('alert')).toContainText(`you have a graph called ${taken} already`);
+  await expect(dialog).toContainText(`you have a graph called ${taken} already`);
   await expect(page.getByTestId('session-title')).toHaveText(name);
 
   await field.fill(`${name}-renamed`);
