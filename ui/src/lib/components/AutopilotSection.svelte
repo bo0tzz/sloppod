@@ -23,7 +23,7 @@
   import ModelField from './ModelField.svelte';
   import RepoGrantRows from './RepoGrantRows.svelte';
   import type { RepoRow, TokenChoice } from './StartingCard.svelte';
-  import { reachedAs, refreshedToken, tokenChoice, withToken } from '#lib/repos.ts';
+  import { refreshedToken, tokenChoice, withToken } from '#lib/repos.ts';
   import PhaseBadge from './PhaseBadge.svelte';
 
   /**
@@ -125,26 +125,10 @@
     return [...counts].sort((a, b) => b[1] - a[1]).map(([repo]) => repo);
   });
 
-  /** `repo` as the App or a token reaches it, so a row keeps its repository when it changes who it acts as; else ''. */
-  function reachedBy(credential: string | null, repo: string): string {
-    if (!repo) return '';
-    const token = tokens.find((t) => t.id === credential);
-    if (token) return reachedAs(token, repo) ?? '';
-    return appRepos.find((r) => r.toLowerCase() === repo.toLowerCase()) ?? '';
-  }
-
   function changeRow(id: number, change: Partial<RepoRow>) {
     repoRows = repoRows.map((row) => (row.id === id ? { ...row, ...change } : row));
   }
 
-  /** A token read again: a repository picked with it is spelled as it lists it, or unpicked if it no longer reaches it. */
-  function applyRefreshed(fresh: TokenChoice | null) {
-    if (!fresh) return;
-    tokens = withToken(tokens, fresh);
-    repoRows = repoRows.map((row) =>
-      row.credential === fresh.id && row.repo ? { ...row, repo: reachedAs(fresh, row.repo) ?? '' } : row,
-    );
-  }
 
   async function load() {
     try {
@@ -619,10 +603,10 @@
               onRemove={(id) => (repoRows = repoRows.filter((row) => row.id !== id))}
               onRepo={(id, repo) => changeRow(id, { repo })}
               onIdentity={(id, credential) => {
-                const repo = repoRows.find((row) => row.id === id)?.repo ?? '';
-                changeRow(id, { credential, repo: reachedBy(credential, repo) });
+                // The row keeps its repository: saving refuses one the identity doesn't reach, rather than drop it.
+                changeRow(id, { credential });
                 // It may reach repositories now that it didn't when it was last read.
-                if (credential) void refreshedToken(credential).then(applyRefreshed);
+                if (credential) void refreshedToken(credential).then((fresh) => (tokens = withToken(tokens, fresh)));
               }}
             />
         </div>

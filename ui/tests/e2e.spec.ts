@@ -9304,10 +9304,10 @@ test("autopilot's settings give its sessions a repository acting as one of the u
     await expect(row.getByRole('combobox', { name: 'Repository' })).toHaveValue('bo0tzz/dotfiles');
     await expect(unsaved).toHaveCount(0);
 
-    // Changed to the App, which doesn't reach it, it's picked again from what the App reaches.
+    // Changed to the App, it keeps its repository until another is picked from what the App reaches.
     await row.getByRole('combobox', { name: 'Act as' }).click();
     await page.getByRole('option', { name: 'The GitHub App' }).click();
-    await expect(row.getByRole('combobox', { name: 'Repository' })).toHaveValue('');
+    await expect(row.getByRole('combobox', { name: 'Repository' })).toHaveValue('bo0tzz/dotfiles');
     await row.getByRole('combobox', { name: 'Repository' }).click();
     await page.getByRole('option', { name: 'bo0tzz/sloppod' }).click();
     await settings.getByRole('button', { name: 'Save settings' }).click();
