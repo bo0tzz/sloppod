@@ -3234,7 +3234,9 @@ pub async fn revoke_standing_approval(db: &PgPool, owner: &str, id: Uuid) -> sql
     Ok(result.rows_affected() > 0)
 }
 
-/// The oldest live standing approval of `owner` that covers a proposal of `kind` on `target` from `session_id`.
+/// The oldest live standing approval of `owner` that covers a proposal of `kind` on `target` from `session_id`. None
+/// covers the kinds an autopilot run approves while the session is held to a run that doesn't approve them (ADR 32's
+/// note of 2026-12-22).
 pub async fn matching_standing_approval(
     db: &PgPool,
     owner: &str,
@@ -3242,6 +3244,11 @@ pub async fn matching_standing_approval(
     target: Option<&str>,
     session_id: Uuid,
 ) -> sqlx::Result<Option<StandingApprovalRow>> {
+    if crate::autopilot::APPROVED_KINDS.contains(&kind)
+        && !crate::autopilot::approving(db, session_id).await?
+    {
+        return Ok(None);
+    }
     sqlx::query_as(AssertSqlSafe(format!(
         "select {STANDING_APPROVAL_COLUMNS} from standing_approvals \
          where owner = $1 and kind = $2 and revoked_at is null and (expires_at is null or expires_at > now()) \
