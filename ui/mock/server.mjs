@@ -84,7 +84,7 @@ function publishSnapshot(file, snapshot, expiresAt, keep, views) {
   }
   const live = [...publications.values()].find((p) => p.shown_id === file.id && !p.revoked_at && !p.handler);
   // Kept, only at that link while it's live, with the expiry it has: none when it ended.
-  if (keep) return live?.id === keep ? Object.assign(live, { snapshot, updated_at: now() }) : null;
+  if (keep) return live?.id === keep ? Object.assign(live, { snapshot, updated_at: now() }, views ? { views_left: views } : {}) : null;
   // Again, it keeps the link's expiry unless one is given, as the runtime does.
   if (live) {
     return Object.assign(live, { snapshot, updated_at: now() }, expiresAt ? { expires_at: expiresAt } : {}, views ? { views_left: views } : {});
@@ -3279,8 +3279,8 @@ async function handleApi(req, res, url) {
       if (file.retracted_at) return json(res, 400, { error: { code: 'invalid', message: "it's retracted" } });
       // With a publication, again only at that link while it's live.
       const keep = parts[5];
-      const body = keep ? {} : await readBody(req);
-      const published = publishSnapshot(file, freezeShown(file), body.expires_at, keep, body.views);
+      const body = await readBody(req);
+      const published = publishSnapshot(file, freezeShown(file), keep ? undefined : body.expires_at, keep, body.views);
       if (!published) {
         return json(res, 409, { error: { code: 'conflict', message: "its link ended meanwhile, so it isn't published: publish it again to pick how long a new one lasts" } });
       }

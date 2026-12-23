@@ -11253,6 +11253,12 @@ test("a shown model opens in a slicer from its card at a link of its own, which 
   await card.getByTestId('shown-publish').click();
   await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
   await expect(card.getByTestId('shown-publish')).toHaveText('Publish again');
+  // A view limit is set on it with its expiry kept, at the same link.
+  await card.getByTestId('shown-publish').click();
+  await page.getByTestId('publish-dialog').getByTestId('publish-views').selectOption('5');
+  await expect(page.getByTestId('publish-views-warning')).toBeVisible();
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish again', exact: true }).click();
+  await expect(card.getByTestId('shown-publication-views')).toHaveText('5 views left');
   const before: { publication?: { id: string } }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
 
   // The app's own scheme goes to the operating system; the page stays.
