@@ -170,21 +170,31 @@
     }
   }
 
+  /**
+   * Whether a link may be copied. A limited one may have used its last view since this card read it, which nothing
+   * tells the card, so it's read again first: one that ended is dropped, and one that can't be read stays, to try again.
+   */
+  async function stillLive(shown: Publication): Promise<boolean> {
+    publishError = null;
+    if (shown.views_left === undefined || !file) return true;
+    let live: Publication | undefined;
+    try {
+      live = await liveLink(file.session_id, file.id);
+    } catch (error) {
+      publishError = `Couldn't check that its link still works: ${error instanceof Error ? error.message : String(error)}`;
+      return false;
+    }
+    if (live?.id === shown.id && isLive(live)) return true;
+    endedHere = shown.id;
+    justPublished = null;
+    if (live && isLive(live)) publishedHere = live;
+    publishError = 'Its link was used up or ended meanwhile: publish it again for a new one.';
+    return false;
+  }
+
   async function copyLink() {
     const shown = publication;
-    if (!shown?.url || !file) return;
-    // A limited link may have used its last view since this card read it, which nothing tells the card: it reads the
-    // link again first, rather than copy a dead one.
-    if (shown.views_left !== undefined) {
-      const live = await liveLink(file.session_id, file.id).catch(() => undefined);
-      if (live?.id !== shown.id || !isLive(live)) {
-        endedHere = shown.id;
-        if (live && isLive(live)) publishedHere = live;
-        publishError = 'Its link was used up or ended meanwhile: publish it again for a new one.';
-        return;
-      }
-    }
-    void linkCopier.copy(publicLink(shown));
+    if (shown?.url && (await stillLive(shown))) void linkCopier.copy(publicLink(shown));
   }
 
   function openImage() {
@@ -315,7 +325,7 @@
       {/if}
     </div>
     {#if justPublished && justPublished.id === publication?.id}
-      <PublishedLink link={justPublished.link} copied={justPublished.copied} />
+      <PublishedLink link={justPublished.link} copied={justPublished.copied} check={() => (publication ? stillLive(publication) : Promise.resolve(false))} />
     {/if}
     {#if publishError}
       <p class="text-danger text-sm" data-testid="shown-publish-error">{publishError}</p>

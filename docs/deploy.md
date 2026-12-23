@@ -319,7 +319,8 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   Before such a rollback, the files need to be put back together in Postgres; nothing does that yet.
 - **View limits and "Open in …" publications** (`20261223095318_open_handlers`, ADR 34's 2026-12-23 note).
   A release before it ignores `publications.views_left`, so a link with a view limit serves without one until the newer release is back.
-  It also takes the first live publication of a shown file for the file's link, so while a file has a live publication made to open it in an app (each lasts 10 minutes at most), that one can show on the file's card, and publishing the file again there moves both onto one snapshot.
+  It also takes the first live publication of a shown file for the file's link, so while a file has a live publication made to open it in an app (each lasts 10 minutes at most), that one can show on the file's card, and publishing the file again there moves both onto one snapshot, so the app's link serves the new bytes and takes any new expiry given (on this release it still answers only its one view).
+  The same holds during a rolling deploy, while replicas of the earlier release are still serving.
   This release never deletes a snapshot a live publication still serves, but the earlier one does: if it revokes the app's link (its expiry, its revoke), the file's link loses its bytes and serves `404` until the file is published again.
   Revoking, retracting and the expiry sweep end them as usual.
 - **Waits on a deploy or on a pull request's checks** (`20261213141734_wait_deployed`, `20261213143707_wait_pulls`).

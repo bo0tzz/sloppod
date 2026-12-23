@@ -11367,11 +11367,24 @@ test("a limited link that ended since the card read it isn't copied: the card sa
   await page.getByTestId('publish-dialog').getByTestId('publish-views').selectOption('1');
   await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
   await expect(card.getByTestId('shown-publication-views')).toHaveText('1 view left');
+  // Its last view revokes it at the runtime, which the card doesn't hear of; the mock serves no links, so a revoke
+  // stands in. The card that just published it checks before copying it again.
+  const live = async () =>
+    ((await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json()) as { publication?: { id: string } }[])[0].publication!.id;
+  await page.request.delete(`/api/v1/publications/${await live()}`);
+  await card.getByTestId('published-link-copy').click();
+  await expect(card.getByTestId('shown-publish-error')).toContainText('used up or ended');
+  await expect(card.getByTestId('published-link')).toHaveCount(0);
+  await expect(card.getByTestId('shown-publish')).toHaveText('Publish');
+
+  // Published again and read afresh, the card's own Copy public link checks the same way.
+  await card.getByTestId('shown-publish').click();
+  await page.getByTestId('publish-dialog').getByTestId('publish-views').selectOption('1');
+  await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(card.getByTestId('shown-publication-views')).toHaveText('1 view left');
   await page.reload();
   await expect(card.getByTestId('shown-copy-link')).toBeVisible();
-  // Its last view revokes it at the runtime, which the card doesn't hear of; the mock serves no links, so a revoke stands in.
-  const shown: { publication?: { id: string } }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
-  await page.request.delete(`/api/v1/publications/${shown[0].publication!.id}`);
+  await page.request.delete(`/api/v1/publications/${await live()}`);
   await card.getByTestId('shown-copy-link').click();
   await expect(card.getByTestId('shown-publish-error')).toContainText('used up or ended');
   await expect(card.getByTestId('shown-copy-link')).toHaveCount(0);
