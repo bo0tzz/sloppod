@@ -1168,7 +1168,7 @@ pub(crate) mod tests {
         );
 
         // Refused now: the provider says so, and the gauge follows.
-        quota::mark_limited(&db, credential, Utc::now())
+        quota::mark_limited(&db, credential, None, Utc::now())
             .await
             .unwrap();
         let quotas = quota::all(&db, Utc::now()).await.unwrap();

@@ -4115,7 +4115,7 @@ async fn limited(h: &Harness) -> chrono::DateTime<chrono::Utc> {
 async fn a_session_at_its_usage_limit_waits_then_carries_on_with_what_queued() {
     let mut h = Harness::ready().await;
     let reset = chrono::Utc::now() + chrono::Duration::hours(2);
-    h.hub.set_limit_hit(Arc::new(move |_| {
+    h.hub.set_limit_hit(Arc::new(move |_, _| {
         Box::pin(async move { limits::Next::Wait(Some(reset)) })
     }));
     let turn = h.prompt("Work");
@@ -4128,7 +4128,10 @@ async fn a_session_at_its_usage_limit_waits_then_carries_on_with_what_queued() {
     assert!(until > reset && until < reset + chrono::Duration::minutes(5));
     let row = h.store.get_session(h.id).await.unwrap().unwrap();
     assert_eq!(row.limited_until, Some(until));
-    assert_eq!(h.hub.turns_ended(h.id).await, (1, Some(TurnEnd::Limited)));
+    assert_eq!(
+        h.hub.turns_ended(h.id).await,
+        (1, Some(TurnEnd::Limited(None)))
+    );
     assert_eq!(h.phase().await, "idle");
 
     // Meanwhile nothing starts a turn: a message queues as it would behind one, and so does a notice.
@@ -4157,6 +4160,36 @@ async fn a_session_at_its_usage_limit_waits_then_carries_on_with_what_queued() {
     message.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn a_quota_error_that_names_its_reset_passes_it_on_and_waits_for_it() {
+    let mut h = Harness::ready().await;
+    let reset =
+        chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0) + chrono::Duration::hours(4);
+    let told = Arc::new(std::sync::Mutex::new(None));
+    let telling = told.clone();
+    h.hub.set_limit_hit(Arc::new(move |_, reset| {
+        *telling.lock().unwrap() = Some(reset);
+        Box::pin(async move { limits::Next::Wait(reset) })
+    }));
+    let turn = h.prompt("Work");
+    let request = h.next().await;
+    let error = json!({"jsonrpc": "2.0", "id": request["id"], "error": {
+        "code": -32003,
+        "message": "Quota exceeded",
+        "data": {"poolId": "session", "resetsAt": reset.to_rfc3339(), "errorKind": "rate_limit"},
+    }});
+    from_agent(&h.hub, h.id, &h.agent, error).await;
+    assert!(turn.await.unwrap().is_err());
+
+    let until = limited(&h).await;
+    assert_eq!(*told.lock().unwrap(), Some(Some(reset)));
+    assert_eq!(until, limits::wait_until(Some(reset), chrono::Utc::now()));
+    assert_eq!(
+        h.hub.turns_ended(h.id).await,
+        (1, Some(TurnEnd::Limited(Some(reset))))
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_turn_the_agent_started_on_its_own_waits_for_the_limit_too() {
     let mut h = Harness::ready().await;
@@ -4166,7 +4199,7 @@ async fn a_turn_the_agent_started_on_its_own_waits_for_the_limit_too() {
     let gate = worked_out.clone();
     let entered = Arc::new(tokio::sync::Semaphore::new(0));
     let entering = entered.clone();
-    h.hub.set_limit_hit(Arc::new(move |_| {
+    h.hub.set_limit_hit(Arc::new(move |_, _| {
         let (gate, entering) = (gate.clone(), entering.clone());
         Box::pin(async move {
             entering.add_permits(1);
@@ -4248,7 +4281,7 @@ async fn a_limit_in_the_turn_after_a_background_subagent_waits_for_the_reset() {
     let mut h = Harness::ready().await;
     let reset =
         START.parse::<chrono::DateTime<chrono::Utc>>().unwrap() + chrono::Duration::hours(2);
-    h.hub.set_limit_hit(Arc::new(move |_| {
+    h.hub.set_limit_hit(Arc::new(move |_, _| {
         Box::pin(async move { limits::Next::Wait(Some(reset)) })
     }));
     let judged = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -4283,7 +4316,7 @@ async fn a_limit_in_the_turn_after_a_background_subagent_waits_for_the_reset() {
     assert_eq!(row.limited_until, Some(until));
     assert!(matches!(
         h.hub.turns_ended(h.id).await,
-        (1, Some(TurnEnd::Limited))
+        (1, Some(TurnEnd::Limited(None)))
     ));
     assert_eq!(
         judged.load(Ordering::SeqCst),
@@ -4304,8 +4337,9 @@ async fn a_limit_in_the_turn_after_a_background_subagent_waits_for_the_reset() {
 #[tokio::test]
 async fn a_sent_turn_whose_last_words_are_not_the_limit_does_not_wait() {
     let mut h = Harness::ready().await;
-    h.hub
-        .set_limit_hit(Arc::new(|_| Box::pin(async { limits::Next::Wait(None) })));
+    h.hub.set_limit_hit(Arc::new(|_, _| {
+        Box::pin(async { limits::Next::Wait(None) })
+    }));
     let turn = h.prompt("Work");
     let request = h.next().await;
     from_agent(&h.hub, h.id, &h.agent, said(LIMIT_MESSAGE)).await;
@@ -4332,7 +4366,7 @@ async fn what_queued_while_a_limit_came_to_nothing_goes_then() {
     let entered = Arc::new(tokio::sync::Semaphore::new(0));
     let entering = entered.clone();
     // An endpoint's model: its limit is an ordinary failure.
-    h.hub.set_limit_hit(Arc::new(move |_| {
+    h.hub.set_limit_hit(Arc::new(move |_, _| {
         let (gate, entering) = (gate.clone(), entering.clone());
         Box::pin(async move {
             entering.add_permits(1);
@@ -4372,7 +4406,7 @@ async fn another_adapter_s_text_that_reads_like_the_limit_is_not_one() {
         .await;
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = calls.clone();
-    h.hub.set_limit_hit(Arc::new(move |_| {
+    h.hub.set_limit_hit(Arc::new(move |_, _| {
         counted.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { limits::Next::Wait(None) })
     }));
@@ -4396,7 +4430,7 @@ async fn a_limit_worked_out_after_its_link_was_replaced_still_holds_the_session(
     let gate = worked_out.clone();
     let entered = Arc::new(tokio::sync::Semaphore::new(0));
     let entering = entered.clone();
-    h.hub.set_limit_hit(Arc::new(move |_| {
+    h.hub.set_limit_hit(Arc::new(move |_, _| {
         let (gate, entering) = (gate.clone(), entering.clone());
         Box::pin(async move {
             entering.add_permits(1);
@@ -4445,7 +4479,7 @@ async fn a_session_parked_while_a_limit_came_to_nothing_is_woken_for_what_queued
     let gate = worked_out.clone();
     let entered = Arc::new(tokio::sync::Semaphore::new(0));
     let entering = entered.clone();
-    h.hub.set_limit_hit(Arc::new(move |_| {
+    h.hub.set_limit_hit(Arc::new(move |_, _| {
         let (gate, entering) = (gate.clone(), entering.clone());
         Box::pin(async move {
             entering.add_permits(1);
@@ -4488,7 +4522,7 @@ async fn a_session_parked_while_a_limit_came_to_nothing_is_woken_for_what_queued
 async fn a_session_parked_while_it_waits_for_its_limit_is_woken_at_the_reset() {
     let mut h = Harness::ready().await;
     let reset = chrono::Utc::now() + chrono::Duration::hours(2);
-    h.hub.set_limit_hit(Arc::new(move |_| {
+    h.hub.set_limit_hit(Arc::new(move |_, _| {
         Box::pin(async move { limits::Next::Wait(Some(reset)) })
     }));
     let turn = h.prompt("Write the digest");
@@ -4519,7 +4553,7 @@ async fn a_limit_said_again_keeps_the_wait_s_timer() {
         START.parse::<chrono::DateTime<chrono::Utc>>().unwrap() + chrono::Duration::hours(2);
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = calls.clone();
-    h.hub.set_limit_hit(Arc::new(move |_| {
+    h.hub.set_limit_hit(Arc::new(move |_, _| {
         counted.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move { limits::Next::Wait(Some(reset)) })
     }));
@@ -4593,7 +4627,7 @@ async fn a_session_at_one_account_s_limit_carries_on_at_once_with_the_next() {
     let mut h = Harness::ready().await;
     let notice = "sloppod: this session's Claude account Work hit its usage limit; carrying on with Personal. Carry on \
                   where you left off.";
-    h.hub.set_limit_hit(Arc::new(move |_| {
+    h.hub.set_limit_hit(Arc::new(move |_, _| {
         Box::pin(async move { limits::Next::Fallback(notice.to_owned()) })
     }));
     let turn = h.prompt("Work");
@@ -4609,8 +4643,9 @@ async fn a_session_at_one_account_s_limit_carries_on_at_once_with_the_next() {
     h.respond(&request, json!({"stopReason": "end_turn"})).await;
 
     // A later wait for a reset is told the usual notice, not this one.
-    h.hub
-        .set_limit_hit(Arc::new(|_| Box::pin(async { limits::Next::Wait(None) })));
+    h.hub.set_limit_hit(Arc::new(|_, _| {
+        Box::pin(async { limits::Next::Wait(None) })
+    }));
     let _turn = h.prompt("More");
     let request = h.next().await;
     hit_the_limit(&h, &request).await;

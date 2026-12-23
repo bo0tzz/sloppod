@@ -71,6 +71,7 @@ async fn a_limit_is_kept_against_the_account_that_was_used(db: PgPool) {
         &Default::default(),
         &session,
         CLAUDE,
+        None,
         Utc::now(),
     )
     .await
@@ -93,6 +94,7 @@ async fn a_limit_is_kept_against_the_account_that_was_used(db: PgPool) {
         &Default::default(),
         &session,
         CLAUDE,
+        None,
         Utc::now(),
     )
     .await
