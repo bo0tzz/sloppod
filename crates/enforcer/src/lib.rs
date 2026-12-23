@@ -525,7 +525,15 @@ fn shared_config(namespace: &str, cert: &str, key: &str, authz: &Authz, trusted_
                     "name": "envoy.transport_sockets.tls",
                     "typed_config": {
                         "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
-                        "common_tls_context": {"validation_context": {"trusted_ca": {"filename": trusted_ca}}},
+                        "common_tls_context": {
+                            "validation_context": {"trusted_ca": {"filename": trusted_ca}},
+                            // Envoy before 1.40 stops at TLS 1.2 and offers only X25519 and P-256, which a TLS 1.2
+                            // server with a P-384 certificate (aur.archlinux.org) refuses.
+                            "tls_params": {
+                                "tls_maximum_protocol_version": "TLSv1_3",
+                                "ecdh_curves": ["X25519", "P-256", "P-384"],
+                            },
+                        },
                         // One context serves every upstream, and its session cache isn't keyed by SNI: a resumed
                         // session can carry another host's certificate, which then fails the SAN check.
                         "max_session_keys": 0,
@@ -1869,6 +1877,21 @@ mod tests {
             upstream["transport_socket"]["typed_config"]["max_session_keys"],
             0
         );
+    }
+
+    #[test]
+    fn upstream_connections_reach_tls_1_3_and_p384_servers() {
+        let config = shared_config("slop", "cert", "key", &authz(), "/ca.crt");
+        let upstream = config["spec"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "sloppod-upstream")
+            .unwrap();
+        let params =
+            &upstream["transport_socket"]["typed_config"]["common_tls_context"]["tls_params"];
+        assert_eq!(params["tls_maximum_protocol_version"], "TLSv1_3");
+        assert_eq!(params["ecdh_curves"], json!(["X25519", "P-256", "P-384"]));
     }
 
     #[test]
