@@ -2,9 +2,9 @@
 //!
 //! Each publication is the owner's decision on exactly the bytes that go out: the agent proposes one
 //! (`propose_publish`, or `show_user {publish: true}`), which freezes the file as a snapshot in the blob store
-//! (`published/<snapshot>`), and approving it publishes that snapshot, never a later read. The owner can also publish a
-//! shown file from its card. Publishing the same file again moves its live link onto the new snapshot; revoking ends
-//! the link for good. The link is `/public/<token>/<name>`: the token is 32 random bytes, found by its SHA-256 and kept
+//! (`published/<snapshot>`), and approving it publishes that snapshot, never a later read; serving makes an HTML
+//! page's relative preview URLs absolute under its link (`unfurl`). The owner can also publish a shown file from its
+//! card. Publishing the same file again moves its live link onto the new snapshot; revoking ends the link for good. The link is `/public/<token>/<name>`: the token is 32 random bytes, found by its SHA-256 and kept
 //! sealed with the master key so the owner can copy the link again.
 
 use std::collections::HashMap;
@@ -70,11 +70,16 @@ pub fn site_policy(assets: Option<&str>, scripts: bool) -> String {
 /// The origin a request was made on, as a CSP source to put a path under: its `Host`, with its port, and `http`, which
 /// matches `https` too. `None` when the host isn't a plain host name or address.
 pub fn request_origin(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    origin_as("http", headers, uri)
+}
+
+/// The request's host and port as an origin with `scheme`, whose default port is the one left out.
+fn origin_as(scheme: &str, headers: &HeaderMap, uri: &Uri) -> Option<String> {
     let authority = headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .or_else(|| uri.authority().map(|a| a.as_str()))?;
-    let url = url::Url::parse(&format!("http://{authority}")).ok()?;
+    let url = url::Url::parse(&format!("{scheme}://{authority}")).ok()?;
     if url.path() != "/"
         || !url.username().is_empty()
         || url.password().is_some()
@@ -84,7 +89,7 @@ pub fn request_origin(headers: &HeaderMap, uri: &Uri) -> Option<String> {
     }
     let host = url.host_str()?.to_ascii_lowercase();
     let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
-    Some(format!("http://{host}{port}"))
+    Some(format!("{scheme}://{host}{port}"))
 }
 /// Why a site's approval is refused without the count of files its review listed.
 const SITE_REVIEW: &str = "a site is approved from a review that lists every one of its files; reload the proposal and approve it again";
@@ -146,6 +151,20 @@ fn publish_host<S: AsRef<str>>(publish: &str, ui: impl IntoIterator<Item = S>) -
     (!ui.any(|h| h == publish)).then_some(publish)
 }
 
+/// The scheme and host a request was made on, as the gateway passed them on (`X-Forwarded-Proto`, else `http`): where
+/// a page's preview URLs point when links have no URL of their own.
+pub fn request_root(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim);
+    match scheme {
+        Some(s) if s.eq_ignore_ascii_case("https") => origin_as("https", headers, uri),
+        _ => request_origin(headers, uri),
+    }
+}
+
 /// The host a request was made on, lowercase, without its port.
 fn request_host(headers: &HeaderMap, uri: &Uri) -> Option<String> {
     let authority = headers
@@ -165,6 +184,13 @@ fn has_script(content_type: &str, bytes: &[u8]) -> bool {
         })
 }
 
+/// What a path segment of a link keeps as it is.
+const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'.')
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'~');
+
 /// A publication's link, from its sealed token.
 fn link(
     base: &str,
@@ -174,11 +200,6 @@ fn link(
     let token = credentials
         .vault()
         .decrypt_string(&publication.sealed_token)?;
-    const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
-        .remove(b'.')
-        .remove(b'-')
-        .remove(b'_')
-        .remove(b'~');
     Ok(format!(
         "{base}{PREFIX}/{token}/{}",
         percent_encoding::utf8_percent_encode(&publication.name, SEGMENT)
@@ -232,6 +253,8 @@ pub struct Publications {
     credentials: Arc<Credentials>,
     quota: u64,
     scripts_host: Option<String>,
+    /// Where links point ([`base`]), when that's a URL of its own rather than the UI's origin.
+    links: Option<String>,
 }
 
 impl Publications {
@@ -247,12 +270,20 @@ impl Publications {
             credentials,
             quota,
             scripts_host: None,
+            links: None,
         }
     }
 
     /// Runs published pages' scripts when they're requested on `host` ([`scripts_host`]).
     pub fn with_scripts_on(mut self, host: Option<String>) -> Self {
         self.scripts_host = host;
+        self
+    }
+
+    /// Makes a page's preview URLs absolute under `base` ([`base`]); when it's empty, under the host each request is
+    /// made on.
+    pub fn with_links(mut self, base: &str) -> Self {
+        self.links = (!base.is_empty()).then(|| base.to_owned());
         self
     }
 
@@ -264,6 +295,7 @@ impl Publications {
             state.config.publish_quota,
         )
         .with_scripts_on(scripts_host(&state.config))
+        .with_links(base(&state.config))
     }
 
     /// Whether published pages run their scripts at their links.
@@ -824,7 +856,7 @@ fn proposed(proposal: Uuid, update: bool, site_files: Option<i32>, scripts_off: 
 pub fn tool() -> Value {
     json!({
         "name": TOOL,
-        "description": "Propose publishing a file you showed with `show_user` at a public link anyone can open without a sloppod login, for the user to share; `show_user {path, publish: true}` shows and proposes at once. The file is frozen now, and approving publishes exactly those bytes. Proposing a published file again updates what its link serves. `site: true` adds every file under its directory (no dotfiles), so its relative links work. Only when the user wants it shared: anyone with the link reads it.",
+        "description": "Propose publishing a file you showed with `show_user` at a public link anyone can open without a sloppod login, for the user to share; `show_user {path, publish: true}` shows and proposes at once. The file is frozen now, and approving publishes exactly those bytes. Proposing a published file again updates what its link serves. `site: true` adds every file under its directory (no dotfiles), so its relative links work. Only when the user wants it shared: anyone with the link reads it. Before proposing an HTML page, give its head `<title>` and `<meta property=…>` tags so the link unfurls in chat apps: `og:title`, `og:description`, `og:type` (`website`), `og:image` as a relative path to a preview image (PNG or JPEG, about 1200×630) beside it, published with `site: true` so the image goes out with the page, and `<meta name=\"twitter:card\" content=\"summary_large_image\">`; the link makes the image's URL absolute when served.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1289,19 +1321,23 @@ pub async fn serve(
             path.map_or("", String::as_str),
             host.as_deref(),
             request_origin(&headers, &uri).as_deref(),
+            request_root(&headers, &uri).as_deref(),
         )
         .await
 }
 
 impl Publications {
     /// A public link's response to a request made on `host`, at `origin` ([`request_origin`]): with the page's scripts on
-    /// a publish host of its own, without them anywhere else, such as the UI's host, which may route the same path.
+    /// a publish host of its own, without them anywhere else, such as the UI's host, which may route the same path. An
+    /// HTML page's relative preview URLs are made absolute under its link, on the links' own URL or else on `root`
+    /// ([`request_root`]).
     pub async fn serve(
         &self,
         token: &str,
         path: &str,
         host: Option<&str>,
         origin: Option<&str>,
+        root: Option<&str>,
     ) -> Response {
         let publication = match records::by_token(&self.db, &token_hash(token)).await {
             Ok(Some(p)) => p,
@@ -1347,6 +1383,13 @@ impl Publications {
             })
             .map(|origin| format!("{origin}{PREFIX}/{token}/"));
         let policy = site_policy(assets.as_deref(), scripts);
+        let bytes = match content_type.as_str() {
+            "text/html" => self
+                .page_url(root, token, path)
+                .and_then(|(page, link)| unfurl::absolute(&bytes, &page, &link))
+                .unwrap_or(bytes),
+            _ => bytes,
+        };
         let mut response = respond(&name, &content_type, bytes.into(), &policy);
         response.headers_mut().insert(
             header::CACHE_CONTROL,
@@ -1361,7 +1404,24 @@ impl Publications {
         }
         response
     }
+
+    /// The absolute URL a page was requested at, `/public/<token>/<path>` on the links' URL, else on `root`, and its
+    /// publication's link, `/public/<token>/`, as URLs serialize it.
+    fn page_url(&self, root: Option<&str>, token: &str, path: &str) -> Option<(url::Url, String)> {
+        let base = self.links.as_deref().or(root)?.trim_end_matches('/');
+        let path = path
+            .split('/')
+            .map(|s| percent_encoding::utf8_percent_encode(s, SEGMENT).to_string())
+            .collect::<Vec<_>>()
+            .join("/");
+        let token = percent_encoding::utf8_percent_encode(token, SEGMENT);
+        let link = url::Url::parse(&format!("{base}{PREFIX}/{token}/")).ok()?;
+        let url = link.join(&path).ok()?;
+        matches!(url.scheme(), "http" | "https").then(|| (url, link.to_string()))
+    }
 }
+
+mod unfurl;
 
 #[cfg(test)]
 mod tests;
