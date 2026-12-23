@@ -919,7 +919,7 @@ pub(crate) mod tests {
                         utilization: Some(0.4),
                         resets_at: Some(resets_at),
                         status: QuotaStatus::Allowed,
-                        refused: false,
+                        refused: None,
                     },
                 ),
                 (
@@ -928,7 +928,7 @@ pub(crate) mod tests {
                         utilization: Some(0.9),
                         resets_at: None,
                         status: QuotaStatus::Warning,
-                        refused: false,
+                        refused: None,
                     },
                 ),
             ]

@@ -236,7 +236,7 @@ async fn a_spent_window_of_one_model_moves_only_that_models_sessions(db: PgPool)
                 utilization: Some(utilization),
                 resets_at: Some(fable_resets),
                 status: sloppod_protocol::api::QuotaStatus::Rejected,
-                refused,
+                refused: Some(refused),
             },
         )]
         .into(),
