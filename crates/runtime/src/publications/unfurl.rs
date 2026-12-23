@@ -34,7 +34,7 @@ pub fn absolute(html: &[u8], page: &Url, within: &str) -> Option<Vec<u8>> {
             + lead
             + rest[1 + lead..]
                 .iter()
-                .take_while(|b| b.is_ascii_alphanumeric())
+                .take_while(|b| !b.is_ascii_whitespace() && !matches!(**b, b'/' | b'>'))
                 .count();
         let name = &html[at + 1..name_end];
         if name.len() == lead {
@@ -89,7 +89,7 @@ impl Attribute<'_> {
             Some(b'"' | b'\'') if raw.len() >= 2 => &raw[1..raw.len() - 1],
             _ => raw,
         };
-        Some(decode(std::str::from_utf8(raw).ok()?))
+        decode(std::str::from_utf8(raw).ok()?)
     }
 }
 
@@ -215,8 +215,9 @@ fn find_ignore_case(html: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
         .map(|p| p + from)
 }
 
-/// The character references a URL in an attribute is likely to hold.
-fn decode(value: &str) -> String {
+/// The character references a URL in an attribute is likely to hold; `None` for one it doesn't know, which it leaves
+/// the value to keep as written rather than guess.
+fn decode(value: &str) -> Option<String> {
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
     while let Some(at) = rest.find('&') {
@@ -246,14 +247,11 @@ fn decode(value: &str) -> String {
                 out.push(c);
                 rest = &rest[end + 1..];
             }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
+            None => return None,
         }
     }
     out.push_str(rest);
-    out
+    Some(out)
 }
 
 /// A URL as a double-quoted attribute's value.
@@ -311,7 +309,9 @@ mod tests {
 
     #[test]
     fn absolute_values_and_other_markup_stay() {
-        let pages: [&[u8]; 8] = [
+        let pages: [&[u8]; 10] = [
+            br#"<head><meta-card property="og:image" content="a.png"></meta-card></head>"#,
+            br#"<head><meta property="og:image" content="caf&eacute;.png"></head>"#,
             br#"<head><meta property="og:image" content="https://cdn.example/a.png"></head>"#,
             br#"<head><meta property="og:image" content="data:image/png;base64,AA"></head>"#,
             br#"<head><meta property="og:image" content=""></head>"#,

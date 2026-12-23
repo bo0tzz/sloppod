@@ -1250,6 +1250,7 @@ Such a script can still send what the page holds, or what its viewer types into 
 This applies to existing links: once the upgraded runtime serves them, every live HTML or SVG publication on a publish host of its own runs its scripts, including those approved while scripts were off; revoke any you don't want to run scripts before upgrading.
 Keep the original `Host` on that route (no hostname rewrite), and never set `publishUrl` to the UI's own host without `publicUrl`: the runtime can't tell that host is the UI's, and would run published pages' scripts beside it.
 Each client address may make 120 requests a minute there, of each replica: have the gateway append the client's address to `X-Forwarded-For`, which the runtime reads (the last entry), or every request counts as the gateway's.
+A published page's relative preview image URLs (`og:image` and the like) are made absolute under `publishUrl`, else `publicUrl`; with neither set, under the request's own `Host` and `X-Forwarded-Proto`, so a gateway that serves HTTPS without setting `X-Forwarded-Proto: https` gives link previews an `http` image URL.
 `publishQuota` caps what one owner's published files' snapshots hold together (default `500Mi`).
 
 Route only port 8080 (`http`), and 8082 (`previews`) for the preview hosts (below).
