@@ -647,6 +647,10 @@ struct LiveState {
     /// worked out: nothing starts a turn meanwhile, as while it waits. `limited_until`, and its timer, stay as they are.
     /// It holds the link whose agent said it, which settles it.
     limit_pending: Option<Arc<AgentConn>>,
+    /// The last thing the agent said in the running turn the hub sent was claude-agent-acp's usage-limit text: a turn
+    /// Claude Code started inside it, taking in the end of a background subagent the adapter held the prompt open
+    /// for, stopped at the limit, and the prompt then ends well all the same.
+    limit_said: bool,
     /// What the session is told when its wait ends, if not [`LIMIT_RESET_NOTICE`]: that it carries on with another
     /// account (#252).
     limit_notice: Option<String>,
@@ -4369,13 +4373,15 @@ impl Hub {
             // prompt to fail, so it waits for the reset as a sent one would. Until that's worked out, the session is
             // held as limited, so nothing starts a turn in between. One already waiting has nothing to learn from it,
             // and its wait's timer carries it on.
-            let limited = !state.turn_running
-                && !state.held_for_limit()
+            let said_limit = update["sessionUpdate"] == "agent_message_chunk"
                 && limits::says_limits_as_text(&state.agent_state)
-                && update["sessionUpdate"] == "agent_message_chunk"
                 && update["content"]["text"]
                     .as_str()
                     .is_some_and(limits::is_limit_message);
+            if state.turn_running && update["sessionUpdate"] == "agent_message_chunk" {
+                state.limit_said = said_limit;
+            }
+            let limited = !state.turn_running && !state.held_for_limit() && said_limit;
             if limited {
                 state.limit_pending = Some(agent.clone());
             }
@@ -5012,6 +5018,7 @@ impl Hub {
                 state.silent_since = None;
                 state.force_settled = None;
                 state.stopped_prompt = None;
+                state.limit_said = false;
                 state.prompt_request = Some(request);
                 hold_riding(&mut state, held, &riding);
                 self.note_sent(id, &mut state, held, request, true).await;
@@ -6398,7 +6405,7 @@ impl Hub {
         if matches!(result, Err(e) if e.is_disconnected()) {
             return (TurnEnd::of(result), false);
         }
-        let since = {
+        let (since, limit_said) = {
             let live = self.live(id);
             let mut state = live.state.lock().await;
             let settled = state
@@ -6409,9 +6416,10 @@ impl Hub {
                 .stopped_prompt
                 .take_if(|(a, r)| Arc::ptr_eq(a, agent) && *r == request)
                 .is_some();
-            settled.filter(|_| !stopped)
+            let limit_said = std::mem::take(&mut state.limit_said);
+            (settled.filter(|_| !stopped), limit_said)
         };
-        match (TurnEnd::of(result), since) {
+        let (end, forced) = match (TurnEnd::of(result), since) {
             (TurnEnd::Cancelled, Some(since)) => {
                 let settled = self.force_settled.lock().unwrap().clone();
                 if let Some(settled) = settled {
@@ -6420,6 +6428,10 @@ impl Hub {
                 (TurnEnd::Ended, true)
             }
             (end, _) => (end, false),
+        };
+        match end {
+            TurnEnd::Ended if limit_said => (TurnEnd::Limited, forced),
+            end => (end, forced),
         }
     }
 
