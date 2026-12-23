@@ -917,3 +917,6 @@ export function listedGraph(graph) {
   const waiting = children(inbox.id).filter((item) => item.state === 'open' || item.state === 'active').length;
   return { ...rest, inbox_id, inbox_waiting: waiting };
 }
+
+/** The grants a graph's autopilot settings start its sessions with. */
+export const autopilotGrants = (graph) => autopilotSettings.get(graph)?.grants ?? [];
