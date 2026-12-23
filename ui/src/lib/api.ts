@@ -1637,12 +1637,17 @@ export const api = {
   listChangeRequests: (id: string) => call<ChangeRequest[]>('GET', `/proposals/${encodeURIComponent(id)}/change-requests`),
 };
 
-/** Keeps whichever copy of a session is newer, so a slow REST response can't undo a live update. */
+/**
+ * Keeps whichever copy of a session is newer, so a slow REST response can't undo a live update. The read position
+ * moves without `updated_at`, so a response sent before it moved can tie with the push that moved it: it's kept at the
+ * higher of the two, as the runtime keeps it.
+ */
 export function newerSession(current: Session | null | undefined, incoming: Session): Session {
   if (current && Date.parse(current.updated_at) > Date.parse(incoming.updated_at)) {
     return current;
   }
-  return incoming;
+  const read = Math.max(current?.read_seq ?? 0, incoming.read_seq ?? 0);
+  return read > (incoming.read_seq ?? 0) ? { ...incoming, read_seq: read } : incoming;
 }
 
 /**
