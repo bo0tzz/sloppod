@@ -9392,7 +9392,7 @@ test('the graph page follows the run as the runtime changes it, and keeps grants
   await page.reload();
   await page.getByRole('tab', { name: 'Autopilot' }).click();
   const autopilot = page.getByTestId('autopilot');
-  await expect(autopilot.getByTestId('autopilot-structured-grants')).toContainText('repo bo0tzz/dotfiles');
+  await expect(autopilot.getByTestId('autopilot-repo').getByRole('combobox', { name: 'Repository' })).toHaveValue('bo0tzz/dotfiles');
   await autopilot.getByTestId('autopilot-slots').fill('4');
   await autopilot.getByTestId('autopilot-settings').getByRole('button', { name: 'Save' }).click();
   await expect
