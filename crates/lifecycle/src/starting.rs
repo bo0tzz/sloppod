@@ -112,14 +112,19 @@ pub struct ForItem {
     pub by_token: Vec<StartingGrant>,
 }
 
-/// Those of a graph's autopilot settings' `grants` that grant one of `repos` with a token: the owner chose that
-/// credential for the graph's work, so a session started for one of its items may use it (ADR 29, 2026-12-23).
-pub fn by_token(grants: Vec<StartingGrant>, repos: &[&str]) -> Vec<StartingGrant> {
+/// Those of a graph's autopilot settings' `grants` that grant one of `repos` with one of the owner's `tokens` (their
+/// ids; a deleted one is left out): the owner chose that credential for the graph's work, so a session started for
+/// one of its items may use it (ADR 29, 2026-12-23).
+pub fn by_token(
+    grants: Vec<StartingGrant>,
+    repos: &[&str],
+    tokens: &[String],
+) -> Vec<StartingGrant> {
     grants
         .into_iter()
         .filter(|g| {
             g.capability.trim() == capability::REPO
-                && g.credential.is_some()
+                && g.credential.as_ref().is_some_and(|c| tokens.contains(c))
                 && g.params["repo"].as_str().is_some_and(|granted| {
                     find_repo(repos.iter().copied(), granted.trim()).is_some()
                 })
@@ -146,15 +151,16 @@ fn matched(
         return set;
     }
     let Some(item) = item else { return set };
-    let mut reached = repos.to_vec();
-    for repo in item.by_token.iter().filter_map(granted) {
-        if find_repo(&reached, &repo).is_none() {
-            reached.push(repo);
+    let repo = derive_repo(&item.text, repos).or_else(|| {
+        let mut reached = repos.to_vec();
+        for repo in item.by_token.iter().filter_map(granted) {
+            if find_repo(&reached, &repo).is_none() {
+                reached.push(repo);
+            }
         }
-    }
-    let Some(repo) = derive_repo(&item.text, &reached) else {
-        return set;
-    };
+        derive_repo(&item.text, &reached)
+    });
+    let Some(repo) = repo else { return set };
     let configured = item
         .by_token
         .iter()
@@ -163,8 +169,8 @@ fn matched(
     set["repo_from"] = json!("work_item");
     if let Some(g) = configured {
         set["credential"] = json!(g.credential);
-        if let Some(branches) = g.params.get("branches") {
-            set["branches"] = branches.clone();
+        if g.params["branches"] == "named" {
+            set["branches"] = json!("named");
         }
     }
     set
@@ -721,7 +727,11 @@ mod tests {
         ];
         let linked = item(1, None, vec![link("issue", "BO0TZZ/aur-operator#1")]);
         let wanted = item_repos(&linked, &[]);
-        let by_token = by_token(settings, &wanted);
+        assert!(
+            by_token(settings.clone(), &wanted, &["deleted".into()]).is_empty(),
+            "not with a token the owner no longer has"
+        );
+        let by_token = by_token(settings, &wanted, &["tok".into()]);
         assert_eq!(
             by_token.len(),
             1,
@@ -752,6 +762,37 @@ mod tests {
         // Without the graph's grant, a repository the App doesn't reach isn't suggested.
         let bare = matched("Go.", Some(&for_item(&about.text)), &repos(), OFFERED);
         assert_eq!(bare["repo"], Value::Null);
+
+        // An item about one repository of each kind keeps the App's, as before, rather than finding two.
+        let both = item(
+            2,
+            None,
+            vec![
+                link("issue", "bo0tzz/aur-operator#2"),
+                link("issue", "bo0tzz/sloppod#3"),
+            ],
+        );
+        let about = ForItem {
+            text: with_item(&both, &[]),
+            by_token: about.by_token,
+        };
+        let suggested = matched("Update dependencies", Some(&about), &repos(), OFFERED);
+        assert_eq!(suggested["repo"], "bo0tzz/sloppod");
+        assert_eq!(suggested.get("credential"), None);
+
+        // Only a grant of named branches carries its branches.
+        let session = ForItem {
+            text: with_item(&linked, &[]),
+            by_token: vec![grant(
+                "bo0tzz/aur-operator",
+                Some("tok"),
+                json!({"branches": "session"}),
+            )],
+        };
+        assert_eq!(
+            matched("Go.", Some(&session), &repos(), OFFERED).get("branches"),
+            None
+        );
     }
 
     #[test]

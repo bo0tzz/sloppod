@@ -3120,19 +3120,17 @@ async function handleApi(req, res, url) {
         const linked = item.links.filter((l) => l.kind === 'issue' || l.kind === 'pull_request').map((l) => l.target.split('#')[0]);
         // As `starting::by_token`: the graph's autopilot settings' grants of its repositories with a token.
         const byToken = autopilotGrants(item.graph_id).filter(
-          (g) => g.capability === 'repo' && g.credential && linked.some((repo) => repo.toLowerCase() === String(g.params?.repo).toLowerCase()),
+          (g) => g.capability === 'repo' && credentials.some((c) => c.id === g.credential && c.kind === 'github-user') && linked.some((repo) => repo.toLowerCase() === String(g.params?.repo).toLowerCase()),
         );
-        fromItem = deriveRepo(
-          [`The work item: ${item.title}`, item.description, ...linked.map((repo) => `Repository: ${repo}`)].join('\n'),
-          byToken.map((g) => g.params.repo),
-        );
+        const text = [`The work item: ${item.title}`, item.description, ...linked.map((repo) => `Repository: ${repo}`)].join('\n');
+        fromItem = deriveRepo(text) ?? deriveRepo(text, byToken.map((g) => g.params.repo));
         configured = byToken.find((g) => g.params.repo.toLowerCase() === fromItem?.toLowerCase());
       }
       await sleep(suggestDelay);
       const named = deriveRepo(prompt);
       if (named) return json(res, 200, suggestion(named, 'message'));
       const set = suggestion(fromItem, fromItem ? 'work_item' : null);
-      if (configured) Object.assign(set, { credential: configured.credential }, configured.params.branches ? { branches: configured.params.branches } : {});
+      if (configured) Object.assign(set, { credential: configured.credential }, configured.params.branches === 'named' ? { branches: 'named' } : {});
       return json(res, 200, set);
     }
     if (parts.length === 1 && method === 'POST') {
