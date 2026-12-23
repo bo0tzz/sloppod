@@ -562,6 +562,16 @@ pub async fn revoke(db: &PgPool, blobs: &dyn BlobStore, which: Which) -> sqlx::R
 
 /// Deletes a snapshot, its bytes first, so one whose delete failed is still found by the sweep.
 async fn drop_snapshot(db: &PgPool, blobs: &dyn BlobStore, id: Uuid) {
+    // A release before handler publications republishes every live row of a shown file, so during a rolling deploy or
+    // after a rollback a file's link and an app's link can share a snapshot: revoking one leaves it to the other.
+    match records::snapshot_served(db, id).await {
+        Ok(false) => {}
+        Ok(true) => return,
+        Err(e) => {
+            tracing::warn!(snapshot = %id, error = %e, "checking whether a publication snapshot is served");
+            return;
+        }
+    }
     let files = match records::snapshot_files(db, id).await {
         Ok(files) => files,
         Err(e) => {
@@ -965,23 +975,28 @@ pub async fn publish_api(
     publish_shown(&state, &user, id, shown, Expiry::At(expires_at), opening).await
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct RepublishBody {
+    /// A new view limit; left out, the link keeps its own.
+    #[serde(default)]
+    views: Option<u32>,
+}
+
 /// `POST /api/v1/sessions/{id}/shown/{shown}/publish/{publication}`: the same, again only at that link while it's the
-/// file's live one, with the expiry and view limit it has then; 409 [`LINK_ENDED`] once it isn't. A route of its own,
-/// so a release without it refuses it rather than publishing at a new link.
+/// file's live one, with the expiry it has then, and its view limit unless `views` sets one; 409 [`LINK_ENDED`] once
+/// it isn't. A route of its own, so a release without it refuses it rather than publishing at a new link.
 pub async fn republish_api(
     State(state): State<AppState>,
     User(user): User,
     Path((id, shown, publication)): Path<(Uuid, Uuid, Uuid)>,
+    body: Option<Json<RepublishBody>>,
 ) -> Result<Json<api::Publication>, ApiError> {
-    publish_shown(
-        &state,
-        &user,
-        id,
-        shown,
-        Expiry::Keep(publication),
-        Opening::default(),
-    )
-    .await
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let opening = Opening {
+        views: views(body.views)?,
+        handler: None,
+    };
+    publish_shown(&state, &user, id, shown, Expiry::Keep(publication), opening).await
 }
 
 pub(crate) async fn publish_shown(
@@ -1366,23 +1381,29 @@ pub async fn serve(
     uri: Uri,
     Path(params): Path<HashMap<String, String>>,
 ) -> Response {
-    if !within_rate(&client(&headers, peer)) {
-        return (StatusCode::TOO_MANY_REQUESTS, "too many requests").into_response();
-    }
-    let (Some(token), path) = (params.get("token"), params.get("path")) else {
-        return not_found_response();
+    let mut response = if !within_rate(&client(&headers, peer)) {
+        (StatusCode::TOO_MANY_REQUESTS, "too many requests").into_response()
+    } else if let Some(token) = params.get("token") {
+        let host = request_host(&headers, &uri);
+        Publications::of(&state)
+            .serve(
+                token,
+                params.get("path").map_or("", String::as_str),
+                host.as_deref(),
+                request_origin(&headers, &uri).as_deref(),
+                request_root(&headers, &uri).as_deref(),
+                method == Method::HEAD,
+            )
+            .await
+    } else {
+        not_found_response()
     };
-    let host = request_host(&headers, &uri);
-    Publications::of(&state)
-        .serve(
-            token,
-            path.map_or("", String::as_str),
-            host.as_deref(),
-            request_origin(&headers, &uri).as_deref(),
-            request_root(&headers, &uri).as_deref(),
-            method == Method::HEAD,
-        )
-        .await
+    // A web app fetching an ended link sees its status, rather than a CORS failure it can't tell from the network's.
+    response.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    response
 }
 
 impl Publications {
@@ -1436,15 +1457,12 @@ impl Publications {
         let limited = publication.views_left.is_some();
         if limited && !head {
             match records::take_view(&self.db, publication.id).await {
-                Ok(Some(0)) => {
-                    // The bytes are read, so the snapshot can go with the link.
-                    if let Err(e) = self.revoke(Which::One(publication.id)).await {
-                        tracing::warn!(publication = %publication.id, error = %e, "revoking a used-up publication");
-                    }
-                }
-                Ok(Some(_)) => {}
+                // Revoked as its last view was taken; the bytes are read, so its snapshot can go. If this replica stops
+                // first, the sweep deletes it, as it does every snapshot nothing serves.
+                Ok(records::View::Last(snapshot)) => self.drop_snapshot(snapshot).await,
+                Ok(records::View::Taken) => {}
                 // Another request took the last view meanwhile.
-                Ok(None) => return not_found_response(),
+                Ok(records::View::None) => return not_found_response(),
                 Err(e) => {
                     tracing::warn!(publication = %publication.id, error = %e, "counting a publication's view");
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();

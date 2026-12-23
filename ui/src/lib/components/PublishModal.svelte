@@ -44,8 +44,9 @@
   );
 
   function confirm() {
-    if (choice === 'keep') onClose({ keep: publication! });
-    else onClose({ expiresAt: publishExpiry(choice), views: views === 'keep' ? undefined : publishViews(views) });
+    const limit = views === 'keep' ? undefined : publishViews(views);
+    if (choice === 'keep') onClose({ keep: publication!, views: limit });
+    else onClose({ expiresAt: publishExpiry(choice), views: limit });
   }
 </script>
 
@@ -70,24 +71,22 @@
           {/each}
         </select>
       </label>
-      {#if choice !== 'keep'}
-        <label class="flex items-center gap-2 text-sm">
-          It opens
-          <select class="bg-light-100 rounded-lg px-2 py-1" bind:value={views} data-testid="publish-views">
-            {#if again}
-              <option value="keep">as it does: {currentViews}</option>
-            {/if}
-            {#each viewChoices as c (c.value)}
-              <option value={c.value}>{c.label}</option>
-            {/each}
-          </select>
-        </label>
-        {#if views !== 'any' && views !== 'keep'}
-          <Text size="small" color="muted" data-testid="publish-views-warning">
-            Each time the link is fetched counts, including by the link previews of chat apps such as Slack and by mail
-            scanners: a link limited to one view pasted into a chat may be used up before anyone clicks it.
-          </Text>
-        {/if}
+      <label class="flex items-center gap-2 text-sm">
+        It opens
+        <select class="bg-light-100 rounded-lg px-2 py-1" bind:value={views} data-testid="publish-views">
+          {#if again}
+            <option value="keep">as it does: {currentViews}</option>
+          {/if}
+          {#each viewChoices as c (c.value)}
+            <option value={c.value}>{c.label}</option>
+          {/each}
+        </select>
+      </label>
+      {#if views !== 'any' && views !== 'keep'}
+        <Text size="small" color="muted" data-testid="publish-views-warning">
+          Each time the link is fetched counts, including by the link previews of chat apps such as Slack and by mail
+          scanners: a link limited to one view pasted into a chat may be used up before anyone clicks it.
+        </Text>
       {/if}
     </div>
   </ModalBody>

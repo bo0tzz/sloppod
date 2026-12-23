@@ -2142,7 +2142,7 @@ The hourly `shown_copies` job also revokes expired publications and deletes the 
 GET    /api/v1/publications -> Publication[]  the owner's publications, live ones first, newest first
 DELETE /api/v1/publications/{id} -> 204  revokes it for good and deletes its snapshot
 POST   /api/v1/sessions/{id}/shown/{shown}/publish {expires_at?, views?} -> Publication  the owner publishes a shown file as it is now, with no proposal; 400 when it's published as a site
-POST   /api/v1/sessions/{id}/shown/{shown}/publish/{publication} -> Publication  the same, again only at that link, with the expiry and view limit it has then; 409 once it isn't the file's live link, 400 when it's a site
+POST   /api/v1/sessions/{id}/shown/{shown}/publish/{publication} {views?} -> Publication  the same, again only at that link, with the expiry it has then, and its view limit unless `views` sets one; 409 once it isn't the file's live link, 400 when it's a site
 POST   /api/v1/sessions/{id}/shown/{shown}/open {handler} -> Publication  publishes it as it is now to open in a handler's app, at a link of its own
 GET    /api/v1/handlers -> OpenHandler[]  the built-in handlers, then the owner's
 POST   /api/v1/handlers {name, accepts, template, hint?, views?} -> 201 OpenHandler  adds one of the owner's
@@ -2179,7 +2179,11 @@ A publication can have a view limit (ADR 34, its 2026-12-23 note): `views` on pu
 Each `GET` of the link answered with a file takes one view, a ranged one too (the runtime answers it with the whole file); a `HEAD` takes none.
 The request that takes the last one is still answered, and revokes the link and deletes its snapshot, so the next gets the plain `404`; of two requests for the last view, one gets it and the other the `404`.
 For a site, each of its files served takes a view.
-Publishing the file again without `views` keeps the limit it has (`/publish/{publication}` always does); with `views`, the count starts again from that.
+Publishing the file again without `views` keeps the limit it has; with `views`, at either route, the count starts again from that.
+A link has no view limit taken away, only set again.
+The last view is taken and the link revoked in one statement, and its snapshot is deleted after; one whose deletion didn't happen (the replica stopped) is left to the hourly sweep, which deletes snapshots no live publication serves.
+A snapshot a live publication still serves is never deleted when another is revoked: a release before this one, republishing a file during a rolling deploy or after a rollback, can put its link and an app's link on one snapshot.
+A viewer's browser may keep a copy it fetched before a limit was set for the five minutes of `Cache-Control`; the limit counts only requests that reach sloppod.
 A chat app's link preview and a mail scanner fetch the link too, and take a view each.
 
 **Open in apps.** A shown file's card offers "Open in …" for each handler that takes it: an app that opens a file from a URL (ADR 34, its 2026-12-23 note).
@@ -2199,7 +2203,7 @@ Settings lists the latest ten apart from the shared links, under "Opened in apps
 It's matched exactly against the snapshot's paths, which have no dot segments.
 An unknown, revoked or expired link, a path the snapshot doesn't have (`..` among them), or a link whose file is retracted or whose session is archived or deleted, gets the same plain `404`.
 Raster images, SVG, HTML, CSS, PDF and JSON go with their own type, other text as `text/plain; charset=utf-8`, anything else as `application/octet-stream` with `attachment`.
-Every response carries `Content-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox` (no scripts), `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`, `X-Content-Type-Options: nosniff`, `Access-Control-Allow-Origin: *` (so a web app the link is opened in can fetch it; no credential goes with it) and `Cache-Control: private, max-age=300`, or `no-store` for a link with a view limit; the snapshot route the same, with `Cache-Control: no-store` and without `Access-Control-Allow-Origin`.
+Every response carries `Content-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox` (no scripts), `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`, `X-Content-Type-Options: nosniff`, `Access-Control-Allow-Origin: *` (so a web app the link is opened in can fetch it, and see a `404` or `429` as one; no credential goes with it) and `Cache-Control: private, max-age=300`, or `no-store` for a link with a view limit; the snapshot route the same, with `Cache-Control: no-store` and without `Access-Control-Allow-Origin`.
 A request made on `SLOPPOD_PUBLISH_URL`'s host, when that isn't the UI's (`SLOPPOD_PUBLIC_URL`'s or one of `SLOPPOD_ALLOWED_ORIGINS`, compared by host name), gets `default-src 'none'; script-src 'unsafe-inline'; img-src data:; style-src 'unsafe-inline'; webrtc 'block'; sandbox allow-scripts` instead: the page's own inline scripts run, in an opaque origin (never `allow-same-origin`), with no fetches, XHR, WebSockets or beacons.
 Browsers don't enforce `webrtc 'block'` yet, so such a page can still send data over WebRTC, as a preview can (ADR 34).
 A site's files carry `default-src 'none'; img-src <link> data:; style-src <link> 'unsafe-inline'; font-src <link>; media-src <link>; sandbox` instead, where `<link>` is `http://<the request's Host>/public/<token>/`, so a page loads its images, stylesheets, fonts and media from its own link, nothing else on the host, and still runs no script.

@@ -1562,10 +1562,11 @@ export const api = {
   addHandler: (handler: NewOpenHandler) => call<OpenHandler>('POST', '/handlers', handler),
   removeHandler: (id: string) => call<void>('DELETE', `/handlers/${encodeURIComponent(id)}`),
   /** Publishes it again only at that link while it's live, with the expiry it has then: a 409 once it ended. */
-  republishShown: (session: string, shown: string, publication: string) =>
+  republishShown: (session: string, shown: string, publication: string, views?: number) =>
     call<Publication>(
       'POST',
       `/sessions/${encodeURIComponent(session)}/shown/${encodeURIComponent(shown)}/publish/${encodeURIComponent(publication)}`,
+      views ? { views } : undefined,
     ),
   listStandingApprovals: () => call<StandingApproval[]>('GET', '/standing-approvals'),
   createStandingApproval: (approval: NewStandingApproval) =>

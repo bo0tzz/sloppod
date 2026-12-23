@@ -105,7 +105,7 @@
       }
       try {
         publishedHere = confirmed.keep
-          ? await api.republishShown(session, shownId, confirmed.keep.id)
+          ? await api.republishShown(session, shownId, confirmed.keep.id, confirmed.views)
           : await api.publishShown(session, shownId, confirmed.expiresAt, confirmed.views);
       } catch (error) {
         if (confirmed.keep && error instanceof ApiError && error.status === 409) {
@@ -137,7 +137,7 @@
   const handlers = $derived(file && !retracted ? openHandlers.list.filter((h) => accepts(h, file)) : []);
   let openingIn = $state<string | null>(null);
   /** The handler last opened from here, whose hint stays under the buttons: the browser can't tell whether its app is installed. */
-  let openedIn = $state<OpenHandler | null>(null);
+  let openedIn = $state<{ handler: OpenHandler; url: string } | null>(null);
   let openError = $state<string | null>(null);
 
   async function openIn(handler: OpenHandler) {
@@ -161,7 +161,7 @@
       } else {
         window.location.href = url;
       }
-      openedIn = handler;
+      openedIn = { handler, url };
     } catch (error) {
       tab?.close();
       openError = `Couldn't open it in ${handler.name}: ${error instanceof Error ? error.message : String(error)}`;
@@ -309,7 +309,16 @@
     {/if}
     {#if openedIn}
       <p class="text-muted text-sm" data-testid="shown-opened-in">
-        Sent to {openedIn.name} with a link that works {openedIn.views === 1 ? 'once' : `${openedIn.views} times`}, for the next few minutes.{openedIn.hint ? ` ${openedIn.hint}` : ''}
+        Sent to {openedIn.handler.name} with a link that works {openedIn.handler.views === 1 ? 'once' : `${openedIn.handler.views} times`}, for the
+        next few minutes.{openedIn.handler.hint ? ` ${openedIn.handler.hint}` : ''}
+        <!-- The app may not have opened (not installed, or the browser asked first): the link is still unused then. -->
+        <a
+          class="text-primary underline"
+          href={openedIn.url}
+          target={openedIn.url.toLowerCase().startsWith('https:') ? '_blank' : undefined}
+          rel="noopener noreferrer"
+          data-testid="shown-open-again">Nothing opened? Try again</a
+        >
       </p>
     {/if}
     {#if openError}

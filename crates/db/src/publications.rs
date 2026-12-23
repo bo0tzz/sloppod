@@ -205,8 +205,8 @@ pub struct New<'a> {
     /// Publishes again only at this publication while it's still the live one, keeping the expiry it has then
     /// (`expires_at` is ignored); never makes a new link.
     pub keep: Option<Uuid>,
-    /// A view limit: set on a new link, and on the live one it publishes again at unless that's `keep`; none leaves
-    /// a live link's as it is and gives a new one none.
+    /// A view limit: set on a new link, and on the live one it publishes again at, `keep` too; none leaves a live
+    /// link's as it is and gives a new one none.
     pub views: Option<i32>,
     /// Publishes it to open in this app: always a new publication, apart from the file's link, which it doesn't touch.
     pub handler: Option<&'a str>,
@@ -302,7 +302,7 @@ pub async fn publish(db: &PgPool, snapshot: &Snapshot, new: New<'_>) -> sqlx::Re
     .bind(new.expires_at.filter(|_| new.keep.is_none()))
     .bind(snapshot.site.then_some(snapshot.id))
     .bind(new.keep)
-    .bind(new.views.filter(|_| new.keep.is_none()))
+    .bind(new.views)
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(publication) = updated {
@@ -394,18 +394,44 @@ pub async fn served(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// Counts a view of a publication with a view limit: how many it has left after this one, or `None` when it had none
-/// left or ended meanwhile, so the request isn't answered with the file.
-pub async fn take_view(db: &PgPool, id: Uuid) -> sqlx::Result<Option<i32>> {
-    let left: Option<(i32,)> = sqlx::query_as(
-        "update publications set views_left = views_left - 1 \
+/// What counting a view came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    /// Views are left after this one.
+    Taken,
+    /// This was the last: the link is revoked in the same statement, and its snapshot is for the caller to delete.
+    Last(Uuid),
+    /// It had none left, or ended meanwhile, so the request isn't answered with the file.
+    None,
+}
+
+/// Counts a view of a publication with a view limit, revoking it at its last.
+pub async fn take_view(db: &PgPool, id: Uuid) -> sqlx::Result<View> {
+    let left: Option<(i32, Uuid)> = sqlx::query_as(
+        "update publications set views_left = views_left - 1, \
+             revoked_at = case when views_left = 1 then now() else revoked_at end \
          where id = $1 and revoked_at is null and views_left > 0 \
-           and (expires_at is null or expires_at > now()) returning views_left",
+           and (expires_at is null or expires_at > now()) returning views_left, snapshot_id",
     )
     .bind(id)
     .fetch_optional(db)
     .await?;
-    Ok(left.map(|(n,)| n))
+    Ok(match left {
+        Some((0, snapshot)) => View::Last(snapshot),
+        Some(_) => View::Taken,
+        None => View::None,
+    })
+}
+
+/// Whether a live publication still serves a snapshot.
+pub async fn snapshot_served(db: &PgPool, snapshot: Uuid) -> sqlx::Result<bool> {
+    let (served,): (bool,) = sqlx::query_as(
+        "select exists (select 1 from publications where snapshot_id = $1 and revoked_at is null)",
+    )
+    .bind(snapshot)
+    .fetch_one(db)
+    .await?;
+    Ok(served)
 }
 
 /// The owner's publications, live ones first, newest first.

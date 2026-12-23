@@ -11268,6 +11268,9 @@ test("a shown model opens in a slicer from its card at a link of its own, which 
   const after: { publication?: { id: string } }[] = await (await page.request.get(`/api/v1/sessions/${id}/shown`)).json();
   expect(after[0].publication?.id).toBe(before[0].publication?.id);
   expect(opened?.id).not.toBe(before[0].publication?.id);
+  // The URL handed to the app is OrcaSlicer's, with the new link in it; the card keeps it to try again.
+  const sent = `orcaslicer://open?file=${encodeURIComponent(new URL(opened!.url, page.url()).href)}`;
+  await expect(card.getByTestId('shown-open-again')).toHaveAttribute('href', sent);
 
   // Settings lists it apart from the shared links.
   await page.goto('/settings');

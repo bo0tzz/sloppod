@@ -1780,11 +1780,56 @@ async fn publishing_again_keeps_a_view_limit_unless_given_one(pool: PgPool) {
         .publish_as(&freeze().await, Expiry::Keep(first.id), true, limited(9))
         .await
         .unwrap();
-    assert_eq!(kept.views_left, Some(5));
+    assert_eq!((kept.id, kept.views_left), (first.id, Some(9)));
     let (set, _) = s
         .publications
         .publish_as(&freeze().await, Expiry::At(None), true, limited(2))
         .await
         .unwrap();
     assert_eq!(set.views_left, Some(2));
+}
+
+/// A release before handler publications republishes every live row of a shown file, so during a rolling deploy or
+/// after a rollback, the file's link and an app's can share a snapshot: revoking the app's leaves the file's serving.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn revoking_one_of_two_links_on_a_snapshot_keeps_it(pool: PgPool) {
+    let s = setup(pool, 1 << 20).await;
+    let shown = s.show("part.3mf", b"model", 1).await;
+    let freeze = || async {
+        s.publications
+            .freeze(&s.shown, &s.session, shown, false)
+            .await
+            .unwrap()
+            .0
+    };
+    let (link, _) = s
+        .publications
+        .publish(&freeze().await, Expiry::At(None), true)
+        .await
+        .unwrap();
+    let (opened, _) = s
+        .publications
+        .publish_as(
+            &freeze().await,
+            Expiry::At(None),
+            true,
+            Opening {
+                views: Some(1),
+                handler: Some("OrcaSlicer"),
+            },
+        )
+        .await
+        .unwrap();
+    // What the earlier release's republish leaves: both rows on one snapshot.
+    sqlx::query("update publications set snapshot_id = $1 where id = $2")
+        .bind(link.snapshot_id)
+        .bind(opened.id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let (token, name) = s.link_of(&opened);
+    assert_eq!(s.get(&token, &name).await.0, StatusCode::OK);
+    assert_eq!(s.get(&token, &name).await.0, StatusCode::NOT_FOUND);
+    let (token, name) = s.link_of(&link);
+    assert_eq!(s.get(&token, &name).await.2, b"model");
 }
