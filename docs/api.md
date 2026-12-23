@@ -621,13 +621,14 @@ type Quota = {
 };
 
 type QuotaWindow = {
-  window: string;          // "five_hour" (the session limit), "seven_day" (the weekly one), or another limit's name
+  window: string;          // "five_hour" (the session limit), "seven_day" (the weekly one), "seven_day_<model>" (one model's weekly limit; "seven_day_overage_included" is Fable's), "overage" (usage credits), or another limit's name
   utilization: number | null;  // the fraction used, usually 0 to 1
   resets_at: string | null;
   status: "allowed" | "warning" | "rejected";  // warning: past a threshold the provider set; rejected: at the limit
   started_at: string | null;   // when the window started (above); its old reset, for one whose reset has passed
   projected: number | null;    // its utilization at its reset at the pace since it started (above)
   runs_out_at: string | null;  // when that pace runs it out, if before its reset
+  refused?: boolean;           // a window counting one model alone: that model's requests are refused now, its window spent with no usage credits to go on
 };
 ```
 
@@ -999,6 +1000,10 @@ Which account was last attached to a session's requests is kept in the database,
 If another account on the grant isn't limited, the session doesn't wait: the authorizer attaches that one from the next request ([ADR 20](adr/0020-switchable-inference-accounts.md)), and the session carries on at once, as below, told "this session's Claude account X hit its usage limit; carrying on with Y".
 Only when every account on the grant is limited does it wait, until just after the earliest reset among them; when any of them stops being limited (its quota changes, or the user changes the grant's accounts), it carries on then.
 A session whose grant names one account waits as before.
+A Claude account isn't limited by a weekly window that counts one model alone (`seven_day_opus`, `seven_day_sonnet`, and `seven_day_overage_included`, Fable's included weekly usage): when one runs out, that model's requests are refused (`refused`) unless usage credits carry them on, while other models' still run.
+Nor is it limited by its usage credits (`overage`) running out while its shared windows have room.
+For a session, an account is at its limit when it's limited, or when the window of the session's model is `refused`, until that window's reset (or for 30 minutes when none is known); a session on the agent's default model counts every such window, as the default may be any of them.
+So a Fable session moves to an account with Fable's allowance left, or waits for the window's reset, without the account being kept as limited for other sessions; autopilot paces a run by its settings' model the same way.
 
 When a turn fails on the account's usage limit (ACP's "Quota exceeded" code `-32003`, claude-agent-acp's `errorKind: "rate_limit"` or its "You've hit your …" text, codex-acp's `codexErrorInfo: "usageLimitExceeded"`), or a turn Claude Code started on its own (taking in a background task's end) stops with that text, with no prompt to fail or inside a prompt claude-agent-acp held open for a background subagent that then ends well, the session carries on with its next account if it has one that isn't limited (above), and otherwise waits for the limit to reset rather than counting it as an ordinary failed turn.
 `limited_until` on the session says until when: just after the earliest reset of its accounts, as their quotas say (or the failed turn's error, above), otherwise 30 minutes on.

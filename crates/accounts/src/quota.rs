@@ -92,6 +92,11 @@ pub struct Window {
     pub utilization: Option<f64>,
     pub resets_at: Option<DateTime<Utc>>,
     pub status: QuotaStatus,
+    /// For one of [`MODEL_WINDOWS`], whether the report said its model's requests are refused ([`QuotaWindow::refused`])
+    /// or run: only a report whose limiting window it is says. `None` when the report didn't, as one from another
+    /// model's request that only lists it; a refusal kept before stays then ([`merge`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<bool>,
 }
 
 /// A window as kept, with when it was reported.
@@ -103,6 +108,9 @@ struct Kept {
     /// When it started over before its reset, while its `resets_at` stays what it was then: see [`started`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     started_at: Option<DateTime<Utc>>,
+    /// When a report last said whether its model runs (`window.refused`), which a report that doesn't say leaves be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused_at: Option<DateTime<Utc>>,
 }
 
 /// How long a window lasts, from its name: Claude's (`five_hour`, `seven_day` and the weekly ones named after it, such
@@ -245,30 +253,97 @@ pub fn from_claude(info: &Value, observed_at: DateTime<Utc>) -> Option<Observati
                     .as_str()
                     .and_then(claude_status)
                     .unwrap_or_else(|| status_of(utilization)),
+                refused: None,
             },
         );
     }
-    if let (Some(name), Some(utilization)) =
-        (info["rateLimitType"].as_str(), info["utilization"].as_f64())
+    let limiting = info["rateLimitType"].as_str();
+    if let Some(name) = limiting
+        && (info["utilization"].is_number() || status == QuotaStatus::Rejected)
     {
-        windows.entry(name.to_owned()).or_insert(Window {
-            utilization: Some(utilization),
-            resets_at: epoch(&info["resetsAt"]),
+        let window = windows.entry(name.to_owned()).or_insert(Window {
+            utilization: info["utilization"].as_f64(),
+            resets_at: None,
             status,
+            refused: None,
         });
+        window.resets_at = window.resets_at.or_else(|| epoch(&info["resetsAt"]));
     }
-    let limited = status == QuotaStatus::Rejected;
+    let shared_reset = windows
+        .iter()
+        .filter(|(name, w)| is_shared(name) && w.status == QuotaStatus::Rejected)
+        .map(|(_, w)| w.resets_at)
+        .max();
+    let model_window = limiting.filter(|name| window_model(name).is_some());
+    if let Some(window) = model_window.and_then(|name| windows.get_mut(name)) {
+        window.refused = Some(status == QuotaStatus::Rejected);
+    }
+    let (limited, resets_at) = match model_window {
+        _ if status != QuotaStatus::Rejected => (false, None),
+        Some(_) => (shared_reset.is_some(), shared_reset.flatten()),
+        None => (true, epoch(&info["resetsAt"])),
+    };
     Some(Observation {
         banked: None,
         observed_at,
         limited,
-        resets_at: if limited {
-            epoch(&info["resetsAt"])
-        } else {
-            None
-        },
+        resets_at,
         windows,
     })
+}
+
+/// Whether a window counts the account's included use of every model: not one model's, nor the usage credits
+/// (`overage`) spent past them.
+fn is_shared(window: &str) -> bool {
+    window != "overage" && window_model(window).is_none()
+}
+
+/// Claude's weekly windows that count one model's use alone, and that model: when one runs out, the model's requests
+/// are refused (Fable's with `model_requires_usage_credits`) while other models' still run, so it doesn't limit the
+/// account.
+const MODEL_WINDOWS: [(&str, &str); 3] = [
+    ("seven_day_opus", "opus"),
+    ("seven_day_sonnet", "sonnet"),
+    ("seven_day_overage_included", "fable"),
+];
+
+/// The model a window counts the use of alone, if it's one of [`MODEL_WINDOWS`].
+pub fn window_model(window: &str) -> Option<&'static str> {
+    MODEL_WINDOWS
+        .iter()
+        .find(|(name, _)| *name == window)
+        .map(|(_, model)| *model)
+}
+
+/// A credential can't serve a session's model now; until when, if known.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limit {
+    pub resets_at: Option<DateTime<Utc>>,
+}
+
+/// Whether a credential, as its quota stands, can't serve `model` now: it's limited, or a window counting that model
+/// alone has run out. A session on the agent's default model (`None`) counts every model's window, since the default
+/// may be any of them.
+pub fn limit_for(quota: &Quota, model: Option<&str>) -> Option<Limit> {
+    let parse = |at: Option<&str>| at.and_then(|at| at.parse().ok());
+    if quota.limited {
+        return Some(Limit {
+            resets_at: parse(quota.resets_at.as_deref()),
+        });
+    }
+    let model = model.map(str::to_ascii_lowercase);
+    quota
+        .windows
+        .iter()
+        .filter(|w| w.refused)
+        .filter(|w| {
+            window_model(&w.window)
+                .is_some_and(|counted| model.as_deref().is_none_or(|m| m.contains(counted)))
+        })
+        .map(|w| Limit {
+            resets_at: parse(w.resets_at.as_deref()),
+        })
+        .max_by_key(|limit| limit.resets_at)
 }
 
 /// A window's name from its length: the session and weekly limits by the names Claude's have.
@@ -323,6 +398,7 @@ pub fn from_codex(usage: &Value, now: DateTime<Utc>) -> Result<Option<Observatio
                 utilization: Some(utilization),
                 resets_at: Some(resets_at),
                 status: status_of(Some(utilization)),
+                refused: None,
             },
         );
     }
@@ -395,7 +471,7 @@ pub fn from_codex_resets(list: &Value, windows: &[String]) -> Result<Vec<BankedR
 }
 
 /// What's kept of a credential's quota.
-#[derive(Debug, PartialEq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 struct State {
     limited: bool,
     resets_at: Option<DateTime<Utc>>,
@@ -436,23 +512,45 @@ fn merge(mut state: State, observation: &Observation) -> (State, Vec<String>) {
         state.observed_at = at;
     }
     for (name, window) in &observation.windows {
-        if state
-            .windows
-            .get(name)
-            .is_none_or(|kept| at >= kept.observed_at)
-        {
-            let (started_at, early) = started(name, state.windows.get(name), window, at);
+        let kept = state.windows.get(name);
+        let said = window.refused.map(|refused| (refused, at));
+        let carried = kept
+            .filter(|kept| kept.window.resets_at == window.resets_at)
+            .and_then(|kept| {
+                Some((
+                    kept.window.refused?,
+                    kept.refused_at.unwrap_or(kept.observed_at),
+                ))
+            });
+        let refusal = match (said, carried) {
+            (Some(said), Some(carried)) => Some(if said.1 >= carried.1 { said } else { carried }),
+            (said, carried) => said.or(carried),
+        };
+        if kept.is_none_or(|kept| at >= kept.observed_at) {
+            let (started_at, early) = started(name, kept, window, at);
             if early {
                 started_over.push(name.clone());
             }
+            let refusal = if early { said } else { refusal };
             state.windows.insert(
                 name.clone(),
                 Kept {
-                    window: window.clone(),
+                    window: Window {
+                        refused: refusal.map(|(refused, _)| refused),
+                        ..window.clone()
+                    },
                     observed_at: at,
                     started_at,
+                    refused_at: refusal.map(|(_, at)| at),
                 },
             );
+        } else if let Some(kept) = state.windows.get_mut(name)
+            && kept.window.resets_at == window.resets_at
+            && said.is_some()
+            && refusal == said
+        {
+            kept.window.refused = said.map(|(refused, _)| refused);
+            kept.refused_at = Some(at);
         }
     }
     if let Some(banked) = &observation.banked
@@ -578,6 +676,10 @@ impl QuotaRow {
                 .into_iter()
                 .map(|(window, kept)| {
                     let w = kept.window;
+                    // Like a limit, a refusal whose reset isn't known lifts when it's tried again.
+                    let refused = w.refused == Some(true)
+                        && (w.resets_at.is_some()
+                            || kept.refused_at.unwrap_or(kept.observed_at) + PROBE_AFTER > now);
                     if over(w.resets_at) {
                         QuotaWindow {
                             window,
@@ -587,6 +689,7 @@ impl QuotaRow {
                             started_at: w.resets_at.map(|at| at.to_rfc3339()),
                             projected: None,
                             runs_out_at: None,
+                            refused: false,
                         }
                     } else {
                         let started_at = kept
@@ -610,6 +713,7 @@ impl QuotaRow {
                             runs_out_at: projection
                                 .and_then(|p| p.runs_out_at)
                                 .map(|at| at.to_rfc3339()),
+                            refused,
                         }
                     }
                 })
@@ -849,6 +953,18 @@ pub async fn is_limited(db: &PgPool, credential: Uuid, now: DateTime<Utc>) -> sq
         .is_some_and(|quota| quota.limited))
 }
 
+/// Whether a credential can't serve `model` now, as far as its quota says ([`limit_for`]).
+pub async fn is_limited_for(
+    db: &PgPool,
+    credential: Uuid,
+    model: Option<&str>,
+    now: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    Ok(for_credential(db, credential, now)
+        .await?
+        .is_some_and(|quota| limit_for(&quota, model).is_some()))
+}
+
 /// Until when a credential whose turn failed on its usage limit at `now` is kept as limited: the reset the failure
 /// named, or [`PROBE_AFTER`] from now when it named none still to come.
 pub fn limited_until(reset: Option<DateTime<Utc>>, now: DateTime<Utc>) -> DateTime<Utc> {
@@ -941,7 +1057,101 @@ mod tests {
                 utilization: Some(0.62),
                 resets_at: DateTime::from_timestamp(1_793_620_000, 0),
                 status: QuotaStatus::Warning,
+                refused: None,
             }
+        );
+    }
+
+    #[test]
+    fn a_spent_window_of_one_model_does_not_limit_the_account() {
+        let fable = |status: &str, five_hour: &str, overage: &str| {
+            json!({
+                "status": status,
+                "resetsAt": 1_793_620_000,
+                "rateLimitType": "seven_day_overage_included",
+                "utilization": 1.0,
+                "unifiedWindows": {
+                    "five_hour": {"utilization": 0.3, "resetsAt": 1_793_190_000, "status": five_hour},
+                    "seven_day": {"utilization": 0.7, "resetsAt": 1_793_620_000, "status": "allowed"},
+                    "seven_day_overage_included": {"utilization": 1.0, "resetsAt": 1_793_620_000, "status": "rejected"},
+                    "overage": {"utilization": 1.0, "status": overage},
+                },
+            })
+        };
+        // Fable's allowance and the usage credits spent, the shared windows not: only Fable is refused.
+        let observation =
+            from_claude(&fable("rejected", "allowed", "rejected"), Utc::now()).unwrap();
+        assert!(!observation.limited);
+        assert_eq!(observation.resets_at, None);
+        let spent = &observation.windows["seven_day_overage_included"];
+        assert_eq!(spent.status, QuotaStatus::Rejected);
+        assert_eq!(spent.refused, Some(true));
+        // Usage credits left: Fable runs on them, so it isn't refused, though its window shows spent.
+        let observation = from_claude(&fable("allowed", "allowed", "allowed"), Utc::now()).unwrap();
+        assert!(!observation.limited);
+        let spent = &observation.windows["seven_day_overage_included"];
+        assert_eq!(spent.status, QuotaStatus::Rejected);
+        assert_eq!(spent.refused, Some(false));
+        // A shared window spent too: the account is limited until that one resets.
+        let observation =
+            from_claude(&fable("rejected", "rejected", "rejected"), Utc::now()).unwrap();
+        assert!(observation.limited);
+        assert_eq!(
+            observation.resets_at,
+            DateTime::from_timestamp(1_793_190_000, 0)
+        );
+        // A report of the refusal alone, without utilization, still keeps it and its reset.
+        let bare = json!({"status": "rejected", "resetsAt": 1_793_620_000, "rateLimitType": "seven_day_overage_included"});
+        let observation = from_claude(&bare, Utc::now()).unwrap();
+        assert!(!observation.limited);
+        let spent = &observation.windows["seven_day_overage_included"];
+        assert_eq!(spent.refused, Some(true));
+        assert_eq!(spent.utilization, None);
+        assert_eq!(spent.resets_at, DateTime::from_timestamp(1_793_620_000, 0));
+    }
+
+    #[test]
+    fn a_model_is_refused_by_its_own_window_and_the_default_by_any() {
+        let window = |name: &str, refused| QuotaWindow {
+            window: name.into(),
+            utilization: Some(1.0),
+            resets_at: Some("2026-12-30T10:00:00Z".into()),
+            status: QuotaStatus::Rejected,
+            started_at: None,
+            projected: None,
+            runs_out_at: None,
+            refused,
+        };
+        let mut quota = Quota {
+            credential_id: Uuid::nil(),
+            kind: CLAUDE.into(),
+            name: "work".into(),
+            limited: false,
+            resets_at: None,
+            windows: vec![
+                window("overage", false),
+                window("seven_day_overage_included", true),
+            ],
+            observed_at: "2026-12-23T10:00:00Z".into(),
+            banked_resets: None,
+        };
+        let fable_reset = Some(Limit {
+            resets_at: Some(at("2026-12-30T10:00:00Z")),
+        });
+        assert_eq!(limit_for(&quota, Some("claude-fable-5-2")), fable_reset);
+        assert_eq!(limit_for(&quota, Some("fable")), fable_reset);
+        assert_eq!(limit_for(&quota, None), fable_reset);
+        assert_eq!(limit_for(&quota, Some("sonnet")), None);
+        assert_eq!(limit_for(&quota, Some("claude-opus-5-5")), None);
+        quota.windows[1].refused = false;
+        assert_eq!(limit_for(&quota, None), None);
+        quota.limited = true;
+        quota.resets_at = Some("2026-12-23T15:00:00Z".into());
+        assert_eq!(
+            limit_for(&quota, Some("sonnet")),
+            Some(Limit {
+                resets_at: Some(at("2026-12-23T15:00:00Z"))
+            })
         );
     }
 
@@ -987,6 +1197,7 @@ mod tests {
                 utilization: Some(0.415),
                 resets_at: DateTime::from_timestamp(1_793_620_000, 0),
                 status: QuotaStatus::Allowed,
+                refused: None,
             }
         );
         assert_eq!(window_name(7_200), "2_hour");
@@ -1038,6 +1249,7 @@ mod tests {
                             utilization: Some(*utilization),
                             resets_at: None,
                             status: status_of(Some(*utilization)),
+                            refused: None,
                         },
                     )
                 })
@@ -1070,6 +1282,50 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_stands_until_a_report_of_its_model_lifts_it() {
+        let empty = State {
+            banked_resets: None,
+            limited: false,
+            resets_at: None,
+            windows: Json(BTreeMap::new()),
+            observed_at: at("1970-01-01T00:00:00Z"),
+        };
+        let report = |status: &str, limiting: &str, minute: u32| {
+            let info = json!({
+                "status": status,
+                "resetsAt": 1_793_620_000,
+                "rateLimitType": limiting,
+                "unifiedWindows": {
+                    "seven_day": {"utilization": 0.7, "resetsAt": 1_793_620_000, "status": "allowed"},
+                    "seven_day_overage_included": {"utilization": 1.0, "resetsAt": 1_793_620_000, "status": "rejected"},
+                },
+            });
+            from_claude(&info, at(&format!("2026-12-23T12:{minute:02}:00Z"))).unwrap()
+        };
+        let refused = |state: &State| state.windows["seven_day_overage_included"].window.refused;
+        let state = merge(empty, &report("rejected", "seven_day_overage_included", 0)).0;
+        assert_eq!(refused(&state), Some(true));
+        // A Sonnet request's report lists Fable's window spent, but says nothing of whether Fable runs.
+        let state = merge(state, &report("allowed", "seven_day", 1)).0;
+        assert_eq!(refused(&state), Some(true));
+        // A Fable request let through, on usage credits: it runs.
+        let state = merge(state, &report("allowed", "seven_day_overage_included", 2)).0;
+        assert_eq!(refused(&state), Some(false));
+        // Stored in either order, the Sonnet report's newer utilization and the Fable refusal both stand.
+        let (fable, sonnet) = (
+            report("rejected", "seven_day_overage_included", 3),
+            report("allowed", "seven_day", 4),
+        );
+        for (first, second) in [(&fable, &sonnet), (&sonnet, &fable)] {
+            let state = merge(merge(state.clone(), first).0, second).0;
+            assert_eq!(refused(&state), Some(true));
+            let kept = &state.windows["seven_day_overage_included"];
+            assert_eq!(kept.observed_at, sonnet.observed_at);
+            assert_eq!(kept.refused_at, Some(fable.observed_at));
+        }
+    }
+
+    #[test]
     fn a_quota_reads_as_of_now() {
         let row = || QuotaRow {
             banked_resets: None,
@@ -1086,9 +1342,11 @@ mod tests {
                             utilization: Some(1.0),
                             resets_at: Some(at("2026-10-28T13:00:00Z")),
                             status: QuotaStatus::Rejected,
+                            refused: None,
                         },
                         observed_at: at("2026-10-28T12:00:00Z"),
                         started_at: None,
+                        refused_at: None,
                     },
                 ),
                 (
@@ -1098,9 +1356,11 @@ mod tests {
                             utilization: Some(0.7),
                             resets_at: Some(at("2026-11-01T00:00:00Z")),
                             status: QuotaStatus::Allowed,
+                            refused: None,
                         },
                         observed_at: at("2026-10-28T12:00:00Z"),
                         started_at: None,
+                        refused_at: None,
                     },
                 ),
             ])),
@@ -1123,6 +1383,7 @@ mod tests {
                 started_at: Some("2026-10-28T13:00:00+00:00".into()),
                 projected: None,
                 runs_out_at: None,
+                refused: false,
             }
         );
         assert_eq!(after.windows[1].utilization, Some(0.7));
@@ -1140,6 +1401,7 @@ mod tests {
                     utilization: Some(0.5),
                     resets_at: Some(window_resets),
                     status: QuotaStatus::Allowed,
+                    refused: None,
                 },
             )]
             .into(),
@@ -1347,6 +1609,7 @@ mod tests {
                 utilization: Some(0.2),
                 resets_at: Some(passed),
                 status: QuotaStatus::Allowed,
+                refused: None,
             },
         );
         store(&db, credential, &before).await.unwrap();
@@ -1467,6 +1730,7 @@ mod tests {
                     utilization: Some(utilization),
                     resets_at: Some(at(resets)),
                     status: QuotaStatus::Allowed,
+                    refused: None,
                 },
             )]
             .into(),

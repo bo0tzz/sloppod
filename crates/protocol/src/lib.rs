@@ -1009,6 +1009,10 @@ pub mod api {
         /// When it runs out at that pace, if that's before its reset.
         #[serde(default)]
         pub runs_out_at: Option<String>,
+        /// For a window counting one model alone: the provider refuses that model's requests now, its window spent with no
+        /// usage credits to go on. Other models' still run.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub refused: bool,
     }
 
     /// What sessions on endpoint models have spent, as the endpoints last said (#461): every key's, and their sum.

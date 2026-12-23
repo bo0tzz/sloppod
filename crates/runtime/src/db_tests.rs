@@ -248,6 +248,7 @@ async fn a_quota_keeps_the_windows_a_report_leaves_out(db: PgPool) {
         utilization: Some(utilization),
         resets_at: Some(Utc::now() + Duration::hours(3)),
         status,
+        refused: None,
     };
     let first = Utc::now() - Duration::minutes(10);
     let both = Observation {

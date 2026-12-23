@@ -127,8 +127,8 @@ pub enum Lasts {
     Unknown,
 }
 
-/// Until the earliest reset among a session's accounts, when they're all limited. A limit whose reset isn't known
-/// counts as resetting when it's tried again ([`quota::PROBE_AFTER`] after it was reported).
+/// Until the earliest reset among a session's accounts, when none can serve its model ([`quota::limit_for`]). A limit
+/// whose reset isn't known counts as resetting when it's tried again ([`quota::PROBE_AFTER`] after it was reported).
 pub async fn lasts(
     credentials: &Credentials,
     db: &PgPool,
@@ -137,13 +137,14 @@ pub async fn lasts(
     now: DateTime<Utc>,
 ) -> Option<Lasts> {
     let accounts = credentials.accounts(session, kind).await.ok()?;
+    let model = credentials.session_model(&session.session_id).await.ok()?;
     let mut earliest: Option<DateTime<Utc>> = None;
     for account in accounts {
         let quota = quota::for_credential(db, account.id, now).await.ok()?;
-        match quota.filter(|q| q.limited) {
+        match quota.and_then(|q| quota::limit_for(&q, model.as_deref())) {
             None => return Some(Lasts::Not),
-            Some(quota) => {
-                if let Some(reset) = quota.resets_at.as_deref().and_then(|r| r.parse().ok()) {
+            Some(limit) => {
+                if let Some(reset) = limit.resets_at {
                     earliest = Some(earliest.map_or(reset, |e: DateTime<Utc>| e.min(reset)));
                 }
             }
@@ -205,9 +206,10 @@ fn fallback_notice(kind: &str, from: &CredentialRow, to: &CredentialRow) -> Stri
 }
 
 /// After a session's turn failed on its usage limit: the account it used then, kept as limited, and the next on its
-/// grant that isn't limited, if there is one. The account used is the one last attached to its requests, not the one
-/// that would be chosen now, which a quota report from that turn may already have moved on. Marking it limited is
-/// recorded in `events`.
+/// grant that can serve the session's model, if there is one. The account used is the one last attached to its
+/// requests, not the one that would be chosen now, which a quota report from that turn may already have moved on.
+/// It isn't kept as limited when its quota says a window counting the session's model alone ran out, which other
+/// models' sessions don't wait for. Marking it limited is recorded in `events`.
 pub async fn fall_back(
     credentials: &Credentials,
     db: &PgPool,
@@ -220,7 +222,11 @@ pub async fn fall_back(
     let Some(used) = credentials.used(session, kind).await? else {
         return Ok((None, None));
     };
-    if quota::mark_limited(db, used.id, reset, now).await? {
+    let model = credentials.session_model(&session.session_id).await?;
+    let model_refused = quota::for_credential(db, used.id, now)
+        .await?
+        .is_some_and(|q| !q.limited && quota::limit_for(&q, model.as_deref()).is_some());
+    if !model_refused && quota::mark_limited(db, used.id, reset, now).await? {
         events.emit_unattached(crate::events::quota_limited(
             &used.owner,
             used.id,
@@ -233,7 +239,8 @@ pub async fn fall_back(
     }
     let next = match credentials.account(session, kind).await? {
         Account::Found(next)
-            if next.id != used.id && !quota::is_limited(db, next.id, now).await? =>
+            if next.id != used.id
+                && !quota::is_limited_for(db, next.id, model.as_deref(), now).await? =>
         {
             Some(next)
         }

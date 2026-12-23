@@ -523,6 +523,7 @@ mod tests {
                 started_at: None,
                 projected: None,
                 runs_out_at: None,
+                refused: false,
             }],
             observed_at: "2026-11-03T10:00:00Z".into(),
             banked_resets: None,
