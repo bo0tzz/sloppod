@@ -661,10 +661,10 @@ struct LiveState {
     /// The notice is the owner's restart, which the supervisor refuses if a command of the agent runs by then
     /// (`RestartRefused`).
     restart_asked: bool,
-    /// The agent's link went in a turn sent on it, and no link has taken the agent over since: `Some(stopped)`, where
+    /// The agent's link went in a turn sent on it, and no link has taken the agent over since: `Some((request, stopped))`, where
     /// `stopped` says someone stopped the turn. An agent started afresh ends that turn, and carries on with it unless
     /// it was stopped ([`Hub::agent_ready`]).
-    cut_off: Option<bool>,
+    cut_off: Option<(i64, bool)>,
     /// The session was stopped: nothing queued for it runs any more.
     stopped: bool,
     /// The last `seq` given to a queued prompt.
@@ -3545,9 +3545,22 @@ impl Hub {
         // Whatever the last agent had running went with it.
         self.close_open_tools(id).await;
         match cut_off {
-            // It ends as its Stop would have ended it, had the agent answered that.
-            Some(true) => self.turn_finished(id, agent, TurnEnd::Cancelled).await,
-            Some(false) => {
+            // It ends as its Stop would have ended it, had the agent answered that: what it carried isn't sent again.
+            Some((request, true)) => {
+                {
+                    let live = self.live(id);
+                    let mut state = live.state.lock().await;
+                    let before = state.in_flight.len();
+                    state
+                        .in_flight
+                        .retain(|h| !(h.restored && h.request == Some(request)));
+                    if state.in_flight.len() != before {
+                        self.save_queue(id, &state).await;
+                    }
+                }
+                self.turn_finished(id, agent, TurnEnd::Cancelled).await
+            }
+            Some((_, false)) => {
                 tracing::info!(session = %id, "a new agent carries on with the turn its link went in");
                 let notice = json!({"type": "text", "text": CUT_OFF_NOTICE});
                 self.record_notice(id, &notice, None, None).await;
@@ -4247,7 +4260,7 @@ impl Hub {
                     .stopped_prompt
                     .as_ref()
                     .is_some_and(|(a, r)| Arc::ptr_eq(a, agent) && *r == request);
-                state.cut_off = Some(stopped);
+                state.cut_off = Some((request, stopped));
             }
             state.agent_session_id = None;
             state.turn_running = false;
@@ -6214,7 +6227,7 @@ impl Hub {
             // started afresh doesn't carry on with a turn its link went in.
             _ => {
                 state.stop_unlinked = Some(Instant::now());
-                if let Some(stopped) = state.cut_off.as_mut() {
+                if let Some((_, stopped)) = state.cut_off.as_mut() {
                     *stopped = true;
                 }
             }

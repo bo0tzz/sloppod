@@ -708,12 +708,19 @@ async fn steering_a_message_while_the_agent_is_down_leaves_it_queued() {
     // The agent that comes back gets it.
     h.replace_agent().await;
     let request = h.next().await;
-    assert_eq!(prompt_text(&request), ["First", "Steered"]);
+    assert_eq!(
+        prompt_text(&request),
+        ["First", "Steered", crate::session::CUT_OFF_NOTICE]
+    );
     h.respond(&request, json!({"stopReason": "end_turn"})).await;
     second.await.unwrap().unwrap();
     assert_eq!(
         h.user_messages(),
-        [("First".to_owned(), false), ("Steered".to_owned(), false)]
+        [
+            ("First".to_owned(), false),
+            (crate::session::CUT_OFF_NOTICE.to_owned(), false),
+            ("Steered".to_owned(), false)
+        ]
     );
 }
 
@@ -730,7 +737,10 @@ async fn the_uis_hear_the_queue_empty_when_an_agent_coming_up_runs_it() {
 
     h.replace_agent().await;
     let request = h.next().await;
-    assert_eq!(prompt_text(&request), ["First", "Queued"]);
+    assert_eq!(
+        prompt_text(&request),
+        ["First", "Queued", crate::session::CUT_OFF_NOTICE]
+    );
     let mut told = None;
     while let Ok(event) = events.try_recv() {
         if let UiEvent::Notification { message, .. } = event
@@ -9199,7 +9209,13 @@ impl Harness {
 async fn an_adopted_turn_whose_pod_is_recreated_carries_on_in_the_new_agent() {
     let turn = json!({"jsonrpc": "2.0", "id": 7, "method": "session/prompt", "params": {"sessionId": "agent-session"}});
     let mut h = Harness::adopted(vec![turn], Vec::new()).await;
-    from_agent(&h.hub, h.id, &h.agent, tool_update("tool_call", "in_progress")).await;
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        tool_update("tool_call", "in_progress"),
+    )
+    .await;
 
     h.fresh_agent().await;
     let request = h.next().await;
@@ -9208,7 +9224,10 @@ async fn an_adopted_turn_whose_pod_is_recreated_carries_on_in_the_new_agent() {
     assert_eq!(h.failed_tools(), ["t1"]);
     assert_eq!(h.phase().await, "working");
     assert!(
-        h.store.updates(h.id).iter().any(|u| u["content"]["text"] == crate::session::CUT_OFF_NOTICE),
+        h.store
+            .updates(h.id)
+            .iter()
+            .any(|u| u["content"]["text"] == crate::session::CUT_OFF_NOTICE),
         "the user sees why it carries on"
     );
 
@@ -9222,7 +9241,13 @@ async fn a_turn_stopped_before_its_pod_is_recreated_ends_stopped() {
     let mut h = Harness::ready().await;
     let _turn = h.prompt("Work");
     h.next().await;
-    from_agent(&h.hub, h.id, &h.agent, tool_update("tool_call", "in_progress")).await;
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        tool_update("tool_call", "in_progress"),
+    )
+    .await;
     h.hub.cancel(h.id, "a test").await;
     assert_eq!(h.next().await["method"], "session/cancel");
 
@@ -9261,7 +9286,13 @@ async fn a_turn_whose_agent_outlives_its_link_isnt_cut_off() {
     let mut h = Harness::ready().await;
     let _turn = h.prompt("Work");
     let turn = h.next().await;
-    from_agent(&h.hub, h.id, &h.agent, tool_update("tool_call", "in_progress")).await;
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        tool_update("tool_call", "in_progress"),
+    )
+    .await;
     h.drop_link().await;
     h.relink(vec![turn.clone()]).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
