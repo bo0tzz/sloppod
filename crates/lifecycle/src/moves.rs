@@ -408,7 +408,10 @@ async fn carry_on(state: &AppState, wanted: &memory_moves::Move) -> anyhow::Resu
                 id,
                 crate::events::memory_resized("move", outcome, from, size),
             );
-            state.hub.notify_info(id, text).await;
+            // News to act on, not information: the agent ended its turn to move and carries on from this notice. It
+            // comes once the pod is on a node, before its agent is up, which an information-only notice wouldn't
+            // start a turn for, and the quiet session would be parked.
+            state.hub.notify(id, text).await;
         }
         Next::GiveUp => {
             // Parking quiet sessions may still make room for it: given up once there's nothing left to park, or
@@ -443,7 +446,7 @@ async fn carry_on(state: &AppState, wanted: &memory_moves::Move) -> anyhow::Resu
             );
             state
                 .hub
-                .notify_info(
+                .notify(
                     id,
                     format!(
                         "sloppod: no node had room for this session's pod at {}, so it's back at {}: carry on with \
