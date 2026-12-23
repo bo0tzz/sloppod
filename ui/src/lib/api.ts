@@ -8,6 +8,10 @@ export type Session = {
   id: string;
   title: string;
   repo: string | null;
+  /** For a repository from the work item that its graph's autopilot settings grant with one of the user's tokens: that token,
+   * and `named` if the grant pushes only named branches. */
+  credential?: string;
+  branches?: 'named';
   branch: string | null;
   grants: Grant[];
   phase: Phase;
@@ -410,6 +414,10 @@ export type StartingSet = {
   repo: string | null;
   /** Where `repo` was found: the message, or the work item the session is for. */
   repo_from: 'message' | 'work_item' | null;
+  /** For a repository from the work item that its graph's autopilot settings grant with one of the user's tokens:
+   * that token, and the grant's `branches`. Otherwise it's through the GitHub App. */
+  credential?: string;
+  branches?: 'named';
   capabilities: string[];
   /** The built-ins the user can choose from, those suggested among them. */
   offered: string[];

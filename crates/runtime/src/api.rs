@@ -1204,12 +1204,19 @@ async fn suggest_session(
             let graph = crate::work::graph_items(&state.db, &user, item.graph_id)
                 .await?
                 .unwrap_or_default();
-            Some(crate::starting::with_item(&item, &graph))
+            let settings = crate::autopilot::settings(&state.db, &user, item.graph_id).await?;
+            Some(crate::starting::ForItem {
+                text: crate::starting::with_item(&item, &graph),
+                by_token: crate::starting::by_token(
+                    settings.map(|s| s.starting_grants()).unwrap_or_default(),
+                    &crate::starting::item_repos(&item, &graph),
+                ),
+            })
         }
         None => None,
     };
     Ok(Json(
-        crate::starting::suggest(&state, &user, &draft.prompt, item.as_deref()).await?,
+        crate::starting::suggest(&state, &user, &draft.prompt, item.as_ref()).await?,
     ))
 }
 

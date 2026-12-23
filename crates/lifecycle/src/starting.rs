@@ -76,24 +76,26 @@ pub fn grants(
 
 /// The starting set suggested for a first message (#232): `{repo, repo_from, capabilities, offered}`. It starts from
 /// what's on by default and only ever adds to it: a repository the message names, or failing that the work item it's
-/// for (`item`, as [`with_item`] describes it), which the user's GitHub App reaches; `repo_from` says which. No model judges it, so it never leaves out what the user wants on almost every session: a
-/// missing grant stalls a session partway, while an extra one costs little in a pod whose outward actions are
-/// proposals. `offered` is everything the user can choose from. When listing the App's repositories fails, it has no
-/// repository and `repos_error` says why.
+/// for (`item`, as [`with_item`] describes it), which the user's GitHub App reaches or the item's graph's autopilot
+/// settings grant with a token, whose `credential` (and `branches`) it then carries; `repo_from` says which. No model
+/// judges it, so it never leaves out what the user wants on almost every session: a missing grant stalls a session
+/// partway, while an extra one costs little in a pod whose outward actions are proposals. `offered` is everything the
+/// user can choose from. When listing the App's repositories fails, it has no repository the App reaches and
+/// `repos_error` says why.
 pub async fn suggest(
     state: &AppState,
     owner: &str,
     prompt: &str,
-    item: Option<&str>,
+    item: Option<&ForItem>,
 ) -> anyhow::Result<Value> {
     let offered = offered(state, owner).await?;
-    // A failed listing still suggests the rest, and says why there's no repository, so the user can choose one a
-    // token reaches, or none, rather than have the App's absence taken for an App that reaches nothing.
+    // A failed listing still suggests the rest, and says why there's no repository the App reaches, so the user can
+    // choose one a token reaches, or none, rather than have the App's absence taken for an App that reaches nothing.
     Ok(match accessible_repos(state, owner).await {
         Ok(repos) => matched(prompt, item, &repos, &offered),
         Err(e) => match e.downcast::<ApiError>() {
             Ok(failed) if failed.kind == sloppod_base::api_error::ErrorKind::Upstream => {
-                let mut set = matched(prompt, None, &[], &offered);
+                let mut set = matched(prompt, item, &[], &offered);
                 set["repos_error"] = json!(failed.message);
                 set
             }
@@ -103,20 +105,69 @@ pub async fn suggest(
     })
 }
 
-fn matched(prompt: &str, item: Option<&str>, repos: &[String], offered: &[&'static str]) -> Value {
-    let (repo, from) = match derive_repo(prompt, repos) {
-        Some(repo) => (Some(repo), Some("message")),
-        None => match item.and_then(|item| derive_repo(item, repos)) {
-            Some(repo) => (Some(repo), Some("work_item")),
-            None => (None, None),
-        },
-    };
-    json!({
-        "repo": repo,
-        "repo_from": from,
+/// What a session started for a work item is suggested from beyond its draft: the item's text ([`with_item`]), and the
+/// grants of its repositories ([`item_repos`]) that its graph's autopilot settings make with a token ([`by_token`]).
+pub struct ForItem {
+    pub text: String,
+    pub by_token: Vec<StartingGrant>,
+}
+
+/// Those of a graph's autopilot settings' `grants` that grant one of `repos` with a token: the owner chose that
+/// credential for the graph's work, so a session started for one of its items may use it (ADR 29, 2026-12-23).
+pub fn by_token(grants: Vec<StartingGrant>, repos: &[&str]) -> Vec<StartingGrant> {
+    grants
+        .into_iter()
+        .filter(|g| {
+            g.capability.trim() == capability::REPO
+                && g.credential.is_some()
+                && g.params["repo"].as_str().is_some_and(|granted| {
+                    find_repo(repos.iter().copied(), granted.trim()).is_some()
+                })
+        })
+        .collect()
+}
+
+fn matched(
+    prompt: &str,
+    item: Option<&ForItem>,
+    repos: &[String],
+    offered: &[&'static str],
+) -> Value {
+    let granted = |g: &StartingGrant| g.params["repo"].as_str().map(str::trim).map(str::to_owned);
+    let mut set = json!({
+        "repo": null,
+        "repo_from": null,
         "capabilities": on_by_default(offered),
         "offered": offered,
-    })
+    });
+    if let Some(repo) = derive_repo(prompt, repos) {
+        set["repo"] = json!(repo);
+        set["repo_from"] = json!("message");
+        return set;
+    }
+    let Some(item) = item else { return set };
+    let mut reached = repos.to_vec();
+    for repo in item.by_token.iter().filter_map(granted) {
+        if find_repo(&reached, &repo).is_none() {
+            reached.push(repo);
+        }
+    }
+    let Some(repo) = derive_repo(&item.text, &reached) else {
+        return set;
+    };
+    let configured = item
+        .by_token
+        .iter()
+        .find(|g| granted(g).is_some_and(|r| sloppod_contracts::same_repo(&repo, &r)));
+    set["repo"] = json!(repo);
+    set["repo_from"] = json!("work_item");
+    if let Some(g) = configured {
+        set["credential"] = json!(g.credential);
+        if let Some(branches) = g.params.get("branches") {
+            set["branches"] = branches.clone();
+        }
+    }
+    set
 }
 
 /// What a starting set's repository is matched from for a session started for a work item (ADR 30), when the draft
@@ -494,6 +545,13 @@ mod tests {
         vec!["bo0tzz/sloppod".into(), "bo0tzz/dotfiles".into()]
     }
 
+    fn for_item(text: &str) -> ForItem {
+        ForItem {
+            text: text.into(),
+            by_token: vec![],
+        }
+    }
+
     fn link(kind: &str, target: &str) -> crate::work::Link {
         crate::work::Link {
             id: Uuid::nil(),
@@ -599,11 +657,16 @@ mod tests {
             "The work item: Tidy the parser\nAll of it.\nRepository: bo0tzz/sloppod\n"
         );
         let draft = "Work on \"Tidy the parser\".";
-        let suggested = matched(draft, Some(&text), &repos(), OFFERED);
+        let suggested = matched(draft, Some(&for_item(&text)), &repos(), OFFERED);
         assert_eq!(suggested["repo"], "bo0tzz/sloppod");
         assert_eq!(suggested["repo_from"], "work_item");
         // One the draft names comes first, and says so.
-        let named = matched("Do it in dotfiles", Some(&text), &repos(), OFFERED);
+        let named = matched(
+            "Do it in dotfiles",
+            Some(&for_item(&text)),
+            &repos(),
+            OFFERED,
+        );
         assert_eq!(named["repo"], "bo0tzz/dotfiles");
         assert_eq!(named["repo_from"], "message");
 
@@ -613,7 +676,7 @@ mod tests {
         let bare = item(4, Some(2), vec![]);
         let graph = [linked.clone(), parent.clone(), grandparent, bare.clone()];
         let text = with_item(&bare, &graph);
-        let suggested = matched("Go.", Some(&text), &repos(), OFFERED);
+        let suggested = matched("Go.", Some(&for_item(&text)), &repos(), OFFERED);
         assert_eq!(suggested["repo"], "bo0tzz/dotfiles");
         assert_eq!(suggested["repo_from"], "work_item");
 
@@ -621,13 +684,74 @@ mod tests {
         let unparented = item(5, None, vec![]);
         let one = [linked.clone(), parent.clone(), unparented.clone()];
         let text = with_item(&unparented, &one);
-        let suggested = matched("Go.", Some(&text), &repos(), OFFERED);
+        let suggested = matched("Go.", Some(&for_item(&text)), &repos(), OFFERED);
         assert_eq!(suggested["repo"], "bo0tzz/sloppod");
         assert_eq!(suggested["repo_from"], "work_item");
         let text = with_item(&unparented, &graph);
-        let suggested = matched("Go.", Some(&text), &repos(), OFFERED);
+        let suggested = matched("Go.", Some(&for_item(&text)), &repos(), OFFERED);
         assert_eq!(suggested["repo"], Value::Null);
         assert_eq!(suggested["repo_from"], Value::Null);
+    }
+
+    #[test]
+    fn a_work_items_repository_only_a_token_reaches_comes_with_the_token_its_graphs_autopilot_grants_it_with()
+     {
+        let grant = |repo: &str, credential: Option<&str>, params: Value| StartingGrant {
+            capability: capability::REPO.into(),
+            params: {
+                let mut params = params;
+                params["repo"] = json!(repo);
+                params
+            },
+            credential: credential.map(Into::into),
+        };
+        let settings = vec![
+            grant(
+                "bo0tzz/aur-operator",
+                Some("tok"),
+                json!({"branches": "named"}),
+            ),
+            grant("bo0tzz/other", Some("tok"), json!({})),
+            grant("bo0tzz/dotfiles", None, json!({})),
+            StartingGrant {
+                capability: capability::WEB_READ.into(),
+                params: Value::Null,
+                credential: None,
+            },
+        ];
+        let linked = item(1, None, vec![link("issue", "BO0TZZ/aur-operator#1")]);
+        let wanted = item_repos(&linked, &[]);
+        let by_token = by_token(settings, &wanted);
+        assert_eq!(
+            by_token.len(),
+            1,
+            "only the item's repositories, granted with a token"
+        );
+        let about = ForItem {
+            text: with_item(&linked, &[]),
+            by_token,
+        };
+
+        let suggested = matched("Go.", Some(&about), &repos(), OFFERED);
+        assert_eq!(suggested["repo"], "bo0tzz/aur-operator");
+        assert_eq!(suggested["repo_from"], "work_item");
+        assert_eq!(suggested["credential"], "tok");
+        assert_eq!(suggested["branches"], "named");
+
+        // The App's listing failing doesn't hold it up, since the token reaches it.
+        assert_eq!(
+            matched("Go.", Some(&about), &[], OFFERED)["credential"],
+            "tok"
+        );
+
+        // A repository the message names is the user's, through the App, not the graph's token.
+        let named = matched("Do it in dotfiles", Some(&about), &repos(), OFFERED);
+        assert_eq!(named["repo"], "bo0tzz/dotfiles");
+        assert_eq!(named.get("credential"), None);
+
+        // Without the graph's grant, a repository the App doesn't reach isn't suggested.
+        let bare = matched("Go.", Some(&for_item(&about.text)), &repos(), OFFERED);
+        assert_eq!(bare["repo"], Value::Null);
     }
 
     #[test]

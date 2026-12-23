@@ -8990,6 +8990,46 @@ test('a repository only the work item names is added as the work item\'s', async
   await expect(card.getByTestId('starting-source')).toHaveText('Added bo0tzz/memini, from the work item');
 });
 
+test("a work item's repository only a token reaches starts with the token its graph's autopilot settings grant it with", async ({ page }) => {
+  const token: { id: string } = await (
+    await page.request.post('/api/v1/credentials', {
+      data: { kind: 'github-user', name: 'wide', secret: 'github_pat_many', config: {} },
+    })
+  ).json();
+  try {
+    const name = await workGraph(page, []);
+    const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+    const title = `Package the operator ${Math.random().toString(36).slice(2, 8)}`;
+    const item = await (await page.request.post(`/api/v1/work/graphs/${graph}/items`, { data: { title } })).json();
+    await page.request.post(`/api/v1/work/items/${item.id}/links`, {
+      data: { kind: 'issue', target: 'bo0tzz/aur-operator#1', role: 'completes' },
+    });
+    await page.request.put(`/api/v1/work/graphs/${graph}/autopilot/settings`, {
+      data: {
+        account: null,
+        slots: 2,
+        grants: [{ capability: 'repo', params: { repo: 'bo0tzz/aur-operator', branches: 'named' }, credential: token.id }],
+      },
+    });
+
+    await page.goto(`/new?item=${item.id}`);
+    const card = page.getByTestId('starting-card');
+    const row = card.getByTestId('starting-repo');
+    await expect(row.getByRole('combobox', { name: 'Repository' })).toHaveValue('bo0tzz/aur-operator');
+    await expect(row.getByRole('combobox', { name: 'Act as' })).toContainText('bo0tzz (wide)');
+    await expect(card.getByTestId('starting-source')).toHaveText('Added bo0tzz/aur-operator, from the work item');
+    const created = page.waitForRequest((request) => request.url().endsWith('/api/v1/sessions') && request.method() === 'POST');
+    await page.getByRole('textbox', { name: 'Prompt' }).press('Enter');
+    const grants: { capability: string; params?: { repo?: string; branches?: string }; credential?: string }[] = (await created).postDataJSON().grants;
+    expect(grants.filter((grant) => grant.capability === 'repo')).toEqual([
+      { capability: 'repo', params: { repo: 'bo0tzz/aur-operator', branches: 'named' }, credential: token.id },
+    ]);
+    await expect(page.getByTestId('session-subtitle')).toHaveText('bo0tzz/aur-operator');
+  } finally {
+    await deleteGitHubTokens(page);
+  }
+});
+
 test('a repository the message names comes before the one the work item links', async ({ page }) => {
   const graph = '0192f000-0000-7000-8000-000000000001';
   const title = `Bump the parser ${Math.random().toString(36).slice(2, 8)}`;

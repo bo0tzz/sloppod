@@ -18,7 +18,7 @@ import { handleBoards, setBoardPosts } from './boards.mjs';
 import { mintPreview, startPreviewHost } from './previews.mjs';
 import { handleSkills, proposedSkill, proposedSkillDetail, saveProposedSkill } from './skills.mjs';
 import { createTagOnSession, handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
-import { autopilotGoing, autopilotNothingReady, autopilotPast, autopilotRun, autopilotSet, autopilotStopped, dashboardItems, groomersDone, handleWork, itemsOf, linkNewSession, setCosts, sweepIntoInbox, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
+import { autopilotGoing, autopilotGrants, autopilotNothingReady, autopilotPast, autopilotRun, autopilotSet, autopilotStopped, dashboardItems, groomersDone, handleWork, itemsOf, linkNewSession, setCosts, sweepIntoInbox, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
 
 const { values: args } = parseArgs({
   options: {
@@ -2290,8 +2290,8 @@ const suggestDelay = 60;
 /** The message's first line, shortened, as the runtime's `default_title`. */
 const defaultTitle = (prompt) => prompt.trim().split('\n')[0].slice(0, 60).trim();
 
-function deriveRepo(prompt) {
-  const repos = availableRepos();
+function deriveRepo(prompt, also = []) {
+  const repos = [...availableRepos(), ...also.filter((repo) => !availableRepos().some((r) => r.toLowerCase() === repo.toLowerCase()))];
   const full = repos.find((repo) => prompt.includes(repo));
   if (full) return full;
   const bare = repos.filter((repo) => new RegExp(`\\b${repo.split('/')[1]}\\b`, 'i').test(prompt));
@@ -3112,17 +3112,28 @@ async function handleApi(req, res, url) {
       const body = await readBody(req);
       const prompt = typeof body.prompt === 'string' ? body.prompt : '';
       let fromItem = null;
+      let configured = null;
       if (body.work_item) {
         const item = workItem(body.work_item);
         if (!item) return json(res, 400, { error: "that isn't one of your work items" });
         // As `starting::with_item`: the item's title, description and the repositories it links.
         const linked = item.links.filter((l) => l.kind === 'issue' || l.kind === 'pull_request').map((l) => l.target.split('#')[0]);
-        fromItem = deriveRepo([`The work item: ${item.title}`, item.description, ...linked.map((repo) => `Repository: ${repo}`)].join('\n'));
+        // As `starting::by_token`: the graph's autopilot settings' grants of its repositories with a token.
+        const byToken = autopilotGrants(item.graph_id).filter(
+          (g) => g.capability === 'repo' && g.credential && linked.some((repo) => repo.toLowerCase() === String(g.params?.repo).toLowerCase()),
+        );
+        fromItem = deriveRepo(
+          [`The work item: ${item.title}`, item.description, ...linked.map((repo) => `Repository: ${repo}`)].join('\n'),
+          byToken.map((g) => g.params.repo),
+        );
+        configured = byToken.find((g) => g.params.repo.toLowerCase() === fromItem?.toLowerCase());
       }
       await sleep(suggestDelay);
       const named = deriveRepo(prompt);
       if (named) return json(res, 200, suggestion(named, 'message'));
-      return json(res, 200, suggestion(fromItem, fromItem ? 'work_item' : null));
+      const set = suggestion(fromItem, fromItem ? 'work_item' : null);
+      if (configured) Object.assign(set, { credential: configured.credential }, configured.params.branches ? { branches: configured.params.branches } : {});
+      return json(res, 200, set);
     }
     if (parts.length === 1 && method === 'POST') {
       const body = await readBody(req);
