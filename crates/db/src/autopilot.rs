@@ -8,13 +8,15 @@ use uuid::Uuid;
 use crate::db::{self, HELD};
 
 /// The proposal kinds a run's standing approval covers.
-const APPROVED_KINDS: [&str; 2] = ["github.pr.create", "github.stack.create"];
+pub(crate) const APPROVED_KINDS: [&str; 2] = ["github.pr.create", "github.stack.create"];
 
 /// What a session started by a run needs to know of it.
 #[derive(Debug, Clone)]
 pub struct RunStart {
     pub id: Uuid,
     pub excluded_paths: Vec<String>,
+    /// Whether its sessions' pull requests and stacks are approved once their review passes.
+    pub auto_approve: bool,
 }
 
 /// Whether a session is held after its run ended (ADR 32): only the owner or the next run on the graph wakes it.
@@ -106,8 +108,9 @@ pub async fn hold(
     Ok(before)
 }
 
-/// Makes a session just started by a run the run's: it's held to it, and its pull requests and stacks are approved
-/// once their review passes, with auto-merge, unless they touch the paths left out.
+/// Makes a session just started by a run the run's: it's held to it, and, unless the run doesn't approve them
+/// (`auto_approve`), its pull requests and stacks are approved once their review passes, with auto-merge, unless they
+/// touch the paths left out.
 pub async fn adopt(
     db: &PgPool,
     owner: &str,
@@ -116,6 +119,13 @@ pub async fn adopt(
     item: Option<Uuid>,
 ) -> sqlx::Result<()> {
     hold(db, run.id, session, item, false).await?;
+    if run.auto_approve {
+        approve(db, owner, session, run).await?;
+    }
+    Ok(())
+}
+
+async fn approve(db: &PgPool, owner: &str, session: Uuid, run: &RunStart) -> sqlx::Result<()> {
     for kind in APPROVED_KINDS {
         db::insert_standing_approval(
             db,
@@ -130,6 +140,42 @@ pub async fn adopt(
             },
         )
         .await?;
+    }
+    Ok(())
+}
+
+/// Whether a session's standing approvals of the kinds a run approves apply: not while it's held to a run that doesn't
+/// approve them, whoever made them.
+pub async fn approving(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "select coalesce((select r.auto_approve from sessions s join autopilot_runs r on r.id = s.autopilot_run \
+           where s.id = $1), true)",
+    )
+    .bind(session)
+    .fetch_one(db)
+    .await
+}
+
+/// Gives a session a run that approves has just woken the approval [`adopt`] would have, when it never had one of those
+/// kinds: it was started by a run that didn't approve. One that was revoked stays revoked.
+pub async fn approve_woken(
+    db: &PgPool,
+    owner: &str,
+    session: Uuid,
+    run: &RunStart,
+) -> sqlx::Result<()> {
+    if !run.auto_approve {
+        return Ok(());
+    }
+    let had: bool = sqlx::query_scalar(
+        "select exists (select 1 from standing_approvals where session_id = $1 and kind = any($2))",
+    )
+    .bind(session)
+    .bind(&APPROVED_KINDS[..])
+    .fetch_one(db)
+    .await?;
+    if !had {
+        approve(db, owner, session, run).await?;
     }
     Ok(())
 }

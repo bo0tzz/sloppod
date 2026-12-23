@@ -513,7 +513,7 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
 
   /** A graph's autopilot (ADR 32): its settings and runs. Runs start no sessions here. */
   async function autopilotRoute(graph, rest, item) {
-    const settings = autopilotSettings.get(graph) ?? { graph_id: graph, account: null, slots: 2, model: null, grants: [], excluded_paths: ['docs/adr/'], digest: true };
+    const settings = autopilotSettings.get(graph) ?? { graph_id: graph, account: null, slots: 2, model: null, grants: [], excluded_paths: ['docs/adr/'], auto_approve: true, digest: true };
     for (const run of autopilotRuns) {
       if (!run.stopped_at && Date.parse(run.ends_at) <= Date.now()) Object.assign(run, { stopped_at: run.ends_at, stop_reason: run.stop_reason ?? 'ended' });
     }
@@ -532,6 +532,7 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
         model: body.model ?? null,
         grants: body.grants ?? [],
         excluded_paths: body.excluded_paths ?? ['docs/adr/'],
+        auto_approve: body.auto_approve ?? true,
         digest: body.digest ?? true,
       };
       autopilotSettings.set(graph, saved);
@@ -561,6 +562,7 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
         released: false,
         stop_requested_at: null,
         sessions: [],
+        auto_approve: settings.auto_approve ?? true,
         pace: windowsOf(settings.account) ? { at: now(), rate: null, rate_by: null, others: null, target: null, need: null, last_window: false, waiting: null } : null,
         waiting_on: null,
         stuck_since: null,

@@ -71,6 +71,7 @@ async fn adopt_session(db: &PgPool, run: &Run, phase: &str) -> Uuid {
     let start = RunStart {
         id: run.id,
         excluded_paths: default_excluded_paths(),
+        auto_approve: true,
     };
     adopt(db, "dev", id, &start, None).await.unwrap();
     id
