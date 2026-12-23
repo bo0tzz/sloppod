@@ -9264,9 +9264,9 @@ test("autopilot's settings give its sessions a repository acting as one of the u
       data: { kind: 'github-user', name: 'mine', secret: 'github_pat_x', config: {} },
     })
   ).json()) as { id: string };
+  const name = await workGraph(page, ['Overnight']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
   try {
-    const name = await workGraph(page, ['Overnight']);
-    const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
     // Grants set through the API that the form doesn't list as repositories are kept as they are.
     const work = { capability: 'work', params: { graph, level: 'read' } };
     await page.request.put(`/api/v1/work/graphs/${graph}/autopilot/settings`, {
@@ -9280,9 +9280,12 @@ test("autopilot's settings give its sessions a repository acting as one of the u
     const unsaved = autopilot.getByTestId('autopilot-unsaved');
     await expect(settings.getByTestId('autopilot-repo')).toHaveCount(0);
 
-    // Added acting as the token, it's offered what the token reaches.
+    // Added acting as the token, it's offered what the token reaches. Saved before one is picked, nothing is saved.
     await settings.getByRole('button', { name: 'Add repository' }).click();
     const row = settings.getByTestId('autopilot-repo');
+    await settings.getByRole('button', { name: 'Save settings' }).click();
+    await expect(page.getByText('Choose a repository for each row, or remove it.')).toBeVisible();
+    expect(await saved()).toEqual([work, { capability: 'packages' }]);
     await row.getByRole('combobox', { name: 'Act as' }).click();
     await page.getByRole('option', { name: 'bo0tzz (mine)' }).click();
     await row.getByRole('combobox', { name: 'Repository' }).click();
@@ -9323,6 +9326,22 @@ test("autopilot's settings give its sessions a repository acting as one of the u
   } finally {
     await page.request.delete(`/api/v1/credentials/${token.id}`);
   }
+  // Saved acting as a token deleted since, the row says so, and can still be changed to act as the App.
+  await page.reload();
+  await page.getByRole('tab', { name: 'Autopilot' }).click();
+  const autopilot = page.getByTestId('autopilot');
+  await expect(autopilot.getByTestId('autopilot-repo-token-gone')).toHaveCount(0);
+  await page.request.put(`/api/v1/work/graphs/${graph}/autopilot/settings`, {
+    data: { account: null, slots: 2, grants: [{ capability: 'repo', params: { repo: 'bo0tzz/dotfiles' }, credential: token.id }] },
+  });
+  await page.reload();
+  await page.getByRole('tab', { name: 'Autopilot' }).click();
+  const row = autopilot.getByTestId('autopilot-repo');
+  await expect(autopilot.getByTestId('autopilot-repo-token-gone')).toBeVisible();
+  await expect(row.getByRole('combobox', { name: 'Act as' })).toContainText('A deleted token');
+  await row.getByRole('combobox', { name: 'Act as' }).click();
+  await page.getByRole('option', { name: 'The GitHub App' }).click();
+  await expect(autopilot.getByTestId('autopilot-repo-token-gone')).toHaveCount(0);
 });
 
 test('a run stopped to wrap up starts nothing more and ends 20 minutes on', async ({ page }) => {
@@ -9385,7 +9404,7 @@ test('the graph page follows the run as the runtime changes it, and keeps grants
   const name = await workGraph(page, ['Later']);
   const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
   const account = (await (await page.request.get('/api/v1/credentials')).json()).find((c: { kind: string }) => c.kind === 'claude').id;
-  const repo = { capability: 'repo', params: { repo: 'bo0tzz/dotfiles' } };
+  const repo = { capability: 'repo', params: { repo: 'bo0tzz/dotfiles', branches: 'named' } };
   await page.request.put(`/api/v1/work/graphs/${graph}/autopilot/settings`, {
     data: { account, slots: 2, grants: [repo, { capability: 'packages' }], excluded_paths: ['docs/adr/'] },
   });

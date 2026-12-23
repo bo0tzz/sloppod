@@ -63,6 +63,7 @@
   /** The user's GitHub tokens, and what the App reaches (none if that can't be listed). */
   let tokens = $state<TokenChoice[]>([]);
   let appRepos = $state<string[]>([]);
+  let appReposError = $state<string | null>(null);
   /** Other grants with parameters (a graph, an offered server), set through the API: kept as they are. */
   let structured = $state<StartingGrant[]>([]);
   let excluded = $state('');
@@ -137,8 +138,14 @@
       tokens = credentials.filter((c) => c.kind === 'github-user').map(tokenChoice);
       // Without the App's list, a repository can still be given to a token.
       api.listRepos().then(
-        (listed) => (appRepos = listed),
-        () => (appRepos = []),
+        (listed) => {
+          appRepos = listed;
+          appReposError = null;
+        },
+        (e) => {
+          appRepos = [];
+          appReposError = e instanceof Error ? e.message : String(e);
+        },
       );
       models = settings.models;
       fill(loaded);
@@ -272,13 +279,17 @@
 
   function save(event: SubmitEvent) {
     event.preventDefault();
+    if (repoRows.some((row) => !row.repo)) {
+      toastManager.danger({ title: "Couldn't save the settings", description: 'Choose a repository for each row, or remove it.' });
+      return;
+    }
     void act("Couldn't save the settings", () =>
       api.saveAutopilotSettings(graphId, {
         account: account || null,
         slots: Number(slots),
         model: model.trim() || null,
         grants: [
-          ...repoRows.filter((row) => row.repo).map(repoGrant),
+          ...repoRows.map(repoGrant),
           ...structured,
           ...list(extra).map((capability) => ({ capability })),
         ],
@@ -609,6 +620,11 @@
                 if (credential) void refreshedToken(credential).then((fresh) => (tokens = withToken(tokens, fresh)));
               }}
             />
+            {#if appReposError}
+              <Text size="small" color="danger" data-testid="autopilot-app-repos-error">
+                Couldn't list the GitHub App's repositories ({appReposError}). Reload the page to try again; your tokens' repositories are still offered.
+              </Text>
+            {/if}
         </div>
         <div>
           <Field label="Also grant" description="Capabilities each session starts with beyond its item's, by name.">

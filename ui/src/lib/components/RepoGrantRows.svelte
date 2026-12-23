@@ -43,8 +43,12 @@
     ...tokens.map((token) => ({ value: token.id, label: token.label })),
   ]);
   const tokenOf = (row: RepoRow) => tokens.find((token) => token.id === row.credential);
+  /** A row acting as a token that's no longer the user's (deleted since it was saved): nothing is offered until it acts as someone else. */
+  const gone = (row: RepoRow) => !!row.credential && !tokenOf(row);
+  const identitiesOf = (row: RepoRow) =>
+    gone(row) ? [{ value: row.credential as string, label: 'A deleted token' }, ...identities] : identities;
   const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
-  const listed = (row: RepoRow) => (tokenOf(row)?.repositories ?? repos).includes(row.repo);
+  const listed = (row: RepoRow) => !gone(row) && (tokenOf(row)?.repositories ?? repos).includes(row.repo);
   /** What a row can choose from: what its identity reaches, less what the other rows already have, the token's
    * writable repositories first and the rest marked (#352), and the preferred ones before the rest. A repository the
    * row has that its identity doesn't list (one saved before, or that the listing missed) is kept, so it still shows,
@@ -53,7 +57,7 @@
     const taken = new Set(rows.filter((other) => other.id !== row.id).map((other) => other.repo));
     const token = tokenOf(row);
     const offered = offeredRepositories(
-      (token?.repositories ?? repos).filter((name) => !taken.has(name)),
+      (gone(row) ? [] : (token?.repositories ?? repos)).filter((name) => !taken.has(name)),
       token?.writable,
     );
     if (row.repo && !listed(row) && !token?.more) offered.push({ value: row.repo });
@@ -67,11 +71,11 @@
   {#each rows as row (row.id)}
     {@const token = tokenOf(row)}
     <div class="flex flex-wrap items-end gap-2" data-testid="{testid}-repo">
-      {#if tokens.length > 0}
+      {#if tokens.length > 0 || gone(row)}
         <div class="w-44">
           <Field label="Act as">
             <Select
-              options={identities}
+              options={identitiesOf(row)}
               value={row.credential ?? APP}
               onChange={(value) => onIdentity(row.id, value === APP ? null : value)}
             />
@@ -111,6 +115,8 @@
     </div>
     {#if token}
       <Text color="muted" size="tiny">What the session pushes there is attributed to that person.</Text>
+    {:else if gone(row)}
+      <Text color="danger" size="tiny" data-testid="{testid}-repo-token-gone">The token this acted as was deleted: choose who it acts as now.</Text>
     {/if}
     {#if row.repo && onNamed}
       <label
