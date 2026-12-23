@@ -30,28 +30,18 @@ struct Builtin {
     accepts: &'static [&'static str],
     template: &'static str,
     hint: &'static str,
-    /// Both fetch the file with one GET, and again only to retry one that failed or to resume a paused download.
+    /// OrcaSlicer fetches the file with one GET, and again only to resume a paused download.
     views: u32,
 }
 
-const BUILTIN: &[Builtin] = &[
-    Builtin {
-        id: "orcaslicer",
-        name: "OrcaSlicer",
-        accepts: MODELS,
-        template: "orcaslicer://open?file={url}",
-        hint: "Needs OrcaSlicer installed, with a download folder set in its preferences.",
-        views: 1,
-    },
-    Builtin {
-        id: "bambustudio",
-        name: "Bambu Studio",
-        accepts: MODELS,
-        template: "bambustudio://open?file={url}",
-        hint: "Needs Bambu Studio installed; it asks before downloading from a site it doesn't know.",
-        views: 1,
-    },
-];
+const BUILTIN: &[Builtin] = &[Builtin {
+    id: "orcaslicer",
+    name: "OrcaSlicer",
+    accepts: MODELS,
+    template: "orcaslicer://open?file={url}",
+    hint: "Needs OrcaSlicer installed, with a download folder set in its preferences.",
+    views: 1,
+}];
 
 fn builtin(handler: &Builtin) -> api::OpenHandler {
     api::OpenHandler {

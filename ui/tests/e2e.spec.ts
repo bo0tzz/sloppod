@@ -11248,7 +11248,7 @@ test("a ChatGPT login's reset is used only once its owner confirms, and a retry 
 test("a shown model opens in a slicer from its card at a link of its own, which leaves the file's public link alone", async ({ page }) => {
   const id = await createSession(page, 'Show: out/part.3mf');
   const card = page.getByTestId('shown-card');
-  await expect(card.getByTestId('shown-open-in')).toHaveText(['Open in OrcaSlicer', 'Open in Bambu Studio']);
+  await expect(card.getByTestId('shown-open-in')).toHaveText(['Open in OrcaSlicer']);
   // Its public link, published first, is what the card keeps offering.
   await card.getByTestId('shown-publish').click();
   await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click();
@@ -11287,20 +11287,20 @@ test("a shown model opens in a slicer from its card at a link of its own, which 
 test("an app the owner adds in Settings opens a matching shown file in a new tab, with the file's link in its URL", async ({ page }) => {
   await page.goto('/settings');
   const section = page.getByTestId('open-handlers');
-  await expect(section.getByTestId('open-handler')).toHaveCount(2);
+  await expect(section.getByTestId('open-handler')).toHaveCount(1);
   const form = section.getByTestId('open-handler-form');
   await form.getByLabel('App name').fill('Viewer');
   await form.getByLabel('File extensions or types').fill('txt, .md');
   await form.getByLabel('URL that opens a file').fill('https://viewer.example/open#{url}');
   await form.getByRole('button', { name: 'Add app' }).click();
-  await expect(section.getByTestId('open-handler')).toHaveCount(3);
+  await expect(section.getByTestId('open-handler')).toHaveCount(2);
   await expect(section.getByTestId('open-handler').last()).toContainText('Viewer for txt, md');
 
   await page.context().route('https://viewer.example/**', (route) => route.fulfill({ contentType: 'text/html', body: '<p>viewer</p>' }));
   await createSession(page, 'Show: out/notes.txt, out/part.3mf');
   const notes = page.getByTestId('shown-card').filter({ hasText: 'notes.txt' });
   await expect(notes.getByTestId('shown-open-in')).toHaveText(['Open in Viewer']);
-  await expect(page.getByTestId('shown-card').filter({ hasText: 'part.3mf' }).getByTestId('shown-open-in')).toHaveCount(2);
+  await expect(page.getByTestId('shown-card').filter({ hasText: 'part.3mf' }).getByTestId('shown-open-in')).toHaveCount(1);
   const popup = page.waitForEvent('popup');
   await notes.getByTestId('shown-open-in').click();
   const tab = await popup;
@@ -11312,5 +11312,5 @@ test("an app the owner adds in Settings opens a matching shown file in a new tab
   // Removed, it's gone from the cards too once they load the list again.
   await page.goto('/settings');
   await section.getByRole('button', { name: 'Remove Viewer' }).click();
-  await expect(section.getByTestId('open-handler')).toHaveCount(2);
+  await expect(section.getByTestId('open-handler')).toHaveCount(1);
 });

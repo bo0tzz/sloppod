@@ -2188,7 +2188,7 @@ A chat app's link preview and a mail scanner fetch the link too, and take a view
 
 **Open in apps.** A shown file's card offers "Open in …" for each handler that takes it: an app that opens a file from a URL (ADR 34, its 2026-12-23 note).
 A handler is a `name`, the file extensions (lowercase, without the dot) or media types (`model/3mf`, or `image/*` for any image) it `accepts`, a URL `template` with `{url}` where the file's link goes, a `hint` shown under the buttons, and how many `views` its link answers.
-The runtime ships two, `orcaslicer` (`orcaslicer://open?file={url}`) and `bambustudio` (`bambustudio://open?file={url}`), for `3mf`, `stl`, `step`, `stp` and `obj`, each with 1 view: both fetch the file with one plain `GET`, again only to retry one that failed.
+The runtime ships one, `orcaslicer` (`orcaslicer://open?file={url}`), for `3mf`, `stl`, `step`, `stp` and `obj`, with 1 view: OrcaSlicer fetches the file with one plain `GET`, again only to resume a paused download.
 The owner adds their own with `POST /handlers`: a name of 1 to 60 characters, 1 to 32 extensions or types, a hint of at most 200 characters and 1 to 10 views (1 by default).
 The template is an app's own scheme or an `https` URL naming its host and a path before `{url}`, at most 2048 characters with no spaces; `javascript:`, `data:`, `vbscript:`, `file:`, `blob:`, `about:`, `filesystem:`, `view-source:`, `http:`, `ws:` and `wss:` are refused.
 `POST /sessions/{id}/shown/{shown}/open {handler}`, with a built-in handler's id or one of the owner's, freezes the file as it is now, as the card's Publish does, and publishes it at a new link with the handler's `views` as its limit, expiring in 10 minutes, and `handler` set to the handler's name.

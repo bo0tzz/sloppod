@@ -119,15 +119,6 @@ const BUILTIN_HANDLERS = [
     views: 1,
     builtin: true,
   },
-  {
-    id: 'bambustudio',
-    name: 'Bambu Studio',
-    accepts: ['3mf', 'stl', 'step', 'stp', 'obj'],
-    template: 'bambustudio://open?file={url}',
-    hint: "Needs Bambu Studio installed; it asks before downloading from a site it doesn't know.",
-    views: 1,
-    builtin: true,
-  },
 ];
 const ownerHandlers = [];
 
