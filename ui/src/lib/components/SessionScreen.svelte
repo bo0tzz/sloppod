@@ -499,7 +499,8 @@
   function asksForEarlier(event: Event): boolean | null {
     if (event instanceof WheelEvent) return event.deltaY === 0 ? null : event.deltaY < 0;
     if (event instanceof KeyboardEvent) return EARLIER_KEYS.has(event.key) ? true : LATER_KEYS.has(event.key) ? false : null;
-    if (event instanceof TouchEvent) {
+    // Desktop Firefox and Safari have no `TouchEvent` at all: naming it there throws on every click in the transcript.
+    if (typeof TouchEvent !== 'undefined' && event instanceof TouchEvent) {
       const at = event.touches[0]?.clientY ?? null;
       const was = lastTouchY;
       lastTouchY = at;
