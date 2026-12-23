@@ -1247,6 +1247,8 @@ export type QuotaWindow = {
   projected?: number | null;
   /** When it runs out at that pace, if that's before its reset. */
   runs_out_at?: string | null;
+  /** One model's window, spent with no usage credits to go on: that model's requests are refused now. */
+  refused?: boolean;
 };
 
 /** Defaults for new sessions. `models` is what the agent offered most recently; empty before the first session. */
