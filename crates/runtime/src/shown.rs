@@ -385,9 +385,9 @@ impl Shown {
         if !newly {
             return Err("it's retracted already".into());
         }
-        let link = match revoked {
-            0 => "",
-            _ => " Its public link is revoked too.",
+        let link = match revoked.is_empty() {
+            true => "",
+            false => " Its public link is revoked too.",
         };
         Ok(format!(
             "Retracted: its card stays in the chat, muted, with your reason, and the file can't be opened from it.{link} Showing the path again makes a new card."

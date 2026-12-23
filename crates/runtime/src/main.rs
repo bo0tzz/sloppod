@@ -187,13 +187,17 @@ async fn main() -> anyhow::Result<()> {
         crate::grants::reserved_hosts(policies.hosts(), &config.cluster_domain),
         kube_access.clone(),
     );
+    // Made before the rest of the state, for the notices of publications.
+    let hub = Arc::new(Hub::new(Arc::new(store::PgStore(db.clone()))));
     proposals.register(Arc::new(publications::Publish::new(
         publications::Publications::new(
             db.clone(),
             blobs.clone(),
             credentials.clone(),
             config.publish_quota,
-        ),
+        )
+        .with_links(publications::base(&config))
+        .with_notices(Arc::new(publications::HubNotices(hub.clone()))),
     )));
 
     let mut agents = adapter::Agents::default();
@@ -284,7 +288,6 @@ async fn main() -> anyhow::Result<()> {
     events.emit_unattached(events::runtime_started(replica, &texts));
     let semantic = semantic::Semantic::start(&db, config.embeddings.settings()).await;
     replicas::register(&db, replica, config.pod_ip).await;
-    let hub = Arc::new(Hub::new(Arc::new(store::PgStore(db.clone()))));
     hub.set_replica(replica);
     let heartbeat = tokio::spawn(replicas::heartbeat(
         db.clone(),

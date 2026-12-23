@@ -79,7 +79,27 @@ impl Pods for FakePods {
     }
 }
 
+/// The notices sessions' agents were told, in order.
+#[derive(Default)]
+struct Told(Mutex<Vec<(Uuid, String)>>);
+
+impl Told {
+    fn take(&self) -> Vec<(Uuid, String)> {
+        std::mem::take(&mut self.0.lock().unwrap())
+    }
+}
+
+#[async_trait]
+impl Notices for Told {
+    async fn tell(&self, session: Uuid, text: String) {
+        self.0.lock().unwrap().push((session, text));
+    }
+}
+
+const BASE: &str = "https://pub.example";
+
 struct Setup {
+    told: Arc<Told>,
     pool: PgPool,
     pods: Arc<FakePods>,
     blobs: Arc<Memory>,
@@ -104,8 +124,11 @@ async fn setup(pool: PgPool, quota: u64) -> Setup {
         .await
         .unwrap(),
     );
-    let publications = Publications::new(pool.clone(), blobs.clone(), credentials.clone(), quota);
+    let told = Arc::new(Told::default());
+    let publications = Publications::new(pool.clone(), blobs.clone(), credentials.clone(), quota)
+        .with_notices(told.clone());
     Setup {
+        told,
         pool,
         pods,
         blobs,
@@ -159,6 +182,20 @@ impl Setup {
     }
 
     /// Approves it as the UI does: a site with the count of files its review listed.
+    /// The owner publishes a shown file from its card, as `publish_api` does.
+    async fn publish_from_card(&self, shown: Uuid) -> Publication {
+        let (snapshot, _) = self
+            .publications
+            .freeze(&self.shown, &self.session, shown, false)
+            .await
+            .unwrap();
+        self.publications
+            .publish(&snapshot, Expiry::At(None), true)
+            .await
+            .unwrap()
+            .0
+    }
+
     async fn approve(&self, payload: &Value) -> Value {
         let kind = Publish::new(self.publications.clone());
         let payload = match payload["site"].as_bool() {
@@ -279,7 +316,8 @@ async fn a_link_that_isnt_live_finds_nothing(pool: PgPool) {
         s.publications
             .revoke(Which::One(publication.id))
             .await
-            .unwrap(),
+            .unwrap()
+            .len(),
         1
     );
     let revoked = s.get(&token, &name).await;
@@ -1432,6 +1470,156 @@ fn the_rate_limiter_is_bounded() {
     assert_eq!(rates.clients.len(), 1);
 }
 
+/// The agent hears its file's link when it's published, by its proposal or by the owner from the card, and that the
+/// link is gone when the owner revokes it or it expires; the proposal's result never holds the link.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn the_agent_hears_of_its_links(pool: PgPool) {
+    let mut s = setup(pool, 1 << 20).await;
+    s.publications = s.publications.clone().with_links(BASE);
+    let shown = s.show("out/report.html", b"<h1>v1</h1>", 1).await;
+    let payload = s.payload(shown).await;
+    let done = s.approve(&payload).await;
+    let publication = records::live_of_shown(&s.pool, shown)
+        .await
+        .unwrap()
+        .unwrap();
+    let (token, _) = s.link_of(&publication);
+    let url = format!("{BASE}/public/{token}/report.html");
+    assert!(!done.to_string().contains(&token), "{done}");
+    assert!(
+        done["message"]
+            .as_str()
+            .unwrap()
+            .contains("tells you its link in a notice"),
+        "{done}"
+    );
+    assert_eq!(
+        s.told.take(),
+        [(
+            s.session.id,
+            format!(
+                "sloppod: report.html is published at {url} (publication {})",
+                publication.id
+            )
+        )]
+    );
+
+    // Published again by the owner from the card: the same link, now serving the file as it is.
+    s.pods.write("out/report.html", b"<h1>v2</h1>", 2);
+    s.publish_from_card(shown).await;
+    assert_eq!(
+        s.told.take(),
+        [(
+            s.session.id,
+            format!(
+                "sloppod: the user published report.html again: {url} (publication {}) now serves the file as it is now",
+                publication.id
+            )
+        )]
+    );
+
+    s.publications
+        .revoke_by_owner(publication.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.told.take(),
+        [(
+            s.session.id,
+            format!(
+                "sloppod: report.html's public link (publication {}) was revoked; it serves nothing now, so don't \
+                 offer it again",
+                publication.id
+            )
+        )]
+    );
+    // Revoking it again tells nothing more.
+    s.publications
+        .revoke_by_owner(publication.id)
+        .await
+        .unwrap();
+    assert!(s.told.take().is_empty());
+
+    // A first publication from the card gives a new link; its expiry is told too.
+    let again = s.publish_from_card(shown).await;
+    let (new_token, _) = s.link_of(&again);
+    assert_ne!(new_token, token);
+    assert_eq!(
+        s.told.take(),
+        [(
+            s.session.id,
+            format!(
+                "sloppod: the user published report.html at {BASE}/public/{new_token}/report.html (publication {})",
+                again.id
+            )
+        )]
+    );
+    sqlx::query("update publications set expires_at = now() - interval '1 second' where id = $1")
+        .bind(again.id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    s.publications.sweep().await.unwrap();
+    assert_eq!(
+        s.told.take(),
+        [(
+            s.session.id,
+            format!(
+                "sloppod: report.html's public link (publication {}) expired; it serves nothing now, so don't \
+                 offer it again",
+                again.id
+            )
+        )]
+    );
+}
+
+/// With no public URL configured, the link is a path on sloppod's own host, and the notice says so rather than hand the
+/// agent something that points nowhere once pasted elsewhere.
+#[test]
+fn a_link_without_a_base_is_told_as_a_path() {
+    let now = Utc::now();
+    let publication = Publication {
+        id: Uuid::now_v7(),
+        owner: "dev".into(),
+        session_id: Uuid::now_v7(),
+        shown_id: Uuid::now_v7(),
+        name: "index.html".into(),
+        token_hash: Vec::new(),
+        sealed_token: Vec::new(),
+        snapshot_id: Uuid::now_v7(),
+        content_type: "text/html".into(),
+        size: 1,
+        created_at: now,
+        updated_at: now,
+        expires_at: None,
+        last_served_at: None,
+        revoked_at: None,
+        site: false,
+        files: 1,
+    };
+    let path = "/public/t/index.html";
+    let told = published_notice(path, &publication, false, By::Proposal);
+    assert!(
+        told.starts_with(&format!(
+            "sloppod: index.html is published at {path} (publication {})",
+            publication.id
+        )),
+        "{told}"
+    );
+    assert!(told.contains("a path on sloppod's own host"), "{told}");
+    assert!(
+        told.contains("copies the whole link from the file's card"),
+        "{told}"
+    );
+    let full = published_notice(
+        "https://pub.example/public/t/index.html",
+        &publication,
+        false,
+        By::Proposal,
+    );
+    assert!(!full.contains("a path"), "{full}");
+}
+
 /// A page names its preview image as a path in its own site; served, the page's `og:image` is an absolute URL under its
 /// link, which an unfurler fetches and gets the image from. The snapshot keeps the bytes as approved.
 #[sqlx::test(migrator = "db::MIGRATOR")]
@@ -1583,4 +1771,52 @@ async fn a_kept_link_a_site_replaced_has_ended(pool: PgPool) {
             .unwrap()
             .site
     );
+}
+
+/// Publishing again after a link expired, before the sweep revoked it, ends that link in the same transaction that makes
+/// a new one: the agent hears it expired, then the new link, and the sweep tells nothing more.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn publishing_after_an_unswept_expiry_tells_the_old_link_ended(pool: PgPool) {
+    let mut s = setup(pool, 1 << 20).await;
+    s.publications = s.publications.clone().with_links(BASE);
+    let shown = s.show("notes.txt", b"first", 1).await;
+    let payload = s.payload(shown).await;
+    s.approve(&payload).await;
+    let first = records::live_of_shown(&s.pool, shown)
+        .await
+        .unwrap()
+        .unwrap();
+    s.told.take();
+    sqlx::query("update publications set expires_at = now() - interval '1 second' where id = $1")
+        .bind(first.id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+
+    s.pods.write("notes.txt", b"second", 2);
+    let second = s.publish_from_card(shown).await;
+    assert_ne!(second.id, first.id);
+    let (token, _) = s.link_of(&second);
+    assert_eq!(
+        s.told.take(),
+        [
+            (
+                s.session.id,
+                format!(
+                    "sloppod: notes.txt's public link (publication {}) expired; it serves nothing now, so don't \
+                     offer it again",
+                    first.id
+                )
+            ),
+            (
+                s.session.id,
+                format!(
+                    "sloppod: the user published notes.txt at {BASE}/public/{token}/notes.txt (publication {})",
+                    second.id
+                )
+            ),
+        ]
+    );
+    s.publications.sweep().await.unwrap();
+    assert!(s.told.take().is_empty());
 }
