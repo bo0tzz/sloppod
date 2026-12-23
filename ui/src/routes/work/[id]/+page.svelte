@@ -129,15 +129,18 @@
     void act(() => api.moveWorkItem(moving.id, { after: at === 0 ? null : without[at - 1].id }));
   }
 
+  /** The graph loaded, if it is the one the address names: moving to another graph keeps the last one until the next loads. */
+  const current = $derived(graph?.id === graphId ? graph : null);
+
   async function rename() {
-    if (!graph) return;
-    const renamed = await modalManager.show(RenameWorkGraphModal, { graph });
-    if (renamed && graph) graph = { ...graph, name: renamed.name };
+    if (!current) return;
+    const renamed = await modalManager.show(RenameWorkGraphModal, { graph: current });
+    if (renamed && graph?.id === renamed.id) graph = { ...graph, name: renamed.name };
   }
 
   async function remove() {
-    if (!graph) return;
-    if (await modalManager.show(DeleteWorkGraphModal, { graph, items: graph.items.length })) await goto('/work');
+    if (!current) return;
+    if (await modalManager.show(DeleteWorkGraphModal, { graph: current, items: current.items.length })) await goto('/work');
   }
 
   const views = [
@@ -153,7 +156,7 @@
 <div class="flex h-full min-h-0 flex-col">
   <ChatHeader title={graph?.name ?? 'Work graph'} subtitle="Work graph" mono={false}>
     {#snippet actions()}
-      {#if graph}
+      {#if current}
         <IconButton icon={mdiPencilOutline} aria-label="Rename graph" variant="ghost" shape="round" color="secondary" onclick={() => void rename()} />
         <IconButton icon={mdiDeleteOutline} aria-label="Delete graph" variant="ghost" shape="round" color="danger" onclick={() => void remove()} />
       {/if}

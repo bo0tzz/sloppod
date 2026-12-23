@@ -39,7 +39,7 @@
       }}
     >
       <Field label="Name">
-        <Input bind:value={name} maxlength={100} autocomplete="off" />
+        <Input bind:value={name} autocomplete="off" />
       </Field>
       {#if error}
         <Alert color="danger" size="small">{error}</Alert>

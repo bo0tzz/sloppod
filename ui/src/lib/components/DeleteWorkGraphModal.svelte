@@ -14,7 +14,7 @@
   let typed = $state('');
   let deleting = $state(false);
   let error = $state<string | null>(null);
-  const confirmed = $derived(typed.trim() === graph.name);
+  const confirmed = $derived(typed === graph.name);
 
   async function remove() {
     if (!confirmed || deleting) return;
@@ -30,7 +30,7 @@
   }
 </script>
 
-<Dialog title="Delete work graph" icon={mdiDeleteOutline} size="small" onClose={() => onClose(false)}>
+<Dialog title="Delete work graph" icon={mdiDeleteOutline} size="small" closeOnEsc={!deleting} closeOnBackdropClick={!deleting} onClose={() => !deleting && onClose(false)}>
   <ModalBody>
     <form
       id={form}
@@ -55,7 +55,7 @@
   </ModalBody>
   <ModalFooter>
     <div class="flex w-full justify-end gap-2">
-      <Button color="secondary" variant="ghost" shape="round" onclick={() => onClose(false)}>Cancel</Button>
+      <Button color="secondary" variant="ghost" shape="round" disabled={deleting} onclick={() => onClose(false)}>Cancel</Button>
       <Button type="submit" form={form} color="danger" shape="round" disabled={!confirmed} loading={deleting}>Delete</Button>
     </div>
   </ModalFooter>
