@@ -57,6 +57,7 @@
   /** Extra grants with parameters (a repository, a graph, a token), set through the API: kept as they are. */
   let structured = $state<StartingGrant[]>([]);
   let excluded = $state('');
+  let autoApprove = $state(true);
   let digest = $state(true);
   let endsAt = $state('');
 
@@ -80,13 +81,14 @@
       .join(', ');
     structured = s.grants.filter((g) => !plain(g));
     excluded = s.excluded_paths.join(', ');
+    autoApprove = s.auto_approve ?? true;
     digest = s.digest ?? true;
     savedForm = formState();
   }
 
   /** The form as fill() left it, compared as typed rather than parsed, since a saved path may hold a space. */
   let savedForm = $state<string | null>(null);
-  const formState = () => JSON.stringify([account, slots, model, extra, excluded, digest]);
+  const formState = () => JSON.stringify([account, slots, model, extra, excluded, autoApprove, digest]);
 
   async function load() {
     try {
@@ -231,6 +233,7 @@
         model: model.trim() || null,
         grants: [...structured, ...list(extra).map((capability) => ({ capability }))],
         excluded_paths: list(excluded, /,/),
+        auto_approve: autoApprove,
         digest,
       }),
     );
@@ -547,12 +550,19 @@
             {/if}
           </Field>
         </div>
-        <div>
-          <Field label="Leave out" description="Paths a pull request may touch only with your approval, separated by commas.">
-            <Input bind:value={excluded} placeholder="docs/adr/" data-testid="autopilot-excluded" />
-          </Field>
-        </div>
+        {#if autoApprove}
+          <div>
+            <Field label="Leave out" description="Paths a pull request may touch only with your approval, separated by commas.">
+              <Input bind:value={excluded} placeholder="docs/adr/" data-testid="autopilot-excluded" />
+            </Field>
+          </div>
+        {/if}
       </div>
+      <label class="flex items-center gap-2 text-sm">
+        <Checkbox bind:checked={autoApprove} aria-label="Approve the run's pull requests" size="tiny" data-testid="autopilot-auto-approve" />
+        Approve the run's pull requests and stacks once their review passes, to merge when their checks pass. Off, each
+        waits for you, and an item that waits on one doesn't start until you merge it
+      </label>
       <label class="flex items-center gap-2 text-sm">
         <Checkbox bind:checked={digest} aria-label="End each run with a digest" size="tiny" data-testid="autopilot-digest" />
         End each run with a digest: one more session, in the last window's margin, writes what the run's list can't say

@@ -33,9 +33,9 @@ use crate::credentials::{CredentialRow, ENDPOINT};
 use crate::{AppState, db, lifecycle};
 use sloppod_base::locks::{Held, LOCKS, Locks};
 pub use sloppod_db::autopilot::RunStart;
-use sloppod_db::autopilot::hold;
 #[cfg(test)]
 use sloppod_db::autopilot::{adopt, held, release_held};
+use sloppod_db::autopilot::{approve_woken, hold};
 
 /// The agent autopilot's sessions run.
 const AGENT: &str = "claude-code";
@@ -77,6 +77,8 @@ pub struct Settings {
     pub grants: Value,
     /// Paths a pull request may not touch and still be approved without the owner.
     pub excluded_paths: Vec<String>,
+    /// Whether a run's sessions get a standing approval of their pull requests and stacks; off, they wait for the owner.
+    pub auto_approve: bool,
     /// Whether a run ends with a session that writes its digest ([`digest`]).
     pub digest: bool,
 }
@@ -90,6 +92,7 @@ impl Settings {
             model: None,
             grants: json!([]),
             excluded_paths: default_excluded_paths(),
+            auto_approve: true,
             digest: true,
         }
     }
@@ -110,11 +113,17 @@ pub struct SettingsChange {
     pub grants: Vec<StartingGrant>,
     #[serde(default = "default_excluded_paths")]
     pub excluded_paths: Vec<String>,
+    #[serde(default = "approve_by_default")]
+    pub auto_approve: bool,
     #[serde(default = "digest_by_default")]
     pub digest: bool,
 }
 
 fn digest_by_default() -> bool {
+    true
+}
+
+fn approve_by_default() -> bool {
     true
 }
 
@@ -154,6 +163,9 @@ pub struct Run {
     pub digest: Option<String>,
     pub digest_at: Option<DateTime<Utc>>,
     pub digest_error: Option<String>,
+    /// Whether its sessions' pull requests and stacks are approved once their review passes: the settings' value when
+    /// it started.
+    pub auto_approve: bool,
 }
 
 impl Run {
@@ -187,7 +199,7 @@ pub async fn quota_snapshot(
 
 const RUN_COLUMNS: &str = "id, graph_id, owner, account, started_at, ends_at, stopped_at, stop_reason, released, \
                            stop_requested_at, target, groomer, waiting_on, stuck_since, quota_at_start, quota_at_stop, \
-                           digest_session, digest, digest_at, digest_error";
+                           digest_session, digest, digest_at, digest_error, auto_approve";
 
 /// A session a run started or woke.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -216,7 +228,7 @@ pub async fn settings(db: &PgPool, owner: &str, graph: Uuid) -> sqlx::Result<Opt
         return Ok(None);
     }
     let saved: Option<Settings> = sqlx::query_as(
-        "select graph_id, account, slots, model, grants, excluded_paths, digest from autopilot_settings \
+        "select graph_id, account, slots, model, grants, excluded_paths, digest, auto_approve from autopilot_settings \
          where graph_id = $1",
     )
     .bind(graph)
@@ -256,11 +268,11 @@ pub async fn save_settings(
         return Ok(Err(why));
     }
     let settings: Settings = sqlx::query_as(
-        "insert into autopilot_settings (graph_id, account, slots, model, grants, excluded_paths, digest) \
-         values ($1, $2, $3, $4, $5, $6, $7) \
+        "insert into autopilot_settings (graph_id, account, slots, model, grants, excluded_paths, digest, auto_approve) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8) \
          on conflict (graph_id) do update set account = $2, slots = $3, model = $4, grants = $5, \
-           excluded_paths = $6, digest = $7, updated_at = now() \
-         returning graph_id, account, slots, model, grants, excluded_paths, digest",
+           excluded_paths = $6, digest = $7, auto_approve = $8, updated_at = now() \
+         returning graph_id, account, slots, model, grants, excluded_paths, digest, auto_approve",
     )
     .bind(graph)
     .bind(change.account)
@@ -269,6 +281,7 @@ pub async fn save_settings(
     .bind(serde_json::to_value(&change.grants)?)
     .bind(&excluded)
     .bind(change.digest)
+    .bind(change.auto_approve)
     .fetch_one(&state.db)
     .await?;
     Ok(Ok(settings))
@@ -465,8 +478,8 @@ pub async fn start(
         return Err(StartError::Invalid("a run goes for at most a week".into()));
     }
     let inserted = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "insert into autopilot_runs (id, graph_id, owner, account, ends_at, target, quota_at_start) \
-         values ($1, $2, $3, $4, $5, $6, $7) returning {RUN_COLUMNS}"
+        "insert into autopilot_runs (id, graph_id, owner, account, ends_at, target, quota_at_start, auto_approve) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8) returning {RUN_COLUMNS}"
     )))
     .bind(Uuid::now_v7())
     .bind(graph)
@@ -475,6 +488,7 @@ pub async fn start(
     .bind(ends_at)
     .bind(target)
     .bind(quota_snapshot(&state.db, account, now).await?)
+    .bind(settings.auto_approve)
     .fetch_one(&state.db)
     .await;
     match inserted {
@@ -912,7 +926,12 @@ pub async fn moved(db: &PgPool, run: Uuid, waiting_done: bool) -> sqlx::Result<(
 }
 
 /// The first message of a session a run starts for `item`: the item, and that nobody is there to answer.
-pub fn first_message(item: &crate::work::Item, graph: &str, excluded: &[String]) -> String {
+pub fn first_message(
+    item: &crate::work::Item,
+    graph: &str,
+    auto_approve: bool,
+    excluded: &[String],
+) -> String {
     let mut text = format!("Work on \"{}\".\n\n", item.title);
     if !item.description.trim().is_empty() {
         text.push_str(&format!("{}\n\n", item.description.trim()));
@@ -941,11 +960,14 @@ pub fn first_message(item: &crate::work::Item, graph: &str, excluded: &[String])
             wrap_up.note.trim()
         ));
     }
-    let except = if excluded.is_empty() {
-        String::new()
+    let approved = if !auto_approve {
+        " and then waits for the user to approve it".to_owned()
+    } else if excluded.is_empty() {
+        ", approved for you once that passes, and merges by itself when its checks pass".to_owned()
     } else {
         format!(
-            ", unless it touches {}, which waits for the user",
+            ", approved for you once that passes, and merges by itself when its checks pass, unless it touches {}, \
+             which waits for the user",
             excluded
                 .iter()
                 .map(|p| format!("`{p}`"))
@@ -956,10 +978,9 @@ pub fn first_message(item: &crate::work::Item, graph: &str, excluded: &[String])
     text.push_str(&format!(
         "Autopilot started this session for the item (id {}), from the graph `{graph}`, while the user is away: \
          nobody is there to answer. If it needs a decision only they can make, don't ask or wait: hand it back as \
-         your instructions on unattended items say. Each pull request or stack you propose is reviewed, approved for \
-         you once that passes, and merges by itself when its checks pass{except}. Once your work is proposed and \
-         nothing is left, stop: an idle session is parked, and news to act on (failing checks, review findings) \
-         wakes it.",
+         your instructions on unattended items say. Each pull request or stack you propose is reviewed{approved}. \
+         Once your work is proposed and nothing is left, stop: an idle session is parked, and news to act on (failing \
+         checks, review findings) wakes it.",
         item.id
     ));
     text
@@ -974,7 +995,12 @@ async fn start_for(
     item: &crate::work::Item,
 ) -> anyhow::Result<Uuid> {
     let graph_name = graph_name(state, run).await?;
-    let prompt = first_message(item, &graph_name, &settings.excluded_paths);
+    let prompt = first_message(
+        item,
+        &graph_name,
+        run.auto_approve,
+        &settings.excluded_paths,
+    );
     launch(
         state,
         run,
@@ -989,6 +1015,7 @@ async fn start_for(
             run: Some(RunStart {
                 id: run.id,
                 excluded_paths: settings.excluded_paths.clone(),
+                auto_approve: run.auto_approve,
             }),
         },
     )
@@ -1456,6 +1483,18 @@ async fn fill_slots(
                     return Ok(());
                 }
                 pass.woken.push(id);
+                // Only once it's woken, so a failed wake leaves nothing behind; until then its proposals wait.
+                approve_woken(
+                    &state.db,
+                    &run.owner,
+                    id,
+                    &RunStart {
+                        id: run.id,
+                        excluded_paths: settings.excluded_paths.clone(),
+                        auto_approve: run.auto_approve,
+                    },
+                )
+                .await?;
             }
             Pick::Start(item) => {
                 // A failure is tried again at the next pass, unless the session was started, which the run records.

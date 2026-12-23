@@ -1797,6 +1797,7 @@ pub mod test_util {
             digest: None,
             digest_at: None,
             digest_error: None,
+            auto_approve: true,
         }
     }
 
