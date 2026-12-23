@@ -377,7 +377,7 @@ fn stall(ended: Option<&TurnEnd>, retries: u32, nudged: bool, timed_out: bool) -
         return Stall::GiveUp;
     }
     match ended {
-        None | Some(TurnEnd::Limited) => Stall::Wait,
+        None | Some(TurnEnd::Limited(_)) => Stall::Wait,
         Some(TurnEnd::Failed(error)) if limits::is_credential_failure(error) => Stall::Replace,
         Some(TurnEnd::Failed(_)) if retries < FAILED_TURN_RETRIES => Stall::Retry,
         Some(_) if nudged => Stall::GiveUp,
@@ -2901,7 +2901,7 @@ mod tests {
     #[test]
     fn a_turn_stopped_by_the_usage_limit_waits_for_the_reset() {
         // The reviewer carries on by itself once the limit resets: no retry, nudge or giving up meanwhile.
-        let limited = Some(&TurnEnd::Limited);
+        let limited = Some(&TurnEnd::Limited(None));
         assert_eq!(
             stall(limited, FAILED_TURN_RETRIES, true, false),
             Stall::Wait

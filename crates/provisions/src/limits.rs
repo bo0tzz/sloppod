@@ -10,7 +10,7 @@ use sqlx::PgPool;
 
 use crate::credentials::{Account, CHATGPT, CredentialRow, Credentials};
 use crate::events::Events;
-use crate::quota::{self, PROBE_AFTER};
+use crate::quota;
 use crate::{AppState, db};
 pub use sloppod_session::limits::{Next, wait_until};
 
@@ -127,8 +127,8 @@ pub enum Lasts {
     Unknown,
 }
 
-/// Until the earliest reset among a session's accounts, when they're all limited. A limit whose reset isn't known
-/// counts as resetting when it's tried again ([`PROBE_AFTER`] after it was reported).
+/// Until the earliest reset among a session's accounts, when none can serve its model ([`quota::limit_for`]). A limit
+/// whose reset isn't known counts as resetting when it's tried again ([`quota::PROBE_AFTER`] after it was reported).
 pub async fn lasts(
     credentials: &Credentials,
     db: &PgPool,
@@ -137,13 +137,14 @@ pub async fn lasts(
     now: DateTime<Utc>,
 ) -> Option<Lasts> {
     let accounts = credentials.accounts(session, kind).await.ok()?;
+    let model = credentials.session_model(&session.session_id).await.ok()?;
     let mut earliest: Option<DateTime<Utc>> = None;
     for account in accounts {
         let quota = quota::for_credential(db, account.id, now).await.ok()?;
-        match quota.filter(|q| q.limited) {
+        match quota.and_then(|q| quota::limit_for(&q, model.as_deref())) {
             None => return Some(Lasts::Not),
-            Some(quota) => {
-                if let Some(reset) = quota.resets_at.as_deref().and_then(|r| r.parse().ok()) {
+            Some(limit) => {
+                if let Some(reset) = limit.resets_at {
                     earliest = Some(earliest.map_or(reset, |e: DateTime<Utc>| e.min(reset)));
                 }
             }
@@ -205,21 +206,27 @@ fn fallback_notice(kind: &str, from: &CredentialRow, to: &CredentialRow) -> Stri
 }
 
 /// After a session's turn failed on its usage limit: the account it used then, kept as limited, and the next on its
-/// grant that isn't limited, if there is one. The account used is the one last attached to its requests, not the one
-/// that would be chosen now, which a quota report from that turn may already have moved on. Marking it limited is
-/// recorded in `events`.
+/// grant that can serve the session's model, if there is one. The account used is the one last attached to its
+/// requests, not the one that would be chosen now, which a quota report from that turn may already have moved on.
+/// It isn't kept as limited when its quota says a window counting the session's model alone ran out, which other
+/// models' sessions don't wait for. Marking it limited is recorded in `events`.
 pub async fn fall_back(
     credentials: &Credentials,
     db: &PgPool,
     events: &Events,
     session: &SessionContext,
     kind: &str,
+    reset: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> sqlx::Result<(Option<CredentialRow>, Option<CredentialRow>)> {
     let Some(used) = credentials.used(session, kind).await? else {
         return Ok((None, None));
     };
-    if quota::mark_limited(db, used.id, now).await? {
+    let model = credentials.session_model(&session.session_id).await?;
+    let model_refused = quota::for_credential(db, used.id, now)
+        .await?
+        .is_some_and(|q| !q.limited && quota::limit_for(&q, model.as_deref()).is_some());
+    if !model_refused && quota::mark_limited(db, used.id, reset, now).await? {
         events.emit_unattached(crate::events::quota_limited(
             &used.owner,
             used.id,
@@ -227,12 +234,13 @@ pub async fn fall_back(
             &used.name,
             true,
             "failed_turn",
-            Some(now + PROBE_AFTER),
+            Some(quota::limited_until(reset, now)),
         ));
     }
     let next = match credentials.account(session, kind).await? {
         Account::Found(next)
-            if next.id != used.id && !quota::is_limited(db, next.id, now).await? =>
+            if next.id != used.id
+                && !quota::is_limited_for(db, next.id, model.as_deref(), now).await? =>
         {
             Some(next)
         }
@@ -241,11 +249,12 @@ pub async fn fall_back(
     Ok((Some(used), next))
 }
 
-/// A session's turn hit its usage limit (#251, #252). The account it used is kept as limited, and if another account
-/// on its grant isn't, the session carries on with that one at once: the authorizer attaches it from the next
+/// A session's turn hit its usage limit (#251, #252). The account it used is kept as limited, until `reset` when the
+/// turn's error named it, and if another account on its grant isn't,
+/// the session carries on with that one at once: the authorizer attaches it from the next
 /// request. Otherwise it waits for the earliest reset, and a review round it works on stops running out of time from
 /// now, kept at once so a restart doesn't lose the wait.
-pub async fn hit(state: &AppState, session: Uuid) -> Next {
+pub async fn hit(state: &AppState, session: Uuid, reset: Option<DateTime<Utc>>) -> Next {
     let now = Utc::now();
     if let Ok(Some(row)) = db::get_session(&state.db, session).await
         && crate::endpoint::EndpointModel::parse(row.model.as_deref().unwrap_or_default()).is_some()
@@ -255,7 +264,7 @@ pub async fn hit(state: &AppState, session: Uuid) -> Next {
         );
     }
     let Some((kind, context)) = of_session(state, session).await else {
-        return wait(state, session, None).await;
+        return wait(state, session, reset).await;
     };
     match fall_back(
         &state.credentials,
@@ -263,6 +272,7 @@ pub async fn hit(state: &AppState, session: Uuid) -> Next {
         &state.events,
         &context,
         &kind,
+        reset,
         now,
     )
     .await
@@ -280,11 +290,11 @@ pub async fn hit(state: &AppState, session: Uuid) -> Next {
         Ok((None, _)) => {}
         Err(e) => tracing::warn!(%session, error = %e, "finding an account to fall back to"),
     }
-    let reset = match lasts(&state.credentials, &state.db, &kind, &context, now).await {
-        Some(Lasts::Until(reset)) => Some(reset),
-        _ => None,
+    let until = match lasts(&state.credentials, &state.db, &kind, &context, now).await {
+        Some(Lasts::Until(until)) => Some(until),
+        _ => reset,
     };
-    wait(state, session, reset).await
+    wait(state, session, until).await
 }
 
 async fn wait(state: &AppState, session: Uuid, reset: Option<DateTime<Utc>>) -> Next {

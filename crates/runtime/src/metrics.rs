@@ -919,6 +919,7 @@ pub(crate) mod tests {
                         utilization: Some(0.4),
                         resets_at: Some(resets_at),
                         status: QuotaStatus::Allowed,
+                        refused: None,
                     },
                 ),
                 (
@@ -927,6 +928,7 @@ pub(crate) mod tests {
                         utilization: Some(0.9),
                         resets_at: None,
                         status: QuotaStatus::Warning,
+                        refused: None,
                     },
                 ),
             ]
@@ -1168,7 +1170,7 @@ pub(crate) mod tests {
         );
 
         // Refused now: the provider says so, and the gauge follows.
-        quota::mark_limited(&db, credential, Utc::now())
+        quota::mark_limited(&db, credential, None, Utc::now())
             .await
             .unwrap();
         let quotas = quota::all(&db, Utc::now()).await.unwrap();

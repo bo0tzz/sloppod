@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Quota, QuotaWindow } from '#lib/api.ts';
   import { absoluteTime, hoursMinutes, timeAgo } from '#lib/format.ts';
+  import { windowHelp, windowLabel, windowLength } from '#lib/quota-windows.ts';
   import AutopilotSuggestion from './AutopilotSuggestion.svelte';
   import BankedResets from './BankedResets.svelte';
   import { quotas } from '#lib/quotas.svelte.ts';
@@ -19,29 +20,12 @@
   const spent = $derived(spending.spend.keys.filter((key) => key.spend > 0).slice(0, 5));
 
   const providers: Record<string, string> = { claude: 'Claude', chatgpt: 'ChatGPT' };
-  const windows: Record<string, string> = {
-    five_hour: '5-hour',
-    '1_day': 'Day',
-    seven_day: 'Week',
-    seven_day_overage_included: 'Week, with overage',
-  };
-  const unit: Record<string, number> = { minute: 60, hour: 3600, day: 86400 };
-  const named: Record<string, number> = { five_hour: 5 * 3600, seven_day: 7 * 86400, seven_day_overage_included: 7 * 86400 + 1 };
-
-  /** A window's length in seconds, from its name (`five_hour`, or `<n>_<unit>` as the runtime names ChatGPT's); unknown last. */
-  function duration(window: string): number {
-    if (window in named) return named[window];
-    const [, n, u] = /^(\d+)_(minute|hour|day)$/.exec(window) ?? [];
-    return n ? Number(n) * unit[u] : Infinity;
-  }
-
-  const label = (window: string) => windows[window] ?? window.replaceAll('_', ' ');
   const percent = (window: QuotaWindow) => Math.round((window.utilization ?? 0) * 100);
 
   /** Shortest window first: the one that resets soonest. */
   function sorted(quota: Quota): QuotaWindow[] {
     return [...quota.windows].sort((a, b) => {
-      const [x, y] = [duration(a.window), duration(b.window)];
+      const [x, y] = [windowLength(a.window), windowLength(b.window)];
       return x === y ? 0 : x < y ? -1 : 1;
     });
   }
@@ -91,7 +75,7 @@
             title={window.resets_at ? `Resets ${absoluteTime(window.resets_at)}` : undefined}
           >
             <div class="flex items-baseline justify-between gap-2">
-              <span class="text-muted">{label(window.window)}</span>
+              <span class="text-muted" title={windowHelp(window.window)}>{windowLabel(window.window)}</span>
               <span class={text[shown]}>
                 {percent(window)}%{#if window.resets_at}<span class="text-muted">, resets {timeAgo(window.resets_at)}</span>{/if}
               </span>

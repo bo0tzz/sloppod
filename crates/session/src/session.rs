@@ -276,8 +276,9 @@ pub enum TurnEnd {
     Cancelled,
     /// It failed, with this error.
     Failed(String),
-    /// It failed on the account's usage limit; the session carries on once that resets.
-    Limited,
+    /// It failed on the account's usage limit; the session carries on once that resets, at this time if the error
+    /// said.
+    Limited(Option<DateTime<Utc>>),
 }
 
 impl TurnEnd {
@@ -285,7 +286,7 @@ impl TurnEnd {
         match result {
             Ok(result) if result["stopReason"] == "cancelled" => TurnEnd::Cancelled,
             Ok(_) => TurnEnd::Ended,
-            Err(e) if limits::is_usage_limit(e) => TurnEnd::Limited,
+            Err(e) if limits::is_usage_limit(e) => TurnEnd::Limited(limits::reset_of(e)),
             Err(e) => TurnEnd::Failed(e.message.clone()),
         }
     }
@@ -1231,11 +1232,14 @@ pub type TurnFailed =
 pub type UsageSeen =
     Arc<dyn Fn(Uuid, Value) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
-/// Called when a session's turn hits its usage limit, to keep what depends on it (a review round's pause); says
-/// whether the session carries on with another account (#252) or waits, and until when, if that's known (#140's
-/// quotas).
-pub type LimitHit =
-    Arc<dyn Fn(Uuid) -> Pin<Box<dyn Future<Output = limits::Next> + Send>> + Send + Sync>;
+/// Called when a session's turn hits its usage limit, with the reset its error named, to keep what depends on it (a
+/// review round's pause); says whether the session carries on with another account (#252) or waits, and until when,
+/// if that's known (#140's quotas).
+pub type LimitHit = Arc<
+    dyn Fn(Uuid, Option<DateTime<Utc>>) -> Pin<Box<dyn Future<Output = limits::Next> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// Called when the hub's cancel of a turn that went silent after its last model call (#633) is `answered`, the turn
 /// having ended with it, or still `unanswered` after [`CANCEL_ANSWERED_WITHIN`]; with how long it was silent.
@@ -1280,7 +1284,7 @@ fn trace_end(
         TurnEnd::Ended if forced => trace.end("force_settled", None),
         TurnEnd::Ended => trace.end("ended", None),
         TurnEnd::Cancelled => trace.end("cancelled", None),
-        TurnEnd::Limited => trace.end("limited", None),
+        TurnEnd::Limited(_) => trace.end("limited", None),
         TurnEnd::Failed(error) => trace.end("failed", Some(error)),
     }
 }
@@ -4398,7 +4402,7 @@ impl Hub {
         }
         self.record(id, update).await;
         if own_turn_limited {
-            self.turn_finished(id, agent, TurnEnd::Limited).await;
+            self.turn_finished(id, agent, TurnEnd::Limited(None)).await;
         }
     }
 
@@ -6430,7 +6434,7 @@ impl Hub {
             (end, _) => (end, false),
         };
         match end {
-            TurnEnd::Ended if limit_said => (TurnEnd::Limited, forced),
+            TurnEnd::Ended if limit_said => (TurnEnd::Limited(None), forced),
             end => (end, forced),
         }
     }
@@ -6738,12 +6742,13 @@ impl Hub {
         let now = self.now();
         let limit_hit = self.limit_hit.lock().unwrap().clone();
         let next = match (&end, limit_hit) {
-            (TurnEnd::Limited, Some(limit_hit)) => limit_hit(id).await,
+            (TurnEnd::Limited(reset), Some(limit_hit)) => limit_hit(id, *reset).await,
+            (TurnEnd::Limited(reset), None) => limits::Next::Wait(*reset),
             _ => limits::Next::Wait(None),
         };
         // A limit the runtime doesn't know of, an endpoint's (#461), is an ordinary failure, its error as it came.
         let end = match (end, &next) {
-            (TurnEnd::Limited, limits::Next::Failed(error)) => TurnEnd::Failed(error.clone()),
+            (TurnEnd::Limited(_), limits::Next::Failed(error)) => TurnEnd::Failed(error.clone()),
             (end, _) => end,
         };
         let (limited, queued, stale, wake) = {
@@ -6760,7 +6765,7 @@ impl Hub {
                 state.turn_before_at = state.last_turn_at.replace(now);
             }
             let until = match end {
-                TurnEnd::Limited => match next {
+                TurnEnd::Limited(_) => match next {
                     // Another account isn't limited: the wait ends at once, and the session carries on with it.
                     limits::Next::Fallback(notice) => {
                         state.limit_notice = Some(notice);
@@ -6817,7 +6822,7 @@ impl Hub {
         let marker = match &end {
             TurnEnd::Cancelled => Some(("info", "Stopped", None)),
             TurnEnd::Failed(error) => Some(("warning", "The turn failed", Some(error.clone()))),
-            TurnEnd::Ended | TurnEnd::Limited => None,
+            TurnEnd::Ended | TurnEnd::Limited(_) => None,
         };
         if let Some((severity, title, description)) = marker {
             if let TurnEnd::Failed(error) = &end {

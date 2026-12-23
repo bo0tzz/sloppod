@@ -1244,7 +1244,7 @@ export type SpentKey = {
 export type QuotaStatus = 'allowed' | 'warning' | 'rejected';
 
 export type QuotaWindow = {
-  /** `five_hour` and `seven_day` for the session and weekly limits. */
+  /** `five_hour` and `seven_day` for the session and weekly limits; `seven_day_<model>` (`seven_day_overage_included` for Fable) for one model's weekly limit; `overage` for usage credits. */
   window: string;
   utilization: number | null;
   resets_at: string | null;
@@ -1255,6 +1255,8 @@ export type QuotaWindow = {
   projected?: number | null;
   /** When it runs out at that pace, if that's before its reset. */
   runs_out_at?: string | null;
+  /** One model's window, spent with no usage credits to go on: that model's requests are refused now. */
+  refused?: boolean;
 };
 
 /** Defaults for new sessions. `models` is what the agent offered most recently; empty before the first session. */
@@ -1645,12 +1647,17 @@ export const api = {
   listChangeRequests: (id: string) => call<ChangeRequest[]>('GET', `/proposals/${encodeURIComponent(id)}/change-requests`),
 };
 
-/** Keeps whichever copy of a session is newer, so a slow REST response can't undo a live update. */
+/**
+ * Keeps whichever copy of a session is newer, so a slow REST response can't undo a live update. The read position
+ * moves without `updated_at`, so a response sent before it moved can tie with the push that moved it: it's kept at the
+ * higher of the two, as the runtime keeps it.
+ */
 export function newerSession(current: Session | null | undefined, incoming: Session): Session {
   if (current && Date.parse(current.updated_at) > Date.parse(incoming.updated_at)) {
     return current;
   }
-  return incoming;
+  const read = Math.max(current?.read_seq ?? 0, incoming.read_seq ?? 0);
+  return read > (incoming.read_seq ?? 0) ? { ...incoming, read_seq: read } : incoming;
 }
 
 /**

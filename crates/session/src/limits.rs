@@ -43,6 +43,15 @@ pub fn is_usage_limit(error: &RpcError) -> bool {
     )
 }
 
+/// When the account's limit resets, as a usage-limit error says it: ACP's `QUOTA_EXCEEDED` carries `data.resetsAt`
+/// (RFC 3339) when the adapter knows it.
+pub fn reset_of(error: &RpcError) -> Option<DateTime<Utc>> {
+    let resets_at = error.data.as_ref()?["resetsAt"].as_str()?;
+    DateTime::parse_from_rfc3339(resets_at)
+        .ok()
+        .map(|reset| reset.with_timezone(&Utc))
+}
+
 fn is_limit_text(text: &str) -> bool {
     CLAUDE_LIMIT_PREFIXES.iter().any(|p| text.starts_with(p))
 }
@@ -175,6 +184,36 @@ mod tests {
             Some(json!({"errorKind": "overloaded"}))
         )));
         assert!(!is_usage_limit(&error("upstream 503", None)));
+    }
+
+    #[test]
+    fn reads_the_reset_a_quota_error_names() {
+        // claude-agent-acp 0.118's.
+        let quota = RpcError {
+            code: -32003,
+            message: "Quota exceeded".into(),
+            data: Some(json!({
+                "poolId": "session",
+                "resetsAt": "2026-12-23T15:00:00.000Z",
+                "errorKind": "rate_limit",
+            })),
+        };
+        assert_eq!(
+            reset_of(&quota),
+            Some("2026-12-23T15:00:00Z".parse().unwrap())
+        );
+        for data in [
+            None,
+            Some(json!({"poolId": "codex"})),
+            Some(json!({"resetsAt": "3pm"})),
+            Some(json!({"resetsAt": 1797588000})),
+        ] {
+            assert_eq!(
+                reset_of(&error("Quota exceeded", data.clone())),
+                None,
+                "{data:?}"
+            );
+        }
     }
 
     #[test]

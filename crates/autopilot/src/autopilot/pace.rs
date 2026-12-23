@@ -577,7 +577,7 @@ pub struct Measure {
     pub used: f64,
     /// When the window running now resets; `None` when none is.
     pub resets_at: Option<DateTime<Utc>>,
-    /// Whether the account's provider refuses it now.
+    /// Whether the account's provider refuses the run's model now ([`crate::quota::limit_for`]).
     pub limited: bool,
     /// Utilization per hour per session holding a slot, once measured: by what the run's sessions spend,
     /// or by the account's whole rise until the account's spend is fitted.
@@ -1406,6 +1406,12 @@ pub async fn measure(
     };
     let now = Utc::now();
     let quota = crate::quota::for_credential(&state.db, run.account, now).await?;
+    let model: Option<String> =
+        sqlx::query_scalar("select model from autopilot_settings where graph_id = $1")
+            .bind(run.graph_id)
+            .fetch_optional(&state.db)
+            .await?
+            .flatten();
     let (used, resets_at) = window(quota.as_ref(), "five_hour");
     let held = held(quota.as_ref(), now);
     let resets_held = quota
@@ -1471,7 +1477,7 @@ pub async fn measure(
         now,
         used,
         resets_at,
-        limited: quota.is_some_and(|q| q.limited),
+        limited: quota.is_some_and(|q| crate::quota::limit_for(&q, model.as_deref()).is_some()),
         rate,
         others,
         need,

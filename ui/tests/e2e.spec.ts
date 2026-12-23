@@ -5679,6 +5679,36 @@ test('parks a session and wakes it by sending a message', async ({ page }) => {
   await expect(parked.getByTestId('session-row').filter({ hasText: 'Park me' })).toHaveCount(0);
 });
 
+test('a reply read just as the session parks stays read, whichever of the two the page hears of first', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const id = await createSession(page, 'Read me as you park me in sloppod');
+  await finishTurn(page);
+  // The read report goes out only once parking is answered, and that answer reaches the page only after the read's
+  // push: it was sent before the read moved, with the same `updated_at`.
+  let parkAnswered!: () => void;
+  const parking = new Promise<void>((resolve) => (parkAnswered = resolve));
+  await page.route(`**/api/v1/sessions/${id}/read`, async (route) => {
+    await parking;
+    await route.continue();
+  });
+  await rejectProposal(page, id);
+  let parked!: () => void;
+  const answered = new Promise<void>((resolve) => (parked = resolve));
+  await page.route(`**/api/v1/sessions/${id}/park`, async (route) => {
+    const response = await route.fetch();
+    parkAnswered();
+    await readReply(page, id);
+    await page.waitForTimeout(300);
+    await route.fulfill({ response });
+    parked();
+  });
+  await page.getByRole('button', { name: 'Session actions' }).click();
+  await page.getByRole('menuitem', { name: 'Park' }).click();
+  await answered;
+  await expect(page.getByTestId('parked-sessions').getByTestId('session-row').filter({ hasText: 'Read me as you park me' })).toBeVisible();
+  await expect(page.getByTestId('session-list').getByTestId('session-row').filter({ hasText: 'Read me as you park me' })).toHaveCount(0);
+});
+
 test('an archived session is read-only, listed apart, and resumed from its menu or the banner', async ({ page }) => {
   await page.setViewportSize({ width: 1400, height: 900 });
   const id = await createSession(page, 'Archive me in sloppod');
@@ -6752,7 +6782,7 @@ test('a browser whose storage is full still sends', async ({ page }) => {
   await finishTurn(page);
 });
 
-// Two accounts' usage for the mock to report: a Claude one with three windows, and a ChatGPT one at its limit.
+// Two accounts' usage for the mock to report: a Claude one with four windows, its weekly Fable allowance spent, and a ChatGPT one at its limit.
 async function mockQuotas(page: Page) {
   const inTwoHours = new Date(Date.now() + 2 * 3600_000).toISOString();
   const quota = (kind: string, name: string, limited: boolean, windows: [string, number, string][]) => ({
@@ -6768,6 +6798,7 @@ async function mockQuotas(page: Page) {
     data: [
       quota('claude', 'work', false, [
         ['seven_day', 0.95, 'warning'],
+        ['seven_day_overage_included', 1, 'rejected'],
         ['1_day', 0.4, 'allowed'],
         ['five_hour', 0.2, 'allowed'],
       ]),
@@ -6803,7 +6834,7 @@ test('a phone has no sidebar, and the home page shows the usage meters instead',
     await expect(page.getByTestId('sidebar')).toHaveCount(0);
     const meters = page.getByTestId('quota');
     await expect(meters).toHaveCount(2);
-    await expect(meters.filter({ hasText: 'work' }).getByTestId('quota-window')).toHaveCount(3);
+    await expect(meters.filter({ hasText: 'work' }).getByTestId('quota-window')).toHaveCount(4);
     await expect(meters.filter({ hasText: 'reviews' }).getByTestId('quota-limited')).toContainText('Limit reached');
     await expect(meters.first()).toBeInViewport();
     // Nothing runs off the screen's width.
@@ -6824,7 +6855,7 @@ test('the sidebar shows every usage window of each account, by its name', async 
     const work = meters.filter({ hasText: 'work' });
     await expect(work).toContainText('Claude');
     const workWindows = work.getByTestId('quota-window');
-    await expect(workWindows).toHaveCount(3);
+    await expect(workWindows).toHaveCount(4);
     await expect(workWindows.nth(0)).toHaveAttribute('data-window', 'five_hour');
     await expect(workWindows.nth(0)).toContainText('5-hour');
     await expect(workWindows.nth(0)).toContainText('20%, resets in 2 hours');
@@ -6834,6 +6865,10 @@ test('the sidebar shows every usage window of each account, by its name', async 
     await expect(workWindows.nth(2)).toContainText('Week');
     await expect(workWindows.nth(2)).toContainText('95%');
     await expect(workWindows.nth(2)).toHaveAttribute('data-level', 'warning');
+    // Fable's own weekly allowance, spent, while the account isn't limited: other models keep working.
+    await expect(workWindows.nth(3)).toHaveAttribute('data-window', 'seven_day_overage_included');
+    await expect(workWindows.nth(3)).toContainText('Fable week');
+    await expect(workWindows.nth(3)).toHaveAttribute('data-level', 'danger');
     await expect(work.getByTestId('quota-limited')).toHaveCount(0);
     const reviews = meters.filter({ hasText: 'reviews' });
     await expect(reviews).toContainText('ChatGPT');
