@@ -586,7 +586,7 @@ type Credential = {
 
 What's left of the usage limits of the user's inference credentials, as last reported (#140).
 Claude Code reports a Claude subscription's limits in its sessions' `usage_update`s (`_meta["_claude/rateLimit"]`), under the Claude account last attached to the session's requests; they're known once a session has used it.
-Every ChatGPT login's are read from ChatGPT every five minutes, as the Codex CLI reads them, since codex-acp doesn't report them.
+Every ChatGPT login's are read from ChatGPT every five minutes, as the Codex CLI reads them; sloppod doesn't take them from the quota reports codex-acp sends since 2.14.
 Each report updates the windows it covers and keeps the others as they were; one that arrives after a newer one changes nothing the newer one said.
 A ChatGPT report that isn't as expected is logged and ignored.
 A quota reads as it stands now: a window whose reset has passed shows as unused, and a refusal ends at its `resets_at`; one reported without a reset reads as resetting 30 minutes after it was reported, when the account is tried again.
@@ -942,7 +942,7 @@ The web UI's proposal modal has a **+** beside each line of a pull request's or 
 Comments are kept as drafts in the browser for the proposal at its `version`, so a push that moves the lines drops them, and **Reject**, which counts them, sends them with its reason.
 The modal shows the last review round's findings at their lines when that round reviewed the commit shown, and the user's earlier requests for changes, with the agent's replies, above the change.
 
-When a proposal is decided or carried out, the runtime tells the agent: the notice is recorded as a `user_message_chunk` with `_meta.sloppod.notice: true`, and, for one a UI should show folded, a one-line `_meta.sloppod.summary` (messages and reports from other sessions; the agent gets the full text), and, for one that must land once however many times it's sent (a wait's, ADR 38), its stable id in `_meta.sloppod.noticeId` (e.g. `wait:<id>`) and delivered as a new turn when the agent is idle, steered into a running turn once the agent has no tool call in flight and no permission request open (steering cancels either, [ADR 4](adr/0004-asynchronous-interaction.md)), or queued until the agent is up.
+When a proposal is decided or carried out, the runtime tells the agent: the notice is recorded as a `user_message_chunk` with `_meta.sloppod.notice: true`, and, for one a UI should show folded, a one-line `_meta.sloppod.summary` (messages and reports from other sessions; the agent gets the full text), and, for one that must land once however many times it's sent (a wait's, ADR 38), its stable id in `_meta.sloppod.noticeId` (e.g. `wait:<id>`) and delivered as a new turn when the agent is idle, steered into a running turn once the agent has no tool call in flight and no permission request open (a steer cancelled either before claude-agent-acp 0.118, which now holds it for the next tool boundary, [ADR 4](adr/0004-asynchronous-interaction.md)), or queued until the agent is up.
 Either way it's kept with the session's queue until the agent answers the request that carries it (the turn's, or the steer's).
 After a runtime restart, the supervisor reports the requests the agent still has open: what was kept and is among them isn't sent again, and the rest is.
 It can come twice only if a restart falls between sending it and noting what it was sent as.

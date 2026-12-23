@@ -12,10 +12,18 @@ pub use sloppod_base::limit_text::is_limit_message;
 /// After the reported reset, so the first request after it isn't refused by a clock a little behind.
 const MARGIN: Duration = Duration::minutes(1);
 
-/// Whether a turn failed because the account is at its usage limit, which resets by itself in time: claude-agent-acp
-/// fails the prompt with `data.errorKind` `rate_limit` (its text, e.g. "You've hit your limit · resets 3pm", in the
-/// message), codex-acp with `data.codexErrorInfo` `usageLimitExceeded`.
+/// ACP's error code for a request the account's quota refused.
+const QUOTA_EXCEEDED: i64 = -32003;
+
+/// Whether a turn failed because the account is at its usage limit, which resets by itself in time. Both adapters
+/// fail the prompt with ACP's `QUOTA_EXCEEDED` code now: codex-acp since 2.14 without the `data.codexErrorInfo`
+/// `usageLimitExceeded` it sent before (and for an API key's spend cap too, which also waits), claude-agent-acp
+/// since 0.118 keeping its `data.errorKind` `rate_limit`. Before those, the data, or claude-agent-acp's text (e.g.
+/// "You've hit your limit · resets 3pm") in the message.
 pub fn is_usage_limit(error: &RpcError) -> bool {
+    if error.code == QUOTA_EXCEEDED {
+        return true;
+    }
     let data = error.data.as_ref();
     let kind = |key: &str| data.and_then(|d| d[key].as_str());
     if kind("errorKind") == Some("rate_limit")
@@ -152,6 +160,12 @@ mod tests {
                 json!({"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"})
             )
         )));
+        // codex-acp 2.16's, whose data names only the quota pool.
+        assert!(is_usage_limit(&RpcError {
+            code: -32003,
+            message: "Usage limits were exceeded".into(),
+            data: Some(json!({"poolId": "codex"})),
+        }));
         assert!(!is_usage_limit(&error(
             "Internal error: API Error: 529 Overloaded",
             Some(json!({"errorKind": "overloaded"}))

@@ -1,6 +1,6 @@
 //! What's left of each inference credential's usage limits (#140). Claude Code reports a Claude subscription's in its
-//! sessions' `usage_update`s; a ChatGPT login's are read from ChatGPT, since codex-acp doesn't report them. Reading
-//! and keeping the reports is `sloppod_accounts::quota`'s, re-exported here.
+//! sessions' `usage_update`s; a ChatGPT login's are read from ChatGPT, not from the quota reports codex-acp sends
+//! since 2.14. Reading and keeping the reports is `sloppod_accounts::quota`'s, re-exported here.
 
 use std::collections::HashSet;
 
