@@ -1,5 +1,9 @@
 //! Telling a turn that failed on the account's usage limit from other failures, and when a session whose accounts are
 //! all limited tries again (#251). Carrying on with another account is the runtime's (`limits`).
+//!
+//! claude-agent-acp's `quota/status_update` isn't one of the signs: it is the account's snapshot, pushed whenever it
+//! changes and apart from the session's updates, so a rejected window says neither that a turn stopped nor which
+//! one, and an exhausted pool with extra usage left still runs turns.
 
 use chrono::{DateTime, Duration, Utc};
 use sloppod_accounts::quota::PROBE_AFTER;

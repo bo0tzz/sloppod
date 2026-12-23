@@ -4181,13 +4181,15 @@ async fn a_turn_the_agent_started_on_its_own_waits_for_the_limit_too() {
     };
     let limit = "You've hit your 5-hour limit · resets 3pm (UTC)";
 
-    // Inside a turn the hub sent, the text alone isn't the end: the prompt's error says whether it was the limit.
+    // Inside a turn the hub sent, the text alone isn't the end: the agent went on after it here.
     let turn = h.prompt("Work");
     let request = h.next().await;
     from_agent(&h.hub, h.id, &h.agent, chunk(limit)).await;
     assert_eq!(h.hub.limited_until(h.id).await, None);
+    from_agent(&h.hub, h.id, &h.agent, chunk("Done.")).await;
     h.respond(&request, json!({"stopReason": "end_turn"})).await;
     turn.await.unwrap().unwrap();
+    assert_eq!(h.hub.limited_until(h.id).await, None);
 
     // Claude Code takes in a background task's end in a turn of its own, which stops at the limit with only its
     // text; prose that starts like it doesn't.
@@ -4237,6 +4239,90 @@ fn said(text: &str) -> Value {
 }
 
 const LIMIT_MESSAGE: &str = "You've hit your 5-hour limit · resets 3pm (UTC)";
+
+/// claude-agent-acp holds a prompt open while the background subagents its turn started run, and Claude Code takes in
+/// their end in a turn of its own inside it. When that turn stops at the limit, the adapter says so as text, then
+/// answers the held prompt with the `end_turn` its own result had (f941560a, 2026-12-23).
+#[tokio::test(start_paused = true)]
+async fn a_limit_in_the_turn_after_a_background_subagent_waits_for_the_reset() {
+    let mut h = Harness::ready().await;
+    let reset =
+        START.parse::<chrono::DateTime<chrono::Utc>>().unwrap() + chrono::Duration::hours(2);
+    h.hub.set_limit_hit(Arc::new(move |_| {
+        Box::pin(async move { limits::Next::Wait(Some(reset)) })
+    }));
+    let judged = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let judging = judged.clone();
+    h.hub.set_turn_ended(Arc::new(move |_| {
+        judging.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {})
+    }));
+
+    let turn = h.prompt("Review it in the background");
+    let request = h.next().await;
+    let call = agent_update(json!({
+        "sessionUpdate": "tool_call", "toolCallId": "a1", "status": "completed",
+        "rawInput": {"prompt": "review it", "run_in_background": true},
+        "_meta": {"claudeCode": {"toolName": "Agent"}},
+    }));
+    from_agent(&h.hub, h.id, &h.agent, call).await;
+    from_agent(&h.hub, h.id, &h.agent, said("I'll wait for the review.")).await;
+    from_agent(&h.hub, h.id, &h.agent, result_usage(None)).await;
+    from_agent(&h.hub, h.id, &h.agent, said(LIMIT_MESSAGE)).await;
+    assert_eq!(h.hub.limited_until(h.id).await, None);
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+
+    let until = h
+        .hub
+        .limited_until(h.id)
+        .await
+        .expect("waiting for the reset");
+    assert!(until > reset && until < reset + chrono::Duration::minutes(5));
+    let row = h.store.get_session(h.id).await.unwrap().unwrap();
+    assert_eq!(row.limited_until, Some(until));
+    assert!(matches!(
+        h.hub.turns_ended(h.id).await,
+        (1, Some(TurnEnd::Limited))
+    ));
+    assert_eq!(
+        judged.load(Ordering::SeqCst),
+        0,
+        "not judged as an ordinary end"
+    );
+
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    h.agent_sent_nothing();
+    tokio::time::advance(Duration::from_secs(2 * 60 * 60 + 2 * 60)).await;
+    let request = h.next().await;
+    let text = prompt_text(&request);
+    assert!(text[0].contains("usage limit"), "{text:?}");
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+}
+
+/// A sent turn that ends well with other words after the limit's text, or that was stopped, isn't a limit.
+#[tokio::test]
+async fn a_sent_turn_whose_last_words_are_not_the_limit_does_not_wait() {
+    let mut h = Harness::ready().await;
+    h.hub
+        .set_limit_hit(Arc::new(|_| Box::pin(async { limits::Next::Wait(None) })));
+    let turn = h.prompt("Work");
+    let request = h.next().await;
+    from_agent(&h.hub, h.id, &h.agent, said(LIMIT_MESSAGE)).await;
+    h.hub.cancel(h.id, "user").await;
+    assert_eq!(sent(&mut h).expect("cancelled")["method"], "session/cancel");
+    h.respond(&request, json!({"stopReason": "cancelled"}))
+        .await;
+    turn.await.unwrap().unwrap();
+    assert_eq!(h.hub.limited_until(h.id).await, None);
+
+    // The flag went with that turn: the next one, which ends well, isn't limited by it.
+    let turn = h.prompt("Again");
+    let request = h.next().await;
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+    assert_eq!(h.hub.limited_until(h.id).await, None);
+}
 
 #[tokio::test]
 async fn what_queued_while_a_limit_came_to_nothing_goes_then() {
