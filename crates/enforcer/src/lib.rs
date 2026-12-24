@@ -121,8 +121,6 @@ pub struct Cilium {
     kube_ca: std::sync::RwLock<String>,
     /// The longest a stream to the API server stays open, in seconds.
     kube_max_stream: std::sync::atomic::AtomicU32,
-    /// Where the kube listeners send the API server's traffic; `None`, where each connection was headed.
-    kube_upstream: std::sync::RwLock<Option<std::net::SocketAddr>>,
     /// The names the shared certificate covers, once this replica has written or read it.
     shared_names: std::sync::RwLock<Vec<String>>,
 }
@@ -167,7 +165,6 @@ impl Cilium {
             ca,
             kube_ca: Default::default(),
             kube_max_stream: std::sync::atomic::AtomicU32::new(600),
-            kube_upstream: Default::default(),
             shared_names: Default::default(),
         }
     }
@@ -915,15 +912,7 @@ impl Enforcer for Cilium {
             let max_stream = self
                 .kube_max_stream
                 .load(std::sync::atomic::Ordering::Relaxed);
-            let upstream = *self.kube_upstream.read().expect("kube upstream lock");
-            let config = kube_config(
-                &self.namespace,
-                id,
-                &egress.kube_epoch,
-                &ca,
-                max_stream,
-                upstream,
-            );
+            let config = kube_config(&self.namespace, id, &egress.kube_epoch, &ca, max_stream);
             match owner {
                 Some(uid) => owned_by_policy(config, id, uid),
                 None => config,
@@ -1214,14 +1203,13 @@ fn kube_connection_manager(
 
 /// A session's kube listener and its upstream, which re-originates TLS to the API server checked against `cluster_ca`,
 /// in a CiliumEnvoyConfig of their own, apart from its web listener (ADR 11), with its streams ending by `max_stream`
-/// seconds. The upstream is `upstream_address` where it's set, else where each connection was headed.
+/// seconds.
 fn kube_config(
     namespace: &str,
     session_id: &str,
     epoch: &str,
     cluster_ca: &str,
     max_stream: u32,
-    upstream_address: Option<std::net::SocketAddr>,
 ) -> Value {
     let name = kube_listener_name(session_id, epoch);
     let upstream = format!("{name}-upstream");
@@ -1252,7 +1240,7 @@ fn kube_config(
                     },
                 },
             }],
-        }, kube_upstream(&upstream, cluster_ca, upstream_address)]},
+        }, kube_upstream(&upstream, cluster_ca)]},
     })
 }
 
@@ -1281,10 +1269,9 @@ fn upstream_tls_params() -> Value {
     })
 }
 
-/// A kube listener's upstream, `name`: the API server, with TLS re-originated and checked against `cluster_ca` (PEM),
-/// at `address` or else where each connection was headed.
-fn kube_upstream(name: &str, cluster_ca: &str, address: Option<std::net::SocketAddr>) -> Value {
-    let mut cluster = json!(
+/// A kube listener's upstream, `name`: the API server, with TLS re-originated and checked against `cluster_ca` (PEM).
+fn kube_upstream(name: &str, cluster_ca: &str) -> Value {
+    json!(
             {
                 "@type": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
                 "name": name,
@@ -1314,19 +1301,7 @@ fn kube_upstream(name: &str, cluster_ca: &str, address: Option<std::net::SocketA
                     },
                 },
             }
-    );
-    if let Some(address) = address {
-        cluster["type"] = json!("STATIC");
-        cluster["lb_policy"] = json!("ROUND_ROBIN");
-        cluster["load_assignment"] = json!({
-            "cluster_name": name,
-            "endpoints": [{"lb_endpoints": [{"endpoint": {"address": {"socket_address": {
-                "address": address.ip().to_string(),
-                "port_value": address.port(),
-            }}}}]}],
-        });
-    }
-    cluster
+    )
 }
 
 /// A session's policy rule sending the API server to its kube listener.
@@ -1368,11 +1343,6 @@ impl Cilium {
     pub fn set_kube_max_stream(&self, seconds: u32) {
         self.kube_max_stream
             .store(seconds, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Sets where the kube listeners send the API server's traffic; `None`, where each connection was headed.
-    pub fn set_kube_upstream(&self, address: Option<std::net::SocketAddr>) {
-        *self.kube_upstream.write().expect("kube upstream lock") = address;
     }
 
     /// Writes the kube listeners' shared config, with a certificate for `hosts` ([`kube_hosts`]).
@@ -1934,7 +1904,7 @@ mod tests {
 
     #[test]
     fn a_kube_listener_carries_upgrades_to_the_api_server_and_names_itself() {
-        let config = kube_config("slop", "s1", "e1", "CA", 600, None);
+        let config = kube_config("slop", "s1", "e1", "CA", 600);
         assert_eq!(config["metadata"]["name"], "sloppod-kube-s1-e1");
         assert_eq!(config["spec"]["resources"][0]["name"], "sloppod-kube-s1-e1");
         let chain = &config["spec"]["resources"][0]["filter_chains"][0];
@@ -2007,30 +1977,6 @@ mod tests {
     }
 
     #[test]
-    fn a_set_kube_upstream_replaces_the_original_destination_and_keeps_the_checks() {
-        let address = "127.0.0.1:7445".parse().unwrap();
-        let config = kube_config("slop", "s1", "e1", "CA", 600, Some(address));
-        let upstream = &config["spec"]["resources"][1];
-        assert_eq!(upstream["type"], "STATIC");
-        assert_eq!(upstream["lb_policy"], "ROUND_ROBIN");
-        assert_eq!(
-            upstream["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]["address"]["socket_address"],
-            json!({"address": "127.0.0.1", "port_value": 7445})
-        );
-        let tls = &upstream["transport_socket"]["typed_config"];
-        assert_eq!(tls["sni"], "kubernetes.default.svc");
-        assert_eq!(
-            tls["common_tls_context"]["validation_context"]["trusted_ca"]["inline_string"],
-            "CA"
-        );
-        assert_eq!(
-            config["spec"]["resources"][0]["filter_chains"][0]["filters"][0]["typed_config"]["route_config"]
-                ["virtual_hosts"][0]["routes"][4]["route"]["cluster"],
-            "slop/sloppod-kube-s1-e1/sloppod-kube-s1-e1-upstream"
-        );
-    }
-
-    #[test]
     fn the_api_server_is_checked_against_the_cluster_s_ca_and_redirected_on_both_ports() {
         assert_eq!(
             kube_shared_config("cert", "key")["spec"]["resources"]
@@ -2039,7 +1985,7 @@ mod tests {
                 .len(),
             1
         );
-        let config = kube_config("slop", "s1", "e1", "CA", 600, None);
+        let config = kube_config("slop", "s1", "e1", "CA", 600);
         let upstream = &config["spec"]["resources"][1];
         assert_eq!(upstream["name"], "sloppod-kube-s1-e1-upstream");
         assert_eq!(upstream["type"], "ORIGINAL_DST");
