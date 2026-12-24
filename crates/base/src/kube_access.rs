@@ -642,6 +642,9 @@ pub struct KubeAccess {
     aggregated: RwLock<Option<BTreeSet<String>>>,
     /// Each level's ClusterRole as the watch last saw it, to judge again when the aggregated groups change.
     roles: RwLock<BTreeMap<String, Option<Value>>>,
+    /// Held from recording a ClusterRole or the aggregated groups through judging with them, so the two watches
+    /// can't publish a verdict from an older snapshot over a newer one.
+    judging: std::sync::Mutex<()>,
 }
 
 /// A `kube` grant checked: its params as they're stored, and whether it writes.
@@ -704,6 +707,7 @@ impl KubeAccess {
             // Without a client there's no API server to serve any.
             aggregated: RwLock::new(client_none.then(BTreeSet::new)),
             roles: Default::default(),
+            judging: Default::default(),
         })
     }
 
@@ -726,6 +730,7 @@ impl KubeAccess {
         if self.settings.cluster_role(name).is_none() {
             return;
         }
+        let _judging = self.judging.lock().expect("judging lock");
         self.roles
             .write()
             .expect("roles lock")
@@ -736,6 +741,7 @@ impl KubeAccess {
     /// Records the API groups the cluster's aggregated APIs serve now, as the watch saw them, and judges the levels
     /// again with them.
     pub fn set_aggregated(&self, groups: BTreeSet<String>) {
+        let _judging = self.judging.lock().expect("judging lock");
         let before = self
             .aggregated
             .write()

@@ -720,6 +720,8 @@ A level can't be an aggregated ClusterRole (one with an `aggregationRule`), sinc
 The runtime reads whether a level writes from its rules: any verb but `get`, `list` and `watch`, and any verb on `pods/exec`, `pods/attach`, `pods/portforward` or a `proxy` subresource.
 A rule on every resource (`resources: ["*"]`) writes only where its groups include the core group, `"*"` or a group an aggregated API serves (an APIService with a `service`, such as `metrics.k8s.io`): a CRD's group has no subresource that acts on a workload.
 So the runtime lists and watches APIServices, and an aggregated API appearing for a group a level's `*` rule names revokes the live grants of that level.
+On upgrading to a release that judges `*` this way, a level whose `*` rule names an aggregated group already there gets a new hash, so its live grants are revoked once and asked for again.
+Live grants of other levels stand as they were approved, with the bindings and expiry they had: a `read` level with `*` on CRD groups is bound cluster-wide only for grants approved after the upgrade.
 It watches the levels' ClusterRoles, and editing or deleting one revokes the live grants of it, so the sessions that held them ask again; putting the old rules back doesn't restore them.
 A level that writes, granted at cluster scope, is bound as a RoleBinding in each grantable namespace, never cluster-wide, so it can't be granted while none is listed or selected.
 
