@@ -343,6 +343,13 @@ kube:
   # ClusterRole, since its rules change whenever something installs; the runtime refuses one. Editing a level's rules
   # suspends the live grants of it until they're approved again.
   levels: []
+  # Rules added to the chart's own levels, such as for CRDs: `read`'s go into all three, `write`'s into `write` and
+  # `admin`, `admin`'s into `admin`. Only with `levels` empty. E.g. `read: [{apiGroups: [helm.toolkit.fluxcd.io],
+  # resources: ["*"], verbs: [get, list, watch]}]`.
+  extraRules:
+    read: []
+    write: []
+    admin: []
   # The namespaces a grant may name, e.g. `[app-staging, app]`.
   namespaces: []
   # Or those whose labels match this selector, e.g. `sloppod.dev/grantable=true`; the runtime may then list
@@ -357,10 +364,6 @@ kube:
   # seconds, at least 1. One opened under a grant revoked since ends by then; kubectl opens a watch again by itself, and
   # that's checked anew.
   maxStreamSeconds: 600
-  # Where Cilium's Envoy sends a session's API server traffic, as `ip:port`; empty, where the session's connection was
-  # headed (a control-plane node's address after socket LB). On Talos, KubePrism's `127.0.0.1:7445` is on every
-  # node's host network, where Envoy runs. Also used by `namespace`.
-  upstream: ""
 
 # The `namespace` capability (ADR 13): a session asks for a namespace of its own, `sloppod-s-<session id>`, for
 # workloads such as a throwaway Postgres, with a quota its grant carries. Its pods reach only each other and cluster

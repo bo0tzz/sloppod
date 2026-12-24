@@ -255,6 +255,19 @@ jobs:
           # The runtime mounts the store read-only, to answer for what it serves without the installer.
           grep -A2 'mountPath: /var/lib/sloppod/tool-store' <<< "$out" | grep -q 'readOnly: true'
           grep -A1 'name: SLOPPOD_TOOL_STORE_DIR' <<< "$out" | grep -q 'value: /var/lib/sloppod/tool-store'
+      - name: The chart adds kube.extraRules to its own levels, and only to theirs
+        run: |
+          base="--set database.existingSecret=db --set masterKey.existingSecret=key --set blobs.s3.bucket=b --set blobs.s3.existingSecret=s3 --set kube.namespaces={a}"
+          extra="--set kube.extraRules.read[0].apiGroups={read.example.com} --set kube.extraRules.read[0].resources={*} --set kube.extraRules.read[0].verbs={get}
+            --set kube.extraRules.write[0].apiGroups={write.example.com} --set kube.extraRules.write[0].resources={*} --set kube.extraRules.write[0].verbs={patch}
+            --set kube.extraRules.admin[0].apiGroups={admin.example.com} --set kube.extraRules.admin[0].resources={*} --set kube.extraRules.admin[0].verbs={delete}"
+          out=$(helm template charts/sloppod $base $extra --show-only templates/kube.yaml)
+          role() { awk -v n="name: release-name-sloppod-kube-$1" '$0 ~ n"$" {p=1} /^---/ {p=0} p' <<< "$out"; }
+          has() { [ "$(role "$1" | grep -c '^    - [a-z]*\.example\.com$')" = "$2" ] && role "$1" | grep -q "^    - $3.example.com$"; }
+          has read 1 read
+          has write 2 write
+          has admin 3 admin
+          if helm template charts/sloppod $base $extra --set kube.levels[0].name=r --set kube.levels[0].clusterRole=r; then exit 1; fi
       # The dashboards' JSON and the rules' names are checked by the runtime's tests (#563); this renders them.
       - name: The chart renders its dashboards and alert rules
         run: |
