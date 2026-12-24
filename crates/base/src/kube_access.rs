@@ -47,8 +47,9 @@ const ACTING_SUBRESOURCES: [&str; 4] = ["exec", "attach", "portforward", "proxy"
 
 impl Rule {
     /// Whether this rule writes, as ADR 2 judges it: any verb but `get`, `list` and `watch`, or any verb on a
-    /// subresource that acts on a workload (or on every resource, which includes those).
-    pub fn writes(&self) -> bool {
+    /// subresource that acts on a workload, or on every resource of a group that may serve one: the core group, every
+    /// group, or one of the `aggregated` groups (a CRD's group serves only `status` and `scale`).
+    pub fn writes(&self, aggregated: &BTreeSet<String>) -> bool {
         if !self.non_resource_urls.is_empty() && self.resources.is_empty() {
             return false;
         }
@@ -56,11 +57,17 @@ impl Rule {
             .iter()
             .any(|verb| !READ_VERBS.contains(&verb.as_str()))
             || self.resources.iter().any(|resource| {
-                resource == "*"
+                (resource == "*" && self.wildcards_acting_group(aggregated))
                     || resource
                         .rsplit_once('/')
                         .is_some_and(|(_, sub)| ACTING_SUBRESOURCES.contains(&sub))
             })
+    }
+
+    fn wildcards_acting_group(&self, aggregated: &BTreeSet<String>) -> bool {
+        self.api_groups
+            .iter()
+            .any(|g| g.is_empty() || g == "*" || aggregated.contains(g))
     }
 
     /// Whether this rule allows `verb` on `group`'s `resource` (`resource/subresource` combined), RBAC's way, named
@@ -146,6 +153,27 @@ pub fn rules_hash(rules: &[Rule]) -> String {
         .collect()
 }
 
+/// The hash a grant records of its level: [`rules_hash`], and the aggregated groups the level's rules allow every
+/// resource of by name, where there are any, so one such group appearing or going changes it. A rule on every group
+/// isn't counted: it writes whatever is aggregated.
+pub fn level_hash(rules: &[Rule], aggregated: &BTreeSet<String>) -> String {
+    let reached: BTreeSet<&String> = rules
+        .iter()
+        .filter(|rule| rule.resources.iter().any(|r| r == "*"))
+        .flat_map(|rule| &rule.api_groups)
+        .filter(|g| aggregated.contains(*g))
+        .collect();
+    let hash = rules_hash(rules);
+    if reached.is_empty() {
+        return hash;
+    }
+    let canonical = serde_json::to_vec(&(hash, reached)).expect("hash serializes");
+    Sha256::digest(&canonical)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// What a level's ClusterRole allows, as the runtime last read it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LevelRules {
@@ -156,9 +184,14 @@ pub struct LevelRules {
     pub writes: bool,
 }
 
-/// A level's ClusterRole as the API server gave it (`None`: it isn't there), read into its rules, or why it can't be
-/// granted: an aggregated ClusterRole gains rules whenever a chart with CRDs installs, so none is a level.
-pub fn read_level(cluster_role: &str, object: Option<&Value>) -> Result<LevelRules, String> {
+/// A level's ClusterRole as the API server gave it (`None`: it isn't there), read into its rules and judged with the
+/// cluster's `aggregated` API groups, or why it can't be granted: an aggregated ClusterRole gains rules whenever a
+/// chart with CRDs installs, so none is a level.
+pub fn read_level(
+    cluster_role: &str,
+    object: Option<&Value>,
+    aggregated: &BTreeSet<String>,
+) -> Result<LevelRules, String> {
     let Some(object) = object else {
         return Err(format!("its ClusterRole {cluster_role} isn't there"));
     };
@@ -174,8 +207,8 @@ pub fn read_level(cluster_role: &str, object: Option<&Value>) -> Result<LevelRul
             .map_err(|e| format!("its ClusterRole {cluster_role}'s rules can't be read: {e}"))?,
     };
     Ok(LevelRules {
-        hash: rules_hash(&rules),
-        writes: rules.iter().any(Rule::writes),
+        hash: level_hash(&rules, aggregated),
+        writes: rules.iter().any(|rule| rule.writes(aggregated)),
         rules,
     })
 }
@@ -424,6 +457,7 @@ pub fn warnings(
     rules: &[Rule],
     covered: impl Fn(&str) -> bool,
     sensitive: &Sensitive,
+    aggregated: &BTreeSet<String>,
 ) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     let mut say = |ns: &str, what: String| {
@@ -467,7 +501,8 @@ pub fn warnings(
             );
         }
         if rules.iter().any(|rule| {
-            rule.writes() && (rule.namespaces.is_empty() || rule.namespaces.iter().any(|n| n == ns))
+            rule.writes(aggregated)
+                && (rule.namespaces.is_empty() || rule.namespaces.iter().any(|n| n == ns))
         }) {
             say(
                 ns,
@@ -602,6 +637,14 @@ pub struct KubeAccess {
     /// When each namespace was last seen to stop matching the selector: a grant checked before then is changed for it,
     /// even once it matches again.
     unmatched: std::sync::Mutex<BTreeMap<String, chrono::DateTime<chrono::Utc>>>,
+    /// The API groups the cluster's aggregated APIs serve, as the watch last saw them; `None` until it has read them,
+    /// and levels aren't judged until then, since a level's hash covers those its rules reach.
+    aggregated: RwLock<Option<BTreeSet<String>>>,
+    /// Each level's ClusterRole as the watch last saw it, to judge again when the aggregated groups change.
+    roles: RwLock<BTreeMap<String, Option<Value>>>,
+    /// Held from recording a ClusterRole or the aggregated groups through judging with them, so the two watches
+    /// can't publish a verdict from an older snapshot over a newer one.
+    judging: std::sync::Mutex<()>,
 }
 
 /// A `kube` grant checked: its params as they're stored, and whether it writes.
@@ -650,6 +693,7 @@ impl KubeAccess {
             )
             .map(|name| (name, Err("its ClusterRole hasn't been read yet".to_owned())))
             .collect();
+        let client_none = client.is_none();
         Arc::new(Self {
             settings,
             levels: RwLock::new(levels),
@@ -660,7 +704,20 @@ impl KubeAccess {
             observed: Default::default(),
             selected: Default::default(),
             unmatched: Default::default(),
+            // Without a client there's no API server to serve any.
+            aggregated: RwLock::new(client_none.then(BTreeSet::new)),
+            roles: Default::default(),
+            judging: Default::default(),
         })
+    }
+
+    /// The aggregated API groups as last read; none before then, when no level has been judged either.
+    fn aggregated(&self) -> BTreeSet<String> {
+        self.aggregated
+            .read()
+            .expect("aggregated lock")
+            .clone()
+            .unwrap_or_default()
     }
 
     /// A level's rules as last read, or why it can't be granted.
@@ -670,10 +727,53 @@ impl KubeAccess {
 
     /// Records what a level's ClusterRole is now, as the watch saw it.
     pub fn set_level(&self, name: &str, object: Option<&Value>) {
+        if self.settings.cluster_role(name).is_none() {
+            return;
+        }
+        let _judging = self.judging.lock().expect("judging lock");
+        self.roles
+            .write()
+            .expect("roles lock")
+            .insert(name.to_owned(), object.cloned());
+        self.judge(name);
+    }
+
+    /// Records the API groups the cluster's aggregated APIs serve now, as the watch saw them, and judges the levels
+    /// again with them.
+    pub fn set_aggregated(&self, groups: BTreeSet<String>) {
+        let _judging = self.judging.lock().expect("judging lock");
+        let before = self
+            .aggregated
+            .write()
+            .expect("aggregated lock")
+            .replace(groups.clone());
+        if before.as_ref() == Some(&groups) {
+            return;
+        }
+        let names: Vec<String> = self
+            .roles
+            .read()
+            .expect("roles lock")
+            .keys()
+            .cloned()
+            .collect();
+        for name in names {
+            self.judge(&name);
+        }
+    }
+
+    /// Judges a level's ClusterRole as last seen, once both it and the aggregated groups have been read.
+    fn judge(&self, name: &str) {
         let Some(role) = self.settings.cluster_role(name) else {
             return;
         };
-        let read = read_level(role, object);
+        let Some(aggregated) = self.aggregated.read().expect("aggregated lock").clone() else {
+            return;
+        };
+        let Some(object) = self.roles.read().expect("roles lock").get(name).cloned() else {
+            return;
+        };
+        let read = read_level(role, object.as_ref(), &aggregated);
         if let Err(why) = &read {
             tracing::warn!(level = name, "the kube level can't be granted: {why}");
         }
@@ -1023,10 +1123,11 @@ impl KubeAccess {
                  none: the deployment lists them in `kube.namespaces` or `kube.namespaceSelector`"
             ));
         }
+        let aggregated = self.aggregated();
         let judged = narrowed.as_deref().unwrap_or(&rules.rules);
-        let writes = judged.iter().any(Rule::writes);
+        let writes = judged.iter().any(|rule| rule.writes(&aggregated));
         let covered = |ns: &str| (cluster && !rules.writes) || bound.iter().any(|b| b == ns);
-        let warnings = warnings(judged, covered, &self.settings.sensitive);
+        let warnings = warnings(judged, covered, &self.settings.sensitive, &aggregated);
         let sensitive = self.settings.sensitive.crossed(covered);
         let mut stored = json!({
             "level": level,
@@ -1144,6 +1245,58 @@ pub fn watch_levels(access: &Arc<KubeAccess>, client: &kube::Client) {
             }
         });
     }
+}
+
+/// Watches the cluster's APIServices, keeping `access`'s copy of the groups served by an aggregated API (one with a
+/// `service`): those may serve subresources that act on workloads, as kubevirt's `portforward` does, so a level's
+/// rule on every resource of one writes. A CRD's group has an APIService too, without a `service`.
+pub fn watch_aggregated(access: &Arc<KubeAccess>, client: &kube::Client) {
+    use futures::StreamExt;
+    use k8s_openapi::kube_aggregator::pkg::apis::apiregistration::v1::APIService;
+    use kube::runtime::{WatchStreamExt, watcher};
+
+    if access.settings.levels.is_empty() && access.settings.own.is_none() {
+        return;
+    }
+    let api: kube::Api<APIService> = kube::Api::all(client.clone());
+    let access = access.clone();
+    tokio::spawn(async move {
+        let stream = watcher(api, watcher::Config::default()).default_backoff();
+        futures::pin_mut!(stream);
+        // By APIService name, since several versions of one group are each an APIService.
+        let mut served: BTreeMap<String, String> = BTreeMap::new();
+        let mut listing: BTreeMap<String, String> = BTreeMap::new();
+        let aggregated = |object: &APIService| {
+            let spec = object.spec.as_ref()?;
+            spec.service.as_ref()?;
+            Some((
+                object.metadata.name.clone().unwrap_or_default(),
+                spec.group.clone().unwrap_or_default(),
+            ))
+        };
+        let groups = |served: &BTreeMap<String, String>| served.values().cloned().collect();
+        while let Some(event) = stream.next().await {
+            match event {
+                Ok(watcher::Event::Init) => listing.clear(),
+                Ok(watcher::Event::InitApply(object)) => listing.extend(aggregated(&object)),
+                Ok(watcher::Event::InitDone) => {
+                    served = std::mem::take(&mut listing);
+                    access.set_aggregated(groups(&served));
+                }
+                Ok(watcher::Event::Apply(object)) => {
+                    let name = object.metadata.name.clone().unwrap_or_default();
+                    served.remove(&name);
+                    served.extend(aggregated(&object));
+                    access.set_aggregated(groups(&served));
+                }
+                Ok(watcher::Event::Delete(object)) => {
+                    served.remove(&object.metadata.name.clone().unwrap_or_default());
+                    access.set_aggregated(groups(&served));
+                }
+                Err(e) => tracing::warn!(error = %e, "watching the cluster's APIServices"),
+            }
+        }
+    });
 }
 
 /// Watches the namespaces `kube.namespaceSelector` matches, so a grant in one that stops matching stops counting and
@@ -1621,41 +1774,106 @@ mod tests {
         ));
     }
 
+    fn none() -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+
+    #[test]
+    fn every_resource_of_a_group_writes_only_where_the_group_may_serve_exec_or_proxy() {
+        let kubevirt: BTreeSet<String> = ["subresources.kubevirt.io".to_owned()].into();
+        let flux = rule(
+            &["helm.toolkit.fluxcd.io"],
+            &["*"],
+            &["get", "list", "watch"],
+        );
+        assert!(!flux.writes(&none()));
+        assert!(!flux.writes(&kubevirt));
+        assert!(rule(&["*"], &["*"], &["get"]).writes(&none()));
+        assert!(rule(&["apps", ""], &["*"], &["get"]).writes(&none()));
+        let virt = rule(&["subresources.kubevirt.io"], &["*"], &["get"]);
+        assert!(!virt.writes(&none()));
+        assert!(virt.writes(&kubevirt));
+        assert!(rule(&["helm.toolkit.fluxcd.io"], &["*/proxy"], &["get"]).writes(&none()));
+    }
+
+    #[test]
+    fn a_level_s_hash_changes_when_a_group_it_wildcards_is_aggregated() {
+        let object = json!({"rules": [
+            {"apiGroups": ["subresources.kubevirt.io"], "resources": ["*"], "verbs": ["get"]},
+            {"apiGroups": ["*"], "resources": ["*"], "verbs": ["get"]},
+        ]});
+        let before = read_level("r", Some(&object), &none()).unwrap();
+        assert_eq!(before.hash, rules_hash(&before.rules));
+        let metrics: BTreeSet<String> = ["metrics.k8s.io".to_owned()].into();
+        assert_eq!(
+            read_level("r", Some(&object), &metrics).unwrap().hash,
+            before.hash
+        );
+        let kubevirt: BTreeSet<String> = ["subresources.kubevirt.io".to_owned()].into();
+        assert_ne!(
+            read_level("r", Some(&object), &kubevirt).unwrap().hash,
+            before.hash
+        );
+    }
+
+    #[tokio::test]
+    async fn levels_wait_for_the_aggregated_groups_and_follow_them() {
+        let access = KubeAccess::new(access(true).settings.clone(), None);
+        *access.aggregated.write().unwrap() = None;
+        let flux = json!({"rules": [{"apiGroups": ["subresources.kubevirt.io", "helm.toolkit.fluxcd.io"], "resources": ["*"], "verbs": ["get", "list", "watch"]}]});
+        access.set_level("read", Some(&flux));
+        let stored = json!({"level": "read", "cluster_role": "sloppod-kube-read", "cluster": true, "rules_hash": "x"});
+        assert!(access.pending(&stored));
+        access.set_aggregated(BTreeSet::new());
+        let read = access.level("read").unwrap().unwrap();
+        assert!(!read.writes);
+        let checked = access
+            .check(&json!({"level": "read", "cluster": true}))
+            .await
+            .unwrap();
+        assert!(!checked.writes && checked.warnings.is_empty());
+        assert!(checked.grant.params["namespaces"].is_null());
+        assert!(access.as_approved(&checked.grant.params));
+        access.set_aggregated(["subresources.kubevirt.io".to_owned()].into());
+        assert!(access.level("read").unwrap().unwrap().writes);
+        assert!(access.changed(&checked.grant.params));
+    }
+
     #[test]
     fn exec_and_proxy_write_whatever_the_verb() {
-        assert!(!rule(&[""], &["pods", "pods/log"], &["get", "list", "watch"]).writes());
-        assert!(rule(&[""], &["pods/exec"], &["get"]).writes());
-        assert!(rule(&[""], &["services/proxy"], &["get"]).writes());
-        assert!(rule(&[""], &["*"], &["get"]).writes());
-        assert!(rule(&[""], &["configmaps"], &["create"]).writes());
-        assert!(rule(&[""], &["configmaps"], &["*"]).writes());
+        assert!(!rule(&[""], &["pods", "pods/log"], &["get", "list", "watch"]).writes(&none()));
+        assert!(rule(&[""], &["pods/exec"], &["get"]).writes(&none()));
+        assert!(rule(&[""], &["services/proxy"], &["get"]).writes(&none()));
+        assert!(rule(&[""], &["*"], &["get"]).writes(&none()));
+        assert!(rule(&[""], &["configmaps"], &["create"]).writes(&none()));
+        assert!(rule(&[""], &["configmaps"], &["*"]).writes(&none()));
         let discovery = Rule {
             non_resource_urls: vec!["/healthz".into()],
             verbs: vec!["get".into()],
             ..Default::default()
         };
-        assert!(!discovery.writes());
+        assert!(!discovery.writes(&none()));
     }
 
     #[test]
     fn a_level_is_never_aggregated_and_its_hash_ignores_order() {
-        assert!(read_level("view", None).is_err());
+        assert!(read_level("view", None, &none()).is_err());
         let aggregated = json!({"aggregationRule": {"clusterRoleSelectors": []}, "rules": []});
         assert!(
-            read_level("view", Some(&aggregated))
+            read_level("view", Some(&aggregated), &none())
                 .unwrap_err()
                 .contains("aggregated")
         );
         let a = json!({"rules": [{"apiGroups": [""], "resources": ["pods", "configmaps"], "verbs": ["get", "list"]}]});
         let b = json!({"rules": [{"apiGroups": [""], "resources": ["configmaps", "pods"], "verbs": ["list", "get"]}]});
         let (a, b) = (
-            read_level("r", Some(&a)).unwrap(),
-            read_level("r", Some(&b)).unwrap(),
+            read_level("r", Some(&a), &none()).unwrap(),
+            read_level("r", Some(&b), &none()).unwrap(),
         );
         assert_eq!(a.hash, b.hash);
         assert!(!a.writes);
         let c = json!({"rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list"]}]});
-        assert_ne!(read_level("r", Some(&c)).unwrap().hash, a.hash);
+        assert_ne!(read_level("r", Some(&c), &none()).unwrap().hash, a.hash);
     }
 
     fn sensitive() -> Sensitive {
@@ -1673,13 +1891,13 @@ mod tests {
             &["pods", "pods/log", "events"],
             &["get", "list", "watch"],
         )];
-        assert!(warnings(&view, |_| true, &sensitive()).is_empty());
+        assert!(warnings(&view, |_| true, &sensitive(), &none()).is_empty());
     }
 
     #[test]
     fn sensitive_namespaces_say_what_they_d_get_around() {
         let secrets = vec![rule(&[""], &["secrets"], &["get"])];
-        let said = warnings(&secrets, |_| true, &sensitive());
+        let said = warnings(&secrets, |_| true, &sensitive(), &none());
         assert_eq!(
             said,
             vec![
@@ -1689,7 +1907,7 @@ mod tests {
             ]
         );
         // Only where the scope reaches.
-        assert!(warnings(&secrets, |ns| ns == "app", &sensitive()).is_empty());
+        assert!(warnings(&secrets, |ns| ns == "app", &sensitive(), &none()).is_empty());
         let edit = vec![
             rule(
                 &[""],
@@ -1698,7 +1916,7 @@ mod tests {
             ),
             rule(&["apps"], &["deployments"], &["create"]),
         ];
-        let said = warnings(&edit, |ns| ns == "sloppod", &sensitive());
+        let said = warnings(&edit, |ns| ns == "sloppod", &sensitive(), &none());
         assert_eq!(said.len(), 2);
         assert!(
             said[0].contains("can act as the runtime") && said[0].contains("outlives the grant")
@@ -1706,19 +1924,20 @@ mod tests {
         assert!(said[1].contains("other sessions' pods"));
         let forward = vec![rule(&[""], &["pods/portforward"], &["get"])];
         assert_eq!(
-            warnings(&forward, |ns| ns == "mcp", &sensitive()),
+            warnings(&forward, |ns| ns == "mcp", &sensitive(), &none()),
             vec!["in mcp: can reach the ToolHive servers without a grant of them"]
         );
         let token = vec![rule(&[""], &["serviceaccounts/token"], &["create"])];
         assert!(
-            warnings(&token, |ns| ns == "llm", &sensitive())[0].contains("acts as its accounts")
+            warnings(&token, |ns| ns == "llm", &sensitive(), &none())[0]
+                .contains("acts as its accounts")
         );
         // A grant's rule for another namespace doesn't count here.
         let elsewhere = vec![Rule {
             namespaces: vec!["app".into()],
             ..rule(&[""], &["secrets"], &["get"])
         }];
-        assert!(warnings(&elsewhere, |_| true, &sensitive()).is_empty());
+        assert!(warnings(&elsewhere, |_| true, &sensitive(), &none()).is_empty());
     }
 
     fn access(cluster: bool) -> Arc<KubeAccess> {

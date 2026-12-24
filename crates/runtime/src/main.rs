@@ -182,6 +182,7 @@ async fn main() -> anyhow::Result<()> {
         Some(kube.clone()),
     );
     sloppod_base::kube_access::watch_levels(&kube_access, &kube);
+    sloppod_base::kube_access::watch_aggregated(&kube_access, &kube);
     sloppod_base::kube_access::watch_namespaces(&kube_access, &kube);
     let mut proposals = proposals::builtin(
         &db,
