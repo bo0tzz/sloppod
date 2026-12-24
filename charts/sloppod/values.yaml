@@ -358,9 +358,8 @@ kube:
   # that's checked anew.
   maxStreamSeconds: 600
   # Where Cilium's Envoy sends a session's API server traffic, as `ip:port`; empty, where the session's connection was
-  # headed (a control-plane node's address after socket LB). Set it where Envoy can't reach those, as with
-  # `bpf.masquerade`: on Talos, KubePrism's `127.0.0.1:7445`, which every node's host network has. Also used by
-  # `namespace`.
+  # headed (a control-plane node's address after socket LB). On Talos, KubePrism's `127.0.0.1:7445` is on every
+  # node's host network, where Envoy runs. Also used by `namespace`.
   upstream: ""
 
 # The `namespace` capability (ADR 13): a session asks for a namespace of its own, `sloppod-s-<session id>`, for

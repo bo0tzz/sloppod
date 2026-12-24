@@ -5,3 +5,9 @@ networking:
   kubeProxyMode: none
 nodes:
   - role: control-plane
+    kubeadmConfigPatches:
+      - |
+        kind: ClusterConfiguration
+        apiServer:
+          extraArgs:
+            tls-min-version: VersionTLS13

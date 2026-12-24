@@ -530,12 +530,7 @@ fn shared_config(namespace: &str, cert: &str, key: &str, authz: &Authz, trusted_
                         "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
                         "common_tls_context": {
                             "validation_context": {"trusted_ca": {"filename": trusted_ca}},
-                            // Envoy before 1.40 stops at TLS 1.2 and offers only X25519 and P-256, which a TLS 1.2
-                            // server with a P-384 certificate (aur.archlinux.org) refuses.
-                            "tls_params": {
-                                "tls_maximum_protocol_version": "TLSv1_3",
-                                "ecdh_curves": ["X25519", "P-256", "P-384"],
-                            },
+                            "tls_params": upstream_tls_params(),
                         },
                         // One context serves every upstream, and its session cache isn't keyed by SNI: a resumed
                         // session can carry another host's certificate, which then fails the SAN check.
@@ -1276,6 +1271,16 @@ fn kube_shared_config(cert: &str, key: &str) -> Value {
     })
 }
 
+/// TLS parameters for every upstream connection Envoy originates. Envoy before 1.40 stops at TLS 1.2 and offers only
+/// X25519 and P-256, which a TLS 1.3-only server (an API server with `--tls-min-version=VersionTLS13`) or a TLS 1.2
+/// server with a P-384 certificate (aur.archlinux.org) refuses.
+fn upstream_tls_params() -> Value {
+    json!({
+        "tls_maximum_protocol_version": "TLSv1_3",
+        "ecdh_curves": ["X25519", "P-256", "P-384"],
+    })
+}
+
 /// A kube listener's upstream, `name`: the API server, with TLS re-originated and checked against `cluster_ca` (PEM),
 /// at `address` or else where each connection was headed.
 fn kube_upstream(name: &str, cluster_ca: &str, address: Option<std::net::SocketAddr>) -> Value {
@@ -1297,12 +1302,15 @@ fn kube_upstream(name: &str, cluster_ca: &str, address: Option<std::net::SocketA
                     "typed_config": {
                         "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
                         "sni": KUBE_SERVER_NAME,
-                        "common_tls_context": {"validation_context": {
-                            "trusted_ca": {"inline_string": cluster_ca},
-                            "match_typed_subject_alt_names": [
-                                {"san_type": "DNS", "matcher": {"exact": KUBE_SERVER_NAME}},
-                            ],
-                        }},
+                        "common_tls_context": {
+                            "validation_context": {
+                                "trusted_ca": {"inline_string": cluster_ca},
+                                "match_typed_subject_alt_names": [
+                                    {"san_type": "DNS", "matcher": {"exact": KUBE_SERVER_NAME}},
+                                ],
+                            },
+                            "tls_params": upstream_tls_params(),
+                        },
                     },
                 },
             }
@@ -2040,6 +2048,10 @@ mod tests {
         assert_eq!(
             tls["common_tls_context"]["validation_context"]["trusted_ca"]["inline_string"],
             "CA"
+        );
+        assert_eq!(
+            tls["common_tls_context"]["tls_params"]["tls_maximum_protocol_version"],
+            "TLSv1_3"
         );
         let rule = kube_rule("s1", "e1");
         assert_eq!(rule["toEntities"], json!(["kube-apiserver"]));
