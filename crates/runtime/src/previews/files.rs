@@ -17,7 +17,6 @@ use uuid::Uuid;
 
 use super::{Login, Previews, escape, page, proxy};
 use crate::shown::{Serve, respond_with};
-use tower::ServiceExt;
 use tower_http::services::ServeDir;
 
 /// Where a shown file's viewer is: `<VIEW><shown id>/<file name>`.
@@ -156,11 +155,15 @@ async fn viewer_asset(previews: &Previews, login: &Login, request: Request) -> R
     parts.uri = uri;
     let served = ServeDir::new(dir.join("assets"))
         .precompressed_gzip()
-        .oneshot(Request::from_parts(parts, body))
+        .try_call(Request::from_parts(parts, body))
         .await;
     let mut response = match served {
         Ok(response) => response.map(Body::new),
-        Err(never) => match never {},
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return no_viewers(login),
+        Err(e) => {
+            tracing::warn!(session = %login.session_id, error = %e, "serving a viewer's asset");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
     };
     secure(response.headers_mut(), login, "private, max-age=86400");
     response
