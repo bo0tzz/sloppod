@@ -382,8 +382,7 @@ pub struct Config {
     pub kube_max_stream_seconds: u32,
 
     /// Where the kube listeners send the API server's traffic, as `ip:port`, instead of where each connection was
-    /// headed. For clusters where Cilium's Envoy can't reach the API server's node addresses, such as with BPF
-    /// masquerading: Talos's KubePrism, `127.0.0.1:7445`, is on every node's host network, where Envoy runs.
+    /// headed, such as Talos's KubePrism, `127.0.0.1:7445`, on every node's host network, where Envoy runs.
     #[arg(long, env = "SLOPPOD_KUBE_UPSTREAM")]
     pub kube_upstream: Option<std::net::SocketAddr>,
 

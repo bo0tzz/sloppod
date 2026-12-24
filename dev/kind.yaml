@@ -5,3 +5,11 @@ networking:
   kubeProxyMode: none
 nodes:
   - role: control-plane
+    kubeadmConfigPatchesJSON6902:
+      - group: kubeadm.k8s.io
+        version: v1beta4
+        kind: ClusterConfiguration
+        patch: |
+          - op: add
+            path: /apiServer/extraArgs/-
+            value: {name: tls-min-version, value: VersionTLS13}
