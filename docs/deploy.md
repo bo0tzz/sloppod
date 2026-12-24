@@ -681,6 +681,7 @@ kube:
   maxStreamSeconds: 600            # the longest an exec, attach, port-forward, proxy, watch or followed log stays open (at least 1)
   upstream: ""                     # where Envoy sends API server traffic, as ip:port; empty: where it was headed
   levels: []                       # empty: the chart's read, write and admin
+  extraRules: {read: [], write: [], admin: []}   # rules added to the chart's levels, e.g. for CRDs
 ```
 
 A grant names a level and a scope: `read` on `app-staging` for 2 hours, say.
@@ -688,8 +689,26 @@ A session asks for one with `request_grant`, or its owner grants one from its gr
 Each level is a ClusterRole.
 The chart ships three of its own, `<release>-kube-read`, `-write` and `-admin`, with `view`'s, `edit`'s and `admin`'s rules for Kubernetes' built-in API groups written out.
 `read` leaves out Secrets, `exec` and proxying.
-To grant rights to CRDs (Flux's, say), list levels of your own, each a name and a ClusterRole you provision.
-A list that isn't empty replaces the chart's levels, and the chart no longer makes their ClusterRoles:
+To grant rights to CRDs (Flux's, CNPG's, say), add rules to the chart's levels with `kube.extraRules`.
+`read`'s go into all three levels, `write`'s into `write` and `admin`, and `admin`'s into `admin`:
+
+```yaml
+kube:
+  extraRules:
+    read:
+      - apiGroups: [helm.toolkit.fluxcd.io, kustomize.toolkit.fluxcd.io, source.toolkit.fluxcd.io, postgresql.cnpg.io]
+        resources: ["*"]
+        verbs: [get, list, watch]
+    write:
+      - apiGroups: [helm.toolkit.fluxcd.io, kustomize.toolkit.fluxcd.io]
+        resources: [helmreleases, kustomizations]
+        verbs: [create, delete, patch, update]
+```
+
+They're written into the chart's ClusterRoles, so changing them suspends the live grants of the levels they change, as any edit to a level does (below).
+A wildcard in `resources` covers whatever the group gains later, so name resources where a new one could matter, such as in a group that holds credentials.
+Or list levels of your own, each a name and a ClusterRole you provision.
+A list that isn't empty replaces the chart's levels, and the chart no longer makes their ClusterRoles, nor takes `kube.extraRules`:
 
 ```yaml
 kube:
