@@ -1,6 +1,7 @@
 import { sloppodTool, type ToolItem, type TranscriptItem } from './acp/transcript.svelte.ts';
 import type { Publication, Shown, ShownFile, ShownPort } from './api.ts';
 import { resultId } from './highlights.ts';
+import { viewerFor, viewerPath } from './viewers.ts';
 
 /** The raster images that show inline in the chat; any other kind is a card with a download (ADR 34). */
 export const INLINE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
@@ -56,9 +57,12 @@ export type PaneTarget = { kind: 'port'; port: ShownPort } | { kind: 'file'; fil
 export const paneTitle = (target: PaneTarget) =>
   target.kind === 'port' ? (target.port.title ?? `Port ${target.port.port}`) : (target.file.title ?? target.file.name);
 
-/** What to mint a one-time login for, as the API takes it, for what the pane shows. */
-export const paneLogin = (target: PaneTarget) =>
-  target.kind === 'port' ? { port: target.port.port } : { files: true as const, path: filesPath(target.file) };
+/** What to mint a one-time login for, as the API takes it, for what the pane shows: a file a viewer takes, in its viewer. */
+export function paneLogin(target: PaneTarget, dark = false) {
+  if (target.kind === 'port') return { port: target.port.port };
+  const path = viewerFor(target.file) ? viewerPath(target.file, dark) : filesPath(target.file);
+  return { files: true as const, path };
+}
 
 /** A publication's link as it's shared: absolute, on this origin when the runtime gave only a path. */
 export const publicLink = (publication: Publication) => new URL(publication.url, window.location.origin).href;

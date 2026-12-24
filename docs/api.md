@@ -2109,10 +2109,17 @@ It also serves the owner the files of the session's publications' snapshots unde
 Raster images, SVG, HTML, CSS, PDF and JSON go with their own type, other text as `text/plain; charset=utf-8`, anything else as `application/octet-stream` with `attachment`; all with the preview `Content-Security-Policy`, `nosniff`, `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
 Reads are the same live-but-cached reads as above, so a parked session's files still open there from their copies (with `sloppod-copy-read-at`); a retracted file is `410`.
 Only `GET` and `HEAD`.
+It also serves a shown file's viewer (ADR 34, 2026-12-24), for a file one of the UI's viewers takes (`ui/src/lib/viewers.ts`: STL, OBJ and 3MF in a 3D viewer), at `/_sloppod/view/<shown id>/<file name>[?theme=dark|light]`.
+The name must be the file's own, as for the file itself.
+The page is the same for every file, `text/html; charset=utf-8` with the preview policy, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`, and reads nothing from the pod: its script fetches the file from beside it, `/<shown id>/<file name>`, and refuses one over its viewer's size cap (50 MB, counted as it reads) with a message.
+Its scripts are at `/_sloppod/viewers/assets/<asset>`, from the viewers' build (`SLOPPOD_VIEWERS_DIR`, `/usr/share/sloppod/viewers` in the image), with `Cache-Control: private, max-age=86400`; anything else under either prefix is `404`.
 
 The UI draws each completed `show_user` call whose result names a record it has loaded as a card in place of the call, out of any fold, fetching the records again when a `show_user` or `retract_shown` call completes.
 A raster image shows inline from the first route and has a download; any other file is a card with its name (or `title`), size and type, and a download; a port is a card with its title or number.
 With previews on (`/me`'s `previews`) and the session not archived, a port, a file the files host shows that isn't a raster image (its Open; `pane`) and a raster image (clicking it, full size) open in the pane beside the chat; without previews, a raster image opens full size in a dialog and a port says it opens only with previews.
+With previews on, a file a viewer takes also shows in its viewer inline in the card, an iframe of the viewer page on the files host with `sandbox="allow-scripts allow-same-origin"` and its own login, in the UI's theme; it's framed only while the card is on screen or within 200 px of it, and dropped (with its WebGL context, which browsers cap at about 16) when it scrolls away, logging in again when it comes back.
+Inline, the viewer leaves the wheel and vertical swipes to the chat's scrolling (it zooms only in the pane), and a retracted file's viewer page is `410`, as the file is.
+Its Open opens the pane on the viewer page rather than the file; without previews it's a plain card.
 The session header lists the ports shown and not retracted, to open again.
 While the session is parked, stopped or disconnected, or the file is `gone`, the card says "as of <time>" (`read_at`).
 The card learns of `gone` only when the records are next fetched (a file loading in the pane, a `show_user` or `retract_shown` call): an image shown inline, or full size in the dialog, doesn't fetch them.
@@ -2454,7 +2461,7 @@ The agent reaches them through its supervisor, which serves them on localhost an
   - `copy_to_clipboard {text, label?}` (see Text to copy, above) shows text in the chat as a card with a Copy button; not for sub-sessions or reviewers.
     It returns at once, naming the card's id, and keeps nothing.
     `retract_clipboard {id, reason}` takes a card back.
-  - `show_user {path, title?}` or `show_user {port, title?}` (see Shown files, above) shows a file from the workspace in the chat, inline for a raster image, in the pane beside the chat for other kinds, and as a download for any kind, or a port it serves, in the pane; offered to work sessions and sub-sessions, not reviewers.
+  - `show_user {path, title?}` or `show_user {port, title?}` (see Shown files, above) shows a file from the workspace in the chat, inline for a raster image, inline in a 3D viewer for an STL, OBJ or 3MF with previews on, in the pane beside the chat for other kinds, and as a download for any kind, or a port it serves, in the pane; offered to work sessions and sub-sessions, not reviewers.
     It reads the file at once, refusing what isn't a file in the workspace, or checks that something listens on the port (refusing a port when previews are off), and answers `Shown (shown <id>)`.
     `retract_shown {id, reason}` takes one back.
   - `request_secret {sealer, repo?, path, template, fields}` (see Secrets, above) asks the user for a secret through a form of its own that seals it in their browser; the sealed file arrives in the checkout later, with a notice.

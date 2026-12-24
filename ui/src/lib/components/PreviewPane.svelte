@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Icon, IconButton, LoadingSpinner, Text } from '@immich/ui';
+  import { Icon, IconButton, LoadingSpinner, Text, Theme, themeManager } from '@immich/ui';
   import { mdiClose, mdiDownload, mdiOpenInNew, mdiReload } from '@mdi/js';
   import { api } from '#lib/api.ts';
   import { clockTime } from '#lib/format.ts';
@@ -59,7 +59,7 @@
   const framed = $derived(!pdf || pdfInFrame);
 
   async function login(): Promise<string> {
-    const { url } = await api.mintPreview(sessionId, paneLogin(target));
+    const { url } = await api.mintPreview(sessionId, paneLogin(target, themeManager.value === Theme.Dark));
     return url;
   }
 

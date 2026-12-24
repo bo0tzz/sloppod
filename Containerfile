@@ -58,6 +58,7 @@ ENTRYPOINT ["sloppod"]
 
 FROM runtime-headless AS runtime
 COPY --from=ui /ui/build /usr/share/sloppod/ui
+COPY --from=ui /ui/build-viewers /usr/share/sloppod/viewers
 
 FROM debian:trixie-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747 AS memini
 ARG MEMINI_VERSION=v0.7.47

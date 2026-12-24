@@ -1,6 +1,7 @@
 # No trailing slash: a symlink to a shared node_modules is ignored too.
 node_modules
 build/
+build-viewers/
 .svelte-kit/
 test-results/
 playwright-report/

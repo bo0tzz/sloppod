@@ -2166,6 +2166,15 @@ function onePagePdf() {
   return Buffer.from(pdf);
 }
 
+/** An ASCII STL of a cube `size` on a side, its twelve triangles, for the 3D viewer. */
+function cubeStl(size) {
+  const s = size;
+  const v = [[0, 0, 0], [s, 0, 0], [s, s, 0], [0, s, 0], [0, 0, s], [s, 0, s], [s, s, s], [0, s, s]];
+  const faces = [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+  const facets = faces.map((f) => `facet normal 0 0 0\n outer loop\n${f.map((i) => `  vertex ${v[i].join(' ')}\n`).join('')} endloop\nendfacet\n`);
+  return Buffer.from(`solid cube\n${facets.join('')}endsolid cube\n`);
+}
+
 /** What the mock's shown files hold, by extension: a page whose script says whether it reached the UI, an SVG, or text. */
 function shownContent(name) {
   if (name.endsWith('.png')) return { type: 'image/png', bytes: SHOWN_PNG };
@@ -2180,6 +2189,7 @@ catch (e) { document.getElementById('parent').textContent = 'blocked'; }</script
     return { type: 'image/svg+xml', bytes: Buffer.from(svg) };
   }
   if (name.endsWith('.pdf')) return { type: 'application/pdf', bytes: onePagePdf() };
+  if (name.endsWith('.stl')) return { type: 'application/octet-stream', bytes: cubeStl(20) };
   return { type: 'application/octet-stream', bytes: Buffer.from(`The contents of ${name}\n`) };
 }
 

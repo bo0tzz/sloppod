@@ -436,6 +436,8 @@ pub struct Shared {
     shown: crate::shown::Shown,
     /// Where publications' snapshots are, which the files host serves to their owners to review.
     blobs: std::sync::Arc<dyn sloppod_contracts::blob::BlobStore>,
+    /// The viewers' build, which the files host serves (`files::VIEW`); none in tests that don't need it.
+    viewers: Option<std::path::PathBuf>,
     pool: proxy::Pool,
     /// How often a login that opened a WebSocket is checked again.
     recheck: Duration,
@@ -457,6 +459,7 @@ impl Previews {
             pods,
             shown,
             blobs,
+            viewers: None,
             pool: proxy::Pool::default(),
             recheck: RECHECK,
             touched: Mutex::default(),
@@ -467,6 +470,12 @@ impl Previews {
         let shared = Arc::new(shared);
         proxy::Pool::sweep(Arc::downgrade(&shared));
         Self(shared)
+    }
+
+    pub fn with_viewers(self, dir: std::path::PathBuf) -> Self {
+        let mut shared = Arc::try_unwrap(self.0).ok().expect("not shared yet");
+        shared.viewers = Some(dir);
+        Self::of(shared)
     }
 
     /// Checks logins that opened WebSockets this often rather than every 30 seconds.
@@ -536,7 +545,7 @@ async fn serve(State(previews): State<Previews>, request: Request) -> Response {
     if path == WAKE {
         return wake(&previews, &host, &named, request).await;
     }
-    if path.starts_with(OURS) {
+    if path.starts_with(OURS) && !(named.target == Target::Files && files::is_viewer(path)) {
         return (StatusCode::NOT_FOUND, "sloppod: no such page").into_response();
     }
     let (login, session) = match login(&previews.0.db, request.headers(), &host, &named).await {

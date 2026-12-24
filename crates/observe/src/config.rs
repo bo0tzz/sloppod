@@ -452,6 +452,15 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_UI_DIR", default_value = "/usr/share/sloppod/ui")]
     pub ui_dir: PathBuf,
 
+    /// The viewers' build (`ui/vite.viewers.config.ts`), which the files host serves to render shown files of their kind
+    /// (ADR 34, 2026-12-24).
+    #[arg(
+        long,
+        env = "SLOPPOD_VIEWERS_DIR",
+        default_value = "/usr/share/sloppod/viewers"
+    )]
+    pub viewers_dir: PathBuf,
+
     #[command(flatten)]
     pub otlp: Otlp,
 

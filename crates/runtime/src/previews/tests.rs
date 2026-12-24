@@ -170,6 +170,17 @@ struct Setup {
     session: Uuid,
 }
 
+/// A stand-in for the viewers' build: its page and one script.
+fn viewers() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("sloppod-viewers-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("index.html"), VIEWER_PAGE).unwrap();
+    std::fs::write(dir.join("assets/index-abc.js"), "run()").unwrap();
+    dir
+}
+
+const VIEWER_PAGE: &str = "<script type=module src=/_sloppod/viewers/assets/index-abc.js></script>";
+
 async fn setup(pool: PgPool) -> Setup {
     let turn = AT_ONCE.acquire().await.unwrap();
     let session = sloppod_db::test_util::session(&pool, "dev").await;
@@ -189,6 +200,7 @@ async fn setup(pool: PgPool) -> Setup {
         shown.clone(),
         blobs.clone(),
     )
+    .with_viewers(viewers())
     .rechecking(Duration::from_millis(100));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1248,4 +1260,102 @@ async fn the_files_host_serves_a_snapshot_for_review(pool: PgPool) {
             "{path}"
         );
     }
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn the_files_host_serves_a_shown_file_s_viewer_and_the_viewers_scripts(pool: PgPool) {
+    let s = setup(pool).await;
+    let id = s.show("out/part.stl", b"solid part\nendsolid part\n").await;
+    let host = files_host(DOMAIN, s.session);
+    let cookie = s.login(&host).await;
+
+    let reads = s.files.reads.load(Ordering::SeqCst);
+    let page = s
+        .get(
+            &host,
+            &format!("/_sloppod/view/{id}/part.stl?theme=dark"),
+            &cookie,
+        )
+        .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(
+        page.headers()[header::CONTENT_TYPE],
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(page.headers()[header::REFERRER_POLICY], "no-referrer");
+    let policy = page.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        policy.contains(&format!("frame-ancestors {UI}")),
+        "{policy}"
+    );
+    assert_eq!(page.text().await.unwrap(), VIEWER_PAGE);
+    // The page reads the file itself: serving it reads nothing.
+    assert_eq!(s.files.reads.load(Ordering::SeqCst), reads);
+
+    let script = s
+        .get(&host, "/_sloppod/viewers/assets/index-abc.js", &cookie)
+        .await;
+    assert_eq!(script.status(), StatusCode::OK);
+    assert!(
+        script.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .contains("javascript")
+    );
+    assert!(
+        script
+            .headers()
+            .contains_key(header::CONTENT_SECURITY_POLICY)
+    );
+    assert_eq!(script.text().await.unwrap(), "run()");
+
+    // Only the record's own name, a real shown id, and the build's own files.
+    for path in [
+        format!("/_sloppod/view/{id}/other.stl"),
+        format!("/_sloppod/view/{}/part.stl", Uuid::new_v4()),
+        "/_sloppod/viewers/assets/../../index.html".to_owned(),
+        "/_sloppod/viewers/assets/%2e%2e/index.html".to_owned(),
+        "/_sloppod/viewers/assets/missing.js".to_owned(),
+    ] {
+        assert_eq!(
+            s.get(&host, &path, &cookie).await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    // Not without the files host's login, and not on a port's host.
+    let port_cookie = s.login(&s.host(5173)).await;
+    let refused = s
+        .get(
+            &host,
+            &format!("/_sloppod/view/{id}/part.stl"),
+            &port_cookie,
+        )
+        .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let on_port = s
+        .get(
+            &s.host(5173),
+            &format!("/_sloppod/view/{id}/part.stl"),
+            &port_cookie,
+        )
+        .await;
+    assert_eq!(on_port.status(), StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_retracted_file_s_viewer_answers_410(pool: PgPool) {
+    let s = setup(pool).await;
+    let id = s.show("part.stl", b"solid part\nendsolid part\n").await;
+    let host = files_host(DOMAIN, s.session);
+    let cookie = s.login(&host).await;
+    s.shown.retract(s.session, id, "wrong part").await.unwrap();
+    let gone = s
+        .get(&host, &format!("/_sloppod/view/{id}/part.stl"), &cookie)
+        .await;
+    assert_eq!(gone.status(), StatusCode::GONE);
+    assert!(gone.text().await.unwrap().contains("wrong part"));
 }

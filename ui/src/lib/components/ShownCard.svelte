@@ -8,14 +8,18 @@
   import { Copier, publishCopy, startCopy, type CopyState } from '#lib/copy.svelte.ts';
   import { openHandlers } from '#lib/handlers.svelte.ts';
   import { accepts, handlerUrl } from '#lib/open-handlers.ts';
+  import { viewerFor } from '#lib/viewers.ts';
   import Dialog from './Dialog.svelte';
   import PublishModal from './PublishModal.svelte';
   import PublishedLink from './PublishedLink.svelte';
+  import ViewerFrame from './ViewerFrame.svelte';
 
   /**
    * A file or port the agent showed with `show_user` (ADR 34). A raster image shows inline, from the runtime's route
    * for it, and opens full size on click; any other file is a card with its name, size and type. Both can be
-   * downloaded, and with previews on (`onOpen`), open in the pane beside the chat. A port is a card that opens it there.
+   * downloaded, and with previews on (`onOpen`), open in the pane beside the chat. With previews on, a file a viewer takes
+   * (a 3D model, `#lib/viewers.ts`) also shows in it inline, framed from the files host, and the pane shows it in it
+   * too. A port is a card that opens it there.
    * While the session isn't running, or the file is gone from its workspace, what's served of it is the copy kept from the
    * last read, so the card says when that was. A retracted one stays, muted, with the agent's reason, and offers nothing to open.
    * The owner can publish a file at a public link from here, as it is now and for as long as they pick, which copies the
@@ -29,6 +33,8 @@
   const file = $derived(isPort(shown) ? null : shown);
   const retracted = $derived(shown.retracted_at !== undefined);
   const image = $derived(file !== null && INLINE_TYPES.includes(file.content_type));
+  /** A viewer that renders it inline, from the files host: only with previews on. */
+  const viewer = $derived(file !== null && onOpen ? viewerFor(file) : null);
   const label = $derived(shown.title ?? (port ? `Port ${port.port}` : file!.name));
   let open = $state(false);
   /** What the image is as of: it's loaded again when the file is read again or the session goes up or down, and an
@@ -212,7 +218,7 @@
 <div
   class="border-light-200 bg-light-50 flex flex-col gap-2 rounded-2xl border px-4 py-3 text-left {retracted ? 'text-muted' : ''}"
   data-testid="shown-card"
-  data-kind={port ? 'port' : image ? 'image' : 'file'}
+  data-kind={port ? 'port' : image ? 'image' : viewer ? 'viewer' : 'file'}
   data-retracted={retracted ? 'true' : 'false'}
 >
   <div class="text-muted flex items-center gap-2 text-xs">
@@ -264,9 +270,11 @@
       </button>
     {:else if image}
       <p class="text-sm" data-testid="shown-unavailable">It can't be shown now.</p>
+    {:else if viewer}
+      <ViewerFrame file={file} {viewer} {label} {revision} />
     {/if}
     <div class="flex flex-wrap gap-4">
-      {#if onOpen && !image && file.pane}
+      {#if onOpen && !image && (file.pane || viewer)}
         <button
           type="button"
           class="text-primary flex items-center gap-1 text-sm"

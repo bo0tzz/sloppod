@@ -4,7 +4,14 @@
 // Tokens are one-time, as the runtime's are, but there's no login cookie: the iframe on another site wouldn't keep it.
 
 import { randomBytes } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import http from 'node:http';
+import { extname, join, normalize } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+/** The viewers' build (`npm run build`), which the runtime serves on files hosts (ADR 34, 2026-12-24). */
+const VIEWERS = fileURLToPath(new URL('../build-viewers', import.meta.url));
+const ASSET_TYPES = { '.js': 'text/javascript', '.css': 'text/css' };
 
 /** The token minted for each login not yet traded: `{session, target, path, uiOrigin}`. */
 const tokens = new Map();
@@ -50,9 +57,27 @@ export function startPreviewHost(shown) {
         res.writeHead(403, { 'content-type': 'text/html' });
         return res.end('<h1>Open this preview from sloppod</h1>');
       }
-      const back = `/s/${login.session}/${login.target}${login.path}?ui=${encodeURIComponent(login.uiOrigin)}`;
+      const back = `/s/${login.session}/${login.target}${login.path}${login.path.includes('?') ? '&' : '?'}ui=${encodeURIComponent(login.uiOrigin)}`;
       res.writeHead(303, { location: back, 'referrer-policy': 'no-referrer', 'cache-control': 'no-store' });
       return res.end();
+    }
+    // The viewers' scripts, at the root as on a files host: the page names them by absolute path.
+    if (url.pathname.startsWith('/_sloppod/viewers/assets/')) {
+      const path = normalize(url.pathname.slice('/_sloppod/viewers/assets/'.length));
+      if (path.startsWith('..')) {
+        res.writeHead(404);
+        return res.end();
+      }
+      return readFile(join(VIEWERS, 'assets', path)).then(
+        (bytes) => {
+          res.writeHead(200, { 'content-type': ASSET_TYPES[extname(path)] ?? 'application/octet-stream', 'cache-control': 'no-store' });
+          res.end(bytes);
+        },
+        () => {
+          res.writeHead(404);
+          res.end();
+        },
+      );
     }
     const parts = url.pathname.split('/');
     // /s/<session>/<target>/…
@@ -85,6 +110,19 @@ export function startPreviewHost(shown) {
         'content-security-policy': `default-src 'none'; img-src ${assets} data:; style-src ${assets} 'unsafe-inline'; font-src ${assets}; media-src ${assets}; form-action 'none'; base-uri 'none'; frame-ancestors ${uiOrigin}`,
       });
       return res.end(file.bytes);
+    }
+    // A shown file's viewer page: the same page for every file, which reads it from beside it.
+    if (parts[4] === '_sloppod' && parts[5] === 'view') {
+      return readFile(join(VIEWERS, 'index.html')).then(
+        (page) => {
+          res.writeHead(200, { ...headers, 'content-type': 'text/html; charset=utf-8' });
+          res.end(page);
+        },
+        () => {
+          res.writeHead(404, headers);
+          res.end('No viewer here: build the viewers first');
+        },
+      );
     }
     const [, , , , id, name] = parts;
     const file = shown.files.get(id);
