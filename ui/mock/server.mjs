@@ -5294,6 +5294,9 @@ server.on('upgrade', (req, socket, head) => {
 if (!args['no-seed']) await seed();
 /** The stand-in preview origin (`mock/previews.mjs`): another origin, as the preview domain's hosts are. */
 const previewOrigin = await startPreviewHost({ files: shownFiles, bytes: shownBytes, deleted: shownDeleted, snapshots });
+// Playwright's `page.request` keeps idle sockets with no timeout of its own, so a request sent as the server closed one idle
+// for its keep-alive timeout fails with ECONNRESET instead of being retried; with no server timeout, only the client closes them.
+server.keepAliveTimeout = 0;
 server.listen(Number(args.port), () => {
   // The port it got, which `--port 0` leaves to the system: the end-to-end tests read it from this line.
   console.log(`mock sloppod runtime on http://localhost:${server.address().port}${args.static ? ` serving ${args.static}` : ''}`);
