@@ -2111,7 +2111,7 @@ Reads are the same live-but-cached reads as above, so a parked session's files s
 Only `GET` and `HEAD`.
 It also serves a shown file's viewer (ADR 34, 2026-12-24), for a file one of the UI's viewers takes (`ui/src/lib/viewers.ts`: STL, OBJ and 3MF in a 3D viewer), at `/_sloppod/view/<shown id>/<file name>[?theme=dark|light]`.
 The name must be the file's own, as for the file itself.
-The page is the same for every file, `text/html; charset=utf-8` with the preview policy, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`, and reads nothing from the pod: its script fetches the file from beside it, `/<shown id>/<file name>`, and refuses one over its viewer's size cap (50 MB) with a message.
+The page is the same for every file, `text/html; charset=utf-8` with the preview policy, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`, and reads nothing from the pod: its script fetches the file from beside it, `/<shown id>/<file name>`, and refuses one over its viewer's size cap (50 MB, counted as it reads) with a message.
 Its scripts are at `/_sloppod/viewers/assets/<asset>`, from the viewers' build (`SLOPPOD_VIEWERS_DIR`, `/usr/share/sloppod/viewers` in the image), with `Cache-Control: private, max-age=86400`; anything else under either prefix is `404`.
 
 The UI draws each completed `show_user` call whose result names a record it has loaded as a card in place of the call, out of any fold, fetching the records again when a `show_user` or `retract_shown` call completes.

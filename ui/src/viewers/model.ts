@@ -83,8 +83,12 @@ export const show: Show = async (root, bytes, name) => {
 
   const controls = new OrbitControls(camera, renderer.domElement);
   const target = sphere.center.clone();
-  const distance = radius / Math.sin((camera.fov * Math.PI) / 360);
   const home = () => {
+    // Framed to the narrower of the two fields of view, so a wide model fits a portrait pane too.
+    const aspect = root.clientWidth / Math.max(root.clientHeight, 1) || 1;
+    const vertical = (camera.fov * Math.PI) / 180;
+    const horizontal = 2 * Math.atan(Math.tan(vertical / 2) * aspect);
+    const distance = radius / Math.sin(Math.min(vertical, horizontal) / 2);
     camera.position.copy(target).add(new Vector3(1, 0.8, 1.2).normalize().multiplyScalar(distance * 1.1));
     controls.target.copy(target);
     controls.update();
@@ -101,8 +105,9 @@ export const show: Show = async (root, bytes, name) => {
   }).observe(root);
   home();
 
-  const [x, y, z] = [0, 1, 2].map((axis) => model.max[axis] - model.min[axis]);
-  const unit = format === 'obj' ? '' : ' mm';
+  const scale = model.mmPerUnit ?? 1;
+  const [x, y, z] = [0, 1, 2].map((axis) => (model.max[axis] - model.min[axis]) * scale);
+  const unit = model.mmPerUnit === null ? '' : ' mm';
   const triangles = model.triangles.toLocaleString('en');
   return {
     summary: `${size(x)} × ${size(y)} × ${size(z)}${unit} · ${triangles} triangles`,

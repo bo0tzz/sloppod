@@ -2,6 +2,7 @@
 // `/_sloppod/view/<shown id>/<file name>` and reads the file from beside it, `/<shown id>/<file name>`, relative to its
 // own path so it works under the mock's prefix too.
 import { viewerFor, type ViewerId } from '../lib/viewers.ts';
+import { readCapped } from './read.ts';
 
 export type Show = (root: HTMLElement, bytes: ArrayBuffer, name: string) => Promise<{ summary: string; detail: Record<string, string> }>;
 
@@ -38,9 +39,8 @@ async function run() {
   const viewer = viewerFor({ name, content_type: response.headers.get('content-type') ?? '' });
   if (!viewer) return fail('No viewer takes this kind of file.');
   const tooBig = `It's over ${viewer.maxBytes / 1024 / 1024} MB, too large to view here: download it instead.`;
-  if (Number(response.headers.get('content-length') ?? 0) > viewer.maxBytes) return fail(tooBig);
-  const bytes = await response.arrayBuffer();
-  if (bytes.byteLength > viewer.maxBytes) return fail(tooBig);
+  const bytes = await readCapped(response, viewer.maxBytes);
+  if (!bytes) return fail(tooBig);
   const { show } = await VIEWERS[viewer.id]();
   const shown = await show(root, bytes, name);
   const overlay = document.createElement('div');

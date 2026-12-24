@@ -1,6 +1,7 @@
 // Parsing 3D models into plain arrays: in a worker (`model-worker.ts`) for STL and OBJ, on the page for 3MF, whose
 // loader needs `DOMParser`, which workers lack.
 import { BufferGeometry, Color, Mesh, type Object3D } from 'three';
+import { unzipSync } from 'three/addons/libs/fflate.module.js';
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
 import { STLLoader } from 'three/addons/loaders/STLLoader.js';
 
@@ -15,7 +16,14 @@ export type ParsedMesh = {
   color: [number, number, number] | null;
 };
 
-export type ParsedModel = { meshes: ParsedMesh[]; triangles: number; min: [number, number, number]; max: [number, number, number] };
+export type ParsedModel = {
+  meshes: ParsedMesh[];
+  triangles: number;
+  min: [number, number, number];
+  max: [number, number, number];
+  /** How many millimetres one of the file's units is, where its format says. */
+  mmPerUnit: number | null;
+};
 
 export function formatOf(name: string): ModelFormat | null {
   const extension = name.slice(name.lastIndexOf('.') + 1).toLowerCase();
@@ -41,7 +49,7 @@ function flatten(root: Object3D): ParsedMesh[] {
   return meshes;
 }
 
-function summarize(meshes: ParsedMesh[]): ParsedModel {
+function summarize(meshes: ParsedMesh[], mmPerUnit: number | null): ParsedModel {
   const min: [number, number, number] = [Infinity, Infinity, Infinity];
   const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
   let vertices = 0;
@@ -56,28 +64,56 @@ function summarize(meshes: ParsedMesh[]): ParsedModel {
     }
   }
   if (vertices === 0) throw new Error('it has no triangles');
-  return { meshes, triangles: Math.floor(vertices / 3), min, max };
+  return { meshes, triangles: Math.floor(vertices / 3), min, max, mmPerUnit };
 }
 
 export function parseStl(buffer: ArrayBuffer): ParsedModel {
   const geometry = new STLLoader().parse(buffer);
   const colors = geometry.getAttribute('color');
-  return summarize([
-    {
-      positions: new Float32Array(geometry.getAttribute('position').array),
-      colors: colors ? new Float32Array(colors.array) : null,
-      color: null,
-    },
-  ]);
+  const mesh = {
+    positions: new Float32Array(geometry.getAttribute('position').array),
+    colors: colors ? new Float32Array(colors.array) : null,
+    color: null,
+  };
+  return summarize([mesh], 1);
 }
 
 export function parseObj(buffer: ArrayBuffer): ParsedModel {
-  return summarize(flatten(new OBJLoader().parse(new TextDecoder().decode(buffer))));
+  return summarize(flatten(new OBJLoader().parse(new TextDecoder().decode(buffer))), null);
+}
+
+/** What a 3MF may expand to: its loader inflates the whole archive at once, on the page. */
+export const EXPANDED_LIMIT = 256 * 1024 * 1024;
+
+/** 3MF's units (3MF Core Specification, 3.4), in millimetres. */
+const MM_PER_UNIT: Record<string, number> = { micron: 0.001, millimeter: 1, centimeter: 10, inch: 25.4, foot: 304.8, meter: 1000 };
+
+/**
+ * Checks a 3MF before its loader inflates it, from what its archive says each entry expands to (inflating never writes
+ * past that), and reads the unit its model declares, which the loader doesn't apply.
+ */
+export function inspect3mf(buffer: ArrayBuffer, limit = EXPANDED_LIMIT): number {
+  const data = new Uint8Array(buffer);
+  let expanded = 0;
+  unzipSync(data, {
+    filter: (entry) => {
+      expanded += entry.originalSize;
+      return false;
+    },
+  });
+  if (expanded > limit) throw new Error(`it expands to over ${Math.round(limit / 1024 / 1024)} MB`);
+  const parts = unzipSync(data, { filter: (entry) => entry.name.toLowerCase().endsWith('.model') });
+  for (const part of Object.values(parts)) {
+    const unit = /<model\b[^>]*\bunit\s*=\s*["']([a-z]+)["']/i.exec(new TextDecoder().decode(part))?.[1].toLowerCase();
+    if (unit) return MM_PER_UNIT[unit] ?? 1;
+  }
+  return 1;
 }
 
 export async function parse3mf(buffer: ArrayBuffer): Promise<ParsedModel> {
+  const mmPerUnit = inspect3mf(buffer);
   const { ThreeMFLoader } = await import('three/addons/loaders/3MFLoader.js');
-  return summarize(flatten(new ThreeMFLoader().parse(buffer)));
+  return summarize(flatten(new ThreeMFLoader().parse(buffer)), mmPerUnit);
 }
 
 /** The arrays a parsed model holds, to transfer from a worker rather than copy. */
