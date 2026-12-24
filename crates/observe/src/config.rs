@@ -381,6 +381,12 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_KUBE_MAX_STREAM_SECONDS", default_value_t = 600, value_parser = clap::value_parser!(u32).range(1..))]
     pub kube_max_stream_seconds: u32,
 
+    /// Where the kube listeners send the API server's traffic, as `ip:port`, instead of where each connection was
+    /// headed. For clusters where Cilium's Envoy can't reach the API server's node addresses, such as with BPF
+    /// masquerading: Talos's KubePrism, `127.0.0.1:7445`, is on every node's host network, where Envoy runs.
+    #[arg(long, env = "SLOPPOD_KUBE_UPSTREAM")]
+    pub kube_upstream: Option<std::net::SocketAddr>,
+
     /// The ClusterRole the `namespace` capability binds in a session's own namespace (ADR 13, 2026-12-22). Unset, sessions
     /// aren't offered namespaces of their own.
     #[arg(long, env = "SLOPPOD_NAMESPACE_ROLE")]

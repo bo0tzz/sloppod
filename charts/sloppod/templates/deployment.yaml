@@ -253,6 +253,10 @@ spec:
             - name: SLOPPOD_KUBE_MAX_STREAM_SECONDS
               value: {{ .Values.kube.maxStreamSeconds | quote }}
             {{- end }}
+            {{- with .Values.kube.upstream }}
+            - name: SLOPPOD_KUBE_UPSTREAM
+              value: {{ . | quote }}
+            {{- end }}
             {{- if .Values.namespace.enabled }}
             {{- $q := .Values.namespace.quota }}
             - name: SLOPPOD_NAMESPACE_ROLE

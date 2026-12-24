@@ -357,6 +357,11 @@ kube:
   # seconds, at least 1. One opened under a grant revoked since ends by then; kubectl opens a watch again by itself, and
   # that's checked anew.
   maxStreamSeconds: 600
+  # Where Cilium's Envoy sends a session's API server traffic, as `ip:port`; empty, where the session's connection was
+  # headed (a control-plane node's address after socket LB). Set it where Envoy can't reach those, as with
+  # `bpf.masquerade`: on Talos, KubePrism's `127.0.0.1:7445`, which every node's host network has. Also used by
+  # `namespace`.
+  upstream: ""
 
 # The `namespace` capability (ADR 13): a session asks for a namespace of its own, `sloppod-s-<session id>`, for
 # workloads such as a throwaway Postgres, with a quota its grant carries. Its pods reach only each other and cluster

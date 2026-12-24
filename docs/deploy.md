@@ -679,6 +679,7 @@ kube:
   cluster: false                   # whether a grant may be at cluster scope
   maxWriteHours: 8                 # the longest a grant that writes runs before its owner extends it
   maxStreamSeconds: 600            # the longest an exec, attach, port-forward, proxy, watch or followed log stays open (at least 1)
+  upstream: ""                     # where Envoy sends API server traffic, as ip:port; empty: where it was headed
   levels: []                       # empty: the chart's read, write and admin
 ```
 
@@ -717,6 +718,11 @@ A ValidatingAdmissionPolicy (Kubernetes 1.30 or later) limits the bindings the r
 That keeps it to the list even if it's compromised.
 
 While a session holds a live grant, Cilium redirects its connections to the API server (`kube-apiserver`, ports 443 and 6443) to its kube listener, and the authorizer allows a request only when one of its grants covers it, putting a short-lived token for its ServiceAccount in place of the placeholder its kubeconfig holds.
+The listener's Envoy, Cilium's, connects on to where the session's connection was headed: after socket LB, a control-plane node's address on 6443.
+Where it can't reach those, every request through the listener gets Envoy's `503` (`upstream connect error ... remote connection failure`, and `cx_connect_fail` for each endpoint in `cilium-dbg envoy admin clusters`).
+One Talos cluster with BPF masquerading (`bpf.masquerade`) and legacy host routing showed this: Envoy's connections to every node's 6443 failed, its own node's too, while the node's host network reached them all.
+Then set `kube.upstream` to an address Envoy reaches from the node's host network, where it runs, such as Talos's KubePrism, `127.0.0.1:7445`, on every node.
+The upstream still checks the API server's certificate against the cluster's CA and the name `kubernetes.default.svc`.
 Revoking a grant, or its expiry, refuses the session's new requests under it at once, and cuts its access in order: the policy stops redirecting to the API server, the listener is deleted two seconds later, then the stale bindings go, and the policy redirects again to a new listener for the grants left.
 Access through those grants pauses for the cut, and the authorizer refuses all of the session's requests meanwhile.
 The listener written for the grants left has a name of its own (`sloppod-kube-<session>-<epoch>`, the epoch moving on with each cut).
