@@ -149,7 +149,8 @@ rules:
 {{- $runtime := include "sloppod.serviceAccountName" . }}
 {{- $wide := or .Values.kube.namespaceSelector .Values.kube.cluster .Values.namespace.enabled }}
 # The runtime reads the levels' rules, to judge what a grant allows and to suspend grants whose level changed, and binds
-# them, and only them, to sessions' ServiceAccounts (ADR 2). It never impersonates.
+# them, and only them, to sessions' ServiceAccounts (ADR 2). It reads the APIServices to judge whether a level's rule on
+# every resource of a group writes. It never impersonates.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -161,6 +162,9 @@ rules:
     resources: [clusterroles]
     resourceNames: {{ $roles | toJson }}
     verbs: [get, list, watch, bind]
+  - apiGroups: [apiregistration.k8s.io]
+    resources: [apiservices]
+    verbs: [list, watch]
   {{- if .Values.kube.namespaceSelector }}
   - apiGroups: [""]
     resources: [namespaces]
