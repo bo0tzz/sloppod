@@ -2118,6 +2118,7 @@ The UI draws each completed `show_user` call whose result names a record it has 
 A raster image shows inline from the first route and has a download; any other file is a card with its name (or `title`), size and type, and a download; a port is a card with its title or number.
 With previews on (`/me`'s `previews`) and the session not archived, a port, a file the files host shows that isn't a raster image (its Open; `pane`) and a raster image (clicking it, full size) open in the pane beside the chat; without previews, a raster image opens full size in a dialog and a port says it opens only with previews.
 With previews on, a file a viewer takes also shows in its viewer inline in the card, an iframe of the viewer page on the files host with `sandbox="allow-scripts allow-same-origin"` and its own login, in the UI's theme; it's framed only while the card is on screen or within 200 px of it, and dropped (with its WebGL context, which browsers cap at about 16) when it scrolls away, logging in again when it comes back.
+Inline, the viewer leaves the wheel and vertical swipes to the chat's scrolling (it zooms only in the pane), and a retracted file's viewer page is `410`, as the file is.
 Its Open opens the pane on the viewer page rather than the file; without previews it's a plain card.
 The session header lists the ports shown and not retracted, to open again.
 While the session is parked, stopped or disconnected, or the file is `gone`, the card says "as of <time>" (`read_at`).
