@@ -1,7 +1,7 @@
 /** "Open in …" handlers (ADR 34, 2026-12-23): which apps a shown file opens in, and the URL that opens it there. */
 
 /** What a handler takes and a file is, as far as matching them goes. */
-type Accepting = { accepts: string[] };
+type Accepting = { accepts: readonly string[] };
 type Named = { name: string; content_type: string };
 
 /** Whether a handler takes a file: by its extension, or by its media type (`image/*` for any image). */

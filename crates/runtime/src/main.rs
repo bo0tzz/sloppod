@@ -843,6 +843,7 @@ async fn main() -> anyhow::Result<()> {
                 shown::Shown::of(&state),
                 state.blobs.clone(),
             )
+            .with_viewers(config.viewers_dir.clone())
             .router();
             let listener = tokio::net::TcpListener::bind(config.previews_listen).await?;
             tracing::info!(listen = %config.previews_listen, %domain, "serving previews");

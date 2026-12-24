@@ -1,0 +1,58 @@
+:root {
+  color-scheme: light;
+  --bg: #fafafa;
+  --fg: #1f2937;
+  --muted: #6b7280;
+  --grid: #d1d5db;
+  --grid-center: #9ca3af;
+  font: 13px/1.4 system-ui, sans-serif;
+}
+:root.dark {
+  color-scheme: dark;
+  --bg: #171717;
+  --fg: #e5e7eb;
+  --muted: #9ca3af;
+  --grid: #374151;
+  --grid-center: #4b5563;
+}
+html,
+body {
+  height: 100%;
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  overflow: hidden;
+}
+#viewer {
+  position: absolute;
+  inset: 0;
+}
+#viewer canvas {
+  display: block;
+  touch-action: none;
+}
+#message {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  padding: 1rem;
+  text-align: center;
+  color: var(--muted);
+}
+body[data-state='ready'] #message {
+  display: none;
+}
+.overlay {
+  position: absolute;
+  left: 0.5rem;
+  bottom: 0.5rem;
+  padding: 0.15rem 0.4rem;
+  border-radius: 0.3rem;
+  background: color-mix(in srgb, var(--bg) 80%, transparent);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}

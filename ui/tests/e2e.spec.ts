@@ -4318,6 +4318,37 @@ test('without previews a shown image opens full size in a dialog, and a port say
   });
 });
 
+test('a shown STL renders inline in its 3D viewer, framed from the files host, and in the pane', async ({ page }) => {
+  await page.setViewportSize({ width: 1800, height: 900 });
+  await createSession(page, 'Show: out/cube.stl');
+  const card = page.getByTestId('shown-card');
+  await expect(card).toHaveAttribute('data-kind', 'viewer');
+  await expect(card.getByTestId('shown-viewer')).toHaveAttribute('data-viewer', 'model');
+  const frame = card.getByTestId('shown-viewer-frame');
+  // On the files host, another origin than the UI's.
+  await expect(frame).toHaveAttribute('src', /^http:\/\/127\.0\.0\.1:\d+\/_sloppod\/auth\?token=/);
+  const viewer = card.frameLocator('[data-testid="shown-viewer-frame"]');
+  await expect(viewer.locator('body')).toHaveAttribute('data-state', 'ready');
+  await expect(viewer.locator('body')).toHaveAttribute('data-triangles', '12');
+  await expect(viewer.getByTestId('viewer-summary')).toHaveText('20 × 20 × 20 mm · 12 triangles');
+  await expect(viewer.locator('canvas')).toBeVisible();
+  await expect(card.getByTestId('shown-download')).toBeVisible();
+
+  await card.getByTestId('shown-open').click();
+  await expect(paneFrame(page).locator('body')).toHaveAttribute('data-state', 'ready');
+  await expect(paneFrame(page).getByTestId('viewer-summary')).toHaveText('20 × 20 × 20 mm · 12 triangles');
+});
+
+test('without previews a shown STL is a plain card', async ({ page }) => {
+  await previewsOff(page, async () => {
+    await createSession(page, 'Show: out/cube.stl');
+    const card = page.getByTestId('shown-card');
+    await expect(card).toHaveAttribute('data-kind', 'file');
+    await expect(card.getByTestId('shown-viewer')).toHaveCount(0);
+    await expect(card.getByTestId('shown-download')).toBeVisible();
+  });
+});
+
 test('a shown port opens in a sandboxed pane beside the chat', async ({ page }) => {
   await page.setViewportSize({ width: 1800, height: 900 });
   const id = await createSession(page, 'Show: :5173 Dev server');

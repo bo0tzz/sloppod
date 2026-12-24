@@ -806,7 +806,7 @@ fn copy_to_clipboard_tool() -> Value {
 fn show_user_tool() -> Value {
     json!({
         "name": SHOW_USER,
-        "description": "Show the user a file from your workspace (a screenshot, a chart, a page you built) or a port you serve, as a card in the chat; a PNG, JPEG, GIF or WebP image shows inline, the rest open beside the chat. A file is read now (a missing one is refused) and again whenever they open it while this session runs; a copy up to 25 MB stays for when the session is parked. Only that one file is served, so make an HTML page self-contained, or serve a site on a port. Showing it again updates its record. Nothing waits on it; `retract_shown` takes it back.",
+        "description": "Show the user a file from your workspace (a screenshot, a chart, a page you built) or a port you serve, as a card in the chat; a PNG, JPEG, GIF or WebP image shows inline, an STL, OBJ or 3MF model inline in a 3D viewer, the rest open beside the chat. A file is read now (a missing one is refused) and again whenever they open it while this session runs; a copy up to 25 MB stays for when the session is parked. Only that one file is served, so make an HTML page self-contained, or serve a site on a port. Showing it again updates its record. Nothing waits on it; `retract_shown` takes it back.",
         "inputSchema": {
             "type": "object",
             "properties": {
