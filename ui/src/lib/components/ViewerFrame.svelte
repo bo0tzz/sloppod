@@ -27,7 +27,7 @@
     const mine = ++asked;
     error = null;
     try {
-      const path = viewerPath(file, themeManager.value === Theme.Dark);
+      const path = viewerPath(file, themeManager.value === Theme.Dark, true);
       const { url } = await api.mintPreview(file.session_id, { files: true, path });
       if (mine === asked) src = url;
     } catch (e) {

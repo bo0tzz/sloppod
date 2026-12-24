@@ -28,6 +28,7 @@ test("a viewer's page is on the files host beside its file, its name encoded, in
   const file = { id: '0b5d7f1e-3c2a-4e8f-9a6b-1d2c3e4f5a6b', name: 'my part #2.stl' };
   assert.equal(viewerPath(file, true), `/_sloppod/view/${file.id}/my%20part%20%232.stl?theme=dark`);
   assert.equal(viewerPath(file, false), `/_sloppod/view/${file.id}/my%20part%20%232.stl?theme=light`);
+  assert.equal(viewerPath(file, false, true), `/_sloppod/view/${file.id}/my%20part%20%232.stl?theme=light&inline`);
 });
 
 test("a model's format is its extension", () => {

@@ -1345,3 +1345,17 @@ async fn the_files_host_serves_a_shown_file_s_viewer_and_the_viewers_scripts(poo
         .await;
     assert_eq!(on_port.status(), StatusCode::NOT_FOUND);
 }
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_retracted_file_s_viewer_answers_410(pool: PgPool) {
+    let s = setup(pool).await;
+    let id = s.show("part.stl", b"solid part\nendsolid part\n").await;
+    let host = files_host(DOMAIN, s.session);
+    let cookie = s.login(&host).await;
+    s.shown.retract(s.session, id, "wrong part").await.unwrap();
+    let gone = s
+        .get(&host, &format!("/_sloppod/view/{id}/part.stl"), &cookie)
+        .await;
+    assert_eq!(gone.status(), StatusCode::GONE);
+    assert!(gone.text().await.unwrap().contains("wrong part"));
+}

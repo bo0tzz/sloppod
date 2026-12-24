@@ -74,12 +74,23 @@ pub async fn serve(previews: &Previews, login: &Login, request: Request) -> Resp
     };
     // The name is the record's own, checked before any read: a page's links to files beside it name its shown id, and
     // each would otherwise read the page again.
-    match sloppod_db::shown::get(&previews.0.db, login.session_id, id).await {
-        Ok(Some(record)) if record.path.rsplit('/').next() == Some(name.as_str()) => {}
+    let record = match sloppod_db::shown::get(&previews.0.db, login.session_id, id).await {
+        Ok(Some(record)) if record.path.rsplit('/').next() == Some(name.as_str()) => record,
         Ok(_) => return not_here(login),
         Err(e) => return super::failed(e),
-    }
+    };
     if view.is_some() {
+        if record.retracted_at.is_some() {
+            let reason = record.retraction_reason.as_deref().unwrap_or_default();
+            let body = format!("<p>the agent took it back: {}</p>", escape(reason));
+            return page(
+                login,
+                StatusCode::GONE,
+                "The agent took this file back",
+                &body,
+                false,
+            );
+        }
         return viewer_page(previews, login, request).await;
     }
     let shown = &previews.0.shown;

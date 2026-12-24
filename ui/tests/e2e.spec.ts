@@ -4339,6 +4339,26 @@ test('a shown STL renders inline in its 3D viewer, framed from the files host, a
   await expect(paneFrame(page).getByTestId('viewer-summary')).toHaveText('20 × 20 × 20 mm · 12 triangles');
 });
 
+test('the wheel over an inline model scrolls the chat', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 500 });
+  await createSession(page, 'Show: out/cube.stl');
+  const card = page.getByTestId('shown-card');
+  const viewer = card.frameLocator('[data-testid="shown-viewer-frame"]');
+  await expect(viewer.locator('body')).toHaveAttribute('data-state', 'ready');
+  const scroller = page.getByTestId('transcript-scroller');
+  const scrollTop = () => scroller.evaluate((element) => element.scrollTop);
+  await scroller.evaluate((element) => (element.scrollTop = element.scrollHeight));
+  const bottom = await scrollTop();
+  expect(bottom).toBeGreaterThan(0);
+  await card.getByTestId('shown-viewer-frame').hover();
+  await expect
+    .poll(async () => {
+      await page.mouse.wheel(0, -200);
+      return scrollTop();
+    })
+    .toBeLessThan(bottom);
+});
+
 test('without previews a shown STL is a plain card', async ({ page }) => {
   await previewsOff(page, async () => {
     await createSession(page, 'Show: out/cube.stl');

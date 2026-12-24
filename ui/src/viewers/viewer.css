@@ -29,7 +29,6 @@ body {
 }
 #viewer canvas {
   display: block;
-  touch-action: none;
 }
 #message {
   position: absolute;

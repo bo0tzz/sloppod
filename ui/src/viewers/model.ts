@@ -37,7 +37,7 @@ const css = (name: string) => getComputedStyle(document.documentElement).getProp
 
 const size = (value: number) => String(Number(value.toFixed(value >= 100 ? 0 : value >= 10 ? 1 : 2)));
 
-export const show: Show = async (root, bytes, name) => {
+export const show: Show = async (root, bytes, name, inline) => {
   const format = formatOf(name);
   if (!format) throw new Error('not an STL, OBJ or 3MF file');
   const model = format === '3mf' ? await parse3mf(bytes) : await inWorker(format, bytes);
@@ -82,6 +82,10 @@ export const show: Show = async (root, bytes, name) => {
   scene.add(camera);
 
   const controls = new OrbitControls(camera, renderer.domElement);
+  if (inline) {
+    controls.enableZoom = false;
+    renderer.domElement.style.touchAction = 'pan-y';
+  }
   const target = sphere.center.clone();
   const home = () => {
     // Framed to the narrower of the two fields of view, so a wide model fits a portrait pane too.

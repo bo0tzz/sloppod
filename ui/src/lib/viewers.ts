@@ -24,6 +24,9 @@ type File = { name: string; content_type: string };
 export const viewerFor = (file: File): Viewer | null =>
   VIEWERS.find((viewer) => accepts(viewer, file)) ?? null;
 
-/** Where a shown file's viewer page is on its session's files host, in the UI's theme. */
-export const viewerPath = (file: { id: string; name: string }, dark: boolean) =>
-  `/_sloppod/view/${file.id}/${encodeURIComponent(file.name)}?theme=${dark ? 'dark' : 'light'}`;
+/**
+ * Where a shown file's viewer page is on its session's files host, in the UI's theme. Inline, in a card, it leaves the
+ * wheel and vertical swipes to the chat's scrolling.
+ */
+export const viewerPath = (file: { id: string; name: string }, dark: boolean, inline = false) =>
+  `/_sloppod/view/${file.id}/${encodeURIComponent(file.name)}?theme=${dark ? 'dark' : 'light'}${inline ? '&inline' : ''}`;

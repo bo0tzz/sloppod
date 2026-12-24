@@ -4,7 +4,7 @@
 import { viewerFor, type ViewerId } from '../lib/viewers.ts';
 import { readCapped } from './read.ts';
 
-export type Show = (root: HTMLElement, bytes: ArrayBuffer, name: string) => Promise<{ summary: string; detail: Record<string, string> }>;
+export type Show = (root: HTMLElement, bytes: ArrayBuffer, name: string, inline: boolean) => Promise<{ summary: string; detail: Record<string, string> }>;
 
 const VIEWERS: Record<ViewerId, () => Promise<{ show: Show }>> = {
   model: () => import('./model.ts'),
@@ -42,7 +42,7 @@ async function run() {
   const bytes = await readCapped(response, viewer.maxBytes);
   if (!bytes) return fail(tooBig);
   const { show } = await VIEWERS[viewer.id]();
-  const shown = await show(root, bytes, name);
+  const shown = await show(root, bytes, name, new URLSearchParams(location.search).has('inline'));
   const overlay = document.createElement('div');
   overlay.className = 'overlay';
   overlay.dataset.testid = 'viewer-summary';
