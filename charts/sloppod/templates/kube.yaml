@@ -81,13 +81,25 @@
 {{- include "sloppod.kubeWorkloadWriteRules" . }}
 {{- include "sloppod.kubeReadRules" . }}
 {{- end }}
+{{- define "sloppod.kubeExtraRules" }}
+{{- $extra := first . }}
+{{- range rest . }}
+{{- with get $extra . }}
+{{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- $kube := include "sloppod.kubeEnabled" . }}
 {{- if or $kube .Values.namespace.enabled }}
 {{- $fullname := include "sloppod.fullname" . }}
+{{- $extra := .Values.kube.extraRules | default dict }}
+{{- if and .Values.kube.levels (or $extra.read $extra.write $extra.admin) }}
+{{- fail "kube.extraRules adds to the chart's own levels, which a non-empty kube.levels replaces: put those rules in your levels' ClusterRoles" }}
+{{- end }}
 {{- if and $kube (not .Values.kube.levels) }}
 # The chart's kube levels (ADR 2): `view`'s, `edit`'s and `admin`'s rules for Kubernetes' built-in API groups, written
-# out rather than aggregated, so nothing installed later widens a live grant. Rights to CRDs come from levels the
-# operator adds.
+# out rather than aggregated, so nothing installed later widens a live grant. Rights to CRDs come from
+# `kube.extraRules`, or from levels the operator adds.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -96,6 +108,7 @@ metadata:
     {{- include "sloppod.labels" . | nindent 4 }}
 rules:
 {{- include "sloppod.kubeReadRules" . }}
+{{- include "sloppod.kubeExtraRules" (list $extra "read") }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -105,6 +118,7 @@ metadata:
     {{- include "sloppod.labels" . | nindent 4 }}
 rules:
 {{- include "sloppod.kubeWriteRules" . }}
+{{- include "sloppod.kubeExtraRules" (list $extra "read" "write") }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -120,6 +134,7 @@ rules:
     resources: [localsubjectaccessreviews]
     verbs: [create]
 {{- include "sloppod.kubeWriteRules" . }}
+{{- include "sloppod.kubeExtraRules" (list $extra "read" "write" "admin") }}
 ---
 {{- end }}
 {{- $roles := list }}
