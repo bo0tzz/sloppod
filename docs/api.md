@@ -185,6 +185,7 @@ type NewSession = {
   model?: string;        // instead of the user's default model
   grants?: StartingGrant[]; // the starting set as grants, instead of repo and capabilities (400 if both): see below
   work_item?: string;    // one of the user's work items (ADR 30) the session is for; needs grants (400 without). 400 if it isn't theirs, 409 unless it's open. A `work` grant of its graph is added at "track" if grants has none, and the session is linked to it ("completes") as it's created, which makes it active, so it's claimed before the agent is up
+  tags?: string[];       // tags it's given as it's created, by name, each made if the user has none by that name (see "Tags"), before its agent first starts, so their instructions reach it; at most 20, each a name a tag can have (400 otherwise). A preset's tags come this way (see "Presets")
 };
 
 // One grant of a starting set (ADR 2, ADR 29). "model" and "docs" always come, and "github" with a repository.
@@ -1710,6 +1711,44 @@ The runtime holds the skills, and the supervisor writes them into the pod at eve
 It notes the names it wrote in `.sloppod-skills` there and removes those that are gone at the next start, leaving any skill the agent made itself.
 A change reaches a running session at its agent's next start.
 An agent adapter that doesn't load skills, or can't take a particular one (`refuses_skill`), leaves it out of its sessions, and `refused` says so by the skill, as Settings does.
+
+### Presets
+
+A preset is a saved way to start a session: repositories, each with the credential it acts with, the other grants of a starting set, the model, tags, and a first message.
+A session started from one runs the default agent, as one started from the new-session page does.
+The new-session page offers the user's presets, and picking one fills the page, which they can still edit before starting.
+A grant of the preset's that the page no longer lists (a capability or graph deleted since, a built-in no longer offered) still shows there, checked and marked, for the user to uncheck.
+A preset grants nothing by itself: a session started from one gets its grants when the user clicks Start, as when they pick them on the page by hand.
+A preset is saved in Settings, or from the new-session page as it stands ("Save as preset").
+
+When it's saved, a preset's grants, model and tags are checked as starting a session checks them: its `grants` are a starting set (`StartingGrant[]`, under Sessions) the user could start with, kept with their capability and credential trimmed, its model one the default agent runs on (an endpoint's kept by its id), and its tags names a tag can have.
+Whether the user has an account for the model is checked when a session starts, as are a credential or work graph that's gone since and a repository the App or token no longer reaches: they refuse the start rather than the preset, and the page says why.
+`template` is the first message, at most 32 KiB, trimmed, where `{text}` stands for text given with it (a deep link's, for one): the page fills it in, and an empty one in its place.
+A name is 1 to 80 characters without control characters, unique among the user's presets whatever the case; a preset has at most 20 tags, kept once each whatever the case and without commas (the forms that edit a preset take its tags separated by commas), and a user at most 50 presets.
+`400` with `{error}` for one that breaks a rule, `409` for a name taken, `502` when checking a repository through the GitHub App needs its repositories and listing them fails.
+
+```
+GET    /api/v1/presets           -> Preset[]          by name
+GET    /api/v1/presets/{id}      -> Preset
+POST   /api/v1/presets           -> Preset (201)      body: PresetChange
+PUT    /api/v1/presets/{id}      -> Preset            body: PresetChange; replaces it whole
+DELETE /api/v1/presets/{id}      -> 204
+```
+
+```ts
+type Preset = {
+  id: string;
+  name: string;
+  model?: string;          // absent for the user's default model
+  grants: StartingGrant[];
+  tags: string[];          // given to a session started from it, as `NewSession.tags`
+  template: string;        // the first message; `{text}` is where text given with it goes
+  created_at: string;
+  updated_at: string;
+};
+
+type PresetChange = {name: string; model?: string; grants?: StartingGrant[]; tags?: string[]; template?: string};
+```
 
 ### Boards
 

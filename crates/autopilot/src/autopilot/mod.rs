@@ -1249,6 +1249,7 @@ async fn launch(
             images: &[],
             uploads: &[],
             requested_at: None,
+            tags: &[],
         },
     )
     .await?;

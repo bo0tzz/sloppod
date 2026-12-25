@@ -388,6 +388,10 @@ export type NewSession = {
   images?: Attachment[];
   /** Files uploaded for the first message (`api.uploadFile` without a session), by id; with any, `prompt` may be empty. */
   uploads?: string[];
+  /** Tags it's given as it's created, by name, made where the user has none by that name. */
+  tags?: string[];
+  /** The agent to run: `claude-code` (the default) or `codex`. */
+  agent?: string;
 };
 
 /** A file uploaded for a message to link to, and where it will be in the session's pod. */
@@ -403,6 +407,22 @@ export type StartingGrant = {
   /** For `repo` only: one of the user's `github-user` tokens that reaches it, to act as them there; else the GitHub App. */
   credential?: string;
 };
+
+/** A saved way to start a session: picking it fills the new-session page, and Start grants what it holds. */
+export type Preset = {
+  id: string;
+  name: string;
+  /** Absent for the user's default model. */
+  model?: string;
+  grants: StartingGrant[];
+  tags: string[];
+  /** The first message, where `{text}` stands for text given with it. */
+  template: string;
+  created_at: string;
+  updated_at: string;
+};
+
+export type PresetChange = Pick<Preset, 'name' | 'model' | 'grants' | 'tags' | 'template'>;
 
 /** What the runtime suggests a new session starts with for a first message as it's written (#232); advisory. It's
  * the defaults plus a repository the message names, never less. */
@@ -1526,6 +1546,11 @@ export const api = {
   /** Fetches a skill from a repository's directory at `ref` (its default branch when empty), diffed against `skill`. */
   fetchSkill: (body: { repo: string; path?: string; ref?: string; skill?: string }) =>
     call<FetchedSkill>('POST', '/skills/fetch', body, { repeatable: true }),
+  listPresets: () => call<Preset[]>('GET', '/presets'),
+  createPreset: (body: PresetChange) => call<Preset>('POST', '/presets', body),
+  /** Replaces it whole. */
+  replacePreset: (id: string, body: PresetChange) => call<Preset>('PUT', `/presets/${encodeURIComponent(id)}`, body),
+  deletePreset: (id: string) => call<void>('DELETE', `/presets/${encodeURIComponent(id)}`),
   listTags: () => call<Tag[]>('GET', '/tags'),
   createTag: (body: { name: string; rules?: string[]; instructions?: string | null }) => call<Tag>('POST', '/tags', body),
   editTag: (id: string, body: { name?: string; rules?: string[]; instructions?: string | null }) =>

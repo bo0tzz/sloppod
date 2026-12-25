@@ -13,6 +13,7 @@
 
 <script lang="ts">
   import { Checkbox, Field, Input, LoadingSpinner, Text } from '@immich/ui';
+  import ModelField from './ModelField.svelte';
   import RepoGrantRows from './RepoGrantRows.svelte';
   import { capabilityDescriptions } from '#lib/presentation.ts';
 
@@ -25,6 +26,7 @@
     ownChosen,
     graphs = [],
     graphsChosen = [],
+    graphLevels = {},
     tokens,
     repos,
     pending,
@@ -38,6 +40,9 @@
     onCapability,
     onOwn,
     onGraph = () => {},
+    models,
+    model = $bindable(''),
+    tags = $bindable(''),
   }: {
     title: string;
     rows: RepoRow[];
@@ -50,6 +55,8 @@
     /** The user's work graphs; the session plans in those chosen (ADR 30). */
     graphs?: GraphChoice[];
     graphsChosen?: string[];
+    /** A chosen graph's level where it isn't `plan`: a preset's. */
+    graphLevels?: Record<string, 'read' | 'track' | 'plan'>;
     tokens: TokenChoice[];
     /** What the GitHub App reaches. */
     repos: string[];
@@ -65,6 +72,12 @@
     onCapability: (capability: string, on: boolean) => void;
     onOwn: (name: string, on: boolean) => void;
     onGraph?: (id: string, on: boolean) => void;
+    /** The models the session can run on; without them, the card offers no model or tags. */
+    models?: { value: string; name: string }[];
+    /** The model chosen, empty for the user's default. */
+    model?: string;
+    /** The tags it's given, typed separated by commas. */
+    tags?: string;
   } = $props();
 
 </script>
@@ -83,6 +96,12 @@
   <Field label="Title">
     <Input value={title} placeholder="Named by the agent once it knows the task" autocomplete="off" oninput={(event) => onTitle(event.currentTarget.value)} />
   </Field>
+  {#if models}
+    <ModelField label="Model" bind:value={model} {models} unset="Your default" testid="starting-model" />
+    <Field label="Tags">
+      <Input bind:value={tags} placeholder="Separated by commas" autocomplete="off" data-testid="starting-tags" />
+    </Field>
+  {/if}
 
   <RepoGrantRows
     {rows}
@@ -132,7 +151,8 @@
           </label>
         {/each}
         {#each graphs as graph (graph.id)}
-          {@const description = `Read the work graph ${graph.name}, track work in it, and propose plan changes`}
+          {@const level = graphsChosen.includes(graph.id) ? (graphLevels[graph.id] ?? 'plan') : 'plan'}
+          {@const description = level === 'read' ? `Read the work graph ${graph.name}` : level === 'track' ? `Read the work graph ${graph.name} and track work in it` : `Read the work graph ${graph.name}, track work in it, and propose plan changes`}
           <label class="flex items-center gap-2 text-sm" data-testid="starting-graph" title={description}>
             <Checkbox
               size="tiny"
@@ -141,7 +161,7 @@
               onCheckedChange={(on) => onGraph(graph.id, on)}
             />
             <span class="flex flex-col">
-              work: {graph.name}
+              work: {graph.name}{level === 'plan' ? '' : ` (${level})`}
               <span class="text-muted text-xs" data-testid="capability-description">{description}</span>
             </span>
           </label>

@@ -113,6 +113,8 @@ pub struct NewSession<'a> {
     pub uploads: &'a [Uuid],
     /// When it was asked for, if before it's started: the user's request, for the trace of its start.
     pub requested_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Tags it's given, by name, made where the owner has none by that name; checked by the caller.
+    pub tags: &'a [String],
 }
 
 /// A session started for a work item that it couldn't claim: the item isn't the owner's, or isn't open any more.
@@ -220,6 +222,13 @@ async fn record_and_place(
             db::mark_deleted(&state.db, id).await?;
             return Err(ClaimFailed(e).into());
         }
+    }
+    // After the claims that can refuse the start, so a refused one leaves no new tag behind, and before its pod is
+    // placed, so its agent's first start has their instructions.
+    for tag in new.tags {
+        sloppod_db::tags::add_to_session(&state.db, new.owner, id, tag)
+            .await
+            .map_err(|e| anyhow::anyhow!("tagging the session {tag}: {e:?}"))?;
     }
     if let Some(run) = &new.run {
         sloppod_db::autopilot::adopt(&state.db, new.owner, id, run, new.work_item).await?;

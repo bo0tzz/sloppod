@@ -5,7 +5,10 @@
   import MenuButton from '#lib/components/MenuButton.svelte';
   import { mdiClose, mdiCogOutline, mdiSend } from '@mdi/js';
   import { onMount, tick } from 'svelte';
-  import { api, ApiError, type StartingGrant, type StartingSet, type WorkCosts, type WorkGraph, type WorkItem } from '#lib/api.ts';
+  import { api, ApiError, type Preset, type PresetChange, type StartingGrant, type StartingSet, type WorkCosts, type WorkGraph, type WorkItem } from '#lib/api.ts';
+  import PresetModal from '#lib/components/PresetModal.svelte';
+  import { firstMessage, pageGrants, parseTags, type GraphLevel } from '#lib/presets.ts';
+  import { capabilityDescriptions } from '#lib/presentation.ts';
   import AimedRunOffer from '#lib/components/AimedRunOffer.svelte';
   import ChatHeader from '#lib/components/ChatHeader.svelte';
   import AttachmentList from '#lib/components/AttachmentList.svelte';
@@ -25,7 +28,7 @@
   let text = $state(loadDraft(DRAFT));
   /** The line picking an item wrote: it isn't the user's draft, so it isn't kept, or it would stay behind for the next
    * item opened here. Once they edit it, it is theirs. */
-  let filled = '';
+  let filled = $state('');
   $effect(() => saveDraft(DRAFT, text === filled ? '' : text));
   let sending = $state(false);
   // Not kept as part of the draft: they're only in the box until sent.
@@ -71,6 +74,37 @@
    * the user leaves it out, so a fresh session can pick up from the work graph (#510). */
   let graphs = $state<WorkGraph[]>([]);
   let graphsChosen = $state<string[]>([]);
+  /** The level a chosen graph is granted at, where a preset said; `plan` otherwise. */
+  let graphLevels = $state<Record<string, GraphLevel>>({});
+  let models = $state<{ value: string; name: string }[] | undefined>(undefined);
+  let model = $state('');
+  let tagsText = $state('');
+  let presets = $state<Preset[]>([]);
+  /** The preset the page was filled from, which saving it again updates. */
+  let preset = $state<Preset | null>(null);
+  let saving = $state(false);
+  let ownLoaded = $state(false);
+  let graphsLoaded = $state(false);
+  // What's chosen but no longer listed (a preset's capability or graph since deleted, a built-in no longer offered)
+  // still shows, checked, so the user sees it and can uncheck it rather than have the start refused for it.
+  const gone = 'Not available any more: uncheck it to start without it';
+  const shownOffered = $derived([...offered, ...capabilities.filter((capability) => !offered.includes(capability))]);
+  const shownOwn = $derived([
+    ...own,
+    ...ownChosen.filter((name) => !own.some((o) => o.name === name)).map((name) => ({ name, description: ownLoaded ? gone : '' })),
+  ]);
+  const shownGraphs = $derived([
+    ...graphs,
+    ...graphsChosen
+      .filter((id) => !graphs.some((graph) => graph.id === id))
+      .map((id) => ({ id, name: graphsLoaded ? `${id} (not available any more)` : id })),
+  ]);
+  /** The message the preset wrote or was last saved from: while the box still says it, saving starts from the preset's template. */
+  let rendered = $state('');
+  /** The offered servers a preset grants, by name, so they're granted by their reference even before the offers load. */
+  let presetOffers: Record<string, string> = {};
+  /** The user or a preset chose the graphs: the default for a single graph doesn't overwrite them. */
+  let graphsTouched = false;
   /** What's ready to start in the user's graphs, the first few of each, offered as what the session is for. */
   let ready = $state<WorkItem[]>([]);
   /** The work item the session is for, if one was picked: the session is linked to it from the start (ADR 30). */
@@ -187,6 +221,7 @@
     // What the card can add beyond the suggestion; without them it offers the App's repositories and built-ins alone.
     Promise.all([api.listCapabilities(), api.listOfferedServers().catch(() => [])]).then(
       ([list, offered]) => {
+        ownLoaded = true;
         own = [
           ...list.map((definition) => ({ name: definition.name, description: definition.description })),
           ...grantableOffers(offered, list).map((offer) => ({ name: offer.name, description: offer.description, offered: offer.reference })),
@@ -202,7 +237,8 @@
     api.listWorkGraphs().then(
       (list) => {
         graphs = list;
-        if (list.length === 1) graphsChosen = [list[0].id];
+        graphsLoaded = true;
+        if (list.length === 1 && !graphsTouched) graphsChosen = [list[0].id];
         void Promise.all(list.map((graph) => api.workFrontier(graph.id).catch(() => []))).then(
           (frontiers) => {
             ready = frontiers.flatMap((frontier) => frontier.slice(0, READY_PER_GRAPH));
@@ -211,6 +247,14 @@
         );
       },
       () => {},
+    );
+    api.listPresets().then(
+      (list) => (presets = list),
+      () => {},
+    );
+    api.getSettings().then(
+      (settings) => (models = settings.models),
+      () => (models = []),
     );
     // Once with the empty draft, for what can be chosen.
     void suggest('');
@@ -236,11 +280,18 @@
     capabilities = on ? [...new Set([...capabilities, capability])] : capabilities.filter((c) => c !== capability);
   }
 
-  const toggleOwn = (name: string, on: boolean) =>
-    (ownChosen = on ? [...new Set([...ownChosen, name])] : ownChosen.filter((chosen) => chosen !== name));
+  /** Unchecked, a capability forgets the offer a preset granted it as: checked again, it's whatever the page lists now. */
+  function toggleOwn(name: string, on: boolean) {
+    if (!on) delete presetOffers[name];
+    ownChosen = on ? [...new Set([...ownChosen, name])] : ownChosen.filter((chosen) => chosen !== name);
+  }
 
-  const toggleGraph = (id: string, on: boolean) =>
-    (graphsChosen = on ? [...new Set([...graphsChosen, id])] : graphsChosen.filter((chosen) => chosen !== id));
+  /** Unchecked, a graph forgets a preset's level: checked again, the session plans in it, as the page offers. */
+  function toggleGraph(id: string, on: boolean) {
+    graphsTouched = true;
+    if (!on) delete graphLevels[id];
+    graphsChosen = on ? [...new Set([...graphsChosen, id])] : graphsChosen.filter((chosen) => chosen !== id);
+  }
 
   /** Starts the draft for a ready item: a line asking for it (the agent reads the item itself), its graph, and the
    * repository of the issue or pull request it links, where the GitHub App reaches it. Without `draft`, a draft the user already wrote stays in place of the line. */
@@ -268,6 +319,38 @@
     itemRepo = null;
     suggestRepo(null);
   }
+
+  /** Fills the page from a preset: its grants, model, tags and first message, all still the user's to change. The
+   * suggestion no longer moves the repositories or built-ins, which are the preset's now. */
+  function applyPreset(picked: Preset) {
+    preset = picked;
+    touched.repos = touched.capabilities = true;
+    added = null;
+    // The built-ins are known before the first suggestion says which are offered, so a preset picked first sorts them right.
+    const grants = pageGrants(picked.grants, [...new Set([...offered, ...Object.keys(capabilityDescriptions)])]);
+    rows = grants.repos.map((row) => ({ id: nextRow++, repo: row.repo, credential: row.credential, ...(row.named ? { named: true } : {}) }));
+    capabilities = grants.builtIns;
+    ownChosen = grants.own;
+    presetOffers = Object.fromEntries(picked.grants.flatMap((g) => (g.params?.offered ? [[g.capability, g.params.offered]] : [])));
+    graphsTouched = true;
+    graphsChosen = grants.graphs.map((graph) => graph.id);
+    graphLevels = Object.fromEntries(grants.graphs.map((graph) => [graph.id, graph.level]));
+    model = picked.model ?? '';
+    tagsText = picked.tags.join(', ');
+    const draft = text === filled ? '' : text;
+    text = rendered = firstMessage(picked.template, draft);
+    // A message with the user's own draft in it stays their draft; one that's only the preset's isn't kept.
+    if (!draft.trim()) filled = text;
+    suggested = true;
+    textarea?.focus();
+  }
+
+  /** The preset the page shows, as it stands: what saving it keeps. */
+  const presetDraft = (): Omit<PresetChange, 'name' | 'template'> => ({
+    grants: startingGrants(rows, capabilities),
+    model: model.trim() || undefined,
+    tags: parseTags(tagsText),
+  });
 
   /** A token read again: a repository picked with it before is spelled as it lists it, or unpicked if it no longer
    * reaches it, rather than kept out of sight and asked for. */
@@ -297,10 +380,10 @@
         })),
       ...builtIns.map((capability) => ({ capability })),
       ...ownChosen.map((capability): StartingGrant => {
-        const offered = own.find((o) => o.name === capability)?.offered;
+        const offered = presetOffers[capability] ?? own.find((o) => o.name === capability)?.offered;
         return offered ? { capability, params: { offered } } : { capability };
       }),
-      ...graphsChosen.map((graph): StartingGrant => ({ capability: 'work', params: { graph, level: 'plan' } })),
+      ...graphsChosen.map((graph): StartingGrant => ({ capability: 'work', params: { graph, level: graphLevels[graph] ?? 'plan' } })),
     ];
   }
 
@@ -344,6 +427,8 @@
         title: title.trim() || undefined,
         grants: anything ? startingGrants(repoRows, builtIns) : undefined,
         work_item: item?.id,
+        ...(model.trim() ? { model: model.trim() } : {}),
+        ...(parseTags(tagsText).length ? { tags: parseTags(tagsText) } : {}),
         ...(images.length ? { images } : {}),
         ...(uploads.length ? { uploads } : {}),
       });
@@ -384,6 +469,34 @@
         <Text color="muted" size="small">
           Mention a repository to check it out, e.g. <span class="font-mono">{repos[0]}</span>.
         </Text>
+      {/if}
+      {#if preset}
+        <div class="mt-4 flex items-center gap-2 text-sm" data-testid="new-preset">
+          <Text color="muted" size="small">From the preset</Text>
+          <span class="font-medium">{preset.name}</span>
+          <IconButton
+            icon={mdiClose}
+            size="small"
+            shape="round"
+            color="secondary"
+            variant="ghost"
+            aria-label="Not from this preset"
+            onclick={() => (preset = null)}
+          />
+        </div>
+      {:else if presets.length > 0}
+        <div class="mt-6 flex w-full flex-col items-center gap-2" data-testid="new-presets">
+          <Text color="muted" size="small">Start from a preset:</Text>
+          <div class="flex flex-wrap justify-center gap-2">
+            {#each presets as candidate (candidate.id)}
+              <Button size="small" shape="round" color="secondary" variant="outline" disabled={sending}
+                onclick={() => applyPreset(candidate)}
+              >
+                {candidate.name}
+              </Button>
+            {/each}
+          </div>
+        </div>
       {/if}
       {#if item}
         <div class="mt-4 flex items-center gap-2 text-sm" data-testid="new-work-item">
@@ -427,11 +540,12 @@
             {title}
             {rows}
             {capabilities}
-            {offered}
-            {own}
+            offered={shownOffered}
+            own={shownOwn}
             {ownChosen}
-            {graphs}
+            graphs={shownGraphs}
             {graphsChosen}
+            {graphLevels}
             {tokens}
             {repos}
             {pending}
@@ -455,7 +569,17 @@
             onCapability={toggle}
             onOwn={toggleOwn}
             onGraph={toggleGraph}
+            {models}
+            bind:model
+            bind:tags={tagsText}
           />
+          <div class="mt-2 flex justify-end">
+            <Button size="small" shape="round" variant="ghost" color="secondary" disabled={sending}
+              onclick={() => (saving = true)} data-testid="save-preset"
+            >
+              Save as preset
+            </Button>
+          </div>
         </div>
       {/if}
     </div>
@@ -480,6 +604,22 @@
     {/snippet}
   </Composer>
 </div>
+
+{#if saving}
+  <PresetModal
+    {preset}
+    initial={{ ...presetDraft(), template: preset && text === rendered ? preset.template : text.trim() }}
+    offerNew
+    onClose={() => (saving = false)}
+    onSaved={(saved) => {
+      saving = false;
+      preset = saved;
+      // Saving it again starts from the template just saved, until the message changes.
+      rendered = text;
+      presets = [...presets.filter((p) => p.id !== saved.id), saved].sort((a, b) => a.name.localeCompare(b.name));
+    }}
+  />
+{/if}
 
 {#snippet attachmentList()}
   <AttachmentList {attachments} />

@@ -27,6 +27,7 @@ mod origin;
 mod peers;
 #[cfg(test)]
 mod peers_tests;
+mod presets;
 mod previews;
 mod publications;
 mod reconcile;

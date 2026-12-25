@@ -18,6 +18,7 @@
   import DeletedSessions from '#lib/components/DeletedSessions.svelte';
   import StorageSection from '#lib/components/StorageSection.svelte';
   import TagsSection from '#lib/components/TagsSection.svelte';
+  import PresetsSection from '#lib/components/PresetsSection.svelte';
   import { credentialKinds } from '#lib/presentation.ts';
 
   let credentials = $state<Credential[] | null>(null);
@@ -83,6 +84,7 @@
         <TimezoneSetting />
         <InstructionsSetting />
         <SkillsSection />
+        <PresetsSection />
         <StandingApprovals />
         <AutopilotSuggestionSetting />
       </section>

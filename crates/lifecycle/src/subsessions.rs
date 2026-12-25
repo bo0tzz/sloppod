@@ -332,6 +332,7 @@ pub async fn spawn(
             images: &[],
             uploads: &[],
             requested_at: None,
+            tags: &[],
         },
     )
     .await

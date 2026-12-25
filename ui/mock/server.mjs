@@ -18,6 +18,7 @@ import { handleBoards, setBoardPosts } from './boards.mjs';
 import { mintPreview, startPreviewHost } from './previews.mjs';
 import { handleSkills, proposedSkill, proposedSkillDetail, saveProposedSkill } from './skills.mjs';
 import { createTagOnSession, handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
+import { handlePresets } from './presets.mjs';
 import { autopilotGoing, autopilotGrants, autopilotNothingReady, autopilotPast, autopilotRun, autopilotSet, autopilotStopped, dashboardItems, groomersDone, handleWork, itemsOf, linkNewSession, setCosts, sweepIntoInbox, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
 
 const { values: args } = parseArgs({
@@ -3048,6 +3049,7 @@ async function handleApi(req, res, url) {
     }
   }
   if (parts[0] === 'tags') return handleTags(req, res, parts, { json, readBody, sessions });
+  if (parts[0] === 'presets') return handlePresets(req, res, parts, { json, readBody });
   if (parts[0] === 'skills') return handleSkills(req, res, parts, { json, readBody });
   if (parts[0] === 'boards') return handleBoards(req, res, parts, { json, sessions });
 
@@ -3186,6 +3188,7 @@ async function handleApi(req, res, url) {
       const session = createSession({ ...body, starting });
       if (item) linkNewSession(item.id, session.data.id, req.headers['x-forwarded-user'] ?? 'bo0tzz');
       if (typeof body.model === 'string' && body.model) session.data.model = body.model;
+      for (const tag of body.tags ?? []) createTagOnSession(session, tag);
       startAgent(session, startupDelay(body.prompt));
       if (/failing start/i.test(body.prompt)) failStart(session);
       if (/no room/i.test(body.prompt)) waitForRoom(session);
