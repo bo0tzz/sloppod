@@ -130,6 +130,12 @@ impl ProposalKind for Merge {
             .ok_or_else(|| Error::new("a file name in the diff couldn't be read"))
     }
 
+    async fn stale(&self, session: &SessionContext, payload: &Value) -> Result<Option<String>> {
+        let repo = payload["repo"].as_str().unwrap_or_default();
+        let app = self.app(session, repo).await?;
+        moot(&app, payload).await
+    }
+
     async fn execute(
         &self,
         session: &SessionContext,
@@ -188,6 +194,22 @@ async fn check_mergeable(app: &GitHubApp, repo: &str, number: u64, pull: &Value)
         )));
     }
     Ok(())
+}
+
+/// Why setting the pull request to merge is moot: it merged or was closed meanwhile. Without this, one sent back to a
+/// session that never answers stays in review for good.
+async fn moot(app: &GitHubApp, payload: &Value) -> Result<Option<String>> {
+    let (Some(repo), Some(number)) = (payload["repo"].as_str(), payload["number"].as_u64()) else {
+        return Ok(None);
+    };
+    let pull = app.pull(repo, number).await.map_err(err)?;
+    Ok(if pull["state"] == "open" {
+        None
+    } else if pull["merged_at"].is_string() {
+        Some(format!("#{number} has merged"))
+    } else {
+        Some(format!("#{number} was closed"))
+    })
 }
 
 /// The payload for pull request `arguments.number` on `repo` at its head now. From the agent, `sha` is the head it
@@ -660,6 +682,8 @@ index 1111111..2222222 100644
         from: String,
         base: String,
         draft: bool,
+        /// `Some(merged)` once it was merged or closed.
+        ended: Option<bool>,
         writes: Mutex<Vec<String>>,
         /// GitHub fails to read the pull request once auto-merge is on.
         unreadable_once_enabled: bool,
@@ -698,7 +722,9 @@ index 1111111..2222222 100644
             return Err(axum::http::StatusCode::BAD_GATEWAY);
         }
         Ok(Json(json!({
-            "number": number, "state": "open", "draft": fake.draft, "node_id": "PR12",
+            "number": number, "draft": fake.draft, "node_id": "PR12",
+            "state": if fake.ended.is_some() { "closed" } else { "open" },
+            "merged_at": if fake.ended == Some(true) { json!("2026-12-25T00:00:00Z") } else { Value::Null },
             "html_url": "https://github.com/o/r/pull/12", "title": "Update x", "body": "Bumps x.",
             "user": {"login": "renovate[bot]"},
             "head": {"ref": "renovate/x", "sha": fake.head(), "repo": {"full_name": fake.from}},
@@ -780,6 +806,23 @@ index 1111111..2222222 100644
                 prepare(&app, "o/r", &arguments).await.is_err(),
                 "{arguments}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn one_that_merged_or_was_closed_meanwhile_is_moot() {
+        let payload = json!({"repo": "o/r", "number": 12});
+        for (ended, why) in [
+            (None, None),
+            (Some(true), Some("#12 has merged")),
+            (Some(false), Some("#12 was closed")),
+        ] {
+            let (_, app) = github(Fake {
+                ended,
+                ..fake(&["a1"])
+            })
+            .await;
+            assert_eq!(moot(&app, &payload).await.unwrap().as_deref(), why);
         }
     }
 
