@@ -8,6 +8,7 @@
   import { api, ApiError, type Preset, type PresetChange, type StartingGrant, type StartingSet, type WorkCosts, type WorkGraph, type WorkItem } from '#lib/api.ts';
   import PresetModal from '#lib/components/PresetModal.svelte';
   import { firstMessage, pageGrants, parseTags, type GraphLevel } from '#lib/presets.ts';
+  import { capabilityDescriptions } from '#lib/presentation.ts';
   import AimedRunOffer from '#lib/components/AimedRunOffer.svelte';
   import ChatHeader from '#lib/components/ChatHeader.svelte';
   import AttachmentList from '#lib/components/AttachmentList.svelte';
@@ -309,7 +310,8 @@
     preset = picked;
     touched.repos = touched.capabilities = true;
     added = null;
-    const grants = pageGrants(picked.grants, offered);
+    // The built-ins are known before the first suggestion says which are offered, so a preset picked first sorts them right.
+    const grants = pageGrants(picked.grants, [...new Set([...offered, ...Object.keys(capabilityDescriptions)])]);
     rows = grants.repos.map((row) => ({ id: nextRow++, repo: row.repo, credential: row.credential, ...(row.named ? { named: true } : {}) }));
     capabilities = grants.builtIns;
     ownChosen = grants.own;
