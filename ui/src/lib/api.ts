@@ -412,8 +412,6 @@ export type StartingGrant = {
 export type Preset = {
   id: string;
   name: string;
-  /** Absent for the default agent. */
-  agent?: string;
   /** Absent for the user's default model. */
   model?: string;
   grants: StartingGrant[];
@@ -424,7 +422,7 @@ export type Preset = {
   updated_at: string;
 };
 
-export type PresetChange = Pick<Preset, 'name' | 'agent' | 'model' | 'grants' | 'tags' | 'template'>;
+export type PresetChange = Pick<Preset, 'name' | 'model' | 'grants' | 'tags' | 'template'>;
 
 /** What the runtime suggests a new session starts with for a first message as it's written (#232); advisory. It's
  * the defaults plus a repository the message names, never less. */

@@ -11736,3 +11736,26 @@ test("a draft written before picking a preset stays the user's draft, with the p
     await page.request.delete(`/api/v1/presets/${preset.id}`);
   }
 });
+
+test("a preset's grant that's no longer available still shows, so the user can drop it before starting", async ({ page }) => {
+  const name = `Gone ${Date.now()}`;
+  const preset = await (
+    await page.request.post('/api/v1/presets', { data: { name, grants: [{ capability: 'web:read' }, { capability: 'long-gone-server' }] } })
+  ).json();
+  try {
+    await openNewSession(page);
+    await page.getByTestId('new-presets').getByRole('button', { name, exact: true }).click();
+    const card = page.getByTestId('starting-card');
+    const gone = card.getByTestId('capability-long-gone-server');
+    await expect(gone.getByRole('checkbox')).toBeChecked();
+    await expect(gone).toContainText('Not available any more');
+    await gone.getByRole('checkbox').click();
+    const box = page.getByRole('textbox', { name: 'Prompt' });
+    await box.fill('Look around');
+    const sent = page.waitForRequest((request) => request.method() === 'POST' && new URL(request.url()).pathname === '/api/v1/sessions');
+    await box.press('Enter');
+    expect((await sent).postDataJSON().grants).toEqual([{ capability: 'web:read' }]);
+  } finally {
+    await page.request.delete(`/api/v1/presets/${preset.id}`);
+  }
+});

@@ -33,7 +33,6 @@ const taken = (name, except) => presets.some((p) => p.id !== except && p.name.to
 
 const shaped = (body) => ({
   name: body.name,
-  ...(body.agent ? { agent: body.agent } : {}),
   ...(body.model?.trim() ? { model: body.model.trim() } : {}),
   grants: body.grants ?? [],
   tags: body.tags,

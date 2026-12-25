@@ -79,7 +79,6 @@
       model: model.trim() || undefined,
       tags: parseTags(tags),
       grants: initial.grants,
-      agent: initial.agent,
     };
     try {
       onSaved(preset && !asNew ? await api.replacePreset(preset.id, change) : await api.createPreset(change));

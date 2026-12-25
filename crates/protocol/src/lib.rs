@@ -92,8 +92,6 @@ pub mod api {
         pub id: Uuid,
         pub name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub agent: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub model: Option<String>,
         pub grants: Vec<StartingGrant>,
         pub tags: Vec<String>,
@@ -107,8 +105,6 @@ pub mod api {
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
     pub struct PresetChange {
         pub name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub agent: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub model: Option<String>,
         #[serde(default)]

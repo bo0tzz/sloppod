@@ -16,6 +16,8 @@ pub const MAX_PRESETS: i64 = 50;
 pub const MAX_TAGS: usize = 20;
 /// Where a deep link's text goes in the template.
 pub const TEXT: &str = "{text}";
+/// The agent a session started from a preset runs, as one started from the new-session page does.
+const AGENT: &str = "claude-code";
 
 #[derive(Debug)]
 pub enum PresetError {
@@ -49,7 +51,6 @@ pub fn to_api(preset: &records::Preset) -> Preset {
     Preset {
         id: preset.id,
         name: preset.name.clone(),
-        agent: preset.agent.clone(),
         model: preset.model.clone(),
         grants: serde_json::from_value(preset.grants.clone()).unwrap_or_default(),
         tags: preset.tags.clone(),
@@ -59,18 +60,17 @@ pub fn to_api(preset: &records::Preset) -> Preset {
     }
 }
 
-/// A preset's fields, trimmed and checked: its agent is one the runtime has, its model one that agent runs on, its
-/// grants a starting set a session could start with, and its tags names a tag can have.
+/// A preset's fields, trimmed and checked: its model is one the default agent runs on, its grants a starting set a
+/// session could start with, and its tags names a tag can have.
 pub async fn checked(
     state: &AppState,
     owner: &str,
     change: PresetChange,
 ) -> PresetResult<PresetChange> {
     let change = shaped(change).map_err(PresetError::Invalid)?;
-    let agent = change.agent.as_deref().unwrap_or("claude-code");
-    let Some(adapter) = state.agents.get(agent) else {
+    let Some(adapter) = state.agents.get(AGENT) else {
         return Err(PresetError::Invalid(format!(
-            "there's no agent called {agent}"
+            "there's no agent called {AGENT}"
         )));
     };
     if let Err(why) = crate::endpoint::chosen(
@@ -125,9 +125,17 @@ fn shaped(change: PresetChange) -> Result<PresetChange, String> {
     }
     Ok(PresetChange {
         name,
-        agent: trimmed(change.agent),
         model: trimmed(change.model),
-        grants: change.grants,
+        // Kept as the start checks them, which is how the new-session page reads them back.
+        grants: change
+            .grants
+            .into_iter()
+            .map(|g| StartingGrant {
+                capability: g.capability.trim().to_owned(),
+                params: g.params,
+                credential: trimmed(g.credential),
+            })
+            .collect(),
         tags,
         template,
     })
@@ -143,7 +151,6 @@ fn record(owner: &str, id: Uuid, change: PresetChange) -> anyhow::Result<records
         id,
         owner: owner.to_owned(),
         name: change.name,
-        agent: change.agent,
         model: change.model,
         grants: serde_json::to_value::<&[StartingGrant]>(&change.grants)?,
         tags: change.tags,
@@ -195,9 +202,12 @@ mod tests {
     fn change(name: &str) -> PresetChange {
         PresetChange {
             name: name.into(),
-            agent: Some("  ".into()),
             model: Some(" claude-opus ".into()),
-            grants: Vec::new(),
+            grants: vec![StartingGrant {
+                capability: " repo ".into(),
+                params: serde_json::json!({"repo": "bo0tzz/sloppod"}),
+                credential: Some(" tok ".into()),
+            }],
             tags: vec!["immich".into(), " Immich ".into(), "triage".into()],
             template: "  Triage {text}\n".into(),
         }
@@ -207,10 +217,11 @@ mod tests {
     fn a_preset_is_trimmed_and_its_tags_kept_once() {
         let shaped = shaped(change(" Triage ")).unwrap();
         assert_eq!(shaped.name, "Triage");
-        assert_eq!(shaped.agent, None);
         assert_eq!(shaped.model.as_deref(), Some("claude-opus"));
         assert_eq!(shaped.tags, ["immich", "triage"]);
         assert_eq!(shaped.template, "Triage {text}");
+        assert_eq!(shaped.grants[0].capability, "repo");
+        assert_eq!(shaped.grants[0].credential.as_deref(), Some("tok"));
     }
 
     #[test]

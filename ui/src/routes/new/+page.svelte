@@ -79,12 +79,26 @@
   let models = $state<{ value: string; name: string }[] | undefined>(undefined);
   let model = $state('');
   let tagsText = $state('');
-  /** The agent a preset runs; the default otherwise. */
-  let agent: string | undefined = undefined;
   let presets = $state<Preset[]>([]);
   /** The preset the page was filled from, which saving it again updates. */
   let preset = $state<Preset | null>(null);
   let saving = $state(false);
+  let ownLoaded = $state(false);
+  let graphsLoaded = $state(false);
+  // What's chosen but no longer listed (a preset's capability or graph since deleted, a built-in no longer offered)
+  // still shows, checked, so the user sees it and can uncheck it rather than have the start refused for it.
+  const gone = 'Not available any more: uncheck it to start without it';
+  const shownOffered = $derived([...offered, ...capabilities.filter((capability) => !offered.includes(capability))]);
+  const shownOwn = $derived([
+    ...own,
+    ...ownChosen.filter((name) => !own.some((o) => o.name === name)).map((name) => ({ name, description: ownLoaded ? gone : '' })),
+  ]);
+  const shownGraphs = $derived([
+    ...graphs,
+    ...graphsChosen
+      .filter((id) => !graphs.some((graph) => graph.id === id))
+      .map((id) => ({ id, name: graphsLoaded ? `${id} (not available any more)` : id })),
+  ]);
   /** The message the preset wrote or was last saved from: while the box still says it, saving starts from the preset's template. */
   let rendered = $state('');
   /** The offered servers a preset grants, by name, so they're granted by their reference even before the offers load. */
@@ -207,6 +221,7 @@
     // What the card can add beyond the suggestion; without them it offers the App's repositories and built-ins alone.
     Promise.all([api.listCapabilities(), api.listOfferedServers().catch(() => [])]).then(
       ([list, offered]) => {
+        ownLoaded = true;
         own = [
           ...list.map((definition) => ({ name: definition.name, description: definition.description })),
           ...grantableOffers(offered, list).map((offer) => ({ name: offer.name, description: offer.description, offered: offer.reference })),
@@ -222,6 +237,7 @@
     api.listWorkGraphs().then(
       (list) => {
         graphs = list;
+        graphsLoaded = true;
         if (list.length === 1 && !graphsTouched) graphsChosen = [list[0].id];
         void Promise.all(list.map((graph) => api.workFrontier(graph.id).catch(() => []))).then(
           (frontiers) => {
@@ -321,7 +337,6 @@
     graphLevels = Object.fromEntries(grants.graphs.map((graph) => [graph.id, graph.level]));
     model = picked.model ?? '';
     tagsText = picked.tags.join(', ');
-    agent = picked.agent;
     const draft = text === filled ? '' : text;
     text = rendered = firstMessage(picked.template, draft);
     // A message with the user's own draft in it stays their draft; one that's only the preset's isn't kept.
@@ -335,7 +350,6 @@
     grants: startingGrants(rows, capabilities),
     model: model.trim() || undefined,
     tags: parseTags(tagsText),
-    agent,
   });
 
   /** A token read again: a repository picked with it before is spelled as it lists it, or unpicked if it no longer
@@ -366,7 +380,7 @@
         })),
       ...builtIns.map((capability) => ({ capability })),
       ...ownChosen.map((capability): StartingGrant => {
-        const offered = own.find((o) => o.name === capability)?.offered ?? presetOffers[capability];
+        const offered = presetOffers[capability] ?? own.find((o) => o.name === capability)?.offered;
         return offered ? { capability, params: { offered } } : { capability };
       }),
       ...graphsChosen.map((graph): StartingGrant => ({ capability: 'work', params: { graph, level: graphLevels[graph] ?? 'plan' } })),
@@ -415,7 +429,6 @@
         work_item: item?.id,
         ...(model.trim() ? { model: model.trim() } : {}),
         ...(parseTags(tagsText).length ? { tags: parseTags(tagsText) } : {}),
-        ...(agent ? { agent } : {}),
         ...(images.length ? { images } : {}),
         ...(uploads.length ? { uploads } : {}),
       });
@@ -527,10 +540,10 @@
             {title}
             {rows}
             {capabilities}
-            {offered}
-            {own}
+            offered={shownOffered}
+            own={shownOwn}
             {ownChosen}
-            {graphs}
+            graphs={shownGraphs}
             {graphsChosen}
             {graphLevels}
             {tokens}

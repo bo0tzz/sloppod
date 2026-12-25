@@ -197,12 +197,6 @@ async fn record_and_place(
     if let Some(from) = new.workspace_copied_from {
         db::set_workspace_copied_from(&state.db, id, from).await?;
     }
-    // Before its pod is placed, so its agent's first start has their instructions.
-    for tag in new.tags {
-        sloppod_db::tags::add_to_session(&state.db, new.owner, id, tag)
-            .await
-            .map_err(|e| anyhow::anyhow!("tagging the session {tag}: {e:?}"))?;
-    }
     // Claimed with the session, so two sessions started from one file can't both link it: the one that can't have
     // them all isn't started. Before the work item, whose claim can't be taken back as simply.
     if !new.uploads.is_empty()
@@ -228,6 +222,13 @@ async fn record_and_place(
             db::mark_deleted(&state.db, id).await?;
             return Err(ClaimFailed(e).into());
         }
+    }
+    // After the claims that can refuse the start, so a refused one leaves no new tag behind, and before its pod is
+    // placed, so its agent's first start has their instructions.
+    for tag in new.tags {
+        sloppod_db::tags::add_to_session(&state.db, new.owner, id, tag)
+            .await
+            .map_err(|e| anyhow::anyhow!("tagging the session {tag}: {e:?}"))?;
     }
     if let Some(run) = &new.run {
         sloppod_db::autopilot::adopt(&state.db, new.owner, id, run, new.work_item).await?;

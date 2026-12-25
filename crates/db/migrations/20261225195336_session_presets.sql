@@ -5,7 +5,6 @@ create table session_presets (
     id uuid primary key,
     owner text not null,
     name text not null,
-    agent text,
     model text,
     grants jsonb not null default '[]',
     tags text[] not null default '{}',

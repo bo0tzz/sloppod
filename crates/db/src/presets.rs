@@ -11,7 +11,6 @@ pub struct Preset {
     pub id: Uuid,
     pub owner: String,
     pub name: String,
-    pub agent: Option<String>,
     pub model: Option<String>,
     /// A starting set, as `StartingGrant[]`.
     pub grants: Value,
@@ -21,8 +20,7 @@ pub struct Preset {
     pub updated_at: DateTime<Utc>,
 }
 
-const COLUMNS: &str =
-    "id, owner, name, agent, model, grants, tags, template, created_at, updated_at";
+const COLUMNS: &str = "id, owner, name, model, grants, tags, template, created_at, updated_at";
 
 /// A name taken by another of the owner's presets, whatever the case.
 #[derive(Debug, PartialEq, Eq)]
@@ -82,13 +80,12 @@ pub async fn add(db: &PgPool, preset: &Preset, max: i64) -> sqlx::Result<Result<
         return Ok(Err(NotAdded::Full));
     }
     let done = sqlx::query(
-        "insert into session_presets (id, owner, name, agent, model, grants, tags, template, created_at, updated_at) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        "insert into session_presets (id, owner, name, model, grants, tags, template, created_at, updated_at) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(preset.id)
     .bind(&preset.owner)
     .bind(&preset.name)
-    .bind(&preset.agent)
     .bind(&preset.model)
     .bind(&preset.grants)
     .bind(&preset.tags)
@@ -114,13 +111,12 @@ pub async fn replace(
     preset: &Preset,
 ) -> sqlx::Result<Result<Option<Preset>, NameTaken>> {
     let done = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "update session_presets set name = $3, agent = $4, model = $5, grants = $6, tags = $7, template = $8, \
+        "update session_presets set name = $3, model = $4, grants = $5, tags = $6, template = $7, \
          updated_at = now() where owner = $1 and id = $2 returning {COLUMNS}"
     )))
     .bind(&preset.owner)
     .bind(preset.id)
     .bind(&preset.name)
-    .bind(&preset.agent)
     .bind(&preset.model)
     .bind(&preset.grants)
     .bind(&preset.tags)
@@ -154,7 +150,6 @@ mod tests {
             id: Uuid::now_v7(),
             owner: owner.into(),
             name: name.into(),
-            agent: None,
             model: Some("claude-opus".into()),
             grants: serde_json::json!([{"capability": "web:read"}]),
             tags: vec!["immich".into()],
