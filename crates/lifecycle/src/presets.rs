@@ -3,7 +3,7 @@
 //! a session's start would check it, so one that couldn't start is refused when it's saved.
 
 use chrono::Utc;
-use sloppod_db::presets::{self as records, NameTaken};
+use sloppod_db::presets::{self as records, NameTaken, NotAdded};
 use sloppod_protocol::api::{Preset, PresetChange, StartingGrant};
 use uuid::Uuid;
 
@@ -112,6 +112,10 @@ fn shaped(change: PresetChange) -> Result<PresetChange, String> {
             sloppod_db::tags::TagError::Invalid(why) => why,
             e => format!("{e:?}"),
         })?;
+        // The forms that edit a preset take its tags separated by commas.
+        if tag.contains(',') {
+            return Err(format!("a preset's tag has no comma: {tag}"));
+        }
         if !tags.iter().any(|t| t.to_lowercase() == tag.to_lowercase()) {
             tags.push(tag.to_owned());
         }
@@ -155,16 +159,14 @@ fn name_taken(name: &str) -> PresetError {
 
 pub async fn add(state: &AppState, owner: &str, change: PresetChange) -> PresetResult<Preset> {
     let change = checked(state, owner, change).await?;
-    if records::count(&state.db, owner).await? >= MAX_PRESETS {
-        return Err(PresetError::Invalid(format!(
-            "you can have at most {MAX_PRESETS} presets"
-        )));
-    }
     let name = change.name.clone();
     let preset = record(owner, Uuid::now_v7(), change)?;
-    match records::add(&state.db, &preset).await? {
+    match records::add(&state.db, &preset, MAX_PRESETS).await? {
         Ok(()) => Ok(to_api(&preset)),
-        Err(NameTaken) => Err(name_taken(&name)),
+        Err(NotAdded::NameTaken) => Err(name_taken(&name)),
+        Err(NotAdded::Full) => Err(PresetError::Invalid(format!(
+            "you can have at most {MAX_PRESETS} presets"
+        ))),
     }
 }
 
@@ -231,5 +233,10 @@ mod tests {
             ..change("blank")
         };
         assert!(shaped(blank_tag).is_err());
+        let comma = PresetChange {
+            tags: vec!["ops, west".into()],
+            ..change("comma")
+        };
+        assert!(shaped(comma).is_err());
     }
 }

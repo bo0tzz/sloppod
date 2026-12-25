@@ -26,6 +26,7 @@
     ownChosen,
     graphs = [],
     graphsChosen = [],
+    graphLevels = {},
     tokens,
     repos,
     pending,
@@ -54,6 +55,8 @@
     /** The user's work graphs; the session plans in those chosen (ADR 30). */
     graphs?: GraphChoice[];
     graphsChosen?: string[];
+    /** A chosen graph's level where it isn't `plan`: a preset's. */
+    graphLevels?: Record<string, 'read' | 'track' | 'plan'>;
     tokens: TokenChoice[];
     /** What the GitHub App reaches. */
     repos: string[];
@@ -148,7 +151,8 @@
           </label>
         {/each}
         {#each graphs as graph (graph.id)}
-          {@const description = `Read the work graph ${graph.name}, track work in it, and propose plan changes`}
+          {@const level = graphsChosen.includes(graph.id) ? (graphLevels[graph.id] ?? 'plan') : 'plan'}
+          {@const description = level === 'read' ? `Read the work graph ${graph.name}` : level === 'track' ? `Read the work graph ${graph.name} and track work in it` : `Read the work graph ${graph.name}, track work in it, and propose plan changes`}
           <label class="flex items-center gap-2 text-sm" data-testid="starting-graph" title={description}>
             <Checkbox
               size="tiny"
@@ -157,7 +161,7 @@
               onCheckedChange={(on) => onGraph(graph.id, on)}
             />
             <span class="flex flex-col">
-              work: {graph.name}
+              work: {graph.name}{level === 'plan' ? '' : ` (${level})`}
               <span class="text-muted text-xs" data-testid="capability-description">{description}</span>
             </span>
           </label>

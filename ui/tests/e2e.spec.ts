@@ -11719,3 +11719,20 @@ test('Settings lists presets, and edits and deletes them', async ({ page }) => {
   await expect(row).toHaveCount(0);
   expect((await page.request.get(`/api/v1/presets/${preset.id}`)).status()).toBe(404);
 });
+
+test("a draft written before picking a preset stays the user's draft, with the preset's message around it", async ({ page }) => {
+  const name = `Draft ${Date.now()}`;
+  const preset = await (await page.request.post('/api/v1/presets', { data: { name, template: 'Look into {text}' } })).json();
+  try {
+    await openNewSession(page);
+    const box = page.getByRole('textbox', { name: 'Prompt' });
+    await box.fill('the $$ in deploy.sh');
+    await page.getByTestId('new-presets').getByRole('button', { name, exact: true }).click();
+    await expect(box).toHaveValue('Look into the $$ in deploy.sh');
+    await page.goto('/settings');
+    await page.goto('/new');
+    await expect(page.getByRole('textbox', { name: 'Prompt' })).toHaveValue('Look into the $$ in deploy.sh');
+  } finally {
+    await page.request.delete(`/api/v1/presets/${preset.id}`);
+  }
+});

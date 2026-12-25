@@ -39,7 +39,7 @@ export function pageGrants(grants: readonly Grant[], offered: readonly string[])
 }
 
 /** A preset's first message, with the text given with it where `{text}` stands, or nothing there. */
-export const fillTemplate = (template: string, text = '') => template.replaceAll('{text}', text).trim();
+export const fillTemplate = (template: string, text = '') => template.replaceAll('{text}', () => text).trim();
 
 /** Tags as typed: separated by commas, each trimmed, once whatever the case. */
 export function parseTags(typed: string): string[] {

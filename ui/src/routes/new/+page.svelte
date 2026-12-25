@@ -74,7 +74,7 @@
   let graphs = $state<WorkGraph[]>([]);
   let graphsChosen = $state<string[]>([]);
   /** The level a chosen graph is granted at, where a preset said; `plan` otherwise. */
-  let graphLevels: Record<string, GraphLevel> = {};
+  let graphLevels = $state<Record<string, GraphLevel>>({});
   let models = $state<{ value: string; name: string }[] | undefined>(undefined);
   let model = $state('');
   let tagsText = $state('');
@@ -84,6 +84,12 @@
   /** The preset the page was filled from, which saving it again updates. */
   let preset = $state<Preset | null>(null);
   let saving = $state(false);
+  /** The message the preset wrote or was last saved from: while the box still says it, saving starts from the preset's template. */
+  let rendered = $state('');
+  /** The offered servers a preset grants, by name, so they're granted by their reference even before the offers load. */
+  let presetOffers: Record<string, string> = {};
+  /** The user or a preset chose the graphs: the default for a single graph doesn't overwrite them. */
+  let graphsTouched = false;
   /** What's ready to start in the user's graphs, the first few of each, offered as what the session is for. */
   let ready = $state<WorkItem[]>([]);
   /** The work item the session is for, if one was picked: the session is linked to it from the start (ADR 30). */
@@ -215,7 +221,7 @@
     api.listWorkGraphs().then(
       (list) => {
         graphs = list;
-        if (list.length === 1) graphsChosen = [list[0].id];
+        if (list.length === 1 && !graphsTouched) graphsChosen = [list[0].id];
         void Promise.all(list.map((graph) => api.workFrontier(graph.id).catch(() => []))).then(
           (frontiers) => {
             ready = frontiers.flatMap((frontier) => frontier.slice(0, READY_PER_GRAPH));
@@ -260,8 +266,12 @@
   const toggleOwn = (name: string, on: boolean) =>
     (ownChosen = on ? [...new Set([...ownChosen, name])] : ownChosen.filter((chosen) => chosen !== name));
 
-  const toggleGraph = (id: string, on: boolean) =>
-    (graphsChosen = on ? [...new Set([...graphsChosen, id])] : graphsChosen.filter((chosen) => chosen !== id));
+  /** Unchecked, a graph forgets a preset's level: checked again, the session plans in it, as the page offers. */
+  function toggleGraph(id: string, on: boolean) {
+    graphsTouched = true;
+    if (!on) delete graphLevels[id];
+    graphsChosen = on ? [...new Set([...graphsChosen, id])] : graphsChosen.filter((chosen) => chosen !== id);
+  }
 
   /** Starts the draft for a ready item: a line asking for it (the agent reads the item itself), its graph, and the
    * repository of the issue or pull request it links, where the GitHub App reaches it. Without `draft`, a draft the user already wrote stays in place of the line. */
@@ -300,12 +310,17 @@
     rows = grants.repos.map((row) => ({ id: nextRow++, repo: row.repo, credential: row.credential, ...(row.named ? { named: true } : {}) }));
     capabilities = grants.builtIns;
     ownChosen = grants.own;
+    presetOffers = Object.fromEntries(picked.grants.flatMap((g) => (g.params?.offered ? [[g.capability, g.params.offered]] : [])));
+    graphsTouched = true;
     graphsChosen = grants.graphs.map((graph) => graph.id);
     graphLevels = Object.fromEntries(grants.graphs.map((graph) => [graph.id, graph.level]));
     model = picked.model ?? '';
     tagsText = picked.tags.join(', ');
     agent = picked.agent;
-    text = filled = firstMessage(picked.template, text === filled ? '' : text);
+    const draft = text === filled ? '' : text;
+    text = rendered = firstMessage(picked.template, draft);
+    // A message with the user's own draft in it stays their draft; one that's only the preset's isn't kept.
+    if (!draft.trim()) filled = text;
     suggested = true;
     textarea?.focus();
   }
@@ -346,7 +361,7 @@
         })),
       ...builtIns.map((capability) => ({ capability })),
       ...ownChosen.map((capability): StartingGrant => {
-        const offered = own.find((o) => o.name === capability)?.offered;
+        const offered = own.find((o) => o.name === capability)?.offered ?? presetOffers[capability];
         return offered ? { capability, params: { offered } } : { capability };
       }),
       ...graphsChosen.map((graph): StartingGrant => ({ capability: 'work', params: { graph, level: graphLevels[graph] ?? 'plan' } })),
@@ -512,6 +527,7 @@
             {ownChosen}
             {graphs}
             {graphsChosen}
+            {graphLevels}
             {tokens}
             {repos}
             {pending}
@@ -574,14 +590,14 @@
 {#if saving}
   <PresetModal
     {preset}
-    initial={{ ...presetDraft(), template: preset && text === filled ? preset.template : text.trim() }}
+    initial={{ ...presetDraft(), template: preset && text === rendered ? preset.template : text.trim() }}
     offerNew
     onClose={() => (saving = false)}
     onSaved={(saved) => {
       saving = false;
       preset = saved;
-      // What the page shows now is the preset's, so saving it again starts from its template.
-      filled = text;
+      // Saving it again starts from the template just saved, until the message changes.
+      rendered = text;
       presets = [...presets.filter((p) => p.id !== saved.id), saved].sort((a, b) => a.name.localeCompare(b.name));
     }}
   />

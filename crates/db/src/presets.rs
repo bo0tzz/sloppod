@@ -58,8 +58,29 @@ fn is_taken(e: &sqlx::Error) -> bool {
     matches!(e, sqlx::Error::Database(d) if d.constraint() == Some("session_presets_by_name"))
 }
 
-/// Adds a preset; `Ok(Err(NameTaken))` when the owner has one by its name.
-pub async fn add(db: &PgPool, preset: &Preset) -> sqlx::Result<Result<(), NameTaken>> {
+/// Why a preset wasn't added.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NotAdded {
+    NameTaken,
+    /// The owner has `max` presets already.
+    Full,
+}
+
+/// Adds a preset unless the owner has one by its name or `max` of them already; the count and the insert hold an
+/// owner-scoped lock, so two adds at once can't both take the last place.
+pub async fn add(db: &PgPool, preset: &Preset, max: i64) -> sqlx::Result<Result<(), NotAdded>> {
+    let mut tx = db.begin().await?;
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('session_presets:' || $1, 0))")
+        .bind(&preset.owner)
+        .execute(&mut *tx)
+        .await?;
+    let count: i64 = sqlx::query_scalar("select count(*) from session_presets where owner = $1")
+        .bind(&preset.owner)
+        .fetch_one(&mut *tx)
+        .await?;
+    if count >= max {
+        return Ok(Err(NotAdded::Full));
+    }
     let done = sqlx::query(
         "insert into session_presets (id, owner, name, agent, model, grants, tags, template, created_at, updated_at) \
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
@@ -74,11 +95,14 @@ pub async fn add(db: &PgPool, preset: &Preset) -> sqlx::Result<Result<(), NameTa
     .bind(&preset.template)
     .bind(preset.created_at)
     .bind(preset.updated_at)
-    .execute(db)
+    .execute(&mut *tx)
     .await;
     match done {
-        Ok(_) => Ok(Ok(())),
-        Err(e) if is_taken(&e) => Ok(Err(NameTaken)),
+        Ok(_) => {
+            tx.commit().await?;
+            Ok(Ok(()))
+        }
+        Err(e) if is_taken(&e) => Ok(Err(NotAdded::NameTaken)),
         Err(e) => Err(e),
     }
 }
@@ -143,12 +167,15 @@ mod tests {
     #[sqlx::test(migrator = "crate::MIGRATOR")]
     async fn presets_are_their_owners_and_named_once(db: PgPool) {
         let triage = preset("dev", "Triage");
-        assert_eq!(add(&db, &triage).await.unwrap(), Ok(()));
+        assert_eq!(add(&db, &triage, 50).await.unwrap(), Ok(()));
         assert_eq!(
-            add(&db, &preset("dev", "triage")).await.unwrap(),
-            Err(NameTaken)
+            add(&db, &preset("dev", "triage"), 50).await.unwrap(),
+            Err(NotAdded::NameTaken)
         );
-        assert_eq!(add(&db, &preset("other", "triage")).await.unwrap(), Ok(()));
+        assert_eq!(
+            add(&db, &preset("other", "triage"), 50).await.unwrap(),
+            Ok(())
+        );
         let listed = list(&db, "dev").await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].grants, triage.grants);
@@ -156,7 +183,8 @@ mod tests {
         assert!(get(&db, "other", triage.id).await.unwrap().is_none());
 
         let review = preset("dev", "Review");
-        add(&db, &review).await.unwrap().unwrap();
+        assert_eq!(add(&db, &review, 1).await.unwrap(), Err(NotAdded::Full));
+        add(&db, &review, 50).await.unwrap().unwrap();
         let renamed = Preset {
             name: "TRIAGE".into(),
             ..review.clone()

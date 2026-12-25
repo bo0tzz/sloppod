@@ -20,6 +20,7 @@ function problem(body) {
   for (const tag of body.tags ?? []) {
     const trimmed = String(tag).trim();
     if (!trimmed || trimmed.length > 140) return 'a tag name is 1 to 140 characters';
+    if (trimmed.includes(',')) return `a preset's tag has no comma: ${trimmed}`;
     if (!tags.some((t) => t.toLowerCase() === trimmed.toLowerCase())) tags.push(trimmed);
   }
   if (tags.length > 20) return 'a preset has at most 20 tags';

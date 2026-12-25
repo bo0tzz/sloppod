@@ -1719,10 +1719,10 @@ The new-session page offers the user's presets, and picking one fills the page, 
 A preset grants nothing by itself: a session started from one gets its grants when the user clicks Start, as when they pick them on the page by hand.
 A preset is saved in Settings, or from the new-session page as it stands ("Save as preset").
 
-What a preset holds is checked as starting a session would check it, so one that couldn't start is refused when it's saved: its `grants` are a starting set (`StartingGrant[]`, under Sessions, without `work_item`), its agent one the runtime runs, its model one that agent runs on, and its tags names a tag can have.
-A credential or work graph that's gone since, or a repository the App or token no longer reaches, refuses the session's start rather than the preset, and the page says why.
+When it's saved, a preset's grants, agent, model and tags are checked as starting a session checks them: its `grants` are a starting set (`StartingGrant[]`, under Sessions) the user could start with, its agent one the runtime runs, its model one that agent runs on, and its tags names a tag can have.
+Whether the user has an account for the model is checked when a session starts, as are a credential or work graph that's gone since and a repository the App or token no longer reaches: they refuse the start rather than the preset, and the page says why.
 `template` is the first message, at most 32 KiB, trimmed, where `{text}` stands for text given with it (a deep link's, for one): the page fills it in, and an empty one in its place.
-A name is 1 to 80 characters without control characters, unique among the user's presets whatever the case; a preset has at most 20 tags, kept once each whatever the case, and a user at most 50 presets.
+A name is 1 to 80 characters without control characters, unique among the user's presets whatever the case; a preset has at most 20 tags, kept once each whatever the case and without commas (the forms that edit a preset take its tags separated by commas), and a user at most 50 presets.
 `400` with `{error}` for one that breaks a rule, `409` for a name taken, `502` when checking a repository through the GitHub App needs its repositories and listing them fails.
 
 ```

@@ -44,3 +44,7 @@ test('picking a preset keeps the draft already written', () => {
   assert.equal(firstMessage('Review the open PRs', ''), 'Review the open PRs');
   assert.equal(firstMessage('', 'mine'), 'mine');
 });
+
+test('the text goes in as written, dollar signs and all', () => {
+  assert.equal(fillTemplate('Explain {text}', "shell's $$ and $& and $1"), "Explain shell's $$ and $& and $1");
+});
