@@ -73,7 +73,9 @@ pub async fn checked(
             "there's no agent called {AGENT}"
         )));
     };
-    if let Err(why) = crate::endpoint::chosen(
+    // An endpoint's model is kept by its id, as the model list names it, so the preset doesn't move to the agent's own
+    // provider if the endpoint goes.
+    let model = match crate::endpoint::chosen(
         &state.providers,
         owner,
         adapter.as_ref(),
@@ -81,14 +83,15 @@ pub async fn checked(
     )
     .await?
     {
-        return Err(PresetError::Invalid(why));
-    }
+        Ok(model) => model,
+        Err(why) => return Err(PresetError::Invalid(why)),
+    };
     if let Err(why) =
         crate::starting::from_grants(state, owner, &change.grants, Uuid::nil()).await?
     {
         return Err(PresetError::Invalid(why));
     }
-    Ok(change)
+    Ok(PresetChange { model, ..change })
 }
 
 /// What can be checked of a preset without the owner's accounts and grants: its name, first message and tags.
