@@ -263,8 +263,11 @@
     capabilities = on ? [...new Set([...capabilities, capability])] : capabilities.filter((c) => c !== capability);
   }
 
-  const toggleOwn = (name: string, on: boolean) =>
-    (ownChosen = on ? [...new Set([...ownChosen, name])] : ownChosen.filter((chosen) => chosen !== name));
+  /** Unchecked, a capability forgets the offer a preset granted it as: checked again, it's whatever the page lists now. */
+  function toggleOwn(name: string, on: boolean) {
+    if (!on) delete presetOffers[name];
+    ownChosen = on ? [...new Set([...ownChosen, name])] : ownChosen.filter((chosen) => chosen !== name);
+  }
 
   /** Unchecked, a graph forgets a preset's level: checked again, the session plans in it, as the page offers. */
   function toggleGraph(id: string, on: boolean) {

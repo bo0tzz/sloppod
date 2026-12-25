@@ -84,6 +84,7 @@
         <TimezoneSetting />
         <InstructionsSetting />
         <SkillsSection />
+        <PresetsSection />
         <StandingApprovals />
         <AutopilotSuggestionSetting />
       </section>
@@ -117,7 +118,6 @@
       {/if}
       <section id="sessions" class="flex flex-col gap-8" data-testid="settings-group-sessions">
         <Heading tag="h2" size="small" tabindex={-1} data-testid="settings-group-sessions-heading">Sessions</Heading>
-        <PresetsSection />
         <HostsSection />
         <TagsSection />
         <StorageSection />
