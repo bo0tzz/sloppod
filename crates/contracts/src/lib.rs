@@ -1269,8 +1269,9 @@ pub trait ProposalKind: Send + Sync {
     ) -> Result<Option<String>> {
         Ok(None)
     }
-    /// Why an undecided proposal can't be carried out as it would be approved any more, once what it acts on inside
-    /// sloppod changed under it: say, a mark on a work item whose description changed since. Such a proposal is
+    /// Why an undecided proposal can't be carried out as it would be approved any more, once what it acts on changed
+    /// under it: say, a mark on a work item whose description changed since, or a pull request to set to merge that
+    /// merged or was closed. Such a proposal is
     /// withdrawn and its author told, rather than shown to the user certain to fail. `None` while it still holds. The
     /// runtime asks when what it acts on changes, at approval, and now and then while it's undecided.
     async fn stale(&self, _session: &SessionContext, _payload: &Value) -> Result<Option<String>> {
