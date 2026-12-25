@@ -21,6 +21,7 @@ pub mod notices;
 pub mod open_handlers;
 pub mod outbox;
 pub mod owners;
+pub mod presets;
 pub mod previews;
 pub mod publications;
 pub mod pushes;

@@ -18,6 +18,7 @@
   import DeletedSessions from '#lib/components/DeletedSessions.svelte';
   import StorageSection from '#lib/components/StorageSection.svelte';
   import TagsSection from '#lib/components/TagsSection.svelte';
+  import PresetsSection from '#lib/components/PresetsSection.svelte';
   import { credentialKinds } from '#lib/presentation.ts';
 
   let credentials = $state<Credential[] | null>(null);
@@ -116,6 +117,7 @@
       {/if}
       <section id="sessions" class="flex flex-col gap-8" data-testid="settings-group-sessions">
         <Heading tag="h2" size="small" tabindex={-1} data-testid="settings-group-sessions-heading">Sessions</Heading>
+        <PresetsSection />
         <HostsSection />
         <TagsSection />
         <StorageSection />

@@ -182,6 +182,7 @@ async fn main() -> anyhow::Result<()> {
                 work_item: None,
                 images: Vec::new(),
                 uploads: Vec::new(),
+                tags: Vec::new(),
             };
             let session: Session = serde_json::from_value(
                 check(

@@ -113,6 +113,8 @@ pub struct NewSession<'a> {
     pub uploads: &'a [Uuid],
     /// When it was asked for, if before it's started: the user's request, for the trace of its start.
     pub requested_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Tags it's given, by name, made where the owner has none by that name; checked by the caller.
+    pub tags: &'a [String],
 }
 
 /// A session started for a work item that it couldn't claim: the item isn't the owner's, or isn't open any more.
@@ -194,6 +196,12 @@ async fn record_and_place(
     // (#478), until its agent has come up on it.
     if let Some(from) = new.workspace_copied_from {
         db::set_workspace_copied_from(&state.db, id, from).await?;
+    }
+    // Before its pod is placed, so its agent's first start has their instructions.
+    for tag in new.tags {
+        sloppod_db::tags::add_to_session(&state.db, new.owner, id, tag)
+            .await
+            .map_err(|e| anyhow::anyhow!("tagging the session {tag}: {e:?}"))?;
     }
     // Claimed with the session, so two sessions started from one file can't both link it: the one that can't have
     // them all isn't started. Before the work item, whose claim can't be taken back as simply.

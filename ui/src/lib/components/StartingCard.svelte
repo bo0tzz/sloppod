@@ -13,6 +13,7 @@
 
 <script lang="ts">
   import { Checkbox, Field, Input, LoadingSpinner, Text } from '@immich/ui';
+  import ModelField from './ModelField.svelte';
   import RepoGrantRows from './RepoGrantRows.svelte';
   import { capabilityDescriptions } from '#lib/presentation.ts';
 
@@ -38,6 +39,9 @@
     onCapability,
     onOwn,
     onGraph = () => {},
+    models,
+    model = $bindable(''),
+    tags = $bindable(''),
   }: {
     title: string;
     rows: RepoRow[];
@@ -65,6 +69,12 @@
     onCapability: (capability: string, on: boolean) => void;
     onOwn: (name: string, on: boolean) => void;
     onGraph?: (id: string, on: boolean) => void;
+    /** The models the session can run on; without them, the card offers no model or tags. */
+    models?: { value: string; name: string }[];
+    /** The model chosen, empty for the user's default. */
+    model?: string;
+    /** The tags it's given, typed separated by commas. */
+    tags?: string;
   } = $props();
 
 </script>
@@ -83,6 +93,12 @@
   <Field label="Title">
     <Input value={title} placeholder="Named by the agent once it knows the task" autocomplete="off" oninput={(event) => onTitle(event.currentTarget.value)} />
   </Field>
+  {#if models}
+    <ModelField label="Model" bind:value={model} {models} unset="Your default" testid="starting-model" />
+    <Field label="Tags">
+      <Input bind:value={tags} placeholder="Separated by commas" autocomplete="off" data-testid="starting-tags" />
+    </Field>
+  {/if}
 
   <RepoGrantRows
     {rows}

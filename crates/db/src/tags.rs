@@ -56,7 +56,7 @@ const MAX_RULES: usize = 50;
 pub const MAX_INSTRUCTIONS: usize = 32 * 1024;
 
 /// A tag's name, trimmed: 1 to 140 characters, none of them control characters.
-fn check_name(name: &str) -> TagResult<&str> {
+pub fn check_name(name: &str) -> TagResult<&str> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
         return Err(TagError::Invalid(format!(

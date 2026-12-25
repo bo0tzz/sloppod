@@ -168,6 +168,7 @@ pub fn routes() -> Router<AppState> {
         .merge(crate::tags::routes())
         .merge(crate::uploads::routes())
         .merge(crate::skills::routes())
+        .merge(crate::presets::routes())
         .layer(axum::middleware::map_response(
             sloppod_base::api_error::typed_rejections,
         ))
@@ -1008,6 +1009,15 @@ async fn create_session(
     let files = crate::uploads::for_new_session(&state.db, &user, &new.uploads)
         .await
         .map_err(crate::uploads::UploadError::into_api)?;
+    if new.tags.len() > sloppod_lifecycle::presets::MAX_TAGS {
+        return Err(bad_request(format!(
+            "a session starts with at most {} tags",
+            sloppod_lifecycle::presets::MAX_TAGS
+        )));
+    }
+    for tag in &new.tags {
+        crate::tags::check_name(tag)?;
+    }
     let agent = new.agent.as_deref().unwrap_or("claude-code");
     let Some(adapter) = state.agents.get(agent) else {
         return Err(bad_request(format!("there's no agent called {agent}")));
@@ -1148,6 +1158,7 @@ async fn create_session(
             images: &images,
             uploads: &new.uploads,
             requested_at: Some(requested_at),
+            tags: &new.tags,
         },
     )
     .await

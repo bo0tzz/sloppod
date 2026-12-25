@@ -45,6 +45,9 @@ pub mod api {
         /// Files uploaded for the first message (`POST /api/v1/uploads`), by id; with any, `prompt` may be empty.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub uploads: Vec<Uuid>,
+        /// Tags it's given as it's created, by name, made where the owner has none by that name (ADR 31).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub tags: Vec<String>,
     }
 
     /// A file uploaded to a session, kept by the runtime until the session's supervisor has written it to `path` in
@@ -80,6 +83,40 @@ pub mod api {
         pub params: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub credential: Option<String>,
+    }
+
+    /// A session preset: an owner's saved way to start a session. Starting from one fills the new-session page, and
+    /// the owner's click on Start grants what it holds.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+    pub struct Preset {
+        pub id: Uuid,
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub model: Option<String>,
+        pub grants: Vec<StartingGrant>,
+        pub tags: Vec<String>,
+        /// The first message, where `{text}` stands for what a deep link fills in.
+        pub template: String,
+        pub created_at: String,
+        pub updated_at: String,
+    }
+
+    /// A preset as the owner sends it, to add or to replace one whole.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+    pub struct PresetChange {
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub model: Option<String>,
+        #[serde(default)]
+        pub grants: Vec<StartingGrant>,
+        #[serde(default)]
+        pub tags: Vec<String>,
+        #[serde(default)]
+        pub template: String,
     }
 
     /// Tells a field that's `null` (`Some(None)`) from one that's absent (`None`, with `#[serde(default)]`).
