@@ -130,10 +130,25 @@ impl ProposalKind for Merge {
             .ok_or_else(|| Error::new("a file name in the diff couldn't be read"))
     }
 
+    /// Best effort, and bounded: it's asked under the proposal's row lock, and at approval, which a GitHub that's slow
+    /// or failing mustn't hold up; carrying it out refuses a pull request that isn't open anyway.
     async fn stale(&self, session: &SessionContext, payload: &Value) -> Result<Option<String>> {
+        if !super::acts_as_proposed(self, session, payload) {
+            return Ok(None);
+        }
         let repo = payload["repo"].as_str().unwrap_or_default();
-        let app = self.app(session, repo).await?;
-        moot(&app, payload).await
+        let read = async {
+            let app = self.app(session, repo).await?;
+            moot(&app, payload).await
+        };
+        match tokio::time::timeout(STALE_READ, read).await {
+            Ok(Ok(why)) => Ok(why),
+            Ok(Err(e)) => {
+                tracing::debug!(repo, number = %payload["number"], error = %e.0, "reading whether a pull request is still open");
+                Ok(None)
+            }
+            Err(_) => Ok(None),
+        }
     }
 
     async fn execute(
@@ -195,6 +210,8 @@ async fn check_mergeable(app: &GitHubApp, repo: &str, number: u64, pull: &Value)
     }
     Ok(())
 }
+
+const STALE_READ: Duration = Duration::from_secs(10);
 
 /// Why setting the pull request to merge is moot: it merged or was closed meanwhile. Without this, one sent back to a
 /// session that never answers stays in review for good.
