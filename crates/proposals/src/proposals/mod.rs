@@ -2891,7 +2891,7 @@ mod tests {
         let mut child = session(&["o/r"]);
         child.grants[0].params["branch"] = json!("sloppod/parent-01234567");
         child.grants[0].params["from"] = json!("sloppod/parent");
-        let base = |base: &str| current_base(&*app, &child, "o/r", base.to_owned());
+        let base = |base: &str| current_base(&app, &child, "o/r", base.to_owned());
         // The parent's branch the child started from, behind main: compared from main instead.
         assert_eq!(base("sloppod/parent").await.unwrap(), "main");
         // One with work of its own stays, as does a branch that isn't the session's, behind main or not.
@@ -2903,7 +2903,7 @@ mod tests {
         assert_eq!(base("main").await.unwrap(), "main");
         // The same branch in another repository isn't the session's.
         assert_eq!(
-            current_base(&*app, &child, "o/other", "sloppod/parent".into())
+            current_base(&app, &child, "o/other", "sloppod/parent".into())
                 .await
                 .unwrap(),
             "sloppod/parent"

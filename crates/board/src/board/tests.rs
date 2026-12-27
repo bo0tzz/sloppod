@@ -803,7 +803,7 @@ async fn plan(
     hub: &Arc<Hub>,
     session: &db::SessionRow,
     arguments: Value,
-) -> Result<String, String> {
+) -> std::result::Result<String, String> {
     call(db, hub, session, POST_PLAN, &arguments).await
 }
 
