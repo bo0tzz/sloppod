@@ -1,7 +1,9 @@
 use std::sync::Mutex;
 
+use async_trait::async_trait;
 use serde_json::json;
-use sloppod_contracts::{Grant, capability};
+use sloppod_contracts::forge::Comparison;
+use sloppod_contracts::{Error, Grant, Manifest, Result, capability};
 use sloppod_protocol::api::{ReviewPolicy, SessionKind};
 
 use super::*;
@@ -33,22 +35,25 @@ impl Fake {
 }
 
 #[async_trait]
-impl Source for Fake {
-    async fn default_branch(&self, _: &str) -> anyhow::Result<String> {
+impl Forge for Fake {
+    fn manifest(&self) -> Manifest {
+        Manifest::builtin("fake")
+    }
+
+    async fn compare(&self, _: &str, _: &str, _: &str) -> Result<Option<Comparison>> {
+        unreachable!("the board reads which files changed, not how")
+    }
+
+    async fn default_branch(&self, _: &str) -> Result<String> {
         let mut failing = self.default_failing.lock().unwrap();
         if *failing > 0 {
             *failing -= 1;
-            anyhow::bail!("GitHub is down");
+            return Err(Error::new("GitHub is down"));
         }
         Ok("main".into())
     }
 
-    async fn changed_paths(
-        &self,
-        _: &str,
-        base: &str,
-        head: &str,
-    ) -> anyhow::Result<Option<Vec<String>>> {
+    async fn changed_paths(&self, _: &str, base: &str, head: &str) -> Result<Option<Vec<String>>> {
         self.compared
             .lock()
             .unwrap()
@@ -56,16 +61,16 @@ impl Source for Fake {
         let mut failing = self.failing.lock().unwrap();
         if *failing > 0 {
             *failing -= 1;
-            anyhow::bail!("GitHub is down");
+            return Err(Error::new("GitHub is down"));
         }
         Ok(self.files.lock().unwrap().get(head).cloned())
     }
 
-    async fn branch_sha(&self, _: &str, _: &str) -> anyhow::Result<String> {
+    async fn branch_sha(&self, _: &str, _: &str) -> Result<String> {
         Ok("abc".into())
     }
 
-    async fn branch_exists(&self, _: &str, branch: &str) -> anyhow::Result<bool> {
+    async fn branch_exists(&self, _: &str, branch: &str) -> Result<bool> {
         Ok(!self.gone.lock().unwrap().contains(branch))
     }
 
@@ -74,7 +79,7 @@ impl Source for Fake {
         _: &str,
         branch: &str,
         pull: Option<u64>,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> Result<Option<String>> {
         self.looked_up
             .lock()
             .unwrap()
@@ -798,7 +803,7 @@ async fn plan(
     hub: &Arc<Hub>,
     session: &db::SessionRow,
     arguments: Value,
-) -> Result<String, String> {
+) -> std::result::Result<String, String> {
     call(db, hub, session, POST_PLAN, &arguments).await
 }
 

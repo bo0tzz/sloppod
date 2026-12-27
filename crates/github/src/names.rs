@@ -1,6 +1,7 @@
 //! How sloppod names things on GitHub: session branches and pull requests. Shared so every crate that builds a
 //! branch name or a pull request's link builds it the same way.
 
+use sloppod_contracts::forge::RepoName;
 use sloppod_contracts::{
     Grant, NAMED_BRANCHES, READ_WRITE, RepoGrant, SessionContext, capability, same_repo,
 };
@@ -167,9 +168,20 @@ pub fn pull_ref(repo: &str, number: u64) -> String {
     format!("{repo}#{number}")
 }
 
-/// Where the user finds a pull request.
+/// Where the user finds a pull request, on the forge its repository is on (ADR 40).
 pub fn pull_url(repo: &str, number: u64) -> String {
-    format!("https://github.com/{repo}/pull/{number}")
+    match RepoName::parse(repo) {
+        Some(repo) => repo.pull_url(number),
+        None => format!("https://github.com/{repo}/pull/{number}"),
+    }
+}
+
+/// Where the user finds an issue, on the forge its repository is on (ADR 40).
+pub fn issue_url(repo: &str, number: u64) -> String {
+    match RepoName::parse(repo) {
+        Some(repo) => repo.issue_url(number),
+        None => format!("https://github.com/{repo}/issues/{number}"),
+    }
 }
 
 /// What ends a notice that a pull request needs merging by hand: the agent can't merge, so the next step is the user's.

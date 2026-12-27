@@ -64,7 +64,7 @@ impl PullRequest {
         };
         let default = app.default_branch(repo).await.map_err(err)?;
         let base = arguments["base"].as_str().unwrap_or(&default).to_owned();
-        let base = super::current_base(&app, session, repo, base).await?;
+        let base = super::current_base(&*app, session, repo, base).await?;
         let head_sha = match pin_layers(&app, repo, &base, &[head.to_owned()]).await? {
             Ok(pins) => pins.into_iter().next().unwrap_or_default(),
             Err(unpinned) => return Ok(Err(unpinned)),
@@ -405,7 +405,7 @@ impl Stack {
             Some(base) => base.to_owned(),
             None => app.default_branch(repo).await.map_err(err)?,
         };
-        let base = super::current_base(&app, session, repo, base).await?;
+        let base = super::current_base(&*app, session, repo, base).await?;
         let mut heads: Vec<String> = Vec::new();
         for requested in requested {
             let head = head_branch(session, repo, requested["head"].as_str())?.to_owned();

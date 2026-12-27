@@ -193,7 +193,7 @@ impl ProposalKind for CodeReview {
             Some(base) => base.trim().to_owned(),
             None => app.default_branch(repo).await.map_err(err)?,
         };
-        let base = super::current_base(&app, session, repo, base).await?;
+        let base = super::current_base(&*app, session, repo, base).await?;
         let comparison = app
             .compare_if_found(repo, &base, head)
             .await
@@ -224,7 +224,7 @@ impl ProposalKind for CodeReview {
         }
         let repo = payload["repo"].as_str().unwrap_or_default();
         let app = super::github_for(&self.credentials, session, repo).await?;
-        branch_detail(&app, payload).await
+        branch_detail(&*app, payload).await
     }
 
     fn edit(&self, payload: &Value, edits: &Value) -> Result<Value> {

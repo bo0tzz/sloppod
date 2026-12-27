@@ -4,7 +4,8 @@
   import { api, type Credential, type Grant, type Session } from '#lib/api.ts';
   import { absoluteTime, bytes, timeAgo, tokens } from '#lib/format.ts';
   import { grantLabel, phases } from '#lib/presentation.ts';
-  import { boardHref, branchHref } from '#lib/repos.ts';
+  import { branchUrl } from '#lib/forge.ts';
+  import { boardHref } from '#lib/repos.ts';
 
   let {
     session,
@@ -77,7 +78,7 @@
         <a href={boardHref(session.repo)} class="truncate font-mono text-xs hover:underline">{session.repo}</a>
         {#if session.branch}
           <a
-            href={branchHref(session.repo, session.branch)}
+            href={branchUrl(session.repo, session.branch)}
             target="_blank"
             rel="noreferrer"
             class="text-muted truncate font-mono text-xs hover:underline"
