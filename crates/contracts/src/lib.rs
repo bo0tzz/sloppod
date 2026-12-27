@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod blob;
+pub mod forge;
 pub mod github;
 pub mod sealer;
 
@@ -289,15 +290,18 @@ pub fn same_repo(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-/// The URL a session clones `repo` from, on the git host `base` (`SLOPPOD_GIT_BASE`): GitHub's, or a fake one an
-/// end-to-end test's mock serves. Every clone URL a session is given is built here, so one place decides what a
-/// session's checkout comes from.
+/// The URL a session clones `repo` from: on its own forge when its name has a host (ADR 40), otherwise on the git host
+/// `base` (`SLOPPOD_GIT_BASE`), GitHub's or a fake one an end-to-end test's mock serves. Every clone URL a session is
+/// given is built here, so one place decides what a session's checkout comes from.
 pub fn clone_url(base: &str, repo: &str) -> String {
-    format!("{}/{repo}.git", base.trim_end_matches('/'))
+    match forge::RepoName::parse(repo) {
+        Some(hosted) if hosted.host.is_some() => format!("{}.git", hosted.url()),
+        _ => format!("{}/{repo}.git", base.trim_end_matches('/')),
+    }
 }
 
 /// Whether `repo` is shaped like a GitHub repository, `owner/name`, in the characters GitHub allows: safe to put in a
-/// URL or a path as it is.
+/// URL or a path as it is. A repository on another forge isn't one: [`forge::RepoName`] reads both.
 pub fn is_repo_name(repo: &str) -> bool {
     let Some((owner, name)) = repo.split_once('/') else {
         return false;
@@ -1410,6 +1414,10 @@ mod repo_tests {
         assert_eq!(
             clone_url("http://mock-git:8000/", "o/r"),
             "http://mock-git:8000/o/r.git"
+        );
+        assert_eq!(
+            clone_url("https://github.com", "git.example.com/o/r"),
+            "https://git.example.com/o/r.git"
         );
     }
 

@@ -26,6 +26,7 @@ import {
 import type { Color } from '@immich/ui';
 import type { ConfigSelectGroup, ConfigSelectOption, PlanEntry, ToolCallStatus, ToolKind } from './acp/types.ts';
 import type { CredentialKind, Grant, IssueUpdate, Phase, Proposal, ProposalStatus, Session, Waiting, WorkPlanChange } from './api.ts';
+import { issueUrl, pullUrl } from './forge.ts';
 import { timeAgo } from './format.ts';
 
 export const phases: Record<Phase, { label: string; color: Color; description: string }> = {
@@ -199,9 +200,9 @@ export function updateSummary(update: IssueUpdate, kind: 'issue' | 'pull_request
   return `#${update.number}${changes.length ? ` · ${changes.join(', ')}` : ''}`;
 }
 
-/** Where an issue or pull request an update touches lives on GitHub. */
+/** Where an issue or pull request an update touches lives. */
 export const updateHref = (repo: string, number: number, kind: 'issue' | 'pull_request'): string =>
-  `https://github.com/${repo}/${kind === 'issue' ? 'issues' : 'pull'}/${number}`;
+  kind === 'issue' ? issueUrl(repo, number) : pullUrl(repo, number);
 
 const counted = (count: number, one: string, many: string): string => `${count} ${count === 1 ? one : many}`;
 

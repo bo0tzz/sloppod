@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use opentelemetry::KeyValue;
 use serde_json::{Value, json};
+use sloppod_contracts::forge::Forge;
 use sloppod_contracts::{
     Error, Followed, ProposalKind, Repinned, RepoGrant, Result, SessionContext, operation,
 };
@@ -139,7 +140,7 @@ pub fn head_branch<'a>(
 /// Compared with that, commits already on the default branch would show as the change's, so the default branch
 /// stands in: compared from its merge base with the head, it shows the change alone. Any other base stays.
 async fn current_base(
-    app: &GitHubApp,
+    forge: &dyn Forge,
     session: &SessionContext,
     repo: &str,
     base: String,
@@ -153,15 +154,11 @@ async fn current_base(
     if !started_from {
         return Ok(base);
     }
-    let default = app.default_branch(repo).await.map_err(err)?;
+    let default = forge.default_branch(repo).await.map_err(err)?;
     if base == default {
         return Ok(base);
     }
-    match app
-        .compare_if_found(repo, &default, &base)
-        .await
-        .map_err(err)?
-    {
+    match forge.compare(repo, &default, &base).await.map_err(err)? {
         Some(behind) if behind.ahead_by == 0 => Ok(default),
         _ => Ok(base),
     }
@@ -169,18 +166,24 @@ async fn current_base(
 
 /// What a reviewer of a branch sees: the diff and commits from the base to the commit that was proposed, not
 /// wherever the branch is now. Nothing for a payload without one.
-async fn branch_detail(app: &GitHubApp, payload: &Value) -> Result<Value> {
+async fn branch_detail(forge: &dyn Forge, payload: &Value) -> Result<Value> {
     let Some(head) = payload["head_sha"].as_str() else {
         return Ok(json!({}));
     };
-    let comparison = app
+    let comparison = forge
         .compare(
             payload["repo"].as_str().unwrap_or_default(),
             payload["base"].as_str().unwrap_or_default(),
             head,
         )
         .await
-        .map_err(err)?;
+        .map_err(err)?
+        .ok_or_else(|| {
+            Error::new(format!(
+                "branch {head} not found on {}; push it first",
+                payload["repo"].as_str().unwrap_or_default()
+            ))
+        })?;
     Ok(json!({
         "diff": comparison.diff,
         "commits": comparison.commits.iter().map(|(sha, message)| json!({"sha": sha, "message": message})).collect::<Vec<_>>(),
@@ -2888,7 +2891,7 @@ mod tests {
         let mut child = session(&["o/r"]);
         child.grants[0].params["branch"] = json!("sloppod/parent-01234567");
         child.grants[0].params["from"] = json!("sloppod/parent");
-        let base = |base: &str| current_base(&app, &child, "o/r", base.to_owned());
+        let base = |base: &str| current_base(&*app, &child, "o/r", base.to_owned());
         // The parent's branch the child started from, behind main: compared from main instead.
         assert_eq!(base("sloppod/parent").await.unwrap(), "main");
         // One with work of its own stays, as does a branch that isn't the session's, behind main or not.
@@ -2900,7 +2903,7 @@ mod tests {
         assert_eq!(base("main").await.unwrap(), "main");
         // The same branch in another repository isn't the session's.
         assert_eq!(
-            current_base(&app, &child, "o/other", "sloppod/parent".into())
+            current_base(&*app, &child, "o/other", "sloppod/parent".into())
                 .await
                 .unwrap(),
             "sloppod/parent"

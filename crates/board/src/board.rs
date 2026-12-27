@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use axum::routing::get;
@@ -21,9 +20,9 @@ use tracing::Instrument;
 use uuid::Uuid;
 
 use sloppod_base::api_error::ApiResult;
+use sloppod_contracts::forge::Forge;
 use sloppod_db::db;
 use sloppod_db::notices::Receipt;
-use sloppod_github::GitHubApp;
 use sloppod_session::session::Hub;
 use sloppod_state::AppState;
 use sloppod_state::users::User;
@@ -83,62 +82,6 @@ impl Default for Pushes {
     }
 }
 
-/// What the board reads from GitHub.
-#[async_trait]
-pub trait Source: Send + Sync {
-    async fn default_branch(&self, repo: &str) -> anyhow::Result<String>;
-    /// The files `head` changes against `base`; `None` when either isn't on GitHub.
-    async fn changed_paths(
-        &self,
-        repo: &str,
-        base: &str,
-        head: &str,
-    ) -> anyhow::Result<Option<Vec<String>>>;
-    async fn branch_sha(&self, repo: &str, branch: &str) -> anyhow::Result<String>;
-    /// Whether `branch` is on GitHub; an error when GitHub can't say.
-    async fn branch_exists(&self, repo: &str, branch: &str) -> anyhow::Result<bool>;
-    /// The base of the open pull request from `branch`: `pull`'s if it's still open from there, otherwise any's.
-    async fn open_pull_base(
-        &self,
-        repo: &str,
-        branch: &str,
-        pull: Option<u64>,
-    ) -> anyhow::Result<Option<String>>;
-}
-
-#[async_trait]
-impl Source for GitHubApp {
-    async fn default_branch(&self, repo: &str) -> anyhow::Result<String> {
-        GitHubApp::default_branch(self, repo).await
-    }
-
-    async fn changed_paths(
-        &self,
-        repo: &str,
-        base: &str,
-        head: &str,
-    ) -> anyhow::Result<Option<Vec<String>>> {
-        GitHubApp::changed_paths(self, repo, base, head).await
-    }
-
-    async fn branch_sha(&self, repo: &str, branch: &str) -> anyhow::Result<String> {
-        GitHubApp::branch_sha(self, repo, branch).await
-    }
-
-    async fn branch_exists(&self, repo: &str, branch: &str) -> anyhow::Result<bool> {
-        GitHubApp::branch_exists(self, repo, branch).await
-    }
-
-    async fn open_pull_base(
-        &self,
-        repo: &str,
-        branch: &str,
-        pull: Option<u64>,
-    ) -> anyhow::Result<Option<String>> {
-        GitHubApp::open_pull_base(self, repo, branch, pull).await
-    }
-}
-
 /// Reads each push once it has landed: the files its branch changes now, and whom that overlaps.
 pub async fn run(state: AppState, mut pushes: mpsc::UnboundedReceiver<Pushed>) {
     while let Some(pushed) = pushes.recv().await {
@@ -161,7 +104,7 @@ async fn after_push(state: &AppState, pushed: &Pushed) -> anyhow::Result<()> {
     sloppod_github::record_credential(pushed.credential.as_deref());
     let app = state
         .credentials
-        .github_as(&pushed.owner, pushed.credential.as_deref())
+        .forge_for(&pushed.owner, &pushed.repo, pushed.credential.as_deref())
         .await?;
     push_landing(&state.db, &state.hub, &*app, pushed, LANDING).await
 }
@@ -171,7 +114,7 @@ async fn after_push(state: &AppState, pushed: &Pushed) -> anyhow::Result<()> {
 async fn push_landing(
     db: &PgPool,
     hub: &Arc<Hub>,
-    source: &dyn Source,
+    source: &dyn Forge,
     pushed: &Pushed,
     within: Duration,
 ) -> anyhow::Result<()> {
@@ -216,7 +159,7 @@ async fn push_landing(
 pub async fn branch_changed(
     db: &PgPool,
     hub: &Arc<Hub>,
-    source: &dyn Source,
+    source: &dyn Forge,
     session: &db::SessionRow,
     repo: &str,
     branch: &str,
@@ -324,7 +267,7 @@ fn granted_graphs(session: &db::SessionRow) -> BTreeSet<Uuid> {
 pub async fn pull_seen(
     db: &PgPool,
     hub: &Arc<Hub>,
-    source: &dyn Source,
+    source: &dyn Forge,
     pull: &db::PullSeen<'_>,
 ) -> anyhow::Result<()> {
     db::post_pull(db, pull).await?;
@@ -360,7 +303,7 @@ pub async fn pull_seen(
 pub async fn merged(
     db: &PgPool,
     hub: &Arc<Hub>,
-    source: &dyn Source,
+    source: &dyn Forge,
     pull: &db::PullSeen<'_>,
     receipt: &Receipt,
 ) -> anyhow::Result<()> {
@@ -451,7 +394,7 @@ pub async fn proposed(state: &AppState, session: &db::SessionRow, kind: &str, pa
     sloppod_github::record_credential(credential.as_deref());
     let app = match state
         .credentials
-        .github_as(&session.owner, credential.as_deref())
+        .forge_for(&session.owner, repo, credential.as_deref())
         .await
     {
         Ok(app) => app,

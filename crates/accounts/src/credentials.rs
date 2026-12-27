@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sloppod_base::memini::MeminiAdmin;
 use sloppod_base::vault::Vault;
+use sloppod_contracts::forge::{Forge, RepoName};
 use sloppod_contracts::{Grant, SessionContext, SessionRole};
 use sloppod_github::GitHubApp;
 use sloppod_protocol::api::{Credential, NewCredential, Rejected};
@@ -1438,6 +1439,20 @@ impl Credentials {
                 format!("the GitHub token {credential} this session acts with is gone")
             })?;
         self.github_user_client(&row).await
+    }
+
+    /// The forge `repo` is on, acting as [`Credentials::github_as`] says (ADR 40). GitHub is the only one so far: a
+    /// repository on another is an error, never looked for on GitHub.
+    pub async fn forge_for(
+        &self,
+        owner: &str,
+        repo: &str,
+        credential: Option<&str>,
+    ) -> anyhow::Result<Arc<dyn Forge>> {
+        if let Some(host) = RepoName::parse(repo).and_then(|repo| repo.host) {
+            anyhow::bail!("{repo} is on {host}, which sloppod isn't connected to");
+        }
+        Ok(self.github_as(owner, credential).await?)
     }
 
     /// The client acting with a `github-user` token row as read: what a check of the row's config, such as its reach,

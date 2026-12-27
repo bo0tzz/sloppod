@@ -24,12 +24,6 @@ export function boardHref(repo: string): string {
   return `/repos/${repo.split('/').map(encodeURIComponent).join('/')}`;
 }
 
-/** A branch of `owner/name` on GitHub; a branch name's slashes are path separators there. */
-export function branchHref(repo: string, branch: string): string {
-  const path = (value: string) => value.split('/').map(encodeURIComponent).join('/');
-  return `https://github.com/${path(repo)}/tree/${path(branch)}`;
-}
-
 /** One of the user's GitHub tokens (`github-user`) as a repository picker offers it. */
 export function tokenChoice(credential: Credential): TokenChoice {
   const config = credential.config as unknown as GitHubUserConfig;

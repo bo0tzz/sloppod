@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
+mod forge;
 pub mod names;
+
+pub use sloppod_contracts::forge::Comparison;
 
 pub const API: &str = "https://api.github.com";
 
@@ -419,14 +422,6 @@ fn installation_cached(entry: (Option<u64>, Instant), now: Instant) -> Option<Op
         NOT_INSTALLED_TTL
     };
     (now.duration_since(at) < ttl).then_some(id)
-}
-
-pub struct Comparison {
-    pub diff: String,
-    pub commits: Vec<(String, String)>,
-    pub ahead_by: u64,
-    /// The commit `head` resolved to.
-    pub head_sha: String,
 }
 
 /// The size of a commit's tree, as [`GitHubApp::tree_size`] counts it.

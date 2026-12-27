@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use serde_json::Value;
 use sloppod_protocol::api::{WorkDone, WorkState};
 
-use crate::pulls::pull_url;
 use sloppod_db::db::ProposalRow;
+use sloppod_github::names::{issue_url, pull_url};
 
 #[derive(Default)]
 struct Entry {
@@ -123,7 +123,7 @@ pub fn work_done(proposals: &[ProposalRow], watches: &[(String, i64, Value)]) ->
             let url = if entry.pull_request {
                 pull_url(&repo, number)
             } else {
-                format!("https://github.com/{repo}/issues/{number}")
+                issue_url(&repo, number)
             };
             Some((
                 at,
