@@ -1,10 +1,11 @@
-//! Where GitHub's webhook deliveries (#204) are passed on to what watches GitHub, as hints of what to look at again.
-//! Taking them stays in the runtime.
+//! Where webhook deliveries (#204), GitHub's and Forgejos' (ADR 40), are passed on to what watches the forges, as
+//! hints of what to look at again. Taking them stays in the runtime.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use sloppod_contracts::forge::is_hosted;
 use sloppod_db::fanout::{Outbox, Signal};
 use tokio::sync::broadcast;
 
@@ -30,7 +31,7 @@ pub enum About {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event {
-    /// `owner/name`, as GitHub names it.
+    /// Its whole name: `owner/name` on GitHub, `host/owner/name` on a Forgejo.
     pub repo: String,
     pub about: About,
 }
@@ -135,12 +136,16 @@ impl Events {
         self.heard(event);
     }
 
-    /// Passes a delivery on here, as another replica took it.
+    /// Passes a delivery on here, as another replica took it. Only GitHub's deliveries slow polling down: a Forgejo's,
+    /// signed with a secret one user set, can't stand for every watcher of its repository hearing of what changes, so
+    /// it only has them look again sooner, each through its own token.
     pub fn heard(&self, event: Event) {
-        self.delivered
-            .lock()
-            .unwrap()
-            .insert(event.repo.to_ascii_lowercase(), Instant::now());
+        if !is_hosted(&event.repo) {
+            self.delivered
+                .lock()
+                .unwrap()
+                .insert(event.repo.to_ascii_lowercase(), Instant::now());
+        }
         let _ = self.sender.send(Some(event));
     }
 

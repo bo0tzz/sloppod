@@ -794,6 +794,7 @@ async fn main() -> anyhow::Result<()> {
             traces::requests::layer,
         ))
         .route(webhooks::PATH, post(webhooks::receive))
+        .route(webhooks::FORGEJO_PATH, post(webhooks::receive_forgejo))
         .merge(publications::routes(get(publications::serve)))
         .route(oauth::CLIENT_PATH, get(oauth::client_document))
         .route("/healthz", get(|| async { "ok" }))

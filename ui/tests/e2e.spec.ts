@@ -7687,6 +7687,27 @@ test('a Forgejo account is added as a bot or as the user, and one limited to rep
   await renewing.getByRole('button', { name: 'Save' }).click();
   await expect(row('Robots').getByTestId('token-repositories')).toHaveText('Reaches 1 repository, can push to 1');
 
+  // Read again, a token limited to named repositories is read for those the user names now.
+  await row('Robots').getByRole('button', { name: 'Refresh repositories' }).click();
+  const rereading = row('Robots').getByTestId('refresh-form');
+  await expect(rereading.getByLabel('Repositories')).toHaveValue('git.example.com/forge/other');
+  await rereading.getByLabel('Repositories').fill('forge/other\nforge/docs');
+  const refreshed = page.waitForRequest((request) => request.method() === 'POST' && request.url().endsWith('/refresh'));
+  await rereading.getByRole('button', { name: 'Refresh', exact: true }).click();
+  expect((await refreshed).postDataJSON()).toEqual({ repositories: ['forge/other', 'forge/docs'] });
+  await expect(row('Robots').getByTestId('token-repositories')).toHaveText('Reaches 2 repositories, can push to 1');
+  await expect(rereading).toHaveCount(0);
+
+  // Its webhook's secret is set from its row, for the Forgejo's own path, and never shown.
+  const webhook = row('Robots').getByTestId('webhook-status');
+  await expect(webhook).toHaveText('No webhook: git.example.com is polled');
+  await row('Robots').getByRole('button', { name: 'Set webhook secret' }).click();
+  await expect(row('Robots').getByTestId('webhook-form')).toContainText('/webhooks/forgejo');
+  await row('Robots').getByLabel('Webhook secret').fill('forgejo-hook-secret');
+  await row('Robots').getByTestId('webhook-form').getByRole('button', { name: 'Save' }).click();
+  await expect(webhook).toHaveText('Webhook secret set');
+  await expect(page.getByText('forgejo-hook-secret')).toHaveCount(0);
+
   // Any other token says both itself, and only what was filled in is sent.
   await section.getByRole('button', { name: 'Add Forgejo account' }).click();
   await section.getByLabel('Name', { exact: true }).fill('Me');
@@ -9109,7 +9130,7 @@ test('Settings writes skills, adds one from GitHub and updates it after showing 
   expect(written.files).toContainEqual({ path: 'scripts/check.sh', size: 10, executable: true });
 
   // From GitHub, at the commit its default branch is at.
-  await section.getByRole('button', { name: 'Add from GitHub' }).click();
+  await section.getByRole('button', { name: 'Add from a repository' }).click();
   const fetch = section.getByTestId('skill-fetch');
   await fetch.getByLabel('Repository').fill('Dodaios/ste80-humanizer');
   await fetch.getByRole('button', { name: 'Fetch' }).click();

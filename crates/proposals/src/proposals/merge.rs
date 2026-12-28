@@ -59,12 +59,13 @@ impl ProposalKind for Merge {
             description: "Propose setting an open pull request you didn't open (e.g. a dependency update you \
                           reviewed), in a repository this session can push to, to merge once its required checks \
                           pass, at the head commit you reviewed (`sha`). A human reviews its diff; if its head moves \
-                          first, the proposal moves with it and is looked at again."
+                          first, the proposal moves with it and is looked at again. On a Forgejo, only pull requests from \
+                          this session's own branches."
                 .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "repo": {"type": "string", "description": "Repository as owner/name; needed when the session can push to more than one"},
+                    "repo": {"type": "string", "description": "Repository as owner/name (host/owner/name off GitHub); needed when the session can push to more than one"},
                     "number": {"type": "integer", "description": "The pull request's number"},
                     "sha": {"type": "string", "description": "The head commit you reviewed"},
                     "review": {"type": "boolean", "description": "Have another model review it before a human sees it; its findings come back to you", "default": false},

@@ -450,9 +450,8 @@ fn changes(repo: &str, number: u64, before: Option<&Seen>, now: &Seen) -> Vec<Ch
                 format!(" ({})", now.failing.join(", "))
             };
             changes.push(Change::act(format!(
-                "{pull}'s checks failed{which}; see them with `gh pr checks {number} --repo {repo}` and the logs \
-                 with `gh run view <run> --repo {repo} --log-failed`. If a failure isn't your change's (a flaky \
-                 check), re-run it with `gh run rerun <run> --repo {repo} --failed` rather than pushing."
+                "{pull}'s checks failed{which}; {}",
+                crate::ci::failed_checks(repo, number)
             )));
         } else if now.checks == "SUCCESS" && failed(&before.checks) {
             changes.push(Change::info(format!("{pull}'s checks pass again.")));

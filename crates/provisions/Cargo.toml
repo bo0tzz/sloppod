@@ -16,6 +16,7 @@ sloppod-accounts.workspace = true
 sloppod-base.workspace = true
 sloppod-contracts.workspace = true
 sloppod-db.workspace = true
+sloppod-forgejo.workspace = true
 sloppod-github.workspace = true
 sloppod-observe.workspace = true
 sloppod-protocol.workspace = true

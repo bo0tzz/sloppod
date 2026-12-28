@@ -1126,6 +1126,8 @@ export type ForgejoConfig = {
   /** The user named the repositories, since the token can't list them. */
   listed?: boolean;
   checked_at?: string;
+  /** Whether its webhook secret is set, so the Forgejo's deliveries are taken. */
+  webhook?: boolean;
 };
 
 /** A sign-in to a definition's server that has lapsed: only signing in again mends it. */
@@ -1642,7 +1644,9 @@ export const api = {
     // Not repeated: a ChatGPT login is checked by a refresh, which spends its refresh token.
     call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/secret`, { secret, other_account: otherAccount, repositories }, { repeatable: false }),
   /** Reads again what one of the user's GitHub or Forgejo tokens reaches, keeping the credential. */
-  refreshCredential: (id: string) => call<Credential>('POST', `/credentials/${encodeURIComponent(id)}/refresh`, {}),
+  /** With `repositories`, a Forgejo token limited to chosen ones is read again for those instead of the ones named before. */
+  refreshCredential: (id: string, repositories?: string[]) =>
+    call<Credential>('POST', `/credentials/${encodeURIComponent(id)}/refresh`, repositories === undefined ? {} : { repositories }),
   /** Uses one of a ChatGPT login's resets; `redeemRequestId` is made once per confirm and sent again on every retry, so it's safe to repeat. */
   useReset: (id: string, redeemRequestId: string, creditId?: string) =>
     call<UsedReset>('POST', `/credentials/${encodeURIComponent(id)}/resets/use`, { redeem_request_id: redeemRequestId, credit_id: creditId }, { repeatable: true }),

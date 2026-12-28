@@ -95,15 +95,36 @@
   }
 
   let refreshing = $state<string | null>(null);
+  /** A Forgejo token limited to repositories the user named, being read again: those it's for now, one a line. */
+  let refreshingFor = $state<string | null>(null);
+  let refreshRepositories = $state('');
+  let refreshError = $state<string | null>(null);
 
-  /** Reads a token's repositories again, as its forge has them now. */
+  function closeRefresh() {
+    refreshingFor = null;
+    refreshRepositories = '';
+    refreshError = null;
+  }
+
+  /** Reads a token's repositories again, as its forge has them now; one limited to named repositories, for those the
+   * user names now, at first the ones they named before. */
   async function refresh(credential: Credential) {
+    const { listed, repositories } = credential.config as Partial<ForgejoConfig>;
+    if (spec.kind === 'forgejo' && listed && refreshingFor !== credential.id) {
+      closeRefresh();
+      refreshingFor = credential.id;
+      refreshRepositories = (repositories ?? []).join('\n');
+      return;
+    }
     refreshing = credential.id;
+    refreshError = null;
     try {
-      await api.refreshCredential(credential.id);
+      await api.refreshCredential(credential.id, refreshingFor === credential.id ? typedNames(refreshRepositories) : undefined);
+      closeRefresh();
       await onChanged();
     } catch (e) {
-      toastManager.danger({ title: `Couldn't refresh ${credential.name}`, description: errorMessage(e) });
+      if (refreshingFor === credential.id) refreshError = errorMessage(e);
+      else toastManager.danger({ title: `Couldn't refresh ${credential.name}`, description: errorMessage(e) });
     } finally {
       refreshing = null;
     }
@@ -112,7 +133,9 @@
   let webhookFor = $state<string | null>(null);
   let webhookSecret = $state('');
   let webhookError = $state<string | null>(null);
-  const webhookUrl = `${location.origin}/webhooks/github`;
+  const webhookUrl = $derived(`${location.origin}/webhooks/${spec.kind === 'forgejo' ? 'forgejo' : 'github'}`);
+  /** Whose deliveries a credential's webhook secret is for: a GitHub App's, or a Forgejo's repositories'. */
+  const takesWebhook = $derived(spec.kind === 'github-app' || spec.kind === 'forgejo');
 
   function closeWebhook() {
     webhookFor = null;
@@ -288,6 +311,9 @@
                   Checked {timeAgo(token.checked_at)}
                 </span>
               {/if}
+              <span class="text-muted truncate text-xs" data-testid="webhook-status">
+                {token.webhook ? 'Webhook secret set' : `No webhook: ${token.host} is polled`}
+              </span>
             {:else if spec.kind === 'github-app'}
               <span class="text-muted truncate text-xs">{fieldLabel('app_id')}: <span class="font-mono">{credential.config.app_id}</span></span>
               <span class="text-muted truncate text-xs" data-testid="webhook-status">
@@ -312,7 +338,7 @@
                 Replace {spec.secret.label.toLowerCase()}
               </Button>
             {/if}
-            {#if spec.kind === 'github-app'}
+            {#if takesWebhook}
               <Button size="small" shape="round" variant="ghost" color="secondary" onclick={() => (webhookFor = credential.id)}>
                 {credential.config.webhook ? 'Change webhook secret' : 'Set webhook secret'}
               </Button>
@@ -392,6 +418,30 @@
               </div>
             </form>
           {/if}
+          {#if refreshingFor === credential.id}
+            <form
+              class="border-light-200 bg-light-50 flex w-full flex-col gap-3 rounded-2xl border p-4"
+              data-testid="refresh-form"
+              onsubmit={(event) => {
+                event.preventDefault();
+                refresh(credential);
+              }}
+            >
+              <Field
+                label="Repositories"
+                description="The token was made for chosen repositories, which it can't list: the ones it's for now, one a line. Each is checked with it."
+              >
+                <Textarea bind:value={refreshRepositories} rows={3} class="font-mono text-xs" placeholder="owner/name" spellcheck="false" />
+              </Field>
+              {#if refreshError}
+                <Alert color="danger" size="small">{refreshError}</Alert>
+              {/if}
+              <div class="flex justify-end gap-2">
+                <Button variant="ghost" color="secondary" shape="round" onclick={closeRefresh}>Cancel</Button>
+                <Button type="submit" shape="round" loading={refreshing === credential.id} disabled={refreshRepositories.trim() === ''}>Refresh</Button>
+              </div>
+            </form>
+          {/if}
           {#if webhookFor === credential.id}
             <form
               class="border-light-200 bg-light-50 flex w-full flex-col gap-3 rounded-2xl border p-4"
@@ -403,7 +453,9 @@
             >
               <Field
                 label="Webhook secret"
-                description="The secret set on the app's webhook, whose URL is {webhookUrl}. GitHub's deliveries then tell sloppod when its pull requests change, and polling slows to a backstop."
+                description={spec.kind === 'forgejo'
+                  ? `The secret set on the webhooks of this Forgejo's repositories or organizations, whose URL is ${webhookUrl} (docs/deploy.md says which events). Its deliveries then tell sloppod when its pull requests change, and sessions can wait on them.`
+                  : `The secret set on the app's webhook, whose URL is ${webhookUrl}. GitHub's deliveries then tell sloppod when its pull requests change, and polling slows to a backstop.`}
               >
                 <PasswordInput bind:value={webhookSecret} autocomplete="off" />
               </Field>

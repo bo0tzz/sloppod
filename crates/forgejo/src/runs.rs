@@ -1,14 +1,29 @@
-//! CI runs, as far as whether a session may act on one.
+//! CI runs, as far as whether a session may act on one, and a pull request's checks.
 
 use anyhow::Context;
 use serde_json::Value;
-use sloppod_contracts::forge::{RunHead, RunRef};
+use sloppod_contracts::forge::{Check, Pull, RunHead, RunRef};
 use sloppod_contracts::same_repo;
 
 use crate::Forgejo;
 use crate::pulls::has_no_branch;
 
 impl Forgejo {
+    /// A pull request and its head's checks, as [`Forgejo::pull_status`] reads them, without its reviews or whether it
+    /// merges.
+    pub async fn pull_checks(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> sloppod_contracts::Result<(Pull, Vec<Check>)> {
+        let pull = self.pull(repo, number).await?;
+        let checks = self
+            .checks(repo, &pull.head_sha)
+            .await
+            .map_err(crate::err)?;
+        Ok((pull, checks))
+    }
+
     /// Which branch and commit a workflow run, or the run a job is of, ran on; none when there's no such run. (15 has
     /// no jobs in its API, so there one is never found.) A run for a pull request is its head's, in a fork when that's
     /// where it is. What can't be told to be a branch of a repository comes without one, so a caller comparing it with

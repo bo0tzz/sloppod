@@ -200,7 +200,7 @@ impl Forgejo {
         })
     }
 
-    async fn checks(&self, repo: &str, sha: &str) -> anyhow::Result<Vec<Check>> {
+    pub(crate) async fn checks(&self, repo: &str, sha: &str) -> anyhow::Result<Vec<Check>> {
         if sha.is_empty() {
             return Ok(Vec::new());
         }

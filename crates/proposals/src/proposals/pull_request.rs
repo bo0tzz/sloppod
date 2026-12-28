@@ -154,7 +154,7 @@ impl ProposalKind for PullRequest {
                 "properties": {
                     "title": {"type": "string", "description": "Pull request title"},
                     "body": {"type": "string", "description": BODY},
-                    "repo": {"type": "string", "description": "Repository as owner/name; needed when the session can push to more than one"},
+                    "repo": {"type": "string", "description": "Repository as owner/name (host/owner/name off GitHub); needed when the session can push to more than one"},
                     "base": {"type": "string", "description": "Branch to merge into; defaults to the repository's default branch"},
                     "head": {"type": "string", "description": "Branch to open it from: the session branch (the default), `<session branch>-<name>` or a branch granted to you"},
                     "draft": {"type": "boolean", "description": "Open as a draft", "default": false},
@@ -757,7 +757,7 @@ impl ProposalKind for Stack {
                           Push every branch first. Pushing more while it's pending moves it to the new commits; if it was reviewed, \
                           that holds it from the user until you call request_review: don't withdraw it for that. They come \
                           from your session branch, branches named after it or branches granted to you. A human reviews them together; \
-                          once approved, sloppod opens them and links them as a stack on GitHub. If `base` is \
+                          once approved, sloppod opens them and links them as a stack on GitHub (GitHub only: a Forgejo has no stacks). If `base` is \
                           another branch whose pull request merges meanwhile, the stack follows it by itself, and \
                           you're told: don't withdraw it for that. Returns the proposal's id; check it with \
                           get_proposal."
@@ -765,7 +765,7 @@ impl ProposalKind for Stack {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "repo": {"type": "string", "description": "Repository as owner/name; needed when the session can push to more than one"},
+                    "repo": {"type": "string", "description": "Repository as owner/name (host/owner/name off GitHub); needed when the session can push to more than one"},
                     "base": {"type": "string", "description": "Branch the bottom pull request merges into; defaults to the repository's default branch"},
                     "pull_requests": {
                         "type": "array",

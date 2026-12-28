@@ -47,6 +47,12 @@ const KINDS: &[&str] = &[
 /// The kinds that are a token for repositories, which a repository grant can name (ADR 29, ADR 40).
 const REPOSITORY_TOKENS: &[&str] = &[GITHUB_USER, FORGEJO];
 
+/// Whether credentials of `kind` take a webhook secret: a GitHub App's, and a Forgejo's, whose webhooks are set up on
+/// its repositories or organizations.
+fn takes_webhooks(kind: &str) -> bool {
+    kind == GITHUB_APP || kind == FORGEJO
+}
+
 /// Codex's OAuth client and token endpoint, which refresh a ChatGPT login.
 const CHATGPT_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CHATGPT_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
@@ -124,14 +130,14 @@ pub struct CredentialRow {
     pub secret: Vec<u8>,
     pub is_default: bool,
     pub created_at: DateTime<Utc>,
-    /// A GitHub App's webhook secret (#204), sealed like `secret`.
+    /// A GitHub App's or a Forgejo's webhook secret (#204, ADR 40), sealed like `secret`.
     pub webhook_secret: Option<Vec<u8>>,
 }
 
 impl CredentialRow {
     pub fn to_api(&self) -> Credential {
         let mut config = self.config.clone();
-        if self.kind == GITHUB_APP {
+        if takes_webhooks(&self.kind) {
             config["webhook"] = Value::Bool(self.webhook_secret.is_some());
         }
         if let Some(config) = config.as_object_mut() {
@@ -1059,8 +1065,8 @@ impl Credentials {
         Ok(true)
     }
 
-    /// Sets or, with `None`, clears the webhook secret of one of the owner's GitHub Apps (#204). `None` for a
-    /// credential that isn't one of their GitHub Apps.
+    /// Sets or, with `None`, clears the webhook secret of one of the owner's GitHub Apps (#204) or Forgejos (ADR 40).
+    /// `None` for a credential that isn't one of theirs of those kinds.
     pub async fn set_webhook_secret(
         &self,
         owner: &str,
@@ -1076,7 +1082,11 @@ impl Credentials {
             Some(secret) => Some(self.vault.encrypt(secret.as_bytes())?),
             None => None,
         };
-        let Some(row) = self.owned(owner, GITHUB_APP, &id.to_string()).await? else {
+        let Some(row) = self
+            .get(owner, id)
+            .await?
+            .filter(|row| takes_webhooks(&row.kind))
+        else {
             return Ok(Ok(None));
         };
         sqlx::query("update credentials set webhook_secret = $1 where id = $2 and owner = $3")
@@ -1109,6 +1119,37 @@ impl Credentials {
             .iter()
             .map(|(owner, sealed)| Ok((owner.clone(), self.vault.decrypt(sealed)?)))
             .collect()
+    }
+
+    /// Every Forgejo credential with its webhook secret set, of every owner, with the secret unsealed. Each user sets
+    /// their own, so a delivery signed with one speaks only for its owner, and only of what its token reaches
+    /// ([`token_reaches`]).
+    pub async fn forgejo_webhook_secrets(&self) -> anyhow::Result<Vec<(CredentialRow, Vec<u8>)>> {
+        let rows: Vec<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "select {COLUMNS} from credentials where kind = $1 and webhook_secret is not null"
+        )))
+        .bind(FORGEJO)
+        .fetch_all(&self.db)
+        .await?;
+        rows.into_iter()
+            .filter_map(|row| {
+                let sealed = row.webhook_secret.clone()?;
+                Some(self.vault.decrypt(&sealed).map(|secret| (row, secret)))
+            })
+            .collect()
+    }
+
+    /// Whether one of the owner's Forgejos on `host` has its webhook secret set, so deliveries from there are taken.
+    pub async fn has_forgejo_webhook(&self, owner: &str, host: &str) -> sqlx::Result<bool> {
+        sqlx::query_scalar(
+            "select exists (select 1 from credentials where owner = $1 and kind = $2 \
+             and lower(config->>'host') = lower($3) and webhook_secret is not null)",
+        )
+        .bind(owner)
+        .bind(FORGEJO)
+        .bind(host)
+        .fetch_one(&self.db)
+        .await
     }
 
     /// Whether the owner's GitHub App has its webhook secret set, so its deliveries are taken (#204).

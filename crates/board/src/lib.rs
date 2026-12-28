@@ -4,6 +4,7 @@
 //! authorizer that feeds the board and rebases.
 
 pub mod board;
+pub mod ci;
 pub mod policies;
 pub mod pulls;
 pub mod rebases;

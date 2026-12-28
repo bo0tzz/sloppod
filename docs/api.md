@@ -1,6 +1,6 @@
 # Runtime API
 
-The runtime serves everything on one HTTP port (default 8080): the REST API under `/api/v1`, ACP over WebSocket at `/acp`, GitHub's webhook at `/webhooks/github` (below), the OAuth client's document and callback at `/oauth/client` and `/oauth/callback` (below), and the UI's static files at `/`.
+The runtime serves everything on one HTTP port (default 8080): the REST API under `/api/v1`, ACP over WebSocket at `/acp`, GitHub's webhook at `/webhooks/github` and Forgejos' at `/webhooks/forgejo` (below), the OAuth client's document and callback at `/oauth/client` and `/oauth/callback` (below), and the UI's static files at `/`.
 
 Deploy it behind an authenticating proxy that forwards the user's OIDC ID token (`Authorization: Bearer`, or a configured header or cookie); with an issuer configured, the runtime checks the token and takes the user from a configured claim (ADR 23).
 A request without a valid token is `401` (`unauthenticated`, below) with the message `not signed in: <the check that failed>`, and `503` (`unavailable`) when the identity provider's keys can't be fetched.
@@ -574,6 +574,7 @@ It's read again when a `github-user` token is, and as it is: with `listed`, the 
 `POST /credentials/{id}/refresh` takes `repositories` to name others for the same token, after one was renamed, say; empty, they're read from the Forgejo.
 What `account` says can't be changed, since grants were made by it: delete the credential and add it again.
 A token is only ever sent to the host it was added for.
+Its webhook secret is set as a GitHub App's is (`PUT /credentials/{id}/webhook-secret`), and `config.webhook` says whether it is: deliveries from the webhooks on that Forgejo's repositories signed with it are taken (see "A Forgejo's webhook", below).
 
 ```
 GET    /api/v1/credentials                -> Credential[]
@@ -582,7 +583,7 @@ POST   /api/v1/credentials/{id}/default   -> Credential   makes it the default f
 POST   /api/v1/credentials/{id}/refresh   -> Credential   body: {repositories?: string[] | string}, or none; reads a github-user or forgejo token's reach again from its forge (above); `repositories` only for a forgejo one
 POST   /api/v1/credentials/{id}/resets/use -> UsedReset   body: UseReset; uses one of the resets of its limits a ChatGPT login holds (Quotas, "Using a reset"); 400 for a credential that isn't a ChatGPT login, 404 for one that isn't the user's, 409 `conflict` when ChatGPT refused the login or the request and none was used, 502 `upstream` when whether one was used isn't known
 PUT    /api/v1/credentials/{id}/secret    -> Credential   body: {secret: string, other_account?: boolean, repositories?: string[] | string}; gives a credential a new secret in place, clearing a refusal (above), a forgejo one for other `repositories` if given; 400 for one that doesn't check out, another GitHub or Forgejo user's token or an oauth sign-in; 409 for a ChatGPT login of another account without other_account; 404 for one that isn't the user's
-PUT    /api/v1/credentials/{id}/webhook-secret -> Credential   body: {secret: string | null}; sets a GitHub App's webhook secret, or clears it with null; 400 for an empty one, 404 for one that isn't one of the user's GitHub Apps
+PUT    /api/v1/credentials/{id}/webhook-secret -> Credential   body: {secret: string | null}; sets a GitHub App's or a Forgejo's webhook secret, or clears it with null; 400 for an empty one, 404 for one that isn't one of the user's GitHub Apps or Forgejos
 DELETE /api/v1/credentials/{id}           -> 204
 ```
 
@@ -593,7 +594,7 @@ type CredentialKind =
   | "memini"             // secret: a memini admin key; config: {url: string, home?: string} (home: your personal namespace)
   | "chatgpt"            // secret: the auth.json of a `codex login` only sloppod uses; config: {account_id} (derived)
   | "github-user"        // secret: a fine-grained GitHub personal access token; config: {login, expires_at, repositories, writable, more_repositories, checked_at?} (derived; checked_at: when it was last read from GitHub, absent on one not read since sloppod kept that)
-  | "forgejo"            // secret: an access token of a Forgejo account; config: {host, account: "bot" | "personal", login, user_id, version, repositories, writable, more_repositories, listed, checked_at} (added with {url, account, login?, repositories?}, above; the rest derived)
+  | "forgejo"            // secret: an access token of a Forgejo account; config: {host, account: "bot" | "personal", login, user_id, version, repositories, writable, more_repositories, listed, checked_at, webhook} (added with {url, account, login?, repositories?}, above; the rest derived; webhook: whether its webhook secret is set)
   | "token"              // secret: a token an own capability's server takes; config: {header?: string} (sent as that header, else as a bearer token)
   | "oauth"              // a sign-in to one definition's server (below), made only by signing in, never by POST /credentials (400); config: {definition, resource, issuer, authorization_endpoint, token_endpoint, revocation_endpoint?, client_id, registration: "pre-registered" | "cimd" | "dcr", token_auth, scopes, signed_in_at, signed_out?: {at, reason}, challenged?: string[]}; secret: the tokens, and a client secret if it has one, never returned
   | "endpoint";          // secret: the key of an Anthropic-compatible endpoint (#461); config: {url: string, models: string[], context_windows?: {[model]: number}} (models given as a list, or one string of names separated by commas or spaces; context_windows, each of its models' window in tokens, at least 1000, as an object or one string of `model=tokens` pairs; 400 for one that names no model of its or isn't a number)
@@ -1691,7 +1692,8 @@ A skill is at most 500 files and 4 MiB, a user has at most 50, and all of a user
 
 A skill comes from one of two places:
 - **Written in Settings** (`files`): its files as text (`content`), or base64 (`content_b64`) for one that isn't, each with `executable`.
-- **A directory of a GitHub repository at a commit** (`git`): the runtime fetches the repository's tarball at that commit, with the GitHub App's installation token when it's on the repository and a public-data token otherwise, and keeps the directory's regular files (symbolic links are left out) with whether each is executable.
+- **A directory of a repository at a commit** (`git`): the runtime fetches the repository's tarball at that commit, with the GitHub App's installation token when it's on the repository and a public-data token otherwise, and keeps the directory's regular files (symbolic links are left out) with whether each is executable.
+  A repository on a Forgejo is named whole, `host/owner/name` ([ADR 40](adr/0040-forges.md)), and its archive is fetched with one of the user's Forgejo tokens for that host, one that reaches it if they have one; without a token for the host, `400`.
   `POST /api/v1/skills/fetch` fetches one at a branch, tag or commit (`ref`; the default branch when empty) without storing it, and answers with the commit it named, which is what `POST` and `PUT` then take: a skill from a repository is pinned to a commit, and moving it to another is the owner's own change.
   Given `skill`, the fetch also answers with `changes` against that skill, which Settings shows as a diff before the owner takes the update, since a skill's scripts run in their pods.
 
@@ -1973,6 +1975,26 @@ It's built from settings only (`publicUrl`, `oauth.clientName`), the same for ev
 Others are taken and ignored.
 Polling stays as a backstop, since a delivery can be lost and GitHub sends none when a pull request comes to conflict with its base: once a repository's deliveries arrive (one in the last 6 hours), what's on it is polled every five minutes rather than every minute (pull requests' watches, undecided proposals, the issues and pull requests work items link to) or every 30 seconds (stacks and pull requests waiting to merge).
 A repository without deliveries is polled as before.
+A Forgejo sends this path its deliveries' signature too (`X-Hub-Signature-256`), so one that comes with `X-Forgejo-Event` or `X-Gitea-Event` is refused here (`400`): it goes to its own path.
+
+### A Forgejo's webhook
+
+`POST /webhooks/forgejo` takes the deliveries of a Forgejo's webhooks ([ADR 40](adr/0040-forges.md)), set up on its repositories or organizations as `docs/deploy.md` describes.
+Like GitHub's, it acts as no user, and the authenticating proxy lets it through without signing in.
+A delivery is taken only if its `X-Forgejo-Signature` is the body's HMAC-SHA256, in hex alone, with the webhook secret of a Forgejo some user added (`PUT /api/v1/credentials/{id}/webhook-secret`, above), compared in constant time.
+Each user sets their own secret, so a delivery speaks only for the owner of the credential whose secret signed it, and only of a repository that credential's token reaches (its `repositories`, or any on its host for one that reaches more than were listed).
+Its `repository` (or, for its CI's runs and jobs, the run's) is named `<host>/<full_name>`, the host taken from its `html_url`, and one that no signing credential's token reaches on that host gets `401`: one user's secret can't speak for a repository they don't reach, another host's, or GitHub's.
+It's taken only once by its `X-Forgejo-Delivery` id on that host, kept for 30 days.
+Unsigned or signed otherwise gets `401`, one taken before `409`, one without a delivery id, a JSON body or a repository `400`, and one taken `204`.
+It fires only the waits of the sessions of the owners whose credential signed it, and has what follows pull requests, proposals and work items' links on its repository look again sooner, each through its own session's or owner's token, as at a poll: a delivery one user forged can make another's look early, never tell them anything.
+Unlike GitHub's, it doesn't slow polling of its repository down, since it can't stand for every watcher there hearing of what changes.
+
+| Event (`X-Forgejo-Event`) | Looks again at |
+| --- | --- |
+| `pull_request` (which covers its pushes, labels and assignees), `pull_request_approved`, `pull_request_rejected`, `pull_request_comment`, `issue_comment` on a pull request | that pull request, as for GitHub's |
+| `workflow_run_` and `workflow_job_` `success`, `failure`, `cancelled` or `skipped`, `action_run_success` and `action_run_failure` | every pull request watched on the repository, as for GitHub's `status`: a Forgejo sends no event for a commit's status, so its own CI's finishing stands for them, and others' statuses are only seen by polling |
+| `push` | the undecided proposals on the repository |
+| `issues` opened, closed, reopened, or with its labels changed | a work item's link to that issue |
 
 ## ACP at `/acp`
 
@@ -2337,6 +2359,8 @@ Its agent sets a **wait** with sloppod's `wait_for {reason, until?, events?, pul
   Every wait has a timer, since webhooks get missed: without `until` it's the chart's `session.waits.default` (7 days), and it has to be at least `session.waits.minimum` (10 minutes) and at most `session.waits.maximum` (30 days) away.
 - `events` is a list of up to 10 `{event, repo, filter?}`: a GitHub webhook event's name (`pull_request`, `workflow_run`, `issue_comment`, `release`, …) on a repository.
   The event has to be one the owner's GitHub App subscribes to (its `events` in GitHub's `GET /app`), the App has to be installed on the repository and have its webhook secret set (see GitHub's webhook above), and the session has to hold a grant for the repository; otherwise `wait_for` refuses, saying why.
+  On a Forgejo, `repo` is `host/owner/name` and `event` one a Forgejo sends (`X-Forgejo-Event`: `pull_request`, `issue_comment`, `workflow_run_failure`, …; see "A Forgejo's webhook" above), and one of the owner's Forgejos on that host has to have its webhook secret set.
+  Which events a repository's webhook sends, and whether it has one, only its administrators can read, so that isn't checked.
   `filter` is a [CEL](https://cel.dev) expression on the delivery's `payload` (and `event`, its name), e.g. `payload.action == 'completed' && payload.workflow_run.name == 'deploy'`, up to 1000 characters; one that doesn't compile is refused.
   CEL rather than jq because CEL always terminates: these expressions are written by agents and evaluated in the runtime on every matching delivery (each gets 100 ms at most).
   A filter that fails on a delivery, e.g. on a field its payload lacks, doesn't hold.
@@ -2353,6 +2377,7 @@ News, messages and waking the session clear nothing.
 **Firing.**
 The runtime checks timers every minute (by default: end-to-end tests set `SLOPPOD_WAIT_TICK`, which sets this, how often it looks for due checks and how often it parks waiting sessions), and at startup, so waits survive a restart (they're kept in `session_waits`); checks are under "Checks" below.
 A delivery from GitHub's webhook fires a wait listening for its event on its repository whose filter holds, if the delivery was signed with the webhook secret of a GitHub App the session's owner added (another owner's App can't fire it) and the session still holds a grant for the repository.
+A Forgejo's fires one the same way, signed with the webhook secret of one of the owner's Forgejos on the repository's host.
 Either way the wait ends (`ended`: `time` or `event`) and the session gets a notice that asks it to act, so it's woken if it's parked, by the same rules as news (above): a deleted session, a sub-session whose tree runs as many as it may, one waiting for its usage limit or one an autopilot run holds keeps the notice for its next wake.
 The notice names the wait (its id and reason) and what fired: the timer running out (and which events didn't come first), or the event with its action, the URL of what it's about (a comment or review, or its pull request, issue, release or workflow run) and its payload trimmed to about 4 KB (accounts reduced to their logins, API URLs, node ids and the repository's details left out).
 The notice is kept with the wait as it ends, and marked told once the session's queue has kept it; one a restart or a failure came between is told at the next check of the timers, so a wait that fired is never lost.
@@ -2397,6 +2422,8 @@ This covers the checks GitHub has published by then: one a workflow adds much la
 Reads are ordered by when they started, on the database's clock: one that started before the last applied is dropped, so a slow read of an old head can't fire the wait after a later one followed a push.
 Reads that are due run apart from the timers, 4 at a time, looked for every 30 seconds.
 Without the `check_run` and `workflow_run` subscriptions (`docs/deploy.md`) the wait sees checks finishing at its 5-minute reads, or at a `check_suite` or `status` delivery.
+On a Forgejo (`repo` is `host/owner/name`), the checks are the head commit's statuses, the newest of each context, which its own CI sets too, read with the token the session acts with there; they're read again at a delivery of a run or job of its CI finishing on the head commit or for the pull request, or a `pull_request` that was `synchronized`, `closed` or `reopened`.
+A status is running while `pending`, and fails as `failure` or `error`; one run again that comes out the same isn't told apart from the first, since a Forgejo's statuses have no run of their own.
 - A check run counts as finished once its status is `completed`, and as failed when its conclusion is `failure`, `timed_out`, `cancelled`, `startup_failure` or `action_required` (`success`, `neutral`, `skipped` and `stale` don't fail); a status counts while `pending` or `expected`, and fails as `failure` or `error`.
 - A head commit with no checks yet doesn't fire it, since CI may not have started on it; nor does one with more than the 100 checks a read takes, unless one of those fails (`checks: "failed"`): the timer covers both.
 - A pull request merged or closed fires it too, saying so.

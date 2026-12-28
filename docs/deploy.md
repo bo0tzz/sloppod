@@ -153,6 +153,11 @@ Everything else is added in the UI, under Settings, after the first login:
   A token of your own account works too: say it's personal, and a session acts with it, as you, only where you name it or approve its request.
   For other repositories, make a new token for them and give it to the same credential with `PUT /api/v1/credentials/{id}/secret` and `repositories` (docs/api.md), so sessions' grants keep working.
   For now sessions clone, read and push there; proposing pull requests and issues comes later.
+- **A Forgejo's webhook, optionally:** without it, the runtime polls the Forgejo for what changes on the pull requests it follows, and sessions can't wait on its events (`wait_for`'s `events`).
+  Make a secret (`openssl rand -hex 32`) and set it on the Forgejo under Settings (**Set webhook secret** on its row).
+  Then on each repository sessions work on, or once on the organization that owns them, add a webhook under Settings, Webhooks, **Add webhook**, **Forgejo**: its target URL `https://<sloppod's host>/webhooks/forgejo`, method `POST`, content type `application/json`, the same secret, and **All events**, or custom ones covering at least pushes, issues and their comments, pull requests with their reviews and synchronizing, and, with the Forgejo's own CI, its workflow runs and jobs (the CI's runs finishing are how sloppod hears of checks, since a Forgejo sends no event for a commit's status).
+  A delivery is taken only signed with the secret of a Forgejo added for its repository's host, so the webhook's repository has to be on the host you added the Forgejo with.
+  The path has to reach the runtime without signing in, as GitHub's does (see [Exposing the UI](#exposing-the-ui)).
 - **A ChatGPT login, optionally:** for Codex reviews of proposals ([ADR 24](adr/0024-automated-review-before-human-review.md)).
   Log in with a fresh Codex home (`CODEX_HOME=$(mktemp -d) codex login`) and paste that directory's `auth.json`.
   The runtime keeps the tokens and refreshes them; refresh tokens are single-use, so don't use that login anywhere else.
@@ -1261,6 +1266,7 @@ A proxy in front must not replace or drop the header.
 
 **GitHub's webhook** (`POST /webhooks/github`) is the one path that has to reach the runtime without a user: GitHub can't sign in.
 The runtime authenticates it itself, taking only deliveries signed with a GitHub App's webhook secret (`X-Hub-Signature-256`) and each only once (`X-GitHub-Delivery`; one sent again gets `409`), and a delivery only makes it look at GitHub sooner: what it says isn't acted on.
+A Forgejo's webhook (`POST /webhooks/forgejo`) is the same, signed with a Forgejo's webhook secret (`X-Forgejo-Signature`): with one added, give it a rule of its own on the same HTTPRoute, matching `{type: Exact, value: /webhooks/forgejo}` with `method: POST`.
 With Envoy Gateway, give the path its own HTTPRoute that no `SecurityPolicy` targets, and have the OIDC one target sloppod's main HTTPRoute rather than the Gateway (a Gateway-wide policy covers every route on it):
 
 ```yaml

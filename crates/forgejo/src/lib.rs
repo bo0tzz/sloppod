@@ -15,6 +15,7 @@ use sloppod_contracts::{Error, Manifest, Result};
 use sloppod_protocol::link::GitIdentity;
 use tokio::sync::OnceCell;
 
+mod archive;
 mod diff;
 mod history;
 mod http;

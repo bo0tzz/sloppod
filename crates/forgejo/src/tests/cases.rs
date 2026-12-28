@@ -1318,3 +1318,72 @@ async fn a_run_is_of_the_branch_it_ran_on_in_the_repository_thats_in() {
     fake.data(|data| data.is_15 = true);
     assert_eq!(forgejo.run_head(REPO, RunRef::Job(5)).await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn a_pull_requests_checks_are_read_without_its_reviews() {
+    let (fake, forgejo) = fake().await;
+    let sha = feature(&fake, &[("x", Some("x"))]);
+    let number = pull_from(&fake, "feature");
+    status(&fake, &sha, 1, "build", "failure");
+    status(&fake, &sha, 2, "build", "success");
+    status(&fake, &sha, 3, "test", "pending");
+    let (pull, checks) = forgejo.pull_checks(REPO, number).await.unwrap();
+    assert_eq!(
+        (pull.number, pull.head_sha.as_str()),
+        (number, sha.as_str())
+    );
+    let checks: Vec<_> = checks.iter().map(|c| (c.name.as_str(), c.state)).collect();
+    assert_eq!(
+        checks,
+        [
+            ("build", CheckState::Success),
+            ("test", CheckState::Pending)
+        ]
+    );
+    assert!(forgejo.pull_checks(REPO, 999).await.is_err());
+}
+
+#[tokio::test]
+async fn a_skills_commit_and_archive_are_fetched_with_the_token() {
+    let (fake, forgejo) = fake().await;
+    let main = fake.head(R, "main");
+    assert_eq!(
+        forgejo.commit_at(REPO, "HEAD").await.unwrap(),
+        Some(main.clone())
+    );
+    assert_eq!(
+        forgejo.commit_at(REPO, "main").await.unwrap(),
+        Some(main.clone())
+    );
+    assert_eq!(forgejo.commit_at(REPO, "nothing").await.unwrap(), None);
+    fake.answer_instead(
+        &format!("GET /repos/o/r/archive/{main}.tar.gz"),
+        200,
+        json!("x".repeat(100)),
+    );
+    let archive = forgejo.tarball(REPO, &main, 1000).await.unwrap();
+    assert_eq!(archive.len(), 102, "the answer as it came");
+    assert!(
+        fake.requests()
+            .contains(&format!("GET /repos/o/r/archive/{main}.tar.gz")),
+        "with the token: {:?}",
+        fake.requests()
+    );
+    let refused = forgejo
+        .tarball(REPO, &main, 50)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("over"), "{refused}");
+    assert!(
+        forgejo.tarball(REPO, "main", 1000).await.is_err(),
+        "a branch moves"
+    );
+    assert!(
+        forgejo
+            .tarball("other.example.org/o/r", &main, 1000)
+            .await
+            .is_err(),
+        "another host's"
+    );
+}

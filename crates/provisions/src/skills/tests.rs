@@ -146,7 +146,7 @@ struct Fake {
 }
 
 /// A GitHub API with `o/skills`, whose `main` is at [`COMMIT`], and a client for it.
-async fn github(archive: Vec<u8>) -> GitHubApp {
+async fn github(archive: Vec<u8>) -> Source {
     async fn commit(Path((_, _, reference)): Path<(String, String, String)>) -> Response {
         match reference.as_str() {
             "main" | COMMIT => COMMIT.into_response(),
@@ -170,7 +170,9 @@ async fn github(archive: Vec<u8>) -> GitHubApp {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await });
-    GitHubApp::for_user_with_api(&api, "token".into(), "octo".into()).unwrap()
+    Source::GitHub(std::sync::Arc::new(
+        GitHubApp::for_user_with_api(&api, "token".into(), "octo".into()).unwrap(),
+    ))
 }
 
 fn writing_archive() -> Vec<u8> {
@@ -228,6 +230,86 @@ async fn a_fetch_is_refused_for_what_isn_t_there_or_isn_t_a_skill() {
     );
     assert!(message(fetch(&github, "not a repo", "", "main").await).contains("owner/name"));
     assert!(message(fetch(&github, "o/skills", "../x", "main").await).contains("../x"));
+}
+
+/// A Forgejo on `git.example.com` with `o/skills`, whose `main` is at [`COMMIT`], and a client for it.
+async fn forgejo(archive: Vec<u8>) -> Source {
+    async fn branch(Path((_, _, branch)): Path<(String, String, String)>) -> Response {
+        match branch.as_str() {
+            "main" => axum::Json(serde_json::json!({"name": "main", "commit": {"id": COMMIT}}))
+                .into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+    async fn commit(Path((_, _, sha)): Path<(String, String, String)>) -> Response {
+        match sha.as_str() {
+            COMMIT => axum::Json(serde_json::json!({"sha": COMMIT})).into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+    async fn archived(
+        State(fake): State<Arc<Fake>>,
+        Path((_, _, file)): Path<(String, String, String)>,
+    ) -> Response {
+        assert_eq!(
+            file,
+            format!("{COMMIT}.tar.gz"),
+            "the archive is fetched at the commit"
+        );
+        fake.archive.clone().into_response()
+    }
+    let router = Router::new()
+        .route(
+            "/api/v1/repos/{owner}/{name}/branches/{branch}",
+            get(branch),
+        )
+        .route(
+            "/api/v1/repos/{owner}/{name}/git/commits/{sha}",
+            get(commit),
+        )
+        .route("/api/v1/repos/{owner}/{name}/archive/{file}", get(archived))
+        .with_state(Arc::new(Fake { archive }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    Source::Forgejo(Arc::new(
+        Forgejo::with_base(&base, "git.example.com", "token".into(), "bot".into()).unwrap(),
+    ))
+}
+
+#[tokio::test]
+async fn a_skill_is_fetched_from_a_forgejo() {
+    let forgejo = forgejo(writing_archive()).await;
+    let (source, skill) = fetch(&forgejo, "git.example.com/o/skills", "writing", "main")
+        .await
+        .unwrap();
+    assert_eq!(
+        source,
+        GitSource {
+            repo: "git.example.com/o/skills".into(),
+            path: "writing".into(),
+            commit: COMMIT.into(),
+        }
+    );
+    assert_eq!(skill.name, "writing");
+    let message = |r: SkillResult<(GitSource, Skill)>| match r {
+        Err(SkillError::Invalid(message)) => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    assert!(
+        message(fetch(&forgejo, "git.example.com/o/skills", "writing", "nope").await)
+            .contains("Forgejo token")
+    );
+    assert!(
+        message(fetch(&forgejo, "o/skills", "writing", "main").await)
+            .contains("isn't on the forge"),
+        "a GitHub repository isn't looked for on a Forgejo"
+    );
+    let github = github(writing_archive()).await;
+    assert!(
+        message(fetch(&github, "git.example.com/o/skills", "writing", "main").await)
+            .contains("isn't on the forge")
+    );
 }
 
 #[test]
@@ -565,4 +647,45 @@ async fn a_skill_at_its_largest_fits_in_a_request_that_stores_it() {
         post("x".repeat(MAX_BODY_BYTES)).await,
         StatusCode::PAYLOAD_TOO_LARGE
     );
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_skill_on_a_forgejo_is_fetched_with_a_token_for_its_host(db: PgPool) {
+    let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+    let credentials = Credentials::new(
+        db.clone(),
+        sloppod_base::vault::Vault::from_base64(&key).unwrap(),
+    )
+    .await
+    .unwrap();
+    const REPO: &str = "git.example.com/o/skills";
+    let refusal = |r: SkillResult<Source>| match r {
+        Err(SkillError::Invalid(message)) => message,
+        Err(e) => panic!("expected a refusal, got {e:?}"),
+        Ok(_) => panic!("expected a refusal"),
+    };
+    assert!(refusal(source(&credentials, "dev", REPO).await).contains("needs a Forgejo token"));
+    let token = |host: &str| Forgejo::new(host, "token".into(), "bot".into()).unwrap();
+    credentials
+        .add_forgejo_client("dev", serde_json::json!({}), token("other.example.org"))
+        .await;
+    credentials
+        .add_forgejo_client(
+            "someone-else",
+            serde_json::json!({}),
+            token("git.example.com"),
+        )
+        .await;
+    assert!(
+        refusal(source(&credentials, "dev", REPO).await).contains("needs a Forgejo token"),
+        "neither another host's token nor another owner's"
+    );
+    credentials
+        .add_forgejo_client("dev", serde_json::json!({}), token("git.example.com"))
+        .await;
+    match source(&credentials, "dev", REPO).await {
+        Ok(Source::Forgejo(forgejo)) => assert_eq!(forgejo.host(), "git.example.com"),
+        _ => panic!("expected the token for git.example.com"),
+    }
+    assert!(refusal(source(&credentials, "dev", "o/r/x").await).contains("isn't a repository"));
 }

@@ -105,7 +105,7 @@ impl ProposalKind for IssueUpdates {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "repo": {"type": "string", "description": "Repository as owner/name; needed when the session can push to more than one"},
+                    "repo": {"type": "string", "description": "Repository as owner/name (host/owner/name off GitHub); needed when the session can push to more than one"},
                     "updates": {
                         "type": "array",
                         "maxItems": MAX_UPDATES,

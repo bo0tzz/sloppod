@@ -4404,8 +4404,8 @@ function inspectAgain(credential, secret, named) {
 }
 
 function addCredential({ kind, name, config }) {
-  // A GitHub App shows whether its webhook secret is set (#204).
-  if (kind === 'github-app') config = { ...config, webhook: config.webhook ?? false };
+  // A GitHub App and a Forgejo show whether their webhook secret is set (#204, ADR 40).
+  if (kind === 'github-app' || kind === 'forgejo') config = { ...config, webhook: config.webhook ?? false };
   const credential = {
     id: randomUUID(),
     kind,
@@ -4476,9 +4476,13 @@ async function handleCredentials(req, res, parts) {
   }
   if (parts.length === 3 && parts[2] === 'refresh' && method === 'POST') {
     if (!isRepoToken(credential)) return json(res, 404, { error: 'credential not found' });
-    const inspected = inspectAgain(credential, tokenSecrets.get(credential.id) ?? '');
+    const body = await readBody(req);
+    if (body.repositories !== undefined && credential.kind !== 'forgejo') {
+      return json(res, 400, { error: "only a Forgejo token comes with the `repositories` it's for" });
+    }
+    const inspected = inspectAgain(credential, tokenSecrets.get(credential.id) ?? '', body.repositories);
     if (inspected.error) return json(res, 400, { error: inspected.error });
-    credential.config = inspected.config;
+    credential.config = { ...inspected.config, ...(credential.kind === 'forgejo' ? { webhook: credential.config.webhook ?? false } : {}) };
     return json(res, 200, credential);
   }
   if (parts.length === 4 && parts[2] === 'resets' && parts[3] === 'use' && method === 'POST') {
@@ -4524,14 +4528,14 @@ async function handleCredentials(req, res, parts) {
       const inspected = inspectAgain(credential, body.secret.trim(), body.repositories);
       if (inspected.error) return json(res, 400, { error: inspected.error });
       if (inspected.config.login !== credential.config.login) return json(res, 400, { error: `this token is ${inspected.config.login}'s, not ${credential.config.login}'s` });
-      credential.config = inspected.config;
+      credential.config = { ...inspected.config, webhook: credential.config.webhook ?? false };
       tokenSecrets.set(credential.id, body.secret.trim());
     }
     delete credential.rejected;
     return json(res, 200, credential);
   }
   if (parts.length === 3 && parts[2] === 'webhook-secret' && method === 'PUT') {
-    if (credential.kind !== 'github-app') return json(res, 404, { error: 'credential not found' });
+    if (credential.kind !== 'github-app' && credential.kind !== 'forgejo') return json(res, 404, { error: 'credential not found' });
     const body = await readBody(req);
     if (body.secret !== null && !String(body.secret ?? '').trim()) {
       return json(res, 400, { error: "a webhook secret can't be empty; send null to clear it" });

@@ -128,7 +128,7 @@ impl ProposalKind for CodeReview {
                 "properties": {
                     "head": {"type": "string", "description": "The branch to review: the session branch (the default), `<session branch>-<name>` or a branch granted to you"},
                     "base": {"type": "string", "description": "The branch to compare it with; defaults to the repository's default branch"},
-                    "repo": {"type": "string", "description": "Repository as owner/name; needed when the session can push to more than one"},
+                    "repo": {"type": "string", "description": "Repository as owner/name (host/owner/name off GitHub); needed when the session can push to more than one"},
                     "focus": {"type": "string", "description": "What to look at in particular, e.g. a design question or a part you're unsure of"},
                     "whole": {"type": "boolean", "description": "Review the whole tree at `head` as it is, not a change against a base; leave `base` out", "default": false},
                 },
