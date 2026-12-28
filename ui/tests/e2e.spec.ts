@@ -6900,6 +6900,7 @@ test('a pull request whose change moved since it was approved shows what changed
   const merge = page.getByTestId('merge-proposal');
   await expect(merge.getByRole('link')).toHaveText('#588 Retry with backoff');
   await expect(merge).toContainText('Its change moved since it was approved');
+  await expect(merge).not.toContainText('Forgejo merges whatever its head is');
   // The interdiff: the line of the change that was approved, and the one that replaced it.
   const interdiff = page.getByTestId('interdiff');
   await expect(interdiff.getByText('retry_with_backoff();', { exact: false })).toBeVisible();
@@ -8186,6 +8187,19 @@ test("an item opened from another's detail shows its own history, whichever answ
   await expect(child.getByTestId('work-event')).toHaveCount(2);
 });
 
+test("a link to an issue on a Forgejo that no bot's token reaches says it isn't followed", async ({ page }) => {
+  await workGraph(page, ['Fix the build']);
+  const detail = await openWorkItem(page, 'Fix the build');
+  await detail.getByRole('button', { name: 'Add a link' }).click();
+  await detail.getByRole('textbox', { name: 'Target' }).fill('git.example.com/o/r#3');
+  await detail.getByRole('combobox', { name: 'Link' }).click();
+  await page.getByRole('option', { name: 'Issue' }).click();
+  await detail.getByRole('button', { name: 'Add link' }).click();
+  const issue = detail.getByTestId('work-links').getByRole('link', { name: 'Issue git.example.com/o/r#3' });
+  await expect(issue).toHaveAttribute('href', 'https://git.example.com/o/r/issues/3');
+  await expect(detail.getByTestId('link-unfollowed')).toContainText("no bot's token of yours on its Forgejo reaches git.example.com/o/r");
+});
+
 test("an item's detail links, changes and undoes from its history", async ({ page }) => {
   await workGraph(page, ['Fix the build']);
   const detail = await openWorkItem(page, 'Fix the build');
@@ -8198,6 +8212,7 @@ test("an item's detail links, changes and undoes from its history", async ({ pag
   await detail.getByRole('button', { name: 'Add link' }).click();
   const pull = detail.getByTestId('work-links').getByRole('link', { name: 'Pull request bo0tzz/sloppod#12' });
   await expect(pull).toHaveAttribute('href', 'https://github.com/bo0tzz/sloppod/pull/12');
+  await expect(detail.getByTestId('link-unfollowed')).toHaveCount(0);
   await expect(detail.getByRole('combobox', { name: 'State' })).toContainText('active');
 
   // Edited, then undone from the history.

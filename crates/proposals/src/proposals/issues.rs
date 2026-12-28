@@ -10,7 +10,6 @@ use sloppod_contracts::{
 
 use super::{Attempt, err, target_repo};
 use crate::credentials::Credentials;
-use crate::github::GitHubApp;
 
 pub struct Issues {
     db: sqlx::PgPool,
@@ -201,7 +200,7 @@ impl Issues {
     ) -> Result<Value> {
         let repo = payload["repo"].as_str().unwrap_or_default();
         let issues = issue_list(&payload["issues"])?;
-        let app = super::github_for(&self.credentials, session, repo).await?;
+        let app = super::acting_for(&self.credentials, session, repo).await?;
         let (mut result, filed) = file(&app, repo, proposal, &issues, attempt).await?;
         // Placed in the same step it's filed: a cut-off attempt places what it finds filed, and one placed already is
         // left where it is.
@@ -236,7 +235,7 @@ impl Issues {
 /// GitHub would file an issue twice: it finds the ones that attempt filed by their marks, however long ago and whatever
 /// else has the same title, and fails the rest for the user to check.
 async fn file(
-    app: &GitHubApp,
+    app: &super::Acting,
     repo: &str,
     proposal: uuid::Uuid,
     issues: &[Value],
@@ -288,11 +287,15 @@ async fn file(
             match app.create_issue(repo, &marked).await {
                 Ok(result) => {
                     numbers.extend(result["number"].as_u64().map(|n| (item, n)));
-                    filed.push(json!({
+                    let mut one = json!({
                         "title": issue["title"],
                         "url": result["url"],
                         "number": result["number"],
-                    }))
+                    });
+                    if !result["unlabelled"].is_null() {
+                        one["unlabelled"] = result["unlabelled"].clone();
+                    }
+                    filed.push(one)
                 }
                 Err(e) => failed.push(json!({"title": issue["title"], "error": e.to_string()})),
             }
@@ -312,6 +315,12 @@ async fn file(
             .collect::<Vec<_>>()
             .join(", ")
     );
+    for unlabelled in filed.iter().filter(|i| !i["unlabelled"].is_null()) {
+        message.push_str(&format!(
+            " #{} didn't get the labels {}: the account sloppod acts as there may not write to {repo}.",
+            unlabelled["number"], unlabelled["unlabelled"]
+        ));
+    }
     for failure in &failed {
         message.push_str(&format!(
             " \"{}\" failed: {}.",
@@ -385,7 +394,7 @@ mod tests {
         }
     }
 
-    async fn github() -> (Arc<Fake>, GitHubApp) {
+    async fn github() -> (Arc<Fake>, crate::github::GitHubApp) {
         use axum::extract::{Query, State};
         use axum::routing::get;
         use axum::{Json, Router};
@@ -434,7 +443,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router).await });
-        let app = GitHubApp::for_user_with_api(&api, "token".into(), "octo".into()).unwrap();
+        let app = crate::github::GitHubApp::for_user_with_api(&api, "token".into(), "octo".into())
+            .unwrap();
         (fake, app)
     }
 
@@ -455,6 +465,7 @@ mod tests {
     #[tokio::test]
     async fn issues_are_filed_marked_as_the_proposal_s() {
         let (fake, app) = github().await;
+        let app = super::super::Acting::GitHub(Arc::new(app));
         let issues = issue_list(&json!([{"title": "Flaky test", "body": "Ours"}])).unwrap();
         let proposal = proposal_at(chrono::Utc::now());
         let filed = file(&app, "o/r", proposal, &issues, Attempt::First)
@@ -475,6 +486,7 @@ mod tests {
     #[tokio::test]
     async fn after_an_uncertain_attempt_nothing_is_filed_again() {
         let (fake, app) = github().await;
+        let app = super::super::Acting::GitHub(Arc::new(app));
         let then = chrono::Utc::now() - chrono::Duration::days(3);
         let proposal = proposal_at(then);
         let issues = issue_list(&json!([{"title": "One"}, {"title": "Two"}])).unwrap();

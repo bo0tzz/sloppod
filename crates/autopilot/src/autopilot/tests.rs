@@ -650,6 +650,7 @@ fn the_first_message_says_nobody_is_there() {
             role: "completes".into(),
             status: "open".into(),
             created_at: now,
+            unfollowed: None,
         }],
         blocks: vec![],
         blocked_by: vec![],

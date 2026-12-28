@@ -321,6 +321,7 @@ mod tests {
             role: role.into(),
             status: status.into(),
             created_at: Utc::now(),
+            unfollowed: None,
         }
     }
 

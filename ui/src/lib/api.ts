@@ -495,6 +495,8 @@ export type WorkLink = {
   role: 'completes' | 'related';
   status: 'open' | 'finished' | 'abandoned';
   created_at: string;
+  /** Why its status isn't followed, while it isn't: on a Forgejo, none of the user's bots' tokens reaches the repository. */
+  unfollowed?: string;
 };
 /** A session's wrap-up of an item: what's done and what's left, and where it pushed its work. */
 export type WorkWrapUp = {

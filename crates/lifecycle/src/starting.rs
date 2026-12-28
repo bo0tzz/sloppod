@@ -668,6 +668,7 @@ mod tests {
             role: "completes".into(),
             status: "open".into(),
             created_at: chrono::Utc::now(),
+            unfollowed: None,
         }
     }
 

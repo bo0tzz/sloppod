@@ -1,7 +1,10 @@
 //! Proposals (ADR 3): the kinds an agent can propose, and proposing, deciding and carrying them out.
 
 mod act_as;
+mod acting;
 mod code_review;
+#[cfg(test)]
+mod forgejo_tests;
 mod grant_request;
 mod issue_updates;
 mod issues;
@@ -38,6 +41,7 @@ use sloppod_db::notices::{Receipt, fingerprint};
 use sloppod_db::outbox;
 
 pub use act_as::ActAsOwner;
+pub use acting::{Acting, acting_for};
 pub use code_review::{CODE_REVIEW, CodeReview, started as code_review_started};
 pub use grant_request::GrantRequest;
 pub use issue_updates::IssueUpdates;
@@ -68,7 +72,10 @@ pub fn builtin(
     kube: Arc<sloppod_base::kube_access::KubeAccess>,
 ) -> ProposalKinds {
     let mut proposals = ProposalKinds::default();
-    proposals.register(Arc::new(PullRequest::new(credentials.clone())));
+    proposals.register(Arc::new(PullRequest::new(
+        credentials.clone(),
+        pushes.clone(),
+    )));
     proposals.register(Arc::new(Stack::new(credentials.clone(), pushes.clone())));
     proposals.register(Arc::new(Issues::new(db.clone(), credentials.clone())));
     proposals.register(Arc::new(IssueUpdates::new(credentials.clone())));

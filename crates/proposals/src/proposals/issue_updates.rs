@@ -154,7 +154,7 @@ impl ProposalKind for IssueUpdates {
         if numbers.is_empty() {
             return Ok(json!({}));
         }
-        let app = super::github_for(&self.credentials, session, repo).await?;
+        let app = super::acting_for(&self.credentials, session, repo).await?;
         let mut current = Vec::new();
         for number in numbers {
             let mut issue = app.issue(repo, number).await.map_err(err)?;
@@ -199,7 +199,7 @@ impl IssueUpdates {
     ) -> Result<Value> {
         let repo = payload["repo"].as_str().unwrap_or_default();
         let updates = update_list(&payload["updates"])?;
-        let app = super::github_for(&self.credentials, session, repo).await?;
+        let app = super::acting_for(&self.credentials, session, repo).await?;
 
         updates::execute_all(&updates, "issues", describe, |item, number, update| {
             let (app, repo) = (app.clone(), repo.to_owned());
@@ -212,7 +212,7 @@ impl IssueUpdates {
 
 /// Makes one update: the comment and labels as for any update, then the issue's own fields.
 async fn apply(
-    app: &crate::github::GitHubApp,
+    app: &super::Acting,
     repo: &str,
     number: u64,
     update: &Value,

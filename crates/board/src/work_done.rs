@@ -275,6 +275,33 @@ mod tests {
     }
 
     #[test]
+    fn what_was_done_on_a_forgejo_links_there() {
+        let proposals = [
+            proposal(
+                "github.pr.create",
+                3,
+                json!({"repo": "git.example.com/o/r", "title": "Change"}),
+                json!({"url": "https://git.example.com/o/r/pulls/3", "number": 3}),
+            ),
+            proposal(
+                "github.issue.create",
+                2,
+                json!({"repo": "git.example.com/o/r"}),
+                json!({"issues": [{"title": "Bug", "url": "u", "number": 4}], "failed": []}),
+            ),
+        ];
+        let done = work_done(&proposals, &[]);
+        let urls: Vec<&str> = done.iter().map(|w| w.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://git.example.com/o/r/issues/4",
+                "https://git.example.com/o/r/pulls/3"
+            ]
+        );
+    }
+
+    #[test]
     fn the_title_is_the_one_an_update_that_went_through_gave() {
         let payload = json!({"repo": "o/r", "updates": [
             {"number": 9, "title": "First"},

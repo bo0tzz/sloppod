@@ -132,6 +132,11 @@ pub struct Link {
     pub role: String,
     pub status: String,
     pub created_at: DateTime<Utc>,
+    /// Why it isn't followed, while it isn't: an issue or pull request on a Forgejo that no bot's token of the
+    /// owner's reaches (ADR 40).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    pub unfollowed: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -258,10 +263,13 @@ async fn check_target(
     match kind {
         LinkKind::Issue | LinkKind::PullRequest => {
             let well_formed = target.rsplit_once('#').is_some_and(|(repo, number)| {
-                sloppod_contracts::is_repo_name(repo) && number.parse::<u64>().is_ok_and(|n| n > 0)
+                sloppod_contracts::forge::RepoName::parse(repo).is_some()
+                    && number.parse::<u64>().is_ok_and(|n| n > 0)
             });
             if !well_formed {
-                return invalid("an issue or pull request is named owner/repo#number");
+                return invalid(
+                    "an issue or pull request is named owner/repo#number, or host/owner/repo#number off GitHub",
+                );
             }
         }
         LinkKind::Session | LinkKind::Proposal => {
@@ -739,7 +747,7 @@ async fn items(db: &PgPool, graph: Uuid, only: Option<Uuid>) -> sqlx::Result<Vec
     .fetch_all(db)
     .await?;
     let links: Vec<Link> = sqlx::query_as(
-        "select l.id, l.item_id, l.kind, l.target, l.role, l.status, l.created_at from work_links l \
+        "select l.id, l.item_id, l.kind, l.target, l.role, l.status, l.created_at, l.unfollowed from work_links l \
          join work_items i on i.id = l.item_id where i.graph_id = $1 order by l.created_at, l.id",
     )
     .bind(graph)
@@ -1345,7 +1353,7 @@ async fn write_until(
         .map(|_| ())
 }
 
-const LINK_COLUMNS: &str = "id, item_id, kind, target, role, status, created_at";
+const LINK_COLUMNS: &str = "id, item_id, kind, target, role, status, created_at, unfollowed";
 
 pub async fn add_link(
     db: &PgPool,

@@ -164,7 +164,8 @@ impl ProposalKind for CodeReview {
     async fn prepare(&self, session: &SessionContext, arguments: Value) -> Result<Value> {
         let RepoGrant { repo, .. } = target_repo(session, arguments["repo"].as_str())?;
         let head = head_branch(session, repo, arguments["head"].as_str())?;
-        let app = super::github_for(&self.credentials, session, repo).await?;
+        let acting = super::acting_for(&self.credentials, session, repo).await?;
+        let app = acting.forge();
         let focus = focus(&arguments["focus"])?;
         if whole(&arguments) {
             if arguments["base"]
@@ -178,31 +179,30 @@ impl ProposalKind for CodeReview {
             let head_sha = app.branch_sha(repo, head).await.map_err(|_| {
                 Error::new(format!("`{head}` isn't on {repo}; push your branch first"))
             })?;
-            let tree = app.tree_size(repo, &head_sha).await.map_err(err)?;
-            return Ok(json!({
+            let mut payload = json!({
                 "repo": repo,
                 "base": null,
                 "whole": true,
                 "head": head,
                 "head_sha": head_sha,
                 "focus": focus,
-                "tree": tree,
-            }));
+            });
+            // Only GitHub says a tree's size in one answer; without it, the session isn't told it.
+            if let super::Acting::GitHub(app) = &acting {
+                payload["tree"] = json!(app.tree_size(repo, &head_sha).await.map_err(err)?);
+            }
+            return Ok(payload);
         }
         let base = match arguments["base"].as_str().filter(|b| !b.trim().is_empty()) {
             Some(base) => base.trim().to_owned(),
-            None => app.default_branch(repo).await.map_err(err)?,
+            None => app.default_branch(repo).await?,
         };
-        let base = super::current_base(&*app, session, repo, base).await?;
-        let comparison = app
-            .compare_if_found(repo, &base, head)
-            .await
-            .map_err(err)?
-            .ok_or_else(|| {
-                Error::new(format!(
-                    "`{head}` or `{base}` isn't on {repo}; push your branch first"
-                ))
-            })?;
+        let base = super::current_base(app, session, repo, base).await?;
+        let comparison = app.compare(repo, &base, head).await?.ok_or_else(|| {
+            Error::new(format!(
+                "`{head}` or `{base}` isn't on {repo}; push your branch first"
+            ))
+        })?;
         if comparison.ahead_by == 0 {
             return Err(Error::new(format!(
                 "`{head}` has no commits on `{base}`; push your work first"
@@ -223,8 +223,8 @@ impl ProposalKind for CodeReview {
             return Ok(json!({}));
         }
         let repo = payload["repo"].as_str().unwrap_or_default();
-        let app = super::github_for(&self.credentials, session, repo).await?;
-        branch_detail(&*app, payload).await
+        let app = super::acting_for(&self.credentials, session, repo).await?;
+        branch_detail(app.forge(), payload).await
     }
 
     fn edit(&self, payload: &Value, edits: &Value) -> Result<Value> {

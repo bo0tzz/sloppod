@@ -197,6 +197,79 @@ pub enum Held {
     Unsettled(String),
 }
 
+/// Sets a pull request to merge on any forge (`arm`), only while each of `branches` is at the commit given and no push
+/// was let through to it since `since`, and calls it off again (`disarm`) at any doubt once it's on. The push guard
+/// only calls off a merge that's already set, so a push it let through lately may still land on a head unchecked: one
+/// sent from a branch's given commit within the last few minutes keeps it off (one sent from another commit can't land
+/// while the branch is at the given one), and one let through or landed while it went on calls it off again. Neither
+/// forge merges commits before their required checks pass, so calling it off in time is enough.
+pub async fn hold_merge(
+    forge: &dyn sloppod_contracts::forge::Forge,
+    pushes: &dyn PushLog,
+    repo: &str,
+    branches: &[(&str, &str)],
+    since: DateTime<Utc>,
+    arm: impl Future<Output = anyhow::Result<AutoMerge>>,
+    disarm: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<Held> {
+    let names: Vec<&str> = branches.iter().map(|(branch, _)| *branch).collect();
+    // The authorizer sees a push start, not land, so a push it let through lately may still be on its way. Only one
+    // sent from the commit a branch is to be at can land on it there; any other fails git's check of the branch's
+    // old commit, as long as the branch is still at the commit given, which is checked next.
+    if let Some(branch) = pushes
+        .pushed_from(repo, branches, since, PUSH_SETTLE)
+        .await?
+    {
+        return Ok(Held::Unsettled(format!(
+            "a push to `{branch}` from the last few minutes may still be landing on its proposed commit"
+        )));
+    }
+    if let Some(branch) = moved_layer(forge, repo, branches).await? {
+        return Ok(Held::Unsettled(format!(
+            "`{branch}` moved since it was proposed"
+        )));
+    }
+    // A merge made now is pinned to `sha`, so nothing landed on it since: there is nothing to turn off.
+    if arm.await? == AutoMerge::Merged {
+        return Ok(Held::Merged);
+    }
+    let doubt = match moved_layer(forge, repo, branches).await {
+        Ok(Some(branch)) => Some(format!("`{branch}` moved while it was being set to merge")),
+        Ok(None) => match pushes
+            .pushed_since(repo, &names, since, Duration::ZERO)
+            .await
+        {
+            Ok(pushed) => pushed
+                .map(|branch| format!("`{branch}` was pushed to while it was being set to merge")),
+            Err(e) => Some(format!("its pushes couldn't be checked ({e})")),
+        },
+        Err(e) => Some(format!("its branches couldn't be checked ({e})")),
+    };
+    let Some(doubt) = doubt else {
+        return Ok(Held::Enabled);
+    };
+    match disarm.await {
+        Ok(()) => Ok(Held::Unsettled(doubt)),
+        Err(e) => {
+            bail!("{doubt}, and auto-merge couldn't be turned off again ({e}): turn it off by hand")
+        }
+    }
+}
+
+/// The first layer not at the commit it was proposed at.
+async fn moved_layer<'a>(
+    forge: &dyn sloppod_contracts::forge::Forge,
+    repo: &str,
+    layers: &[(&'a str, &str)],
+) -> anyhow::Result<Option<&'a str>> {
+    for (branch, sha) in layers {
+        if forge.branch_sha(repo, branch).await? != *sha {
+            return Ok(Some(branch));
+        }
+    }
+    Ok(None)
+}
+
 /// What [`GitHubApp::check_merging_stack`] found.
 #[derive(Debug, PartialEq, Eq)]
 pub enum StackWatch {
@@ -2087,77 +2160,21 @@ impl GitHubApp {
         since: DateTime<Utc>,
         target: MergeTarget,
     ) -> anyhow::Result<Held> {
-        let names: Vec<&str> = branches.iter().map(|(branch, _)| *branch).collect();
-        // The authorizer sees a push start, not land, so a push it let through lately may still be on its way. Only one
-        // sent from the commit a branch is to be at can land on it there; any other fails git's check of the branch's
-        // old commit, as long as the branch is still at the commit given, which is checked next.
-        if let Some(branch) = pushes
-            .pushed_from(repo, branches, since, PUSH_SETTLE)
-            .await?
-        {
-            return Ok(Held::Unsettled(format!(
-                "a push to `{branch}` from the last few minutes may still be landing on its proposed commit"
-            )));
-        }
-        if let Some(branch) = self.moved_layer(repo, branches).await? {
-            return Ok(Held::Unsettled(format!(
-                "`{branch}` moved since it was proposed"
-            )));
-        }
-        // A merge made now is pinned to `sha`, so nothing landed on it since: there is nothing to turn off.
-        let armed = match target {
-            MergeTarget::Pull { merge_if_clean } => {
-                self.enable_auto_merge(repo, node_id, sha, merge_if_clean)
-                    .await?
-            }
-            MergeTarget::Stack => {
-                self.enable_stack_auto_merge(repo, node_id, sha).await?;
-                AutoMerge::Set
-            }
-        };
-        if armed == AutoMerge::Merged {
-            return Ok(Held::Merged);
-        }
-        let doubt = match self.moved_layer(repo, branches).await {
-            Ok(Some(branch)) => Some(format!("`{branch}` moved while it was being set to merge")),
-            Ok(None) => match pushes
-                .pushed_since(repo, &names, since, Duration::ZERO)
-                .await
-            {
-                Ok(pushed) => pushed.map(|branch| {
-                    format!("`{branch}` was pushed to while it was being set to merge")
-                }),
-                Err(e) => Some(format!("its pushes couldn't be checked ({e})")),
-            },
-            Err(e) => Some(format!("its branches couldn't be checked ({e})")),
-        };
-        let Some(doubt) = doubt else {
-            return Ok(Held::Enabled);
-        };
         let stacked = matches!(target, MergeTarget::Stack);
-        match self
-            .disable_pull_auto_merge_in(repo, node_id, stacked)
-            .await
-        {
-            Ok(()) => Ok(Held::Unsettled(doubt)),
-            Err(e) => bail!(
-                "{doubt}, and auto-merge couldn't be turned off again ({e}): turn it off by hand"
-            ),
-        }
-    }
-
-    /// The first layer not at the commit it was proposed at.
-    async fn moved_layer<'a>(
-        &self,
-        repo: &str,
-        layers: &[(&'a str, &str)],
-    ) -> anyhow::Result<Option<&'a str>> {
-        for (branch, sha) in layers {
-            if self.branch_sha(repo, branch).await? != *sha {
-                return Ok(Some(branch));
+        let arm = async {
+            match target {
+                MergeTarget::Pull { merge_if_clean } => {
+                    self.enable_auto_merge(repo, node_id, sha, merge_if_clean)
+                        .await
+                }
+                MergeTarget::Stack => {
+                    self.enable_stack_auto_merge(repo, node_id, sha).await?;
+                    Ok(AutoMerge::Set)
+                }
             }
-        }
-        Ok(None)
+        };
+        let disarm = self.disable_pull_auto_merge_in(repo, node_id, stacked);
+        hold_merge(self, pushes, repo, branches, since, arm, disarm).await
     }
 
     /// Checks on a stack that's set to merge itself: `Done` once its top pull request is closed, merged or no longer

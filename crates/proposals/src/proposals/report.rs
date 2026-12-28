@@ -200,18 +200,19 @@ impl ProposalKind for Report {
             None => None,
         };
         if let Some((repo, head, base)) = branch {
-            let app = super::github_for(&self.credentials, session, repo).await?;
+            let acting = super::acting_for(&self.credentials, session, repo).await?;
+            let app = acting.forge();
             let base = match base {
                 Some(base) => base.to_owned(),
-                None => app.default_branch(repo).await.map_err(err)?,
+                None => app.default_branch(repo).await?,
             };
             // A child spawned before its parent pushed started from the default branch, so that's its base then. A
             // branch that was never pushed has nothing to hand over; a failed comparison is retried.
-            let mut base = super::current_base(&*app, session, repo, base).await?;
-            let mut comparison = app.compare_if_found(repo, &base, head).await.map_err(err)?;
+            let mut base = super::current_base(app, session, repo, base).await?;
+            let mut comparison = app.compare(repo, &base, head).await?;
             if comparison.is_none() {
-                base = app.default_branch(repo).await.map_err(err)?;
-                comparison = app.compare_if_found(repo, &base, head).await.map_err(err)?;
+                base = app.default_branch(repo).await?;
+                comparison = app.compare(repo, &base, head).await?;
             }
             let ahead = comparison.as_ref().is_some_and(|c| c.ahead_by > 0);
             // A named branch is one the child means to hand over, so it has to have something to hand over.
@@ -232,8 +233,8 @@ impl ProposalKind for Report {
 
     async fn detail(&self, session: &SessionContext, payload: &Value) -> Result<Value> {
         let repo = payload["repo"].as_str().unwrap_or_default();
-        let app = super::github_for(&self.credentials, session, repo).await?;
-        branch_detail(&*app, payload).await
+        let app = super::acting_for(&self.credentials, session, repo).await?;
+        branch_detail(app.forge(), payload).await
     }
 
     fn edit(&self, payload: &Value, edits: &Value) -> Result<Value> {

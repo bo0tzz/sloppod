@@ -1257,12 +1257,14 @@ type WorkLink = {
   id: string;
   item_id: string;
   kind: "issue" | "pull_request" | "session" | "proposal";
-  target: string;           // owner/repo#n for issues and pull requests; the id of one of your sessions or proposals
+  target: string;           // owner/repo#n (host/owner/repo#n off GitHub) for issues and pull requests; the id of one of your sessions or proposals
   role: "completes" | "related";
   // open: under way (open, a session working, a proposal waiting); finished: done what it's for (merged, closed as
   // completed, reported done, carried out); abandoned: ended without that (closed unmerged or as not planned, rejected).
   status: "open" | "finished" | "abandoned";
   created_at: string;
+  // Why its status isn't followed, while it isn't: on a Forgejo, none of your bots' tokens reaches the repository.
+  unfollowed?: string;
 };
 
 type WorkEvent = {

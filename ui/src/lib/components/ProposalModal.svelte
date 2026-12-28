@@ -1107,6 +1107,9 @@
       {#if merge.reviewed_sha}
         Its change moved since it was approved at <code class="font-mono">{merge.reviewed_sha.slice(0, 7)}</code>.
       {/if}
+      {#if forgeName(merge.repo) === 'Forgejo'}
+        Forgejo merges whatever its head is by then, so sloppod calls the merge off before any push to it lets the push through.
+      {/if}
     </Text>
     {#if merge.body.trim()}
       <div class="bg-light-100 rounded-xl p-3 text-sm">

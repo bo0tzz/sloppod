@@ -225,7 +225,8 @@ function frontier(graph) {
 
 function checkTarget(kind, target) {
   if (kind === 'issue' || kind === 'pull_request') {
-    if (!/^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}#[1-9]\d*$/.test(target)) throw [400, 'an issue or pull request is named owner/repo#number'];
+    if (!/^(?:[a-z0-9-]+(?:\.[a-z0-9-]+)+\/)?[A-Za-z0-9_.-]{1,40}\/[A-Za-z0-9._-]{1,100}#[1-9]\d*$/.test(target))
+      throw [400, 'an issue or pull request is named owner/repo#number, or host/owner/repo#number off GitHub'];
     return target;
   }
   if (kind === 'session' || kind === 'proposal') {
@@ -443,6 +444,10 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
         if (!['completes', 'related'].includes(body.role)) throw [400, '`role` is completes or related'];
         if (itemLinks(id).some((l) => l.kind === body.kind && l.target === target)) throw [409, `the item already links ${body.kind} ${target}`];
         const link = { id: randomUUID(), item_id: id, kind: body.kind, target, role: body.role, status: 'open', created_at: now() };
+        // The mock has no bot on any Forgejo, so one there isn't followed (ADR 40); the runtime says so at its next poll.
+        const repo = target.split('#')[0];
+        if (repo.split('/').length === 3)
+          link.unfollowed = `no bot's token of yours on its Forgejo reaches ${repo}, so sloppod doesn't follow it: add one under Settings, or set its status by hand`;
         links.set(link.id, link);
         record(graph, id, actor, 'link', null, link);
         if (link.kind === 'session') clearWrapUp(graph, id, actor);
