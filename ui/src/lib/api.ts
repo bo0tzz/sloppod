@@ -404,7 +404,7 @@ export type StartingGrant = {
    * 2026-12-10); for `work`, which of the user's graphs, by id, and at which level (`track` if not given); for a
    * server a source offers, its reference, added as the user's under `capability` if it isn't yet. */
   params?: { repo?: string; branches?: 'named'; graph?: string; level?: 'read' | 'track' | 'plan'; offered?: string };
-  /** For `repo` only: one of the user's `github-user` tokens that reaches it, to act as them there; else the GitHub App. */
+  /** For `repo` only: one of the user's `github-user` or `forgejo` tokens that reaches it, to act with there; else the GitHub App. */
   credential?: string;
 };
 
@@ -430,8 +430,8 @@ export type StartingSet = {
   repo: string | null;
   /** Where `repo` was found: the message, or the work item the session is for. */
   repo_from: 'message' | 'work_item' | null;
-  /** For a repository from the work item that its graph's autopilot settings grant with one of the user's tokens:
-   * that token, and the grant's `branches`. Otherwise it's through the GitHub App. */
+  /** The token it's granted with: a bot's on its Forgejo, or the one the work item's graph's autopilot settings grant it
+   * with, along with that grant's `branches`. Otherwise it's through the GitHub App. */
   credential?: string;
   branches?: 'named';
   capabilities: string[];
@@ -817,7 +817,8 @@ export type MergePayload = {
   reviewed_sha?: string;
 };
 /** `branches: 'named'`: the session names its own branches there, each granted by a person (ADR 2, 2026-12-10). */
-export type RepoGrantPayload = { repo: string; reason: string; branch: string; branches?: 'session' | 'named' };
+/** `login`: on a Forgejo, the user's bot it's granted as (ADR 40). */
+export type RepoGrantPayload = { repo: string; reason: string; branch: string; branches?: 'session' | 'named'; login?: string };
 /** `work`, where it goes in a work graph once filed, is the session's and kept as it is through edits. */
 export type IssueDraft = { title: string; body: string; labels: string[]; work?: Record<string, unknown> };
 export type IssuesPayload = { repo: string; issues: IssueDraft[] };
@@ -840,7 +841,7 @@ export type ProposalEdits = {
   auto_merge?: boolean;
   issues?: IssueDraft[];
   updates?: IssueUpdate[];
-  /** `sloppod.repo.act_as_owner`: which of the user's GitHub tokens to act with. */
+  /** `sloppod.repo.act_as_owner`: which of the user's tokens to act with. */
   credential?: string;
   /** `sloppod.grant.request`: when the grant runs out, or `null` for never; `sloppod.shown.publish`: when the link does. */
   expires_at?: string | null;
@@ -1079,13 +1080,13 @@ export type StackPayload = {
   auto_merge?: boolean;
 };
 
-export type CredentialKind = 'claude' | 'github-app' | 'memini' | 'chatgpt' | 'github-user' | 'token' | 'endpoint' | 'oauth';
+export type CredentialKind = 'claude' | 'github-app' | 'memini' | 'chatgpt' | 'github-user' | 'forgejo' | 'token' | 'endpoint' | 'oauth';
 
 export type Credential = {
   id: string;
   kind: CredentialKind;
   name: string;
-  /** Strings, except a `github-user`'s, which is a {@link GitHubUserConfig}, and a `github-app`'s `webhook`, whether its webhook secret is set. */
+  /** Strings, except a `github-user`'s, which is a {@link GitHubUserConfig}, a `forgejo`'s, a {@link ForgejoConfig}, and a `github-app`'s `webhook`, whether its webhook secret is set. */
   config: Record<string, unknown>;
   default: boolean;
   created_at: string;
@@ -1103,6 +1104,26 @@ export type GitHubUserConfig = {
   writable?: string[];
   /** The list stops short: the token reaches more. */
   more_repositories: boolean;
+};
+
+/** What the runtime keeps of a Forgejo access token (ADR 40): what the user said of it, and what it learned when it was
+ * added or last read again. */
+export type ForgejoConfig = {
+  host: string;
+  /** Whose account it is: a bot's is used as the GitHub App is, a personal one only where the user says so. */
+  account: 'bot' | 'personal';
+  login: string;
+  user_id?: number | null;
+  version?: string;
+  /** Whole names, `host/owner/name`. */
+  repositories: string[];
+  /** Of those, the ones the token can push to. */
+  writable?: string[];
+  /** The list stops short: the token reaches more. */
+  more_repositories: boolean;
+  /** The user named the repositories, since the token can't list them. */
+  listed?: boolean;
+  checked_at?: string;
 };
 
 /** A sign-in to a definition's server that has lapsed: only signing in again mends it. */
@@ -1191,7 +1212,8 @@ export type AddOfferedServer = { reference: string; name: string; description: s
 export type NewCredential = {
   kind: CredentialKind;
   name: string;
-  config: Record<string, string>;
+  /** Strings, except a `forgejo`'s `repositories`. */
+  config: Record<string, string | string[]>;
   secret: string;
 };
 
@@ -1467,7 +1489,7 @@ export const api = {
   wakeSession: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/wake`, {}),
   /** Parks it if it isn't, and archives it once its pod is gone (ADR 25). */
   archiveSession: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/archive`, {}),
-  /** Write access to `repo`; with `credential`, one of the user's GitHub tokens, the session acts on it as them (ADR 29). */
+  /** Write access to `repo`; with `credential`, one of the user's GitHub or Forgejo tokens, the session acts on it with that (ADR 29, 40). */
   addSessionRepo: (id: string, repo: string, credential?: string) =>
     call<Session>('POST', `/sessions/${encodeURIComponent(id)}/repos`, { repo, credential }),
   /** `params` for `work`: the graph and the level (ADR 30); for a server a source offers, its reference. */
@@ -1562,6 +1584,7 @@ export const api = {
   tagSession: (id: string, name: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/tags`, { name }),
   untagSession: (id: string, tag: string) =>
     call<Session>('DELETE', `/sessions/${encodeURIComponent(id)}/tags/${encodeURIComponent(tag)}`),
+  /** What a session can be given without saying who it acts as: the GitHub App's, and what the user's bots can push to. */
   listRepos: () => call<string[]>('GET', '/repos'),
   /** Who we are, and the runtime's version and the commit or tag it was built from, if it knows them. */
   me: () => call<{ user: string; version: string | null; build: string | null; previews?: boolean }>('GET', '/me'),
@@ -1612,10 +1635,11 @@ export const api = {
   createCredential: (body: NewCredential) => call<Credential>('POST', '/credentials', body),
   makeDefaultCredential: (id: string) => call<Credential>('POST', `/credentials/${encodeURIComponent(id)}/default`, {}),
   deleteCredential: (id: string) => call<void>('DELETE', `/credentials/${encodeURIComponent(id)}`),
-  /** Reads again from GitHub what one of the user's GitHub tokens reaches, keeping the credential. */
-  replaceCredentialSecret: (id: string, secret: string, otherAccount = false) =>
+  /** `repositories`, for a Forgejo's: the ones the new token is limited to, or none to have them read from it. */
+  replaceCredentialSecret: (id: string, secret: string, otherAccount = false, repositories?: string[]) =>
     // Not repeated: a ChatGPT login is checked by a refresh, which spends its refresh token.
-    call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/secret`, { secret, other_account: otherAccount }, { repeatable: false }),
+    call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/secret`, { secret, other_account: otherAccount, repositories }, { repeatable: false }),
+  /** Reads again what one of the user's GitHub or Forgejo tokens reaches, keeping the credential. */
   refreshCredential: (id: string) => call<Credential>('POST', `/credentials/${encodeURIComponent(id)}/refresh`, {}),
   /** Uses one of a ChatGPT login's resets; `redeemRequestId` is made once per confirm and sent again on every retry, so it's safe to repeat. */
   useReset: (id: string, redeemRequestId: string, creditId?: string) =>

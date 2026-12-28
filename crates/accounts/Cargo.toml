@@ -15,6 +15,7 @@ test-util = ["sloppod-github/test-util"]
 sloppod-base.workspace = true
 sloppod-contracts.workspace = true
 sloppod-db.workspace = true
+sloppod-forgejo.workspace = true
 sloppod-github.workspace = true
 sloppod-protocol.workspace = true
 anyhow.workspace = true

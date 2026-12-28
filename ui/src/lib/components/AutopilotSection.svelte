@@ -23,7 +23,8 @@
   import ModelField from './ModelField.svelte';
   import RepoGrantRows from './RepoGrantRows.svelte';
   import type { RepoRow, TokenChoice } from './StartingCard.svelte';
-  import { refreshedToken, tokenChoice, withToken } from '#lib/repos.ts';
+  import { refreshedToken } from '#lib/repo-tokens.ts';
+  import { throughApp, tokenChoices, withToken } from '#lib/repos.ts';
   import PhaseBadge from './PhaseBadge.svelte';
 
   /**
@@ -60,7 +61,7 @@
   /** The repositories each session gets, each acting as the GitHub App or one of the user's tokens. */
   let repoRows = $state<RepoRow[]>([]);
   let nextRow = 0;
-  /** The user's GitHub tokens, and what the App reaches (none if that can't be listed). */
+  /** The user's GitHub and Forgejo tokens, and what the App reaches (none if that can't be listed). */
   let tokens = $state<TokenChoice[]>([]);
   let appRepos = $state<string[]>([]);
   let appReposError = $state<string | null>(null);
@@ -135,11 +136,11 @@
     try {
       const [loaded, credentials, settings] = await Promise.all([api.getAutopilot(graphId), api.listCredentials(), api.getSettings()]);
       accounts = credentials.filter((c) => c.kind === 'claude' || c.kind === 'endpoint');
-      tokens = credentials.filter((c) => c.kind === 'github-user').map(tokenChoice);
+      tokens = tokenChoices(credentials);
       // Without the App's list, a repository can still be given to a token.
       api.listRepos().then(
         (listed) => {
-          appRepos = listed;
+          appRepos = throughApp(listed);
           appReposError = null;
         },
         (e) => {
@@ -603,7 +604,7 @@
         </div>
         <div class="flex flex-col gap-1 sm:col-span-2" data-testid="autopilot-repositories">
           <Text size="small" class="font-medium">Repositories</Text>
-          <Text size="small" color="muted">Each session gets these beyond its item's, acting as the GitHub App or one of your GitHub tokens.</Text>
+          <Text size="small" color="muted">Each session gets these beyond its item's, acting as the GitHub App or one of your tokens.</Text>
             <RepoGrantRows
               rows={repoRows}
               {tokens}

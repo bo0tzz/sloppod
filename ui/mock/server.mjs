@@ -14,6 +14,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { formatPatch, structuredPatch } from 'diff';
 import { WebSocketServer } from 'ws';
+import { forgeHost, issueUrl, pullUrl, repoUrl } from '../src/lib/forge.ts';
 import { handleBoards, setBoardPosts } from './boards.mjs';
 import { mintPreview, startPreviewHost } from './previews.mjs';
 import { handleSkills, proposedSkill, proposedSkillDetail, saveProposedSkill } from './skills.mjs';
@@ -671,19 +672,26 @@ const newGrant = (capability, params, description, expires_at) => ({
     : {}),
 });
 
+/** The credentials a repository grant can name: GitHub tokens, and Forgejo ones (ADR 40). */
+const isRepoToken = (credential) => credential.kind === 'github-user' || credential.kind === 'forgejo';
+
 /** The repository as a token reaches it: as it lists it, or, for a token that reaches more than it lists, any well-formed
- * name (GitHub decides when it's used); undefined if it doesn't. */
+ * name on its own forge (which decides when it's used); undefined if it doesn't. */
 function tokenReaches(token, wanted) {
   const listed = token.config.repositories.find((r) => r.toLowerCase() === String(wanted).toLowerCase());
-  const wellFormed = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/.test(String(wanted)) && !['.', '..'].includes(String(wanted).split('/')[1]);
+  const { host } = token.config;
+  const path = host ? String(wanted).slice(host.length + 1) : String(wanted);
+  const wellFormed =
+    (!host || String(wanted).toLowerCase().startsWith(`${host}/`)) && /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/.test(path) && !['.', '..'].includes(path.split('/')[1]);
   return listed ?? (token.config.more_repositories && wellFormed ? wanted : undefined);
 }
 
 /** A repository grant that acts as one of the user's tokens (ADR 29): its params and description. */
 function actAsToken(grant, token) {
-  const login = token.config.login;
-  grant.params = { ...grant.params, credential: token.id, as: login };
-  grant.description = `${grant.params.repo}: read, and push the session branch \`${grant.params.branch}\` and branches named after it, as ${login} (the user's own GitHub token).`;
+  const { login, host, account } = token.config;
+  grant.params = { ...grant.params, credential: token.id, as: login, ...(host ? { account } : {}) };
+  const whose = account === 'bot' ? `the user's bot on ${host}` : `the user's own ${host ? 'Forgejo' : 'GitHub'} token`;
+  grant.description = `${grant.params.repo}: read, and push the session branch \`${grant.params.branch}\` and branches named after it, as ${login} (${whose}).`;
 }
 
 /** A new session's starting set given as grants, checked as the runtime does (`starting::build`): the grants to start with
@@ -710,8 +718,8 @@ function buildStartingGrants(wanted, id) {
       let found;
       let token;
       if (want.credential) {
-        token = credentials.find((c) => c.id === want.credential && c.kind === 'github-user');
-        if (!token) return { error: "that isn't one of your GitHub tokens" };
+        token = credentials.find((c) => c.id === want.credential && isRepoToken(c));
+        if (!token) return { error: "that isn't one of your tokens for repositories" };
         found = tokenReaches(token, asked);
         if (!found) return { error: `the token ${token.name} doesn't reach ${asked}` };
       } else {
@@ -742,14 +750,14 @@ function buildStartingGrants(wanted, id) {
       grants.push(newGrant(name, { definition: definition.id, description: definition.description }, definition.description));
     }
   }
-  if (repo && !has('github')) grants.push(newGrant('github', {}, grantable.github));
+  if (repo && !forgeHost(repo) && !has('github')) grants.push(newGrant('github', {}, grantable.github));
   return { grants, repo, branch };
 }
 
-/** Has a session act on a repository with one of the user's GitHub tokens (ADR 29). */
+/** Has a session act on a repository with one of the user's tokens (ADR 29). */
 function addRepoAs(res, session, body) {
-  const token = credentials.find((c) => c.id === body.credential && c.kind === 'github-user');
-  if (!token) return json(res, 400, { error: "that isn't one of your GitHub tokens" });
+  const token = credentials.find((c) => c.id === body.credential && isRepoToken(c));
+  if (!token) return json(res, 400, { error: "that isn't one of your tokens for repositories" });
   const repo = tokenReaches(token, body.repo);
   if (!repo) return json(res, 400, { error: `the token ${token.name} doesn't reach ${body.repo}` });
   grantRepo(session, repo);
@@ -1535,9 +1543,9 @@ async function agentScript(session, turn, prompt) {
     const repo = prompt.match(/act as me on (\S+)/i)[1];
     const reason = "sloppod's GitHub App isn't installed there.";
     await step(2);
-    const token = credentials.find((c) => c.kind === 'github-user' && c.config.repositories.includes(repo));
+    const token = credentials.find((c) => isRepoToken(c) && c.config.account !== 'bot' && c.config.repositories.includes(repo));
     if (!token) {
-      await say(`None of your GitHub tokens reach **${repo}**, so I can't ask to act as you there.`);
+      await say(`None of your own tokens reach **${repo}**, so I can't ask to act as you there.`);
       return;
     }
     const proposal = {
@@ -1698,7 +1706,7 @@ async function agentScript(session, turn, prompt) {
   }
 
   if (!session.data.repo && /request a repository/i.test(prompt)) {
-    const repo = availableRepos().at(-1) ?? REPOS.at(-1);
+    const repo = botRepos().find((name) => prompt.includes(name)) ?? availableRepos().at(-1) ?? REPOS.at(-1);
     const reason = 'The change you asked for lives in that repository, and this session has none yet.';
     await step(2);
     await say("This session has no repository yet, so I'll ask for write access to one.");
@@ -1826,7 +1834,7 @@ async function agentScript(session, turn, prompt) {
     _meta: {
       terminal_output: {
         terminal_id: pushId,
-        data: `To https://github.com/${session.data.repo}.git\n * [new branch]      ${session.data.branch} -> ${session.data.branch}\n`,
+        data: `To ${repoUrl(session.data.repo)}.git\n * [new branch]      ${session.data.branch} -> ${session.data.branch}\n`,
       },
       terminal_exit: { terminal_id: pushId, exit_code: 0, signal: null },
     },
@@ -1904,10 +1912,11 @@ function addReview(proposal) {
   ]);
 }
 
-/** `{as}` when the session acts on `repo` with one of the user's GitHub tokens (ADR 29), as the runtime adds it. */
+/** `{as}` when the session acts on `repo` with one of the user's tokens (ADR 29), as the runtime adds it, with whose
+ * `account` it is for a Forgejo's. */
 function actingAs(session, repo) {
   const grant = session.data.grants.find((g) => g.capability === 'repo' && g.params.repo === repo && g.params.as);
-  return grant ? { as: grant.params.as } : {};
+  return grant ? { as: grant.params.as, ...(grant.params.account ? { account: grant.params.account } : {}) } : {};
 }
 
 function createProposal(session, { draft = false, skipped = false } = {}) {
@@ -1956,12 +1965,13 @@ function createProposal(session, { draft = false, skipped = false } = {}) {
 }
 
 function createRepoGrant(session, repo, reason) {
+  const bot = botOf(repo);
   const proposal = {
     id: randomUUID(),
     session_id: session.data.id,
     kind: 'sloppod.repo.grant',
     status: 'pending',
-    payload: { repo, reason, branch: sessionBranch(session) },
+    payload: { repo, reason, branch: sessionBranch(session), ...(bot ? { credential: bot.id, login: bot.config.login } : {}) },
     created_at: now(),
   };
   proposals.set(proposal.id, proposal);
@@ -2086,7 +2096,7 @@ function createMerge(session) {
     payload: {
       repo: session.data.repo,
       number: 588,
-      url: `https://github.com/${session.data.repo}/pull/588`,
+      url: pullUrl(session.data.repo, 588),
       author: 'sloppod[bot]',
       title: 'Retry with backoff',
       body: 'Retries failed calls.',
@@ -2293,7 +2303,16 @@ const startingCapabilities = () => ['github', 'packages', 'history', 'subsession
 /** Those a session has unless the user leaves them out: codex and sub-sessions only when chosen. */
 const onByDefault = () => startingCapabilities().filter((capability) => !['codex', 'subsessions'].includes(capability));
 /** A suggestion, as `starting::suggestion` makes it. */
-const suggestion = (repo, from = repo ? 'message' : null) => ({ repo, repo_from: from, capabilities: onByDefault(), offered: startingCapabilities() });
+const suggestion = (repo, from = repo ? 'message' : null) => {
+  const bot = repo && botOf(repo);
+  return { repo, repo_from: from, ...(bot ? { credential: bot.id } : {}), capabilities: onByDefault(), offered: startingCapabilities() };
+};
+
+/** The user's bot that reaches a repository on a Forgejo, which a session can get it through without being asked who to act as (ADR 40). */
+const botOf = (repo) => credentials.find((c) => c.kind === 'forgejo' && c.config.account === 'bot' && c.config.writable.includes(repo));
+
+/** What the user's bots can push to on their Forgejos: listed, and suggested, beside the App's. */
+const botRepos = () => credentials.filter((c) => c.kind === 'forgejo' && c.config.account === 'bot').flatMap((c) => c.config.writable);
 
 /** How long a suggestion takes, so a test can see the pending hint and a later suggestion overtaking an edit. */
 const suggestDelay = 60;
@@ -2302,10 +2321,10 @@ const suggestDelay = 60;
 const defaultTitle = (prompt) => prompt.trim().split('\n')[0].slice(0, 60).trim();
 
 function deriveRepo(prompt, also = []) {
-  const repos = [...availableRepos(), ...also.filter((repo) => !availableRepos().some((r) => r.toLowerCase() === repo.toLowerCase()))];
+  const repos = [...availableRepos(), ...botRepos(), ...also.filter((repo) => !availableRepos().some((r) => r.toLowerCase() === repo.toLowerCase()))];
   const full = repos.find((repo) => prompt.includes(repo));
   if (full) return full;
-  const bare = repos.filter((repo) => new RegExp(`\\b${repo.split('/')[1]}\\b`, 'i').test(prompt));
+  const bare = repos.filter((repo) => new RegExp(`\\b${repo.split('/').at(-1)}\\b`, 'i').test(prompt));
   return bare.length === 1 ? bare[0] : null;
 }
 
@@ -2927,7 +2946,7 @@ async function handleApi(req, res, url) {
     return upload(req, res, url, session.data.id);
   }
 
-  if (parts[0] === 'repos' && parts.length === 1 && method === 'GET') return json(res, 200, availableRepos());
+  if (parts[0] === 'repos' && parts.length === 1 && method === 'GET') return json(res, 200, [...availableRepos(), ...botRepos()]);
   if (parts[0] === 'me' && parts.length === 1 && method === 'GET') {
     return json(res, 200, { user: req.headers['x-forwarded-user'] ?? 'bo0tzz', ...runtimeBuild, previews: !previewsOff });
   }
@@ -3132,7 +3151,7 @@ async function handleApi(req, res, url) {
         const linked = item.links.filter((l) => l.kind === 'issue' || l.kind === 'pull_request').map((l) => l.target.split('#')[0]);
         // As `starting::by_token`: the graph's autopilot settings' grants of its repositories with a token.
         const byToken = autopilotGrants(item.graph_id).filter(
-          (g) => g.capability === 'repo' && credentials.some((c) => c.id === g.credential && c.kind === 'github-user' && tokenReaches(c, g.params?.repo)) && linked.some((repo) => repo.toLowerCase() === String(g.params?.repo).toLowerCase()),
+          (g) => g.capability === 'repo' && credentials.some((c) => c.id === g.credential && isRepoToken(c) && tokenReaches(c, g.params?.repo)) && linked.some((repo) => repo.toLowerCase() === String(g.params?.repo).toLowerCase()),
         );
         const text = [`The work item: ${item.title}`, item.description, ...linked.map((repo) => `Repository: ${repo}`)].join('\n');
         fromItem = deriveRepo(text) ?? deriveRepo(text, byToken.map((g) => g.params.repo));
@@ -3617,7 +3636,7 @@ async function handleApi(req, res, url) {
       if (proposal.kind !== 'sloppod.repo.act_as_owner') return json(res, 200, proposal);
       // As the runtime's detail: the tokens the user can pick from.
       const tokens = credentials
-        .filter((c) => c.kind === 'github-user')
+        .filter((c) => isRepoToken(c) && c.config.account !== 'bot' && (c.config.host ?? null) === forgeHost(proposal.payload.repo))
         .map((c) => ({ id: c.id, name: c.name, login: c.config.login }));
       return json(res, 200, { ...proposal, tokens });
     }
@@ -3725,7 +3744,7 @@ function workDone(sessionId) {
       number: item.number,
       kind: item.pullRequest ? 'pull_request' : 'issue',
       ...(item.title ? { title: item.title } : {}),
-      url: `https://github.com/${item.repo}/${item.pullRequest ? 'pull' : 'issues'}/${item.number}`,
+      url: (item.pullRequest ? pullUrl : issueUrl)(item.repo, item.number),
       did: item.did,
       at: item.at,
       ...(item.pullRequest && pullStates.has(`${item.repo}#${item.number}`) ? { state: pullStates.get(`${item.repo}#${item.number}`) } : {}),
@@ -3883,14 +3902,14 @@ function approve(proposal, body, decidedBy) {
     if (typeof body.auto_merge === 'boolean') proposal.payload.auto_merge = body.auto_merge;
     const number = 100 + proposals.size;
     proposal.status = 'executed';
-    proposal.result = { url: `https://github.com/${proposal.payload.repo}/pull/${number}`, number };
+    proposal.result = { url: pullUrl(proposal.payload.repo, number), number };
     notice = `Your pull request was approved and opened: ${proposal.result.url}`;
     ack = 'Great, the pull request is open.';
   } else if (proposal.kind === 'github.stack.create') {
     if (typeof body.auto_merge === 'boolean') proposal.payload.auto_merge = body.auto_merge;
     const opened = proposal.payload.pull_requests.map((_, index) => {
       const number = 300 + proposals.size * 10 + index;
-      return { url: `https://github.com/${proposal.payload.repo}/pull/${number}`, number };
+      return { url: pullUrl(proposal.payload.repo, number), number };
     });
     proposal.status = 'executed';
     const merging = proposal.payload.auto_merge ? ' The stack merges once its required checks pass.' : '';
@@ -3920,7 +3939,7 @@ function approve(proposal, body, decidedBy) {
     if (Array.isArray(body.issues)) proposal.payload.issues = body.issues;
     const filed = proposal.payload.issues.map((issue, index) => {
       const number = 200 + proposals.size * 10 + index;
-      return { title: issue.title, url: `https://github.com/${proposal.payload.repo}/issues/${number}`, number };
+      return { title: issue.title, url: issueUrl(proposal.payload.repo, number), number };
     });
     proposal.status = 'executed';
     proposal.result = { issues: filed, failed: [], message: `Filed ${filed.map((i) => `#${i.number}`).join(', ')}.` };
@@ -3928,7 +3947,7 @@ function approve(proposal, body, decidedBy) {
     ack = 'Thanks, the issues are filed.';
   } else if (proposal.kind === 'sloppod.repo.act_as_owner') {
     if (typeof body.credential === 'string') proposal.payload.credential = body.credential;
-    const token = credentials.find((c) => c.id === proposal.payload.credential && c.kind === 'github-user');
+    const token = credentials.find((c) => c.id === proposal.payload.credential && isRepoToken(c));
     const repo = proposal.payload.repo;
     if (!token || !token.config.repositories.includes(repo)) {
       proposal.status = 'failed';
@@ -3941,9 +3960,7 @@ function approve(proposal, body, decidedBy) {
       if (session) {
         grantRepo(session, repo);
         const grant = session.data.grants.find((g) => g.capability === 'repo' && g.params.repo === repo);
-        const login = token.config.login;
-        grant.params = { ...grant.params, credential: token.id, as: login };
-        grant.description = `${repo}: read, and push the session branch \`${grant.params.branch}\` and branches named after it, as ${login} (the user's own GitHub token).`;
+        actAsToken(grant, token);
         session.broadcast();
       }
       notice = `On ${repo} you now act as ${token.config.login}.`;
@@ -4006,6 +4023,11 @@ function approve(proposal, body, decidedBy) {
   } else if (proposal.kind === 'sloppod.repo.grant') {
     proposal.status = 'executed';
     if (session) grantRepo(session, proposal.payload.repo);
+    const bot = credentials.find((c) => c.id === proposal.payload.credential);
+    if (session && bot) {
+      actAsToken(session.data.grants.find((g) => g.capability === 'repo' && g.params.repo === proposal.payload.repo), bot);
+      session.broadcast();
+    }
     notice = `You now have write access to ${proposal.payload.repo} on ${proposal.payload.branch}.`;
     ack = `Thanks, I can push to ${proposal.payload.repo} now.`;
   } else {
@@ -4057,7 +4079,7 @@ function handleStandingApprovals(req, res, parts) {
   return json(res, 404, { error: 'not found' });
 }
 
-const CREDENTIAL_CONFIG = { claude: [], 'github-app': ['app_id'], memini: ['url'], chatgpt: [], 'github-user': [], token: [], endpoint: ['url', 'models'] };
+const CREDENTIAL_CONFIG = { claude: [], 'github-app': ['app_id'], memini: ['url'], chatgpt: [], 'github-user': [], forgejo: ['url', 'account'], token: [], endpoint: ['url', 'models'] };
 
 /** Names a definition can't take: the built-in capabilities' (the runtime's `capability::BUILTIN`) and the MCP servers sloppod serves itself. */
 const RESERVED_NAMES = ['model', 'github', 'packages', 'docs', 'codex', 'repo', 'memory', 'sloppod', 'memini'];
@@ -4302,7 +4324,7 @@ function handleCapabilities(req, res, parts) {
   return json(res, 404, { error: 'not found' });
 }
 
-/** Each `github-user` credential's token, so it can be read again (`POST /credentials/{id}/refresh`). */
+/** Each `github-user` or `forgejo` credential's token, so it can be read again (`POST /credentials/{id}/refresh`). */
 const tokenSecrets = new Map();
 /** How many times each token has been read. */
 const tokenReads = new Map();
@@ -4326,6 +4348,59 @@ function inspectUserToken(secret) {
       more_repositories: secret.includes('many'),
     },
   };
+}
+
+/**
+ * What the runtime learns of a Forgejo token (ADR 40). One with "limited" in it is for chosen repositories, so whose it
+ * is and what it reaches has to be said; one with "refused" is refused; "widened" and "many" are as for GitHub's.
+ */
+function inspectForgejoToken(secret, { host, account, login, repositories = [] }) {
+  const reads = (tokenReads.get(secret) ?? 0) + 1;
+  tokenReads.set(secret, reads);
+  if (secret.includes('refused')) return { error: `${host} refused the token: user does not exist [uid: 0, name: ]` };
+  if (secret.includes('limited') && (!login || repositories.length === 0)) {
+    return { error: `${host} doesn't let this token say whose it is (403), as one limited to chosen repositories can't: give its username and its repositories` };
+  }
+  const listed = repositories.length > 0;
+  const own = listed ? repositories : ['forge/tools', 'forge/docs', ...(secret.includes('widened') && reads > 1 ? ['forge/fresh'] : [])];
+  const whole = own.map((repo) => (repo.toLowerCase().startsWith(`${host}/`) ? repo : `${host}/${repo}`));
+  const missing = whole.find((repo) => forgeHost(repo) !== host || repo.includes('missing'));
+  if (missing) return { error: `the token doesn't reach ${missing}` };
+  return {
+    config: {
+      host,
+      account,
+      login: login ?? (account === 'bot' ? 'sloppod-bot' : 'bo0tzz'),
+      user_id: 7,
+      version: '17.0.4',
+      repositories: whole,
+      writable: whole.filter((repo) => !repo.endsWith('/docs')),
+      more_repositories: secret.includes('many'),
+      listed,
+      checked_at: now(),
+    },
+  };
+}
+
+/** The host of a Forgejo's address, or why it can't be one. */
+function forgejoHost(address) {
+  let url;
+  try {
+    url = new URL(String(address));
+  } catch {
+    return { error: "that isn't an address: give one like https://git.example.com" };
+  }
+  if (url.protocol !== 'https:' || url.port) return { error: 'a Forgejo is reached over https on its usual port' };
+  if (url.hostname === 'github.com') return { error: "that's GitHub: add a GitHub App or a GitHub account instead" };
+  return { host: url.hostname };
+}
+
+/** What a stored token's forge says of it now; for a Forgejo's, with what the user said of it kept. */
+function inspectAgain(credential, secret, named) {
+  if (credential.kind !== 'forgejo') return inspectUserToken(secret);
+  const { host, account, login, listed } = credential.config;
+  const repositories = named ?? (listed ? credential.config.repositories : []);
+  return inspectForgejoToken(secret, { host, account, ...(repositories.length ? { login, repositories } : {}) });
 }
 
 function addCredential({ kind, name, config }) {
@@ -4371,6 +4446,16 @@ async function handleCredentials(req, res, parts) {
       if (inspected.error) return json(res, 400, { error: inspected.error });
       config = inspected.config;
     }
+    if (body.kind === 'forgejo') {
+      const { account, login, repositories } = body.config;
+      if (!['bot', 'personal'].includes(account)) return json(res, 400, { error: '`account` is bot or personal' });
+      if (repositories !== undefined && !Array.isArray(repositories)) return json(res, 400, { error: '`repositories` is a list' });
+      const { host, error } = forgejoHost(body.config.url);
+      if (error) return json(res, 400, { error });
+      const inspected = inspectForgejoToken(body.secret.trim(), { host, account, login, repositories });
+      if (inspected.error) return json(res, 400, { error: inspected.error });
+      config = inspected.config;
+    }
     // A ChatGPT login's account is read from its auth.json, as the runtime does (other tests' secrets aren't one).
     if (body.kind === 'chatgpt') {
       try {
@@ -4380,7 +4465,7 @@ async function handleCredentials(req, res, parts) {
       }
     }
     const added = addCredential({ kind: body.kind, name: body.name.trim(), config });
-    if (body.kind === 'github-user') tokenSecrets.set(added.id, body.secret.trim());
+    if (isRepoToken(added)) tokenSecrets.set(added.id, body.secret.trim());
     return json(res, 201, added);
   }
   const credential = credentials.find((c) => c.id === parts[1]);
@@ -4390,8 +4475,8 @@ async function handleCredentials(req, res, parts) {
     return json(res, 200, credential);
   }
   if (parts.length === 3 && parts[2] === 'refresh' && method === 'POST') {
-    if (credential.kind !== 'github-user') return json(res, 404, { error: 'credential not found' });
-    const inspected = inspectUserToken(tokenSecrets.get(credential.id) ?? '');
+    if (!isRepoToken(credential)) return json(res, 404, { error: 'credential not found' });
+    const inspected = inspectAgain(credential, tokenSecrets.get(credential.id) ?? '');
     if (inspected.error) return json(res, 400, { error: inspected.error });
     credential.config = inspected.config;
     return json(res, 200, credential);
@@ -4434,6 +4519,13 @@ async function handleCredentials(req, res, parts) {
         return json(res, 409, { error: `this login is for another ChatGPT account (${account}) than ${credential.name}'s (${credential.config.account_id})` });
       }
       credential.config = { ...credential.config, account_id: account };
+    }
+    if (credential.kind === 'forgejo') {
+      const inspected = inspectAgain(credential, body.secret.trim(), body.repositories);
+      if (inspected.error) return json(res, 400, { error: inspected.error });
+      if (inspected.config.login !== credential.config.login) return json(res, 400, { error: `this token is ${inspected.config.login}'s, not ${credential.config.login}'s` });
+      credential.config = inspected.config;
+      tokenSecrets.set(credential.id, body.secret.trim());
     }
     delete credential.rejected;
     return json(res, 200, credential);

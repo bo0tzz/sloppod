@@ -5,19 +5,19 @@ use base64::Engine;
 use graphql_parser::query::{
     Definition, OperationDefinition, Selection, SelectionSet, Value as GraphqlValue,
 };
+use sloppod_contracts::forge::RepoName;
 use sloppod_contracts::github::{Site, clone_instead, repo_path, single_file_read};
+use sloppod_contracts::same_repo;
 use sloppod_contracts::{
     Decision, Error, HttpRequest, Manifest, RequestPolicy, Result, SessionContext,
 };
-use sloppod_contracts::{operation, same_repo};
 
 use sloppod_accounts::credentials::{self, Credentials};
 use sloppod_base::capabilities::{Part, holds};
 use tracing::Instrument;
 
-use super::pack;
+use super::git::{self, GitRequest, Service, is_deletion};
 use crate::rebases::{Pusher, Rechecks};
-use sloppod_github::names::{granted_branch, is_own_branch, may_push};
 use sloppod_github::{GitHubApp, PushLog, RunRef, acting_span};
 
 /// GitHub: reads and session-branch pushes with the owner's GitHub App, through tokens scoped to the session's
@@ -74,86 +74,6 @@ impl GitHubPolicy {
                  Tell the user; they can switch the grant to another token in the session's grants.\n"
             ))),
         }
-    }
-
-    /// Why a push to `repo`, whose session branch is `branch` (none where the session names its branches), is refused, if it is: it updates a branch the session
-    /// may not push ([`may_push`]), or rewrites the history of a granted branch whose grant doesn't allow that (ADR 11,
-    /// 2026-12-09): deleting it, or moving it to a commit that doesn't have its head in its history.
-    async fn refuse_push(
-        &self,
-        session: &SessionContext,
-        app: &GitHubApp,
-        repo: &str,
-        branch: Option<&str>,
-        request: &HttpRequest,
-        push: &Push,
-    ) -> Result<Option<String>> {
-        let mut pushed: Option<pack::Commits> = None;
-        // Envoy waits 10 seconds for the whole decision (ADR 11), which also reads tokens and auto-merge: questions to
-        // GitHub about ancestry get at most this long, and at most `pack::ASKED` of them, across the push's refs; what's
-        // unanswered is unknown.
-        let deadline = tokio::time::Instant::now() + ASK_ANCESTRY_FOR;
-        let mut asked = 0;
-        for ((name, old), new) in push.refs.iter().zip(&push.old).zip(&push.new) {
-            let Some((granted, right)) = name
-                .strip_prefix("refs/heads/")
-                .and_then(|b| Some((b, may_push(session, repo, b)?)))
-            else {
-                return Ok(Some(match branch {
-                    Some(branch) => format!(
-                        "sloppod: pushes may only update your session branch `{branch}`, branches named after it \
-                         (`{branch}-<name>`) or a branch granted to this session, so `{name}` was refused. Push with \
-                         `git push origin HEAD:{branch}`. To get changes into another branch, propose a pull request \
-                         with the propose_pull_request tool; to push to one, such as an open pull request's head, ask \
-                         for it with request_grant (`branch`)."
-                    ),
-                    None => format!(
-                        "sloppod: on {repo} you name your own branches, and may push only those granted to this \
-                         session, never one under `sloppod/`, so `{name}` was refused. Ask for the branch you want \
-                         with request_grant (`branch`, with {{\"repo\": \"{repo}\", \"branch\": \"<name>\"}}); once a \
-                         person grants it, push to it."
-                    ),
-                }));
-            };
-            if right.force || is_deletion(old) {
-                continue;
-            }
-            let again = "If rewriting its history is what's needed, ask for the branch again with request_grant and \
-                         `force: true`.";
-            if is_deletion(new) {
-                return Ok(Some(format!(
-                    "sloppod: `{granted}` is granted to this session without force-push, and deleting it would end \
-                     its history. {again}"
-                )));
-            }
-            let pushed = pushed.get_or_insert_with(|| {
-                pack::commits(request.body.get(push.rest..).unwrap_or_default())
-            });
-            let descends =
-                |commit: String| async move { app.descends_from(repo, old, &commit).await };
-            match pack::fast_forward(pushed, old, new, descends, deadline, &mut asked)
-                .await
-                .map_err(err)?
-            {
-                Some(true) => {}
-                Some(false) => {
-                    return Ok(Some(format!(
-                        "sloppod: `{granted}` is granted to this session without force-push, and this push isn't a \
-                         fast-forward: it would rewrite the branch's history. Fetch it, rebase your commits onto (or \
-                         merge) `origin/{granted}`, and push again. {again}"
-                    )));
-                }
-                None => {
-                    return Ok(Some(format!(
-                        "sloppod: `{granted}` is granted to this session without force-push, and sloppod couldn't \
-                         tell that this push only adds to its history. Fetch it, make sure your commits build on \
-                         `origin/{granted}`, and push again with `git push --no-thin`, or fewer commits at a time. \
-                         {again}"
-                    )));
-                }
-            }
-        }
-        Ok(None)
     }
 
     /// Whether the owner's token the session acts with on `repo` reaches nothing the session isn't granted with it:
@@ -217,25 +137,11 @@ impl GitHubPolicy {
                 Ok(Decision::allow_with(headers, Vec::new()))
             }
             Service::ReceivePack => {
-                let Some(grant) = session.writable_repo_for(&git.repo) else {
-                    let writable: Vec<&str> = session.writable_repos().map(|g| g.repo).collect();
-                    let can = if writable.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" (it can push to {})", writable.join(", "))
-                    };
-                    let next = session.role.repo_next_step();
-                    return Ok(Decision::deny(format!(
-                        "sloppod: this session can't push to {}{can}{next}.\n",
-                        git.repo
-                    )));
+                let grant = match git::push_grant(session, &git.repo) {
+                    Ok(grant) => grant,
+                    Err(refusal) => return Ok(refusal),
                 };
                 let (repo, branch) = (grant.repo, grant.branch);
-                if !session.repo_covers(repo, operation::PUSH) {
-                    return Ok(Decision::deny(format!(
-                        "sloppod: this session's grant of {repo} doesn't cover pushing to it.\n"
-                    )));
-                }
                 let app = match self.acting_as(session, repo).await {
                     Ok(Some(app)) => app,
                     Ok(None) => {
@@ -250,108 +156,70 @@ impl GitHubPolicy {
                 audit(session, &app, repo, request);
                 let mut landing: Vec<(String, String)> = Vec::new();
                 if !git.advertisement {
-                    match pushed_refs(&request.body) {
-                        Some(push) if !push.refs.is_empty() => {
-                            if let Some(refusal) = self
-                                .refuse_push(session, &app, repo, branch, request, &push)
+                    let push = match git::read_push(request) {
+                        Ok(push) => push,
+                        Err(refusal) => return Ok(refusal),
+                    };
+                    if let Some(push) = push {
+                        if let Some(refusal) =
+                            git::refuse_push(session, app.as_ref(), repo, branch, request, &push)
                                 .await?
-                            {
-                                return Ok(push.reject(&refusal));
-                            }
-                            // Auto-merge must only merge what was reviewed (ADR 3): new commits on its head turn
-                            // it off. If every pull request it's turned off for knows what was reviewed, the push goes
-                            // through and is rechecked once it lands: auto-merge goes back on if the change is still
-                            // the one reviewed (#106), and the agent hears either way. Otherwise the agent hears
-                            // before the push goes through.
-                            for ((name, old), new) in push.refs.iter().zip(&push.old).zip(&push.new)
-                            {
-                                let Some(pushed) = name.strip_prefix("refs/heads/") else {
-                                    continue;
-                                };
-                                landing.push((pushed.to_owned(), new.clone()));
-                                self.pushes.admit(repo, pushed, old).await.map_err(err)?;
-                                // Holds the branch until this push is decided, and from now on no recheck of an earlier
-                                // push turns auto-merge back on.
-                                let mut admission =
-                                    self.rechecks.admit(repo, pushed).await.map_err(err)?;
-                                let waiting = admission.waiting();
-                                let disabled =
-                                    app.disable_auto_merge(repo, pushed).await.map_err(err)?;
-                                if disabled.is_empty() && waiting.is_empty() {
-                                    admission.pass().await.map_err(err)?;
-                                    continue;
-                                }
-                                let reviewed = match (session.session_id.parse(), is_deletion(new))
-                                {
-                                    (Ok(session_id), false) => admission
-                                        .reviewed(&disabled)
-                                        .await
-                                        .map_err(err)?
-                                        .map(|pulls| (session_id, pulls)),
-                                    _ => None,
-                                };
-                                if let Some((session_id, pulls)) = reviewed {
-                                    let pusher = Pusher {
-                                        session: session_id,
-                                        owner: session.owner.clone(),
-                                        credential: session
-                                            .repo_credential(repo)
-                                            .map(str::to_owned),
-                                        sha: new.clone(),
-                                    };
-                                    self.rechecks
-                                        .send(admission.recheck(pulls, pusher).await.map_err(err)?);
-                                } else {
-                                    admission.forget().await.map_err(err)?;
-                                    let mut affected = disabled.clone();
-                                    affected.extend(waiting.iter().copied());
-                                    affected.sort_unstable();
-                                    affected.dedup();
-                                    let pulls: Vec<String> = affected
-                                        .iter()
-                                        .map(|n| crate::pulls::pull_ref(repo, *n))
-                                        .collect();
-                                    let message = format!(
-                                        "sloppod: `{pushed}` is the head of {}, which was set to merge once its checks \
-                                         pass. New commits there haven't been reviewed, so auto-merge is now off and it \
-                                         needs merging by hand. Push again to go ahead. {}",
-                                        pulls.join(", "),
-                                        crate::pulls::TELL_THE_USER
-                                    );
-                                    return Ok(push.reject(&message));
-                                }
-                            }
+                        {
+                            return Ok(push.reject(&refusal));
                         }
-                        // Before a push larger than its post buffer, git checks it can talk to the server with a
-                        // request that updates nothing.
-                        _ if is_push_probe(request) => {}
-                        _ => {
-                            return Ok(Decision::deny(
-                                "sloppod: could not read which refs this push updates.\n",
-                            ));
+                        // Auto-merge must only merge what was reviewed (ADR 3): new commits on its head turn
+                        // it off. If every pull request it's turned off for knows what was reviewed, the push goes
+                        // through and is rechecked once it lands: auto-merge goes back on if the change is still
+                        // the one reviewed (#106), and the agent hears either way. Otherwise the agent hears
+                        // before the push goes through.
+                        for ((name, old), new) in push.refs.iter().zip(&push.old).zip(&push.new) {
+                            let Some(pushed) = name.strip_prefix("refs/heads/") else {
+                                continue;
+                            };
+                            landing.push((pushed.to_owned(), new.clone()));
+                            self.pushes.admit(repo, pushed, old).await.map_err(err)?;
+                            // Holds the branch until this push is decided, and from now on no recheck of an earlier
+                            // push turns auto-merge back on.
+                            let mut admission =
+                                self.rechecks.admit(repo, pushed).await.map_err(err)?;
+                            let waiting = admission.waiting();
+                            let disabled =
+                                app.disable_auto_merge(repo, pushed).await.map_err(err)?;
+                            if disabled.is_empty() && waiting.is_empty() {
+                                admission.pass().await.map_err(err)?;
+                                continue;
+                            }
+                            let reviewed = match (session.session_id.parse(), is_deletion(new)) {
+                                (Ok(session_id), false) => admission
+                                    .reviewed(&disabled)
+                                    .await
+                                    .map_err(err)?
+                                    .map(|pulls| (session_id, pulls)),
+                                _ => None,
+                            };
+                            if let Some((session_id, pulls)) = reviewed {
+                                let pusher = Pusher {
+                                    session: session_id,
+                                    owner: session.owner.clone(),
+                                    credential: session.repo_credential(repo).map(str::to_owned),
+                                    sha: new.clone(),
+                                };
+                                self.rechecks
+                                    .send(admission.recheck(pulls, pusher).await.map_err(err)?);
+                            } else {
+                                admission.forget().await.map_err(err)?;
+                                let mut affected = disabled.clone();
+                                affected.extend(waiting.iter().copied());
+                                affected.sort_unstable();
+                                affected.dedup();
+                                let message = git::merge_called_off(repo, pushed, &affected);
+                                return Ok(push.reject(&message));
+                            }
                         }
                     }
                 }
                 let token = app.push_token(repo).await.map_err(err)?;
-                // The board reads each pushed branch once the push has landed (ADR 33).
-                if let Ok(session_id) = session.session_id.parse() {
-                    for (branch, sha) in landing {
-                        self.board.send(crate::board::Pushed {
-                            owner: session.owner.clone(),
-                            credential: session.repo_credential(repo).map(str::to_owned),
-                            session: session_id,
-                            repo: repo.to_owned(),
-                            granted: (!is_own_branch(session, repo, &branch))
-                                .then(|| granted_branch(session, repo, &branch))
-                                .flatten()
-                                .map(|g| crate::board::Granted {
-                                    pull: g.params["pull"].as_u64(),
-                                }),
-                            branch,
-                            sha,
-                        });
-                    }
-                }
+                git::landing_on_board(&self.board, session, repo, landing);
                 Ok(Decision::allow_with(
                     vec![("authorization".into(), basic(&token))],
                     Vec::new(),
@@ -377,8 +245,7 @@ impl GitHubPolicy {
                  --failed`, or `--job <id>`) only on runs of branches they may push.\n"
             )))
         };
-        if session.writable_repo_for(repo).is_none() || !session.repo_covers(repo, operation::PUSH)
-        {
+        if !git::may_rerun(session, repo) {
             return refuse(&format!("this session can't push to {repo}"));
         }
         let app = match self.acting_as(session, repo).await {
@@ -393,11 +260,8 @@ impl GitHubPolicy {
             Ok(Err(e)) => return refuse(&format!("sloppod couldn't look the run up ({e})")),
             Err(_) => return refuse("looking the run up took too long"),
         };
-        if !same_repo(&head.repo, repo) || may_push(session, repo, &head.branch).is_none() {
-            return refuse(&format!(
-                "the run is of `{}` in {}, not a branch this session may push",
-                head.branch, head.repo
-            ));
+        if let Some(why) = git::not_its_run(session, repo, &head.repo, &head.branch) {
+            return refuse(&why);
         }
         let Some(token) = app.rerun_token(repo).await.map_err(err)? else {
             return refuse(&format!(
@@ -581,41 +445,11 @@ impl RequestPolicy for GitHubPolicy {
 }
 
 fn proposal_hint(what: &str, session: &SessionContext) -> String {
-    // A review session has none of the proposal tools, so there's nothing to point it to.
-    if !session.role.acts() {
-        return format!(
-            "sloppod: {what}. This session can't make GitHub writes or propose them.\n"
-        );
-    }
-    let pull_request = match session.writable_repo() {
-        Some(grant) => match grant.branch {
-            Some(branch) => format!(
-                "to open a pull request, push to your session branch `{branch}` and call the propose_pull_request tool"
-            ),
-            None => "to open a pull request, push to a branch granted to you (request_grant, `branch`) and call the \
-                     propose_pull_request tool"
-                .to_owned(),
-        },
-        None => format!(
-            "to change a repository, {}, then push to your session branch and call propose_pull_request",
-            session.role.repo_advice().unwrap_or_default()
-        ),
-    };
-    format!(
-        "sloppod: {what}. Outward actions go through human review: {pull_request}. Issues are filed with \
-         propose_issues; propose_issue_updates and propose_pull_request_updates comment on, edit and close existing \
-         issues and open pull requests; propose_stack opens pull requests that build on each other, and \
-         request_code_review has a branch reviewed without proposing anything. Other GitHub writes (reviews, \
-         releases) aren't available to sessions yet.\n"
-    )
+    git::proposal_hint("GitHub", what, session)
 }
 
 /// How long finding a read token may take, well inside Envoy's 10 s limit on the whole decision.
 const READ_TOKEN_BUDGET: std::time::Duration = std::time::Duration::from_secs(6);
-
-/// How long asking GitHub whether a push to a granted branch is a fast-forward may take, leaving the rest of Envoy's
-/// 10 s for the push's token and its auto-merge checks.
-const ASK_ANCESTRY_FOR: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// The first token `mint` gives for `repos`, tried in order, or `None` if none does within `budget`. Each attempt can
 /// take a while when GitHub is slow, and Envoy gives up on the whole decision after 10 s; reading unauthenticated
@@ -735,6 +569,7 @@ fn app_repos<'a>(session: &SessionContext, granted: &[&'a str]) -> Vec<&'a str> 
         .iter()
         .copied()
         .filter(|repo| session.repo_credential(repo).is_none())
+        .filter(|repo| RepoName::parse(repo).is_none_or(|name| name.host.is_none()))
         .collect()
 }
 
@@ -769,154 +604,6 @@ fn basic(token: &str) -> String {
         "Basic {}",
         base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"))
     )
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Service {
-    UploadPack,
-    ReceivePack,
-}
-
-#[derive(Debug)]
-struct GitRequest {
-    repo: String,
-    service: Service,
-    /// `GET info/refs`, as opposed to the `POST` carrying the actual exchange.
-    advertisement: bool,
-}
-
-impl GitRequest {
-    fn parse(request: &HttpRequest) -> Option<Self> {
-        let (repo, rest) = repo_path(request.path_only(), "/")?;
-        let (service, advertisement) = match (request.method.as_str(), rest) {
-            ("GET", "info/refs") => {
-                let query = request.query().unwrap_or_default();
-                let service = query
-                    .split('&')
-                    .find_map(|kv| kv.strip_prefix("service="))?;
-                match service {
-                    "git-upload-pack" => (Service::UploadPack, true),
-                    "git-receive-pack" => (Service::ReceivePack, true),
-                    _ => return None,
-                }
-            }
-            ("POST", "git-upload-pack") => (Service::UploadPack, false),
-            ("POST", "git-receive-pack") => (Service::ReceivePack, false),
-            _ => return None,
-        };
-        Some(Self {
-            repo,
-            service,
-            advertisement,
-        })
-    }
-}
-
-/// A `git-receive-pack` request's ref updates and the capabilities the client asked for.
-struct Push {
-    refs: Vec<String>,
-    /// The commit each of `refs` was at, as the client saw it.
-    old: Vec<String>,
-    /// The commit each of `refs` is set to.
-    new: Vec<String>,
-    capabilities: Vec<String>,
-    /// Where what follows the commands (push options, the pack) starts in the body.
-    rest: usize,
-}
-
-/// The all-zero commit git sets a ref to when deleting it.
-fn is_deletion(sha: &str) -> bool {
-    sha.bytes().all(|b| b == b'0')
-}
-
-fn pkt(line: &str) -> String {
-    format!("{:04x}{line}", line.len() + 4)
-}
-
-impl Push {
-    /// Refuses the whole push in git's own response format, so git shows the reason as `remote:` output and
-    /// `! [remote rejected]` lines instead of a bare HTTP error.
-    fn reject(&self, message: &str) -> Decision {
-        let mut report = pkt("unpack ok\n");
-        for name in &self.refs {
-            report.push_str(&pkt(&format!("ng {name} refused by sloppod, see above\n")));
-        }
-        report.push_str("0000");
-        let sideband = self
-            .capabilities
-            .iter()
-            .any(|c| c == "side-band-64k" || c == "side-band");
-        let body = if sideband {
-            let mut body = pkt(&format!("\u{2}{message}\n"));
-            // Band 1 carries the report; it would need splitting past 64k, which a ref list never reaches.
-            body.push_str(&pkt(&format!("\u{1}{report}")));
-            body.push_str("0000");
-            body
-        } else {
-            report
-        };
-        Decision::Deny {
-            status: 200,
-            message: body,
-            content_type: Some("application/x-git-receive-pack-result".into()),
-            expected: false,
-        }
-    }
-}
-
-/// git's probe before a large push: a `git-receive-pack` request with no commands, just a flush packet.
-fn is_push_probe(request: &HttpRequest) -> bool {
-    !request.body_truncated && request.body == b"0000"
-}
-
-/// Reads the leading pkt-lines of a `git-receive-pack` request.
-fn pushed_refs(body: &[u8]) -> Option<Push> {
-    let mut push = Push {
-        refs: Vec::new(),
-        old: Vec::new(),
-        new: Vec::new(),
-        capabilities: Vec::new(),
-        rest: 0,
-    };
-    let mut rest = body;
-    loop {
-        if rest.len() < 4 {
-            return None;
-        }
-        let len = usize::from_str_radix(std::str::from_utf8(&rest[..4]).ok()?, 16).ok()?;
-        if len == 0 {
-            push.rest = body.len() - rest.len() + 4;
-            return Some(push);
-        }
-        if len < 4 || rest.len() < len {
-            return None;
-        }
-        let line = &rest[4..len];
-        rest = &rest[len..];
-        let mut parts = line.splitn(2, |b| *b == 0);
-        let command = std::str::from_utf8(parts.next()?)
-            .ok()?
-            .trim_end_matches('\n');
-        if let Some(capabilities) = parts.next() {
-            push.capabilities = std::str::from_utf8(capabilities)
-                .ok()?
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect();
-        }
-        if command.starts_with("shallow ") {
-            continue;
-        }
-        // A signed push starts with a push certificate; not supported.
-        if command.starts_with("push-cert") {
-            return None;
-        }
-        let mut fields = command.split(' ');
-        let (old, new, name) = (fields.next()?, fields.next()?, fields.next()?);
-        push.refs.push(name.to_owned());
-        push.old.push(old.to_owned());
-        push.new.push(new.to_owned());
-    }
 }
 
 /// The requests in a GraphQL body, which may be a batch.
@@ -1009,6 +696,7 @@ fn graphql_is_read_only(body: &[u8]) -> std::result::Result<bool, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::git::{is_push_probe, pushed_refs};
     use super::*;
 
     fn context(role: sloppod_contracts::SessionRole) -> SessionContext {
@@ -1405,7 +1093,7 @@ mod tests {
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_granted_branch_only_moves_forward_unless_force_push_is_granted(db: sqlx::PgPool) {
-        use super::pack::tests::{Entry, commit, pack};
+        use super::super::pack::tests::{Entry, commit, pack};
         use serde_json::json;
         use sloppod_contracts::{Grant, capability};
 

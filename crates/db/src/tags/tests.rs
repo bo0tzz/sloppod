@@ -654,3 +654,26 @@ async fn a_new_tag_settings_creates_at_the_same_moment_is_used(db: PgPool) {
     assert_eq!(tags_of(&db, id).await, ["photos"]);
     assert_eq!(list(&db, "alice").await.unwrap()[0].id, made);
 }
+
+#[test]
+fn a_rule_can_name_a_repository_off_github() {
+    let checked = |rule: &str| check_rules(&[rule.to_owned()]);
+    for good in [
+        "immich-app/*",
+        "Git.Example.com/some_one/r.js",
+        "git.example.com/*/*",
+        "*/o/r",
+    ] {
+        assert_eq!(checked(good).unwrap(), [good.to_ascii_lowercase()]);
+    }
+    for bad in [
+        "o",
+        "some_one/r",
+        "git.example.com/o/r/x",
+        "git.example.com:443/o/r",
+        "https://git.example.com/o/r",
+        "git.example.com//r",
+    ] {
+        assert!(checked(bad).is_err(), "{bad}");
+    }
+}

@@ -56,4 +56,15 @@ impl Forge for GitHubApp {
             .await
             .map_err(err)
     }
+
+    async fn descends_from(
+        &self,
+        repo: &str,
+        ancestor: &str,
+        commit: &str,
+    ) -> Result<Option<bool>> {
+        GitHubApp::descends_from(self, repo, ancestor, commit)
+            .await
+            .map_err(err)
+    }
 }

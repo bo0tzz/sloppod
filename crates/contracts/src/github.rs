@@ -4,6 +4,7 @@
 //! requests, and the in-pod command guard refuses the commands that would make them. A caller that sees whole URLs
 //! strips the scheme and host first, so what comes here is a path.
 
+use crate::forge::RepoName;
 use crate::repo_from_git_path;
 
 /// A path's repository and what follows it, after `prefix` — `"/"` from the root, `"/repos/"` on the API:
@@ -54,18 +55,27 @@ pub fn single_file_read(site: Site, path: &str) -> Option<String> {
     }
 }
 
-/// What an agent that tried to read one file is told: clone the repository instead. One wording, said wherever it's
-/// refused, so the agent hears the same thing from the request it made and from the command it ran.
+/// What an agent that tried to read one file is told: clone the repository instead, from the forge its name says it's
+/// on (ADR 40). One wording, said wherever it's refused, so the agent hears the same thing from the request it made and
+/// from the command it ran.
 pub fn clone_instead(repo: Option<&str>) -> String {
+    let hosted = repo
+        .and_then(RepoName::parse)
+        .and_then(|name| Some((name.host?, name.url())));
+    let from = hosted.as_ref().map_or("GitHub", |(host, _)| host);
     let target = match repo {
         Some(repo) => {
             let name = repo.rsplit('/').next().unwrap_or(repo);
-            format!("https://github.com/{repo} /workspace/tmp/{name}")
+            let url = match &hosted {
+                Some((_, url)) => url.clone(),
+                None => format!("https://github.com/{repo}"),
+            };
+            format!("{url} /workspace/tmp/{name}")
         }
         None => "https://github.com/<owner>/<repo> /workspace/tmp/<name>".to_owned(),
     };
     format!(
-        "reading single files from GitHub is refused; clone the repository instead: `git clone --depth 1 {target}` \
+        "reading single files from {from} is refused; clone the repository instead: `git clone --depth 1 {target}` \
          (add `--branch <ref>` for another ref), then read it locally."
     )
 }
@@ -190,6 +200,12 @@ mod tests {
         );
         assert!(
             clone_instead(None).contains("https://github.com/<owner>/<repo> /workspace/tmp/<name>")
+        );
+        assert_eq!(
+            clone_instead(Some("git.example.com/o/r")),
+            "reading single files from git.example.com is refused; clone the repository instead: `git clone --depth 1 \
+             https://git.example.com/o/r /workspace/tmp/r` (add `--branch <ref>` for another ref), then read it \
+             locally."
         );
     }
 }

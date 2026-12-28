@@ -479,7 +479,8 @@ async fn reaches_directly(
 }
 
 /// What decides a request over TLS, where the upstream's handshake ties its `Host` to where it goes: a direct host,
-/// a link the user sent, the policy behind a grant the session holds, then `web:read`'s rule. `Err` is our own
+/// a link the user sent, the policy behind a grant the session holds (a host its own grants name included, which is
+/// never a direct one, ADR 40), then `web:read`'s rule. `Err` is our own
 /// failure, already decided.
 async fn decide_tls(
     state: &AppState,
@@ -490,14 +491,14 @@ async fn decide_tls(
     web_read: bool,
 ) -> Result<(Decision, String), (Decision, Decided)> {
     let host = &request.host;
-    let policy = state.policies.for_host(host);
+    let deciding = state.policies.deciding(context, host);
     // A host the session reaches directly comes first: a link the user sent to it would take the agent's own headers.
-    if policy.is_none() && reaches_directly(state, session, context, host).await? {
+    if deciding.is_none() && reaches_directly(state, session, context, host).await? {
         return Ok((Decision::allow(), "direct".to_owned()));
     }
     // A link the user sent is fetched as sent (#507), unless the session reaches its host through a policy anyway.
-    let held = state.policies.hosts_for(context).contains(host);
-    let links = if held {
+    let held = deciding.filter(|(_, held)| *held);
+    let links = if held.is_some() {
         Ok(Vec::new())
     } else {
         db::live_links(&state.db, session.id, host).await
@@ -521,7 +522,7 @@ async fn decide_tls(
     if let Some(decision) = sent_links::decide(&links, request, destination) {
         return Ok((decision, "link".to_owned()));
     }
-    if let Some(policy) = policy.filter(|_| held) {
+    if let Some((policy, _)) = held {
         let name = policy.manifest().name;
         return match policy.decide(context, request).await {
             Ok(decision) => Ok((decision, name)),
@@ -534,12 +535,12 @@ async fn decide_tls(
             }
         };
     }
-    if policy.is_none() && web_read {
+    if deciding.is_none() && web_read {
         return Ok((read_only(request, destination), WEB_READ.to_owned()));
     }
     Ok(if !links.is_empty() {
         (sent_links::refusal(request), "link".to_owned())
-    } else if policy.is_some() {
+    } else if deciding.is_some() {
         (
             Decision::deny(format!(
                 "sloppod: this session holds no grant that reaches {host}.\n"

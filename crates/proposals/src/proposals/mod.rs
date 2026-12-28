@@ -19,9 +19,10 @@ use std::sync::Arc;
 
 use opentelemetry::KeyValue;
 use serde_json::{Value, json};
-use sloppod_contracts::forge::Forge;
+use sloppod_contracts::forge::{Forge, is_hosted};
 use sloppod_contracts::{
-    Error, Followed, ProposalKind, Repinned, RepoGrant, Result, SessionContext, operation,
+    BOT_ACCOUNT, Error, Followed, PERSONAL_ACCOUNT, ProposalKind, Repinned, RepoGrant, Result,
+    SessionContext, operation,
 };
 use sloppod_protocol::api::{Proposal, ProposalStatus, ReviewPolicy};
 use tracing::Instrument;
@@ -190,14 +191,33 @@ async fn branch_detail(forge: &dyn Forge, payload: &Value) -> Result<Value> {
     }))
 }
 
-/// The repository a pull request or issue is for: the one named, or the only one the session can push to.
+/// The forge `repo` is on, read as whoever the session acts as there (ADR 29, ADR 40).
+pub async fn forge_for(
+    credentials: &crate::credentials::Credentials,
+    session: &SessionContext,
+    repo: &str,
+) -> Result<Arc<dyn Forge>> {
+    let credential = session.repo_credential(repo);
+    crate::github::record_credential(credential);
+    credentials
+        .forge_for(&session.owner, repo, credential)
+        .await
+        .map_err(|e| Error::new(e.to_string()))
+}
+
 /// The client a proposal reads and acts with on `repo` (ADR 29): the identity the session's grant of `repo` names, or
-/// the GitHub App. Every proposal kind gets its client here.
+/// the GitHub App. Every proposal kind gets its client here. A repository that isn't on GitHub is refused: GitHub is
+/// never asked about one (ADR 40).
 pub async fn github_for(
     credentials: &crate::credentials::Credentials,
     session: &SessionContext,
     repo: &str,
 ) -> Result<Arc<GitHubApp>> {
+    if is_hosted(repo) {
+        return Err(Error::new(format!(
+            "{repo} is on a Forgejo, and sloppod can't do this on a Forgejo yet"
+        )));
+    }
     let credential = session.repo_credential(repo);
     crate::github::record_credential(credential);
     credentials
@@ -260,13 +280,19 @@ pub async fn prepared(
     Ok(acting_as(kind, session, payload))
 }
 
-/// A prepared payload with `as`, who it acts as.
+/// A prepared payload with `as`, who it acts as, and on a Forgejo whose `account` that is, a bot's or a person's.
 fn acting_as(kind: &dyn ProposalKind, session: &SessionContext, mut payload: Value) -> Value {
-    if let Some(login) = kind
-        .target(&payload)
-        .and_then(|repo| session.repo_acting_as(&repo).map(str::to_owned))
+    if let Some(repo) = kind.target(&payload)
+        && let Some(login) = session.repo_acting_as(&repo)
     {
         payload["as"] = json!(login);
+        if is_hosted(&repo) {
+            payload["account"] = json!(if session.repo_as_person(&repo) {
+                PERSONAL_ACCOUNT
+            } else {
+                BOT_ACCOUNT
+            });
+        }
     }
     payload
 }
@@ -784,6 +810,7 @@ fn next_step(session: &SessionContext) -> String {
     session.role.repo_next_step()
 }
 
+/// The repository a pull request or issue is for: the one named, or the only one the session can push to.
 pub fn target_repo<'a>(session: &'a SessionContext, named: Option<&str>) -> Result<RepoGrant<'a>> {
     if let Some(repo) = named {
         return session.writable_repo_for(repo).ok_or_else(|| {
@@ -1707,6 +1734,13 @@ async fn announce(state: &AppState, kind: &dyn ProposalKind, carried: Carried) {
     if changed_grants(&proposal) {
         lifecycle::follow_grants(state, session_id).await;
     }
+    if let Some(repo) = proposal
+        .result
+        .as_ref()
+        .and_then(|result| result["granted_repo"].as_str())
+    {
+        lifecycle::repo_granted(state, session_id, repo).await;
+    }
     state.hub.broadcast_session(session_id).await;
     // The session heard how its review ended already, and there was nothing else to do.
     if kind.is_review() && proposal.error.is_none() {
@@ -1746,6 +1780,7 @@ async fn watch_client(
     let Some(session) = db::get_session(&state.db, session_id).await? else {
         return Ok(None);
     };
+    anyhow::ensure!(!is_hosted(repo), "{repo} isn't on GitHub");
     let context = session.context();
     let credential = context.repo_credential(repo);
     let app = state

@@ -4120,20 +4120,18 @@ pub async fn set_pending_model(
         .map(|_| ())
 }
 
-/// Has the session act on `repo` with one of the owner's GitHub tokens (ADR 29), `credential` its id and `login` whose
-/// it is, or with the GitHub App again (`None`). Says whether the session had a grant of `repo` to change.
+/// Has the session act on `repo` with one of the owner's tokens (ADR 29), `acting` the fields of its grant that name it
+/// (`credential`, `as` and `account`), or with the GitHub App again (`None`). Says whether the session had a grant of
+/// `repo` to change.
 pub async fn set_repo_credential(
     db: &PgPool,
     session: Uuid,
     repo: &str,
-    credential: Option<(&str, &str)>,
+    acting: Option<&Value>,
 ) -> sqlx::Result<bool> {
-    let params = match credential {
-        Some((id, login)) => serde_json::json!({"credential": id, "as": login}),
-        None => serde_json::json!({}),
-    };
+    let params = acting.cloned().unwrap_or_else(|| serde_json::json!({}));
     sqlx::query(
-        "update session_grants set params = (params - 'credential' - 'as') || $3 \
+        "update session_grants set params = (params - 'credential' - 'as' - 'account') || $3 \
          where session_id = $1 and capability = 'repo' and lower(params->>'repo') = lower($2)",
     )
     .bind(session)

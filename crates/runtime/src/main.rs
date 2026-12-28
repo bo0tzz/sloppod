@@ -80,7 +80,7 @@ use crate::credentials::Credentials;
 use crate::enforcer::Cilium;
 use crate::pods::PodIndex;
 use crate::policies::{
-    CodexPolicy, EndpointPolicy, GitHubPolicy, MeminiPolicy, ModelPolicy, Policies,
+    CodexPolicy, EndpointPolicy, ForgejoPolicy, GitHubPolicy, MeminiPolicy, ModelPolicy, Policies,
 };
 use crate::session::Hub;
 
@@ -159,9 +159,14 @@ async fn main() -> anyhow::Result<()> {
             credentials.clone(),
             pushes.clone(),
             rechecks.clone(),
-            board_pushes,
+            board_pushes.clone(),
         )),
     );
+    policies.register_by_grants(Arc::new(ForgejoPolicy::new(
+        credentials.clone(),
+        pushes.clone(),
+        board_pushes,
+    )));
 
     let kube_access = sloppod_base::kube_access::KubeAccess::new(
         sloppod_base::kube_access::Settings {
@@ -662,7 +667,7 @@ async fn main() -> anyhow::Result<()> {
         &state,
         jobs::Job::GithubTokens,
         credentials::REACH_READ_EVERY,
-        |state, lease| async move { state.credentials.refresh_github_users(&lease).await },
+        |state, lease| async move { state.credentials.refresh_repository_tokens(&lease).await },
     );
     jobs::every(
         &state,

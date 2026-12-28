@@ -41,6 +41,7 @@
   import { readStored, writeStored } from '#lib/storage.ts';
   import { workHref, workTitle } from '#lib/work-refs.svelte.ts';
   import { absoluteTime, bytes } from '#lib/format.ts';
+  import { forgeName, treeUrl } from '#lib/forge.ts';
   import { INLINE_TYPES, publicLink, snapshotUrl } from '#lib/shown.ts';
   import { DEFAULT_PUBLISH_FOR, PUBLISH_FOR, publishExpiry, publishedHere, type PublishFor } from '#lib/publishing.svelte.ts';
   import SiteReview from './SiteReview.svelte';
@@ -529,7 +530,7 @@
             <Badge color="info" shape="round" size="small" data-testid="proposal-auto-merge">Merges when checks pass</Badge>
           {/if}
           {#if as}
-            <Badge color="warning" shape="round" size="small" data-testid="proposal-acts-as" title="Carried out with {as}'s own GitHub token, in their name">
+            <Badge color="warning" shape="round" size="small" data-testid="proposal-acts-as" title="Carried out with {as}'s own {forgeName(String(shown.payload.repo ?? ''))} token, in their name">
               Acts as {as}
             </Badge>
           {/if}
@@ -700,10 +701,10 @@
             </div>
             <Text color="muted" size="small">
               {#if grant.branches === 'named'}
-                Approving lets the session push to {grant.repo} the branches it names, each of which you approve, never a
+                Approving lets the session push to {grant.repo}{grant.login ? `, as your bot ${grant.login},` : ''} the branches it names, each of which you approve, never a
                 <span class="font-mono">sloppod/*</span> branch, and propose pull requests from them. Merging stays with you.
               {:else}
-                Approving lets the session push to <span class="font-mono">{grant.branch}</span> on {grant.repo} and propose
+                Approving lets the session push to <span class="font-mono">{grant.branch}</span> on {grant.repo}{grant.login ? ` as your bot ${grant.login}` : ''} and propose
                 pull requests from it. Merging stays with you.
               {/if}
             </Text>
@@ -1158,7 +1159,7 @@
       <Text size="small">{skill.description}</Text>
       <Text color="muted" size="small">
         {#if skill.git}
-          From <a class="underline" href="https://github.com/{skill.git.repo}/tree/{skill.git.commit}/{skill.git.path}" target="_blank" rel="noopener noreferrer"
+          From <a class="underline" href={treeUrl(skill.git.repo, skill.git.commit, skill.git.path)} target="_blank" rel="noopener noreferrer"
             >{skill.git.repo}{skill.git.path ? `/${skill.git.path}` : ''}</a
           >
           at <span class="font-mono">{skill.git.commit.slice(0, 7)}</span>,

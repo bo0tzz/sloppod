@@ -42,7 +42,7 @@ Chosen option: **a forge contract**. The GitHub client can't be pointed at a For
 - **The authorizer is the boundary.** With no token per session, the token reaches more than the session's grants. So a request gets it only when it names one repository the session is granted, as with a `github-user` token today, and anything whose repository can't be told goes without.
 - **Pushes are guarded as on GitHub,** to `refs/heads/` branches the session may push, which leaves out `refs/for/`. A push that carries options is refused.
 - **Auto-merge** is cancelled before a push to its branch is let through, not after, since Forgejo wouldn't hold the merge to the reviewed commit.
-- **Its host becomes the policy's.** Once a Forgejo is connected, sessions reach it through the authorizer and no longer directly, even where the user lets all their sessions reach the host.
+- **Its host is the policy's for sessions that have a repository there.** Such a session reaches the host through the authorizer and not directly, even where the user lets all their sessions reach it. For any other session, connecting a Forgejo changes nothing.
 
 ### Consequences
 
@@ -50,7 +50,7 @@ Chosen option: **a forge contract**. The GitHub client can't be pointed at a For
 - Good: a Forgejo's repositories get the board, reviewed proposals and guarded pushes.
 - Bad: for a Forgejo the runtime's own checks are the only thing between a session and what the token reaches. A token of a bot's, made for chosen repositories, keeps that small.
 - Bad: links assume that a host is a Forgejo, since a name doesn't say which software is there. A third kind of forge has to change that.
-- Bad: what sessions did on the host directly, such as publishing packages, stops when it's connected, unless the policy allows it.
+- Bad: what a session did on the host directly, such as publishing packages, stops once it's granted a repository there, unless the policy allows it.
 
 ## More Information
 
@@ -64,4 +64,17 @@ It's built in steps, each a pull request:
 To settle on the way:
 
 - **A Forgejo in sloppod's own cluster.** Cilium's rules for a host don't select its own endpoints ([ADR 11](0011-enforcement-at-the-pod-boundary.md), 2026-12-13), so one behind a Service or load balancer of the same cluster may need a rule of another kind.
-- **Whose host it is.** Request policies' hosts are the deployment's, and credentials are a user's. One user connecting a Forgejo shouldn't take the host from the others' sessions.
+
+2026-12-28: whose host it is, settled: a session's own. The first version of this record had a connected host become the policy's for every session. Request policies' hosts were the deployment's, so one user connecting a Forgejo would have taken the host from everyone else's sessions, and from their own that only read it. A policy can now also name hosts from a session's grants, and Forgejo's names those of its `repo` grants.
+
+2026-12-28: what a session's reads get the token for is a list of the API's routes under a granted repository, not every `GET`. One of those hands out a CI runner's registration token, and others show webhooks' settings. Requests that ask to act as another account (`sudo`, by which a site administrator's token does) or bring a token in the query are refused.
+
+2026-12-28: a token made for chosen repositories can't say whose it is or what it reaches, since Forgejo gives such tokens only the repository and issue scopes. The user then says both when adding it, and each repository is checked with the token.
+
+2026-12-28: what the request policy decides beyond the list of routes:
+
+- **Bodies.** A `GET` with a body is refused, as is a re-run of CI with one: Forgejo reads a form's fields from the body as it reads the query, `sudo` among them.
+- **Answers about other repositories.** A comparison with a fork (`main...someone:branch`), a repository's forks, and an issue's timeline, dependencies and blocks are refused, since they answer with what the token reads elsewhere.
+- **Pushes.** Every branch's scheduled merge is cancelled before the push is let through, and a push that called one off is refused once, saying so. Nothing turns the merge back on after a rebase, as on GitHub (#106), since Forgejo wouldn't hold it to the commit that was compared. The push is logged before the cancelling, so whoever schedules a merge has to look for a push in the log after scheduling it, and cancel it if there is one.
+- **LFS** is as on GitHub: its transfers are refused.
+- **Egress** is applied again when a session is granted a repository on a Forgejo, which brings its host with it.

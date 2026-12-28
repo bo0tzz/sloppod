@@ -6,6 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use sloppod_contracts::forge::{PullState, is_hosted};
 use sloppod_contracts::{
     Error, Grant, Manifest, ProposalKind, Result, SessionContext, ToolSpec, capability, same_repo,
 };
@@ -96,6 +97,55 @@ impl GrantRequest {
             .any(|h| h.host == host))
     }
 
+    /// Pull request `number` of `repo`, as the forge it's on has it.
+    async fn pull_asked(
+        &self,
+        session: &SessionContext,
+        repo: &str,
+        number: u64,
+    ) -> Result<PullAsked> {
+        let unread = |e: String| {
+            Error::new(format!(
+                "couldn't read pull request {}: {e}",
+                pull_ref(repo, number)
+            ))
+        };
+        if is_hosted(repo) {
+            let credential = session.repo_credential(repo);
+            crate::github::record_credential(credential);
+            let pull = self
+                .credentials
+                .forgejo_for(&session.owner, repo, credential)
+                .await
+                .map_err(err)?
+                .pull(repo, number)
+                .await
+                .map_err(|e| unread(e.to_string()))?;
+            return Ok(PullAsked {
+                open: pull.state == PullState::Open,
+                head_repo: pull.head_repo.unwrap_or_default(),
+                branch: json!(pull.head),
+                title: json!(pull.title),
+                author: json!(pull.author),
+            });
+        }
+        let app = super::github_for(&self.credentials, session, repo).await?;
+        let pull = app
+            .pull(repo, number)
+            .await
+            .map_err(|e| unread(e.to_string()))?;
+        Ok(PullAsked {
+            open: pull["state"] == "open",
+            head_repo: pull["head"]["repo"]["full_name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            branch: pull["head"]["ref"].clone(),
+            title: pull["title"].clone(),
+            author: pull["user"]["login"].clone(),
+        })
+    }
+
     /// What a request for a `branch` grant asks for, from what the session gave: a branch by name, or an open pull
     /// request whose head is on the repository itself, resolved to that branch with the pull request's title, author
     /// and link for whoever approves it. Nothing else the session passes is kept.
@@ -121,22 +171,14 @@ impl GrantRequest {
                         "`repo` is a repository this session can push to, and it can't push to {wanted:?}"
                     )));
                 };
-                let app = super::github_for(&self.credentials, session, own.repo).await?;
-                let pull = app.pull(own.repo, number).await.map_err(|e| {
-                    Error::new(format!(
-                        "couldn't read pull request {}: {e}",
-                        pull_ref(own.repo, number)
-                    ))
-                })?;
-                if pull["state"] != "open" {
+                let pull = self.pull_asked(session, own.repo, number).await?;
+                if !pull.open {
                     return Err(Error::new(format!(
                         "{} isn't open",
                         pull_ref(own.repo, number)
                     )));
                 }
-                let head = pull["head"]["repo"]["full_name"]
-                    .as_str()
-                    .unwrap_or_default();
+                let head = pull.head_repo.as_str();
                 if !same_repo(head, own.repo) {
                     return Err(Error::new(format!(
                         "the head of {} is on {}, which this session can't push to",
@@ -148,10 +190,10 @@ impl GrantRequest {
                         }
                     )));
                 }
-                asked["branch"] = pull["head"]["ref"].clone();
+                asked["branch"] = pull.branch;
                 asked["pull"] = json!(number);
-                asked["title"] = pull["title"].clone();
-                asked["author"] = pull["user"]["login"].clone();
+                asked["title"] = pull.title;
+                asked["author"] = pull.author;
                 asked["url"] = json!(pull_url(own.repo, number));
             }
             (_, Some(_)) => {
@@ -178,8 +220,8 @@ impl GrantRequest {
                             "`repo` is a repository this session can push to, and it can't push to {wanted:?}"
                         )));
                     };
-                    let app = super::github_for(&self.credentials, session, own.repo).await?;
-                    json!(app.branch_exists(own.repo, &branch).await.map_err(|e| {
+                    let forge = super::forge_for(&self.credentials, session, own.repo).await?;
+                    json!(forge.branch_exists(own.repo, &branch).await.map_err(|e| {
                         Error::new(format!("couldn't look `{branch}` up on {}: {e}", own.repo))
                     })?)
                 }
@@ -187,6 +229,16 @@ impl GrantRequest {
         }
         Ok(asked)
     }
+}
+
+/// What a `branch` request keeps of the pull request it names.
+struct PullAsked {
+    open: bool,
+    /// The repository its head is on, by its whole name; empty when that's gone.
+    head_repo: String,
+    branch: Value,
+    title: Value,
+    author: Value,
 }
 
 /// When a request's grant runs out, if it does.
@@ -655,8 +707,8 @@ impl ProposalKind for GrantRequest {
             // Approved as a new branch, it has to be new still: one created meanwhile is someone's work, which the
             // approval didn't show. A raise keeps what the grant it raises found.
             if named && payload[RAISES].is_null() && giving.grant.params["exists"] == false {
-                let app = super::github_for(&self.credentials, session, &repo).await?;
-                if app.branch_exists(&repo, &branch).await.map_err(err)? {
+                let forge = super::forge_for(&self.credentials, session, &repo).await?;
+                if forge.branch_exists(&repo, &branch).await.map_err(err)? {
                     return Err(Error::new(format!(
                         "`{branch}` was created on {repo} since it was asked for as a new branch; the session can ask \
                          again, and the request will say it exists"

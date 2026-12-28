@@ -21,7 +21,8 @@
   onMount(async () => {
     const [credentials, repos] = await Promise.allSettled([api.listCredentials(), api.listRepos()]);
     noClaude = credentials.status === 'fulfilled' && !credentials.value.some((credential) => credential.kind === 'claude');
-    noRepos = repos.status === 'fulfilled' && repos.value.length === 0;
+    const forgejo = credentials.status === 'fulfilled' && credentials.value.some((credential) => credential.kind === 'forgejo');
+    noRepos = repos.status === 'fulfilled' && repos.value.length === 0 && !forgejo;
   });
 </script>
 
@@ -57,7 +58,7 @@
       {#if noRepos}
         <div data-testid="nudge-repos">
           <Alert color="info" size="small" title="No repositories available">
-            Sessions can still chat, but can't work on code. <a href="/settings" class="underline">Add a GitHub App in settings</a>.
+            Sessions can still chat, but can't work on code. <a href="/settings" class="underline">Add a GitHub App or a Forgejo account in settings</a>.
           </Alert>
         </div>
       {/if}

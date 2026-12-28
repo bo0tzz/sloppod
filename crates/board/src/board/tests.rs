@@ -44,6 +44,10 @@ impl Forge for Fake {
         unreachable!("the board reads which files changed, not how")
     }
 
+    async fn descends_from(&self, _: &str, _: &str, _: &str) -> Result<Option<bool>> {
+        unreachable!("the push guard asks this, not the board")
+    }
+
     async fn default_branch(&self, _: &str) -> Result<String> {
         let mut failing = self.default_failing.lock().unwrap();
         if *failing > 0 {
@@ -1312,4 +1316,10 @@ async fn a_merge_into_another_branch_is_not_told(db: PgPool) {
     .await
     .unwrap();
     assert!(told_merged(&db, sharing.id).await.is_empty());
+}
+
+/// Building the routes panics on two that conflict.
+#[test]
+fn a_board_is_routed_to_with_or_without_a_host() {
+    let _ = super::routes();
 }

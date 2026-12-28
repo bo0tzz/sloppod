@@ -554,7 +554,8 @@ fn notice(repo: &str, others: &[Other]) -> String {
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/boards", get(list_boards))
-        .route("/boards/{owner}/{name}", get(get_board))
+        .route("/boards/{owner}/{name}", get(get_github_board))
+        .route("/boards/{host}/{owner}/{name}", get(get_hosted_board))
 }
 
 /// The repositories with something on the user's boards.
@@ -570,16 +571,33 @@ async fn list_boards(
     Ok(Json(boards))
 }
 
-/// The user's board of a repository: its sessions, each with its item, branches and pull requests.
-async fn get_board(
+async fn get_github_board(
     State(state): State<AppState>,
     User(user): User,
     Path((owner, name)): Path<(String, String)>,
 ) -> ApiResult<impl IntoResponse> {
-    let repo = format!("{owner}/{name}").to_lowercase();
-    let posts = db::board_posts(&state.db, &user, &repo).await?;
+    get_board(&state, &user, &format!("{owner}/{name}").to_lowercase()).await
+}
+
+/// The board of a repository on a forge other than GitHub, whose name starts with its host (ADR 40).
+async fn get_hosted_board(
+    State(state): State<AppState>,
+    User(user): User,
+    Path((host, owner, name)): Path<(String, String, String)>,
+) -> ApiResult<impl IntoResponse> {
+    get_board(
+        &state,
+        &user,
+        &format!("{host}/{owner}/{name}").to_lowercase(),
+    )
+    .await
+}
+
+/// The user's board of a repository: its sessions, each with its item, branches and pull requests.
+async fn get_board(state: &AppState, user: &str, repo: &str) -> ApiResult<Json<Value>> {
+    let posts = db::board_posts(&state.db, user, repo).await?;
     let ids: Vec<Uuid> = posts.iter().filter_map(|p| p.item_id).collect();
-    let items: HashMap<Uuid, (String, Uuid)> = db::board_items(&state.db, &user, &ids)
+    let items: HashMap<Uuid, (String, Uuid)> = db::board_items(&state.db, user, &ids)
         .await?
         .into_iter()
         .map(|(id, title, graph)| (id, (title, graph)))
@@ -613,7 +631,7 @@ async fn get_board(
                 let number = p.pull_number.unwrap_or_default() as u64;
                 json!({
                     "number": number,
-                    "url": crate::pulls::pull_url(&repo, number),
+                    "url": crate::pulls::pull_url(repo, number),
                     "branch": p.branch,
                     "base": p.base,
                     "state": p.pull_state,

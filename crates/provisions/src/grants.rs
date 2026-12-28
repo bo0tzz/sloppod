@@ -2,6 +2,7 @@
 
 use serde_json::{Value, json};
 use sloppod_contracts::capability;
+use sloppod_contracts::forge::{forge_of, is_hosted};
 use sloppod_contracts::{Grant, READ_ONLY, READ_WRITE};
 
 /// The built-ins the owner can grant a session mid-session from its grants list (`capabilities::BUILTINS`).
@@ -456,7 +457,7 @@ fn namespace_line(
 }
 
 /// Why a repository grant's identity can't reach its repository, if it can't (ADR 29): the GitHub App isn't installed
-/// there, or the user's token it acts with doesn't list it. Said when the grant is made, rather than left to the first
+/// there, or the token it acts with, the user's or a bot's, doesn't list it. Said when the grant is made, rather than left to the first
 /// push or proposal to find out. A lookup that fails says nothing.
 pub async fn reach_warning(
     credentials: &crate::credentials::Credentials,
@@ -467,22 +468,26 @@ pub async fn reach_warning(
         return None;
     }
     let repo = grant.param("repo")?;
+    let forge = forge_of(repo);
     match grant.param("credential") {
         Some(credential) => match credentials
-            .github_user_reaching(owner, credential, repo)
+            .repository_token_reaching(owner, credential, repo)
             .await
         {
             Ok(Some((_, Some(_)))) => None,
             Ok(Some((token, None))) => Some(format!(
-                "the GitHub token {} it acts with on {repo} doesn't reach it, so git and GitHub's API there will be \
-                 refused",
+                "the {} {} it acts with on {repo} doesn't reach it, so git and {forge}'s API there will be refused",
+                token.token_words(),
                 token.name
             )),
             Ok(None) => Some(format!(
-                "the GitHub token it acts with on {repo} is gone, so git and GitHub's API there will be refused"
+                "the {forge} token it acts with on {repo} is gone, so git and {forge}'s API there will be refused"
             )),
             Err(_) => None,
         },
+        None if is_hosted(repo) => Some(format!(
+            "it names no token to act on {repo} with, so git and {forge}'s API there will be refused"
+        )),
         None => match credentials.github(owner).await {
             Ok(app) => match app.installed_on(repo).await {
                 Ok(false) => Some(format!(

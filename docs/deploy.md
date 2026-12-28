@@ -140,6 +140,19 @@ Everything else is added in the UI, under Settings, after the first login:
   For sessions' waits on a pull request's checks (`wait_for`'s `pull`, see docs/api.md), also subscribe to **Check run** (with **Checks: read**) and **Workflow run** (with **Actions: read**), so each check or workflow finishing has the wait read the checks again; without them it reads them at a check suite or status finishing, and every five minutes.
   Then set the same secret on the App under Settings (**Set webhook secret**).
   The path has to reach the runtime without signing in (see [Exposing the UI](#exposing-the-ui)).
+- **A Forgejo, optionally** ([ADR 40](adr/0040-forges.md)): its address and an access token, for repositories off GitHub.
+  Any Forgejo the runtime and session pods reach over HTTPS on port 443 works, from version 15.
+  Give sloppod an account of its own there, as the App is on GitHub:
+  1. Make an account for it on the Forgejo, such as `sloppod-bot`.
+  2. Add it as a collaborator with **Write** access to each repository sessions may work on, and to no others.
+  3. Signed in as that account, make a token under Settings, Applications (`https://<host>/user/settings/applications`): choose **Specific repositories** and pick them, and give it the `write:repository` and `write:issue` permissions.
+  4. Under sloppod's Settings, add the Forgejo with its address and the token, say it's a bot's account, and name its username and the repositories, since a token for specific repositories can't tell sloppod either.
+
+  Sessions then get those repositories as they get the App's: named in a first message, picked, or asked for with `request_repository`, as `git.example.com/owner/name`.
+  sloppod's own checks are all that keeps a session to the repositories it's granted there, since a Forgejo can't narrow a token for each session, so a token for specific repositories of an account that has only those limits what a mistake could reach.
+  A token of your own account works too: say it's personal, and a session acts with it, as you, only where you name it or approve its request.
+  For other repositories, make a new token for them and give it to the same credential with `PUT /api/v1/credentials/{id}/secret` and `repositories` (docs/api.md), so sessions' grants keep working.
+  For now sessions clone, read and push there; proposing pull requests and issues comes later.
 - **A ChatGPT login, optionally:** for Codex reviews of proposals ([ADR 24](adr/0024-automated-review-before-human-review.md)).
   Log in with a fresh Codex home (`CODEX_HOME=$(mktemp -d) codex login`) and paste that directory's `auth.json`.
   The runtime keeps the tokens and refreshes them; refresh tokens are single-use, so don't use that login anywhere else.

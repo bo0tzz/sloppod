@@ -121,7 +121,7 @@
     </Field>
     <Field
       label="Repositories"
-      description="One pattern a line, like immich-app/*: a session granted a repository that matches gets the tag. Applies to repositories granted from now on."
+      description="One pattern a line, like immich-app/*, or git.example.com/*/* for a Forgejo's: a session granted a repository that matches gets the tag. Applies to repositories granted from now on."
     >
       <Textarea bind:value={rules} class="min-h-20 font-mono text-sm" placeholder="owner/name" />
     </Field>

@@ -4,7 +4,16 @@
  */
 const encoded = (path: string) => path.split('/').map(encodeURIComponent).join('/');
 
-const hosted = (repo: string) => repo.split('/').length === 3;
+/** The host of the forge a repository is on; null for GitHub. */
+export function forgeHost(repo: string): string | null {
+  const parts = repo.split('/');
+  return parts.length === 3 ? parts[0] : null;
+}
+
+const hosted = (repo: string) => forgeHost(repo) !== null;
+
+/** What the forge a repository is on is called. */
+export const forgeName = (repo: string): string => (hosted(repo) ? 'Forgejo' : 'GitHub');
 
 export const repoUrl = (repo: string): string => `https://${hosted(repo) ? '' : 'github.com/'}${encoded(repo)}`;
 
@@ -16,6 +25,20 @@ export const pullUrl = (repo: string, number: number | string): string =>
 /** A branch's files; its name's slashes are path separators there. */
 export const branchUrl = (repo: string, branch: string): string =>
   `${repoUrl(repo)}/${hosted(repo) ? 'src/branch' : 'tree'}/${encoded(branch)}`;
+
+/** A directory's files at a commit; `''` is the repository's root. */
+export const treeUrl = (repo: string, commit: string, path: string): string =>
+  `${repoUrl(repo)}/${hosted(repo) ? 'src/commit' : 'tree'}/${encoded(commit)}${path ? `/${encoded(path)}` : ''}`;
+
+/** Where an account makes its access tokens on the Forgejo at `address`; null until that's an address one can be at. */
+export function accessTokensUrl(address: string): string | null {
+  try {
+    const url = new URL(address.trim());
+    return url.protocol === 'https:' && !url.port && url.hostname.includes('.') ? `${url.origin}/user/settings/applications` : null;
+  } catch {
+    return null;
+  }
+}
 
 /** Where `repo#number` is, as a work item's link names an issue or pull request; null for anything else. */
 export function numberedUrl(target: string, kind: 'issue' | 'pull_request'): string | null {

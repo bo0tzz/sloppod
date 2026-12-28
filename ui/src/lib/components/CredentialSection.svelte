@@ -14,11 +14,12 @@
     toastManager,
   } from '@immich/ui';
   import { mdiPlus, mdiTrashCanOutline } from '@mdi/js';
-  import { api, ApiError, type Credential, type GitHubUserConfig } from '#lib/api.ts';
-  import { absoluteTime } from '#lib/format.ts';
+  import { api, ApiError, type Credential, type ForgejoConfig, type GitHubUserConfig } from '#lib/api.ts';
+  import { absoluteTime, timeAgo } from '#lib/format.ts';
   import { opensForAdding } from '#lib/forms.ts';
-  import { tokenExpiry, type CredentialKindSpec } from '#lib/presentation.ts';
+  import { tokenExpiry, type CredentialField, type CredentialKindSpec } from '#lib/presentation.ts';
   import { quotas } from '#lib/quotas.svelte.ts';
+  import { offeredRepositories, typedNames } from '#lib/repos.ts';
   import { onMount } from 'svelte';
   import BankedResets from './BankedResets.svelte';
   import UseReset from './UseReset.svelte';
@@ -45,6 +46,9 @@
     name.trim() !== '' && secret.trim() !== '' && spec.fields.every((field) => field.optional || (config[field.key] ?? '').trim() !== ''),
   );
 
+  /** Where to make the secret, once what's filled in says. */
+  const secretLink = $derived(spec.secret.link?.(config) ?? null);
+
   const fieldLabel = (key: string) => spec.fields.find((field) => field.key === key)?.label ?? key;
 
   function reset() {
@@ -65,10 +69,12 @@
     saving = true;
     error = null;
     try {
-      const trimmed = Object.fromEntries(
-        spec.fields.map((field) => [field.key, (config[field.key] ?? '').trim()]).filter(([, value]) => value !== ''),
-      );
-      await api.createCredential({ kind: spec.kind, name: name.trim(), config: trimmed, secret: secret.trim() });
+      const given: Record<string, string | string[]> = {};
+      for (const field of [...spec.fields, ...(spec.details?.fields ?? [])]) {
+        const value = (config[field.key] ?? '').trim();
+        if (value) given[field.key] = field.list ? typedNames(value) : value;
+      }
+      await api.createCredential({ kind: spec.kind, name: name.trim(), config: given, secret: secret.trim() });
       toastManager.success(`Added ${name.trim()}`);
       reset();
       await onChanged();
@@ -90,7 +96,7 @@
 
   let refreshing = $state<string | null>(null);
 
-  /** Reads a GitHub token's repositories again, as GitHub has them now. */
+  /** Reads a token's repositories again, as its forge has them now. */
   async function refresh(credential: Credential) {
     refreshing = credential.id;
     try {
@@ -131,6 +137,8 @@
   const replaceable = $derived(spec.kind !== 'oauth');
   let replacingFor = $state<string | null>(null);
   let newSecret = $state('');
+  /** For a Forgejo's token: the repositories the new one is limited to, at first those the user named before. */
+  let newRepositories = $state('');
   let replaceError = $state<string | null>(null);
   let replacing = $state(false);
   /**
@@ -143,8 +151,16 @@
   function closeReplace() {
     replacingFor = null;
     newSecret = '';
+    newRepositories = '';
     replaceError = null;
     otherAccountFor = null;
+  }
+
+  function openReplace(credential: Credential) {
+    closeReplace();
+    replacingFor = credential.id;
+    const { listed, repositories } = credential.config as Partial<ForgejoConfig>;
+    if (spec.kind === 'forgejo' && listed) newRepositories = (repositories ?? []).join('\n');
   }
 
   /** Gives the credential a new secret in place, so the sessions and grants naming it keep it. */
@@ -155,7 +171,12 @@
     replaceError = null;
     otherAccountFor = null;
     try {
-      await api.replaceCredentialSecret(credential.id, secret, otherAccountToo);
+      await api.replaceCredentialSecret(
+        credential.id,
+        secret,
+        otherAccountToo,
+        spec.kind === 'forgejo' ? typedNames(newRepositories) : undefined,
+      );
       toastManager.success(`Replaced ${credential.name}'s ${spec.secret.label.toLowerCase()}`);
       closeReplace();
       await onChanged();
@@ -172,10 +193,10 @@
   $effect(() => {
     if (linkOpened) return;
     const wanted = new URLSearchParams(location.search).get('replace');
-    if (wanted && credentials.some((credential) => credential.id === wanted)) {
+    const credential = credentials.find((candidate) => candidate.id === wanted);
+    if (credential) {
       linkOpened = true;
-      closeReplace();
-      replacingFor = wanted;
+      openReplace(credential);
     }
   });
 
@@ -248,6 +269,25 @@
                 Reaches {token.repositories.length}{token.more_repositories ? '+' : ''}
                 {token.repositories.length === 1 ? 'repository' : 'repositories'}
               </span>
+            {:else if spec.kind === 'forgejo'}
+              {@const token = credential.config as ForgejoConfig}
+              <span class="text-muted truncate text-xs" data-testid="token-account">
+                {token.account === 'bot' ? "A bot's account" : 'Your own account'}: <span class="font-mono">{token.login}</span> on
+                <span class="font-mono">{token.host}</span>
+              </span>
+              <span
+                class="text-muted truncate text-xs"
+                title={offeredRepositories(token.repositories, token.writable).map((repo) => repo.label ?? repo.value).join('\n')}
+                data-testid="token-repositories"
+              >
+                Reaches {token.repositories.length}{token.more_repositories ? '+' : ''}
+                {token.repositories.length === 1 && !token.more_repositories ? 'repository' : 'repositories'}{#if token.writable}, can push to {token.writable.length}{/if}
+              </span>
+              {#if token.checked_at}
+                <span class="text-muted truncate text-xs" title={absoluteTime(token.checked_at)} data-testid="token-checked">
+                  Checked {timeAgo(token.checked_at)}
+                </span>
+              {/if}
             {:else if spec.kind === 'github-app'}
               <span class="text-muted truncate text-xs">{fieldLabel('app_id')}: <span class="font-mono">{credential.config.app_id}</span></span>
               <span class="text-muted truncate text-xs" data-testid="webhook-status">
@@ -267,10 +307,7 @@
                 variant={credential.rejected ? 'filled' : 'ghost'}
                 color={credential.rejected ? 'primary' : 'secondary'}
                 disabled={replacing}
-                onclick={() => {
-                  closeReplace();
-                  replacingFor = credential.id;
-                }}
+                onclick={() => openReplace(credential)}
               >
                 Replace {spec.secret.label.toLowerCase()}
               </Button>
@@ -280,7 +317,7 @@
                 {credential.config.webhook ? 'Change webhook secret' : 'Set webhook secret'}
               </Button>
             {/if}
-            {#if spec.kind === 'github-user'}
+            {#if spec.kind === 'github-user' || spec.kind === 'forgejo'}
               <Button
                 size="small"
                 shape="round"
@@ -326,6 +363,14 @@
                   <PasswordInput bind:value={newSecret} autocomplete="off" />
                 {/if}
               </Field>
+              {#if spec.kind === 'forgejo'}
+                <Field
+                  label="Repositories"
+                  description="For a token limited to chosen repositories: the ones it was made for, one a line. Leave it empty for any other token."
+                >
+                  <Textarea bind:value={newRepositories} rows={3} class="font-mono text-xs" placeholder="owner/name" spellcheck="false" />
+                </Field>
+              {/if}
               {#if replaceError}
                 <Alert color="danger" size="small">{replaceError}</Alert>
               {/if}
@@ -390,9 +435,7 @@
         <Input bind:value={name} autocomplete="off" />
       </Field>
       {#each spec.fields as field (field.key)}
-        <Field label={field.label} description={field.description} required={field.optional ? undefined : 'indicator'}>
-          <Input bind:value={config[field.key]} type={field.type ?? 'text'} placeholder={field.placeholder} autocomplete="off" />
-        </Field>
+        {@render fieldInput(field)}
       {/each}
       <Field label={spec.secret.label} description={spec.secret.description} required="indicator">
         {#if spec.secret.multiline}
@@ -401,6 +444,23 @@
           <PasswordInput bind:value={secret} autocomplete="off" />
         {/if}
       </Field>
+      {#if secretLink}
+        <Text color="muted" size="small" data-testid="secret-link">
+          Signed in as that account, make one at
+          <a href={secretLink} class="text-primary break-all underline" target="_blank" rel="noopener noreferrer">{secretLink}</a>
+        </Text>
+      {/if}
+      {#if spec.details}
+        <div class="border-light-200 flex flex-col gap-3 border-t pt-3" role="group" aria-label={spec.details.title} data-testid="credential-details">
+          <div class="flex flex-col gap-1">
+            <Text size="small" class="font-medium">{spec.details.title}</Text>
+            <Text color="muted" size="small">{spec.details.description}</Text>
+          </div>
+          {#each spec.details.fields as field (field.key)}
+            {@render fieldInput(field)}
+          {/each}
+        </div>
+      {/if}
       <Text color="muted" size="tiny">Secrets are stored by the runtime and never shown again.</Text>
       {#if error}
         <Alert color="danger" size="small">{error}</Alert>
@@ -418,3 +478,32 @@
     </div>
   {/if}
 </section>
+
+{#snippet fieldInput(field: CredentialField)}
+  {#if field.choices}
+    <div class="flex flex-col gap-1" role="radiogroup" aria-label={field.label}>
+      <Text size="small" class="font-medium">{field.label} <span class="text-danger" aria-hidden="true">*</span></Text>
+      {#each field.choices as choice (choice.value)}
+        <label
+          class="border-light-200 bg-light flex cursor-pointer items-start gap-2.5 rounded-xl border px-3 py-2 text-sm transition-colors {config[field.key] === choice.value
+            ? 'border-primary bg-primary/10'
+            : 'hover:bg-light-100'}"
+        >
+          <input type="radio" name="{spec.kind}-{field.key}" value={choice.value} class="accent-primary mt-0.5 size-4 shrink-0" bind:group={config[field.key]} />
+          <span class="flex min-w-0 flex-col">
+            <span class="font-medium">{choice.label}</span>
+            <span class="text-muted text-xs">{choice.description}</span>
+          </span>
+        </label>
+      {/each}
+    </div>
+  {:else}
+    <Field label={field.label} description={field.description} required={field.optional ? undefined : 'indicator'}>
+      {#if field.list}
+        <Textarea bind:value={config[field.key]} rows={3} class="font-mono text-xs" placeholder={field.placeholder} spellcheck="false" />
+      {:else}
+        <Input bind:value={config[field.key]} type={field.type ?? 'text'} placeholder={field.placeholder} autocomplete="off" />
+      {/if}
+    </Field>
+  {/if}
+{/snippet}

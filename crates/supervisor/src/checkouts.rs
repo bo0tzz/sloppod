@@ -12,7 +12,8 @@ use std::time::Duration;
 use sloppod_protocol::link::{Checkout, FromSupervisor};
 use tokio::process::Command;
 
-/// Where in the workspace the other repositories a session was given are cloned, as `<owner>/<name>`.
+/// Where in the workspace the other repositories a session was given are cloned, as `<owner>/<name>`, after their host
+/// when they aren't on GitHub.
 const REPOS: &str = "repos";
 /// Where a session without a repository works, cloning what it works on there.
 const WORK: &str = "work";
@@ -49,9 +50,9 @@ pub async fn message(
     }
 }
 
-/// The state of each of the session's repositories (directly under `workdir`, at `repos/<owner>/<name>` and directly
-/// under `work`), and of each of their worktrees, wherever they are. Clones elsewhere (scratch clones in `tmp`, say)
-/// aren't the session's work.
+/// The state of each of the session's repositories (directly under `workdir`, at `repos/<owner>/<name>` or
+/// `repos/<host>/<owner>/<name>`, and directly under `work`), and of each of their worktrees, wherever they are. Clones
+/// elsewhere (scratch clones in `tmp`, say) aren't the session's work.
 pub async fn report(env: &[(String, String)], workdir: &Path) -> Report {
     let Some((trees, mut complete)) = trees(env, workdir).await else {
         return Report::default();
@@ -89,9 +90,10 @@ pub async fn trees(
 ) -> Option<(BTreeMap<PathBuf, bool>, bool)> {
     let mut repos = children(workdir).ok()?;
     let mut complete = true;
-    // Other repositories the session was given are cloned at `repos/<owner>/<name>` (older workspaces have some at
-    // `repos/<name>`), and a session without a repository clones into `work`. Either may be missing; one that can't be
-    // read may hide work, so the report isn't complete.
+    // Other repositories the session was given are cloned at `repos/<owner>/<name>`, or `repos/<host>/<owner>/<name>` off
+    // GitHub, whose owners' names have no dot (older workspaces have some at `repos/<name>`), and a session without a
+    // repository clones into `work`. Either may be missing; one that can't be read may hide work, so the report isn't
+    // complete.
     let mut below = |dir: &Path| match children(dir) {
         Ok(found) => found,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Vec::new(),
@@ -102,9 +104,22 @@ pub async fn trees(
     };
     let given = below(&workdir.join(REPOS));
     for owner in &given {
-        if owner.is_dir() && !owner.join(".git").exists() {
-            repos.extend(below(owner));
+        if !owner.is_dir() || owner.join(".git").exists() {
+            continue;
         }
+        let inside = below(owner);
+        if owner
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().contains('.'))
+        {
+            for owner in inside
+                .iter()
+                .filter(|dir| dir.is_dir() && !dir.join(".git").exists())
+            {
+                repos.extend(below(owner));
+            }
+        }
+        repos.extend(inside);
     }
     repos.extend(given);
     repos.extend(below(&workdir.join(WORK)));
@@ -364,7 +379,13 @@ mod tests {
 
         let workdir = root.join("workspace");
         std::fs::create_dir_all(&workdir).unwrap();
-        for path in ["repos/o/r", "repos/flat", "work/w", "tmp/scratch"] {
+        for path in [
+            "repos/o/r",
+            "repos/git.example.com/o/r",
+            "repos/flat",
+            "work/w",
+            "tmp/scratch",
+        ] {
             let dest = workdir.join(path);
             run(
                 &root,
@@ -379,6 +400,7 @@ mod tests {
             summary(&report(&env, &workdir).await),
             [
                 ("repos/flat", false, 1),
+                ("repos/git.example.com/o/r", false, 1),
                 ("repos/o/r", false, 1),
                 ("work/w", false, 1)
             ]

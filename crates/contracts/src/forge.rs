@@ -56,6 +56,16 @@ impl<'a> RepoName<'a> {
     }
 }
 
+/// Whether `repo` is on a forge other than GitHub, by its name.
+pub fn is_hosted(repo: &str) -> bool {
+    RepoName::parse(repo).is_some_and(|repo| repo.host.is_some())
+}
+
+/// What the forge `repo` is on is called, in messages: a host other than GitHub's is a Forgejo (ADR 40).
+pub fn forge_of(repo: &str) -> &'static str {
+    if is_hosted(repo) { "Forgejo" } else { "GitHub" }
+}
+
 /// Whether `host` can be a forge's in a repository's name: a DNS name of at least two labels, not GitHub's or one under
 /// it, and not an address.
 fn is_forge_host(host: &str) -> bool {
@@ -101,6 +111,130 @@ pub struct Comparison {
     pub head_sha: String,
 }
 
+/// Whether a pull request is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullState {
+    Open,
+    Closed,
+    Merged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pull {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub body: String,
+    pub state: PullState,
+    pub draft: bool,
+    pub author: String,
+    pub base: String,
+    /// The head's branch, and the repository it's on (its whole name); none when that's gone.
+    pub head: String,
+    pub head_repo: Option<String>,
+    pub head_sha: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewPull {
+    pub title: String,
+    pub body: String,
+    pub base: String,
+    pub head: String,
+    pub draft: bool,
+}
+
+/// What changes on an open pull request; what's none stays.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullChange {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub open: Option<bool>,
+    /// Marks a draft ready for review.
+    pub ready: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Issue {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub body: String,
+    pub open: bool,
+    pub labels: Vec<String>,
+}
+
+/// What changes on an issue; what's none or empty stays.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueChange {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub open: Option<bool>,
+    /// By name; one the repository doesn't have is made.
+    pub add_labels: Vec<String>,
+    pub remove_labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckState {
+    Pending,
+    Success,
+    Failure,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Check {
+    pub name: String,
+    pub state: CheckState,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewState {
+    Approved,
+    ChangesRequested,
+    Commented,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Review {
+    pub id: String,
+    pub author: String,
+    pub state: ReviewState,
+    pub body: String,
+    pub url: String,
+}
+
+/// A pull request with what following it watches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullStatus {
+    pub pull: Pull,
+    pub checks: Vec<Check>,
+    pub reviews: Vec<Review>,
+    /// None while the forge hasn't worked it out.
+    pub mergeable: Option<bool>,
+}
+
+/// A CI run, or one of its jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunRef {
+    Run(u64),
+    Job(u64),
+}
+
+/// Where a CI run ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunHead {
+    /// The repository its branch is on, a fork's for a fork's pull request.
+    pub repo: String,
+    pub branch: String,
+    pub sha: String,
+}
+
 /// Reads repositories on a forge, acting as one of a user's identities there (ADR 29, ADR 40). `repo` is the
 /// repository's whole name, its host included when it has one.
 #[async_trait]
@@ -128,6 +262,9 @@ pub trait Forge: Send + Sync {
         branch: &str,
         pull: Option<u64>,
     ) -> Result<Option<String>>;
+    /// Whether `commit` is `ancestor` or has it in its history; none when the forge doesn't have one of them.
+    async fn descends_from(&self, repo: &str, ancestor: &str, commit: &str)
+    -> Result<Option<bool>>;
 }
 
 #[cfg(test)]

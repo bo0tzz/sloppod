@@ -19,7 +19,8 @@
   import StartingCard, { type OwnCapability, type RepoRow, type TokenChoice } from '#lib/components/StartingCard.svelte';
   import { loadDraft, saveDraft } from '#lib/drafts.ts';
   import { grantableOffers } from '#lib/offered.ts';
-  import { reachedAs, refreshedToken, tokenChoice, withToken } from '#lib/repos.ts';
+  import { refreshedToken } from '#lib/repo-tokens.ts';
+  import { reachedAs, reachedByDefault, throughApp, tokenChoices, withToken } from '#lib/repos.ts';
   import { sessions } from '#lib/sessions.svelte.ts';
   import { costSentence, costShort, linkedRepositories } from '#lib/work.ts';
 
@@ -111,7 +112,7 @@
   let item = $state<WorkItem | null>(null);
   /** The repository of the issue or pull request the item links, which the card shows until the suggestion for the
    * draft arrives. It's the item's, not the user's: another item, or none, gives it up again. */
-  let itemRepo: string | null = null;
+  let itemRepo: { repo: string; credential?: string } | null = null;
   /** Each graph's costs (ADR 37) with its items, which the sentence names an estimate's ancestor from. */
   let graphCosts = $state<Record<string, { costs: WorkCosts; items: WorkItem[] }>>({});
   const loadingCosts = new Set<string>();
@@ -134,7 +135,7 @@
   const READY_PER_GRAPH = 3;
   let nextRow = 0;
   const touched = { repos: false, capabilities: false };
-  /** The suggestion's repository as a row: through the App, or with the token the item's graph's autopilot settings grant it with. */
+  /** The suggestion's repository as a row: through the App, or with the token the suggestion names. */
   const suggestedRows = (set: Pick<StartingSet, 'repo' | 'credential' | 'branches'> | null): RepoRow[] =>
     set?.repo
       ? [{ id: nextRow++, repo: set.repo, credential: set.credential ?? null, ...(set.branches === 'named' ? { named: true } : {}) }]
@@ -144,8 +145,8 @@
    * before the item's. */
   function suggestRepo(set: StartingSet | null) {
     if (touched.repos) return;
-    const chosen = set ? set.repo : itemRepo;
-    rows = suggestedRows(set ?? { repo: itemRepo });
+    const chosen = set ? set.repo : itemRepo?.repo;
+    rows = suggestedRows(set ?? itemRepo);
     added = !chosen
       ? null
       : (set ? set.repo_from === 'work_item' : true)
@@ -201,7 +202,7 @@
     if (!matchMedia('(pointer: coarse)').matches) textarea?.focus();
     const listed = api.listRepos().then(
       (list) => {
-        repos = list;
+        repos = throughApp(list);
         listFailed = false;
       },
       () => {
@@ -230,8 +231,7 @@
       () => {},
     );
     api.listCredentials().then(
-      (list) =>
-        (tokens = list.filter((credential) => credential.kind === 'github-user').map(tokenChoice)),
+      (list) => (tokens = tokenChoices(list)),
       () => {},
     );
     api.listWorkGraphs().then(
@@ -294,13 +294,13 @@
   }
 
   /** Starts the draft for a ready item: a line asking for it (the agent reads the item itself), its graph, and the
-   * repository of the issue or pull request it links, where the GitHub App reaches it. Without `draft`, a draft the user already wrote stays in place of the line. */
+   * repository of the issue or pull request it links, where the GitHub App or a bot of the user's reaches it. Without `draft`, a draft the user already wrote stays in place of the line. */
   function pick(picked: WorkItem, draft = true) {
     item = picked;
     loadCosts(picked.graph_id);
     if (draft) text = filled = `Work on "${picked.title}".`;
     toggleGraph(picked.graph_id, true);
-    itemRepo = linkedRepositories(picked).map((wanted) => repos.find((r) => r.toLowerCase() === wanted)).find(Boolean) ?? null;
+    itemRepo = reachedByDefault(linkedRepositories(picked), repos, tokens);
     suggestRepo(null);
     textarea?.focus();
   }

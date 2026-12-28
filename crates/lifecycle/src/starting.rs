@@ -2,13 +2,14 @@
 //! while the user writes it (#232), edited by them, and checked when the session is created.
 
 use serde_json::{Value, json};
+use sloppod_contracts::forge::{RepoName, forge_of, is_hosted};
 use sloppod_contracts::{Grant, capability, find_repo};
 use uuid::Uuid;
 
 use sloppod_protocol::api::StartingGrant;
 
 use crate::AppState;
-use crate::credentials::{CHATGPT, CredentialRow, GITHUB_APP, token_reaches};
+use crate::credentials::{CHATGPT, CredentialRow, GITHUB_APP, acting_repo_params, token_reaches};
 use crate::definitions::{Adoption, Definition};
 use crate::work::WorkGraph;
 use crate::work::agent::{grant_of, graph_param};
@@ -33,11 +34,11 @@ pub fn on_by_default(offered: &[&'static str]) -> Vec<&'static str> {
 }
 
 /// A new session's grants: model access, the `chosen` capabilities (those of `offered` on by default when not given;
-/// only ever some of `offered`), and write access to its repository, which needs GitHub, so it brings it.
+/// only ever some of `offered`), and write access to its repository, which on GitHub needs `github`, so it brings it.
 pub fn grants(
     offered: &[&'static str],
     chosen: Option<&[String]>,
-    repo: Option<&str>,
+    repo: Option<&Access>,
     session: Uuid,
 ) -> Result<Vec<Grant>, String> {
     if let Some(unknown) = chosen.into_iter().flatten().find(|c| {
@@ -53,7 +54,8 @@ pub fn grants(
             Some(chosen) => chosen.iter().any(|c| c == capability),
             None => crate::capabilities::on_by_default(capability),
         };
-        chosen || (capability == capability::GITHUB && repo.is_some())
+        let on_github = repo.is_some_and(|access| !is_hosted(&access.repo));
+        chosen || (capability == capability::GITHUB && on_github)
     };
     // What every session has (model access, and read-only utilities like docs), whatever it starts with.
     let mut grants: Vec<Grant> = crate::capabilities::always()
@@ -65,23 +67,68 @@ pub fn grants(
             .filter(|capability| wanted(capability))
             .map(|capability| Grant::new(capability, json!({}))),
     );
-    if let Some(repo) = repo {
+    if let Some(access) = repo {
         grants.push(Grant::new(
             capability::REPO,
-            crate::github::names::writable_repo_params(repo, session, None)?,
+            acting_repo_params(&access.repo, session, None, access.token.as_ref())?,
         ));
     }
     Ok(grants)
 }
 
+/// A repository a session can be granted, as its forge names it, and the token it acts on it with; none for the
+/// GitHub App.
+#[derive(Debug, Clone)]
+pub struct Access {
+    pub repo: String,
+    pub token: Option<CredentialRow>,
+}
+
+/// How a session acts on `wanted` when nobody named a credential: as the GitHub App, or on a Forgejo as one of the
+/// owner's bots that can push there (ADR 40). A person's token is never picked here: acting as one is always asked for
+/// (ADR 29).
+pub async fn access_by_default(
+    state: &AppState,
+    owner: &str,
+    wanted: &str,
+) -> anyhow::Result<Result<Access, String>> {
+    if is_hosted(wanted) {
+        let found = state.credentials.bot_pushing(owner, wanted).await?;
+        return Ok(found
+            .map(|(token, repo)| Access {
+                repo,
+                token: Some(token),
+            })
+            .ok_or_else(|| no_default(wanted)));
+    }
+    Ok(find_repo(&app_repos(state, owner).await?, wanted)
+        .map(|repo| Access {
+            repo: repo.clone(),
+            token: None,
+        })
+        .ok_or_else(|| no_default(wanted)))
+}
+
+/// Why a session can't act on `wanted` unless it's said with which credential.
+fn no_default(wanted: &str) -> String {
+    if is_hosted(wanted) {
+        format!(
+            "none of your bots' Forgejo tokens can push to {wanted}; name one of your own tokens to have the session \
+             act as you there"
+        )
+    } else {
+        format!("{wanted} isn't accessible to your GitHub App")
+    }
+}
+
 /// The starting set suggested for a first message (#232): `{repo, repo_from, capabilities, offered}`. It starts from
 /// what's on by default and only ever adds to it: a repository the message names, or failing that the work item it's
-/// for (`item`, as [`with_item`] describes it), which the user's GitHub App reaches or the item's graph's autopilot
-/// settings grant with a token, whose `credential` (and `branches`) it then carries; `repo_from` says which. No model
-/// judges it, so it never leaves out what the user wants on almost every session: a missing grant stalls a session
-/// partway, while an extra one costs little in a pod whose outward actions are proposals. `offered` is everything the
-/// user can choose from. When listing the App's repositories fails, it has no repository the App reaches and
-/// `repos_error` says why.
+/// for (`item`, as [`with_item`] describes it), which the user's GitHub App or a bot of theirs reaches or the item's
+/// graph's autopilot settings grant with a token, whose `credential` (and `branches`) it then carries; `repo_from`
+/// says which. No model judges it, so it never leaves out what the user wants on almost every session: a missing
+/// grant stalls a session partway, while an extra one costs little in a pod whose outward actions are proposals.
+/// `offered` is everything the user can choose from. When listing the App's repositories fails, it has no repository
+/// the App reaches and `repos_error` says why.
 pub async fn suggest(
     state: &AppState,
     owner: &str,
@@ -89,20 +136,30 @@ pub async fn suggest(
     item: Option<&ForItem>,
 ) -> anyhow::Result<Value> {
     let offered = offered(state, owner).await?;
-    // A failed listing still suggests the rest, and says why there's no repository the App reaches, so the user can
-    // choose one a token reaches, or none, rather than have the App's absence taken for an App that reaches nothing.
-    Ok(match accessible_repos(state, owner).await {
+    // A failed listing still suggests the rest, the repositories the user's bots reach too, and says why there's no
+    // repository the App reaches, so the user can choose one a token reaches, or none, rather than have the App's
+    // absence taken for an App that reaches nothing.
+    let mut set = match accessible_repos(state, owner).await {
         Ok(repos) => matched(prompt, item, &repos, &offered),
         Err(e) => match e.downcast::<ApiError>() {
             Ok(failed) if failed.kind == sloppod_base::api_error::ErrorKind::Upstream => {
-                let mut set = matched(prompt, item, &[], &offered);
+                let bots = state.credentials.bot_repos(owner).await?;
+                let mut set = matched(prompt, item, &bots, &offered);
                 set["repos_error"] = json!(failed.message);
                 set
             }
             Ok(other) => return Err(other.into()),
             Err(e) => return Err(e),
         },
-    })
+    };
+    // The bot it would be acted on as, so whoever starts the session sees it.
+    if set.get("credential").is_none()
+        && let Some(repo) = set["repo"].as_str().filter(|repo| is_hosted(repo))
+        && let Some((bot, _)) = state.credentials.bot_pushing(owner, repo).await?
+    {
+        set["credential"] = json!(bot.id.to_string());
+    }
+    Ok(set)
 }
 
 /// What a session started for a work item is suggested from beyond its draft: the item's text ([`with_item`]), and the
@@ -265,34 +322,51 @@ pub async fn from_grants(
 ) -> anyhow::Result<Result<Starting, String>> {
     let offered = offered(state, owner).await?;
     // Listed only when a repository is asked for through the App, so a failed listing doesn't hold up the rest.
-    let app_repos = if wanted
-        .iter()
-        .any(|w| w.capability.trim() == capability::REPO && w.credential.is_none())
-    {
-        accessible_repos(state, owner).await?
+    let through_app = |w: &StartingGrant| {
+        w.capability.trim() == capability::REPO
+            && w.credential.is_none()
+            && !w.params["repo"]
+                .as_str()
+                .is_some_and(|repo| is_hosted(repo.trim()))
+    };
+    let app_repos = if wanted.iter().any(through_app) {
+        app_repos(state, owner).await?
     } else {
         Vec::new()
     };
-    let mut tokens = state.credentials.github_users(owner).await?;
-    // A token that doesn't reach a repository it's named for, as last read, is read again: it may have been
-    // widened on GitHub since.
-    for want in wanted {
-        let (Some(id), Some(asked)) = (&want.credential, want.params["repo"].as_str()) else {
-            continue;
-        };
+    let mut wanted = wanted.to_vec();
+    let mut tokens = state.credentials.repository_tokens(owner).await?;
+    for want in &mut wanted {
         if want.capability.trim() != capability::REPO {
             continue;
         }
+        let Some(asked) = want.params["repo"].as_str().map(str::trim) else {
+            continue;
+        };
+        let Some(id) = &want.credential else {
+            // One on a Forgejo that names no token goes through a bot's.
+            if is_hosted(asked) {
+                match access_by_default(state, owner, asked).await? {
+                    Ok(Access {
+                        token: Some(bot), ..
+                    }) => {
+                        want.credential = Some(bot.id.to_string());
+                        tokens.retain(|t| t.id != bot.id);
+                        tokens.push(bot);
+                    }
+                    Ok(_) => {}
+                    Err(why) => return Ok(Err(why)),
+                }
+            }
+            continue;
+        };
+        // A token that doesn't reach a repository it's named for, as last read, is read again: it may have been
+        // widened on its forge since.
         if let Some(token) = tokens.iter_mut().find(|t| t.id.to_string() == *id) {
-            *token = state
-                .credentials
-                .reaching(token.clone(), asked.trim())
-                .await
-                .0;
+            *token = state.credentials.reaching(token.clone(), asked).await.0;
         }
     }
     // A server a source offers (`{offered}`) is granted as the owner's definition following it, added if need be.
-    let mut wanted = wanted.to_vec();
     let mut adoptions: Vec<Adoption> = Vec::new();
     for want in &mut wanted {
         let Some(reference) = want.params.get("offered").and_then(|r| r.as_str()) else {
@@ -362,8 +436,9 @@ pub struct Starting {
 }
 
 /// [`from_grants`], given what the owner has: the built-ins offered them, the repositories their GitHub App reaches,
-/// their GitHub tokens, their own capabilities and their work graphs. Only a repository names a credential, and only one of the owner's
-/// tokens that reaches it; a person's credential is never in a starting set unless the owner chose it (ADR 29).
+/// their GitHub and Forgejo tokens, their own capabilities and their work graphs. Only a repository names a
+/// credential, and only one of the owner's tokens that reaches it; a person's credential is never in a starting set
+/// unless the owner chose it (ADR 29).
 fn build(
     wanted: &[StartingGrant],
     offered: &[&str],
@@ -390,24 +465,25 @@ fn build(
                 let Some(asked) = want.params["repo"].as_str().map(str::trim) else {
                     return Err("a repository grant names its repository in params.repo".into());
                 };
-                let (found, token) = match &want.credential {
-                    Some(id) => {
-                        let token = tokens
-                            .iter()
-                            .find(|t| t.id.to_string() == *id)
-                            .ok_or("that isn't one of your GitHub tokens")?;
-                        let found = token_reaches(token, asked).ok_or_else(|| {
-                            format!("the token {} doesn't reach {asked}", token.name)
-                        })?;
-                        (found, Some(token))
-                    }
-                    None => (
-                        find_repo(app_repos, asked).cloned().ok_or_else(|| {
-                            format!("{asked} isn't accessible to your GitHub App")
-                        })?,
-                        None,
-                    ),
-                };
+                let (found, token) =
+                    match &want.credential {
+                        Some(id) => {
+                            let token =
+                                tokens.iter().find(|t| t.id.to_string() == *id).ok_or_else(
+                                    || format!("that isn't one of your {} tokens", forge_of(asked)),
+                                )?;
+                            let found = token_reaches(token, asked).ok_or_else(|| {
+                                format!("the token {} doesn't reach {asked}", token.name)
+                            })?;
+                            (found, Some(token))
+                        }
+                        None => (
+                            find_repo(app_repos, asked)
+                                .cloned()
+                                .ok_or_else(|| no_default(asked))?,
+                            None,
+                        ),
+                    };
                 if grants.iter().any(|g| {
                     g.capability == capability::REPO
                         && g.param("repo")
@@ -420,12 +496,7 @@ fn build(
                     Value::String(branches) => Some(branches.as_str()),
                     _ => return Err("`branches` is `session` or `named`".to_owned()),
                 };
-                let mut params =
-                    crate::github::names::writable_repo_params(&found, session, branches)?;
-                if let Some(token) = token {
-                    params["credential"] = json!(token.id.to_string());
-                    params["as"] = json!(token.config("login").unwrap_or_default());
-                }
+                let params = acting_repo_params(&found, session, branches, token)?;
                 grants.push(Grant::new(capability::REPO, params));
                 repo.get_or_insert(found);
             }
@@ -458,16 +529,27 @@ fn build(
             },
         }
     }
-    // A repository needs GitHub, so it comes along.
-    if repo.is_some() && !has(&grants, capability::GITHUB) {
+    // A repository on GitHub needs `github`, so it comes along.
+    let on_github = grants.iter().any(|g| {
+        g.capability == capability::REPO && g.param("repo").is_some_and(|repo| !is_hosted(repo))
+    });
+    if on_github && !has(&grants, capability::GITHUB) {
         grants.push(Grant::new(capability::GITHUB, json!({})));
     }
     Ok((grants, repo))
 }
 
+/// The repositories a session can be granted without saying with which credential ([`access_by_default`]): those the
+/// user's GitHub App reaches, and those their bots can push to on a Forgejo.
+pub async fn accessible_repos(state: &AppState, user: &str) -> anyhow::Result<Vec<String>> {
+    let mut repos = app_repos(state, user).await?;
+    repos.extend(state.credentials.bot_repos(user).await?);
+    Ok(repos)
+}
+
 /// The repositories the user's GitHub App reaches: none without an App, and an error when listing them fails, so a
 /// failed listing isn't taken for an App that reaches nothing.
-pub async fn accessible_repos(state: &AppState, user: &str) -> anyhow::Result<Vec<String>> {
+async fn app_repos(state: &AppState, user: &str) -> anyhow::Result<Vec<String>> {
     if !state.credentials.has_default(user, GITHUB_APP).await? {
         return Ok(Vec::new());
     }
@@ -491,8 +573,8 @@ pub fn default_title(prompt: &str) -> String {
     }
 }
 
-/// The repository a first message is about: one named as `owner/name`, or a bare name that matches exactly
-/// one accessible repository. Sessions don't need one (ADR 1).
+/// The repository a first message is about: one named as `owner/name` (after its host, on a Forgejo), or a bare name
+/// that matches exactly one accessible repository. Sessions don't need one (ADR 1).
 pub fn derive_repo(prompt: &str, repos: &[String]) -> Option<String> {
     let text = prompt.to_lowercase();
     let words: Vec<&str> = text
@@ -500,9 +582,23 @@ pub fn derive_repo(prompt: &str, repos: &[String]) -> Option<String> {
         .map(|w| w.trim_matches(|c: char| matches!(c, '.' | '/')))
         .filter(|w| !w.is_empty())
         .collect();
+    let hosts: Vec<&str> = repos
+        .iter()
+        .filter_map(|repo| RepoName::parse(repo)?.host)
+        .collect();
+    // A word that starts with one of those hosts names a repository there, not GitHub's of the same owner and name.
+    let on_a_host = |word: &str| {
+        word.split_once('/')
+            .is_some_and(|(host, _)| hosts.iter().any(|h| h.eq_ignore_ascii_case(host)))
+    };
     let named = |repo: &&String| {
+        let hosted = is_hosted(repo);
         let repo = repo.to_lowercase();
         words.iter().any(|w| {
+            if on_a_host(w) {
+                let rest = w.trim_end_matches(".git").strip_prefix(repo.as_str());
+                return hosted && rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+            }
             w.trim_end_matches(".git") == repo
                 || w.contains(&format!("/{repo}/"))
                 || w.ends_with(&format!("/{repo}"))
@@ -862,6 +958,88 @@ mod tests {
         }
     }
 
+    fn forgejo(id: u128, account: &str, repositories: &[&str]) -> CredentialRow {
+        CredentialRow {
+            kind: crate::credentials::FORGEJO.into(),
+            config: json!({
+                "host": "git.example.com", "login": "helper", "account": account, "repositories": repositories,
+                "writable": repositories, "more_repositories": false, "listed": true,
+            }),
+            ..token(id, "helper", &[])
+        }
+    }
+
+    fn through_app(repo: &str) -> Access {
+        Access {
+            repo: repo.into(),
+            token: None,
+        }
+    }
+
+    #[test]
+    fn a_repository_on_a_forgejo_is_only_what_its_whole_name_says() {
+        let both = ["o/r".to_owned(), "git.example.com/o/r".to_owned()];
+        let hosted = Some("git.example.com/o/r".to_owned());
+        for prompt in [
+            "fix git.example.com/o/r",
+            "see https://git.example.com/o/r/pulls/3",
+            "clone https://Git.Example.com/O/R.git",
+        ] {
+            assert_eq!(derive_repo(prompt, &both), hosted, "{prompt}");
+        }
+        for prompt in ["fix o/r", "see https://github.com/o/r/pull/3"] {
+            assert_eq!(
+                derive_repo(prompt, &both).as_deref(),
+                Some("o/r"),
+                "{prompt}"
+            );
+        }
+        assert_eq!(derive_repo("fix r", &both), None, "either's");
+        // Another repository on that host isn't GitHub's of the same name.
+        let other = ["o/r".to_owned(), "git.example.com/o/other".to_owned()];
+        assert_eq!(derive_repo("see https://git.example.com/o/r", &other), None);
+    }
+
+    #[test]
+    fn a_starting_set_acts_on_a_forgejo_with_the_token_it_names() {
+        let tokens = [
+            token(1, "bo0tzz", &["o/r"]),
+            forgejo(3, "bot", &["git.example.com/o/r"]),
+            forgejo(4, "personal", &["git.example.com/o/mine"]),
+        ];
+        let build =
+            |wanted: &[StartingGrant]| build(wanted, OFFERED, &[], &tokens, &[], &[], Uuid::nil());
+        let on = |repo: &str, credential| want("repo", json!({"repo": repo}), credential);
+
+        let (grants, repo) = build(&[on("git.example.com/O/R", Some(3))]).unwrap();
+        assert_eq!(repo.as_deref(), Some("git.example.com/o/r"));
+        // No `github`, which it doesn't need.
+        assert_eq!(grants.len(), 3);
+        assert_eq!(grants[2].param("account"), Some("bot"));
+        assert!(!grants[2].as_person());
+        let (grants, _) = build(&[on("git.example.com/o/mine", Some(4))]).unwrap();
+        assert!(grants[2].as_person());
+        let (grants, _) =
+            build(&[on("git.example.com/o/mine", Some(4)), on("o/r", Some(1))]).unwrap();
+        assert_eq!(grants[4].capability, capability::GITHUB);
+
+        for (wanted, why) in [
+            // A person's token is never picked for them.
+            (on("git.example.com/o/mine", None), "none of your bots'"),
+            // One host's token isn't another's, nor GitHub's.
+            (on("git.other.com/o/r", Some(3)), "doesn't reach"),
+            (on("o/r", Some(3)), "doesn't reach"),
+            (on("git.example.com/o/r", Some(1)), "doesn't reach"),
+            (
+                on("git.example.com/o/r", Some(9)),
+                "one of your Forgejo tokens",
+            ),
+        ] {
+            let refused = build(&[wanted]).unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+        }
+    }
+
     fn want(capability: &str, params: Value, credential: Option<u128>) -> StartingGrant {
         StartingGrant {
             capability: capability.into(),
@@ -1040,9 +1218,18 @@ mod tests {
         );
         // A repository needs GitHub, so it comes along.
         assert_eq!(
-            capabilities(grants(OFFERED, Some(&packages), Some("o/r"), id).unwrap()),
+            capabilities(grants(OFFERED, Some(&packages), Some(&through_app("o/r")), id).unwrap()),
             ["model", "docs", "github", "packages", "repo"]
         );
+        // One on a Forgejo doesn't, and is acted on as the bot that reaches it.
+        let bots = Access {
+            repo: "git.example.com/o/r".into(),
+            token: Some(forgejo(3, "bot", &["git.example.com/o/r"])),
+        };
+        let hosted = grants(OFFERED, Some(&packages), Some(&bots), id).unwrap();
+        assert_eq!(hosted[3].param("account"), Some("bot"));
+        assert_eq!(hosted[3].param("as"), Some("helper"));
+        assert_eq!(capabilities(hosted), ["model", "docs", "packages", "repo"]);
         let more = ["memory".to_owned()];
         assert!(grants(OFFERED, Some(&more), None, id).is_err());
     }

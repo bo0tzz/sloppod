@@ -1163,9 +1163,14 @@ async fn a_repository_grant_switches_to_the_owner_s_token_and_back(db: PgPool) {
     .await
     .unwrap();
     assert!(
-        db::set_repo_credential(&db, id, "dev/app", Some(("c1", "dev")))
-            .await
-            .unwrap()
+        db::set_repo_credential(
+            &db,
+            id,
+            "dev/app",
+            Some(&json!({"credential": "c1", "as": "dev"}))
+        )
+        .await
+        .unwrap()
     );
     let context = db::get_session(&db, id).await.unwrap().unwrap().context();
     assert_eq!(context.repo_credential("dev/app"), Some("c1"));
@@ -1178,6 +1183,22 @@ async fn a_repository_grant_switches_to_the_owner_s_token_and_back(db: PgPool) {
         context.writable_repo_for("dev/app").and_then(|g| g.branch),
         Some("sloppod/x")
     );
+
+    // Moved to another token, it says nothing of the one before, such as that it was a bot's.
+    let bot = json!({"credential": "c2", "as": "helper", "account": "bot"});
+    assert!(
+        db::set_repo_credential(&db, id, "dev/app", Some(&bot))
+            .await
+            .unwrap()
+    );
+    let context = db::get_session(&db, id).await.unwrap().unwrap().context();
+    assert!(!context.repo_as_person("dev/app"));
+    let person = json!({"credential": "c1", "as": "dev"});
+    db::set_repo_credential(&db, id, "dev/app", Some(&person))
+        .await
+        .unwrap();
+    let context = db::get_session(&db, id).await.unwrap().unwrap().context();
+    assert!(context.repo_as_person("dev/app"));
 
     assert!(
         db::set_repo_credential(&db, id, "dev/app", None)

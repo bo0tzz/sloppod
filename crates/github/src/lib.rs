@@ -241,6 +241,15 @@ type CommitPair = (String, String, String);
 static CONFLICTS: LazyLock<Mutex<HashMap<CommitPair, Vec<String>>>> =
     LazyLock::new(Default::default);
 
+/// Whether a file conflicts when it's merged three ways, as `git merge` would find it.
+pub fn changes_conflict(original: &[u8], mine: &[u8], other: &[u8]) -> bool {
+    // Content changed on one side only, say with the other changing its mode alone, takes that side.
+    let both = mine != original && other != original && mine != other;
+    // Binary, which git doesn't merge: changed both ways, it conflicts.
+    both && ([original, mine, other].iter().any(|b| b.contains(&0))
+        || diffy::merge_bytes(original, mine, other).is_err())
+}
+
 /// The files a comparison changes, by path; `None` when GitHub's listing may be cut short (it stops at 300).
 fn changed_files(comparison: &Value) -> Option<HashMap<String, Value>> {
     let files = comparison["files"].as_array()?;
@@ -1551,11 +1560,7 @@ impl GitHubApp {
                     let blob = |f: &Value| f["sha"].as_str().unwrap_or_default().to_owned();
                     let mine = self.blob(repo, &blob(mine)).await?;
                     let other = self.blob(repo, &blob(other)).await?;
-                    // Content changed on one side only, say with the other changing its mode alone, takes that side.
-                    let both = mine != original && other != original && mine != other;
-                    // Binary, which git doesn't merge: changed both ways, it conflicts.
-                    both && ([&original, &mine, &other].iter().any(|b| b.contains(&0))
-                        || diffy::merge_bytes(&original, &mine, &other).is_err())
+                    changes_conflict(&original, &mine, &other)
                 }
             };
             if conflicting {

@@ -1,6 +1,7 @@
 // The runtime's boards (ADR 33, `docs/api.md` "Boards"), in memory. A work session with a repository has a session
 // post there while it hasn't ended; its branches and pull requests are what `/_mock/board` says they are, since the
 // mock has no GitHub to compare branches against.
+import { pullUrl } from '../src/lib/forge.ts';
 import { sessionWorkItem, workItem } from './work.mjs';
 
 /** Branch, pull request and plan posts by session id: { repo?, branches: [...], pull_requests: [...], plans: [...] }. */
@@ -37,7 +38,7 @@ function board(repo, sessions) {
       started_at: own ? data.created_at : null,
       branches: (pushed?.branches ?? []).filter((b) => b.files.length > 0),
       pull_requests: (pushed?.pull_requests ?? []).map((pr) => ({
-        url: `https://github.com/${repo}/pull/${pr.number}`,
+        url: pullUrl(repo, pr.number),
         ...pr,
       })),
       plans: pushed?.plans ?? [],
@@ -58,8 +59,9 @@ export function handleBoards(req, res, parts, { json, sessions }) {
       .sort((a, b) => a.repo.localeCompare(b.repo));
     return json(res, 200, listed);
   }
-  if (parts.length === 3) {
-    const repo = `${decodeURIComponent(parts[1])}/${decodeURIComponent(parts[2])}`.toLowerCase();
+  // `owner/name`, or `host/owner/name` off GitHub (ADR 40).
+  if (parts.length === 3 || parts.length === 4) {
+    const repo = parts.slice(1).map(decodeURIComponent).join('/').toLowerCase();
     return json(res, 200, { repo, sessions: board(repo, sessions) });
   }
   return json(res, 404, { error: 'not found' });

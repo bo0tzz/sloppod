@@ -26,7 +26,7 @@ import {
 import type { Color } from '@immich/ui';
 import type { ConfigSelectGroup, ConfigSelectOption, PlanEntry, ToolCallStatus, ToolKind } from './acp/types.ts';
 import type { CredentialKind, Grant, IssueUpdate, Phase, Proposal, ProposalStatus, Session, Waiting, WorkPlanChange } from './api.ts';
-import { issueUrl, pullUrl } from './forge.ts';
+import { accessTokensUrl, issueUrl, pullUrl } from './forge.ts';
 import { timeAgo } from './format.ts';
 
 export const phases: Record<Phase, { label: string; color: Color; description: string }> = {
@@ -157,9 +157,11 @@ export function proposalStatus(proposal: Proposal): { label: string; color: Colo
 
 const payloadText = (value: unknown) => (typeof value === 'string' ? value : '');
 
-/** Whose GitHub token a proposal acts with (ADR 29), by login; none when it acts as the GitHub App. */
+/** Whose token a proposal acts with (ADR 29), by login; none when it acts as the GitHub App, or as a bot of the user's,
+ * which is used as the App is (ADR 40). */
 export function actingAs(proposal: Proposal): string | undefined {
-  return typeof proposal.payload.as === 'string' ? proposal.payload.as : undefined;
+  const { as, account } = proposal.payload;
+  return typeof as === 'string' && account !== 'bot' ? as : undefined;
 }
 
 /** The updates an issue- or pull request-update proposal carries. */
@@ -388,14 +390,36 @@ export const capabilityDescriptions: Record<string, string> = {
   history: 'Search and read your other sessions\' histories, on the repositories this session holds. It can always read its own.',
 };
 
+export type CredentialField = {
+  key: string;
+  label: string;
+  type?: string;
+  placeholder?: string;
+  description?: string;
+  optional?: boolean;
+  /** One of these, with what each means. */
+  choices?: { value: string; label: string; description: string }[];
+  /** Several names, one a line, sent as a list. */
+  list?: boolean;
+};
+
 export type CredentialKindSpec = {
   kind: CredentialKind;
   title: string;
   noun: string;
   description: string;
   empty: string;
-  fields: { key: string; label: string; type?: string; placeholder?: string; description?: string; optional?: boolean }[];
-  secret: { label: string; description?: string; multiline?: boolean; placeholder?: string };
+  fields: CredentialField[];
+  secret: {
+    label: string;
+    description?: string;
+    multiline?: boolean;
+    placeholder?: string;
+    /** Where to make one, once the fields say where that is. */
+    link?: (config: Record<string, string>) => string | null;
+  };
+  /** What only some secrets need said of them, asked for under the secret. */
+  details?: { title: string; description: string; fields: CredentialField[] };
   /** What deleting one does, when it isn't only that new sessions can't use it. */
   deletion?: string;
 };
@@ -416,7 +440,7 @@ export const credentialKinds: CredentialKindSpec[] = [
     title: 'GitHub Apps',
     noun: 'GitHub App',
     description: 'Repository access: sessions can work on the repositories the app is installed on.',
-    empty: "No GitHub App yet. Sessions can't work on repositories without one.",
+    empty: "No GitHub App yet. Sessions can't work on repositories on GitHub without one.",
     fields: [{ key: 'app_id', label: 'App ID', placeholder: '123456' }],
     secret: {
       label: 'Private key',
@@ -455,6 +479,55 @@ export const credentialKinds: CredentialKindSpec[] = [
       label: 'Fine-grained personal access token',
       description:
         'Make one under GitHub → Settings → Developer settings → Fine-grained tokens, limited to the repositories sessions may work on as you. Classic tokens are refused: they reach everything you can.',
+    },
+  },
+  {
+    kind: 'forgejo',
+    title: 'Forgejo accounts',
+    noun: 'Forgejo account',
+    description:
+      'Repositories on a Forgejo, such as your own server or codeberg.org. A bot account made for sessions is best: what they do there is then under its name, not yours.',
+    empty: 'No Forgejo account yet.',
+    fields: [
+      { key: 'url', label: 'Address', type: 'url', placeholder: 'https://git.example.com' },
+      {
+        key: 'account',
+        label: 'Whose account is it?',
+        choices: [
+          {
+            value: 'bot',
+            label: "A bot's",
+            description:
+              'Used like the GitHub App: sessions can get its repositories without asking who to act as, and their sub-sessions get them too.',
+          },
+          {
+            value: 'personal',
+            label: 'My own',
+            description: 'Sessions act as you there, in your name. That is always asked for, never a default.',
+          },
+        ],
+      },
+    ],
+    secret: {
+      label: 'Access token',
+      description:
+        'Best limited to the repositories sessions may work on, with the permissions repository and issue, both read and write.',
+      link: (config) => accessTokensUrl(config.url ?? ''),
+    },
+    details: {
+      title: 'For a token limited to chosen repositories',
+      description: "Forgejo doesn't let such a token say whose it is or what it reaches, so fill in both. Leave them empty for any other token.",
+      fields: [
+        { key: 'login', label: 'Username', optional: true },
+        {
+          key: 'repositories',
+          label: 'Repositories',
+          placeholder: 'owner/name',
+          description: 'One a line: the ones the token was made for.',
+          optional: true,
+          list: true,
+        },
+      ],
     },
   },
   {

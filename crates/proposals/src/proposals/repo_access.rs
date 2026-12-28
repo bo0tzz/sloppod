@@ -5,6 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use sloppod_contracts::capability;
+use sloppod_contracts::forge::{RepoName, is_hosted};
 use sloppod_contracts::{
     Error, Grant, Manifest, NAMED_BRANCHES, ProposalKind, Result, SessionContext, ToolSpec,
 };
@@ -13,7 +14,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{err, session_branch};
-use crate::credentials::Credentials;
+use crate::credentials::{CredentialRow, Credentials, acting_repo_params, bot_pushes};
 use crate::db;
 use crate::github::names::{SESSION_BRANCHES, writable_repo_params};
 
@@ -25,56 +26,76 @@ pub async fn grant_repo(
     repo: &str,
     branches: Option<&str>,
 ) -> anyhow::Result<bool> {
+    grant_writable(db, session, repo, None, branches).await
+}
+
+/// [`grant_repo`], acting there with `token`, or as the GitHub App.
+async fn grant_writable(
+    db: &PgPool,
+    session: &SessionContext,
+    repo: &str,
+    token: Option<&CredentialRow>,
+    branches: Option<&str>,
+) -> anyhow::Result<bool> {
     if session.writable_repo_for(repo).is_some() {
         return Ok(false);
     }
-    let params = writable_repo_params(repo, session.session_id.parse()?, branches)
+    let params = acting_repo_params(repo, session.session_id.parse()?, branches, token)
         .map_err(anyhow::Error::msg)?;
     let grant = Grant::new(capability::REPO, params);
     db::add_grant(db, session.session_id.parse()?, &grant).await?;
     Ok(true)
 }
 
-/// Lets a session push its branch to `repo` and act there with one of the owner's GitHub tokens (ADR 29).
+/// Lets a session push its branch to `repo` and act there with one of the owner's tokens (ADR 29).
 pub async fn grant_repo_as(
     db: &PgPool,
     session: &SessionContext,
     repo: &str,
-    token: &crate::credentials::CredentialRow,
+    token: &CredentialRow,
     branches: Option<&str>,
 ) -> anyhow::Result<()> {
-    grant_repo(db, session, repo, branches).await?;
-    let credential = token.id.to_string();
-    let login = token.config("login").unwrap_or_default();
+    grant_writable(db, session, repo, Some(token), branches).await?;
+    // Where it could push already, and on a read-only grant it keeps beside the new one.
     db::set_repo_credential(
         db,
         session.session_id.parse()?,
         repo,
-        Some((&credential, login)),
+        Some(&token.acting_params()),
     )
     .await?;
     Ok(())
 }
 
-/// What the agent needs to know to use a repository it now acts on as the user.
+/// What the agent needs to know to use a repository it now acts on with `token`: as the user, or as a bot.
 pub fn repo_granted_as(
     repo: &str,
-    token: &crate::credentials::CredentialRow,
+    token: &CredentialRow,
     session: Uuid,
     branches: Option<&str>,
 ) -> String {
     let login = token.config("login").unwrap_or_default();
+    let granted = repo_granted(repo, session, branches);
+    if !token.is_persons() {
+        return format!(
+            "On {repo} you act as {login}, a bot's account: git and the API there go out in its name. {granted}"
+        );
+    }
+    let forge = sloppod_contracts::forge::forge_of(repo);
     format!(
-        "On {repo} you act as {login}, with their own GitHub token: git and GitHub's API go out in their name, and so \
-         do your proposals there, so what you push and propose is attributed to them. {}",
-        repo_granted(repo, session, branches)
+        "On {repo} you act as {login}, with their own {forge} token: git and {forge}'s API go out in their name, and so \
+         do your proposals there, so what you push and propose is attributed to them. {granted}"
     )
 }
 
 /// What the agent needs to know to use a repository it was just given.
 pub fn repo_granted(repo: &str, session: Uuid, branches: Option<&str>) -> String {
+    let url = match RepoName::parse(repo) {
+        Some(repo) => repo.url(),
+        None => format!("https://github.com/{repo}"),
+    };
     let clone = format!(
-        "You can now push to {repo}. Clone it with `git clone https://github.com/{repo} {}/{repo}` if you haven't",
+        "You can now push to {repo}. Clone it with `git clone {url} {}/{repo}` if you haven't",
         crate::link::REPOS_DIR
     );
     if branches == Some(NAMED_BRANCHES) {
@@ -100,6 +121,22 @@ impl RepoAccess {
     pub fn new(db: PgPool, credentials: Arc<Credentials>) -> Self {
         Self { db, credentials }
     }
+
+    /// The bot's token the proposal names, if it's still the owner's, still a bot's and can still push to `repo`.
+    async fn bot(&self, owner: &str, payload: &Value, repo: &str) -> Result<CredentialRow> {
+        let id = payload["credential"].as_str().unwrap_or_default();
+        self.credentials
+            .repository_token(owner, id)
+            .await
+            .map_err(err)?
+            .filter(|token| bot_pushes(token, repo).is_some())
+            .ok_or_else(|| {
+                Error::new(format!(
+                    "the bot's token it was to act on {repo} with is gone, or can't push there any more; the session \
+                     can ask again"
+                ))
+            })
+    }
 }
 
 #[async_trait]
@@ -117,8 +154,12 @@ impl ProposalKind for RepoAccess {
     }
 
     fn summary(&self, payload: &Value) -> String {
+        let bot = match payload["login"].as_str() {
+            Some(login) => format!(" as the bot {login}"),
+            None => String::new(),
+        };
         format!(
-            "write access to {}{}",
+            "write access to {}{bot}{}",
             payload["repo"].as_str().unwrap_or_default(),
             branches_said(payload)
         )
@@ -149,7 +190,8 @@ impl ProposalKind for RepoAccess {
 
     async fn prepare(&self, session: &SessionContext, arguments: Value) -> Result<Value> {
         let wanted = arguments["repo"].as_str().unwrap_or_default().trim();
-        if wanted.split('/').count() != 2 {
+        let hosted = is_hosted(wanted);
+        if !hosted && wanted.split('/').count() != 2 {
             return Err(Error::new("give the repository as owner/name"));
         }
         if session.writable_repo_for(wanted).is_some() {
@@ -164,6 +206,31 @@ impl ProposalKind for RepoAccess {
                 session.role.repo_advice().unwrap_or_default()
             )));
         }
+        let session_id: Uuid = session.session_id.parse().map_err(err)?;
+        // On a Forgejo the user's bots stand for the App (ADR 40); a token of their own is asked for with
+        // `request_owner_identity`.
+        if hosted {
+            let found = self
+                .credentials
+                .bot_pushing(&session.owner, wanted)
+                .await
+                .map_err(err)?;
+            let Some((bot, repo)) = found else {
+                return Err(Error::new(format!(
+                    "no bot of the user's can push to {wanted} with a Forgejo token in sloppod, so it can't be \
+                     granted; tell them, or if acting there as the user is what you need, ask with \
+                     request_owner_identity"
+                )));
+            };
+            let payload = json!({
+                "repo": repo,
+                "reason": arguments["reason"].as_str().unwrap_or_default(),
+                "branch": session_branch(session_id),
+                "credential": bot.id.to_string(),
+                "login": bot.config("login").unwrap_or_default(),
+            });
+            return with_branches(&payload, &arguments);
+        }
         let repos = self
             .credentials
             .github(&session.owner)
@@ -177,7 +244,6 @@ impl ProposalKind for RepoAccess {
                 "sloppod's GitHub App isn't installed on {wanted}, so it can't be granted"
             )));
         };
-        let session_id: Uuid = session.session_id.parse().map_err(err)?;
         let payload = json!({
             "repo": repo,
             "reason": arguments["reason"].as_str().unwrap_or_default(),
@@ -199,11 +265,25 @@ impl ProposalKind for RepoAccess {
         let repo = payload["repo"].as_str().unwrap_or_default();
         // Granted meanwhile, say by the user, it keeps the mode it has: one asked for differently is refused.
         let branches = effective_branches(session, repo, payload["branches"].as_str())?;
-        grant_repo(&self.db, session, repo, branches)
-            .await
-            .map_err(err)?;
         let session_id: Uuid = session.session_id.parse().map_err(err)?;
-        Ok(json!({"message": repo_granted(repo, session_id, branches)}))
+        let message = if is_hosted(repo) {
+            let bot = self.bot(&session.owner, payload, repo).await?;
+            // Granted meanwhile, it also keeps who it acts as there.
+            if session.writable_repo_for(repo).is_none() {
+                grant_repo_as(&self.db, session, repo, &bot, branches)
+                    .await
+                    .map_err(err)?;
+                repo_granted_as(repo, &bot, session_id, branches)
+            } else {
+                repo_granted(repo, session_id, branches)
+            }
+        } else {
+            grant_repo(&self.db, session, repo, branches)
+                .await
+                .map_err(err)?;
+            repo_granted(repo, session_id, branches)
+        };
+        Ok(json!({"message": message, "granted_repo": repo}))
     }
 }
 
