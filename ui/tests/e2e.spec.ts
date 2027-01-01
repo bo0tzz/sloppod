@@ -4616,7 +4616,9 @@ test('a shown PDF opens in the pane, or in a new tab where the browser can not s
     const opened = context.waitForEvent('page');
     await page.getByTestId('pane-pdf-link').getByRole('link', { name: 'Open the PDF in a new tab' }).click();
     await fetched;
-    await (await opened).close();
+    const tab = await opened;
+    if (new URL(tab.url()).pathname.includes('/open/')) await expect(tab.getByTestId('shown-open-sent')).toBeVisible();
+    await tab.close();
   }
 });
 

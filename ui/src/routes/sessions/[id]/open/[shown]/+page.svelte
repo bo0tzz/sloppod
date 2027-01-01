@@ -10,6 +10,8 @@
    * this mints one when the tab opens and replaces itself with it.
    */
   let error = $state<string | null>(null);
+  /** Sent on to the login: a file the browser downloads rather than shows leaves this page where it is. */
+  let sent = $state(false);
 
   onMount(() => {
     const session = page.params.id!;
@@ -23,7 +25,9 @@
         if (left) return;
         const target = isPort(shown) ? { kind: 'port' as const, port: shown } : { kind: 'file' as const, file: shown };
         const { url } = await api.mintPreview(session, paneLogin(target, themeManager.value === Theme.Dark));
-        if (!left) window.location.replace(url);
+        if (left) return;
+        sent = true;
+        window.location.replace(url);
       } catch (e) {
         error = e instanceof Error ? e.message : String(e);
       }
@@ -35,6 +39,8 @@
 <div class="flex h-full items-center justify-center p-6 text-center" data-testid="shown-opening">
   {#if error}
     <Text color="muted" data-testid="shown-open-failed">Couldn't open it: {error}</Text>
+  {:else if sent}
+    <Text color="muted" data-testid="shown-open-sent">Opening it. If your browser downloaded it instead, you can close this tab.</Text>
   {:else}
     <LoadingSpinner />
   {/if}
