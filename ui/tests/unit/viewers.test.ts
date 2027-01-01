@@ -24,6 +24,8 @@ test('Markdown gets the Markdown viewer by its extension or its type', () => {
   }
   assert.equal(viewerFor({ name: 'README.md', content_type: '' })?.preview, true);
   assert.equal(viewerFor({ name: 'part.stl', content_type: '' })?.preview, false);
+  assert.equal(viewerFor({ name: 'huge.md', content_type: 'text/markdown', size: 3 * 1024 * 1024 }), null, 'over the cap, it opens as text');
+  assert.equal(viewerFor({ name: 'ok.md', content_type: 'text/markdown', size: 1024 })?.id, 'markdown');
 });
 
 test('other files get no viewer, raster images included, which show inline on their own', () => {

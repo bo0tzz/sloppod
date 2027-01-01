@@ -34,10 +34,11 @@ export const VIEWERS = [
 export type Viewer = (typeof VIEWERS)[number];
 export type ViewerId = Viewer['id'];
 
-type File = { name: string; content_type: string };
+/** `size`, where it's known, leaves a file over a viewer's cap to open as it is. */
+type File = { name: string; content_type: string; size?: number };
 
 export const viewerFor = (file: File): Viewer | null =>
-  VIEWERS.find((viewer) => accepts(viewer, file)) ?? null;
+  VIEWERS.find((viewer) => accepts(viewer, file) && (file.size ?? 0) <= viewer.maxBytes) ?? null;
 
 /**
  * Where a shown file's viewer page is on its session's files host, in the UI's theme. Inline, in a card, it leaves the

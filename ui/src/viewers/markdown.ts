@@ -19,7 +19,10 @@ export const show: Show = async (root, bytes, _name, inline) => {
     dark: () => document.documentElement.classList.contains('dark'),
     onLoad: draw,
     link(anchor) {
-      if (!reachable(anchor.getAttribute('href') ?? '')) anchor.removeAttribute('href');
+      if (!reachable(anchor.getAttribute('href') ?? '')) return anchor.removeAttribute('href');
+      // In the pane, the document stays put: a site that refuses to be framed would only show an error there.
+      anchor.setAttribute('target', '_blank');
+      anchor.setAttribute('rel', 'noopener noreferrer');
     },
   });
 

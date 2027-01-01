@@ -4378,6 +4378,8 @@ test('a shown Markdown document renders inline as a still preview, and in full i
   expect(await doc.evaluate(() => document.title)).toBe('plan.md');
   // Only links to the web go anywhere: the files host has nothing beside the one file.
   await expect(doc.getByText('the web')).toHaveAttribute('href', 'https://example.com/page');
+  // An image from the web is a link to it, as in the chat, never loaded.
+  await expect(doc.getByText('a photo')).toHaveAttribute('href', 'https://example.com/photo.png');
   for (const text of ['design', 'section below', 'a diagram']) {
     await expect(doc.getByText(text, { exact: true })).not.toHaveAttribute('href', /./);
   }
@@ -4391,6 +4393,15 @@ test('a shown Markdown document renders inline as a still preview, and in full i
   await expect(pane.locator('body')).not.toHaveClass(/\bcut\b/);
   const scrolls = await pane.locator('#viewer').evaluate((element) => element.scrollHeight > element.clientHeight);
   expect(scrolls).toBe(true);
+
+  // A web link opens in a tab of its own, cut off from the document, which stays in the pane, whether or not the site may be framed.
+  await page.context().route('https://example.com/**', (route) =>
+    route.fulfill({ contentType: 'text/html', headers: { 'x-frame-options': 'DENY' }, body: '<p>elsewhere</p>' }),
+  );
+  const [tab] = await Promise.all([page.context().waitForEvent('page'), pane.getByText('the web').click()]);
+  await tab.waitForURL('https://example.com/page');
+  expect(await tab.evaluate(() => window.opener)).toBeNull();
+  await expect(pane.getByTestId('markdown').locator('h1')).toHaveText('The plan');
 });
 
 test('a short Markdown document takes only its own height in the card', async ({ page }) => {

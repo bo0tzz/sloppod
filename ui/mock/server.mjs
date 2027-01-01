@@ -2187,7 +2187,7 @@ function shownMarkdown(name) {
 
 Read the [design](docs/design.md), the [section below](#steps) or [the web](https://example.com/page).
 
-![a diagram](diagram.png)
+![a diagram](diagram.png) ![a photo](https://example.com/photo.png)
 
 <script>window.parent.postMessage({ sloppodViewerHeight: 9999 }, '*'); document.title = 'ran';</script>
 <img src="x" onerror="document.title = 'ran'">
