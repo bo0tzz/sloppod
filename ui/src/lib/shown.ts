@@ -64,6 +64,16 @@ export function paneLogin(target: PaneTarget, dark = false) {
   return { files: true as const, path };
 }
 
+/** A link that opens what the pane shows in a tab of its own, minting its one-time login when it's followed. */
+export const openUrl = (target: PaneTarget) => {
+  const shown = target.kind === 'port' ? target.port : target.file;
+  return `/sessions/${encodeURIComponent(shown.session_id)}/open/${encodeURIComponent(shown.id)}`;
+};
+
+/** A plain left click, which opens the pane; any other leaves the link to the browser (a new tab, its menu). */
+export const plainClick = (event: MouseEvent) =>
+  event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey;
+
 /** A publication's link as it's shared: absolute, on this origin when the runtime gave only a path. */
 export const publicLink = (publication: Publication) => new URL(publication.url, window.location.origin).href;
 

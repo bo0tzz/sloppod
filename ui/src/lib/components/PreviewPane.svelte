@@ -3,17 +3,17 @@
   import { mdiClose, mdiDownload, mdiOpenInNew, mdiReload } from '@mdi/js';
   import { api } from '#lib/api.ts';
   import { clockTime } from '#lib/format.ts';
-  import { paneLogin, paneTitle, shownUrl, type PaneTarget } from '#lib/shown.ts';
+  import { openUrl, paneLogin, paneTitle, shownUrl, type PaneTarget } from '#lib/shown.ts';
   import { readStored, writeStored } from '#lib/storage.ts';
   import { untrack } from 'svelte';
 
   /**
    * The pane beside the chat (ADR 34): a shown port, or a shown file that isn't a raster image shown inline, in a
-   * sandboxed frame on the preview origin. Opening it, reloading it and "open in new tab" each mint a fresh one-time
-   * login, which the frame (or tab) trades for the preview host's cookie. The frame keeps the preview host's own origin
-   * (`allow-same-origin`, which is what lets its login cookie go with its requests) but can't navigate the UI, open
-   * windows or modals, and gets no permission-gated features. On a wide screen it's a column the user can widen; on a
-   * narrow one, it covers the chat.
+   * sandboxed frame on the preview origin. Opening it and reloading it each mint a fresh one-time login, which the
+   * frame trades for the preview host's cookie; "open in new tab" is a link to a page that mints the tab's own. The
+   * frame keeps the preview host's own origin (`allow-same-origin`, which is what lets its login cookie go with its
+   * requests) but can't navigate the UI, open windows or modals, and gets no permission-gated features. On a wide screen
+   * it's a column the user can widen; on a narrow one, it covers the chat.
    */
   let {
     sessionId,
@@ -93,23 +93,6 @@
     if (goneId !== null && goneId === id && !gone) untrack(() => void load());
     goneId = gone ? id : null;
   });
-
-  /**
-   * Opens what the pane shows in a new tab, with a login of its own. The tab is opened at once, while the click still
-   * counts as the user's (a popup blocker wants that), cut off from this page, and sent to the login once it's minted.
-   */
-  async function openInTab() {
-    const tab = window.open('about:blank', '_blank');
-    if (tab) tab.opener = null;
-    try {
-      const url = await login();
-      if (tab) tab.location.href = url;
-      else window.open(url, '_blank', 'noopener,noreferrer');
-    } catch (e) {
-      tab?.close();
-      error = e instanceof Error ? e.message : String(e);
-    }
-  }
 
   /** How wide it is: what the user chose, within the room there is beside the chat now. */
   const shownWidth = $derived(Math.round(Math.min(Math.max(width, MIN_WIDTH), Math.max(room, MIN_WIDTH))));
@@ -195,7 +178,9 @@
       variant="ghost"
       shape="round"
       color="secondary"
-      onclick={openInTab}
+      href={openUrl(target)}
+      target="_blank"
+      rel="noopener"
     />
     <IconButton icon={mdiClose} aria-label="Close the pane" size="small" variant="ghost" shape="round" color="secondary" onclick={onClose} />
   </div>
@@ -207,10 +192,10 @@
     {:else if !framed}
       <div class="flex h-full flex-col items-center justify-center gap-3 p-6 text-center" data-testid="pane-pdf-link">
         <Text color="muted" size="small">This browser can't show a PDF in the pane.</Text>
-        <button type="button" class="text-primary flex items-center gap-1 text-sm" onclick={openInTab}>
+        <a href={openUrl(target)} target="_blank" rel="noopener" class="text-primary flex items-center gap-1 text-sm">
           <Icon icon={mdiOpenInNew} size="1.1em" aria-hidden />
           Open the PDF in a new tab
-        </button>
+        </a>
       </div>
     {:else if src}
       {#key src}

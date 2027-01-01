@@ -4498,15 +4498,58 @@ test('open in new tab opens what the pane shows with a fresh login and no opener
   await page.locator('[data-testid="shown-card"][data-kind="port"]').getByTestId('shown-open').click();
   await expect(paneFrame(page).locator('#served')).toBeVisible();
   const framed = await page.getByTestId('pane-frame').getAttribute('src');
+  // A real link, to a page on the UI's origin that mints the tab's login when it's followed.
+  const link = page.getByTestId('pane').getByRole('link', { name: 'Open in new tab' });
+  await expect(link).toHaveAttribute('href', new RegExp(`^/sessions/${id}/open/[0-9a-f-]+$`));
   const opened = context.waitForEvent('page');
-  await page.getByTestId('pane').getByRole('button', { name: 'Open in new tab' }).click();
+  await link.click();
   const tab = await opened;
-  await tab.waitForLoadState();
   await expect(tab.locator('#served')).toHaveText(`Served on port 5173 of ${id.slice(0, 8)}`);
   expect(await tab.evaluate(() => window.opener)).toBeNull();
   // Not the frame's login, which was used up: one of its own.
   expect(framed).toMatch(/token=/);
+  expect(tab.url()).not.toBe(framed);
   await tab.close();
+});
+
+test("a shown card's Open is a link: a plain click opens the pane, a middle or ctrl click a new tab without it", async ({ page, context }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const id = await createSession(page, 'Show: :5173, out/page.html');
+  const portOpen = page.locator('[data-testid="shown-card"][data-kind="port"]').getByTestId('shown-open');
+  const fileOpen = page.locator('[data-testid="shown-card"][data-kind="file"]').getByTestId('shown-open');
+  await expect(portOpen).toHaveAttribute('href', new RegExp(`^/sessions/${id}/open/[0-9a-f-]+$`));
+
+  let opened = context.waitForEvent('page');
+  await portOpen.click({ button: 'middle' });
+  let tab = await opened;
+  await expect(tab.locator('#served')).toHaveText(`Served on port 5173 of ${id.slice(0, 8)}`);
+  await tab.close();
+  await expect(page.getByTestId('pane')).toHaveCount(0);
+
+  opened = context.waitForEvent('page');
+  await fileOpen.click({ modifiers: ['ControlOrMeta'] });
+  tab = await opened;
+  await expect(tab.locator('#served')).toHaveText('page.html');
+  await tab.close();
+  await expect(page.getByTestId('pane')).toHaveCount(0);
+
+  await fileOpen.click();
+  await expect(page.getByTestId('pane-title')).toHaveText('page.html');
+  expect(context.pages()).toHaveLength(1);
+});
+
+test("a shown card's link says why it can't open one taken back", async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const id = await createSession(page, 'Show: :8000');
+  const href = await page.locator('[data-testid="shown-card"][data-kind="port"]').getByTestId('shown-open').getAttribute('href');
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('Show (retract): :8000 | The server stopped');
+  await box.press('Enter');
+  await expect(page.locator('[data-testid="shown-card"][data-kind="port"][data-retracted="true"]')).not.toHaveCount(0);
+  await page.goto(href!);
+  await expect(page.getByTestId('shown-open-failed')).toContainText('took it back');
+  await page.goto(`/sessions/${id}/open/00000000-0000-0000-0000-000000000000`);
+  await expect(page.getByTestId('shown-open-failed')).toContainText("hasn't shown it");
 });
 
 test('the pane covers the chat on a narrow screen, and closes back to it', async ({ page }) => {
@@ -4569,7 +4612,7 @@ test('a shown PDF opens in the pane, or in a new tab where the browser can not s
     // The new tab goes to the files host through a login of its own; a browser without a viewer may download it there.
     const fetched = context.waitForEvent('request', (request) => /\/files\/[0-9a-f-]+\/report\.pdf/.test(request.url()));
     const opened = context.waitForEvent('page');
-    await page.getByTestId('pane-pdf-link').getByRole('button', { name: 'Open the PDF in a new tab' }).click();
+    await page.getByTestId('pane-pdf-link').getByRole('link', { name: 'Open the PDF in a new tab' }).click();
     await fetched;
     await (await opened).close();
   }
