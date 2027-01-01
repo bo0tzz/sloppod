@@ -13,16 +13,32 @@ export const VIEWERS = [
     accepts: ['stl', 'obj', '3mf'],
     // Every triangle is held twice while it's handed to the GPU; past this, the tab could run out of memory.
     maxBytes: 50 * 1024 * 1024,
+    preview: false,
   },
-] as const satisfies readonly { id: string; name: string; accepts: readonly string[]; maxBytes: number }[];
+  {
+    id: 'markdown',
+    name: 'Markdown',
+    accepts: ['md', 'markdown', 'text/markdown'],
+    maxBytes: 2 * 1024 * 1024,
+    preview: true,
+  },
+] as const satisfies readonly {
+  id: string;
+  name: string;
+  accepts: readonly string[];
+  maxBytes: number;
+  /** Inline, it shows the top of the file, still, and a click opens the whole of it in the pane. */
+  preview: boolean;
+}[];
 
 export type Viewer = (typeof VIEWERS)[number];
 export type ViewerId = Viewer['id'];
 
-type File = { name: string; content_type: string };
+/** `size`, where it's known, leaves a file over a viewer's cap to open as it is. */
+type File = { name: string; content_type: string; size?: number };
 
 export const viewerFor = (file: File): Viewer | null =>
-  VIEWERS.find((viewer) => accepts(viewer, file)) ?? null;
+  VIEWERS.find((viewer) => accepts(viewer, file) && (file.size ?? 0) <= viewer.maxBytes) ?? null;
 
 /**
  * Where a shown file's viewer page is on its session's files host, in the UI's theme. Inline, in a card, it leaves the

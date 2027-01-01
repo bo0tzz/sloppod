@@ -2176,6 +2176,36 @@ function cubeStl(size) {
   return Buffer.from(`solid cube\n${facets.join('')}endsolid cube\n`);
 }
 
+/**
+ * A shown Markdown document: one line for a name with `short` in it, otherwise a long one with code, a table, links and
+ * images of every kind, and raw HTML that mustn't run.
+ */
+function shownMarkdown(name) {
+  if (name.includes('short')) return '# Short note\n\nJust one line.\n';
+  const filler = Array.from({ length: 30 }, (_, i) => `Paragraph ${i + 1} of the plan, long enough to wrap.`).join('\n\n');
+  return `# The plan
+
+Read the [design](docs/design.md), the [section below](#steps) or [the web](https://example.com/page).
+
+![a diagram](diagram.png) ![a photo](https://example.com/photo.png)
+
+<script>window.parent.postMessage({ sloppodViewerHeight: 9999 }, '*'); document.title = 'ran';</script>
+<img src="x" onerror="document.title = 'ran'">
+
+\`\`\`rust
+fn main() { println!("hi"); }
+\`\`\`
+
+| Step | Who |
+| ---- | --- |
+| one  | me  |
+
+## Steps
+
+${filler}
+`;
+}
+
 /** What the mock's shown files hold, by extension: a page whose script says whether it reached the UI, an SVG, or text. */
 function shownContent(name) {
   if (name.endsWith('.png')) return { type: 'image/png', bytes: SHOWN_PNG };
@@ -2191,6 +2221,8 @@ catch (e) { document.getElementById('parent').textContent = 'blocked'; }</script
   }
   if (name.endsWith('.pdf')) return { type: 'application/pdf', bytes: onePagePdf() };
   if (name.endsWith('.stl')) return { type: 'application/octet-stream', bytes: cubeStl(20) };
+  if (name.endsWith('.md')) return { type: 'text/markdown', bytes: Buffer.from(shownMarkdown(name)) };
+  if (name.endsWith('.log')) return { type: 'text/plain; charset=utf-8', bytes: Buffer.from(`The log of ${name}\nline two\n`) };
   return { type: 'application/octet-stream', bytes: Buffer.from(`The contents of ${name}\n`) };
 }
 

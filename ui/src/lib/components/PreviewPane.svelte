@@ -4,6 +4,7 @@
   import { api } from '#lib/api.ts';
   import { clockTime } from '#lib/format.ts';
   import { paneLogin, paneTitle, shownUrl, type PaneTarget } from '#lib/shown.ts';
+  import { viewerFor } from '#lib/viewers.ts';
   import { readStored, writeStored } from '#lib/storage.ts';
   import { untrack } from 'svelte';
 
@@ -57,6 +58,11 @@
   const pdfInFrame =
     typeof navigator !== 'undefined' && navigator.pdfViewerEnabled === true && /\bFirefox\//.test(navigator.userAgent);
   const framed = $derived(!pdf || pdfInFrame);
+  /** A viewer's page, the runtime's own code, may open a document's web links in a tab of their own. */
+  const sandbox = $derived(
+    'allow-scripts allow-same-origin allow-forms allow-downloads' +
+      (file && viewerFor(file) ? ' allow-popups allow-popups-to-escape-sandbox' : ''),
+  );
 
   async function login(): Promise<string> {
     const { url } = await api.mintPreview(sessionId, paneLogin(target, themeManager.value === Theme.Dark));
@@ -217,8 +223,8 @@
         <iframe
           {src}
           {title}
-          class="h-full w-full border-0 bg-white"
-          sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"
+          class="h-full w-full border-0"
+          {sandbox}
           referrerpolicy="no-referrer"
           data-testid="pane-frame"
           onload={target.kind === 'file' ? onLoaded : undefined}
