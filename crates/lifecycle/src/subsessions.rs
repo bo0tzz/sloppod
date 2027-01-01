@@ -133,9 +133,10 @@ fn child_grants(
                 if let Some(params) = grant.params.as_object_mut() {
                     params.remove("commit");
                 }
-                // A repository the parent acts on as the user, the child acts on as them too, but only to read it and push
-                // its own branches (ADR 29): proposals there stay the parent's. It can do nothing its parent couldn't.
-                if grant.param("credential").is_some() {
+                // A repository the parent acts on as a person, the child acts on as them too, but only to read it and push
+                // its own branches (ADR 29): proposals there stay the parent's. It can do nothing its parent couldn't. One
+                // it acts on as a bot it passes on whole, as it does the GitHub App's (ADR 40).
+                if grant.as_person() {
                     let listed = grant
                         .params
                         .get("operations")
@@ -835,6 +836,23 @@ mod tests {
         assert_eq!(all[4].param("as"), Some("ada"));
         assert_eq!(all[4].params["operations"], json!(["read", "push"]));
         assert_eq!(all[3].params.get("operations"), None);
+        // On a Forgejo, a person's token is passed on as narrowly, and a bot's whole, as the App is (ADR 40).
+        let hosted = |account: &str| {
+            grant(
+                capability::REPO,
+                json!({
+                    "repo": "git.example.com/o/r", "access": "rw", "branch": "sloppod/abcd1234", "credential": "c",
+                    "as": "ada", "account": account,
+                }),
+            )
+        };
+        let passed = child_grants(&[hosted("personal"), hosted("bot")], None, child, false);
+        assert_eq!(passed[0].params["operations"], json!(["read", "push"]));
+        assert_eq!(passed[0].param("account"), Some("personal"));
+        assert_eq!(passed[1].params.get("operations"), None);
+        assert_eq!(passed[1].param("credential"), Some("c"));
+        assert_eq!(passed[1].param("account"), Some("bot"));
+        assert_eq!(passed[1].param("branch"), Some("sloppod/abcd1234-01234567"));
         // A grandchild keeps its parent's narrowing, and gets no more.
         let grandchild = child_grants(&all, None, child, false);
         assert_eq!(grandchild[4].params["operations"], json!(["read", "push"]));

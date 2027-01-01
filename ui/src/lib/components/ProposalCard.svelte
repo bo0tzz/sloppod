@@ -2,6 +2,7 @@
   import { Badge, Button, Icon, LoadingSpinner, Select } from '@immich/ui';
   import { onMount } from 'svelte';
   import { api, type Proposal } from '#lib/api.ts';
+  import { forgeName } from '#lib/forge.ts';
   import { actingAs, proposalStatus, proposalSummary } from '#lib/presentation.ts';
   import { timeWithDay } from '#lib/format.ts';
   import { userTimezone } from '#lib/user-timezone.svelte.ts';
@@ -43,7 +44,9 @@
   let everywhere = $state(false);
   /** For a grant request: whether it's granted for good, rather than until the expiry the session asked for. */
   let forGood = $state(false);
-  /** For acting as the user: the GitHub tokens to pick from, and the one picked (the agent's suggestion at first). */
+  /** The forge the repository it's about is on. */
+  const forge = $derived(forgeName(payload.repo ?? ''));
+  /** For acting as the user: the tokens to pick from, and the one picked (the agent's suggestion at first). */
   let tokens = $state<{ id: string; name: string; login: string }[]>([]);
   // svelte-ignore state_referenced_locally
   let credential = $state(payload.credential);
@@ -150,15 +153,15 @@
         <div class="w-64" data-testid="proposal-token">
           <Select
             size="small"
-            title="Which of your GitHub tokens"
+            title="Which of your {forge} tokens"
             options={tokens.map((token) => ({ value: token.id, label: `${token.login} (${token.name})` }))}
             bind:value={credential}
           />
         </div>
       {/if}
       <p class="text-muted text-xs">
-        Approving lets the session act on {payload.repo} as {picked?.login ?? payload.login ?? 'you'}, with your own GitHub
-        token: git, GitHub's API and its proposals there go out in your name. It also gets write access to its branch
+        Approving lets the session act on {payload.repo} as {picked?.login ?? payload.login ?? 'you'}, with your own {forge}
+        token: git, {forge}'s API and its proposals there go out in your name. It also gets write access to its branch
         <span class="font-mono">{payload.branch}</span> there.
       </p>
     {:else if grantRequest}
@@ -190,7 +193,7 @@
       </p>
     {:else}
       <p class="text-muted text-xs">
-        Approving lets the session push <span class="font-mono">{payload.branch}</span> to {payload.repo} and propose pull
+        Approving lets the session push <span class="font-mono">{payload.branch}</span> to {payload.repo}{payload.login ? ` as your bot ${payload.login}` : ''} and propose pull
         requests from it. Merging stays with you.
       </p>
     {/if}

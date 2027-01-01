@@ -1,6 +1,6 @@
 # Runtime API
 
-The runtime serves everything on one HTTP port (default 8080): the REST API under `/api/v1`, ACP over WebSocket at `/acp`, GitHub's webhook at `/webhooks/github` (below), the OAuth client's document and callback at `/oauth/client` and `/oauth/callback` (below), and the UI's static files at `/`.
+The runtime serves everything on one HTTP port (default 8080): the REST API under `/api/v1`, ACP over WebSocket at `/acp`, GitHub's webhook at `/webhooks/github` and Forgejos' at `/webhooks/forgejo` (below), the OAuth client's document and callback at `/oauth/client` and `/oauth/callback` (below), and the UI's static files at `/`.
 
 Deploy it behind an authenticating proxy that forwards the user's OIDC ID token (`Authorization: Bearer`, or a configured header or cookie); with an issuer configured, the runtime checks the token and takes the user from a configured claim (ADR 23).
 A request without a valid token is `401` (`unauthenticated`, below) with the message `not signed in: <the check that failed>`, and `503` (`unavailable`) when the identity provider's keys can't be fetched.
@@ -50,7 +50,7 @@ The web UI repeats nothing over `/acp` by itself: a `session/load` that fails is
 
 ```
 GET    /api/v1/sessions             -> Session[]   (most recently active first)
-POST   /api/v1/sessions             -> Session     body: NewSession; 502 when it needs the GitHub App's repositories (a `repo` grant without `credential`, `repo` named, or neither `grants` nor `repo` given, so one is derived from the prompt) and listing them fails
+POST   /api/v1/sessions             -> Session     body: NewSession; 502 when it needs the GitHub App's repositories (a `repo` grant of one on GitHub without `credential`, `repo` naming one, or neither `grants` nor `repo` given, so one is derived from the prompt) and listing them fails
 POST   /api/v1/sessions/suggest     -> StartingSet body: {prompt, work_item?}; the starting set suggested for a first message as it's written (#232): what's on by default, plus a repository the message names; with `work_item`, one of the user's items (ADR 30), it follows that item's title, description and the repositories of the issues and pull requests it links too (for an item that links none, its nearest ancestor's that does, or else the one most of the graph's items link, none on a tie), and a repository of the item's that its graph's autopilot settings grant with one of the user's tokens comes with that token (ADR 29); when listing the GitHub App's repositories fails, it suggests no repository the App reaches and says why in `repos_error`
 GET    /api/v1/sessions/{id}        -> Session
 PATCH  /api/v1/sessions/{id}        -> Session     body: {title?: string, pinned?: boolean}; renames it (one line, 1 to 80 characters; the agent and its adapter don't rename it after this) or pins or unpins it (ADR 25); 400 for a title that isn't one
@@ -63,7 +63,7 @@ POST   /api/v1/sessions/{id}/previews -> {url: string}  body: {port: number, pat
 POST   /api/v1/sessions/{id}/restart -> Session  restarts the agent in its pod in the middle of its running turn, for one that has gone quiet (`heard_at`, below) and may not take a cancel either: the supervisor stops it and the next link launches it afresh, which loads the session again. The turn's messages go to it again, as after a runtime restart, since it may not have taken them, and it's told the user restarted it and to check what had finished and carry on. 409 when no turn is running, the agent isn't linked, its supervisor is too old to restart it in a turn (`restart_in_turn` in its hello, which pods started before 2026-12-10 lack: they restart the agent without looking for its commands, so they aren't asked until the pod is next recreated), or any of its commands run by the supervisor's count (or it hasn't given one), or the agent was heard from, or its turn started or carried on, within the last count's reach (`COMMANDS_EVERY` and 2 s), which may not have a command it started yet: the supervisor stops only the agent's own process, and a command left behind would go on beside the next agent. A 200 means the request went to the supervisor, which looks for the agent's commands itself as it gets it: if one runs by then, it keeps the agent and says so (`RestartRefused`, with the count), the runtime drops its notice for the next start, and the turn goes on with the UI showing the command. The runtime doesn't check that the turn is quiet; the UI offers it only then. The web UI offers it next to Stop where it says the agent has gone quiet
 DELETE /api/v1/previews/logins -> 204  ends all of the user's preview logins, and their tokens not yet used (Settings)
 POST   /api/v1/sessions/{id}/archive -> Session    parks it if it isn't (409 during a turn, or if it woke before the archive could be asked for, to try again) and archives it once its pod is gone (ADR 25): its Sandbox and volume, keys and egress policy go, and its transcript, grants and proposals stay; `archiving` is true until then. Pinned or with work unpushed, it's archived all the same: the web UI warns first; no-op for one archived already
-POST   /api/v1/sessions/{id}/repos  -> Session     body: {repo: string, credential?: string, branches?: "session" | "named"}; grants write access to another repository and tells the agent (no-op if it has it); with `branches: "named"` the session names its own branches there, each granted by the user, and pushes no `sloppod/*` branch (ADR 2's 2026-12-10 note); with `credential`, one of the user's `github-user` tokens, the session acts on it with that token (see below); 502 when listing the GitHub App's repositories fails, for a `repo` without `credential`
+POST   /api/v1/sessions/{id}/repos  -> Session     body: {repo: string, credential?: string, branches?: "session" | "named"}; grants write access to another repository and tells the agent (no-op if it has it); with `branches: "named"` the session names its own branches there, each granted by the user, and pushes no `sloppod/*` branch (ADR 2's 2026-12-10 note); with `credential`, one of the user's `github-user` or `forgejo` tokens, the session acts on it with that token (see below); without, as the GitHub App, or on a Forgejo as the first of the user's bots that can push there (`400` when none can); 502 when listing the GitHub App's repositories fails, for a `repo` on GitHub without `credential`
 POST   /api/v1/sessions/{id}/history/verify -> Session; the owner's word that a session from before migration 0048 (#506) held no repositories but the ones it names, which opens its history to the `history` tools of their other sessions; 409 if it wasn't waiting for it
 POST   /api/v1/sessions/{id}/grants -> Session (201) body: {capability, expires_at?, params?}; grants model, github, packages, web:read, docs, history, subsessions or codex, `work` with `params: {graph, level?}` (one of the user's work graphs, at `read`, `track` (the default) or `plan`; one grant per graph), `branch` with `params: {repo, branch, force?}` (a branch other than the session's own on a repository it can push to, which it may push from then on; with `force: true` it may also rewrite its history; one grant per branch, see the `sloppod.grant.request` kind), `host` with `params: {host}` (one host the session reaches directly, see Hosts below; one grant per host), `kube` with `params: {level, namespaces: [...]}` or `{level, cluster: true}` where the deployment offers it (below; 400 for what `POST /kube/check` refuses, and for an `expires_at` past `max_write_hours` on one that writes; 409 if `params.checked` no longer matches), `namespace` with `params: {quota?: {cpu?, memory?, storage?, pods?}}` where the deployment offers it (below; a session already holding one gets its quota changed in place rather than a 409; 400 above the deployment's maximum), or one of the user's own capabilities by name (below), or an offered server with `params: {offered}` (below); 409 if the session has it
 PATCH  /api/v1/sessions/{id}/grants/{grant} -> Session  body: {expires_at?: string | null, narrow?: true, credentials?: string[]}; changes when it runs out (null: never), narrows it (a repository it can push to becomes read only), or, for a `model` or `codex` grant, sets the accounts it acts with, in order (below)
@@ -95,7 +95,7 @@ POST   /api/v1/sessions/{id}/secret-requests/{request}/seal -> SecretRequest  bo
 POST   /api/v1/sessions/{id}/secret-requests/{request}/decline -> SecretRequest  body: {reason?: string}; the user declines it, and the agent hears why. 400 when it isn't open
 POST   /api/v1/sessions/{id}/uploads?name={name} -> Upload  ({id, name, path, mimeType, size}: the name it was sent with, for showing, and where it will be in the pod) body: the file's bytes, with its type as `Content-Type`; uploads a file for a message to link to (below). Only the session's owner, and not to a deleted session; 404 otherwise. 413 `{error: {code: "invalid", message: "a file can be at most 25 MB"}}` for a larger one, refused as soon as the body passes that. Its content waits in the blob store until the pod has it; a file no message links to within a day is forgotten
 POST   /api/v1/uploads?name={name}  -> Upload      the same, for the first message of a session the user is about to start (`NewSession.uploads`)
-GET    /api/v1/repos                -> string[]    repositories sessions can be granted, e.g. ["bo0tzz/sloppod"]; 502 when listing them from the GitHub App fails, rather than an empty list
+GET    /api/v1/repos                -> string[]    repositories sessions can be granted without naming a credential, e.g. ["bo0tzz/sloppod", "git.example.com/o/r"]: the GitHub App's, and those the user's bots can push to on a Forgejo, as last read; 502 when listing them from the GitHub App fails, rather than an empty list
 GET    /api/v1/me                   -> {user: string, version: string | null, build: string | null, previews: boolean}   previews: whether the deployment has a preview domain (below); version: the release, e.g. 0.1.2-main.153 (SLOPPOD_VERSION, the chart's version); build: the commit or tag it was built from (SLOPPOD_BUILD, which the image it runs was built with)
 GET    /api/v1/settings             -> Settings
 POST   /api/v1/image-link           -> the image's bytes, with its `Content-Type`   body: {url: string}; the runtime fetches an image at a link the user is sending as a prompt (#282), since the browser can't read one across origins: http(s), public addresses only (checked on every redirect, at most 3), no proxy, an `image/*` answer up to 20 MB within 15 seconds. `invalid` when what's there isn't an image, `forbidden` with the reason when the link is one the runtime won't fetch, `upstream` when the fetch fails
@@ -169,7 +169,8 @@ type DebugBundle = {
 ```
 
 A session starts from its first message: the UI opens an empty chat, and sending the first message creates the session.
-The runtime derives the session's repository from that message: an `owner/name` the user's GitHub App can access, or a bare repository name that matches exactly one of them.
+The runtime derives the session's repository from that message: an `owner/name` the user's GitHub App can access, a `host/owner/name` one of the user's bots can push to on a Forgejo, or a bare repository name that matches exactly one of them.
+A link to a repository on one of those Forgejos (`https://<host>/<owner>/<name>/…`) names that one, never GitHub's of the same owner and name.
 Without one, the session has no repository ([ADR 1](adr/0001-sessions-decoupled-from-directories.md)).
 Messages sent before the agent is up are queued and shown immediately.
 
@@ -181,26 +182,26 @@ type NewSession = {
   repo?: string | null;  // "owner/name"; derived from the prompt when absent; null for none (e.g. a suggested one the user cleared)
   title?: string;        // kept as given; without one, the agent names the session (`name_session`, below)
   agent?: string;        // the agent to run: "claude-code" (the default) or "codex"
-  capabilities?: string[]; // what it starts with, from "github", "packages", "history", "subsessions", "web:read" and, with a ChatGPT login, "codex"; all but "subsessions" and "codex" when absent (ADR 2, 2026-12-14 and 2026-12-22). Model access (the agent's own: "codex" for Codex) and "docs" always come, memory with the user's memini, and "github" with a repository. 400 for anything else
+  capabilities?: string[]; // what it starts with, from "github", "packages", "history", "subsessions", "web:read" and, with a ChatGPT login, "codex"; all but "subsessions" and "codex" when absent (ADR 2, 2026-12-14 and 2026-12-22). Model access (the agent's own: "codex" for Codex) and "docs" always come, memory with the user's memini, and "github" with a repository on GitHub. 400 for anything else
   model?: string;        // instead of the user's default model
   grants?: StartingGrant[]; // the starting set as grants, instead of repo and capabilities (400 if both): see below
   work_item?: string;    // one of the user's work items (ADR 30) the session is for; needs grants (400 without). 400 if it isn't theirs, 409 unless it's open. A `work` grant of its graph is added at "track" if grants has none, and the session is linked to it ("completes") as it's created, which makes it active, so it's claimed before the agent is up
   tags?: string[];       // tags it's given as it's created, by name, each made if the user has none by that name (see "Tags"), before its agent first starts, so their instructions reach it; at most 20, each a name a tag can have (400 otherwise). A preset's tags come this way (see "Presets")
 };
 
-// One grant of a starting set (ADR 2, ADR 29). "model" and "docs" always come, and "github" with a repository.
+// One grant of a starting set (ADR 2, ADR 29). "model" and "docs" always come, and "github" with a repository on GitHub.
 type StartingGrant = {
   capability: string;    // one of the built-ins offered (github, packages, history, subsessions, web:read, codex with a ChatGPT login), "repo", "work", one of the user's own capabilities by name, or the name an offered server is granted as
   params?: { repo?: string; graph?: string; level?: "read" | "track" | "plan"; offered?: string }; // for "repo": which repository; for "work": which of the user's work graphs, by id, and the level ("track" if absent); for an offered server, its reference (see Offered servers)
-  credential?: string;   // for "repo" only: one of the user's github-user tokens that reaches it, to act as them there; else the GitHub App, which must reach it
+  credential?: string;   // for "repo" only: one of the user's github-user or forgejo tokens that reaches it, to act with there; else the GitHub App, which must reach it, or on a Forgejo the first of the user's bots that can push there
 };
 
 // A suggested starting set (ADR 2, #232). Advisory: the UI shows it as a card the user edits, and sends what the
 // card says with POST /api/v1/sessions, which checks it again. It only ever adds to the defaults: no model judges it.
 type StartingSet = {
-  repo: string | null;   // one the message names that the user's GitHub App reaches, as GitHub spells it, or failing that the work item's (below), or none
+  repo: string | null;   // one the message names that the user's GitHub App reaches, or a bot of theirs on a Forgejo, as its forge spells it, or failing that the work item's (below), or none
   repo_from: "message" | "work_item" | null; // which of them named it
-  credential?: string;   // for the work item's repository, the token its graph's autopilot settings grant it with (ADR 29, 2026-12-23); absent, it's through the App
+  credential?: string;   // for the work item's repository, the token its graph's autopilot settings grant it with (ADR 29, 2026-12-23); on a Forgejo, otherwise, the bot's; absent, it's through the App
   branches?: "named";    // that grant's branches, when it has them
   capabilities: string[]; // all those on by default (not "subsessions" or "codex")
   offered: string[];     // the built-ins the user can choose from
@@ -258,7 +259,7 @@ type Session = {
 // What the session may do (ADR 2). Capabilities so far: "model", "github" (read: public data, plus the "repo"
 // grants), "packages" (package registries), "web:read" (any public host, `GET` and `HEAD` only, below), "codex" (Codex through
 // the owner's ChatGPT login), "repo"
-// {repo, access: "rw", branch, credential?, as?} (or `branches: "named"` and no `branch`, where the session names its own branches: a starting grant `{capability: "repo", params: {repo, branches: "named"}}`), "model" and "codex" {credentials: string[]} (below), "memory" {namespace, access: "rw"}, "docs" (library documentation through Context7's MCP server, which the runtime serves at `/servers/docs` and agents get as `docs` tools; granted by default). `description` says what the grant allows in plain
+// {repo, access: "rw", branch, credential?, as?, account?} (`account`, on a Forgejo: "bot" or "personal", whose account `credential` is) (or `branches: "named"` and no `branch`, where the session names its own branches: a starting grant `{capability: "repo", params: {repo, branches: "named"}}`), "model" and "codex" {credentials: string[]} (below), "memory" {namespace, access: "rw"}, "docs" (library documentation through Context7's MCP server, which the runtime serves at `/servers/docs` and agents get as `docs` tools; granted by default). `description` says what the grant allows in plain
 // terms, in the same words the agent's `list_grants` tool uses.
 type Grant = {
   capability: string;
@@ -371,11 +372,14 @@ When the restart brings it servers it didn't have, it's told which and gets a tu
 A new server that doesn't answer within the two minutes the agent waits stays due, kept with the session through a reconnect or a runtime restart: the turn comes with the restart once it answers.
 An agent whose supervisor started it without servers or memory that didn't answer within two minutes is restarted the same way once they do.
 A session gains more repositories later through `POST /api/v1/sessions/{id}/repos`.
-Given a `credential`, the session acts on that repository with the user's own GitHub token instead of the GitHub App ([ADR 29](adr/0029-grants-name-their-credential.md)): the token has to reach it (one of the repositories it listed when it was last read from GitHub, or any when it listed more than a thousand; one it doesn't list is read again first, unless it was read within the last minute, see Credentials below), and the grant gains `credential` (its id) and `as` (whose it is).
+Given a `credential`, the session acts on that repository with that token, such as the user's own GitHub token, instead of the GitHub App ([ADR 29](adr/0029-grants-name-their-credential.md)): the token has to reach it (one of the repositories it listed when it was last read from GitHub, or any when it listed more than a thousand; one it doesn't list is read again first, unless it was read within the last minute, see Credentials below), and the grant gains `credential` (its id) and `as` (whose it is).
+A repository on a Forgejo (`host/owner/name`, [ADR 40](adr/0040-forges.md)) always has one, of a token added for that host, and the grant gains `account` too: `bot` or `personal`, as the user said when adding the token.
+Given none, it's the first of the user's bots' tokens that can push there; a personal one is never picked for them.
 The authorizer then attaches the token for git reads and pushes there and for API reads of `/repos/<that repository>/…`; the App's tokens never cover it, a token that's gone is refused rather than replaced by the App, and every request made with it is logged with the session and credential.
 Pushes are still limited to the session's branches and the branches granted it (`branch`, below).
 Only the user does this.
-A sub-session inherits it only to read the repository and push its own branches (and a branch granted to the parent, if the parent passes `branch` on): its grant keeps `credential` and `as` and gains `operations: ["read", "push"]` (a grant without `operations` covers everything), so its outward proposals there are refused, it gets no token on GraphQL there (see the narrow-token rule in ADR 29), and its report still goes through, for the parent to propose from; a reviewer of it reads the repository with the token, limited to `read`.
+A sub-session inherits a bot's whole, as it does the App's.
+It inherits a person's (a `github-user` token, or a personal Forgejo one) only to read the repository and push its own branches (and a branch granted to the parent, if the parent passes `branch` on): its grant keeps `credential` and `as` and gains `operations: ["read", "push"]` (a grant without `operations` covers everything), so its outward proposals there are refused, it gets no token on GraphQL there (see the narrow-token rule in ADR 29), and its report still goes through, for the parent to propose from; a reviewer of it reads the repository with the token, limited to `read`.
 Repositories also come when the agent requests one and the user approves (`sloppod.repo.grant` proposals), and other capabilities when it asks with `request_grant` (`sloppod.grant.request` proposals, approved through the same checks as the user's grant).
 `repo` is the repository the session was started for, which is checked out as its working directory, or else the first one it was given; `branch` is its session branch, the same in every repository.
 Without a title given, the agent names the session: once it knows what the session is about, it calls `name_session` (below), and until then the title is what its adapter names it (Claude Code's automatic title), or else the first line of the first message.
@@ -439,20 +443,22 @@ The first credential of a kind becomes the default for it; deleting the default 
 The default is what new grants get first (above) and what the runtime's judgements use; a running session uses the accounts its grants name.
 An invalid credential (unknown kind, a private key that doesn't parse, a URL without a host) gets `400` with `{error}`.
 
-**A credential its provider refuses** is kept as refused (`rejected: {at, reason}`), so the owner hears of it rather than sessions failing turn by turn: a ChatGPT login whose refresh the token endpoint refuses (a `4xx` other than `429`), or whose limits ChatGPT won't read (`401`, `403`); a GitHub token GitHub refuses when its reach is read again; and the account a session's turn used when the turn fails with the provider refusing it (`401`, `authentication_error`, an expired or revoked token; not sloppod's own refusals, which say `sloppod:`, nor an endpoint's model's errors).
+**A credential its provider refuses** is kept as refused (`rejected: {at, reason}`), so the owner hears of it rather than sessions failing turn by turn: a ChatGPT login whose refresh the token endpoint refuses (a `4xx` other than `429`), or whose limits ChatGPT won't read (`401`, `403`); a GitHub or Forgejo token its forge refuses when its reach is read again (a Forgejo one's also when a repository the user named for it can't be seen with it any more); and the account a session's turn used when the turn fails with the provider refusing it (`401`, `authentication_error`, an expired or revoked token; not sloppod's own refusals, which say `sloppod:`, nor an endpoint's model's errors).
 `at` is the first refusal since it last worked, and `reason` what the provider said then (up to 500 characters).
-It's cleared once it works again: a ChatGPT login whose limits are read, a Claude account whose limits a session's agent reports, a GitHub token read again, or a new secret given to it.
+It's cleared once it works again: a ChatGPT login whose limits are read, a Claude account whose limits a session's agent reports, a GitHub or Forgejo token read again, or a new secret given to it.
 Each change is kept once in the database, so it's told once across replicas: as the `sloppod.credential.rejected` or `.accepted` event (docs/deploy.md), and a `warn` in the runtime's log.
 The dashboard lists the owner's refused credentials under Needs you (`rejected`, below), and Settings marks each, with a link from one to the other.
 The dashboard's link (`/settings?replace={id}#credential-{id}`) opens the credential's form for a new secret in Settings, and every credential there has a "Replace" action for one.
 A session that starts with a refused account on its grant says so in a warning notice (`An account was refused`), and `list_grants` says so for its accounts.
-The runtime's own checks (a ChatGPT refresh or usage read, a GitHub token's reach read) count only for the exact secret they sent: a credential given a new secret or refreshed since isn't marked or cleared by them.
+The runtime's own checks (a ChatGPT refresh or usage read, a GitHub or Forgejo token's reach read) count only for the exact secret they sent: a credential given a new secret or refreshed since isn't marked or cleared by them.
 What a session's agent reports (a failed turn, a Claude usage report) is about the account attached to the session's requests as it came, with the secret it has then, since the runtime doesn't keep which secret each request carried; so one that comes within 5 minutes after the account was given a new secret (`config.replaced_at`) counts for neither, even when it was the new secret's, and the account's standing waits for the next report or check.
-The hourly GitHub token read keeps the standing it found in the same transaction as the reach, under its job's lease.
+The hourly read of GitHub and Forgejo tokens keeps the standing it found in the same transaction as the reach, under its job's lease.
 Any credential but an `oauth` sign-in is signed in to again by giving it a new secret in place (`PUT /credentials/{id}/secret`), so the grants naming it, its default and what's known of its limits stay with it.
 The new secret is checked as one added would be, with the credential's config (what's derived from the secret read again); a ChatGPT login's waits for a refresh going on with the old one.
 A GitHub token's reach is read again with the new token, which must be the same GitHub user's (`400` otherwise): the grants naming it chose to act as that user (ADR 29).
 The user is told by GitHub's number for them (`config.user_id`), which a rename keeps; a token added before that was kept is told by its login.
+A Forgejo token's is the same on its host: the new token must be of the same account there, and its `account` stays.
+One made for specific repositories is made for others by making a new token, so `repositories` with it names those it's for, in place of the ones named before.
 A reach read with the old token that ends after the replacement isn't kept, each replica builds its client for a GitHub App or token again from the new secret, and a GraphQL read allowed on a token's reach carries the token that reach was read for, not one given since.
 A ChatGPT login is refreshed with ChatGPT's token endpoint before it's kept, so one already spent or revoked gets `400` (one ChatGPT can't be asked about is kept, for the next refresh to check), as does one whose refresh ChatGPT took but answered unreadably, leaving the credential as it was; one for another ChatGPT account than the credential's gets `409` unless the body says `other_account: true`, since what's known of its limits is the old account's.
 An `oauth` sign-in gets `400`: it's renewed by signing in to its server again.
@@ -545,19 +551,39 @@ Only fine-grained tokens (`github_pat_…`) are taken: a classic one (`ghp_…`)
 When one is added, the runtime asks GitHub whose it is (`GET /user`), when it expires (the `github-authentication-token-expiration` header; `expires_at` is `null` for one that doesn't), and which repositories it reaches (`GET /user/repos`, the first thousand, with `more_repositories` when there are more) and which of those it can push to (`permissions.push`, kept as `writable`; `/user/repos` reports the user's role, so where a fine-grained token narrows further than that, it's an upper bound — a repository not in it can't be pushed to either way), and keeps that as its config.
 A token GitHub refuses gets `400`.
 It asks again, keeping the answer on the same credential with when it asked (`checked_at`), on `POST /credentials/{id}/refresh` (`400` if GitHub refuses the token now, which leaves it as it was; `404` for one that isn't one of the user's GitHub tokens), and when a repository is granted with a token that doesn't reach it as last read, unless that was within the last minute ([ADR 29](adr/0029-grants-name-their-credential.md)'s 2026-12-10 note).
-Every token is also read again hourly, as one job across the replicas (`github_tokens`); a token GitHub refuses then, or one that can't be read, is logged and left as it was.
+Every GitHub and Forgejo token is also read again hourly, as one job across the replicas (`github_tokens`); a token its forge refuses then, or one that can't be read, is logged and left as it was.
 GraphQL's narrow-token rule trusts a reach read within the last 90 minutes only, so GraphQL with a token whose reads keep failing reads as the App.
 The web UI asks for a refresh when a token is picked to add a repository with, so its picker offers a repository given to the token on GitHub since.
 Like the other secrets, the token stays in the runtime, sealed (ADR 21).
+
+A `forgejo` credential is an access token of an account on a Forgejo ([ADR 40](adr/0040-forges.md)), which a session's grant of a repository there names.
+It's added with `config: {url, account, login?, repositories?}`:
+
+- `url` is the Forgejo's address, `https://git.example.com` (or `host`, the host alone).
+  Only its host is kept, lowercase; plain HTTP, a username, a port, a path, an address in numbers and GitHub's hosts get `400`.
+- `account` says whose account the token is of.
+  A `bot`'s is treated like the GitHub App: it's what a repository there is granted with when no credential is named, by the user or by a session's `request_repository`, and sub-sessions inherit it whole.
+  A `personal` one follows the rules of a `github-user` token: a session acts with it only where the user names it, or approves a `request_owner_identity`.
+- `repositories`, a list or one string of names separated by commas or spaces, each `owner/name` or `host/owner/name`, and `login`, the account's username, are for a token made for specific repositories.
+  Forgejo doesn't let such a token say whose it is or what it reaches, so the user says both, and each repository is checked with the token (`400` naming one it can't see).
+  For any other token they're left out, and both are read from the Forgejo.
+
+The config kept is `{host, account, login, user_id, version, repositories, writable, more_repositories, listed, checked_at}`: `repositories` and `writable`, those it can push to, are whole names, and `listed` says the user named them.
+`writable` is an upper bound, as for a `github-user` token: Forgejo may report what the account can do rather than what the token's permissions let it, so a push can still be refused there.
+It's read again when a `github-user` token is, and as it is: with `listed`, the named repositories are checked again, and no others are found.
+`POST /credentials/{id}/refresh` takes `repositories` to name others for the same token, after one was renamed, say; empty, they're read from the Forgejo.
+What `account` says can't be changed, since grants were made by it: delete the credential and add it again.
+A token is only ever sent to the host it was added for.
+Its webhook secret is set as a GitHub App's is (`PUT /credentials/{id}/webhook-secret`), and `config.webhook` says whether it is: deliveries from the webhooks on that Forgejo's repositories signed with it are taken (see "A Forgejo's webhook", below).
 
 ```
 GET    /api/v1/credentials                -> Credential[]
 POST   /api/v1/credentials                -> Credential   body: NewCredential
 POST   /api/v1/credentials/{id}/default   -> Credential   makes it the default for its kind
-POST   /api/v1/credentials/{id}/refresh   -> Credential   reads a github-user token's reach again from GitHub (above)
+POST   /api/v1/credentials/{id}/refresh   -> Credential   body: {repositories?: string[] | string}, or none; reads a github-user or forgejo token's reach again from its forge (above); `repositories` only for a forgejo one
 POST   /api/v1/credentials/{id}/resets/use -> UsedReset   body: UseReset; uses one of the resets of its limits a ChatGPT login holds (Quotas, "Using a reset"); 400 for a credential that isn't a ChatGPT login, 404 for one that isn't the user's, 409 `conflict` when ChatGPT refused the login or the request and none was used, 502 `upstream` when whether one was used isn't known
-PUT    /api/v1/credentials/{id}/secret    -> Credential   body: {secret: string, other_account?: boolean}; gives a credential a new secret in place, clearing a refusal (above); 400 for one that doesn't check out, another GitHub user's token or an oauth sign-in; 409 for a ChatGPT login of another account without other_account; 404 for one that isn't the user's
-PUT    /api/v1/credentials/{id}/webhook-secret -> Credential   body: {secret: string | null}; sets a GitHub App's webhook secret, or clears it with null; 400 for an empty one, 404 for one that isn't one of the user's GitHub Apps
+PUT    /api/v1/credentials/{id}/secret    -> Credential   body: {secret: string, other_account?: boolean, repositories?: string[] | string}; gives a credential a new secret in place, clearing a refusal (above), a forgejo one for other `repositories` if given; 400 for one that doesn't check out, another GitHub or Forgejo user's token or an oauth sign-in; 409 for a ChatGPT login of another account without other_account; 404 for one that isn't the user's
+PUT    /api/v1/credentials/{id}/webhook-secret -> Credential   body: {secret: string | null}; sets a GitHub App's or a Forgejo's webhook secret, or clears it with null; 400 for an empty one, 404 for one that isn't one of the user's GitHub Apps or Forgejos
 DELETE /api/v1/credentials/{id}           -> 204
 ```
 
@@ -568,6 +594,7 @@ type CredentialKind =
   | "memini"             // secret: a memini admin key; config: {url: string, home?: string} (home: your personal namespace)
   | "chatgpt"            // secret: the auth.json of a `codex login` only sloppod uses; config: {account_id} (derived)
   | "github-user"        // secret: a fine-grained GitHub personal access token; config: {login, expires_at, repositories, writable, more_repositories, checked_at?} (derived; checked_at: when it was last read from GitHub, absent on one not read since sloppod kept that)
+  | "forgejo"            // secret: an access token of a Forgejo account; config: {host, account: "bot" | "personal", login, user_id, version, repositories, writable, more_repositories, listed, checked_at, webhook} (added with {url, account, login?, repositories?}, above; the rest derived; webhook: whether its webhook secret is set)
   | "token"              // secret: a token an own capability's server takes; config: {header?: string} (sent as that header, else as a bearer token)
   | "oauth"              // a sign-in to one definition's server (below), made only by signing in, never by POST /credentials (400); config: {definition, resource, issuer, authorization_endpoint, token_endpoint, revocation_endpoint?, client_id, registration: "pre-registered" | "cimd" | "dcr", token_auth, scopes, signed_in_at, signed_out?: {at, reason}, challenged?: string[]}; secret: the tokens, and a client secret if it has one, never returned
   | "endpoint";          // secret: the key of an Anthropic-compatible endpoint (#461); config: {url: string, models: string[], context_windows?: {[model]: number}} (models given as a list, or one string of names separated by commas or spaces; context_windows, each of its models' window in tokens, at least 1000, as an object or one string of `model=tokens` pairs; 400 for one that names no model of its or isn't a number)
@@ -799,10 +826,11 @@ Kinds:
   Its target is the graph's id, so a standing approval for the session and graph approves them, except one with a `mark_unattended` change: that approves running an item without the user, so it always waits for them; the detail adds `current: {id, title, state, parent_id, rank}[]`, the items as they are now.
   Carried out change by change, recorded as the session's; one that fails stops the rest, and the error says which applied.
 - `sloppod.repo.grant`: write access to a repository; payload `{repo, reason, branch, branches}`, `branch` the session branch it would push, and `branches` `"session"`, or `"named"` when the session is to name its own branches there instead (ADR 2's 2026-12-10 note), which the summary says; the detail adds nothing.
+  For a repository on a Forgejo the payload has `credential` and `login` too, the first of the user's bots' tokens that can push there; none of the bots' reaching it is refused, whatever the user's own do.
   Edits: `{branches: "session" | "named"}`; the web UI shows the mode, and changing it is through the API for now.
   For a repository the session can push to already, `branches` (here, on `sloppod.repo.act_as_owner` and on `POST /sessions/{id}/repos`) has to be what it has: a grant keeps its setting.
-- `sloppod.repo.act_as_owner`: acting on a repository as the user, with one of their GitHub tokens ([ADR 29](adr/0029-grants-name-their-credential.md)), and write access to the session branch there; payload `{repo, reason, branch, branches, credential, login}` (`branches` as for `sloppod.repo.grant`: the mode it comes to, where the session can push already the one it has), `credential` the first of the user's tokens that reaches the repository and `login` whose it is.
-  The detail adds `tokens: {id, name, login}[]`, the user's tokens to pick from.
+- `sloppod.repo.act_as_owner`: acting on a repository as the user, with one of their GitHub tokens, or their personal tokens on the Forgejo it's on ([ADR 29](adr/0029-grants-name-their-credential.md)), and write access to the session branch there; payload `{repo, reason, branch, branches, credential, login}` (`branches` as for `sloppod.repo.grant`: the mode it comes to, where the session can push already the one it has), `credential` the first of the user's tokens that reaches the repository and `login` whose it is.
+  The detail adds `tokens: {id, name, login}[]`, the user's own tokens on that forge to pick from.
   Edits: `{credential}`, another token, which has to reach the repository when it's carried out, and `{branches}` as for `sloppod.repo.grant`.
   No standing approval covers it, since approving picks which of the user's identities the session acts as: creating one for this kind is refused (`400`), and its proposals always wait for the user.
   The result's `login` says whose token it ended up acting with.
@@ -903,6 +931,8 @@ Kinds:
   It takes no edits.
 
 A proposal on a repository the session acts on with one of the user's GitHub tokens ([ADR 29](adr/0029-grants-name-their-credential.md)) is read and carried out with that token, in the user's name: its pull requests and issues open as them, and auto-merge is turned on as them.
+The payload's `as` is who it acts as, and on a Forgejo `account` whether that's a `bot` or a `personal` account.
+Proposals that read or change a repository on a Forgejo (pull requests, issues, merges, reports, code reviews) are refused for now, saying so.
 Its payload then has `as`, the token's login, added by the runtime when it's proposed, so a UI can say who it acts as.
 It's carried out only as that identity: if the session's grant of the repository has switched to another identity since, it fails and the agent proposes again.
 The runtime's watch of the pull requests it opened, and of a stack's layers, reads them with the same identity.
@@ -967,7 +997,7 @@ Its pod has to be gone first, and it's decided again on the session as it is the
 The check runs every minute.
 The web UI lists archived sessions under **Archived**, folded, and shows an archived session read-only, with a Resume button in place of the composer; a parked one with work not pushed says "unpushed work" in the list.
 
-**Unpushed work** ([ADR 25](adr/0025-session-lifecycle.md)): a session's supervisor reports the state of its checkouts (each repository directly under the workspace, under `/workspace/repos/<owner>/<name>` or directly under `/workspace/work`, and their worktrees; clones elsewhere, such as in `tmp`, aren't counted) every 5 minutes, as its pod stops, and when a work session's turn ends, and the runtime keeps it as the session's `unpushed_work`.
+**Unpushed work** ([ADR 25](adr/0025-session-lifecycle.md)): a session's supervisor reports the state of its checkouts (each repository directly under the workspace, under `/workspace/repos/<owner>/<name>` (`/workspace/repos/<host>/<owner>/<name>` off GitHub) or directly under `/workspace/work`, and their worktrees; clones elsewhere, such as in `tmp`, aren't counted) every 5 minutes, as its pod stops, and when a work session's turn ends, and the runtime keeps it as the session's `unpushed_work`.
 When a turn ends with work there (changes not committed, commits on no remote, a local branch not checked out with commits on no remote, or a stash) and the session is still idle, the agent is told at once, while the prompt cache is still warm, to push what's worth keeping, naming each checkout and what's in it.
 Each state is raised once: a session keeping changes local on purpose is asked again only when a checkout moves to another commit, its counts change, or the branches it names change.
 
@@ -1113,7 +1143,7 @@ DELETE /api/v1/standing-approvals/{id}   -> 204                  revokes it
 type StandingApproval = {
   id: string;
   kind: string;          // a proposal kind, e.g. "github.pr.create"
-  target?: string;       // owner/name (a capability for sloppod.grant.request, where it's required); absent matches any
+  target?: string;       // owner/name, or host/owner/name off GitHub (a capability for sloppod.grant.request, where it's required); absent matches any
   session_id: string;    // the one session it covers
   edits: { auto_merge?: boolean };  // the only edit a standing approval can make
   expires_at?: string;   // RFC 3339; absent means until revoked
@@ -1228,12 +1258,14 @@ type WorkLink = {
   id: string;
   item_id: string;
   kind: "issue" | "pull_request" | "session" | "proposal";
-  target: string;           // owner/repo#n for issues and pull requests; the id of one of your sessions or proposals
+  target: string;           // owner/repo#n (host/owner/repo#n off GitHub) for issues and pull requests; the id of one of your sessions or proposals
   role: "completes" | "related";
   // open: under way (open, a session working, a proposal waiting); finished: done what it's for (merged, closed as
   // completed, reported done, carried out); abandoned: ended without that (closed unmerged or as not planned, rejected).
   status: "open" | "finished" | "abandoned";
   created_at: string;
+  // Why its status isn't followed, while it isn't: on a Forgejo, none of your bots' tokens reaches the repository.
+  unfollowed?: string;
 };
 
 type WorkEvent = {
@@ -1617,7 +1649,7 @@ They go where the owner's do: Claude Code's user-level CLAUDE.md, and Codex's AG
 A tag without instructions adds nothing.
 The agent adding or removing a tag with instructions on its own session is a proposal (`sloppod.session.tag`, `sloppod.session.untag`; see `add_tag` below).
 
-A tag may have **rules**: repository patterns, `owner/name` where `*` stands for any run of characters (`immich-app/*`), matched without regard to case.
+A tag may have **rules**: repository patterns, `owner/name` or, off GitHub, `host/owner/name`, where `*` stands for any run of characters (`immich-app/*`, `git.example.com/*/*`), matched without regard to case.
 A work session is tagged when it's granted a repository it never held before, whether it starts with it or gains it later: with every tag of its owner's whose rule matches, or, when none does, with a tag named after the repository with that rule, made then (or, if the owner has a tag by that name already, given the rule).
 Reviews and utility sessions aren't tagged.
 A tag the owner takes off a session isn't put back when the same repository is granted again, though another repository a rule matches does put it back.
@@ -1660,7 +1692,8 @@ A skill is at most 500 files and 4 MiB, a user has at most 50, and all of a user
 
 A skill comes from one of two places:
 - **Written in Settings** (`files`): its files as text (`content`), or base64 (`content_b64`) for one that isn't, each with `executable`.
-- **A directory of a GitHub repository at a commit** (`git`): the runtime fetches the repository's tarball at that commit, with the GitHub App's installation token when it's on the repository and a public-data token otherwise, and keeps the directory's regular files (symbolic links are left out) with whether each is executable.
+- **A directory of a repository at a commit** (`git`): the runtime fetches the repository's tarball at that commit, with the GitHub App's installation token when it's on the repository and a public-data token otherwise, and keeps the directory's regular files (symbolic links are left out) with whether each is executable.
+  A repository on a Forgejo is named whole, `host/owner/name` ([ADR 40](adr/0040-forges.md)), and its archive is fetched with one of the user's Forgejo tokens for that host, one that reaches it if they have one; without a token for the host, `400`.
   `POST /api/v1/skills/fetch` fetches one at a branch, tag or commit (`ref`; the default branch when empty) without storing it, and answers with the commit it named, which is what `POST` and `PUT` then take: a skill from a repository is pinned to a commit, and moving it to another is the owner's own change.
   Given `skill`, the fetch also answers with `changes` against that skill, which Settings shows as a diff before the owner takes the update, since a skill's scripts run in their pods.
 
@@ -1772,11 +1805,12 @@ A session's repository in its header leads there, as does each repository a work
 ```
 GET /api/v1/boards                  -> {repo: string; sessions: number}[]   repositories with posts, by name
 GET /api/v1/boards/{owner}/{name}   -> Board                               empty `sessions` for a repository with none
+GET /api/v1/boards/{host}/{owner}/{name} -> Board                        the same, for one off GitHub
 ```
 
 ```ts
 type Board = {
-  repo: string;                   // owner/name, lowercase
+  repo: string;                   // owner/name (host/owner/name off GitHub), lowercase
   sessions: BoardSession[];       // by their first post
 };
 
@@ -1941,6 +1975,26 @@ It's built from settings only (`publicUrl`, `oauth.clientName`), the same for ev
 Others are taken and ignored.
 Polling stays as a backstop, since a delivery can be lost and GitHub sends none when a pull request comes to conflict with its base: once a repository's deliveries arrive (one in the last 6 hours), what's on it is polled every five minutes rather than every minute (pull requests' watches, undecided proposals, the issues and pull requests work items link to) or every 30 seconds (stacks and pull requests waiting to merge).
 A repository without deliveries is polled as before.
+A Forgejo sends this path its deliveries' signature too (`X-Hub-Signature-256`), so one that comes with `X-Forgejo-Event` or `X-Gitea-Event` is refused here (`400`): it goes to its own path.
+
+### A Forgejo's webhook
+
+`POST /webhooks/forgejo` takes the deliveries of a Forgejo's webhooks ([ADR 40](adr/0040-forges.md)), set up on its repositories or organizations as `docs/deploy.md` describes.
+Like GitHub's, it acts as no user, and the authenticating proxy lets it through without signing in.
+A delivery is taken only if its `X-Forgejo-Signature` is the body's HMAC-SHA256, in hex alone, with the webhook secret of a Forgejo some user added (`PUT /api/v1/credentials/{id}/webhook-secret`, above), compared in constant time.
+Each user sets their own secret, so a delivery speaks only for the owner of the credential whose secret signed it, and only of a repository that credential's token reaches (its `repositories`, or any on its host for one that reaches more than were listed).
+Its `repository` (or, for its CI's runs and jobs, the run's) is named `<host>/<full_name>`, the host taken from its `html_url`, and one that no signing credential's token reaches on that host gets `401`: one user's secret can't speak for a repository they don't reach, another host's, or GitHub's.
+It's taken only once by its `X-Forgejo-Delivery` id on that host, kept for 30 days.
+Unsigned or signed otherwise gets `401`, one taken before `409`, one without a delivery id, a JSON body or a repository `400`, and one taken `204`.
+It fires only the waits of the sessions of the owners whose credential signed it, and has what follows pull requests, proposals and work items' links on its repository look again sooner, each through its own session's or owner's token, as at a poll: a delivery one user forged can make another's look early, never tell them anything.
+Unlike GitHub's, it doesn't slow polling of its repository down, since it can't stand for every watcher there hearing of what changes.
+
+| Event (`X-Forgejo-Event`) | Looks again at |
+| --- | --- |
+| `pull_request` (which covers its pushes, labels and assignees), `pull_request_approved`, `pull_request_rejected`, `pull_request_comment`, `issue_comment` on a pull request | that pull request, as for GitHub's |
+| `workflow_run_` and `workflow_job_` `success`, `failure`, `cancelled` or `skipped`, `action_run_success` and `action_run_failure` | every pull request watched on the repository, as for GitHub's `status`: a Forgejo sends no event for a commit's status, so its own CI's finishing stands for them, and others' statuses are only seen by polling |
+| `push` | the undecided proposals on the repository |
+| `issues` opened, closed, reopened, or with its labels changed | a work item's link to that issue |
 
 ## ACP at `/acp`
 
@@ -2308,6 +2362,8 @@ Its agent sets a **wait** with sloppod's `wait_for {reason, until?, events?, pul
   Every wait has a timer, since webhooks get missed: without `until` it's the chart's `session.waits.default` (7 days), and it has to be at least `session.waits.minimum` (10 minutes) and at most `session.waits.maximum` (30 days) away.
 - `events` is a list of up to 10 `{event, repo, filter?}`: a GitHub webhook event's name (`pull_request`, `workflow_run`, `issue_comment`, `release`, …) on a repository.
   The event has to be one the owner's GitHub App subscribes to (its `events` in GitHub's `GET /app`), the App has to be installed on the repository and have its webhook secret set (see GitHub's webhook above), and the session has to hold a grant for the repository; otherwise `wait_for` refuses, saying why.
+  On a Forgejo, `repo` is `host/owner/name` and `event` one a Forgejo sends (`X-Forgejo-Event`: `pull_request`, `issue_comment`, `workflow_run_failure`, …; see "A Forgejo's webhook" above), and one of the owner's Forgejos on that host has to have its webhook secret set.
+  Which events a repository's webhook sends, and whether it has one, only its administrators can read, so that isn't checked.
   `filter` is a [CEL](https://cel.dev) expression on the delivery's `payload` (and `event`, its name), e.g. `payload.action == 'completed' && payload.workflow_run.name == 'deploy'`, up to 1000 characters; one that doesn't compile is refused.
   CEL rather than jq because CEL always terminates: these expressions are written by agents and evaluated in the runtime on every matching delivery (each gets 100 ms at most).
   A filter that fails on a delivery, e.g. on a field its payload lacks, doesn't hold.
@@ -2324,6 +2380,7 @@ News, messages and waking the session clear nothing.
 **Firing.**
 The runtime checks timers every minute (by default: end-to-end tests set `SLOPPOD_WAIT_TICK`, which sets this, how often it looks for due checks and how often it parks waiting sessions), and at startup, so waits survive a restart (they're kept in `session_waits`); checks are under "Checks" below.
 A delivery from GitHub's webhook fires a wait listening for its event on its repository whose filter holds, if the delivery was signed with the webhook secret of a GitHub App the session's owner added (another owner's App can't fire it) and the session still holds a grant for the repository.
+A Forgejo's fires one the same way, signed with the webhook secret of one of the owner's Forgejos on the repository's host.
 Either way the wait ends (`ended`: `time` or `event`) and the session gets a notice that asks it to act, so it's woken if it's parked, by the same rules as news (above): a deleted session, a sub-session whose tree runs as many as it may, one waiting for its usage limit or one an autopilot run holds keeps the notice for its next wake.
 The notice names the wait (its id and reason) and what fired: the timer running out (and which events didn't come first), or the event with its action, the URL of what it's about (a comment or review, or its pull request, issue, release or workflow run) and its payload trimmed to about 4 KB (accounts reduced to their logins, API URLs, node ids and the repository's details left out).
 The notice is kept with the wait as it ends, and marked told once the session's queue has kept it; one a restart or a failure came between is told at the next check of the timers, so a wait that fired is never lost.
@@ -2368,6 +2425,8 @@ This covers the checks GitHub has published by then: one a workflow adds much la
 Reads are ordered by when they started, on the database's clock: one that started before the last applied is dropped, so a slow read of an old head can't fire the wait after a later one followed a push.
 Reads that are due run apart from the timers, 4 at a time, looked for every 30 seconds.
 Without the `check_run` and `workflow_run` subscriptions (`docs/deploy.md`) the wait sees checks finishing at its 5-minute reads, or at a `check_suite` or `status` delivery.
+On a Forgejo (`repo` is `host/owner/name`), the checks are the head commit's statuses, the newest of each context, which its own CI sets too, read with the token the session acts with there; they're read again at a delivery of a run or job of its CI finishing on the head commit or for the pull request, or a `pull_request` that was `synchronized`, `closed` or `reopened`.
+A status is running while `pending`, and fails as `failure` or `error`; one run again that comes out the same isn't told apart from the first, since a Forgejo's statuses have no run of their own.
 - A check run counts as finished once its status is `completed`, and as failed when its conclusion is `failure`, `timed_out`, `cancelled`, `startup_failure` or `action_required` (`success`, `neutral`, `skipped` and `stale` don't fail); a status counts while `pending` or `expected`, and fails as `failure` or `error`.
 - A head commit with no checks yet doesn't fire it, since CI may not have started on it; nor does one with more than the 100 checks a read takes, unless one of those fails (`checks: "failed"`): the timer covers both.
 - A pull request merged or closed fires it too, saying so.
@@ -2495,7 +2554,7 @@ The agent reaches them through its supervisor, which serves them on localhost an
     Among what it holds, it lists the user's hosts for all their sessions (Hosts, above).
     A host that isn't granted fails at its DNS lookup, which can't say why, so a session's instructions say a host that doesn't resolve is blocked, and to ask for what reaches it with `list_grants` and `request_grant`.
   - `propose_skill {files?: {path, content, executable?}[], git?: {repo, path?, ref?}, reason}` creates a `sloppod.skill.save` proposal: a skill the session wrote, or a directory of a repository (one it pushed to its session branch, say), for the user to add to their skills or, by its name, to update one of theirs with.
-  - `request_owner_identity {repo, reason}` creates a `sloppod.repo.act_as_owner` proposal, to act on a repository with one of the user's GitHub tokens ([ADR 29](adr/0029-grants-name-their-credential.md)); refused for a sub-session, when the user has no token, when none reaches the repository, or when the session already acts as the user there.
+  - `request_owner_identity {repo, reason}` creates a `sloppod.repo.act_as_owner` proposal, to act on a repository with one of the user's own GitHub or Forgejo tokens ([ADR 29](adr/0029-grants-name-their-credential.md)); refused for a sub-session, when the user has no token, when none reaches the repository, or when the session already acts as the user there.
   - `get_proposal {id}` returns a proposal's status and result as text: its kind, status and summary, when it was made and decided and by whom, and any reason, error or result; not the payload, which the agent wrote itself.
     The agent is also told when its proposals are decided.
   - `highlight {text}` (see Highlights, above) puts text in the user's "for you" list and as a card in the chat; not for sub-sessions or reviewers.

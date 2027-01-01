@@ -36,6 +36,7 @@ Extension points so far:
 |---|---|
 | Agent adapter | Starts an agent in a session pod and speaks ACP ([ADR 9](0009-acp.md)) |
 | Credential provider | Mints a credential for a grant, with expiry |
+| Forge | Reads repositories where they live, GitHub first, as one of a user's identities there ([ADR 40](0040-forges.md)) |
 | Request policy | Decides one request for a service and says which credential to attach ([ADR 11](0011-enforcement-at-the-pod-boundary.md)) |
 | Capability part | One kind of part that capability definitions are made of (`mcp`, `model`, `github`, `memory`, `egress`, `work`), with its own params and behaviour ([ADR 2](0002-capabilities.md)) |
 | Proposal kind | Schema, renderer, executor ([ADR 3](0003-proposals-and-trusted-executor.md)) |
@@ -64,3 +65,5 @@ Extension points so far:
 2026-12-07: a sealer extension point ([ADR 36](0036-secrets-sealed-outside-the-pod.md), [#375](https://github.com/bo0tzz/sloppod/issues/375)). It's the first with a half that runs in the browser: the runtime's `Sealer` trait finds the keys, checks the template and verifies the result, and a UI module registered under the same name seals the values, so for a sealer that seals in the browser their plaintext never reaches the runtime. A plugin that adds a sealer brings its browser half too. Not built yet.
 
 2026-12-08: a blob store extension point, `BlobStore` in `sloppod_contracts::blob` ([ADR 34](0034-reaching-what-a-session-serves.md)). Its first use is the copies of files sessions show, `shown/<session>/<shown id>`; keys are `/`-separated segments of letters, digits, `.`, `_` and `-`, so they mean the same in any store. S3 is its one implementation (`object_store`, in the runtime), and a bucket is required: the runtime checks it can write there as it starts.
+
+2026-12-27: a forge extension point, `Forge` in `sloppod_contracts::forge` ([ADR 40](0040-forges.md)), for repositories that aren't on GitHub. It has the reads the board and proposals share, with GitHub as its one implementation until Forgejo's, whose API it was checked against.

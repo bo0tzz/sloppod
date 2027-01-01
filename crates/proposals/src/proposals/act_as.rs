@@ -1,4 +1,4 @@
-//! Acting on a repository as the owner, with one of their GitHub tokens (ADR 28, ADR 29).
+//! Acting on a repository as the owner, with one of their GitHub or Forgejo tokens (ADR 28, ADR 29, ADR 40).
 //!
 //! A kind of its own, not a variant of `sloppod.repo.grant`, so a standing approval only covers it when it names it.
 
@@ -6,9 +6,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use sloppod_contracts::{
-    Error, Manifest, ProposalKind, Result, SessionContext, ToolSpec, is_repo_name,
-};
+use sloppod_contracts::forge::{RepoName, forge_of};
+use sloppod_contracts::{Error, Manifest, ProposalKind, Result, SessionContext, ToolSpec};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -26,16 +25,41 @@ impl ActAsOwner {
         Self { db, credentials }
     }
 
+    /// The owner's own tokens on the forge `repo` is on, which a session acts as them with there; not a bot's.
+    async fn tokens(&self, owner: &str, repo: &str) -> Result<Vec<CredentialRow>> {
+        let host = RepoName::parse(repo).and_then(|repo| repo.host);
+        let mut tokens = self
+            .credentials
+            .repository_tokens(owner)
+            .await
+            .map_err(err)?;
+        tokens.retain(|token| {
+            token.is_persons()
+                && match (host, token.config("host")) {
+                    (None, None) => true,
+                    (Some(host), Some(of)) => host.eq_ignore_ascii_case(of),
+                    _ => false,
+                }
+        });
+        Ok(tokens)
+    }
+
     /// The owner's token the proposal names, if it's still theirs and still reaches `repo`.
     async fn token(&self, owner: &str, payload: &Value) -> Result<(CredentialRow, String)> {
         let repo = payload["repo"].as_str().unwrap_or_default();
         let credential = payload["credential"].as_str().unwrap_or_default();
         let (token, reached) = self
             .credentials
-            .github_user_reaching(owner, credential, repo)
+            .repository_token_reaching(owner, credential, repo)
             .await
             .map_err(err)?
-            .ok_or_else(|| Error::new("that isn't one of the user's GitHub tokens"))?;
+            .filter(|(token, _)| token.is_persons())
+            .ok_or_else(|| {
+                Error::new(format!(
+                    "that isn't one of the user's {} tokens",
+                    forge_of(repo)
+                ))
+            })?;
         let repo = reached
             .ok_or_else(|| Error::new(format!("the token {} doesn't reach {repo}", token.name)))?;
         Ok((token, repo))
@@ -97,10 +121,12 @@ impl ProposalKind for ActAsOwner {
 
     async fn prepare(&self, session: &SessionContext, arguments: Value) -> Result<Value> {
         let wanted = arguments["repo"].as_str().unwrap_or_default().trim();
-        if !is_repo_name(wanted) {
+        if RepoName::parse(wanted).is_none() {
             return Err(Error::new("give the repository as owner/name"));
         }
-        if let Some(login) = session.repo_acting_as(wanted) {
+        if session.repo_as_person(wanted)
+            && let Some(login) = session.repo_acting_as(wanted)
+        {
             return Err(Error::new(format!(
                 "this session already acts as {login} on {wanted}"
             )));
@@ -117,17 +143,14 @@ impl ProposalKind for ActAsOwner {
                  can ask",
             ));
         }
-        let tokens = self
-            .credentials
-            .github_users(&session.owner)
-            .await
-            .map_err(err)?;
+        let forge = forge_of(wanted);
+        let tokens = self.tokens(&session.owner, wanted).await?;
         if tokens.is_empty() {
-            return Err(Error::new(
-                "the user has no GitHub token in sloppod to act with; tell them, if acting as them is what you need",
-            ));
+            return Err(Error::new(format!(
+                "the user has no {forge} token in sloppod to act with; tell them, if acting as them is what you need",
+            )));
         }
-        // The first token that reaches it as last read, else the first that does once read again from GitHub; the
+        // The first token that reaches it as last read, else the first that does once read again from its forge; the
         // user can pick another when approving.
         let mut found = tokens
             .iter()
@@ -142,7 +165,7 @@ impl ProposalKind for ActAsOwner {
         }
         let Some((token, repo)) = found else {
             return Err(Error::new(format!(
-                "none of the user's GitHub tokens reach {wanted}; tell them, if acting as them is what you need"
+                "none of the user's {forge} tokens reach {wanted}; tell them, if acting as them is what you need"
             )));
         };
         let payload = json!({
@@ -161,13 +184,10 @@ impl ProposalKind for ActAsOwner {
         super::repo_access::with_branches(&payload, &json!({"branches": effective}))
     }
 
-    async fn detail(&self, session: &SessionContext, _payload: &Value) -> Result<Value> {
+    async fn detail(&self, session: &SessionContext, payload: &Value) -> Result<Value> {
         // The tokens the user can pick from, so a UI can offer them.
-        let tokens = self
-            .credentials
-            .github_users(&session.owner)
-            .await
-            .map_err(err)?;
+        let repo = payload["repo"].as_str().unwrap_or_default();
+        let tokens = self.tokens(&session.owner, repo).await?;
         let tokens: Vec<Value> = tokens
             .iter()
             .map(
@@ -182,7 +202,7 @@ impl ProposalKind for ActAsOwner {
         if let Some(credential) = edits.get("credential") {
             let credential = credential
                 .as_str()
-                .ok_or_else(|| Error::new("`credential` is the id of one of your GitHub tokens"))?;
+                .ok_or_else(|| Error::new("`credential` is the id of one of your tokens"))?;
             edited["credential"] = json!(credential);
             // Who it is follows the token; checked when it's carried out.
             edited.as_object_mut().map(|fields| fields.remove("login"));
@@ -207,6 +227,7 @@ impl ProposalKind for ActAsOwner {
         Ok(json!({
             "message": repo_granted_as(&repo, &token, session_id, branches),
             "login": token.config("login").unwrap_or_default(),
+            "granted_repo": repo,
         }))
     }
 }

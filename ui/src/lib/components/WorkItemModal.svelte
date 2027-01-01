@@ -331,6 +331,9 @@
                 disabled={busy}
                 onclick={() => void act(() => api.removeWorkLink(link.id))}
               />
+              {#if link.unfollowed}
+                <Text size="small" color="warning" class="w-full" data-testid="link-unfollowed">{link.unfollowed}</Text>
+              {/if}
             </div>
           {:else}
             {#if !addingLink}<Text size="small" color="muted">None yet.</Text>{/if}

@@ -9,6 +9,10 @@ use sloppod_contracts::{
     SessionContext, ToolSpec,
 };
 
+use sloppod_contracts::forge::{forge_of, is_hosted};
+
+use super::acting::{Acting, github_only};
+use super::merge::ForgejoMerge;
 use super::{branch_detail, err, head_branch, target_repo};
 use crate::credentials::Credentials;
 use crate::github::{AutoMerge, GitHubApp, Held, MergeTarget, PushLog, StackMerge};
@@ -20,7 +24,8 @@ fn granted_head(session: &SessionContext, repo: &str, head: &str) -> Option<Stri
     (!crate::github::names::is_guarded_branch(session, repo, head)).then(|| {
         format!(
             "`{head}` is granted to you, not a session branch, so auto-merge isn't set with it: it can be pushed to \
-             on GitHub, where sloppod doesn't see the push. Once it's open, set it to merge with `propose_merge`"
+             on {}, where sloppod doesn't see the push. Once it's open, set it to merge with `propose_merge`",
+            forge_of(repo)
         )
     })
 }
@@ -30,18 +35,52 @@ fn granted_head(session: &SessionContext, repo: &str, head: &str) -> Option<Stri
 pub(super) const BODY: &str = "Description (Markdown). To close an issue when it merges into the default branch, write \
                                `Closes #N` (or `Fixes`, `Resolves`); GitHub ignores other words, such as `Completes`";
 
+/// What to do in place of a stack where there are none.
+const STACK_INSTEAD: &str = "propose each pull request with propose_pull_request, each onto the branch below it, and \
+                             each once the one below has merged";
+
+/// Followed on a forge that doesn't move a pull request off a base that merged (ADR 40): one whose base is gone is held
+/// for its author, who proposes it again onto where that went.
+async fn base_gone(
+    forge: &dyn sloppod_contracts::forge::Forge,
+    payload: &Value,
+    repo: &str,
+    base: &str,
+) -> Result<Option<Followed>> {
+    if forge.branch_exists(repo, base).await? {
+        return Ok(None);
+    }
+    let why = format!(
+        "`{base}` is gone from {repo}, and on a {} sloppod doesn't follow a base that merged: withdraw this and \
+         propose it again onto the branch `{base}` merged into",
+        forge_of(repo)
+    );
+    Ok(Some(Followed {
+        payload: payload.clone(),
+        note: why.clone(),
+        same_change: false,
+        conflict: None,
+        held: Some(why),
+    }))
+}
+
 pub struct PullRequest {
     credentials: Arc<Credentials>,
+    pushes: Arc<dyn PushLog>,
 }
 
 impl PullRequest {
-    pub fn new(credentials: Arc<Credentials>) -> Self {
-        Self { credentials }
+    pub fn new(credentials: Arc<Credentials>, pushes: Arc<dyn PushLog>) -> Self {
+        Self {
+            credentials,
+            pushes,
+        }
     }
 
-    /// What reads the comparison and opens the PR: the identity the session acts with on `repo` (ADR 29).
-    async fn app(&self, session: &SessionContext, repo: &str) -> Result<Arc<GitHubApp>> {
-        super::github_for(&self.credentials, session, repo).await
+    /// What reads the comparison and opens the PR: the identity the session acts with on `repo` (ADR 29), on its
+    /// forge (ADR 40).
+    async fn app(&self, session: &SessionContext, repo: &str) -> Result<Acting> {
+        super::acting_for(&self.credentials, session, repo).await
     }
 
     /// The payload a human reviews, pinned where its branch is now, or why it can't be.
@@ -62,9 +101,9 @@ impl PullRequest {
         let Some(title) = title else {
             return Err(Error::new("a title is required"));
         };
-        let default = app.default_branch(repo).await.map_err(err)?;
+        let default = app.forge().default_branch(repo).await?;
         let base = arguments["base"].as_str().unwrap_or(&default).to_owned();
-        let base = super::current_base(&app, session, repo, base).await?;
+        let base = super::current_base(app.forge(), session, repo, base).await?;
         let head_sha = match pin_layers(&app, repo, &base, &[head.to_owned()]).await? {
             Ok(pins) => pins.into_iter().next().unwrap_or_default(),
             Err(unpinned) => return Ok(Err(unpinned)),
@@ -115,7 +154,7 @@ impl ProposalKind for PullRequest {
                 "properties": {
                     "title": {"type": "string", "description": "Pull request title"},
                     "body": {"type": "string", "description": BODY},
-                    "repo": {"type": "string", "description": "Repository as owner/name; needed when the session can push to more than one"},
+                    "repo": {"type": "string", "description": "Repository as owner/name (host/owner/name off GitHub); needed when the session can push to more than one"},
                     "base": {"type": "string", "description": "Branch to merge into; defaults to the repository's default branch"},
                     "head": {"type": "string", "description": "Branch to open it from: the session branch (the default), `<session branch>-<name>` or a branch granted to you"},
                     "draft": {"type": "boolean", "description": "Open as a draft", "default": false},
@@ -175,7 +214,14 @@ impl ProposalKind for PullRequest {
     fn proposed_note(&self, payload: &Value) -> Option<String> {
         let base = payload["base"].as_str()?;
         let default = payload["default_branch"].as_str()?;
+        let repo = payload["repo"].as_str().unwrap_or_default();
         (base != default).then(|| {
+            if is_hosted(repo) {
+                return format!(
+                    "It's onto `{base}`, not `{default}`: once open, it isn't set to merge, even if that's asked for. \
+                     Once `{base}` has merged and it's onto `{default}`, propose_merge sets it to merge."
+                );
+            }
             format!(
                 "It's onto `{base}`, not `{default}`: once open, it won't merge by itself until `{base}` has merged \
                  and GitHub has moved it onto `{default}`. Changes that build on each other go through \
@@ -186,7 +232,7 @@ impl ProposalKind for PullRequest {
 
     async fn detail(&self, session: &SessionContext, payload: &Value) -> Result<Value> {
         let repo = payload["repo"].as_str().unwrap_or_default();
-        branch_detail(&*self.app(session, repo).await?, payload).await
+        branch_detail(self.app(session, repo).await?.forge(), payload).await
     }
 
     /// Its base merging is followed here; a push to it, or its branch emptied, by `prepare_again`.
@@ -199,7 +245,10 @@ impl ProposalKind for PullRequest {
         ) else {
             return Ok(None);
         };
-        let app = self.app(session, repo).await?;
+        let app = match self.app(session, repo).await? {
+            Acting::GitHub(app) => app,
+            forgejo => return base_gone(forgejo.forge(), payload, repo, base).await,
+        };
         let Some(followed) = follow_base(&app, repo, base, head, head_sha).await? else {
             return Ok(None);
         };
@@ -244,7 +293,7 @@ impl ProposalKind for PullRequest {
         ) else {
             return Ok(None);
         };
-        conflict_with_base(&*self.app(session, repo).await?, repo, base, head, head_sha).await
+        conflict_with_base(&self.app(session, repo).await?, repo, base, head, head_sha).await
     }
 
     async fn touched_paths(
@@ -276,9 +325,15 @@ impl ProposalKind for PullRequest {
         });
         let repo = payload["repo"].as_str().unwrap_or_default();
         let head = payload["head"].as_str().unwrap_or_default();
-        let app = self.app(session, repo).await?;
+        // Before the head is read: a scheduled merge on a Forgejo is checked against the pushes since.
+        let since = if is_hosted(repo) {
+            Some(self.pushes.mark().await.map_err(err)?)
+        } else {
+            None
+        };
+        let acting = self.app(session, repo).await?;
         let reviewed = payload["head_sha"].as_str().unwrap_or_default();
-        let current = app.branch_sha(repo, head).await.map_err(err)?;
+        let current = acting.forge().branch_sha(repo, head).await?;
         if current != reviewed {
             return Err(Error::new(format!(
                 "`{head}` has moved since it was proposed (from {reviewed:.7} to {current:.7}), so the pull request \
@@ -286,13 +341,13 @@ impl ProposalKind for PullRequest {
             )));
         }
         // A runtime restart can carry out an approved proposal again; reuse the pull request it already opened.
-        let existing = app
+        let existing = acting
             .open_pull(repo, head, payload["base"].as_str().unwrap_or_default())
             .await
             .map_err(err)?;
         let mut result = match existing {
             Some(pull) => pull,
-            None => app.create_pull(repo, &request).await.map_err(err)?,
+            None => acting.create_pull(repo, &request).await.map_err(err)?,
         };
         if payload["auto_merge"].as_bool() != Some(true) {
             return Ok(result);
@@ -309,6 +364,22 @@ impl ProposalKind for PullRequest {
         }
         let url = result["url"].as_str().unwrap_or_default().to_owned();
         let base = payload["base"].as_str().unwrap_or_default();
+        let app = match acting {
+            Acting::GitHub(app) => app,
+            Acting::Forgejo(forgejo) => {
+                let number = result["number"].as_u64().unwrap_or_default();
+                let set = ForgejoMerge {
+                    forgejo: &forgejo,
+                    pushes: &*self.pushes,
+                    repo,
+                    number,
+                    head,
+                    reviewed,
+                    since: since.unwrap_or_else(chrono::Utc::now),
+                };
+                return Ok(set.on_opening(base, result).await);
+            }
+        };
         // What a later push is compared with, to keep auto-merge on through a rebase (#106), and what's compared
         // once a pull request onto another branch is on the default branch (#531).
         match app.diff_to(repo, base, reviewed).await {
@@ -383,7 +454,18 @@ impl Stack {
         }
     }
 
-    async fn app(&self, session: &SessionContext, repo: &str) -> Result<Arc<GitHubApp>> {
+    /// The identity the session acts with on `repo`, on GitHub: stacks are GitHub's alone.
+    async fn app(&self, session: &SessionContext, repo: &str) -> Result<Acting> {
+        if is_hosted(repo) {
+            return Err(github_only(repo, "stacks of pull requests", STACK_INSTEAD));
+        }
+        super::acting_for(&self.credentials, session, repo).await
+    }
+
+    async fn github(&self, session: &SessionContext, repo: &str) -> Result<Arc<GitHubApp>> {
+        if is_hosted(repo) {
+            return Err(github_only(repo, "stacks of pull requests", STACK_INSTEAD));
+        }
         super::github_for(&self.credentials, session, repo).await
     }
 
@@ -394,6 +476,9 @@ impl Stack {
         arguments: Value,
     ) -> Result<std::result::Result<Value, Unpinned>> {
         let RepoGrant { repo, .. } = target_repo(session, arguments["repo"].as_str())?;
+        if is_hosted(repo) {
+            return Err(github_only(repo, "stacks of pull requests", STACK_INSTEAD));
+        }
         let requested = stack_layers(&arguments);
         if requested.len() < 2 {
             return Err(Error::new(
@@ -403,9 +488,9 @@ impl Stack {
         let app = self.app(session, repo).await?;
         let base = match arguments["base"].as_str() {
             Some(base) => base.to_owned(),
-            None => app.default_branch(repo).await.map_err(err)?,
+            None => app.forge().default_branch(repo).await?,
         };
-        let base = super::current_base(&app, session, repo, base).await?;
+        let base = super::current_base(app.forge(), session, repo, base).await?;
         let mut heads: Vec<String> = Vec::new();
         for requested in requested {
             let head = head_branch(session, repo, requested["head"].as_str())?.to_owned();
@@ -452,7 +537,7 @@ impl Stack {
 
 /// The files a change from `base` to the commit `head_sha` touches, from the same diff its fingerprint is taken from.
 async fn touched(
-    app: &GitHubApp,
+    app: &Acting,
     repo: &str,
     base: &Value,
     head_sha: &Value,
@@ -532,7 +617,7 @@ impl Unpinned {
 /// comparison per branch, or why they can't be pinned. Proposing, following a push and following a merged base all
 /// look through this, once per look.
 async fn pin_layers(
-    app: &GitHubApp,
+    app: &Acting,
     repo: &str,
     base: &str,
     heads: &[String],
@@ -540,7 +625,19 @@ async fn pin_layers(
     let mut onto = base;
     let mut layers = Vec::new();
     for head in heads {
-        let comparison = app.compare(repo, onto, head).await.map_err(err)?;
+        let comparison = match app {
+            Acting::GitHub(app) => app.compare(repo, onto, head).await.map_err(err)?,
+            Acting::Forgejo(_) => {
+                app.forge()
+                    .compare(repo, onto, head)
+                    .await?
+                    .ok_or_else(|| {
+                        Error::new(format!(
+                            "`{head}` or `{onto}` isn't on {repo}; push it first"
+                        ))
+                    })?
+            }
+        };
         if comparison.ahead_by == 0 {
             return Ok(Err(Unpinned::Empty {
                 head: head.clone(),
@@ -550,8 +647,11 @@ async fn pin_layers(
         layers.push(json!({"head": head, "head_sha": comparison.head_sha}));
         onto = head;
     }
-    if let Some(why) = unstacked(app, repo, &layers).await? {
-        return Ok(Err(Unpinned::Unstacked(why)));
+    if layers.len() > 1 {
+        let app = app.github(repo, "stacks of pull requests", STACK_INSTEAD)?;
+        if let Some(why) = unstacked(app, repo, &layers).await? {
+            return Ok(Err(Unpinned::Unstacked(why)));
+        }
     }
     Ok(Ok(layers
         .iter()
@@ -657,7 +757,7 @@ impl ProposalKind for Stack {
                           Push every branch first. Pushing more while it's pending moves it to the new commits; if it was reviewed, \
                           that holds it from the user until you call request_review: don't withdraw it for that. They come \
                           from your session branch, branches named after it or branches granted to you. A human reviews them together; \
-                          once approved, sloppod opens them and links them as a stack on GitHub. If `base` is \
+                          once approved, sloppod opens them and links them as a stack on GitHub (GitHub only: a Forgejo has no stacks). If `base` is \
                           another branch whose pull request merges meanwhile, the stack follows it by itself, and \
                           you're told: don't withdraw it for that. Returns the proposal's id; check it with \
                           get_proposal."
@@ -665,7 +765,7 @@ impl ProposalKind for Stack {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "repo": {"type": "string", "description": "Repository as owner/name; needed when the session can push to more than one"},
+                    "repo": {"type": "string", "description": "Repository as owner/name (host/owner/name off GitHub); needed when the session can push to more than one"},
                     "base": {"type": "string", "description": "Branch the bottom pull request merges into; defaults to the repository's default branch"},
                     "pull_requests": {
                         "type": "array",
@@ -735,7 +835,7 @@ impl ProposalKind for Stack {
 
     async fn detail(&self, session: &SessionContext, payload: &Value) -> Result<Value> {
         let repo = payload["repo"].as_str().unwrap_or_default();
-        let app = self.app(session, repo).await?;
+        let app = self.github(session, repo).await?;
         let mut layers = Vec::new();
         for layer in stack_layers(payload) {
             let comparison = app
@@ -762,7 +862,7 @@ impl ProposalKind for Stack {
         let (Some(base), Some(bottom)) = (payload["base"].as_str(), layers.first()) else {
             return Ok(None);
         };
-        let app = self.app(session, repo).await?;
+        let app = self.github(session, repo).await?;
         let Some(followed) = follow_base(
             &app,
             repo,
@@ -816,7 +916,8 @@ impl ProposalKind for Stack {
         else {
             return Ok(None);
         };
-        conflict_with_base(&*self.app(session, repo).await?, repo, base, head, head_sha).await
+        let app = Acting::GitHub(self.github(session, repo).await?);
+        conflict_with_base(&app, repo, base, head, head_sha).await
     }
 
     /// The whole stack's: from its base to its top layer.
@@ -829,7 +930,7 @@ impl ProposalKind for Stack {
         let top = stack_layers(payload)
             .last()
             .map_or(&Value::Null, |top| &top["head_sha"]);
-        let app = self.app(session, repo).await?;
+        let app = Acting::GitHub(self.github(session, repo).await?);
         touched(&app, repo, &payload["base"], top).await
     }
 
@@ -845,7 +946,7 @@ impl ProposalKind for Stack {
     ) -> Result<Value> {
         let started = self.pushes.mark().await.map_err(err)?;
         let repo = payload["repo"].as_str().unwrap_or_default();
-        let app = self.app(session, repo).await?;
+        let app = self.github(session, repo).await?;
         let layers = stack_layers(payload);
         // Nothing is opened unless every branch is still at the commit that was reviewed.
         for layer in layers {
@@ -1104,7 +1205,7 @@ async fn follow_base(
 
 /// What conflicts when `base` is merged into `head`, proposed at `head_sha` (#535).
 async fn conflict_with_base(
-    app: &GitHubApp,
+    app: &Acting,
     repo: &str,
     base: &str,
     head: &str,
@@ -1455,6 +1556,7 @@ mod tests {
             let api = format!("http://{}", listener.local_addr().unwrap());
             tokio::spawn(async move { axum::serve(listener, router).await });
             let app = GitHubApp::for_user_with_api(&api, "token".into(), "octo".into()).unwrap();
+            let app = Acting::GitHub(Arc::new(app));
             let pinned = pin_layers(&app, "o/r", "main", &["a".into(), "b".into()])
                 .await
                 .unwrap();

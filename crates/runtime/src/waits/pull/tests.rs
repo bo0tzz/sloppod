@@ -380,6 +380,9 @@ async fn a_delivery_reads_the_pull_requests_it_names_or_whose_head_it_is_on(db: 
     let delivery = |owners: &[&str], kind: &str, payload: Value| Delivery {
         owners: owners.iter().map(|o| (*o).to_owned()).collect(),
         kind: kind.into(),
+        repo: payload["repository"]["full_name"]
+            .as_str()
+            .map(str::to_owned),
         payload,
     };
     let ids = |waits: Vec<WaitRow>| waits.iter().map(|w| w.id).collect::<Vec<_>>();
@@ -487,4 +490,79 @@ async fn other_checks_passing_or_a_rerun_starts_passing_over(db: PgPool) {
             .unwrap()
             .is_some()
     );
+}
+
+#[test]
+fn a_forgejos_checks_come_out_as_githubs_do() {
+    let pull = |state| Pull {
+        number: 7,
+        url: "https://git.example.com/o/r/pulls/7".into(),
+        title: "t".into(),
+        body: String::new(),
+        state,
+        draft: false,
+        author: "a".into(),
+        base: "main".into(),
+        head: "feature".into(),
+        head_repo: Some("git.example.com/o/r".into()),
+        head_sha: A.to_uppercase(),
+    };
+    let check = |name: &str, state| forge::Check {
+        name: name.into(),
+        state,
+        url: Some(format!("https://git.example.com/o/r/actions/runs/{name}")),
+    };
+    let green = [
+        check("build", CheckState::Success),
+        check("test", CheckState::Success),
+    ];
+    let seen = observe_forgejo(&pull(PullState::Open), &green);
+    assert_eq!(seen.head, A);
+    assert_eq!(seen.url, "https://git.example.com/o/r/pulls/7");
+    assert_eq!(verdict(&seen, "done"), Some(Verdict::Passed));
+
+    let red_while_running = [
+        check("build", CheckState::Failure),
+        check("test", CheckState::Pending),
+    ];
+    let seen = observe_forgejo(&pull(PullState::Open), &red_while_running);
+    assert_eq!(seen.checks[0].outcome, "failure");
+    assert_eq!(verdict(&seen, "done"), None);
+    assert_eq!(verdict(&seen, "failed"), Some(Verdict::Failed));
+    assert_eq!(
+        verdict(&observe_forgejo(&pull(PullState::Open), &[]), "done"),
+        None
+    );
+    let merged = observe_forgejo(&pull(PullState::Merged), &red_while_running);
+    assert_eq!(verdict(&merged, "done"), Some(Verdict::Closed));
+    assert_eq!(merged.state, "MERGED");
+}
+
+#[test]
+fn a_forgejos_pull_requests_and_deliveries_are_read() {
+    let pull = parse(&json!({"repo": "git.example.com/o/r", "number": 7})).unwrap();
+    assert_eq!(pull.repo, "git.example.com/o/r");
+    for wrong in [
+        "github.com/o/r",
+        "git.example.com:3000/o/r",
+        "git.example.com/o/r/x",
+    ] {
+        assert!(
+            parse(&json!({"repo": wrong, "number": 7})).is_err(),
+            "{wrong}"
+        );
+    }
+    let pushed = json!({"action": "synchronized", "pull_request": {"number": 7}});
+    assert_eq!(touches("pull_request", &pushed), Some((vec![7], vec![])));
+    let run = json!({"action": "run_completed", "run": {"prettyref": "#7", "commit_sha": A.to_uppercase()}});
+    assert_eq!(
+        touches("workflow_run_failure", &run),
+        Some((vec![7], vec![A.to_owned()]))
+    );
+    let on_branch = json!({"run": {"prettyref": "main", "commit_sha": A}});
+    assert_eq!(
+        touches("workflow_job_success", &on_branch),
+        Some((vec![], vec![A.to_owned()]))
+    );
+    assert_eq!(touches("workflow_run_running", &run), None);
 }

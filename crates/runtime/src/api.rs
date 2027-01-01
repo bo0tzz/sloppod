@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use serde::Deserialize;
 use serde_json::json;
-use sloppod_contracts::{Grant, capability, find_repo};
+use sloppod_contracts::{Grant, capability};
 use sloppod_protocol::api::{
     Decision, NewCredential, NewSession, NewStandingApproval, PromptImage, ProposalStatus,
     ReviewPolicy, StartingGrant,
@@ -573,15 +573,26 @@ async fn add_repo(
         )
         .await;
     }
-    let accessible = accessible_repos(&state, &user).await?;
-    let repo = find_repo(&accessible, wanted)
-        .cloned()
-        .ok_or_else(|| bad_request(format!("{wanted} isn't accessible to your GitHub App")))?;
+    let access = crate::starting::access_by_default(&state, &user, wanted)
+        .await?
+        .map_err(bad_request)?;
+    // On a Forgejo, one of the user's bots; a session that can push there already keeps who it acts as.
+    if let Some(bot) = access.token {
+        let context = session.context();
+        if context.writable_repo_for(&access.repo).is_some() {
+            proposals::effective_branches(&context, &access.repo, body.branches.as_deref())
+                .map_err(|e| bad_request(e.0))?;
+            return Ok(Json(state.hub.session_api(&session).await));
+        }
+        return grant_acting_as(&state, id, &access.repo, &bot, body.branches.as_deref()).await;
+    }
+    let repo = access.repo;
     let branches = body.branches.as_deref();
     crate::github::names::writable_repo_params(&repo, id, branches).map_err(bad_request)?;
     let branches = proposals::effective_branches(&session.context(), &repo, branches)
         .map_err(|e| bad_request(e.0))?;
     if proposals::grant_repo(&state.db, &session.context(), &repo, branches).await? {
+        lifecycle::repo_granted(&state, id, &repo).await;
         state.hub.broadcast_session(id).await;
         state
             .hub
@@ -600,7 +611,7 @@ async fn add_repo(
     Ok(Json(state.hub.session_api(&session).await))
 }
 
-/// Has a session act on `repo` with one of the owner's GitHub tokens (ADR 29): write access to it if the session
+/// Has a session act on `repo` with one of the owner's GitHub or Forgejo tokens (ADR 29): write access to it if the session
 /// lacks it, and its grant switched to the token. Only the owner does this; the token has to reach the repository.
 async fn add_repo_as(
     state: &AppState,
@@ -610,20 +621,37 @@ async fn add_repo_as(
     credential: &str,
     branches: Option<&str>,
 ) -> ApiResult<Json<sloppod_protocol::api::Session>> {
-    crate::github::names::writable_repo_params(wanted, id, branches).map_err(bad_request)?;
     let (row, repo) = state
         .credentials
-        .github_user_reaching(user, credential, wanted)
+        .repository_token_reaching(user, credential, wanted)
         .await?
-        .ok_or_else(|| bad_request("that isn't one of your GitHub tokens"))?;
+        .ok_or_else(|| {
+            bad_request(format!(
+                "that isn't one of your {} tokens",
+                sloppod_contracts::forge::forge_of(wanted)
+            ))
+        })?;
     let repo =
         repo.ok_or_else(|| bad_request(format!("the token {} doesn't reach {wanted}", row.name)))?;
+    grant_acting_as(state, id, &repo, &row, branches).await
+}
+
+/// Has a session act on `repo` with `token`, checked to reach it, and tells its agent.
+async fn grant_acting_as(
+    state: &AppState,
+    id: Uuid,
+    repo: &str,
+    token: &crate::credentials::CredentialRow,
+    branches: Option<&str>,
+) -> ApiResult<Json<sloppod_protocol::api::Session>> {
+    crate::github::names::writable_repo_params(repo, id, branches).map_err(bad_request)?;
     let session = db::get_session(&state.db, id)
         .await?
         .ok_or_else(not_found)?;
-    let branches = proposals::effective_branches(&session.context(), &repo, branches)
+    let branches = proposals::effective_branches(&session.context(), repo, branches)
         .map_err(|e| bad_request(e.0))?;
-    proposals::grant_repo_as(&state.db, &session.context(), &repo, &row, branches).await?;
+    proposals::grant_repo_as(&state.db, &session.context(), repo, token, branches).await?;
+    lifecycle::repo_granted(state, id, repo).await;
     state.hub.broadcast_session(id).await;
     state
         .hub
@@ -631,7 +659,7 @@ async fn add_repo_as(
             id,
             format!(
                 "sloppod: the user gave this session write access to {repo}. {}",
-                proposals::repo_granted_as(&repo, &row, id, branches)
+                proposals::repo_granted_as(repo, token, id, branches)
             ),
         )
         .await;
@@ -1092,19 +1120,29 @@ async fn create_session(
         None => {
             let repo = match &new.repo {
                 Some(None) => None,
-                Some(Some(wanted)) => {
-                    let repos = accessible_repos(&state, &user).await?;
-                    Some(find_repo(&repos, wanted.trim()).cloned().ok_or_else(|| {
-                        bad_request(format!("{wanted} isn't accessible to your GitHub App"))
-                    })?)
-                }
-                None => derive_repo(prompt, &accessible_repos(&state, &user).await?),
+                Some(Some(wanted)) => Some(
+                    crate::starting::access_by_default(&state, &user, wanted.trim())
+                        .await?
+                        .map_err(bad_request)?,
+                ),
+                None => match derive_repo(prompt, &accessible_repos(&state, &user).await?) {
+                    // The App reaches it: what was listed.
+                    Some(repo) if !sloppod_contracts::forge::is_hosted(&repo) => {
+                        Some(crate::starting::Access { repo, token: None })
+                    }
+                    Some(repo) => Some(
+                        crate::starting::access_by_default(&state, &user, &repo)
+                            .await?
+                            .map_err(bad_request)?,
+                    ),
+                    None => None,
+                },
             };
             let offered = crate::starting::offered(&state, &user).await?;
             let grants =
-                crate::starting::grants(&offered, new.capabilities.as_deref(), repo.as_deref(), id)
+                crate::starting::grants(&offered, new.capabilities.as_deref(), repo.as_ref(), id)
                     .map_err(bad_request)?;
-            (grants, repo, Vec::new())
+            (grants, repo.map(|access| access.repo), Vec::new())
         }
     };
     // Its agent's own model access, which isn't on by default for every agent (codex's).
@@ -1216,7 +1254,7 @@ async fn suggest_session(
                 .await?
                 .unwrap_or_default();
             let settings = crate::autopilot::settings(&state.db, &user, item.graph_id).await?;
-            let tokens = state.credentials.github_users(&user).await?;
+            let tokens = state.credentials.repository_tokens(&user).await?;
             Some(crate::starting::ForItem {
                 text: crate::starting::with_item(&item, &graph),
                 by_token: crate::starting::by_token(
@@ -2009,14 +2047,27 @@ async fn default_credential(
     Ok(Json(row.to_api()))
 }
 
-/// Reads again from GitHub what one of the user's GitHub tokens reaches, keeping the credential, so a repository it
-/// was given since can be granted with it.
+#[derive(Deserialize)]
+struct Refresh {
+    /// The repositories a Forgejo token is for, a list or one string, when they aren't the ones named before.
+    #[serde(default)]
+    repositories: Option<serde_json::Value>,
+}
+
+/// Reads again from its forge what one of the user's GitHub or Forgejo tokens reaches, keeping the credential, so a
+/// repository it was given since can be granted with it.
 async fn refresh_credential(
     State(state): State<AppState>,
     User(user): User,
     Path(id): Path<Uuid>,
+    body: Option<Json<Refresh>>,
 ) -> ApiResult<impl IntoResponse> {
-    match state.credentials.refresh_github_user(&user, id).await? {
+    let repositories = body.and_then(|Json(body)| body.repositories);
+    match state
+        .credentials
+        .refresh_repository_token(&user, id, repositories)
+        .await?
+    {
         Some(Ok(row)) => Ok(Json(row.to_api())),
         Some(Err(invalid)) => Err(bad_request(invalid.0)),
         None => Err(not_found()),
@@ -2058,6 +2109,9 @@ struct NewSecret {
     /// Replace a ChatGPT login with one for another account, which is otherwise refused.
     #[serde(default)]
     other_account: bool,
+    /// The repositories a Forgejo token is for, a list or one string, when they aren't the ones named before.
+    #[serde(default)]
+    repositories: Option<serde_json::Value>,
 }
 
 /// Gives one of the user's credentials a new secret in place, e.g. signing in again to an account its provider
@@ -2070,7 +2124,13 @@ async fn replace_secret(
 ) -> ApiResult<impl IntoResponse> {
     match state
         .credentials
-        .replace_secret(&user, id, &body.secret, body.other_account)
+        .replace_secret(
+            &user,
+            id,
+            &body.secret,
+            body.other_account,
+            body.repositories,
+        )
         .await?
     {
         Some(Ok(row)) => {

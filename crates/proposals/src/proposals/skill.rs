@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use sloppod_contracts::forge::is_hosted;
 use sloppod_contracts::{
     Error, Manifest, ProposalKind, Result, SessionContext, Skill, SkillFile, ToolSpec,
 };
@@ -39,11 +40,17 @@ impl ProposeSkill {
         path: &str,
         reference: &str,
     ) -> Result<(GitSource, Skill)> {
-        let github = self.credentials.github(owner).await.map_err(|e| {
-            tracing::info!(%owner, error = %e, "no GitHub client to fetch a proposed skill with");
-            Error::new("fetching a skill from GitHub needs the user's GitHub App, which they haven't set up")
-        })?;
-        skills::fetch(&github, repo, path, reference)
+        let source = if is_hosted(repo.trim()) {
+            skills::source(&self.credentials, owner, repo)
+                .await
+                .map_err(refused)?
+        } else {
+            skills::Source::GitHub(self.credentials.github(owner).await.map_err(|e| {
+                tracing::info!(%owner, error = %e, "no GitHub client to fetch a proposed skill with");
+                Error::new("fetching a skill from GitHub needs the user's GitHub App, which they haven't set up")
+            })?)
+        };
+        skills::fetch(&source, repo, path, reference)
             .await
             .map_err(refused)
     }

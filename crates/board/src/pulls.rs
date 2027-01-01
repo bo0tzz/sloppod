@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use sloppod_contracts::forge::{CheckState, Forge, PullState, PullStatus, ReviewState, is_hosted};
+use std::sync::Arc;
 use tracing::Instrument;
 use uuid::Uuid;
 
@@ -448,9 +450,8 @@ fn changes(repo: &str, number: u64, before: Option<&Seen>, now: &Seen) -> Vec<Ch
                 format!(" ({})", now.failing.join(", "))
             };
             changes.push(Change::act(format!(
-                "{pull}'s checks failed{which}; see them with `gh pr checks {number} --repo {repo}` and the logs \
-                 with `gh run view <run> --repo {repo} --log-failed`. If a failure isn't your change's (a flaky \
-                 check), re-run it with `gh run rerun <run> --repo {repo} --failed` rather than pushing."
+                "{pull}'s checks failed{which}; {}",
+                crate::ci::failed_checks(repo, number)
             )));
         } else if now.checks == "SUCCESS" && failed(&before.checks) {
             changes.push(Change::info(format!("{pull}'s checks pass again.")));
@@ -875,6 +876,113 @@ async fn save(
     Ok(rows)
 }
 
+/// What the forge a watched pull request is on says of it now, as GitHub answers [`STATUS`], with the forge to read
+/// more of it from.
+async fn read(
+    state: &AppState,
+    pull: &db::WatchedPull,
+    credential: Option<&str>,
+) -> anyhow::Result<(Arc<dyn Forge>, Value)> {
+    let number = pull.number as u64;
+    if is_hosted(&pull.repo) {
+        let forgejo = state
+            .credentials
+            .forgejo_for(&pull.owner, &pull.repo, credential)
+            .await?;
+        let (status, comments) = tokio::try_join!(
+            forgejo.pull_status(&pull.repo, number),
+            forgejo.comments(&pull.repo, number)
+        )?;
+        return Ok((forgejo, as_github_answers(&status, comments.len() as u64)));
+    }
+    let app = state.credentials.github_as(&pull.owner, credential).await?;
+    let (owner, name) = pull
+        .repo
+        .split_once('/')
+        .ok_or_else(|| anyhow::anyhow!("not a repository: {}", pull.repo))?;
+    let mut response = app
+        .graphql(
+            &pull.repo,
+            STATUS,
+            serde_json::json!({"owner": owner, "name": name, "number": pull.number}),
+        )
+        .await?;
+    // An answer without errors but without the pull request either isn't an observation: read as one, it would say it
+    // has no reviews or checks.
+    let found = response["data"]["repository"]["pullRequest"].take();
+    if !found.is_object() {
+        anyhow::bail!(
+            "GitHub's answer has no pull request: {}",
+            response["errors"]
+        );
+    }
+    Ok((app, found))
+}
+
+/// A pull request on a Forgejo as GitHub answers [`STATUS`] about one, so it's observed the same way: its state,
+/// whether it merges, its head's commit statuses (the newest of each, Forgejo's own CI's among them), and its reviews
+/// and comments, counted. A Forgejo says nothing of when it was last active or how it stands to merge, so it's never
+/// told stuck (#706).
+fn as_github_answers(status: &PullStatus, comments: u64) -> Value {
+    let pull = &status.pull;
+    let upper = |state: CheckState| match state {
+        CheckState::Success => "SUCCESS",
+        CheckState::Failure => "FAILURE",
+        CheckState::Pending => "PENDING",
+    };
+    let states: Vec<CheckState> = status.checks.iter().map(|check| check.state).collect();
+    let rollup = if states.is_empty() {
+        Value::Null
+    } else {
+        let overall = if states.contains(&CheckState::Failure) {
+            CheckState::Failure
+        } else if states.contains(&CheckState::Pending) {
+            CheckState::Pending
+        } else {
+            CheckState::Success
+        };
+        let nodes: Vec<Value> = status
+            .checks
+            .iter()
+            .map(|check| json!({"__typename": "StatusContext", "context": check.name, "state": upper(check.state)}))
+            .collect();
+        json!({"state": upper(overall), "contexts": {"totalCount": nodes.len(), "nodes": nodes}})
+    };
+    // Each reviewer's latest say.
+    let mut latest: HashMap<&str, ReviewState> = HashMap::new();
+    for review in &status.reviews {
+        if review.state != ReviewState::Commented {
+            latest.insert(&review.author, review.state);
+        }
+    }
+    let decision = if latest.values().any(|s| *s == ReviewState::ChangesRequested) {
+        "CHANGES_REQUESTED"
+    } else if latest.values().any(|s| *s == ReviewState::Approved) {
+        "APPROVED"
+    } else {
+        ""
+    };
+    json!({
+        "state": match pull.state {
+            PullState::Open => "OPEN",
+            PullState::Merged => "MERGED",
+            PullState::Closed => "CLOSED",
+        },
+        "mergeable": match status.mergeable {
+            Some(true) => "MERGEABLE",
+            Some(false) => "CONFLICTING",
+            None => "UNKNOWN",
+        },
+        "reviewDecision": decision,
+        "isDraft": pull.draft,
+        "headRefName": pull.head,
+        "baseRefName": pull.base,
+        "reviews": {"totalCount": status.reviews.len()},
+        "comments": {"totalCount": comments},
+        "commits": {"nodes": [{"commit": {"oid": pull.head_sha, "statusCheckRollup": rollup}}]},
+    })
+}
+
 async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::Result<()> {
     // A change a worker kept and didn't save past is told first, to the session it was for, before GitHub is read: it
     // needs nothing of GitHub, so a repository gone or out of reach doesn't hold it back (ADR 38).
@@ -901,34 +1009,12 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
             .map(str::to_owned)
     });
     sloppod_github::record_credential(credential.as_deref());
-    let app = state
-        .credentials
-        .github_as(&pull.owner, credential.as_deref())
-        .await?;
-    let (owner, name) = pull
-        .repo
-        .split_once('/')
-        .ok_or_else(|| anyhow::anyhow!("not a repository: {}", pull.repo))?;
-    let response = app
-        .graphql(
-            &pull.repo,
-            STATUS,
-            serde_json::json!({"owner": owner, "name": name, "number": pull.number}),
-        )
-        .await?;
+    let (forge, found) = read(state, pull, credential.as_deref()).await?;
+    let found = &found;
     let before: Option<Seen> = pull
         .observed
         .clone()
         .and_then(|seen| serde_json::from_value(seen).ok());
-    // An answer without errors but without the pull request either isn't an observation: read as one, it would say it
-    // has no reviews or checks.
-    let found = &response["data"]["repository"]["pullRequest"];
-    if !found.is_object() {
-        anyhow::bail!(
-            "GitHub's answer has no pull request: {}",
-            response["errors"]
-        );
-    }
     let mut now = observe(before.as_ref(), found);
     // Its post on the board, and the files its branch changes against its base when that's new (ADR 33).
     if let (Some(branch), Some(base)) =
@@ -943,7 +1029,7 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
             base,
             state: &now.state,
         };
-        if let Err(e) = crate::board::pull_seen(&state.db, &state.hub, &*app, &seen).await {
+        if let Err(e) = crate::board::pull_seen(&state.db, &state.hub, &*forge, &seen).await {
             tracing::warn!(repo = %pull.repo, number = pull.number, error = ?e, "posting a pull request on the board");
         }
         // A merge isn't saved, which would end the watch, until the sessions sharing its files are told; the next poll
@@ -958,7 +1044,7 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
                 claim,
                 fingerprint(&[&watch_key(pull), "merged"]),
             );
-            crate::board::merged(&state.db, &state.hub, &*app, &seen, &receipt)
+            crate::board::merged(&state.db, &state.hub, &*forge, &seen, &receipt)
                 .await
                 .context("telling the sessions sharing a merged pull request's files")?;
         }
@@ -1135,6 +1221,73 @@ mod tests {
         let mut running = pull.clone();
         running["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"] = json!("PENDING");
         assert_eq!(observe(Some(&now), &running).checks, "FAILURE");
+    }
+
+    #[test]
+    fn reads_what_a_forgejo_says_as_what_github_does() {
+        use sloppod_contracts::forge::{Check, Pull, Review};
+        let review = |author: &str, state| Review {
+            id: author.into(),
+            author: author.into(),
+            state,
+            body: String::new(),
+            url: String::new(),
+        };
+        let check = |name: &str, state| Check {
+            name: name.into(),
+            state,
+            url: None,
+        };
+        let mut status = PullStatus {
+            pull: Pull {
+                number: 7,
+                url: "https://git.example.com/o/r/pulls/7".into(),
+                title: "T".into(),
+                body: String::new(),
+                state: PullState::Open,
+                draft: false,
+                author: "octo".into(),
+                base: "main".into(),
+                head: "sloppod/s".into(),
+                head_repo: Some("git.example.com/o/r".into()),
+                head_sha: "abc".into(),
+            },
+            checks: vec![
+                check("ci/test", CheckState::Failure),
+                check("ci/lint", CheckState::Success),
+            ],
+            reviews: vec![
+                review("ada", ReviewState::ChangesRequested),
+                review("bo", ReviewState::Commented),
+            ],
+            mergeable: Some(false),
+        };
+        let now = observe(None, &as_github_answers(&status, 2));
+        assert_eq!(now.state, "OPEN");
+        assert_eq!(now.mergeable, "CONFLICTING");
+        assert_eq!(
+            (now.checks.as_str(), now.checked.as_str()),
+            ("FAILURE", "abc")
+        );
+        assert_eq!(now.failing, ["ci/test"]);
+        assert_eq!(now.feedback, 4);
+        assert_eq!(now.review, "CHANGES_REQUESTED");
+        assert!(now.has_checks && !now.partial);
+
+        // Pending checks keep what settled; merged, it ends.
+        status.checks[0].state = CheckState::Pending;
+        status.pull.state = PullState::Merged;
+        status.mergeable = None;
+        let later = observe(Some(&now), &as_github_answers(&status, 2));
+        assert_eq!(later.state, "MERGED");
+        assert_eq!(later.checks, "FAILURE");
+        assert_eq!(
+            later.mergeable, "CONFLICTING",
+            "unknown keeps what was known"
+        );
+        // Without checks there's nothing settled to say.
+        status.checks.clear();
+        assert_eq!(observe(None, &as_github_answers(&status, 0)).checks, "");
     }
 
     #[test]

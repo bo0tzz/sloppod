@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod blob;
+pub mod forge;
 pub mod github;
 pub mod sealer;
 
@@ -68,7 +69,19 @@ impl Grant {
     pub fn param(&self, name: &str) -> Option<&str> {
         self.params.get(name).and_then(Value::as_str)
     }
+
+    /// Whether it has the session act as a person (ADR 29): it names a credential, and not one the user said is a
+    /// bot's ([`BOT_ACCOUNT`], ADR 40). One that doesn't say whose account it is counts as a person's.
+    pub fn as_person(&self) -> bool {
+        self.param("credential").is_some() && self.param("account") != Some(BOT_ACCOUNT)
+    }
 }
+
+/// Whose account a `forgejo` token is of, as the user said when adding it, in its config and in the `account` of the
+/// repository grants that name it (ADR 40): a service's own, treated as the GitHub App is, or a person's, which has
+/// ADR 29's rules for people's tokens.
+pub const BOT_ACCOUNT: &str = "bot";
+pub const PERSONAL_ACCOUNT: &str = "personal";
 
 /// What a session is for: what its agent is told, and which tools and next steps it has.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,8 +200,8 @@ impl SessionContext {
         self.writable_repos().next()
     }
 
-    /// The credential the session acts with on `repo` (ADR 29): one of the owner's GitHub tokens, by id, or none for
-    /// the owner's GitHub App.
+    /// The credential the session acts with on `repo` (ADR 29): one of the owner's GitHub or Forgejo tokens, by id, or
+    /// none for the owner's GitHub App.
     pub fn repo_credential(&self, repo: &str) -> Option<&str> {
         self.repo_grant(repo)?.param("credential")
     }
@@ -219,10 +232,16 @@ impl SessionContext {
         self.repo_grant(repo).is_some() && !operation::ALL.iter().all(|o| self.repo_covers(repo, o))
     }
 
-    /// Whose GitHub token the session acts with on `repo`, by login; none for the GitHub App.
+    /// Whose token the session acts with on `repo`, by login, a person's or a bot's; none for the GitHub App.
     pub fn repo_acting_as(&self, repo: &str) -> Option<&str> {
         self.repo_credential(repo)?;
         self.repo_grant(repo)?.param("as")
+    }
+
+    /// Whether the session acts on `repo` as a person ([`Grant::as_person`]), rather than as the GitHub App or a bot:
+    /// what decides ADR 29's rules for people's tokens.
+    pub fn repo_as_person(&self, repo: &str) -> bool {
+        self.repo_grant(repo).is_some_and(Grant::as_person)
     }
 
     pub fn writable_repo_for(&self, repo: &str) -> Option<RepoGrant<'_>> {
@@ -289,15 +308,18 @@ pub fn same_repo(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-/// The URL a session clones `repo` from, on the git host `base` (`SLOPPOD_GIT_BASE`): GitHub's, or a fake one an
-/// end-to-end test's mock serves. Every clone URL a session is given is built here, so one place decides what a
-/// session's checkout comes from.
+/// The URL a session clones `repo` from: on its own forge when its name has a host (ADR 40), otherwise on the git host
+/// `base` (`SLOPPOD_GIT_BASE`), GitHub's or a fake one an end-to-end test's mock serves. Every clone URL a session is
+/// given is built here, so one place decides what a session's checkout comes from.
 pub fn clone_url(base: &str, repo: &str) -> String {
-    format!("{}/{repo}.git", base.trim_end_matches('/'))
+    match forge::RepoName::parse(repo) {
+        Some(hosted) if hosted.host.is_some() => format!("{}.git", hosted.url()),
+        _ => format!("{}/{repo}.git", base.trim_end_matches('/')),
+    }
 }
 
 /// Whether `repo` is shaped like a GitHub repository, `owner/name`, in the characters GitHub allows: safe to put in a
-/// URL or a path as it is.
+/// URL or a path as it is. A repository on another forge isn't one: [`forge::RepoName`] reads both.
 pub fn is_repo_name(repo: &str) -> bool {
     let Some((owner, name)) = repo.split_once('/') else {
         return false;
@@ -587,6 +609,11 @@ pub trait RequestPolicy: Send + Sync {
     fn manifest(&self) -> Manifest;
     /// Hosts this policy decides for. Traffic to them is redirected to the listener.
     fn hosts(&self) -> Vec<String>;
+    /// The hosts it decides for in one session, lowercase: [`RequestPolicy::hosts`] unless the session's own grants
+    /// name them (ADR 40). They have to come from the session alone, since its egress and the authorizer each ask.
+    fn session_hosts(&self, _session: &SessionContext) -> Vec<String> {
+        self.hosts()
+    }
     async fn decide(&self, session: &SessionContext, request: &HttpRequest) -> Result<Decision>;
 }
 
@@ -1281,7 +1308,9 @@ pub trait ProposalKind: Send + Sync {
     /// repository as `owner/name`, or none.
     fn standing_target(&self, target: Option<&str>) -> Result<()> {
         match target {
-            Some(target) if target.split('/').count() != 2 => {
+            Some(target)
+                if target.split('/').count() != 2 && forge::RepoName::parse(target).is_none() =>
+            {
                 Err(Error::new("give the target repository as owner/name"))
             }
             _ => Ok(()),
@@ -1411,6 +1440,10 @@ mod repo_tests {
             clone_url("http://mock-git:8000/", "o/r"),
             "http://mock-git:8000/o/r.git"
         );
+        assert_eq!(
+            clone_url("https://github.com", "git.example.com/o/r"),
+            "https://git.example.com/o/r.git"
+        );
     }
 
     #[test]
@@ -1433,6 +1466,35 @@ mod repo_tests {
         assert_eq!(session.repo_credential("O/Mine"), Some("c1"));
         assert_eq!(session.repo_credential("o/app"), None);
         assert_eq!(session.repo_credential("o/other"), None);
+    }
+
+    #[test]
+    fn only_a_grant_that_says_its_credential_is_a_bots_isnt_a_persons() {
+        let acting = |fields: Value| {
+            let mut params = serde_json::json!({"repo": "git.example.com/o/r", "access": "rw"});
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let session = SessionContext {
+                session_id: "s".into(),
+                owner: "o".into(),
+                role: SessionRole::default(),
+                grants: vec![Grant::new(capability::REPO, params)],
+            };
+            session.repo_as_person("git.example.com/O/R")
+        };
+        assert!(acting(serde_json::json!({"credential": "c"})));
+        assert!(acting(
+            serde_json::json!({"credential": "c", "account": "personal"})
+        ));
+        assert!(acting(
+            serde_json::json!({"credential": "c", "account": "Bot"})
+        ));
+        assert!(!acting(
+            serde_json::json!({"credential": "c", "account": "bot"})
+        ));
+        assert!(!acting(serde_json::json!({})), "the GitHub App");
     }
 
     #[test]

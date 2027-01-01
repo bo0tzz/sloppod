@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
+use sloppod_contracts::forge::PullChange;
 use sloppod_contracts::{
     Error, Manifest, ProposalKind, RepoGrant, Result, SessionContext, ToolSpec,
 };
@@ -104,7 +105,7 @@ impl ProposalKind for PullRequestUpdates {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "repo": {"type": "string", "description": "Repository as owner/name; needed when the session can push to more than one"},
+                    "repo": {"type": "string", "description": "Repository as owner/name (host/owner/name off GitHub); needed when the session can push to more than one"},
                     "updates": {
                         "type": "array",
                         "maxItems": MAX_UPDATES,
@@ -154,7 +155,7 @@ impl ProposalKind for PullRequestUpdates {
         if numbers.is_empty() {
             return Ok(json!({}));
         }
-        let app = super::github_for(&self.credentials, session, repo).await?;
+        let app = super::acting_for(&self.credentials, session, repo).await?;
         let mut current = Vec::new();
         for number in numbers {
             // Looked up as a pull request, so a number that is only an issue is refused here, not just on approval.
@@ -203,7 +204,7 @@ impl PullRequestUpdates {
     ) -> Result<Value> {
         let repo = payload["repo"].as_str().unwrap_or_default();
         let list = update_list(&payload["updates"])?;
-        let app = super::github_for(&self.credentials, session, repo).await?;
+        let app = super::acting_for(&self.credentials, session, repo).await?;
         updates::execute_all(&list, "pull requests", describe, |item, number, update| {
             let (app, repo) = (app.clone(), repo.to_owned());
             let marker = super::marker(proposal, item);
@@ -219,7 +220,7 @@ impl PullRequestUpdates {
 /// remaining fields. Carrying out an approved proposal again (after an uncertain attempt) repeats only what's harmless
 /// to repeat: a pull request that's no longer a draft isn't marked again.
 async fn apply(
-    app: &crate::github::GitHubApp,
+    app: &super::Acting,
     repo: &str,
     number: u64,
     update: &Value,
@@ -228,28 +229,20 @@ async fn apply(
 ) -> anyhow::Result<()> {
     let pull = app.pull(repo, number).await?;
     updates::comment_and_label(app, repo, number, update, marker, attempt).await?;
-    if update.get("reopen").is_some() {
-        app.update_issue(repo, number, &json!({"state": "open"}))
-            .await?;
-    }
-    if update.get("ready").is_some() && pull["draft"] == true {
-        app.mark_ready(repo, pull["node_id"].as_str().unwrap_or_default())
-            .await?;
-    }
-    let mut patch = Map::new();
-    for field in ["title", "body"] {
-        if let Some(text) = update.get(field) {
-            patch.insert(field.into(), text.clone());
-        }
-    }
-    if update.get("close").is_some() {
-        patch.insert("state".into(), json!("closed"));
-    }
-    if !patch.is_empty() {
-        app.update_issue(repo, number, &Value::Object(patch))
-            .await?;
-    }
-    Ok(())
+    let text = |field: &str| update[field].as_str().map(str::to_owned);
+    let change = PullChange {
+        title: text("title"),
+        body: text("body"),
+        open: if update.get("reopen").is_some() {
+            Some(true)
+        } else if update.get("close").is_some() {
+            Some(false)
+        } else {
+            None
+        },
+        ready: update.get("ready").is_some(),
+    };
+    app.update_pull(repo, &pull, &change).await
 }
 
 #[cfg(test)]
@@ -263,7 +256,6 @@ mod tests {
     use axum::{Json, Router};
 
     use super::*;
-    use crate::github::GitHubApp;
 
     /// A fake GitHub: pull requests by number (a number that isn't one is only an issue), and every write made to it.
     #[derive(Default)]
@@ -353,7 +345,7 @@ mod tests {
     }
 
     /// A client for a fake where #5 is a draft pull request and #6 a closed one, and #9 is only an issue.
-    async fn github() -> (Arc<Fake>, GitHubApp) {
+    async fn github() -> (Arc<Fake>, crate::proposals::Acting) {
         let fake = Arc::new(Fake::default());
         for (number, state) in [(5, "open"), (6, "closed")] {
             fake.pulls.lock().unwrap().insert(
@@ -373,8 +365,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router).await });
-        let app = GitHubApp::for_user_with_api(&api, "token".into(), "octo".into()).unwrap();
-        (fake, app)
+        let app = crate::github::GitHubApp::for_user_with_api(&api, "token".into(), "octo".into())
+            .unwrap();
+        (fake, crate::proposals::Acting::GitHub(Arc::new(app)))
     }
 
     #[tokio::test]

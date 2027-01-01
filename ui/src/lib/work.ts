@@ -1,4 +1,5 @@
 import type { WorkCost, WorkCosts, WorkEvent, WorkItem, WorkLink, WorkState } from '#lib/api.ts';
+import { numberedUrl } from '#lib/forge.ts';
 import { clockTime } from '#lib/format.ts';
 
 /** Done or dropped: nothing more happens to it. */
@@ -18,11 +19,9 @@ export const linkKinds = [
   { value: 'proposal', label: 'Proposal' },
 ] as const;
 
-/** Where a link's target lives: on GitHub for issues and pull requests, its page for a session; none for a proposal. */
+/** Where a link's target lives: on its forge for an issue or pull request, its page for a session; none for a proposal. */
 export function linkHref(link: Pick<WorkLink, 'kind' | 'target'>): string | null {
-  const github = /^([^/#]+\/[^/#]+)#(\d+)$/.exec(link.target);
-  if (github && link.kind === 'issue') return `https://github.com/${github[1]}/issues/${github[2]}`;
-  if (github && link.kind === 'pull_request') return `https://github.com/${github[1]}/pull/${github[2]}`;
+  if (link.kind === 'issue' || link.kind === 'pull_request') return numberedUrl(link.target, link.kind);
   if (link.kind === 'session') return `/sessions/${encodeURIComponent(link.target)}`;
   return null;
 }

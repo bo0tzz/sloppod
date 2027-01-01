@@ -66,19 +66,22 @@ pub fn check_name(name: &str) -> TagResult<&str> {
     Ok(name)
 }
 
-/// Whether `rule` is a repository pattern: `owner/name` in the characters GitHub allows, where `*` stands for any run
-/// of characters, e.g. `immich-app/*`.
+/// Whether `rule` is a repository pattern: `owner/name` in the characters GitHub allows, or `host/owner/name` in those
+/// other forges do (ADR 40), where `*` stands for any run of characters, e.g. `immich-app/*`.
 fn is_rule(rule: &str) -> bool {
-    let Some((owner, name)) = rule.split_once('/') else {
-        return false;
+    let part = |p: &str, longest: usize, allowed: fn(char) -> bool| {
+        (1..=longest).contains(&p.len()) && p.chars().all(|c| c == '*' || allowed(c))
     };
-    let part = |p: &str, allowed: fn(char) -> bool| {
-        (1..=100).contains(&p.len()) && p.chars().all(|c| c == '*' || allowed(c))
-    };
-    part(owner, |c| c.is_ascii_alphanumeric() || c == '-')
-        && part(name, |c| {
-            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
-        })
+    let in_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let in_owner = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    let in_host = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '.');
+    match rule.split('/').collect::<Vec<_>>().as_slice() {
+        [owner, name] => part(owner, 100, in_owner) && part(name, 100, in_name),
+        [host, owner, name] => {
+            part(host, 253, in_host) && part(owner, 100, in_name) && part(name, 100, in_name)
+        }
+        _ => false,
+    }
 }
 
 /// Rules as they're stored: trimmed, lowercase (repository names are case-insensitive), each once.

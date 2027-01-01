@@ -3,7 +3,8 @@
   import Dialog from './Dialog.svelte';
   import RepoPicker from './RepoPicker.svelte';
   import type { TokenChoice } from './StartingCard.svelte';
-  import { offeredRepositories, reachedAs, refreshedToken, tokenChoice, withToken } from '#lib/repos.ts';
+  import { refreshedToken } from '#lib/repo-tokens.ts';
+  import { attribution, namePlaceholder, offeredRepositories, reachedAs, throughApp, tokenChoices, withToken } from '#lib/repos.ts';
   import { mdiSourceRepository } from '@mdi/js';
   import { onMount } from 'svelte';
   import { api, type Session } from '#lib/api.ts';
@@ -56,11 +57,11 @@
     api
       .listCredentials()
       .then((credentials) => {
-        tokens = credentials.filter((credential) => credential.kind === 'github-user').map(tokenChoice);
+        tokens = tokenChoices(credentials);
       })
       .catch(() => {});
     try {
-      repos = await api.listRepos();
+      repos = throughApp(await api.listRepos());
     } catch (e) {
       repos = [];
       error = e instanceof Error ? e.message : String(e);
@@ -114,7 +115,7 @@
             }} />
         </Field>
         {#if token}
-          <Text color="muted" size="small">What the session pushes there is attributed to that person.</Text>
+          <Text color="muted" size="small">{attribution(token)}</Text>
         {/if}
       {/if}
       {#if repos === null}
@@ -122,16 +123,16 @@
       {:else if available.length === 0 && !error && !unlisted}
         <Text size="small">
           No more repositories available.
-          <a href="/settings" class="text-primary underline">Check your {token ? 'GitHub account' : 'GitHub App'} in settings</a>.
+          <a href="/settings" class="text-primary underline">Check your {token?.host ? 'Forgejo account' : token ? 'GitHub account' : 'GitHub App'} in settings</a>.
         </Text>
       {:else if available.length > 0}
         <RepoPicker label="Repository" options={available} bind:value={repo} />
       {/if}
       {#if unlisted}
         <Field label={available.length > 0 ? 'Or another repository' : 'Repository'}>
-          <Input bind:value={typed} placeholder="owner/name" autocomplete="off" data-testid="unlisted-repo" />
+          <Input bind:value={typed} placeholder={token ? namePlaceholder(token) : undefined} autocomplete="off" data-testid="unlisted-repo" />
         </Field>
-        <Text color="muted" size="small">This token reaches more repositories than are listed. GitHub decides whether it reaches this one.</Text>
+        <Text color="muted" size="small">This token reaches more repositories than are listed. {token?.host ?? 'GitHub'} decides whether it reaches this one.</Text>
       {/if}
       {#if error}
         <Alert color="danger" size="small">{error}</Alert>

@@ -3,7 +3,9 @@
 //! the first that fails (`checks: failed`), and its notice carries the head commit and each check's outcome. A check
 //! suite is per workflow, so "all checks done" is no one webhook event: the runtime reads the pull request's checks
 //! again at each delivery about its checks or its head, and every [`EVERY`] besides, since webhooks get missed. It reads
-//! the head commit afresh each time, so a push that moves the head has the wait follow the new one.
+//! the head commit afresh each time, so a push that moves the head has the wait follow the new one. On a Forgejo
+//! (ADR 40), the checks are the head's commit statuses, which its own CI sets too, and its runs finishing are what
+//! deliveries say of them.
 //!
 //! GitHub publishes each workflow's checks as that workflow starts, so a read can see every check passed while another
 //! workflow's are yet to appear: all passing fires the wait only once they still do [`SETTLE`] later. Reads are
@@ -15,6 +17,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use serde_json::{Value, json};
+use sloppod_contracts::forge::{self, CheckState, Pull, PullState, RepoName, is_hosted};
 use sloppod_contracts::same_repo;
 use sloppod_db::waits::{self, WaitRow};
 use sloppod_protocol::api::WaitPull;
@@ -173,13 +176,49 @@ pub fn verdict(seen: &Seen, checks: &str) -> Option<Verdict> {
     })
 }
 
+/// What a Forgejo says of a pull request and its head's checks (ADR 40), as [`observe`] says of GitHub's answer. A
+/// commit status has no id of its own there, so one run again and coming out the same isn't told apart.
+pub fn observe_forgejo(pull: &Pull, checks: &[forge::Check]) -> Seen {
+    let checks = checks
+        .iter()
+        .map(|check| {
+            let outcome = match check.state {
+                CheckState::Pending => "pending",
+                CheckState::Success => "success",
+                CheckState::Failure => "failure",
+            };
+            Check {
+                name: check.name.clone(),
+                id: format!("status:{}", check.url.as_deref().unwrap_or_default()),
+                outcome: outcome.to_owned(),
+                running: check.state == CheckState::Pending,
+                failed: check.state == CheckState::Failure,
+            }
+        })
+        .collect();
+    Seen {
+        state: match pull.state {
+            PullState::Open => "OPEN",
+            PullState::Merged => "MERGED",
+            PullState::Closed => "CLOSED",
+        }
+        .to_owned(),
+        url: pull.url.clone(),
+        head: pull.head_sha.to_ascii_lowercase(),
+        checks,
+        partial: false,
+    }
+}
+
 /// What `wait_for` is given as `pull`: `{repo, number, checks?}`.
 pub fn parse(given: &Value) -> Result<WaitPull, String> {
     let wrong =
         || "`pull` is {repo: \"owner/name\", number, checks?: \"done\" | \"failed\"}".to_owned();
     let repo = given["repo"].as_str().map(str::trim).ok_or_else(wrong)?;
-    if !sloppod_contracts::is_repo_name(repo) {
-        return Err(format!("{repo:?} isn't a repository's owner/name"));
+    if RepoName::parse(repo).is_none() {
+        return Err(format!(
+            "{repo:?} isn't a repository's owner/name, or host/owner/name on a Forgejo"
+        ));
     }
     let number = given["number"]
         .as_u64()
@@ -206,7 +245,7 @@ pub fn parse(given: &Value) -> Result<WaitPull, String> {
     })
 }
 
-/// The pull request's checks as GitHub has them now, read as whoever the session acts as on the repository (ADR 29),
+/// The pull request's checks as its forge has them now, read as whoever the session acts as on the repository (ADR 29),
 /// in a span naming the session and the credential, so the call is logged as theirs.
 async fn read(state: &AppState, session: &db::SessionRow, pull: &WaitPull) -> anyhow::Result<Seen> {
     let credential = session
@@ -226,6 +265,14 @@ async fn read_as(
     pull: &WaitPull,
     credential: Option<&str>,
 ) -> anyhow::Result<Seen> {
+    if is_hosted(&pull.repo) {
+        let forgejo = state
+            .credentials
+            .forgejo_for(&session.owner, &pull.repo, credential)
+            .await?;
+        let (found, checks) = forgejo.pull_checks(&pull.repo, pull.number).await?;
+        return Ok(observe_forgejo(&found, &checks));
+    }
     let app = state
         .credentials
         .github_as(&session.owner, credential)
@@ -559,7 +606,13 @@ pub async fn run(state: AppState) {
 pub fn touches(kind: &str, payload: &Value) -> Option<(Vec<u64>, Vec<String>)> {
     let action = payload["action"].as_str();
     let (object, numbers) = match kind {
-        "pull_request" if matches!(action, Some("synchronize" | "closed" | "reopened")) => {
+        // A Forgejo's push to a pull request is `synchronized`.
+        "pull_request"
+            if matches!(
+                action,
+                Some("synchronize" | "synchronized" | "closed" | "reopened")
+            ) =>
+        {
             return Some((
                 payload["pull_request"]["number"]
                     .as_u64()
@@ -572,6 +625,23 @@ pub fn touches(kind: &str, payload: &Value) -> Option<(Vec<u64>, Vec<String>)> {
             return Some((
                 Vec::new(),
                 payload["sha"]
+                    .as_str()
+                    .map(str::to_ascii_lowercase)
+                    .into_iter()
+                    .collect(),
+            ));
+        }
+        kind if crate::webhooks::run_finished(kind) => {
+            let run = &payload["run"];
+            // A run for a pull request is on its head, named by its number.
+            return Some((
+                run["prettyref"]
+                    .as_str()
+                    .and_then(|r| r.strip_prefix('#'))
+                    .and_then(|n| n.parse().ok())
+                    .into_iter()
+                    .collect(),
+                run["commit_sha"]
                     .as_str()
                     .map(str::to_ascii_lowercase)
                     .into_iter()
@@ -599,7 +669,7 @@ pub fn touches(kind: &str, payload: &Value) -> Option<(Vec<u64>, Vec<String>)> {
 }
 
 /// Reads again the pull requests of the waits a delivery may fire: on its repository, of sessions owned by whoever's
-/// GitHub App signed it, named by it or on the commit it's about.
+/// GitHub App or Forgejo signed it, named by it or on the commit it's about.
 pub async fn delivered(state: &AppState, delivery: &Delivery) {
     for wait in touched(&state.db, delivery).await {
         reread(state, &wait).await;
@@ -610,7 +680,7 @@ async fn touched(db: &PgPool, delivery: &Delivery) -> Vec<WaitRow> {
     let Some((numbers, shas)) = touches(&delivery.kind, &delivery.payload) else {
         return Vec::new();
     };
-    let Some(repo) = delivery.payload["repository"]["full_name"].as_str() else {
+    let Some(repo) = delivery.repo.as_deref() else {
         return Vec::new();
     };
     let waits = match waits::on_pulls(db, &delivery.owners, repo).await {

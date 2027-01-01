@@ -16,6 +16,7 @@ use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use sloppod_contracts::forge::{RepoName, is_hosted};
 use sloppod_contracts::{SessionRole, same_repo};
 use sloppod_db::claims;
 use sloppod_db::notices::Receipt;
@@ -94,12 +95,12 @@ pub fn tools(role: &SessionRole) -> Vec<Value> {
                     "events": {
                         "type": "array",
                         "maxItems": EVENTS_LIMIT,
-                        "description": "GitHub webhook events that also end the wait, the first one to arrive",
+                        "description": "GitHub or Forgejo webhook events that also end the wait, the first one to arrive",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "event": {"type": "string", "description": "The webhook event's name, e.g. pull_request, workflow_run, issue_comment, issues, release"},
-                                "repo": {"type": "string", "description": "owner/name"},
+                                "repo": {"type": "string", "description": "owner/name, or host/owner/name on a Forgejo"},
                                 "filter": {"type": "string", "description": "A CEL expression on `payload` (and `event`) that has to be true"},
                             },
                             "required": ["event", "repo"],
@@ -127,7 +128,7 @@ pub fn tools(role: &SessionRole) -> Vec<Value> {
                         "type": "object",
                         "description": "A pull request whose checks also end the wait",
                         "properties": {
-                            "repo": {"type": "string", "description": "owner/name"},
+                            "repo": {"type": "string", "description": "owner/name, or host/owner/name on a Forgejo"},
                             "number": {"type": "integer"},
                             "checks": {"type": "string", "enum": ["done", "failed"]},
                         },
@@ -414,8 +415,9 @@ async fn has_commit(
     }
 }
 
-/// Whether the session can listen for `events`: the owner's GitHub App has a webhook, subscribes to each event, and is
-/// installed on each repository, which the session holds a grant for.
+/// Whether the session can listen for `events`, on repositories it holds a grant for: on GitHub, the owner's GitHub App
+/// has a webhook, subscribes to each event, and is installed on each repository; on a Forgejo, one of the owner's
+/// Forgejos on its host has a webhook secret set, and the event is one a Forgejo sends.
 async fn check_events(
     state: &AppState,
     row: &db::SessionRow,
@@ -423,8 +425,11 @@ async fn check_events(
 ) -> Result<(), String> {
     let context = row.context();
     for event in events {
-        if !sloppod_contracts::is_repo_name(&event.repo) {
-            return Err(format!("{:?} isn't a repository's owner/name", event.repo));
+        if RepoName::parse(&event.repo).is_none() {
+            return Err(format!(
+                "{:?} isn't a repository's owner/name, or host/owner/name on a Forgejo",
+                event.repo
+            ));
         }
         if !context.repos().any(|r| same_repo(r, &event.repo)) {
             return Err(format!(
@@ -432,6 +437,12 @@ async fn check_events(
                 event.repo
             ));
         }
+    }
+    let (on_forgejo, events): (Vec<&WaitEvent>, Vec<&WaitEvent>) =
+        events.iter().partition(|e| is_hosted(&e.repo));
+    check_forgejo_events(state, row, &on_forgejo).await?;
+    if events.is_empty() {
+        return Ok(());
     }
     let app = state.credentials.github(&row.owner).await.map_err(|_| {
         "events come from the owner's GitHub App, and they have none; wait on a time instead"
@@ -471,6 +482,38 @@ async fn check_events(
                     event.repo
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the session can listen for `events` on Forgejos. Which events a repository's webhook sends, and whether it
+/// has one, only its administrators can read, so that isn't checked.
+async fn check_forgejo_events(
+    state: &AppState,
+    row: &db::SessionRow,
+    events: &[&WaitEvent],
+) -> Result<(), String> {
+    for event in events {
+        let host = RepoName::parse(&event.repo)
+            .and_then(|name| name.host)
+            .unwrap_or_default();
+        if !crate::webhooks::FORGEJO_EVENTS.contains(&event.event.as_str()) {
+            return Err(format!(
+                "a Forgejo sends no `{}` events; it sends: {}",
+                event.event,
+                crate::webhooks::FORGEJO_EVENTS.join(", ")
+            ));
+        }
+        if !state
+            .credentials
+            .has_forgejo_webhook(&row.owner, host)
+            .await
+            .map_err(failure_message)?
+        {
+            return Err(format!(
+                "the owner's Forgejo on {host} has no webhook secret set in sloppod, so its events don't reach it; wait on a time instead, and tell the user that setting a webhook up (docs/deploy.md) lets sessions wait on events"
+            ));
         }
     }
     Ok(())
@@ -742,10 +785,14 @@ fn object_url<'a>(kind: &str, payload: &'a Value) -> Option<&'a str> {
         "workflow_run",
         "check_run",
         "discussion",
+        // A Forgejo's CI.
+        "job",
+        "run",
     ]
     .iter()
     .find_map(|key| payload[*key]["html_url"].as_str())
     .or_else(|| payload["repository"]["html_url"].as_str())
+    .or_else(|| payload["run"]["repository"]["html_url"].as_str())
 }
 
 /// A delivery's payload, without what's in every one and says little (API URLs, node ids, the repository's and
@@ -753,8 +800,11 @@ fn object_url<'a>(kind: &str, payload: &'a Value) -> Option<&'a str> {
 fn trimmed(payload: &Value) -> String {
     fn trim(value: &Value) -> Value {
         match value {
-            // An account: its login says who.
-            Value::Object(o) if o.contains_key("login") && o.contains_key("node_id") => {
+            // An account, GitHub's or a Forgejo's: its login says who.
+            Value::Object(o)
+                if o.contains_key("login")
+                    && (o.contains_key("node_id") || o.contains_key("avatar_url")) =>
+            {
                 o["login"].clone()
             }
             Value::Object(o) => Value::Object(
@@ -983,7 +1033,7 @@ pub async fn delivered(state: &AppState, delivery: &Delivery, ending: Option<End
 /// GitHub App signed it, listening for its event on its repository with a filter that holds of it, whose session still
 /// holds a grant for the repository.
 async fn end_delivered(db: &PgPool, delivery: &Delivery) -> Vec<WaitRow> {
-    let Some(repo) = delivery.payload["repository"]["full_name"].as_str() else {
+    let Some(repo) = delivery.repo.as_deref() else {
         return Vec::new();
     };
     let listening = match waits::listening(db, &delivery.owners, &delivery.kind, repo).await {

@@ -6,6 +6,7 @@
   import ModelField from './ModelField.svelte';
   import { api, type Preset, type PresetChange, type StartingGrant } from '#lib/api.ts';
   import { parseTags } from '#lib/presets.ts';
+  import { tokenChoices } from '#lib/repos.ts';
 
   /** Saves a preset: a new one, or `preset` again. Its grants are given as they stand (the new-session page's, or the
    * preset's own) and listed first, since a session started from it gets them all. */
@@ -44,12 +45,7 @@
   onMount(() => {
     api.getSettings().then((settings) => (models = settings.models), () => {});
     api.listCredentials().then(
-      (list) =>
-        (tokens = Object.fromEntries(
-          list
-            .filter((credential) => credential.kind === 'github-user')
-            .map((credential) => [credential.id, `${String(credential.config.login ?? '')} (${credential.name})`]),
-        )),
+      (list) => (tokens = Object.fromEntries(tokenChoices(list).map((token) => [token.id, token.label]))),
       () => {},
     );
     api.listWorkGraphs().then((list) => (graphs = Object.fromEntries(list.map((graph) => [graph.id, graph.name]))), () => {});

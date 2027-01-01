@@ -4,6 +4,7 @@
 //! built-in that's an MCP server is served like one of those.
 
 use serde_json::Value;
+use sloppod_contracts::forge::forge_of;
 use sloppod_contracts::{Grant, NAMED_BRANCHES, READ_WRITE, SessionContext, capability, operation};
 
 use crate::credential_kinds::{CHATGPT, CLAUDE, ENDPOINT};
@@ -365,12 +366,16 @@ pub fn describe(grant: &Grant) -> String {
                 .get("operations")
                 .and_then(Value::as_array)
                 .is_some_and(|ops| !ops.iter().any(|o| o == operation::PROPOSE));
+            let forge = forge_of(repo);
             match grant.param("as") {
+                Some(login) if !grant.as_person() => {
+                    format!("{access}, as {login} (a bot's {forge} token).")
+                }
                 Some(login) if limited => format!(
-                    "{access}, as {login} (the user's own GitHub token, inherited from the parent session for reading \
+                    "{access}, as {login} (the user's own {forge} token, inherited from the parent session for reading \
                      and pushing only: proposals there are the parent's)."
                 ),
-                Some(login) => format!("{access}, as {login} (the user's own GitHub token)."),
+                Some(login) => format!("{access}, as {login} (the user's own {forge} token)."),
                 None => format!("{access}."),
             }
         }

@@ -31,6 +31,7 @@ Concepts:
 - [37. A work item's cost is estimated from similar finished work, by the graph and by a model](docs/adr/0037-cost-estimates.md)
 - [6. The runtime is self-referential](docs/adr/0006-self-reference.md)
 - [7. Extension points have plugin-shaped boundaries](docs/adr/0007-extension-points.md)
+- [40. Repositories can be on any forge, and their names say which](docs/adr/0040-forges.md)
 - [23. Users and ownership](docs/adr/0023-users-and-ownership.md)
 - [28. Sessions act as their owner only through grants the owner controls](docs/adr/0028-acting-as-the-owner.md)
 - [29. Every grant names the credential it acts with](docs/adr/0029-grants-name-their-credential.md)

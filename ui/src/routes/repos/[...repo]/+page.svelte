@@ -7,8 +7,9 @@
   import { absoluteTime, timeAgo } from '#lib/format.ts';
   import { boardHref } from '#lib/repos.ts';
 
-  /** A repository's board (ADR 33): what the user's sessions are doing there, as the runtime writes it. */
-  const repo = $derived(`${page.params.owner}/${page.params.name}`);
+  /** A repository's board (ADR 33): what the user's sessions are doing there, as the runtime writes it. The path is its
+   * name, `owner/name` or, off GitHub, `host/owner/name` (ADR 40). */
+  const repo = $derived(page.params.repo ?? '');
   let board = $state<Board | null>(null);
   let others = $state<{ repo: string; sessions: number }[]>([]);
   let error = $state<string | null>(null);

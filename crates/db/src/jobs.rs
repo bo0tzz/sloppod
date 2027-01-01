@@ -26,7 +26,7 @@ pub enum Job {
     ShownCopies,
     /// Moving transcript files' tails onto the blob store (`transcripts::sweep`).
     Transcripts,
-    /// Reading the owners' GitHub tokens' reach again (`Credentials::refresh_github_users`).
+    /// Reading the owners' GitHub and Forgejo tokens' reach again (`Credentials::refresh_repository_tokens`).
     GithubTokens,
     /// Following the issues and pull requests work items link to, and sweeping for issues no item links
     /// (`work::poll`): GitHub reads that every replica would make alike.

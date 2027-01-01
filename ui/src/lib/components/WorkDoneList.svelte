@@ -3,6 +3,7 @@
   import { mdiOpenInNew, mdiSourceBranch, mdiSourcePull } from '@mdi/js';
   import type { WorkDone } from '#lib/api.ts';
   import { timeAgo } from '#lib/format.ts';
+  import RepoName from './RepoName.svelte';
 
   let { items }: { items: WorkDone[] } = $props();
 
@@ -24,7 +25,7 @@
           title={item.title ?? `${item.repo}#${item.number}`}
         >
           <Icon icon={item.kind === 'pull_request' ? mdiSourcePull : mdiSourceBranch} size="1.1em" class="text-muted shrink-0" aria-hidden />
-          <span class="text-muted shrink-0 font-mono text-xs">{item.repo}#{item.number}</span>
+          <RepoName repo={item.repo} suffix="#{item.number}" class="text-muted font-mono text-xs" />
           <Icon icon={mdiOpenInNew} size="0.9em" class="text-muted ms-auto shrink-0 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100" aria-hidden />
         </a>
         {#if item.title}

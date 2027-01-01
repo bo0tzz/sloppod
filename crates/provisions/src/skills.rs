@@ -1,10 +1,10 @@
 //! Skills an owner defines (#403, ADR 23), which every one of their work sessions gets, and their REST API
 //! (`docs/api.md`, "Skills"). A skill is in the open Agent Skills format: a directory named after it with a `SKILL.md`,
 //! whose frontmatter gives its name and description, and any files it refers to, validated by the spec's rules. It's
-//! written in Settings, or fetched from a directory of a GitHub repository at a pinned commit; moving it to another
-//! commit is the owner's explicit change, which they see as a diff first, since its scripts run in their pods. The
-//! runtime holds the files and the supervisor writes them where the session's agent loads skills (`skills_dir`), at
-//! every start: the pod never fetches them.
+//! written in Settings, or fetched from a directory of a repository, on GitHub or a Forgejo (ADR 40), at a pinned
+//! commit; moving it to another commit is the owner's explicit change, which they see as a diff first, since its
+//! scripts run in their pods. The runtime holds the files and the supervisor writes them where the session's agent
+//! loads skills (`skills_dir`), at every start: the pod never fetches them.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -18,7 +18,9 @@ use axum::{Json, Router};
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sloppod_contracts::{AgentAdapter, Skill, SkillFile, is_repo_name};
+use sloppod_contracts::forge::{RepoName, is_hosted};
+use sloppod_contracts::{AgentAdapter, Skill, SkillFile};
+use sloppod_forgejo::Forgejo;
 use sloppod_protocol::api::SessionKind;
 use sloppod_protocol::link::{is_skill_file_path, is_skill_name};
 use sqlx::PgPool;
@@ -26,6 +28,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::{ApiError, ApiResult, bad_request, not_found};
+use crate::credentials::{Credentials, FORGEJO, token_reaches};
 use crate::github::GitHubApp;
 use crate::placement::WORKDIR;
 use crate::users::User;
@@ -227,7 +230,8 @@ fn frontmatter(text: &str) -> SkillResult<BTreeMap<String, serde_norway::Value>>
     }
 }
 
-/// Where a skill comes from in a GitHub repository: a directory (`""` for its root) at a commit.
+/// Where a skill comes from in a repository: a directory (`""` for its root) at a commit. The repository is named whole:
+/// `owner/name` on GitHub, `host/owner/name` on a Forgejo.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitSource {
     pub repo: String,
@@ -245,29 +249,104 @@ fn source_path(path: &str) -> SkillResult<String> {
     Ok(path.to_owned())
 }
 
+/// What a skill is fetched from: the owner's GitHub App, or one of their tokens on the Forgejo the repository is on.
+pub enum Source {
+    GitHub(std::sync::Arc<GitHubApp>),
+    Forgejo(std::sync::Arc<Forgejo>),
+}
+
+impl Source {
+    async fn commit_of(&self, repo: &str, reference: &str) -> anyhow::Result<Option<String>> {
+        match self {
+            Source::GitHub(github) => github.commit_of(repo, reference).await,
+            Source::Forgejo(forgejo) => Ok(forgejo.commit_at(repo, reference).await?),
+        }
+    }
+
+    async fn tarball(&self, repo: &str, sha: &str) -> anyhow::Result<Vec<u8>> {
+        match self {
+            Source::GitHub(github) => github.tarball(repo, sha, MAX_ARCHIVE_BYTES).await,
+            Source::Forgejo(forgejo) => forgejo.tarball(repo, sha, MAX_ARCHIVE_BYTES).await,
+        }
+    }
+
+    fn unread_hint(&self) -> &'static str {
+        match self {
+            Source::GitHub(_) => "is the repository public, or the GitHub App on it?",
+            Source::Forgejo(_) => "can the Forgejo token in Settings read it?",
+        }
+    }
+}
+
+/// What fetches a skill from `repo` for `owner`: their GitHub App, or on a Forgejo, one of their tokens for its host,
+/// one that reaches the repository if they have one. A token is only used on its own host.
+pub async fn source(credentials: &Credentials, owner: &str, repo: &str) -> SkillResult<Source> {
+    let repo = repo.trim();
+    let Some(name) = RepoName::parse(repo) else {
+        return invalid(not_a_repository(repo));
+    };
+    let Some(host) = name.host else {
+        let github = credentials.github(owner).await.map_err(|e| {
+            tracing::info!(%owner, error = %e, "no GitHub client to fetch a skill with");
+            SkillError::Invalid(
+                "Fetching a skill from GitHub needs a GitHub App in Settings.".into(),
+            )
+        })?;
+        return Ok(Source::GitHub(github));
+    };
+    let tokens: Vec<_> = credentials
+        .repository_tokens(owner)
+        .await?
+        .into_iter()
+        .filter(|t| {
+            t.kind == FORGEJO
+                && t.config("host")
+                    .is_some_and(|h| h.eq_ignore_ascii_case(host))
+        })
+        .collect();
+    let Some(token) = tokens
+        .iter()
+        .find(|t| token_reaches(t, repo).is_some())
+        .or(tokens.first())
+    else {
+        return invalid(format!(
+            "Fetching a skill from {host} needs a Forgejo token for it in Settings."
+        ));
+    };
+    Ok(Source::Forgejo(credentials.forgejo_client(token).await?))
+}
+
+fn not_a_repository(repo: &str) -> String {
+    format!("`{repo}` isn't a repository: owner/name on GitHub, or host/owner/name on a Forgejo.")
+}
+
 /// Fetches the skill in `path` of `repo` at `reference` (a branch, tag or commit), with the commit it named.
 pub async fn fetch(
-    github: &GitHubApp,
+    source: &Source,
     repo: &str,
     path: &str,
     reference: &str,
 ) -> SkillResult<(GitSource, Skill)> {
     let repo = repo.trim();
-    if !is_repo_name(repo) {
-        return invalid(format!("`{repo}` isn't a GitHub repository, owner/name."));
+    let Some(name) = RepoName::parse(repo) else {
+        return invalid(not_a_repository(repo));
+    };
+    if is_hosted(repo) != matches!(source, Source::Forgejo(_)) {
+        return invalid(format!("{repo} isn't on the forge this fetches from."));
     }
     let path = source_path(path)?;
     let reference = match reference.trim() {
         "" => "HEAD",
         reference => reference,
     };
-    let Some(commit) = github.commit_of(repo, reference).await? else {
+    let Some(commit) = source.commit_of(repo, reference).await? else {
         return invalid(format!(
-            "sloppod finds no `{reference}` in {repo}: is the repository public, or the GitHub App on it?"
+            "sloppod finds no `{reference}` in {repo}: {}",
+            source.unread_hint()
         ));
     };
-    let archive = github
-        .tarball(repo, &commit, MAX_ARCHIVE_BYTES)
+    let archive = source
+        .tarball(repo, &commit)
         .await
         .with_context(|| format!("fetching {repo} at {commit}"))?;
     let inside = path.clone();
@@ -283,7 +362,10 @@ pub async fn fetch(
     }
     let dir = match path.rsplit_once('/') {
         Some((_, last)) => last,
-        None if path.is_empty() => repo.split_once('/').map_or(repo, |(_, name)| name),
+        None if path.is_empty() => name
+            .path
+            .split_once('/')
+            .map_or(name.path, |(_, name)| name),
         None => &path,
     };
     let skill = validate(files, Some(dir))?;
@@ -297,7 +379,7 @@ pub async fn fetch(
     ))
 }
 
-/// The regular files under `path` in a GitHub tarball (whose entries are all in one top directory), relative to it.
+/// The regular files under `path` in a forge's tarball (whose entries are all in one top directory), relative to it.
 fn extract(archive: &[u8], path: &str) -> SkillResult<Vec<SkillFile>> {
     let prefix = if path.is_empty() {
         String::new()
@@ -898,14 +980,6 @@ struct Fetched {
     changes: Option<Vec<Change>>,
 }
 
-/// The owner's GitHub client, which fetches skills from repositories.
-async fn github(state: &AppState, owner: &str) -> SkillResult<std::sync::Arc<GitHubApp>> {
-    state.credentials.github(owner).await.map_err(|e| {
-        tracing::info!(%owner, error = %e, "no GitHub client to fetch a skill with");
-        SkillError::Invalid("Fetching a skill from GitHub needs a GitHub App in Settings.".into())
-    })
-}
-
 pub fn is_commit(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -928,8 +1002,8 @@ async fn skill_from(
             if !is_commit(&git.commit) {
                 return invalid("A skill from a repository is pinned to a commit: its full SHA.");
             }
-            let github = github(state, owner).await?;
-            let (source, skill) = fetch(&github, &git.repo, &git.path, &git.commit).await?;
+            let from = source(&state.credentials, owner, &git.repo).await?;
+            let (source, skill) = fetch(&from, &git.repo, &git.path, &git.commit).await?;
             if !source.commit.eq_ignore_ascii_case(&git.commit) {
                 return invalid(format!("`{}` isn't a commit in {}.", git.commit, git.repo));
             }
@@ -1024,8 +1098,8 @@ async fn fetch_preview(
         Some(id) => Some(one(&state, &user, id).await?),
         None => None,
     };
-    let github = github(&state, &user).await?;
-    let (git, skill) = fetch(&github, &body.repo, &body.path, &body.reference).await?;
+    let from = source(&state.credentials, &user, &body.repo).await?;
+    let (git, skill) = fetch(&from, &body.repo, &body.path, &body.reference).await?;
     let skill_md = skill
         .files
         .iter()

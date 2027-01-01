@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
+mod forge;
 pub mod names;
+
+pub use sloppod_contracts::forge::Comparison;
 
 pub const API: &str = "https://api.github.com";
 
@@ -194,6 +197,79 @@ pub enum Held {
     Unsettled(String),
 }
 
+/// Sets a pull request to merge on any forge (`arm`), only while each of `branches` is at the commit given and no push
+/// was let through to it since `since`, and calls it off again (`disarm`) at any doubt once it's on. The push guard
+/// only calls off a merge that's already set, so a push it let through lately may still land on a head unchecked: one
+/// sent from a branch's given commit within the last few minutes keeps it off (one sent from another commit can't land
+/// while the branch is at the given one), and one let through or landed while it went on calls it off again. Neither
+/// forge merges commits before their required checks pass, so calling it off in time is enough.
+pub async fn hold_merge(
+    forge: &dyn sloppod_contracts::forge::Forge,
+    pushes: &dyn PushLog,
+    repo: &str,
+    branches: &[(&str, &str)],
+    since: DateTime<Utc>,
+    arm: impl Future<Output = anyhow::Result<AutoMerge>>,
+    disarm: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<Held> {
+    let names: Vec<&str> = branches.iter().map(|(branch, _)| *branch).collect();
+    // The authorizer sees a push start, not land, so a push it let through lately may still be on its way. Only one
+    // sent from the commit a branch is to be at can land on it there; any other fails git's check of the branch's
+    // old commit, as long as the branch is still at the commit given, which is checked next.
+    if let Some(branch) = pushes
+        .pushed_from(repo, branches, since, PUSH_SETTLE)
+        .await?
+    {
+        return Ok(Held::Unsettled(format!(
+            "a push to `{branch}` from the last few minutes may still be landing on its proposed commit"
+        )));
+    }
+    if let Some(branch) = moved_layer(forge, repo, branches).await? {
+        return Ok(Held::Unsettled(format!(
+            "`{branch}` moved since it was proposed"
+        )));
+    }
+    // A merge made now is pinned to `sha`, so nothing landed on it since: there is nothing to turn off.
+    if arm.await? == AutoMerge::Merged {
+        return Ok(Held::Merged);
+    }
+    let doubt = match moved_layer(forge, repo, branches).await {
+        Ok(Some(branch)) => Some(format!("`{branch}` moved while it was being set to merge")),
+        Ok(None) => match pushes
+            .pushed_since(repo, &names, since, Duration::ZERO)
+            .await
+        {
+            Ok(pushed) => pushed
+                .map(|branch| format!("`{branch}` was pushed to while it was being set to merge")),
+            Err(e) => Some(format!("its pushes couldn't be checked ({e})")),
+        },
+        Err(e) => Some(format!("its branches couldn't be checked ({e})")),
+    };
+    let Some(doubt) = doubt else {
+        return Ok(Held::Enabled);
+    };
+    match disarm.await {
+        Ok(()) => Ok(Held::Unsettled(doubt)),
+        Err(e) => {
+            bail!("{doubt}, and auto-merge couldn't be turned off again ({e}): turn it off by hand")
+        }
+    }
+}
+
+/// The first layer not at the commit it was proposed at.
+async fn moved_layer<'a>(
+    forge: &dyn sloppod_contracts::forge::Forge,
+    repo: &str,
+    layers: &[(&'a str, &str)],
+) -> anyhow::Result<Option<&'a str>> {
+    for (branch, sha) in layers {
+        if forge.branch_sha(repo, branch).await? != *sha {
+            return Ok(Some(branch));
+        }
+    }
+    Ok(None)
+}
+
 /// What [`GitHubApp::check_merging_stack`] found.
 #[derive(Debug, PartialEq, Eq)]
 pub enum StackWatch {
@@ -237,6 +313,15 @@ type CommitPair = (String, String, String);
 /// worked out once.
 static CONFLICTS: LazyLock<Mutex<HashMap<CommitPair, Vec<String>>>> =
     LazyLock::new(Default::default);
+
+/// Whether a file conflicts when it's merged three ways, as `git merge` would find it.
+pub fn changes_conflict(original: &[u8], mine: &[u8], other: &[u8]) -> bool {
+    // Content changed on one side only, say with the other changing its mode alone, takes that side.
+    let both = mine != original && other != original && mine != other;
+    // Binary, which git doesn't merge: changed both ways, it conflicts.
+    both && ([original, mine, other].iter().any(|b| b.contains(&0))
+        || diffy::merge_bytes(original, mine, other).is_err())
+}
 
 /// The files a comparison changes, by path; `None` when GitHub's listing may be cut short (it stops at 300).
 fn changed_files(comparison: &Value) -> Option<HashMap<String, Value>> {
@@ -419,14 +504,6 @@ fn installation_cached(entry: (Option<u64>, Instant), now: Instant) -> Option<Op
         NOT_INSTALLED_TTL
     };
     (now.duration_since(at) < ttl).then_some(id)
-}
-
-pub struct Comparison {
-    pub diff: String,
-    pub commits: Vec<(String, String)>,
-    pub ahead_by: u64,
-    /// The commit `head` resolved to.
-    pub head_sha: String,
 }
 
 /// The size of a commit's tree, as [`GitHubApp::tree_size`] counts it.
@@ -1556,11 +1633,7 @@ impl GitHubApp {
                     let blob = |f: &Value| f["sha"].as_str().unwrap_or_default().to_owned();
                     let mine = self.blob(repo, &blob(mine)).await?;
                     let other = self.blob(repo, &blob(other)).await?;
-                    // Content changed on one side only, say with the other changing its mode alone, takes that side.
-                    let both = mine != original && other != original && mine != other;
-                    // Binary, which git doesn't merge: changed both ways, it conflicts.
-                    both && ([&original, &mine, &other].iter().any(|b| b.contains(&0))
-                        || diffy::merge_bytes(&original, &mine, &other).is_err())
+                    changes_conflict(&original, &mine, &other)
                 }
             };
             if conflicting {
@@ -2087,77 +2160,21 @@ impl GitHubApp {
         since: DateTime<Utc>,
         target: MergeTarget,
     ) -> anyhow::Result<Held> {
-        let names: Vec<&str> = branches.iter().map(|(branch, _)| *branch).collect();
-        // The authorizer sees a push start, not land, so a push it let through lately may still be on its way. Only one
-        // sent from the commit a branch is to be at can land on it there; any other fails git's check of the branch's
-        // old commit, as long as the branch is still at the commit given, which is checked next.
-        if let Some(branch) = pushes
-            .pushed_from(repo, branches, since, PUSH_SETTLE)
-            .await?
-        {
-            return Ok(Held::Unsettled(format!(
-                "a push to `{branch}` from the last few minutes may still be landing on its proposed commit"
-            )));
-        }
-        if let Some(branch) = self.moved_layer(repo, branches).await? {
-            return Ok(Held::Unsettled(format!(
-                "`{branch}` moved since it was proposed"
-            )));
-        }
-        // A merge made now is pinned to `sha`, so nothing landed on it since: there is nothing to turn off.
-        let armed = match target {
-            MergeTarget::Pull { merge_if_clean } => {
-                self.enable_auto_merge(repo, node_id, sha, merge_if_clean)
-                    .await?
-            }
-            MergeTarget::Stack => {
-                self.enable_stack_auto_merge(repo, node_id, sha).await?;
-                AutoMerge::Set
-            }
-        };
-        if armed == AutoMerge::Merged {
-            return Ok(Held::Merged);
-        }
-        let doubt = match self.moved_layer(repo, branches).await {
-            Ok(Some(branch)) => Some(format!("`{branch}` moved while it was being set to merge")),
-            Ok(None) => match pushes
-                .pushed_since(repo, &names, since, Duration::ZERO)
-                .await
-            {
-                Ok(pushed) => pushed.map(|branch| {
-                    format!("`{branch}` was pushed to while it was being set to merge")
-                }),
-                Err(e) => Some(format!("its pushes couldn't be checked ({e})")),
-            },
-            Err(e) => Some(format!("its branches couldn't be checked ({e})")),
-        };
-        let Some(doubt) = doubt else {
-            return Ok(Held::Enabled);
-        };
         let stacked = matches!(target, MergeTarget::Stack);
-        match self
-            .disable_pull_auto_merge_in(repo, node_id, stacked)
-            .await
-        {
-            Ok(()) => Ok(Held::Unsettled(doubt)),
-            Err(e) => bail!(
-                "{doubt}, and auto-merge couldn't be turned off again ({e}): turn it off by hand"
-            ),
-        }
-    }
-
-    /// The first layer not at the commit it was proposed at.
-    async fn moved_layer<'a>(
-        &self,
-        repo: &str,
-        layers: &[(&'a str, &str)],
-    ) -> anyhow::Result<Option<&'a str>> {
-        for (branch, sha) in layers {
-            if self.branch_sha(repo, branch).await? != *sha {
-                return Ok(Some(branch));
+        let arm = async {
+            match target {
+                MergeTarget::Pull { merge_if_clean } => {
+                    self.enable_auto_merge(repo, node_id, sha, merge_if_clean)
+                        .await
+                }
+                MergeTarget::Stack => {
+                    self.enable_stack_auto_merge(repo, node_id, sha).await?;
+                    Ok(AutoMerge::Set)
+                }
             }
-        }
-        Ok(None)
+        };
+        let disarm = self.disable_pull_auto_merge_in(repo, node_id, stacked);
+        hold_merge(self, pushes, repo, branches, since, arm, disarm).await
     }
 
     /// Checks on a stack that's set to merge itself: `Done` once its top pull request is closed, merged or no longer

@@ -19,6 +19,7 @@
   import { sessionActions } from '#lib/session-actions.ts';
   import { tagFilter } from '#lib/tags.svelte.ts';
   import PhaseBadge from './PhaseBadge.svelte';
+  import RepoName from './RepoName.svelte';
   import TagFilter from './TagFilter.svelte';
 
   let {
@@ -194,7 +195,7 @@
       <div class="text-muted flex min-w-0 items-center gap-1.5 text-xs">
         {#if session.repo}
           <Icon icon={mdiSourceBranch} size="1.1em" class="shrink-0" aria-hidden />
-          <span class="truncate" title={session.branch ?? undefined}>{session.repo}</span>
+          <RepoName repo={session.repo} title={session.branch ?? undefined} />
           <span aria-hidden="true">·</span>
         {/if}
         <time class="shrink-0" datetime={session.active_at} title={absoluteTime(session.active_at)}>

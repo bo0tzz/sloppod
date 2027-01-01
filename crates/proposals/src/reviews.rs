@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use opentelemetry::KeyValue;
 use serde_json::{Value, json};
 use sloppod_contracts::capability;
-use sloppod_contracts::{Grant, READ_ONLY, ReviewSubject, SessionContext, operation};
+use sloppod_contracts::{BOT_ACCOUNT, Grant, READ_ONLY, ReviewSubject, SessionContext, operation};
 use sloppod_protocol::api::{Phase, ProposalStatus, ReviewPolicy, SessionKind};
 use uuid::Uuid;
 
@@ -2201,8 +2201,8 @@ pub fn end(state: &AppState, session: Uuid) {
 }
 
 /// A reviewer's grant of the repository under review: read only, at the commit to review. Where the author reads it
-/// with the user's token (ADR 29), as a sub-session's inherited grant of a repository the App isn't installed on, the
-/// reviewer reads it with that token too, and only reads.
+/// with a token (ADR 29), as a sub-session's inherited grant of a repository the App isn't installed on, or a bot's on a
+/// Forgejo, the reviewer reads it with that token too, and with a person's only reads.
 fn reviewer_repo(author: &SessionContext, subject: &ReviewSubject) -> Grant {
     let mut params = json!({
         "repo": subject.repo, "access": READ_ONLY, "branch": subject.head, "commit": subject.head_sha,
@@ -2210,7 +2210,11 @@ fn reviewer_repo(author: &SessionContext, subject: &ReviewSubject) -> Grant {
     if let Some(credential) = author.repo_credential(&subject.repo) {
         params["credential"] = json!(credential);
         params["as"] = json!(author.repo_acting_as(&subject.repo));
-        params["operations"] = json!([operation::READ]);
+        if author.repo_as_person(&subject.repo) {
+            params["operations"] = json!([operation::READ]);
+        } else {
+            params["account"] = json!(BOT_ACCOUNT);
+        }
     }
     Grant::new(capability::REPO, params)
 }
@@ -2396,6 +2400,13 @@ mod tests {
             grants: vec![reviewer],
             ..author
         };
+        let mut bots = context.clone();
+        bots.grants[0].params = json!({
+            "repo": "futo/kupra", "access": "rw", "branch": "b", "credential": "c1", "as": "helper", "account": "bot",
+        });
+        let reviewer = reviewer_repo(&bots, &subject);
+        assert_eq!(reviewer.param("account"), Some("bot"));
+        assert_eq!(reviewer.param("access"), Some("ro"));
         assert!(!context.repo_covers("futo/kupra", operation::PUSH));
         assert!(context.repo_covers("futo/kupra", operation::READ));
     }

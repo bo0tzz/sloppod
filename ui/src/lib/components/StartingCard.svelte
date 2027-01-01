@@ -3,9 +3,18 @@
   /** A repository the session starts with; `named`: it names its own branches there, each approved, and pushes no
    * `sloppod/*` branch (ADR 2, 2026-12-10). */
   export type RepoRow = { id: number; repo: string; credential: string | null; named?: boolean };
-  /** One of the user's GitHub tokens, with the repositories it reaches (`more`: it reaches others it doesn't list) and
-   * which of them it can push to (`writable`, absent on a credential added before the runtime kept it). */
-  export type TokenChoice = { id: string; label: string; repositories: string[]; writable?: string[]; more: boolean };
+  /** One of the user's tokens, with the repositories it reaches (`more`: it reaches others it doesn't list) and which of
+   * them it can push to (`writable`, absent on a credential added before the runtime kept it). A Forgejo's has the
+   * `host` it's for, the only one it's used on, and whose `account` it is; without them it's a person's on GitHub. */
+  export type TokenChoice = {
+    id: string;
+    label: string;
+    host?: string;
+    account?: 'bot' | 'personal';
+    repositories: string[];
+    writable?: string[];
+    more: boolean;
+  };
   /** One of the user's capabilities, or a server the cluster offers (`offered`, its reference), added as theirs once granted. */
   export type OwnCapability = { name: string; description: string; offered?: string };
   export type GraphChoice = { id: string; name: string };

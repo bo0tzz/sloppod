@@ -14,9 +14,13 @@ use sloppod_contracts::{
 };
 use uuid::Uuid;
 
+use sloppod_contracts::forge::{Forge, PullState, forge_of};
+use sloppod_forgejo::Forgejo;
+
+use super::acting::Acting;
 use super::{err, target_repo};
 use crate::credentials::Credentials;
-use crate::github::{GitHubApp, Held, MergeTarget, PushLog};
+use crate::github::{AutoMerge, Held, MergeTarget, PushLog, hold_merge};
 use crate::{AppState, db};
 
 pub const MERGE: &str = "github.pr.merge";
@@ -34,8 +38,8 @@ impl Merge {
         }
     }
 
-    async fn app(&self, session: &SessionContext, repo: &str) -> Result<Arc<GitHubApp>> {
-        super::github_for(&self.credentials, session, repo).await
+    async fn app(&self, session: &SessionContext, repo: &str) -> Result<Acting> {
+        super::acting_for(&self.credentials, session, repo).await
     }
 }
 
@@ -55,12 +59,13 @@ impl ProposalKind for Merge {
             description: "Propose setting an open pull request you didn't open (e.g. a dependency update you \
                           reviewed), in a repository this session can push to, to merge once its required checks \
                           pass, at the head commit you reviewed (`sha`). A human reviews its diff; if its head moves \
-                          first, the proposal moves with it and is looked at again."
+                          first, the proposal moves with it and is looked at again. On a Forgejo, only pull requests from \
+                          this session's own branches."
                 .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "repo": {"type": "string", "description": "Repository as owner/name; needed when the session can push to more than one"},
+                    "repo": {"type": "string", "description": "Repository as owner/name (host/owner/name off GitHub); needed when the session can push to more than one"},
                     "number": {"type": "integer", "description": "The pull request's number"},
                     "sha": {"type": "string", "description": "The head commit you reviewed"},
                     "review": {"type": "boolean", "description": "Have another model review it before a human sees it; its findings come back to you", "default": false},
@@ -104,7 +109,9 @@ impl ProposalKind for Merge {
     async fn prepare(&self, session: &SessionContext, arguments: Value) -> Result<Value> {
         let RepoGrant { repo, .. } = target_repo(session, arguments["repo"].as_str())?;
         let app = self.app(session, repo).await?;
-        prepare(&app, repo, &arguments).await
+        let payload = prepare(&app, repo, &arguments).await?;
+        held_by_sloppod(&app, session, repo, &payload)?;
+        Ok(payload)
     }
 
     async fn detail(&self, session: &SessionContext, payload: &Value) -> Result<Value> {
@@ -160,6 +167,7 @@ impl ProposalKind for Merge {
         let repo = payload["repo"].as_str().unwrap_or_default();
         let RepoGrant { repo, .. } = target_repo(session, Some(repo))?;
         let app = self.app(session, repo).await?;
+        held_by_sloppod(&app, session, repo, payload)?;
         let mut result = set_to_merge(&app, &*self.pushes, payload, SETTLING).await?;
         let head = payload["head"].as_str().unwrap_or_default();
         result["watch_head"] = json!(result["merged"] != true && watches_head(session, repo, head));
@@ -179,17 +187,130 @@ const SETTLING: Settling = Settling {
     for_at_most: Duration::from_secs(15 * 60),
 };
 
+/// Refuses to set a pull request on a Forgejo to merge unless only sloppod's push guard pushes to its head (the
+/// session's own branches, [`crate::github::names::is_guarded_branch`]). A Forgejo merges whatever the head is when the
+/// checks pass, not the commit that was reviewed (ADR 40), and the guard calls a merge off before each push it lets
+/// through; a push it doesn't see, such as a bot's to its own branch, would be merged unreviewed.
+fn held_by_sloppod(
+    app: &Acting,
+    session: &SessionContext,
+    repo: &str,
+    payload: &Value,
+) -> Result<()> {
+    let head = payload["head"].as_str().unwrap_or_default();
+    if app.is_github() || !watches_head(session, repo, head) {
+        return Ok(());
+    }
+    Err(Error::new(format!(
+        "#{}'s branch `{head}` is pushed to outside sloppod too, and on a Forgejo a merge is scheduled for the pull \
+         request, not for the commit that was reviewed, so a push there would merge unreviewed: sloppod sets only \
+         pull requests from this session's own branches to merge there. It has to be merged by hand",
+        payload["number"]
+    )))
+}
+
+/// Schedules the merge of a pull request on a Forgejo at the commit that was reviewed, held back by pushes as
+/// [`hold_merge`] holds GitHub's auto-merge: the push guard logs a push before it calls off the branch's merges, so one
+/// scheduled meanwhile is found in the log here, and cancelled.
+pub(super) struct ForgejoMerge<'a> {
+    pub forgejo: &'a Forgejo,
+    pub pushes: &'a dyn PushLog,
+    pub repo: &'a str,
+    pub number: u64,
+    pub head: &'a str,
+    pub reviewed: &'a str,
+    /// On the push log's clock, from before the head was last read.
+    pub since: chrono::DateTime<chrono::Utc>,
+}
+
+impl ForgejoMerge<'_> {
+    pub async fn hold(&self) -> anyhow::Result<Held> {
+        let arm = async {
+            self.forgejo
+                .schedule_merge(self.repo, self.number, self.reviewed)
+                .await?;
+            // Scheduled, if not merged: an answer that can't be read is taken for that, and checked as one.
+            let merged = matches!(
+                self.forgejo.pull(self.repo, self.number).await,
+                Ok(pull) if pull.state == PullState::Merged
+            );
+            Ok(if merged {
+                AutoMerge::Merged
+            } else {
+                AutoMerge::Set
+            })
+        };
+        let disarm = async {
+            self.forgejo.cancel_merge(self.repo, self.number).await?;
+            Ok(())
+        };
+        hold_merge(
+            self.forgejo,
+            self.pushes,
+            self.repo,
+            &[(self.head, self.reviewed)],
+            self.since,
+            arm,
+            disarm,
+        )
+        .await
+    }
+
+    /// Sets a pull request just opened from `result` onto `base` to merge, as approved with it; `result` comes back
+    /// with what was done and a message for the session.
+    pub async fn on_opening(&self, base: &str, mut result: Value) -> Value {
+        let url = result["url"].as_str().unwrap_or_default().to_owned();
+        let onto_default = match Forge::default_branch(self.forgejo, self.repo).await {
+            Ok(default) => default == base,
+            Err(e) => {
+                tracing::warn!(repo = %self.repo, error = %e, "reading the default branch");
+                false
+            }
+        };
+        result["auto_merge"] = json!(false);
+        if !onto_default {
+            result["message"] = json!(format!(
+                "{url} is open onto `{base}`, and isn't set to merge: on a Forgejo sloppod sets only a pull request onto \
+                 the default branch to merge. Once `{base}` has merged and it's onto the default branch, set it to \
+                 merge with `propose_merge`."
+            ));
+            return result;
+        }
+        let message = match self.hold().await {
+            Ok(Held::Enabled) => {
+                result["auto_merge"] = json!(true);
+                format!("{url} is open and merges once its required checks pass.")
+            }
+            Ok(Held::Merged) => {
+                result["merged"] = json!(true);
+                format!("{url} was opened and merged: its required checks had already passed.")
+            }
+            Ok(Held::Unsettled(why)) => format!(
+                "{url} is open, and isn't set to merge: {why}. Set it to merge with `propose_merge` once its branch \
+                 holds still."
+            ),
+            Err(e) => format!(
+                "{url} is open; it couldn't be set to merge ({e:#}), so it needs merging by hand. {}",
+                crate::pulls::TELL_THE_USER
+            ),
+        };
+        result["message"] = json!(message);
+        result
+    }
+}
+
 /// Refuses pull request `number`, as GitHub gives it (`pull`), if it can't be set to merge at a head a person approved: it's
 /// closed or a draft, its head is in another repository, whose pushes sloppod can't hold back, or it's onto another
 /// branch than the default one (#531). Asked when it's proposed and again at each try to set it to merge.
-async fn check_mergeable(app: &GitHubApp, repo: &str, number: u64, pull: &Value) -> Result<()> {
+async fn check_mergeable(app: &Acting, repo: &str, number: u64, pull: &Value) -> Result<()> {
     if pull["state"] != "open" {
         return Err(Error::new(format!("#{number} isn't open")));
     }
     if pull["draft"] == true {
         return Err(Error::new(format!(
-            "#{number} is a draft, which GitHub doesn't merge; propose marking it ready with \
-             propose_pull_request_updates first"
+            "#{number} is a draft, which {} doesn't merge; propose marking it ready with \
+             propose_pull_request_updates first",
+            forge_of(repo)
         )));
     }
     let from = pull["head"]["repo"]["full_name"]
@@ -202,7 +323,7 @@ async fn check_mergeable(app: &GitHubApp, repo: &str, number: u64, pull: &Value)
         )));
     }
     let base = pull["base"]["ref"].as_str().unwrap_or_default();
-    let default = app.default_branch(repo).await.map_err(err)?;
+    let default = app.forge().default_branch(repo).await?;
     if base != default {
         return Err(Error::new(format!(
             "#{number} is onto `{base}`, not `{default}`; only a pull request onto the default branch is set to merge"
@@ -215,14 +336,14 @@ const STALE_READ: Duration = Duration::from_secs(10);
 
 /// Why setting the pull request to merge is moot: it merged or was closed meanwhile. Without this, one sent back to a
 /// session that never answers stays in review for good.
-async fn moot(app: &GitHubApp, payload: &Value) -> Result<Option<String>> {
+async fn moot(app: &Acting, payload: &Value) -> Result<Option<String>> {
     let (Some(repo), Some(number)) = (payload["repo"].as_str(), payload["number"].as_u64()) else {
         return Ok(None);
     };
     let pull = app.pull(repo, number).await.map_err(err)?;
     Ok(if pull["state"] == "open" {
         None
-    } else if pull["merged_at"].is_string() {
+    } else if pull["merged_at"].is_string() || pull["merged"] == true {
         Some(format!("#{number} has merged"))
     } else {
         Some(format!("#{number} was closed"))
@@ -233,7 +354,7 @@ async fn moot(app: &GitHubApp, payload: &Value) -> Result<Option<String>> {
 /// reviewed, which has to be the head now. Prepared again from its own payload (it moved, `head_sha`), it takes the
 /// head as it is, keeping the title and body it showed while the head hasn't moved, and `reviewed_sha`, the head last
 /// approved, which the change is shown against.
-pub async fn prepare(app: &GitHubApp, repo: &str, arguments: &Value) -> Result<Value> {
+pub async fn prepare(app: &Acting, repo: &str, arguments: &Value) -> Result<Value> {
     let Some(number) = arguments["number"].as_u64() else {
         return Err(Error::new("say which pull request with `number`"));
     };
@@ -281,8 +402,8 @@ pub async fn prepare(app: &GitHubApp, repo: &str, arguments: &Value) -> Result<V
 
 /// The change at the proposed head, and, for one approved before at `reviewed_sha`, what changed in it since: the
 /// interdiff, file by file.
-async fn detail(app: &GitHubApp, payload: &Value) -> Result<Value> {
-    let mut detail = super::branch_detail(app, payload).await?;
+async fn detail(app: &Acting, payload: &Value) -> Result<Value> {
+    let mut detail = super::branch_detail(app.forge(), payload).await?;
     let (Some(reviewed), Some(diff)) = (payload["reviewed_sha"].as_str(), detail["diff"].as_str())
     else {
         return Ok(detail);
@@ -381,7 +502,7 @@ pub fn interdiff(before: &str, after: &str) -> String {
 /// landing (`GitHubApp::enable_auto_merge_held`): one let through lately is waited out, for at most `settling`.
 /// Records the change's fingerprint, which a later push is compared with (#106).
 pub async fn set_to_merge(
-    app: &GitHubApp,
+    app: &Acting,
     pushes: &dyn PushLog,
     payload: &Value,
     settling: Settling,
@@ -421,30 +542,46 @@ pub async fn set_to_merge(
         let mut result = json!({
             "number": number,
             "url": pull["html_url"],
-            "node_id": pull["node_id"],
         });
-        match app.diff_to(repo, base, approved).await {
-            Ok(diff) => {
-                if let Some(fingerprint) = crate::rebases::fingerprint(&diff) {
-                    result["fingerprint"] = json!(fingerprint);
+        let held = match app {
+            Acting::GitHub(app) => {
+                result["node_id"] = pull["node_id"].clone();
+                // Nothing rechecks a push to a Forgejo's pull request, which this is for (#106).
+                match app.diff_to(repo, base, approved).await {
+                    Ok(diff) => {
+                        if let Some(fingerprint) = crate::rebases::fingerprint(&diff) {
+                            result["fingerprint"] = json!(fingerprint);
+                        }
+                    }
+                    Err(e) => tracing::warn!(%repo, error = %e, "fingerprinting a pull request"),
                 }
+                app.enable_auto_merge_held(
+                    repo,
+                    pull["node_id"].as_str().unwrap_or_default(),
+                    &[(head, approved)],
+                    approved,
+                    pushes,
+                    since,
+                    MergeTarget::Pull {
+                        merge_if_clean: true,
+                    },
+                )
+                .await
             }
-            Err(e) => tracing::warn!(%repo, error = %e, "fingerprinting a pull request"),
+            Acting::Forgejo(forgejo) => {
+                let merging = ForgejoMerge {
+                    forgejo,
+                    pushes,
+                    repo,
+                    number,
+                    head,
+                    reviewed: approved,
+                    since,
+                };
+                merging.hold().await
+            }
         }
-        let held = app
-            .enable_auto_merge_held(
-                repo,
-                pull["node_id"].as_str().unwrap_or_default(),
-                &[(head, approved)],
-                approved,
-                pushes,
-                since,
-                MergeTarget::Pull {
-                    merge_if_clean: true,
-                },
-            )
-            .await
-            .map_err(err)?;
+        .map_err(err)?;
         match held {
             // Merged at `approved` already: its base was read just before, and a merged pull request can't be
             // retargeted.
@@ -467,8 +604,18 @@ pub async fn set_to_merge(
                     )),
                 };
                 if let Some(doubt) = doubt {
-                    let node_id = pull["node_id"].as_str().unwrap_or_default();
-                    if let Err(e) = app.disable_pull_auto_merge_in(repo, node_id, false).await {
+                    let disarmed = match app {
+                        Acting::GitHub(app) => {
+                            let node_id = pull["node_id"].as_str().unwrap_or_default();
+                            app.disable_pull_auto_merge_in(repo, node_id, false).await
+                        }
+                        Acting::Forgejo(forgejo) => forgejo
+                            .cancel_merge(repo, number)
+                            .await
+                            .map(|_| ())
+                            .map_err(anyhow::Error::from),
+                    };
+                    if let Err(e) = disarmed {
                         return Err(Error::new(format!(
                             "#{number}: {doubt}, and auto-merge couldn't be turned off again ({e:#}), so it may still \
                              be on: turn it off by hand at {}",
@@ -773,7 +920,7 @@ index 1111111..2222222 100644
         Json(json!({"data": {}}))
     }
 
-    async fn github(fake: Fake) -> (Arc<Fake>, GitHubApp) {
+    async fn github(fake: Fake) -> (Arc<Fake>, Acting) {
         let fake = Arc::new(fake);
         let router = Router::new()
             .route("/repos/{owner}/{name}", get(repo))
@@ -785,8 +932,9 @@ index 1111111..2222222 100644
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router).await });
-        let app = GitHubApp::for_user_with_api(&api, "token".into(), "octo".into()).unwrap();
-        (fake, app)
+        let app = crate::github::GitHubApp::for_user_with_api(&api, "token".into(), "octo".into())
+            .unwrap();
+        (fake, Acting::GitHub(Arc::new(app)))
     }
 
     fn fake(heads: &[&str]) -> Fake {

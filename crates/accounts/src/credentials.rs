@@ -8,19 +8,24 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sloppod_base::memini::MeminiAdmin;
 use sloppod_base::vault::Vault;
+use sloppod_contracts::forge::{Forge, RepoName, is_hosted};
 use sloppod_contracts::{Grant, SessionContext, SessionRole};
+use sloppod_forgejo::Forgejo;
 use sloppod_github::GitHubApp;
+use sloppod_github::names::writable_repo_params;
 use sloppod_protocol::api::{Credential, NewCredential, Rejected};
 use sqlx::{FromRow, PgPool};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 pub use sloppod_base::credential_kinds::{
-    CHATGPT, CLAUDE, ENDPOINT, GITHUB_APP, GITHUB_USER, MEMINI, OAUTH, TOKEN,
+    CHATGPT, CLAUDE, ENDPOINT, FORGEJO, GITHUB_APP, GITHUB_USER, MEMINI, OAUTH, TOKEN,
 };
 
+mod forgejo;
 mod oauth;
 
+pub use forgejo::bot_pushes;
 pub use oauth::{
     Access, Bearer, Flow, Issued, MAX_ANSWER as OAUTH_MAX_ANSWER, Refusal, Registration, TokenAuth,
     TokenError, bearer_params, canonical as canonical_resource, challenged, challenges,
@@ -36,7 +41,17 @@ const KINDS: &[&str] = &[
     GITHUB_USER,
     TOKEN,
     ENDPOINT,
+    FORGEJO,
 ];
+
+/// The kinds that are a token for repositories, which a repository grant can name (ADR 29, ADR 40).
+const REPOSITORY_TOKENS: &[&str] = &[GITHUB_USER, FORGEJO];
+
+/// Whether credentials of `kind` take a webhook secret: a GitHub App's, and a Forgejo's, whose webhooks are set up on
+/// its repositories or organizations.
+fn takes_webhooks(kind: &str) -> bool {
+    kind == GITHUB_APP || kind == FORGEJO
+}
 
 /// Codex's OAuth client and token endpoint, which refresh a ChatGPT login.
 const CHATGPT_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -115,14 +130,14 @@ pub struct CredentialRow {
     pub secret: Vec<u8>,
     pub is_default: bool,
     pub created_at: DateTime<Utc>,
-    /// A GitHub App's webhook secret (#204), sealed like `secret`.
+    /// A GitHub App's or a Forgejo's webhook secret (#204, ADR 40), sealed like `secret`.
     pub webhook_secret: Option<Vec<u8>>,
 }
 
 impl CredentialRow {
     pub fn to_api(&self) -> Credential {
         let mut config = self.config.clone();
-        if self.kind == GITHUB_APP {
+        if takes_webhooks(&self.kind) {
             config["webhook"] = Value::Bool(self.webhook_secret.is_some());
         }
         if let Some(config) = config.as_object_mut() {
@@ -137,6 +152,11 @@ impl CredentialRow {
             created_at: self.created_at.to_rfc3339(),
             rejected: rejected(self),
         }
+    }
+
+    /// Whether it's a token for repositories, which a repository grant can name: a GitHub's or a Forgejo's.
+    pub fn is_repository_token(&self) -> bool {
+        REPOSITORY_TOKENS.contains(&self.kind.as_str())
     }
 
     pub fn config(&self, key: &str) -> Option<&str> {
@@ -342,20 +362,25 @@ const COLUMNS: &str =
     "id, owner, kind, name, config, secret, is_default, created_at, webhook_secret";
 
 /// A client, with the sealed secret it was built from.
-type Built = (Vec<u8>, Arc<GitHubApp>);
+type Built<Client> = (Vec<u8>, Arc<Client>);
 
 pub struct Credentials {
     db: PgPool,
     vault: Vault,
     /// Clients built from GitHub Apps' keys and GitHub tokens, each with the sealed secret it was built from: a secret
     /// given in place on another replica (`replace_secret`) makes this one build it again.
-    github: Mutex<HashMap<Uuid, Built>>,
-    /// When this replica last started reading each `github-user` token's reach again for a miss, whether or not it
-    /// succeeded: a refused token or GitHub being down records no `checked_at`, and concurrent misses would each read it.
+    github: Mutex<HashMap<Uuid, Built<GitHubApp>>>,
+    /// The Forgejo clients, by credential, as [`Built`] is.
+    forgejo: Mutex<HashMap<Uuid, Built<Forgejo>>>,
+    /// When this replica last started reading each repository token's reach again for a miss, whether or not it
+    /// succeeded: a refused token or its forge being down records no `checked_at`, and concurrent misses would each
+    /// read it.
     reach_tries: std::sync::Mutex<HashMap<Uuid, DateTime<Utc>>>,
     http: reqwest::Client,
     /// GitHub's REST API, as the GitHub Apps and tokens call it: a fake one for end-to-end tests (`SLOPPOD_GITHUB_API`).
     github_api: String,
+    /// Where every Forgejo's requests go instead of its own host: a fake one in tests.
+    forgejo_base: Option<String>,
     /// Where ChatGPT logins are refreshed: a fake endpoint in tests.
     chatgpt_token_url: String,
     /// Each credential that its provider came to refuse, or that works again ([`Standing`]).
@@ -373,10 +398,10 @@ fn host_of(url: &str) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
-/// The models an endpoint credential is given: a list, or one string of names separated by commas or whitespace, as a
-/// form sends them. Each once, in order.
-fn endpoint_models(config: &serde_json::Map<String, Value>) -> Vec<String> {
-    let names: Vec<String> = match config.get("models") {
+/// The names a credential is given under `key`, such as an endpoint's models: a list, or one string of them separated
+/// by commas or whitespace, as a form sends them. Each once, in order.
+fn listed_names(config: &serde_json::Map<String, Value>, key: &str) -> Vec<String> {
+    let names: Vec<String> = match config.get(key) {
         Some(Value::Array(names)) => names
             .iter()
             .filter_map(Value::as_str)
@@ -388,14 +413,15 @@ fn endpoint_models(config: &serde_json::Map<String, Value>) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     };
-    let mut models: Vec<String> = Vec::new();
+    let mut listed: Vec<String> = Vec::new();
     for name in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
-        if !models.iter().any(|m| m == name) {
-            models.push(name.to_owned());
+        if !listed.iter().any(|m| m == name) {
+            listed.push(name.to_owned());
         }
     }
-    models
+    listed
 }
+
 /// The context windows an endpoint credential is given for its models, in tokens (#461): an object, or one string of
 /// `model=tokens` pairs separated by commas or whitespace, as a form sends them. Each names one of `models`.
 fn endpoint_context_windows(
@@ -441,9 +467,13 @@ fn endpoint_context_windows(
     Ok(windows)
 }
 
-/// The repository a `github-user` token reaches that's `wanted`, as GitHub names it: one it listed when it was added,
-/// or, when it listed more than were read, any well-formed name, which GitHub then decides on when it's used.
+/// The repository a token (`github-user` or `forgejo`) reaches that's `wanted`, as its forge names it: one it listed when
+/// it was added, or, when it listed more than were read, any well-formed name on that forge, which then decides on it
+/// when it's used. A token reaches nothing on another forge than its own (ADR 40).
 pub fn token_reaches(row: &CredentialRow, wanted: &str) -> Option<String> {
+    if row.kind == FORGEJO {
+        return forgejo::reaches(row, wanted);
+    }
     let listed: Vec<&str> = row.config["repositories"]
         .as_array()
         .map(|repos| repos.iter().filter_map(Value::as_str).collect())
@@ -459,10 +489,56 @@ pub fn token_reaches(row: &CredentialRow, wanted: &str) -> Option<String> {
     }
 }
 
-/// How long after a `github-user` token's reach was read [`Credentials::reaching`] trusts it on a miss.
+/// A credential's config with the `repositories` the user names now, if they do, which only a Forgejo's token takes;
+/// none named has them read from the Forgejo.
+fn with_repositories(
+    row: &CredentialRow,
+    repositories: Option<Value>,
+) -> Result<serde_json::Map<String, Value>, Invalid> {
+    let mut config = row.config.as_object().cloned().unwrap_or_default();
+    if let Some(repositories) = repositories {
+        if row.kind != FORGEJO {
+            return Err(Invalid(
+                "only a Forgejo token comes with the `repositories` it's for".into(),
+            ));
+        }
+        config.insert("repositories".into(), repositories);
+        let named = !listed_names(&config, "repositories").is_empty();
+        config.insert("listed".into(), named.into());
+    }
+    Ok(config)
+}
+
+/// The params of a writable grant of `repo` to `session` ([`writable_repo_params`]) that it acts on with `token`, or
+/// with the GitHub App.
+pub fn acting_repo_params(
+    repo: &str,
+    session: Uuid,
+    branches: Option<&str>,
+    token: Option<&CredentialRow>,
+) -> Result<Value, String> {
+    let mut params = writable_repo_params(repo, session, branches)?;
+    if let (Some(params), Some(Value::Object(acting))) = (
+        params.as_object_mut(),
+        token.map(CredentialRow::acting_params),
+    ) {
+        params.extend(acting);
+    }
+    Ok(params)
+}
+
+/// Whether reading a token's reach again could find it reaching `wanted`: not one on another forge.
+fn could_reach(token: &CredentialRow, wanted: &str) -> bool {
+    if token.kind == FORGEJO {
+        return forgejo::could_reach(token, wanted);
+    }
+    sloppod_contracts::is_repo_name(wanted)
+}
+
+/// How long after a repository token's reach was read [`Credentials::reaching`] trusts it on a miss.
 pub const REACH_FRESH_FOR: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
 
-/// How often every `github-user` token's reach is read again ([`Credentials::refresh_github_users`]).
+/// How often every repository token's reach is read again ([`Credentials::refresh_repository_tokens`]).
 pub const REACH_READ_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// How long after a `github-user` token's reach was read GraphQL's narrow-token rule (ADR 29) trusts it: one
@@ -470,7 +546,7 @@ pub const REACH_READ_EVERY: std::time::Duration = std::time::Duration::from_secs
 /// as narrow.
 pub const REACH_TRUSTED_FOR: chrono::TimeDelta = chrono::TimeDelta::minutes(90);
 
-/// When a `github-user` token's reach was last read from GitHub: when it was refreshed, or else added.
+/// When a repository token's reach was last read from its forge: when it was refreshed, or else added.
 pub fn reach_read_at(token: &CredentialRow) -> DateTime<Utc> {
     token
         .config("checked_at")
@@ -513,8 +589,10 @@ impl Credentials {
             db,
             vault,
             github: Mutex::default(),
+            forgejo: Mutex::default(),
             reach_tries: Default::default(),
             github_api: sloppod_github::API.to_owned(),
+            forgejo_base: None,
             chatgpt_token_url: CHATGPT_TOKEN_URL.to_owned(),
             standing: tokio::sync::broadcast::channel(64).0,
             // The refresh runs while a session's request waits on the authorizer, which Envoy gives 10 s.
@@ -670,8 +748,9 @@ impl Credentials {
     /// Gives one of the owner's credentials a new secret in place, e.g. a ChatGPT login signed in to again or a token
     /// made anew, so the grants naming it, its default and what's known of its limits stay with it: checked as one
     /// added would be, with the config it has (what's derived from the secret read again, like a GitHub token's
-    /// reach), and no longer refused. A GitHub token must be the same GitHub user's, since its grants chose that
-    /// identity (ADR 29); a ChatGPT login is refreshed first, so one that's dead already isn't kept, and must be the
+    /// reach), and no longer refused. A GitHub or Forgejo token must be the same user's there, since its grants chose
+    /// that identity (ADR 29); a Forgejo's, whose specific repositories are named when it's made, can come with other
+    /// `repositories` than the user named before. A ChatGPT login is refreshed first, so one that's dead already isn't kept, and must be the
     /// same account unless `other_account`. `None` if it isn't one of theirs; an `oauth` sign-in is renewed by
     /// signing in again instead.
     pub async fn replace_secret(
@@ -680,6 +759,7 @@ impl Credentials {
         id: Uuid,
         secret: &str,
         other_account: bool,
+        repositories: Option<Value>,
     ) -> anyhow::Result<Option<Result<CredentialRow, NotReplaced>>> {
         let Some(row) = self.get(owner, id).await? else {
             return Ok(None);
@@ -694,7 +774,10 @@ impl Credentials {
         if secret.trim().is_empty() {
             return Ok(Some(Err(Invalid("a secret is required".into()).into())));
         }
-        let mut config = row.config.as_object().cloned().unwrap_or_default();
+        let mut config = match with_repositories(&row, repositories) {
+            Ok(config) => config,
+            Err(why) => return Ok(Some(Err(why.into()))),
+        };
         config.remove(REJECTED);
         let new = NewCredential {
             kind: row.kind.clone(),
@@ -708,18 +791,25 @@ impl Credentials {
         };
         let was = |key: &str| row.config(key).unwrap_or_default().to_owned();
         let is = |key: &str| stored_config[key].as_str().unwrap_or_default().to_owned();
-        // By GitHub's number for the user, which a rename keeps and nobody else is given; a token added before it was
-        // kept is known only by its login.
+        // By the forge's number for the user, which a rename keeps and nobody else is given; a token added before it was
+        // kept is known only by its login, as is a Forgejo's that doesn't say it.
         let same_user = match (
             row.config["user_id"].as_u64(),
             stored_config["user_id"].as_u64(),
         ) {
-            (Some(before), after) => after == Some(before),
-            (None, _) => is("login") == was("login"),
+            (Some(before), Some(after)) => after == before,
+            (Some(_), None) if row.kind == GITHUB_USER => false,
+            _ if row.kind == GITHUB_USER => is("login") == was("login"),
+            _ => is("login").eq_ignore_ascii_case(&was("login")),
         };
-        if row.kind == GITHUB_USER && !same_user {
+        if row.is_repository_token() && !same_user {
+            let forge = if row.kind == FORGEJO {
+                "Forgejo"
+            } else {
+                "GitHub"
+            };
             return Ok(Some(Err(Invalid(format!(
-                "this token is another GitHub user's ({}) than {}'s ({}); add it as another token instead",
+                "this token is another {forge} user's ({}) than {}'s ({}); add it as another token instead",
                 is("login"),
                 row.name,
                 was("login")
@@ -847,6 +937,12 @@ impl Credentials {
                     Err(why) => return Ok(Err(why)),
                 }
             }
+            FORGEJO => match self.inspect_forgejo(&new.config, &secret).await {
+                Ok(Ok(config)) => config,
+                Ok(Err(why)) => return Ok(Err(why)),
+                // Most likely an address mistyped, or one that the runtime can't reach.
+                Err(e) => return Ok(Err(Invalid(format!("{e:#}")))),
+            },
             ENDPOINT => {
                 let url = config("url").trim_end_matches('/');
                 let scheme_ok =
@@ -861,7 +957,7 @@ impl Credentials {
                         "the endpoint's URL can't hold a username or password; its key goes in the secret".into(),
                     )));
                 }
-                let models = endpoint_models(&new.config);
+                let models = listed_names(&new.config, "models");
                 if models.is_empty() {
                     return Ok(Err(Invalid(
                         "name at least one model the endpoint serves, e.g. qwen3-coder".into(),
@@ -964,12 +1060,13 @@ impl Credentials {
             return Ok(false);
         }
         self.github.lock().await.remove(&id);
+        self.forgejo.lock().await.remove(&id);
         tracing::info!(%owner, credential = %id, %kind, "a credential was deleted");
         Ok(true)
     }
 
-    /// Sets or, with `None`, clears the webhook secret of one of the owner's GitHub Apps (#204). `None` for a
-    /// credential that isn't one of their GitHub Apps.
+    /// Sets or, with `None`, clears the webhook secret of one of the owner's GitHub Apps (#204) or Forgejos (ADR 40).
+    /// `None` for a credential that isn't one of theirs of those kinds.
     pub async fn set_webhook_secret(
         &self,
         owner: &str,
@@ -985,7 +1082,11 @@ impl Credentials {
             Some(secret) => Some(self.vault.encrypt(secret.as_bytes())?),
             None => None,
         };
-        let Some(row) = self.owned(owner, GITHUB_APP, &id.to_string()).await? else {
+        let Some(row) = self
+            .get(owner, id)
+            .await?
+            .filter(|row| takes_webhooks(&row.kind))
+        else {
             return Ok(Ok(None));
         };
         sqlx::query("update credentials set webhook_secret = $1 where id = $2 and owner = $3")
@@ -1018,6 +1119,37 @@ impl Credentials {
             .iter()
             .map(|(owner, sealed)| Ok((owner.clone(), self.vault.decrypt(sealed)?)))
             .collect()
+    }
+
+    /// Every Forgejo credential with its webhook secret set, of every owner, with the secret unsealed. Each user sets
+    /// their own, so a delivery signed with one speaks only for its owner, and only of what its token reaches
+    /// ([`token_reaches`]).
+    pub async fn forgejo_webhook_secrets(&self) -> anyhow::Result<Vec<(CredentialRow, Vec<u8>)>> {
+        let rows: Vec<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "select {COLUMNS} from credentials where kind = $1 and webhook_secret is not null"
+        )))
+        .bind(FORGEJO)
+        .fetch_all(&self.db)
+        .await?;
+        rows.into_iter()
+            .filter_map(|row| {
+                let sealed = row.webhook_secret.clone()?;
+                Some(self.vault.decrypt(&sealed).map(|secret| (row, secret)))
+            })
+            .collect()
+    }
+
+    /// Whether one of the owner's Forgejos on `host` has its webhook secret set, so deliveries from there are taken.
+    pub async fn has_forgejo_webhook(&self, owner: &str, host: &str) -> sqlx::Result<bool> {
+        sqlx::query_scalar(
+            "select exists (select 1 from credentials where owner = $1 and kind = $2 \
+             and lower(config->>'host') = lower($3) and webhook_secret is not null)",
+        )
+        .bind(owner)
+        .bind(FORGEJO)
+        .bind(host)
+        .fetch_one(&self.db)
+        .await
     }
 
     /// Whether the owner's GitHub App has its webhook secret set, so its deliveries are taken (#204).
@@ -1440,6 +1572,70 @@ impl Credentials {
         self.github_user_client(&row).await
     }
 
+    /// The forge `repo` is on (ADR 40): GitHub acting as [`Credentials::github_as`] says, or a Forgejo as
+    /// [`Credentials::forgejo_for`] does. A repository on another host is never looked for on GitHub.
+    pub async fn forge_for(
+        &self,
+        owner: &str,
+        repo: &str,
+        credential: Option<&str>,
+    ) -> anyhow::Result<Arc<dyn Forge>> {
+        if is_hosted(repo) {
+            return Ok(self.forgejo_for(owner, repo, credential).await?);
+        }
+        Ok(self.github_as(owner, credential).await?)
+    }
+
+    /// The Forgejo `repo` is on, acting with the owner's token its grant names (ADR 40). A token is only ever used on
+    /// the host it was added for: one for another host is an error.
+    pub async fn forgejo_for(
+        &self,
+        owner: &str,
+        repo: &str,
+        credential: Option<&str>,
+    ) -> anyhow::Result<Arc<Forgejo>> {
+        let host = RepoName::parse(repo)
+            .and_then(|repo| repo.host)
+            .with_context(|| format!("{repo} isn't on a Forgejo"))?;
+        let credential = credential
+            .with_context(|| format!("this session has no token to act on {repo} with"))?;
+        let row = self
+            .owned(owner, FORGEJO, credential)
+            .await?
+            .with_context(|| {
+                format!("the token {credential} this session acts on {repo} with is gone")
+            })?;
+        let of = row.config("host").unwrap_or_default();
+        if !of.eq_ignore_ascii_case(host) {
+            anyhow::bail!("the token {} is for {of}, not {host}", row.name);
+        }
+        self.forgejo_client(&row).await
+    }
+
+    /// The client acting with a `forgejo` token row as read.
+    pub async fn forgejo_client(&self, row: &CredentialRow) -> anyhow::Result<Arc<Forgejo>> {
+        let mut cache = self.forgejo.lock().await;
+        let (host, login) = (
+            row.config("host").context("a Forgejo without its host")?,
+            row.config("login").unwrap_or_default(),
+        );
+        // Its login too, which git's requests carry and a refresh can find renamed.
+        if let Some((built_from, client)) = cache.get(&row.id)
+            && *built_from == row.secret
+            && client.login() == login
+        {
+            return Ok(client.clone());
+        }
+        let client = Arc::new(Forgejo::with_base(
+            &self.forgejo_base(host),
+            host,
+            self.vault.decrypt_string(&row.secret)?,
+            login.to_owned(),
+        )?);
+        cache.insert(row.id, (row.secret.clone(), client.clone()));
+        Ok(client)
+    }
+
     /// The client acting with a `github-user` token row as read: what a check of the row's config, such as its reach,
     /// holds for, even if the token was given a new secret since.
     pub async fn github_user_client(&self, row: &CredentialRow) -> anyhow::Result<Arc<GitHubApp>> {
@@ -1491,17 +1687,33 @@ impl Credentials {
         Ok(Some((row, secret)))
     }
 
-    /// The owner's GitHub tokens (`github-user`), oldest first.
-    pub async fn github_users(&self, owner: &str) -> sqlx::Result<Vec<CredentialRow>> {
+    /// The owner's tokens for repositories, GitHub's and Forgejos', oldest first of each kind.
+    pub async fn repository_tokens(&self, owner: &str) -> sqlx::Result<Vec<CredentialRow>> {
         Ok(self
             .list(owner)
             .await?
             .into_iter()
-            .filter(|row| row.kind == GITHUB_USER)
+            .filter(CredentialRow::is_repository_token)
             .collect())
     }
 
-    /// One of the owner's GitHub tokens (`github-user`), by id.
+    /// One of the owner's tokens for repositories, a GitHub's or a Forgejo's, by id. What then acts on a forge with it
+    /// goes through [`Self::forge_for`], [`Self::github_as`] or [`Self::forgejo_for`], which hold it to its own.
+    pub async fn repository_token(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> sqlx::Result<Option<CredentialRow>> {
+        let Ok(id) = id.parse::<Uuid>() else {
+            return Ok(None);
+        };
+        Ok(self
+            .get(owner, id)
+            .await?
+            .filter(CredentialRow::is_repository_token))
+    }
+
+    /// One of the owner's GitHub tokens (`github-user`), by id; never a Forgejo's.
     pub async fn github_user(&self, owner: &str, id: &str) -> sqlx::Result<Option<CredentialRow>> {
         self.owned(owner, GITHUB_USER, id).await
     }
@@ -1524,31 +1736,46 @@ impl Credentials {
         )
     }
 
-    /// Reads again from GitHub what one of the owner's GitHub tokens reaches, and keeps it on the same credential, so
-    /// the grants naming it see it. `None` if it isn't one of theirs; `Some(Err(_))` if GitHub refuses the token, which
-    /// leaves the credential as it was.
-    pub async fn refresh_github_user(
+    /// Reads again from its forge what one of the owner's repository tokens reaches, and keeps it on the same
+    /// credential, so the grants naming it see it. `None` if it isn't one of theirs; `Some(Err(_))` if the forge
+    /// refuses the token, which leaves the credential as it was. A Forgejo's can be read for other `repositories` than
+    /// the user named before, say after one was renamed; refusing those says nothing of the token's standing.
+    pub async fn refresh_repository_token(
         &self,
         owner: &str,
         id: Uuid,
+        repositories: Option<Value>,
     ) -> anyhow::Result<Option<Result<CredentialRow, Invalid>>> {
-        self.refresh_github_user_under(owner, id, None).await
+        self.refresh_repository_token_under(owner, id, repositories, None)
+            .await
     }
 
-    /// [`Credentials::refresh_github_user`]; under `lease`, it keeps what it read only while the replica still holds
+    /// [`Credentials::refresh_repository_token`]; under `lease`, it keeps what it read only while the replica still holds
     /// the job, so a former holder can't write an older read over a newer holder's.
-    async fn refresh_github_user_under(
+    async fn refresh_repository_token_under(
         &self,
         owner: &str,
         id: Uuid,
+        repositories: Option<Value>,
         lease: Option<&sloppod_db::jobs::Lease>,
     ) -> anyhow::Result<Option<Result<CredentialRow, Invalid>>> {
-        let Some(row) = self.github_user(owner, &id.to_string()).await? else {
+        let Some(row) = self.repository_token(owner, &id.to_string()).await? else {
             return Ok(None);
         };
         let secret = self.vault.decrypt_string(&row.secret)?;
-        let inspected = self.inspect_user_token(&secret).await?;
-        // What GitHub said is kept, its standing with it, only while the replica still holds the job.
+        let renamed = repositories.is_some();
+        let config = match with_repositories(&row, repositories) {
+            Ok(config) => config,
+            Err(why) => return Ok(Some(Err(why))),
+        };
+        let inspected = match row.kind.as_str() {
+            FORGEJO => self.inspect_forgejo(&config, &secret).await?,
+            _ => self.inspect_user_token(&secret).await?,
+        };
+        if renamed && let Err(why) = inspected {
+            return Ok(Some(Err(why)));
+        }
+        // What the forge said is kept, its standing with it, only while the replica still holds the job.
         let mut tx = self.db.begin().await?;
         if let Some(lease) = lease
             && !lease.fence(&mut tx).await?
@@ -1572,7 +1799,7 @@ impl Credentials {
         .bind(id)
         .bind(owner)
         .bind(&config)
-        .bind(GITHUB_USER)
+        .bind(&row.kind)
         .bind(&row.secret)
         .fetch_optional(&mut *tx)
         .await?;
@@ -1580,39 +1807,42 @@ impl Credentials {
         self.tell(changed);
         // Given a new token meanwhile (`replace_secret`), whose reach was read with it: what this read was of the old one.
         if updated.is_none() {
-            return Ok(self.github_user(owner, &id.to_string()).await?.map(Ok));
+            return Ok(self.repository_token(owner, &id.to_string()).await?.map(Ok));
         }
         Ok(updated.map(Ok))
     }
 
-    /// Reads every owner's GitHub tokens' reach again ([`Credentials::refresh_github_user`]), under the job's `lease`,
-    /// so GraphQL's narrow-token rule (ADR 29) has a recent reach to trust ([`REACH_TRUSTED_FOR`]). A token GitHub
-    /// refuses, or one that can't be read, is logged and left as it was, and so stops counting as narrow once that
-    /// passes. Says whether it could list them.
-    pub async fn refresh_github_users(&self, lease: &sloppod_db::jobs::Lease) -> bool {
-        let tokens = match self.of_kind(GITHUB_USER).await {
-            Ok(tokens) => tokens,
-            Err(e) => {
-                tracing::warn!(error = %e, "listing GitHub tokens to read their reach again");
-                return false;
+    /// Reads every owner's repository tokens' reach again ([`Credentials::refresh_repository_token`]), under the job's
+    /// `lease`, so GraphQL's narrow-token rule (ADR 29) has a recent reach to trust ([`REACH_TRUSTED_FOR`]) and what a
+    /// bot can push to is offered soon. A token its forge refuses, or one that can't be read, is logged and left as it
+    /// was, and so stops counting as narrow once that passes. Says whether it could list them.
+    pub async fn refresh_repository_tokens(&self, lease: &sloppod_db::jobs::Lease) -> bool {
+        let mut tokens = Vec::new();
+        for kind in REPOSITORY_TOKENS {
+            match self.of_kind(kind).await {
+                Ok(of_kind) => tokens.extend(of_kind),
+                Err(e) => {
+                    tracing::warn!(error = %e, %kind, "listing repository tokens to read their reach again");
+                    return false;
+                }
             }
-        };
+        }
         for token in tokens {
             match lease.check().await {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(e) => {
-                    tracing::warn!(error = %e, "checking the GitHub tokens job's lease");
+                    tracing::warn!(error = %e, "checking the repository tokens job's lease");
                     return false;
                 }
             }
             match self
-                .refresh_github_user_under(&token.owner, token.id, Some(lease))
+                .refresh_repository_token_under(&token.owner, token.id, None, Some(lease))
                 .await
             {
                 Ok(Some(Ok(_)) | None) => {}
                 Ok(Some(Err(why))) => {
-                    tracing::info!(owner = %token.owner, credential = %token.id, "GitHub refused a token on reading its reach again: {why}");
+                    tracing::info!(owner = %token.owner, credential = %token.id, kind = %token.kind, "a forge refused a token on reading its reach again: {why}");
                 }
                 Err(e) => {
                     tracing::warn!(owner = %token.owner, credential = %token.id, error = %e, "reading a token's reach again");
@@ -1622,35 +1852,44 @@ impl Credentials {
         true
     }
 
-    /// One of the owner's GitHub tokens, by id, with the repository it reaches that's `wanted`, if it does (see
+    /// One of the owner's repository tokens, by id, with the repository it reaches that's `wanted`, if it does (see
     /// [`Credentials::reaching`]).
-    pub async fn github_user_reaching(
+    pub async fn repository_token_reaching(
         &self,
         owner: &str,
         id: &str,
         wanted: &str,
     ) -> sqlx::Result<Option<(CredentialRow, Option<String>)>> {
-        let Some(token) = self.github_user(owner, id).await? else {
+        let Some(token) = self.repository_token(owner, id).await? else {
             return Ok(None);
         };
         Ok(Some(self.reaching(token, wanted).await))
     }
 
     /// `token`, with the repository it reaches that's `wanted` ([`token_reaches`]), if it does. One it doesn't is read
-    /// again from GitHub first, since it may have been widened there since it was read, unless it was read, or this
+    /// again from its forge first, since it may have been widened there since it was read, unless it was read, or this
     /// replica tried to, within [`REACH_FRESH_FOR`]: a session naming a repository the token doesn't reach can't have
-    /// GitHub asked at every try, nor concurrent misses each ask. A failed read leaves the token as it was.
+    /// the forge asked at every try, nor concurrent misses each ask. A failed read leaves the token as it was.
     pub async fn reaching(
         &self,
         token: CredentialRow,
         wanted: &str,
     ) -> (CredentialRow, Option<String>) {
-        if let Some(repo) = token_reaches(&token, wanted) {
+        self.reaching_by(token, wanted, token_reaches).await
+    }
+
+    /// [`Credentials::reaching`], with what counts as reaching said by `reaches`.
+    async fn reaching_by(
+        &self,
+        token: CredentialRow,
+        wanted: &str,
+        reaches: fn(&CredentialRow, &str) -> Option<String>,
+    ) -> (CredentialRow, Option<String>) {
+        if let Some(repo) = reaches(&token, wanted) {
             return (token, Some(repo));
         }
         let now = Utc::now();
-        if !sloppod_contracts::is_repo_name(wanted) || reach_read_at(&token) > now - REACH_FRESH_FOR
-        {
+        if !could_reach(&token, wanted) || reach_read_at(&token) > now - REACH_FRESH_FOR {
             return (token, None);
         }
         {
@@ -1664,13 +1903,16 @@ impl Credentials {
             tries.retain(|_, at| *at > now - REACH_FRESH_FOR);
             tries.insert(token.id, now);
         }
-        match self.refresh_github_user(&token.owner, token.id).await {
+        match self
+            .refresh_repository_token(&token.owner, token.id, None)
+            .await
+        {
             Ok(Some(Ok(fresh))) => {
-                let repo = token_reaches(&fresh, wanted);
+                let repo = reaches(&fresh, wanted);
                 (fresh, repo)
             }
             Ok(Some(Err(why))) => {
-                tracing::info!(credential = %token.id, "GitHub refused a token on reading its reach again: {why}");
+                tracing::info!(credential = %token.id, kind = %token.kind, "a forge refused a token on reading its reach again: {why}");
                 (token, None)
             }
             Ok(None) => (token, None),
@@ -1747,6 +1989,16 @@ impl Credentials {
         config: Value,
         client: GitHubApp,
     ) -> Uuid {
+        let id = self.add_row(owner, kind, config).await;
+        self.github
+            .lock()
+            .await
+            .insert(id, (Vec::new(), Arc::new(client)));
+        id
+    }
+
+    /// A credential with no secret, whose client the caller puts in the cache.
+    async fn add_row(&self, owner: &str, kind: &str, config: Value) -> Uuid {
         let id = Uuid::new_v4();
         sqlx::query(
             "insert into credentials (id, owner, kind, name, config, secret, is_default) \
@@ -1761,10 +2013,6 @@ impl Credentials {
         .execute(&self.db)
         .await
         .unwrap();
-        self.github
-            .lock()
-            .await
-            .insert(id, (Vec::new(), Arc::new(client)));
         id
     }
 }
@@ -1800,7 +2048,7 @@ mod tests {
         assert!(long.ends_with('…'));
     }
 
-    async fn credentials(db: PgPool) -> Credentials {
+    pub(super) async fn credentials(db: PgPool) -> Credentials {
         let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
         Credentials::new(db, Vault::from_base64(&key).unwrap())
             .await
@@ -2232,7 +2480,7 @@ mod tests {
 
         narrow(chrono::TimeDelta::minutes(5)).await;
         let (fresh, reached) = credentials
-            .github_user_reaching("dev", &id, "octo/R2")
+            .repository_token_reaching("dev", &id, "octo/R2")
             .await
             .unwrap()
             .unwrap();
@@ -2247,7 +2495,7 @@ mod tests {
         // Read within the last minute: a miss is trusted, rather than GitHub asked at every try.
         narrow(chrono::TimeDelta::seconds(10)).await;
         let (_, reached) = other
-            .github_user_reaching("dev", &id, "octo/r2")
+            .repository_token_reaching("dev", &id, "octo/r2")
             .await
             .unwrap()
             .unwrap();
@@ -2255,7 +2503,7 @@ mod tests {
 
         narrow(chrono::TimeDelta::minutes(5)).await;
         let (_, reached) = credentials
-            .github_user_reaching("dev", &id, "octo/r2")
+            .repository_token_reaching("dev", &id, "octo/r2")
             .await
             .unwrap()
             .unwrap();
@@ -2266,14 +2514,14 @@ mod tests {
 
         assert!(
             credentials
-                .refresh_github_user("other", token.id)
+                .refresh_repository_token("other", token.id, None)
                 .await
                 .unwrap()
                 .is_none(),
             "not another owner's"
         );
         let refreshed = credentials
-            .refresh_github_user("dev", token.id)
+            .refresh_repository_token("dev", token.id, None)
             .await
             .unwrap()
             .unwrap()
@@ -2292,7 +2540,7 @@ mod tests {
             .unwrap();
         assert!(
             credentials
-                .refresh_github_user("dev", token.id)
+                .refresh_repository_token("dev", token.id, None)
                 .await
                 .unwrap()
                 .unwrap()
@@ -2349,7 +2597,7 @@ mod tests {
             .unwrap();
         let lease = Lease::take(&db, replica, Job::GithubTokens).await.unwrap();
 
-        assert!(credentials.refresh_github_users(&lease).await);
+        assert!(credentials.refresh_repository_tokens(&lease).await);
         let reach = async |token: &CredentialRow| {
             let row = credentials
                 .get(&token.owner, token.id)
@@ -2380,7 +2628,7 @@ mod tests {
 
         // A new token of the same GitHub user mends it in place, with its reach read with it.
         let replaced = credentials
-            .replace_secret("dev", tokens[0].id, "github_pat_good", false)
+            .replace_secret("dev", tokens[0].id, "github_pat_good", false, None)
             .await
             .unwrap()
             .unwrap()
@@ -2401,7 +2649,7 @@ mod tests {
         .await
         .unwrap();
         let refused = credentials
-            .replace_secret("dev", tokens[0].id, "github_pat_good", false)
+            .replace_secret("dev", tokens[0].id, "github_pat_good", false, None)
             .await
             .unwrap()
             .unwrap();
@@ -2415,7 +2663,7 @@ mod tests {
             .await
             .unwrap();
         let renamed = credentials
-            .replace_secret("dev", tokens[0].id, "github_pat_good", false)
+            .replace_secret("dev", tokens[0].id, "github_pat_good", false, None)
             .await
             .unwrap()
             .unwrap()
@@ -2472,7 +2720,7 @@ mod tests {
         .await;
         // A 503 is passing even with `token_revoked` in its body: the login is kept unchecked.
         let kept = credentials
-            .replace_secret("dev", login.id, &auth_json("acct-1", "busy"), false)
+            .replace_secret("dev", login.id, &auth_json("acct-1", "busy"), false, None)
             .await
             .unwrap()
             .unwrap();
@@ -2503,7 +2751,7 @@ mod tests {
 
         // One that's dead already isn't kept.
         let dead = credentials
-            .replace_secret("dev", login.id, &auth_json("acct-1", "used"), false)
+            .replace_secret("dev", login.id, &auth_json("acct-1", "used"), false, None)
             .await
             .unwrap()
             .unwrap();
@@ -2516,7 +2764,7 @@ mod tests {
         );
         // Another account, only once the owner says so.
         let other = credentials
-            .replace_secret("dev", login.id, &auth_json("acct-2", "good"), false)
+            .replace_secret("dev", login.id, &auth_json("acct-2", "good"), false, None)
             .await
             .unwrap()
             .unwrap();
@@ -2524,7 +2772,7 @@ mod tests {
         assert!(rejected(&credentials.get("dev", login.id).await.unwrap().unwrap()).is_some());
 
         let replaced = credentials
-            .replace_secret("dev", login.id, &auth_json("acct-1", "good"), false)
+            .replace_secret("dev", login.id, &auth_json("acct-1", "good"), false, None)
             .await
             .unwrap()
             .unwrap()
@@ -2540,7 +2788,7 @@ mod tests {
         );
 
         let moved = credentials
-            .replace_secret("dev", login.id, &auth_json("acct-2", "good"), true)
+            .replace_secret("dev", login.id, &auth_json("acct-2", "good"), true, None)
             .await
             .unwrap()
             .unwrap()
@@ -2566,7 +2814,7 @@ mod tests {
         )
         .await;
         let replaced = credentials
-            .replace_secret("dev", endpoint.id, "new-key", false)
+            .replace_secret("dev", endpoint.id, "new-key", false, None)
             .await
             .unwrap()
             .unwrap()
@@ -2587,7 +2835,7 @@ mod tests {
         .await
         .unwrap();
         let bad_key = credentials
-            .replace_secret("dev", app, "not a key", false)
+            .replace_secret("dev", app, "not a key", false, None)
             .await
             .unwrap()
             .unwrap();
@@ -2603,7 +2851,7 @@ mod tests {
         .await
         .unwrap();
         let oauth = credentials
-            .replace_secret("dev", Uuid::nil(), "x", false)
+            .replace_secret("dev", Uuid::nil(), "x", false, None)
             .await
             .unwrap()
             .unwrap();
@@ -2675,7 +2923,7 @@ mod tests {
             .await
             .unwrap();
         let replaced = credentials
-            .replace_secret("dev", account.id, "sk-new", false)
+            .replace_secret("dev", account.id, "sk-new", false, None)
             .await
             .unwrap()
             .unwrap()
@@ -2699,14 +2947,14 @@ mod tests {
         );
         assert!(
             credentials
-                .replace_secret("other", account.id, "sk-x", false)
+                .replace_secret("other", account.id, "sk-x", false, None)
                 .await
                 .unwrap()
                 .is_none()
         );
         assert!(
             credentials
-                .replace_secret("dev", account.id, " ", false)
+                .replace_secret("dev", account.id, " ", false, None)
                 .await
                 .unwrap()
                 .unwrap()

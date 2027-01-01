@@ -193,12 +193,12 @@
 
 {#snippet fetchForm(skill: Skill | null)}
   <form use:opensForAdding={close} class="border-light-200 bg-light-50 flex flex-col gap-3 rounded-2xl border p-4" onsubmit={fetchSkill} data-testid="skill-fetch">
-    <Heading tag="h3" size="tiny">{skill ? `Update ${skill.name}` : 'Add a skill from GitHub'}</Heading>
+    <Heading tag="h3" size="tiny">{skill ? `Update ${skill.name}` : 'Add a skill from a repository'}</Heading>
     {#if skill?.git}
       <Text color="muted" size="small">At {short(skill.git.commit)} now. Fetch another commit to see what changes before you take it.</Text>
     {/if}
     <div class="grid gap-3 sm:grid-cols-2">
-      <Field label="Repository" required="indicator">
+      <Field label="Repository" description="owner/name on GitHub, host/owner/name on a Forgejo you added." required="indicator">
         <Input bind:value={repo} autocomplete="off" class="font-mono" placeholder="owner/name" />
       </Field>
       <Field label="Directory" description="Where its SKILL.md is; empty for the root.">
@@ -253,7 +253,7 @@
     <Heading tag="h2" size="tiny" id="skills-title">Your skills</Heading>
     <Text color="muted" size="small">
       Skills in the open Agent Skills format: a SKILL.md and the files it refers to. Every one of your sessions gets them
-      where its agent loads skills, from the agent’s next start. One from GitHub stays at the commit you added it at until
+      where its agent loads skills, from the agent’s next start. One from a repository stays at the commit you added it at until
       you update it.
     </Text>
   </div>
@@ -308,7 +308,7 @@
     {:else}
       <div class="flex flex-wrap gap-2">
         <Button size="small" shape="round" variant="outline" leadingIcon={mdiPlus} onclick={() => write(null)}>Write a skill</Button>
-        <Button size="small" shape="round" variant="outline" leadingIcon={mdiGithub} onclick={() => fromGitHub(null)}>Add from GitHub</Button>
+        <Button size="small" shape="round" variant="outline" leadingIcon={mdiGithub} onclick={() => fromGitHub(null)}>Add from a repository</Button>
       </div>
     {/if}
   {/if}

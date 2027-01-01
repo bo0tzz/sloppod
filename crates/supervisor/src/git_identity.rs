@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
+use sloppod_contracts::forge::{GITHUB_HOST, RepoName};
 use sloppod_protocol::link::{GitIdentities, GitIdentity, RepoIdentity};
 use tokio::sync::watch;
 
@@ -172,7 +173,7 @@ fn replace(path: &Path, content: &str) -> anyhow::Result<()> {
 }
 
 /// The main file's content, and each identity's file with its content. A repository whose name isn't a plain
-/// `owner/name`, or a git directory with what a glob or git's config syntax would read, is left out.
+/// `owner/name`, after its host off GitHub, or a git directory with what a glob or git's config syntax would read, is left out.
 fn render(
     dir: &Path,
     identities: &GitIdentities,
@@ -185,7 +186,7 @@ fn render(
         .repos
         .iter()
         .filter(|r| {
-            let plain = is_plain_repo(&r.repo);
+            let plain = split(&r.repo).is_some();
             if !plain {
                 tracing::warn!(repo = %r.repo, "not naming commits for a repository with that name");
             }
@@ -195,10 +196,11 @@ fn render(
     let mut paths = Vec::new();
     for (i, repo) in repos.iter().enumerate() {
         let path = dir.join(format!("repo-{i}.gitconfig"));
-        let pattern = case_insensitive(&repo.repo);
+        let (host, name) = split(&repo.repo).unwrap_or((GITHUB_HOST, &repo.repo));
+        let pattern = case_insensitive(name);
         for url in [
-            format!("https://github.com/{pattern}"),
-            format!("https://github.com/{pattern}.git"),
+            format!("https://{host}/{pattern}"),
+            format!("https://{host}/{pattern}.git"),
         ] {
             main.push_str(&format!(
                 "[includeIf \"hasconfig:remote.*.url:{url}\"]\n\tpath = {}\n",
@@ -217,7 +219,7 @@ fn render(
         {
             continue;
         }
-        let path = github_repo(&destination.url)
+        let path = repo_at(&destination.url)
             .and_then(|name| {
                 repos
                     .iter()
@@ -232,17 +234,30 @@ fn render(
     (main, files)
 }
 
-/// The `owner/name` of a GitHub repository's HTTPS URL.
-fn github_repo(url: &str) -> Option<String> {
+/// A repository's name from its HTTPS URL: `owner/name` on GitHub, after its host elsewhere.
+fn repo_at(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://")?;
     let (authority, path) = rest.split_once('/')?;
     let host = authority.rsplit('@').next()?;
-    if !host.eq_ignore_ascii_case("github.com") {
-        return None;
-    }
     let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
-    is_plain_repo(path).then(|| path.to_owned())
+    if host.eq_ignore_ascii_case(GITHUB_HOST) {
+        return is_plain_repo(path).then(|| path.to_owned());
+    }
+    let repo = format!("{host}/{path}");
+    RepoName::parse(&repo)?.host?;
+    Some(repo)
+}
+
+/// A repository's host and its `owner/name` there, when its name is one that's safe in git's config.
+fn split(repo: &str) -> Option<(&str, &str)> {
+    match RepoName::parse(repo) {
+        Some(RepoName {
+            host: Some(host),
+            path,
+        }) => Some((host, path)),
+        _ => is_plain_repo(repo).then_some((GITHUB_HOST, repo)),
+    }
 }
 
 fn user_section(identity: Option<&GitIdentity>) -> String {
@@ -388,18 +403,55 @@ mod tests {
     }
 
     #[test]
-    fn reads_a_github_repository_from_its_url() {
+    fn reads_a_repository_from_its_url() {
         assert_eq!(
-            github_repo("https://github.com/o/r.git").as_deref(),
+            repo_at("https://github.com/o/r.git").as_deref(),
             Some("o/r")
         );
         assert_eq!(
-            github_repo("https://x-access-token@GitHub.com/o/r/").as_deref(),
+            repo_at("https://x-access-token@GitHub.com/o/r/").as_deref(),
             Some("o/r")
         );
-        assert_eq!(github_repo("https://gitlab.com/o/r"), None);
-        assert_eq!(github_repo("git@github.com:o/r.git"), None);
-        assert_eq!(github_repo("https://github.com/o/r/tree/main"), None);
+        assert_eq!(
+            repo_at("https://bot:x@Git.Example.com/o/r.git").as_deref(),
+            Some("Git.Example.com/o/r")
+        );
+        assert_eq!(repo_at("http://git.example.com/o/r"), None);
+        assert_eq!(repo_at("https://git.example.com:8443/o/r"), None);
+        assert_eq!(repo_at("https://git.example.com/o/r/src"), None);
+        assert_eq!(repo_at("git@github.com:o/r.git"), None);
+        assert_eq!(repo_at("https://github.com/o/r/tree/main"), None);
+    }
+
+    #[test]
+    fn a_repository_on_a_forgejo_is_named_by_its_own_hosts_url_only() {
+        let dir = Path::new("/w/.sloppod/git");
+        let identities = GitIdentities {
+            default: Some(identity("app[bot]")),
+            repos: vec![repo("git.example.com/a/b", "helper")],
+        };
+        let checkout = |git_dir: &str, url: &str| Destination {
+            git_dir: git_dir.into(),
+            url: url.into(),
+        };
+        let destinations = [
+            checkout("/w/hosted/.git", "https://git.example.com/A/b.git"),
+            checkout("/w/github/.git", "https://github.com/a/b.git"),
+            checkout("/w/other/.git", "https://git.other.com/a/b.git"),
+        ];
+        let (main, files) = render(dir, &identities, &destinations);
+        assert_eq!(
+            main,
+            "[user]\n\tname = \"app[bot]\"\n\temail = \"1+app[bot]@users.noreply.github.com\"\n\
+             [includeIf \"hasconfig:remote.*.url:https://git.example.com/[aA]/[bB]\"]\n\
+             \tpath = /w/.sloppod/git/repo-0.gitconfig\n\
+             [includeIf \"hasconfig:remote.*.url:https://git.example.com/[aA]/[bB].git\"]\n\
+             \tpath = /w/.sloppod/git/repo-0.gitconfig\n\
+             [includeIf \"gitdir:/w/hosted/.git\"]\n\tpath = /w/.sloppod/git/repo-0.gitconfig\n\
+             [includeIf \"gitdir:/w/github/.git\"]\n\tpath = /w/.sloppod/git/default.gitconfig\n\
+             [includeIf \"gitdir:/w/other/.git\"]\n\tpath = /w/.sloppod/git/default.gitconfig\n"
+        );
+        assert!(files[1].1.contains("name = \"helper\""), "{:?}", files[1]);
     }
 
     #[test]

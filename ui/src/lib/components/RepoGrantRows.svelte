@@ -3,7 +3,7 @@
   import { mdiClose, mdiPlus } from '@mdi/js';
   import RepoPicker, { type RepoOption } from './RepoPicker.svelte';
   import type { RepoRow, TokenChoice } from './StartingCard.svelte';
-  import { offeredRepositories } from '#lib/repos.ts';
+  import { attribution, namePlaceholder, offeredRepositories } from '#lib/repos.ts';
 
   /**
    * Repositories a session gets write access to, each with who it acts as there: the GitHub App or one of the user's
@@ -42,6 +42,8 @@
     { value: APP, label: 'The GitHub App' },
     ...tokens.map((token) => ({ value: token.id, label: token.label })),
   ]);
+  /** A Forgejo's token is named with its host, which takes more room. */
+  const hosts = $derived(tokens.some((token) => token.host));
   const tokenOf = (row: RepoRow) => tokens.find((token) => token.id === row.credential);
   /** A row acting as a token that's no longer the user's (deleted since it was saved): nothing is offered until it acts as someone else. */
   const gone = (row: RepoRow) => !!row.credential && !tokenOf(row);
@@ -72,7 +74,7 @@
     {@const token = tokenOf(row)}
     <div class="flex flex-wrap items-end gap-2" data-testid="{testid}-repo">
       {#if tokens.length > 0 || gone(row)}
-        <div class="w-44">
+        <div class={['max-w-full', hosts ? 'w-80' : 'w-44']}>
           <Field label="Act as">
             <Select
               options={identitiesOf(row)}
@@ -95,7 +97,7 @@
           <Field label="Or another">
             <Input
               value={listed(row) ? '' : row.repo}
-              placeholder="owner/name"
+              placeholder={namePlaceholder(token)}
               autocomplete="off"
               data-testid="{testid}-unlisted-repo"
               oninput={(event) => onRepo(row.id, event.currentTarget.value.trim())}
@@ -114,7 +116,7 @@
       />
     </div>
     {#if token}
-      <Text color="muted" size="tiny">What the session pushes there is attributed to that person.</Text>
+      <Text color="muted" size="tiny">{attribution(token)}</Text>
     {:else if gone(row)}
       <Text color="danger" size="tiny" data-testid="{testid}-repo-token-gone">The token this acted as was deleted: choose who it acts as now.</Text>
     {/if}

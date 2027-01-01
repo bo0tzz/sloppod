@@ -176,6 +176,9 @@ fn delivery(owners: &[&str], kind: &str, payload: Value) -> Delivery {
     Delivery {
         owners: owners.iter().map(|o| (*o).to_owned()).collect(),
         kind: kind.into(),
+        repo: payload["repository"]["full_name"]
+            .as_str()
+            .map(str::to_owned),
         payload,
     }
 }
@@ -1142,4 +1145,90 @@ async fn a_wait_ended_as_the_replica_starts_to_stop_is_told_before_the_hub_drain
     // What the tick finishing first avoided: once the hub drains, a session no replica owns can't be claimed to tell it.
     let other = sloppod_db::test_util::session(&db, "dev").await;
     assert!(!hub.notify(other, "sloppod: news".into()).await);
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_forgejos_delivery_ends_waits_on_its_own_hosts_repository(db: PgPool) {
+    const REPO: &str = "git.example.com/o/r";
+    let s = session_on(&db, "dev", REPO).await;
+    let on_github = session_on(&db, "dev", "o/r").await;
+    let week = Utc::now() + Span::days(7);
+    let merged = waits::insert(
+        &db,
+        s,
+        "PR 42 to merge",
+        week,
+        &[event(
+            "pull_request",
+            REPO,
+            Some("payload.action == 'closed' && payload.pull_request.merged"),
+        )],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let github = waits::insert(
+        &db,
+        on_github,
+        "GitHub's o/r",
+        week,
+        &[event("pull_request", "o/r", None)],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    // Another owner's session waiting on the same repository: a delivery their own Forgejo didn't sign isn't theirs.
+    let neighbours = session_on(&db, "neighbour", REPO).await;
+    let theirs = waits::insert(
+        &db,
+        neighbours,
+        "their PR 42",
+        week,
+        &[event("pull_request", REPO, None)],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let payload = json!({
+        "action": "closed",
+        "repository": {"full_name": "o/r", "html_url": "https://git.example.com/o/r"},
+        "pull_request": {"number": 42, "merged": true, "html_url": "https://git.example.com/o/r/pulls/42"},
+        "sender": {"id": 1, "login": "alice", "email": "alice@noreply.git.example.com", "avatar_url": "https://git.example.com/avatars/1"},
+    });
+    let at = |repo: &str| Delivery {
+        repo: Some(repo.to_owned()),
+        ..delivery(&["dev"], "pull_request", payload.clone())
+    };
+    // The same owner/name on another Forgejo is another repository.
+    assert!(
+        end_delivered(&db, &at("other.example.org/o/r"))
+            .await
+            .is_empty()
+    );
+    let ended = end_delivered(&db, &at(REPO)).await;
+    assert_eq!(
+        ended.iter().map(|w| w.id).collect::<Vec<_>>(),
+        [merged.id],
+        "not the wait on GitHub's o/r"
+    );
+    let notice = ended[0].notice.as_deref().unwrap();
+    assert!(notice.contains(&format!("came on {REPO}")), "{notice}");
+    assert!(
+        notice.contains("https://git.example.com/o/r/pulls/42"),
+        "{notice}"
+    );
+    // An account is its login, as on GitHub.
+    assert!(
+        notice.contains("\"sender\": \"alice\"") && !notice.contains("noreply"),
+        "{notice}"
+    );
+    assert_eq!(waits::open(&db, on_github).await.unwrap()[0].id, github.id);
+    assert_eq!(
+        waits::open(&db, neighbours).await.unwrap()[0].id,
+        theirs.id,
+        "the neighbour's wait isn't ended by a delivery signed with dev's secret"
+    );
 }

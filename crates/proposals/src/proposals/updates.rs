@@ -5,8 +5,7 @@
 use serde_json::{Map, Value, json};
 use sloppod_contracts::{Error, Result};
 
-use super::Attempt;
-use crate::github::GitHubApp;
+use super::{Acting, Attempt};
 
 pub const MAX_UPDATES: usize = 50;
 
@@ -180,7 +179,7 @@ pub fn describe(update: &Value, state: Vec<String>) -> String {
 /// post it twice: one with the marker is taken for it, and without one the update fails for the user to check.
 /// Labels are harmless to set again.
 pub async fn comment_and_label(
-    app: &GitHubApp,
+    app: &Acting,
     repo: &str,
     number: u64,
     update: &Value,
@@ -190,11 +189,11 @@ pub async fn comment_and_label(
     if let Some(comment) = update["comment"].as_str() {
         match attempt {
             Attempt::First => {
-                app.comment_on_issue(repo, number, &super::marked(comment, marker))
+                app.comment(repo, number, &super::marked(comment, marker))
                     .await?;
             }
             Attempt::AfterUncertain => {
-                let comments = app.issue_comments(repo, number).await?;
+                let comments = app.comments(repo, number).await?;
                 if !comments.iter().any(|c| c.contains(marker)) {
                     anyhow::bail!(
                         "{}",
@@ -210,20 +209,14 @@ pub async fn comment_and_label(
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    if !added.is_empty() {
-        // Per update, after its comment: a label GitHub won't create fails only this update.
-        app.ensure_labels(repo, &added).await?;
-        app.add_labels(repo, number, &added).await?;
-    }
-    for label in update["remove_labels"]
+    let removed: Vec<&str> = update["remove_labels"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-    {
-        app.remove_label(repo, number, label).await?;
-    }
-    Ok(())
+        .collect();
+    // Per update, after its comment: a label the forge won't create fails only this update.
+    app.relabel(repo, number, &added, &removed).await
 }
 
 /// Carries out `apply` for each update, given its position, and answers `{updated, failed, message}`, each update's result

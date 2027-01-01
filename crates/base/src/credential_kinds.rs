@@ -17,3 +17,6 @@ pub const ENDPOINT: &str = "endpoint";
 /// 2026-12-08): made only by signing in, for one definition. Its secret is the tokens; the runtime attaches a fresh
 /// access token to sessions' requests to the server.
 pub const OAUTH: &str = "oauth";
+/// An access token of an account on a Forgejo (ADR 40): its host, whose the account is (`account`, `bot` or `personal`)
+/// and what the token reaches in the config.
+pub const FORGEJO: &str = "forgejo";
