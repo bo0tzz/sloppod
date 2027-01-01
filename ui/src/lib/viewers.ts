@@ -13,8 +13,23 @@ export const VIEWERS = [
     accepts: ['stl', 'obj', '3mf'],
     // Every triangle is held twice while it's handed to the GPU; past this, the tab could run out of memory.
     maxBytes: 50 * 1024 * 1024,
+    preview: false,
   },
-] as const satisfies readonly { id: string; name: string; accepts: readonly string[]; maxBytes: number }[];
+  {
+    id: 'markdown',
+    name: 'Markdown',
+    accepts: ['md', 'markdown', 'text/markdown'],
+    maxBytes: 2 * 1024 * 1024,
+    preview: true,
+  },
+] as const satisfies readonly {
+  id: string;
+  name: string;
+  accepts: readonly string[];
+  maxBytes: number;
+  /** Inline, it shows the top of the file, still, and a click opens the whole of it in the pane. */
+  preview: boolean;
+}[];
 
 export type Viewer = (typeof VIEWERS)[number];
 export type ViewerId = Viewer['id'];

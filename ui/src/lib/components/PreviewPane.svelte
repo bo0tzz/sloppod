@@ -217,7 +217,7 @@
         <iframe
           {src}
           {title}
-          class="h-full w-full border-0 bg-white"
+          class="h-full w-full border-0"
           sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"
           referrerpolicy="no-referrer"
           data-testid="pane-frame"

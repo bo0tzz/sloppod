@@ -5,11 +5,25 @@ import { viewerFor, viewerPath } from '../../src/lib/viewers.ts';
 import { zipSync } from 'three/addons/libs/fflate.module.js';
 import { formatOf, inspect3mf, parseObj, parseStl } from '../../src/viewers/model-parse.ts';
 import { readCapped } from '../../src/viewers/read.ts';
+import { reachable } from '../../src/viewers/links.ts';
 
 test('a 3D model gets the model viewer by its extension, whatever its case or type', () => {
   for (const name of ['part.stl', 'PART.STL', 'scene.obj', 'plate.3mf']) {
     assert.equal(viewerFor({ name, content_type: 'application/octet-stream' })?.id, 'model', name);
   }
+});
+
+test('Markdown gets the Markdown viewer by its extension or its type', () => {
+  for (const [name, type] of [
+    ['README.md', 'text/markdown'],
+    ['NOTES.MD', 'application/octet-stream'],
+    ['plan.markdown', 'text/plain; charset=utf-8'],
+    ['notes', 'text/markdown; charset=utf-8'],
+  ]) {
+    assert.equal(viewerFor({ name, content_type: type })?.id, 'markdown', name);
+  }
+  assert.equal(viewerFor({ name: 'README.md', content_type: '' })?.preview, true);
+  assert.equal(viewerFor({ name: 'part.stl', content_type: '' })?.preview, false);
 });
 
 test('other files get no viewer, raster images included, which show inline on their own', () => {
@@ -19,6 +33,8 @@ test('other files get no viewer, raster images included, which show inline on th
     ['page.html', 'text/html'],
     ['stl', 'text/plain'],
     ['model.stl.txt', 'text/plain; charset=utf-8'],
+    ['README.md.txt', 'text/plain; charset=utf-8'],
+    ['notes.mdx', 'text/plain; charset=utf-8'],
   ]) {
     assert.equal(viewerFor({ name, content_type: type }), null, name);
   }
@@ -119,4 +135,11 @@ test("a 3MF's declared unit is read, millimetres by default", () => {
 test('a 3MF that expands past the limit is refused before it is inflated', () => {
   assert.throws(() => inspect3mf(threeMf(null, 100_000), 50_000), /expands to over/);
   assert.doesNotThrow(() => inspect3mf(threeMf(null, 10_000), 50_000));
+});
+
+test('a link in a viewed document goes only to the web or a mail client', () => {
+  for (const href of ['https://example.com/a', 'HTTP://example.com', ' mailto:me@example.com']) assert.equal(reachable(href), true, href);
+  for (const href of ['docs/design.md', '../x.md', '/abs/path', '#steps', '//example.com/x', 'javascript:alert(1)', 'data:text/html,hi', 'ftp://x', '']) {
+    assert.equal(reachable(href), false, href);
+  }
 });

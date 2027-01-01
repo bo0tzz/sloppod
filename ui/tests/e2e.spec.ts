@@ -4359,6 +4359,78 @@ test('the wheel over an inline model scrolls the chat', async ({ page }) => {
     .toBeLessThan(bottom);
 });
 
+test('a shown Markdown document renders inline as a still preview, and in full in the pane', async ({ page }) => {
+  await page.setViewportSize({ width: 1800, height: 900 });
+  await createSession(page, 'Show: out/plan.md');
+  const card = page.getByTestId('shown-card');
+  await expect(card).toHaveAttribute('data-kind', 'viewer');
+  await expect(card.getByTestId('shown-viewer')).toHaveAttribute('data-viewer', 'markdown');
+  await expect(card.getByTestId('shown-viewer-frame')).toHaveAttribute('src', /^http:\/\/127\.0\.0\.1:\d+\/_sloppod\/auth\?token=/);
+  const viewer = card.frameLocator('[data-testid="shown-viewer-frame"]');
+  await expect(viewer.locator('body')).toHaveAttribute('data-state', 'ready');
+  const doc = viewer.getByTestId('markdown');
+  await expect(doc.locator('h1')).toHaveText('The plan');
+  await expect(doc.locator('code.hljs.language-rust')).toBeVisible();
+  await expect(doc.locator('table td').first()).toHaveText('one');
+  // Raw HTML shows as the text it was written as, and nothing in it runs.
+  await expect(doc).toContainText('<script>');
+  await expect(doc.locator('script, img')).toHaveCount(0);
+  expect(await doc.evaluate(() => document.title)).toBe('plan.md');
+  // Only links to the web go anywhere: the files host has nothing beside the one file.
+  await expect(doc.getByText('the web')).toHaveAttribute('href', 'https://example.com/page');
+  for (const text of ['design', 'section below', 'a diagram']) {
+    await expect(doc.getByText(text, { exact: true })).not.toHaveAttribute('href', /./);
+  }
+  // A long document is cut off at the card's height, faded, and doesn't scroll there.
+  await expect(viewer.locator('body')).toHaveClass(/\bcut\b/);
+  expect((await card.getByTestId('shown-viewer-frame').boundingBox())?.height).toBeCloseTo(320, 0);
+
+  await card.getByTestId('shown-viewer-open').click();
+  const pane = paneFrame(page);
+  await expect(pane.getByTestId('markdown').locator('h1')).toHaveText('The plan');
+  await expect(pane.locator('body')).not.toHaveClass(/\bcut\b/);
+  const scrolls = await pane.locator('#viewer').evaluate((element) => element.scrollHeight > element.clientHeight);
+  expect(scrolls).toBe(true);
+});
+
+test('a short Markdown document takes only its own height in the card', async ({ page }) => {
+  await createSession(page, 'Show: out/short.md');
+  const card = page.getByTestId('shown-card');
+  const viewer = card.frameLocator('[data-testid="shown-viewer-frame"]');
+  await expect(viewer.getByTestId('markdown').locator('h1')).toHaveText('Short note');
+  await expect.poll(async () => (await card.getByTestId('shown-viewer').boundingBox())?.height).toBeLessThan(200);
+  await expect(viewer.locator('body')).not.toHaveClass(/\bcut\b/);
+});
+
+test('without previews a shown Markdown document is a plain card', async ({ page }) => {
+  await previewsOff(page, async () => {
+    await createSession(page, 'Show: out/plan.md');
+    const card = page.getByTestId('shown-card');
+    await expect(card).toHaveAttribute('data-kind', 'file');
+    await expect(card.getByTestId('shown-viewer')).toHaveCount(0);
+  });
+});
+
+test('plain text and a page with no background of its own can be read in the pane in the dark theme @firefox', async ({ page }) => {
+  await page.setViewportSize({ width: 1800, height: 900 });
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await createSession(page, 'Show: out/server.log, out/page.html');
+  await expect(page.locator('html')).toHaveClass(/dark/);
+  for (const [name, text] of [
+    ['server.log', 'The log of server.log'],
+    ['page.html', 'page.html'],
+  ]) {
+    await page.getByTestId('shown-card').filter({ hasText: name }).getByTestId('shown-open').click();
+    const body = paneFrame(page).locator('body');
+    await expect(body).toContainText(text);
+    const frame = page.getByTestId('pane-frame');
+    const shown = await frame.screenshot();
+    await body.evaluate((element) => (element.style.visibility = 'hidden'));
+    // Text drawn in the colour it's drawn on would look the same hidden.
+    expect(shown.equals(await frame.screenshot()), name).toBe(false);
+  }
+});
+
 test('without previews a shown STL is a plain card', async ({ page }) => {
   await previewsOff(page, async () => {
     await createSession(page, 'Show: out/cube.stl');
