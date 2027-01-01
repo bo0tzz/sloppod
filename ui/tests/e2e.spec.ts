@@ -4502,13 +4502,15 @@ test('open in new tab opens what the pane shows with a fresh login and no opener
   const link = page.getByTestId('pane').getByRole('link', { name: 'Open in new tab' });
   await expect(link).toHaveAttribute('href', new RegExp(`^/sessions/${id}/open/[0-9a-f-]+$`));
   const opened = context.waitForEvent('page');
+  const tabLogin = context.waitForEvent('request', (request) => request.url().includes('/_sloppod/auth') && request.frame().parentFrame() === null);
   await link.click();
   const tab = await opened;
   await expect(tab.locator('#served')).toHaveText(`Served on port 5173 of ${id.slice(0, 8)}`);
   expect(await tab.evaluate(() => window.opener)).toBeNull();
   // Not the frame's login, which was used up: one of its own.
-  expect(framed).toMatch(/token=/);
-  expect(tab.url()).not.toBe(framed);
+  const token = (url: string) => new URL(url).searchParams.get('token');
+  expect(token(framed!)).toBeTruthy();
+  expect(token((await tabLogin).url())).not.toBe(token(framed!));
   await tab.close();
 });
 

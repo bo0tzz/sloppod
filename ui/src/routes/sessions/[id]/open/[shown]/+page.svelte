@@ -11,19 +11,24 @@
    */
   let error = $state<string | null>(null);
 
-  onMount(async () => {
+  onMount(() => {
     const session = page.params.id!;
     const id = page.params.shown!;
-    try {
-      const shown = (await api.listShown(session)).find((item) => item.id === id);
-      if (!shown) throw new Error("the session hasn't shown it");
-      if (shown.retracted_at !== undefined) throw new Error('the agent took it back');
-      const target = isPort(shown) ? { kind: 'port' as const, port: shown } : { kind: 'file' as const, file: shown };
-      const { url } = await api.mintPreview(session, paneLogin(target, themeManager.value === Theme.Dark));
-      window.location.replace(url);
-    } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
-    }
+    let left = false;
+    (async () => {
+      try {
+        const shown = (await api.listShown(session)).find((item) => item.id === id);
+        if (!shown) throw new Error("the session hasn't shown it");
+        if (shown.retracted_at !== undefined) throw new Error('the agent took it back');
+        if (left) return;
+        const target = isPort(shown) ? { kind: 'port' as const, port: shown } : { kind: 'file' as const, file: shown };
+        const { url } = await api.mintPreview(session, paneLogin(target, themeManager.value === Theme.Dark));
+        if (!left) window.location.replace(url);
+      } catch (e) {
+        error = e instanceof Error ? e.message : String(e);
+      }
+    })();
+    return () => (left = true);
   });
 </script>
 
