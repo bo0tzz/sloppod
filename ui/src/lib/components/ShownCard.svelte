@@ -18,7 +18,7 @@
    * A file or port the agent showed with `show_user` (ADR 34). A raster image shows inline, from the runtime's route
    * for it, and opens full size on click; any other file is a card with its name, size and type. Both can be
    * downloaded, and with previews on (`onOpen`), open in the pane beside the chat. With previews on, a file a viewer takes
-   * (a 3D model, `#lib/viewers.ts`) also shows in it inline, framed from the files host, and the pane shows it in it
+   * (a 3D model, a Markdown document: `#lib/viewers.ts`) also shows in it inline, framed from the files host, and the pane shows it in it
    * too. A port is a card that opens it there.
    * While the session isn't running, or the file is gone from its workspace, what's served of it is the copy kept from the
    * last read, so the card says when that was. A retracted one stays, muted, with the agent's reason, and offers nothing to open.
@@ -279,7 +279,7 @@
     {:else if image}
       <p class="text-sm" data-testid="shown-unavailable">It can't be shown now.</p>
     {:else if viewer}
-      <ViewerFrame file={file} {viewer} {label} {revision} />
+      <ViewerFrame file={file} {viewer} {label} {revision} onOpen={onOpen && file ? () => onOpen({ kind: 'file', file }) : undefined} />
     {/if}
     <div class="flex flex-wrap gap-4">
       {#if onOpen && !image && (file.pane || viewer)}

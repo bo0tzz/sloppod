@@ -8,6 +8,7 @@ export type Show = (root: HTMLElement, bytes: ArrayBuffer, name: string, inline:
 
 const VIEWERS: Record<ViewerId, () => Promise<{ show: Show }>> = {
   model: () => import('./model.ts'),
+  markdown: () => import('./markdown.ts'),
 };
 
 const message = document.getElementById('message')!;
@@ -43,11 +44,13 @@ async function run() {
   if (!bytes) return fail(tooBig);
   const { show } = await VIEWERS[viewer.id]();
   const shown = await show(root, bytes, name, new URLSearchParams(location.search).has('inline'));
-  const overlay = document.createElement('div');
-  overlay.className = 'overlay';
-  overlay.dataset.testid = 'viewer-summary';
-  overlay.textContent = shown.summary;
-  root.append(overlay);
+  if (shown.summary) {
+    const overlay = document.createElement('div');
+    overlay.className = 'overlay';
+    overlay.dataset.testid = 'viewer-summary';
+    overlay.textContent = shown.summary;
+    root.append(overlay);
+  }
   Object.assign(document.body.dataset, shown.detail);
   document.body.dataset.state = 'ready';
 }

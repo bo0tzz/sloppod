@@ -1,4 +1,4 @@
-// Mermaid, in the hidden frame `markdown.svelte.ts` makes for it: Mermaid draws into its document while it renders,
+// Mermaid, in the hidden frame `markdown-render.ts` makes for it: Mermaid draws into its document while it renders,
 // before anything is sanitized, so it runs where the frame's policy lets nothing it draws (an image node, a style's
 // `url()`) make a request.
 import mermaid from 'mermaid';
