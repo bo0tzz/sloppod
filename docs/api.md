@@ -384,6 +384,7 @@ It returns `409` when the user has no credential for the agent's model (a Claude
 
 **Previews** ([ADR 34](adr/0034-reaching-what-a-session-serves.md)): with a preview domain set (`previews.domain`, `SLOPPOD_PREVIEW_DOMAIN`), the runtime serves what a session serves on a port at `https://<first 12 hex digits of the session id>-<port>.<domain>/`, on its own `previews` port (8082), never beside the API, and the files the session showed on its files host, `https://<first 12 hex digits>-files.<domain>/` (see Shown files).
 The UI mints a token for a port or the files host (`POST /api/v1/sessions/{id}/previews`) and opens the `url` it gets, in the pane or a new tab.
+A new tab goes through the UI's page `/sessions/<id>/open/<shown id>`, which mints the token when it loads, so the link to it is stable.
 `/_sloppod/auth` on the preview host uses the token up and sets `__Host-sloppod-preview` (HttpOnly, Secure, SameSite=Lax, host-only, 12 hours from the token, no sliding), then answers `303` to the landing path.
 Every request there needs that login, for that host, for a session its owner still owns; a request from another origin (by `Sec-Fetch-Site`, and for a write by `Origin`) is refused unless it's a navigation that reads (`GET`, `HEAD`), so a form another origin posts here is refused, and so is a WebSocket handshake from another origin (by its `Origin`, whatever `Sec-Fetch-*` says).
 Otherwise it gets a page saying to open the preview from sloppod.

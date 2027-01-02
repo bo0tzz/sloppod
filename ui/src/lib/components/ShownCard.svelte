@@ -4,7 +4,7 @@
   import { api, ApiError, type OpenHandler, type Publication, type Shown } from '#lib/api.ts';
   import { absoluteTime, bytes, clockTime } from '#lib/format.ts';
   import { clock, expiryText, isLive, publishedHere as published } from '#lib/publishing.svelte.ts';
-  import { INLINE_TYPES, isPort, publicLink, shownUrl, type PaneTarget } from '#lib/shown.ts';
+  import { INLINE_TYPES, isPort, openUrl, plainClick, publicLink, shownUrl, type PaneTarget } from '#lib/shown.ts';
   import { Copier, publishCopy, startCopy, type CopyState } from '#lib/copy.svelte.ts';
   import { openHandlers } from '#lib/handlers.svelte.ts';
   import { accepts, handlerUrl } from '#lib/open-handlers.ts';
@@ -209,6 +209,12 @@
     linkCopier.copy(checked(shown, publicLink(shown))).catch(() => undefined);
   }
 
+  function openPane(event: MouseEvent, target: PaneTarget) {
+    if (!onOpen || !plainClick(event)) return;
+    event.preventDefault();
+    onOpen(target);
+  }
+
   function openImage() {
     if (onOpen && file) onOpen({ kind: 'file', file });
     else open = true;
@@ -243,15 +249,17 @@
     </p>
   {:else if port}
     {#if onOpen}
-      <button
-        type="button"
+      <a
+        href={openUrl({ kind: 'port', port })}
+        target="_blank"
+        rel="noopener"
         class="text-primary flex items-center gap-1 self-start text-sm"
-        onclick={() => onOpen({ kind: 'port', port })}
+        onclick={(event) => openPane(event, { kind: 'port', port })}
         data-testid="shown-open"
       >
         <Icon icon={mdiOpenInApp} size="1.1em" aria-hidden />
         Open
-      </button>
+      </a>
     {:else}
       <p class="text-sm" data-testid="shown-unavailable">Ports open only on a deployment with previews.</p>
     {/if}
@@ -275,15 +283,17 @@
     {/if}
     <div class="flex flex-wrap gap-4">
       {#if onOpen && !image && (file.pane || viewer)}
-        <button
-          type="button"
+        <a
+          href={openUrl({ kind: 'file', file })}
+          target="_blank"
+          rel="noopener"
           class="text-primary flex items-center gap-1 text-sm"
-          onclick={() => onOpen({ kind: 'file', file })}
+          onclick={(event) => openPane(event, { kind: 'file', file })}
           data-testid="shown-open"
         >
           <Icon icon={mdiOpenInApp} size="1.1em" aria-hidden />
           Open
-        </button>
+        </a>
       {/if}
       <a
         href={shownUrl(file, true)}
